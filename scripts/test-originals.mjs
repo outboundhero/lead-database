@@ -148,9 +148,10 @@ function partA() {
     JSON.stringify({ c31: c31.run_if.slice(0, 160), c24: c24.run_if.slice(0, 60) }));
   const c41 = col("companies", "company_decision_maker_facilities_1_claygent");
   const c56 = col("companies", "company_decision_maker_ceo_claygent");
-  check("C#41 and C#56: the role finders' clauses replaced by their track, settled with nobody found",
+  check("C#41 and C#56: the role finders' clauses replaced by their track, settled with nobody found, or by no AI Ark id (a Google Maps place)",
     c41.run_if === `{{master_filter}} && ${COMPANY_RUN_IF_CHANGES.company_decision_maker_facilities_1_claygent.replace} && {{safe_to_run}}` &&
-      c56.run_if.includes(COMPANY_RUN_IF_CHANGES.company_decision_maker_ceo_claygent.replace) && !/findymail|anymail/.test(c41.run_if + c56.run_if),
+      c56.run_if.includes(COMPANY_RUN_IF_CHANGES.company_decision_maker_ceo_claygent.replace) && !/findymail|anymail/.test(c41.run_if + c56.run_if) &&
+      [c41, c56].every((c) => c.run_if.includes("|| !{{aiark_id}})")),
     JSON.stringify({ c41: c41.run_if, c56: c56.run_if }));
   const g39i = col("companies", "aiark_email_reoon");
   check("G#38 to G#40 on the company row: G#39's condition on AI Ark's email, with the head office clause appended",

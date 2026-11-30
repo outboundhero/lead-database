@@ -18,7 +18,9 @@
 // place: a held inbox, else AI Ark's email once Reoon approves it by G#40's
 // rule), C#31 then C#32, C#34 and C#36 (each address its own row of the General
 // table), then the people side (people_at_company; with the AI searches on, C#41,
-// C#48, C#50, C#56 and their write-tos).
+// C#48, C#50, C#56 and their write-tos). C#41 and C#56 wait for a people run to
+// settle their track with nobody found, except at a company with no AI Ark id (a
+// Google Maps place), which no people run can look at: there they run at once.
 
 import { compileColumn, instanceMap, parseFrom, refMap } from "./compile-original.mjs";
 import { ORIGINAL_KEYS } from "./original-keys.mjs";
@@ -227,14 +229,14 @@ export const COMPANY_RUN_IF_CHANGES = Object.freeze({
   company_decision_maker_facilities_1_claygent: {
     in: "run_if",
     find: operationsFinders(ORIGINAL_KEYS.companies[37], ORIGINAL_KEYS.companies[39]),
-    replace: "{{people_at_company}}?.tracks?.operations?.settled === true && !{{people_at_company}}?.tracks?.operations?.found && {{use_domain}} && {{check_if_url_is_valid}}?.valid",
-    why: "The role finders are not built (D9): AI Ark's people per track take their place, and C#41 stays the fallback of its own track. C#37 ran only with Use Domain and a live URL, so those two gates stay.",
+    replace: "({{people_at_company}}?.tracks?.operations?.settled === true || !{{aiark_id}}) && !{{people_at_company}}?.tracks?.operations?.found && {{use_domain}} && {{check_if_url_is_valid}}?.valid",
+    why: "The role finders are not built (D9): AI Ark's people per track take their place, and C#41 stays the fallback of its own track. A company with no AI Ark id (a Google Maps place) is never looked at by a people run, so there C#41 runs at once (2026-12-01). C#37 ran only with Use Domain and a live URL, so those two gates stay.",
   },
   company_decision_maker_ceo_claygent: {
     in: "run_if",
     find: ceoFinders(ORIGINAL_KEYS.companies[52], ORIGINAL_KEYS.companies[54]),
-    replace: "{{people_at_company}}?.tracks?.ceo?.settled === true && !{{people_at_company}}?.tracks?.ceo?.found",
-    why: "The role finders are not built (D9): AI Ark's people per track take their place, and C#56 stays the fallback of its own track. No website term: in Clay C#56 also ran when the CEO finder did not run.",
+    replace: "({{people_at_company}}?.tracks?.ceo?.settled === true || !{{aiark_id}}) && !{{people_at_company}}?.tracks?.ceo?.found",
+    why: "The role finders are not built (D9): AI Ark's people per track take their place, and C#56 stays the fallback of its own track. A company with no AI Ark id (a Google Maps place) is never looked at by a people run, so there C#56 runs at once (2026-12-01). No website term: in Clay C#56 also ran when the CEO finder did not run.",
   },
 });
 

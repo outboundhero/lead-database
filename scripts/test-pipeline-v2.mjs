@@ -102,10 +102,17 @@ function company(slug, name, { hq = SPRINGFIELD, branches = [], website = "auto"
 }
 const nameOf = (record) => record.summary.name;
 
-/** A company row as a bought page writes it: its input cells, the table's own tag, queued. */
-async function addCompanyRow(t, record) {
-  const inputs = { ...companyInputs(record, { source: SOURCE_BOUGHT }), client_tag: t };
-  const { rows: [r] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text) VALUES ($1, $2, '') RETURNING id`, [tables[t].companies, `aiark:${record.id}`]);
+/**
+ * A company row as a bought page writes it: its input cells, the table's own tag, queued. maps: as a Google Maps
+ * place comes in instead, with no AI Ark id (no aiark_id cell, a key of its own).
+ */
+async function addCompanyRow(t, record, { maps = false } = {}) {
+  const bought = companyInputs(record, { source: SOURCE_BOUGHT });
+  const inputs = maps
+    ? { ...Object.fromEntries(Object.entries(bought).filter(([k]) => k !== "aiark_id")), source: "Google Maps", client_tag: t }
+    : { ...bought, client_tag: t };
+  const key = maps ? `place:${record.id}` : `aiark:${record.id}`;
+  const { rows: [r] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text) VALUES ($1, $2, '') RETURNING id`, [tables[t].companies, key]);
   await pool.query(
     `INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display)
      SELECT $1, kv.key, $2, 'done', to_jsonb(kv.value), left(kv.value, 300) FROM jsonb_each_text($3::jsonb) AS kv`,
@@ -166,8 +173,8 @@ async function drain(t, { env = KEYS, settings = settingsFor(t) } = {}) {
   return done;
 }
 /** A company row added, worked, and its inbox and People rows worked too. */
-async function runCompany(t, record, { env = KEYS, settings = settingsFor(t) } = {}) {
-  const rowId = await addCompanyRow(t, record);
+async function runCompany(t, record, { env = KEYS, settings = settingsFor(t), maps = false } = {}) {
+  const rowId = await addCompanyRow(t, record, { maps });
   const w = await work(rowId, { env, settings });
   const followers = await drain(t, { env, settings });
   return { rowId, w, followers, s: await summaryOf(rowId), inboxes: await inboxesOf(t, rowId), cells: await cellsOf(rowId) };
@@ -460,6 +467,26 @@ async function partC() {
     fred && valueOf(fredCells, "written_full_name") === "Fred Keeper" && valueOf(fredCells, "found_by") === "facilities_2" && valueOf(fredCells, "track") === "facility_office" && valueOf(fredCells, "stage") === "found" && valueOf(fredCells, "written_city") === "Springfield" && valueOf(fredCells, "client_tag") === P,
     JSON.stringify(Object.fromEntries(Object.entries(fredCells).map(([k, v]) => [k, v.value]))));
   check("... that person has no email yet, and never makes the company listed", valueOf(fredCells, "person_outcome") === "No email yet" && (await summaryOf(cp2.rowId)).listed === false);
+  // A Google Maps place has no AI Ark id: no people run can look at it, so C#41 and C#56 don't wait for one (2026-12-01).
+  const mCo = company("mco", "Lakeview Office M");
+  plan("C31", mCo, { company_emails_found: "N/A" });
+  plan("C48", mCo, { Person_3_Full_Name: "N/A" });
+  plan("C41", mCo, { Person_2_Full_Name: "Mona Mender", Person_2_Title: "Director of Facilities", Person_2_LinkedIn_URL: "" });
+  plan("C56", mCo, { Person_1_Full_Name: "Max Proprietor", Person_1_Title: "Owner", Person_1_LinkedIn_URL: "" });
+  const cm = await runCompany(P, mCo, { maps: true });
+  const mPeople = (await all(`SELECT row_key FROM enrich_rows WHERE table_id = $1 AND starts_with(row_key, $2) ORDER BY row_key`, [tables[P].people, `w:${cm.rowId}:`]))
+    .map((r) => r.row_key);
+  check("a Google Maps place (no AI Ark id): C#41 and C#56 run on the first pass, with no people run, and their write-tos write both people",
+    openaiFor("C41", mCo) === 1 && openaiFor("C56", mCo) === 1 && cm.cells.company_decision_maker_facilities_1_claygent?.status === "done" &&
+      cm.cells.company_decision_maker_ceo_claygent?.status === "done" &&
+      JSON.stringify(mPeople) === JSON.stringify([`w:${cm.rowId}:person_1_ceo_write_to`, `w:${cm.rowId}:person_2_facilities_1_write_to`]),
+    JSON.stringify({
+      c41: cm.cells.company_decision_maker_facilities_1_claygent?.note ?? cm.cells.company_decision_maker_facilities_1_claygent?.status,
+      c56: cm.cells.company_decision_maker_ceo_claygent?.note ?? cm.cells.company_decision_maker_ceo_claygent?.status,
+      people: mPeople,
+    }));
+  check("... while its people_at_company still says nobody looked (no people run can)", valueOf(cm.cells, "people_at_company")?.looked === false,
+    JSON.stringify(valueOf(cm.cells, "people_at_company")));
   // A people run settles the operations and CEO tracks with nobody found.
   const settle = async (rowId, { found = [] } = {}) => {
     const { rows: [run] } = await pool.query(`INSERT INTO aiark_people_runs (client_tag, mode, status, max_people, filters, finished_at) VALUES ($1, 'demo', 'done', 10, '{}', now()) RETURNING id`, [P]);
