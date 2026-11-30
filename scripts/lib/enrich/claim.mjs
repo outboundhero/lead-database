@@ -19,15 +19,27 @@
 // Inside 2 and 3 the slots go to the tables in fair turns, so one client's big
 // backlog never holds up another client's rows: claimed oldest first across
 // every table, one client's company rows waited about 2 hours behind another
-// client's scrape on 2026-11-25. A pass gives each table with due rows left up
-// to ceil(slots left / those tables) of its oldest due rows (at least 1); when
-// that is more rows than slots, earlier turns go first (every table's first
-// row before any table's second), then older rows; slots still free after a
-// pass go round again. One statement makes every pass at once: it numbers each
-// table's oldest due rows 1, 2, 3 ... (their turns), takes the first n by turn
-// and then age, and claims that many of each table's oldest due rows. That is
-// what the passes take, in one round trip (the database is far from the
-// worker).
+// client's scrape on 2026-11-25. A table's turns start after the rows it
+// already has running (as the database holds them, whichever claim took them):
+// its oldest due row's turn is its running rows + 1, its next row's + 2, and
+// so on. The worker claims for a slot the moment a row finishes, so most
+// claims are of one row: when every table's turns started at 1, those first
+// turns all tied, the oldest row won each of them, and the oldest backlog took
+// every slot (2026-11-30: three clients' scrapes, 12,162 rows older than
+// another client's 128, held all twelve slots for 35 minutes, and would have
+// for about 3.5 hours). Counted on from the running rows, a slot goes to the
+// table with the fewest running, so the tables with due rows end up with even
+// shares of the slots; between tables with as many running, the older row
+// goes first. A claim of n is the passes a worker would make one slot at a
+// time: each table with due rows left offers up to ceil(slots left / those
+// tables) of its oldest due rows (at least 1), earlier turns first, then older
+// rows, and slots still free go round again. One statement makes every pass
+// at once: it numbers each table's oldest due rows from its running rows + 1
+// (their turns), takes the first n by turn and then age, and claims that many
+// of each table's oldest due rows. That is what the passes take, in one round
+// trip (the database is far from the worker). Rows a crashed worker left
+// running count until the stale sweep queues them again (ENRICH_STALE_MIN), so
+// for that long their table gets fewer turns.
 //
 // So a claim is up to three statements under one claim token, each taking
 // what the ones before left of the free slots, FOR UPDATE SKIP LOCKED, the row
@@ -36,7 +48,9 @@
 // partial index enrich_rows_queue_idx (next_run_at, id WHERE run_status =
 // 'queued', migration 122). The turns read each table's queue in the order of
 // enrich_rows_table_queue_idx (table_id, next_run_at, id, the same rows,
-// migration 142) and take the same rows without it, only slower;
+// migration 142) and take the same rows without it, only slower; they count
+// the running rows on enrich_rows_running_idx (claimed_at WHERE run_status =
+// 'running', migration 122: a few dozen rows at most);
 // scripts/test-claim-order.mjs prints the plans. Two claims at once never wait
 // for each other or take the same row: a turn passes the other claim's rows by
 // and takes its table's next ones, and a table whose due rows the other claim
@@ -78,9 +92,11 @@ const oldestFirst = (tableTest) => `UPDATE enrich_rows r
  * oldestFirst's, shared between those tables as the top of this file says,
  * marked and handed back as oldestFirst does.
  *
- * due: each table's oldest due rows, at most $2 (no table can take more),
- * numbered by turn, read without a lock. shares: how many of the first $2 by
- * turn, then age, are each table's. picked: that many of each table's oldest
+ * running: each table's rows running now (whichever claim took them), on
+ * enrich_rows_running_idx. due: each table's oldest due rows, at most $2 (no
+ * table can take more), numbered by turn from its running rows + 1, read
+ * without a lock. shares: how many of the first $2 by turn, then age, are each
+ * table's. picked: that many of each table's oldest
  * due rows, locked, passing by rows another claim holds. It is MATERIALIZED so
  * the locked pick runs once: run again, SKIP LOCKED would pass by the rows
  * this statement just took and hand back more (held.mjs). Its ids reach the
@@ -90,9 +106,15 @@ const oldestFirst = (tableTest) => `UPDATE enrich_rows r
  *
  * @param {string} tableTest
  */
-const fairTurns = (tableTest) => `WITH due AS (
-        SELECT c.table_id, c.next_run_at, c.id, c.turn
+const fairTurns = (tableTest) => `WITH running AS (
+        SELECT w.table_id, count(*) AS n
+          FROM enrich_rows w
+         WHERE w.run_status = 'running'
+         GROUP BY w.table_id
+      ), due AS (
+        SELECT c.table_id, c.next_run_at, c.id, c.turn + coalesce(rn.n, 0) AS turn
           FROM enrich_tables t
+          LEFT JOIN running rn ON rn.table_id = t.id
          CROSS JOIN LATERAL (
            SELECT q.table_id, q.next_run_at, q.id, row_number() OVER (ORDER BY q.next_run_at, q.id) AS turn
              FROM enrich_rows q

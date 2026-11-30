@@ -25,21 +25,29 @@
 //      template's table (companies_v1), held, finished and waiting rows, and
 //      rows not due yet are never claimed
 //   C. two claims at once take different rows, and neither waits for the other
+//      (A's rows are done by then, as a worker leaves them)
 //   D. claiming the rest fails: the pull rows already claimed are handed back
 //      and the failure logged; with no pull row claimed, the failure is thrown
 //   E. fair turns: a big older backlog in one table and a few newer rows in
 //      others, among the email checks and among the rest. A claim of n takes
 //      from every such table, each table's oldest rows first, and exactly what
-//      the passes take (worked out here pass by pass: at most ceil(slots left /
-//      tables) a table, slots still free round again); the tiers' order holds;
-//      two claims at once take different rows without waiting; rows that are
-//      never claimed still aren't
+//      the turns take (worked out here: each table's oldest rows numbered from
+//      its running rows + 1, the first n by number, then age; E's claimed rows
+//      stay running); the tiers' order holds; two claims at once take different
+//      rows without waiting, the table with fewer rows running first; rows that
+//      are never claimed still aren't
+//   G. one slot at a time, as the worker claims: a table whose rows are all
+//      newer gets the third slot though two older backlogs have rows left (on
+//      2026-11-30 the oldest backlog took every slot); then the slots go round
+//      the tables; a table whose rows finish gets its turns back; a claim of 4
+//      tops the tables up to even shares
 //   F. the plans (EXPLAIN only, never EXPLAIN ANALYZE): the pull rows'
 //      statement can read the queue in enrich_rows_queue_idx's order; with the
 //      statistics of a big backlog, the turns read each table's queue, and lock
-//      their rows, on enrich_rows_table_queue_idx (migration 142); without that
-//      index (dropped inside a transaction that is rolled back) a claim takes
-//      the same rows
+//      their rows, on enrich_rows_table_queue_idx (migration 142), and count the
+//      running rows on enrich_rows_running_idx; without the queue index
+//      (dropped inside a transaction that is rolled back) a claim takes the
+//      same rows
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -71,6 +79,7 @@ const TAG = "CLAIMTEST_A";
 const RETIRED = [...RETIRED_TEMPLATES];
 const QUEUE_INDEX = "enrich_rows_queue_idx";
 const TABLE_QUEUE_INDEX = "enrich_rows_table_queue_idx";
+const RUNNING_INDEX = "enrich_rows_running_idx";
 /** What every claimed row comes back with: the worker reads these. */
 const RETURNED = ["attempts", "claim_token", "created_at", "id", "next_run_at", "run_force", "table_id"];
 /** Table key → id, for every made-up table. */
@@ -232,6 +241,10 @@ async function partAB() {
 
 async function partC() {
   section("C. Two claims at once take different rows, and neither waits");
+  // A worker has finished A's rows by now: a table's running rows would hold its turns back (the fair turns), and
+  // nothing in a worker's life leaves rows running for good.
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE run_status = 'running' AND table_id = ANY($1::uuid[])`,
+    [["pull", "pull 2", "inboxes", "inboxes 2", "people", "companies"].map((k) => tables[k])]);
   await row("c1", "pull", -30);
   await row("c2", "pull 2", -29);
   await row("c3", "pull", -28);
@@ -319,33 +332,27 @@ async function dueRow(lbl, t, minutes, part) {
 /** The claim's age order: due time, then id. */
 const older = (a, b) => made[a].minutes - made[b].minutes || Number(rows[a]) - Number(rows[b]);
 
+/** E's claimed rows by table: nothing here finishes them, so they stay running, and a table's turns start after them. */
+const runningOf = new Map();
+
 /**
  * What a claim of n takes of the pending rows, worked out as the fair turns
- * are worded, pass by pass: the pull rows oldest first; then the email checks,
- * then the rest, each so: every table with due rows left offers up to
- * max(1, ceil(slots left / those tables)) of its oldest; when that is more rows
- * than slots, earlier turns go first, then older rows; slots still free go
- * round again.
+ * are worded: the pull rows oldest first; then the email checks, then the
+ * rest, each so: every table's oldest pending rows (at most the slots left)
+ * are numbered from its running rows + 1, and the first of them by number,
+ * then age, fill the slots left.
  */
 function passes(n) {
   const of = (part) => [...pending].filter((l) => made[l].part === part).sort(older);
   const out = of("pulls").slice(0, n);
   for (const part of ["inboxes", "rest"]) {
+    const left = n - out.length;
+    if (left <= 0) break;
     const queues = new Map();
     for (const l of of(part)) queues.set(made[l].t, [...(queues.get(made[l].t) ?? []), l]);
-    const taken = new Map([...queues.keys()].map((t) => [t, 0]));
-    for (;;) {
-      const left = n - out.length;
-      const open = [...queues.keys()].filter((t) => taken.get(t) < queues.get(t).length);
-      if (left <= 0 || !open.length) break;
-      const quota = Math.max(1, Math.ceil(left / open.length));
-      const offered = open.flatMap((t) => queues.get(t).slice(taken.get(t), taken.get(t) + quota).map((l, i) => ({ l, t, turn: taken.get(t) + i })));
-      offered.sort((a, b) => a.turn - b.turn || older(a.l, b.l));
-      for (const o of offered.slice(0, left)) {
-        out.push(o.l);
-        taken.set(o.t, taken.get(o.t) + 1);
-      }
-    }
+    const offered = [...queues].flatMap(([t, q]) => q.slice(0, left).map((l, i) => ({ l, turn: (runningOf.get(t) ?? 0) + i + 1 })));
+    offered.sort((a, b) => a.turn - b.turn || older(a.l, b.l));
+    out.push(...offered.slice(0, left).map((o) => o.l));
   }
   return out;
 }
@@ -360,9 +367,12 @@ function oldestOfEachTable(ls, before) {
   return [...byTable].every(([t, got]) => sameSet(got, [...before].filter((l) => made[l].t === t).sort(older).slice(0, got.length)));
 }
 
-/** Records what a claim took (labels), so the pending rows and the passes follow it. */
+/** Records what a claim took (labels), so the pending rows, the running rows and the passes follow it. */
 function took(ls) {
-  for (const l of ls) pending.delete(l);
+  for (const l of ls) {
+    pending.delete(l);
+    runningOf.set(made[l].t, (runningOf.get(made[l].t) ?? 0) + 1);
+  }
 }
 
 /** A claim of n in E, checked against the passes: its labels, what the passes take, the statements that ran. */
@@ -462,19 +472,21 @@ async function partE() {
     x.release();
   }
   took([...gotX, ...gotY]);
-  check("the first of two claims at once, of 4: the two new email checks, then a row from each other table with due rows, as the passes take",
-    sameSet(gotX, ["is4", "is5", "cb8", "ps4"]) && sameSet(gotX, wantX), `took ${gotX.join(", ")}; the passes take ${wantX.join(", ")}`);
-  check("a second claim of 4 meanwhile: passes by every row the first holds (both email checks held, so their slots go to the rest) " +
-    "and takes each table's next rows, without waiting",
-    !errY && sameSet(gotY, ["cb9", "cb10", "ps5", "ps6"]) && ms < 5000, errY ? String(errY.message) : `${gotY.join(", ")} in ${ms} ms`);
+  check("the first of two claims at once, of 4: the two new email checks, then the rest's two slots to the small People table, " +
+    "which has 3 rows running against the company backlog's 7, though the backlog's next row is older (as the turns take)",
+    sameSet(gotX, ["is4", "is5", "ps4", "ps5"]) && sameSet(gotX, wantX), `took ${gotX.join(", ")}; the turns take ${wantX.join(", ")}`);
+  check("a second claim of 4 meanwhile, without waiting: passes by every row the first holds; both email checks held, so it takes none; " +
+    "of the rest, the People table's turns land on rows the first holds but one, so it takes that one and the backlog's next row, " +
+    "its other slots left for the next claim",
+    !errY && sameSet(gotY, ["ps6", "cb8"]) && ms < 5000, errY ? String(errY.message) : `${gotY.join(", ")} in ${ms} ms`);
   const sXY = await stateOf([...gotX, ...gotY]);
   const tokenOf = Object.fromEntries(sXY.map((r) => [label(r.id), r.claim_token]));
   check("each of those rows is running under the token of the claim that took it",
-    sXY.length === 8 && sXY.every((r) => r.run_status === "running") && gotX.every((k) => tokenOf[k] === tokenX) && gotY.every((k) => tokenOf[k] === tokenY),
+    sXY.length === 6 && sXY.every((r) => r.run_status === "running") && gotX.every((k) => tokenOf[k] === tokenX) && gotY.every((k) => tokenOf[k] === tokenY),
     JSON.stringify(sXY.map((r) => [label(r.id), r.run_status])));
 
   c = await fairClaim(100);
-  check("a claim of 100: every row left, the rest of the company backlog, and nothing else", sameSet(c.labels, range("cb", 11, 30)) && c.ok, c.why);
+  check("a claim of 100: every row left, the rest of the company backlog, and nothing else", sameSet(c.labels, range("cb", 9, 30)) && c.ok, c.why);
   c = await fairClaim(5);
   check("then nothing more: no row of E is claimable, and all three statements looked", c.labels.length === 0 && same(c.ran, [...CLAIM_ORDER]), c.why);
 
@@ -500,6 +512,40 @@ async function partE() {
   check("still never claimed: rows of paused tables (a pull's, a General inboxes table's, another), of the retired template's table, held, waiting, " +
     "failed, finished and not yet due rows, E's older than every row the turns took",
     left.length === never.length && moved.length === 0, labels(moved.map((s) => s.id)));
+}
+
+// ── G. One slot at a time ───────────────────────────────────────────────────
+
+async function partG() {
+  section("G. One slot at a time, as the worker claims: the slots go round the tables, whatever the age of their rows");
+  const keys = ["slot backlog 1", "slot backlog 2", "slot late"];
+  await table(keys[0], { kind: "companies" });
+  await table(keys[1], { kind: "companies" });
+  await table(keys[2], { kind: "people" });
+  // Two backlogs of company rows, due for hours, and three People rows queued just now. Every row of E is claimed by
+  // now, so only these are due.
+  for (let i = 1; i <= 6; i++) await row(`sa${i}`, keys[0], -500 + i);
+  for (let i = 1; i <= 6; i++) await row(`sb${i}`, keys[1], -400 + i);
+  for (let i = 1; i <= 3; i++) await row(`sl${i}`, keys[2], -3 + i);
+  const seq = [];
+  for (let i = 0; i < 6; i++) seq.push(...(await claim(1)).ids);
+  check("claims of one row, each row left running: the oldest backlog's row, the other backlog's, then the late table's though both " +
+    "backlogs' next rows are older (oldest first across tables, it waited for both backlogs), then round again",
+    same(seq, ids("sa1", "sb1", "sl1", "sa2", "sb2", "sl2")), labels(seq));
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = ANY($1::bigint[])`, [ids("sa1", "sa2")]);
+  let c = await claim(1);
+  check("the first backlog's two rows done: with none running it gets the next slot (the other two tables have two running each)",
+    same(c.ids, ids("sa3")), labels(c.ids));
+  c = await claim(4);
+  check("a claim of 4 tops the tables up to even shares: the first backlog's next two (one running), then a row each of the other two",
+    sameSet(c.ids, ids("sa4", "sa5", "sb3", "sl3")), labels(c.ids));
+  const shares = await all(
+    `SELECT table_id::text AS t, count(*)::int AS n FROM enrich_rows WHERE run_status = 'running' AND table_id = ANY($1::uuid[]) GROUP BY 1`,
+    [keys.map((k) => tables[k])]
+  );
+  check("three running in each of the three tables", shares.length === 3 && shares.every((s) => s.n === 3), JSON.stringify(shares));
+  // Done, so F's claims see none of G's rows.
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE table_id = ANY($1::uuid[])`, [keys.map((k) => tables[k])]);
 }
 
 // ── F. The plans ────────────────────────────────────────────────────────────
@@ -597,6 +643,9 @@ async function partF() {
     for (const l of withIt.plan) console.log(`      ${l}`);
     check(`${name}: each table's oldest due rows are read on ${TABLE_QUEUE_INDEX}, and so are the rows its turn locks`,
       reads.length >= 2 && reads.every((l) => l.includes(TABLE_QUEUE_INDEX)) && Boolean(locked?.includes(TABLE_QUEUE_INDEX)), `${reads.join(" | ")}; locked: ${locked}`);
+    check(`${name}: the running rows the turns count on from are read on ${RUNNING_INDEX}, not by a scan of every row`,
+      withIt.plan.some((l) => /Scan\b.* on enrich_rows w\b/.test(l) && l.includes(RUNNING_INDEX)),
+      withIt.plan.filter((l) => /on enrich_rows w\b/.test(l)).join(" | ") || "no read of enrich_rows w");
     const without = await withBacklog(kind, (c) => planAndClaim(c, CLAIM_SQL[name]), { dropIndex: true });
     console.log(`  ${name}: without ${TABLE_QUEUE_INDEX}:`);
     for (const l of without.plan) console.log(`      ${l}`);
@@ -639,6 +688,7 @@ try {
   await partC();
   await partD();
   await partE();
+  await partG();
   analyzed = true;
   await partF();
 } catch (e) {
