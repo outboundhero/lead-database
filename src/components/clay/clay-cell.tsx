@@ -54,7 +54,7 @@ export function ColumnIcon({ col, className }: { col: EnrichColumn; className?: 
   }
   if (name.includes("write to")) return <ArrowRightToLine className={cn(cls, "text-muted-foreground")} strokeWidth={2} />;
   if (name.includes("claygent") || name.includes("location/company")) return <Sparkles className={cn(cls, "text-muted-foreground")} strokeWidth={2} />;
-  if (name.includes("email") || name.includes("findymail") || name.includes("anymail") || name.includes("icypeas"))
+  if (name.includes("email") || name.includes("findymail") || name.includes("anymail"))
     return <Mail className={cn(cls, "text-muted-foreground")} strokeWidth={2} />;
   if (name.includes("name check")) return <Sigma className={cn(cls, "text-muted-foreground")} strokeWidth={2} />;
   return <UserSearch className={cn(cls, "text-muted-foreground")} strokeWidth={2} />;

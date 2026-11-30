@@ -272,7 +272,7 @@ async function partC() {
   check("an N/A answer stays N/A through C#25, C#26 and C#29", valueOf(c3d.cells, "company_website_response") === "N/A" && valueOf(c3d.cells, "use_website") === "N/A" && valueOf(c3d.cells, "use_domain") === "N/A");
   check("... C#31 needs a valid URL and doesn't run; C#32 then runs, as in Clay", c3d.cells.email_extraction_claygent?.status === "skipped" && openaiFor("C32", na) === 1 && c3d.s.outcome === "No working website", c3d.s?.outcome);
 
-  section("C4. The first general email, in Icypeas' place (D8)");
+  section("C4. The first general email, in C#30's place (D8)");
   const heldInbox = company("hinbox", "Harborview Dental Inbox");
   await lead(at("hinbox", "info"));
   const c4a = await runCompany(A, heldInbox);

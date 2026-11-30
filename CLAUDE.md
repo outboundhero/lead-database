@@ -3150,8 +3150,10 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
 - **A company row:** phase 1's office and rules, C#16 and C#17 verbatim, the database
   first (`held_people`: named usable leads at the company and state; C#13 SAFE TO RUN
   reads it, and it runs whatever the people switch says), the website chain (the paid
-  search only without an AI Ark domain), the first general email in Icypeas' place (a
-  held inbox, else AI Ark's head-office email once Reoon approves it by G#40's rule),
+  search only without an AI Ark domain), the first general email in C#30's place, named
+  "First general email" (a held inbox, else AI Ark's head-office email once Reoon approves
+  it by G#40's rule; the vendor Clay called here is never called, and since 2026-11-30 its
+  name appears in no column's name or description),
   C#31 then C#32, C#34 (a named stand-in for Clay's tool: emails only) and C#36, which
   writes each address as its own inbox row, at most `company_pipeline.inboxes_per_company`
   (5). An inbox row: the database check, then G#37 to G#44 verbatim. A People row

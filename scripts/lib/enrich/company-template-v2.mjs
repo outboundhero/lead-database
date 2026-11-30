@@ -169,8 +169,10 @@ export const COMPANY_COLUMNS_V2 = Object.freeze([
   { key: "aiark_email_approved", from: "G#40", kind: "formula" },
   {
     key: "first_general_email", from: "C#30", change: true, kind: "formula",
+    // Our own name, and no vendor's name in the description: the original's vendor is never called (2026-11-30).
+    name: "First general email", original_label: "general email lookup",
     formula: "{{held_usable}} ? { emails: [{ email: {{held_email}}?.email }], source: \"database\" } : {{aiark_email_approved}} === true ? { emails: [{ email: {{aiark_email}} }], source: \"aiark\" } : undefined",
-    note: "Shaped like Icypeas' answer, so C#31, C#32 and C#34 read it verbatim (D8).",
+    note: "The email we already hold for the company, else AI Ark's email once Reoon approves it by G#40's rule. Shaped like the answer Clay gave here, so C#31, C#32 and C#34 read it verbatim (D8).",
   },
   { key: "email_extraction_claygent", from: "C#31", kind: "action", action: "ai_web", model_setting: "email_extraction_claygent", tool: "web_search" },
   { key: "email_extraction_claygent_2", from: "C#32", kind: "action", action: "ai_web", model_setting: "email_extraction_claygent_2", tool: "web_search" },

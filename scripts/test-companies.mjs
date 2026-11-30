@@ -541,6 +541,11 @@ async function partA(geo) {
   };
   const paid = COLS.filter((c) => c.phase === 1 && (c.action === "ai_web" || c.action === "reoon_verify"));
   check("every paid column's run condition needs the client's rules (the Master Filter or passes_filters), directly or through the column it reads", paid.length === 8 && paid.every((c) => reaches(c.key)), paid.filter((c) => !reaches(c.key)).map((c) => c.key).join());
+  const c30 = byKey.get("first_general_email");
+  const vendorNamed = Object.values(COMPILED).flat().filter((c) => /icypeas/i.test(`${c.name} ${c.description ?? ""} ${c.provider ?? ""}`));
+  check("C#30's place is named First general email, and no compiled column names the vendor Clay called there (2026-11-30)",
+    c30?.name === "First general email" && c30.description?.startsWith("Clay's general email lookup (C#30), changed.") && vendorNamed.length === 0,
+    `${c30?.name}; ${vendorNamed.map((c) => c.key).join(", ")}`);
   check("ROLE_PREFIX_SOURCE is ROLE_PREFIXES in detect-email-type.ts", source("src/lib/uploads/detect-email-type.ts").includes(`/${ROLE_PREFIX_SOURCE}/i`));
   const shipped = JSON.stringify({ COMPANY_COLUMNS_V2, INBOX_COLUMNS, PEOPLE_COLUMNS, DIRECTORY_BLOCKLIST, JUNK_LOCAL_PARTS, JUNK_DOMAINS });
   const clients = await all(`SELECT tag, name FROM client_tags WHERE NOT starts_with(tag, $1)`, [PREFIX]);

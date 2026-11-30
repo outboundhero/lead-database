@@ -130,8 +130,6 @@ export function keysView(worker: WorkerState | null): PeopleSetup["keys"] {
     held: typeof keys[k] === "boolean" ? keys[k] : null,
     built: true,
   }));
-  // Not built: no key in either list (0.3).
-  out.push({ key: "ICYPEAS_API_KEY", vendor: "Icypeas", holds: "C#30 (the database and AI Ark take its place)", held: null, built: false });
   return out;
 }
 

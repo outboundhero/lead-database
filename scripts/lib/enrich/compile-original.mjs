@@ -419,13 +419,14 @@ export function urlHost(def) {
  *             waterfall?: string[], run_if?: string | null, inputs?: Record<string, string>,
  *             config?: Record<string, any>, changes?: ColumnChange[], memory_days?: string | number,
  *             data_type?: string, description?: string, note?: string, why?: string, provider?: string,
- *             hidden?: boolean, on_error?: "empty", optional?: boolean }} ColumnSpec
+ *             hidden?: boolean, on_error?: "empty", optional?: boolean, original_label?: string }} ColumnSpec
  *   A template column as the template modules declare it (company-template-v2.mjs, inbox-template.mjs,
  *   people-template.mjs). from: "C#24", "P#11", "G#39" (compiled from that original), "T#17" (phase 1's
  *   template) or null (ours). A spec's own formula, waterfall, run_if (even null) or inputs replace the
  *   original's. on_error "empty": a failure of the column is read as empty by the steps after it, as in
  *   Clay (engine.mjs), kept in config.on_error. optional: the template leaves the column out when the
- *   originals don't hold its original (an extension position).
+ *   originals don't hold its original (an extension position). original_label: what the description calls the
+ *   original in place of its Clay name (a column we renamed, whose Clay name names a vendor we never call).
  * @typedef {{ own: Map<string, string>, targets?: Record<string, Map<string, string>>,
  *             cellFor?: (kind: string, key: string) => string | null, record?: Record<string, string> }} CompileMaps
  *   own: the template's id-to-key map; targets: the write-to targets' maps by kind; cellFor: the cell a
@@ -588,7 +589,7 @@ export function compileColumn(spec, originals, maps) {
   const whys = (spec.changes ?? []).map((c) => c.why).filter(Boolean);
   const own_note = spec.description ?? spec.note ?? null;
   row.description = orig
-    ? [`Clay's ${orig.name} (${spec.from}), ${spec.change || whys.length ? "changed" : "verbatim"}.`, ...whys, own_note].filter(Boolean).join(" ")
+    ? [`Clay's ${spec.original_label ?? orig.name} (${spec.from}), ${spec.change || whys.length ? "changed" : "verbatim"}.`, ...whys, own_note].filter(Boolean).join(" ")
     : own_note;
   return row;
 }
