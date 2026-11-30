@@ -17,6 +17,7 @@ import {
   formatCampaignDate, isArchivedCampaign,
 } from "@/lib/bison/campaign-meta";
 import { Input } from "@/components/ui/input";
+import { SearchSelect } from "@/components/ui/search-select";
 import { LEAD_FIELDS } from "@/lib/uploads/constants";
 import { useClientRoster } from "@/lib/clients/roster";
 import { pushSelection } from "@/lib/exports/push-selection";
@@ -630,20 +631,21 @@ export function ColumnSelector({
                     onChange={(e) => setCampaignSearch(e.target.value)}
                     className="h-8 flex-1 text-xs"
                   />
-                  <select
+                  <SearchSelect
                     value={tagScope}
-                    onChange={(e) => { scopeTouchedRef.current = true; setTagScope(e.target.value); loadCampaigns(false, e.target.value); }}
-                    className="h-8 max-w-[130px] rounded-md border bg-transparent px-2 text-xs"
-                    title="Only show campaigns named for this client tag. Pre-set from the client you selected — change it to All clients, or pick another, at any time."
-                  >
-                    <option value="">All clients</option>
-                    {(clientTagOptions.includes(tagScope) || !tagScope
+                    onChange={(v) => { scopeTouchedRef.current = true; setTagScope(v); loadCampaigns(false, v); }}
+                    noneOption={{ value: "", label: "All clients" }}
+                    options={(clientTagOptions.includes(tagScope) || !tagScope
                       ? clientTagOptions
                       : [tagScope, ...clientTagOptions]
-                    ).map((t) => (
-                      <option key={t} value={t}>{t}</option>
-                    ))}
-                  </select>
+                    ).map((t) => ({ value: t, label: t }))}
+                    searchPlaceholder={`Search ${clientTagOptions.length} client tags`}
+                    emptyText="No client tag matches"
+                    size="sm"
+                    ariaLabel="Client tag"
+                    title="Only show campaigns named for this client tag. Pre-set from the client you selected: change it to All clients, or pick another, at any time."
+                    className="h-8 max-w-[130px] rounded-md border-border bg-transparent px-2 text-xs"
+                  />
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-[11px]">
                   <Button

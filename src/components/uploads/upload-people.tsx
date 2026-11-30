@@ -8,7 +8,7 @@ import { useClientRoster } from "@/lib/clients/roster";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { SearchSelect } from "@/components/ui/search-select";
 import { useHasPermission } from "@/lib/context/role-context";
 import type { FoundRound, UploadPeopleList, UploadPeopleView } from "@/app/api/uploads/people/route";
 
@@ -363,20 +363,21 @@ export function SendDialog({
             {`The ${fmt(rows)} no-email rows of ${filename ?? "this upload"} go to the People table of the client you pick, held: nothing runs or is spent on them until that client is on People runs. Emails found there are added as leads with the client's tag, by this upload's own rules. Pick the client the list was made for; the file name is never used.`}
           </DialogDescription>
         </DialogHeader>
-        <Select value={tag} onValueChange={setTag}>
-          <SelectTrigger className="w-full" aria-label="Client">
-            <SelectValue placeholder={clients ? "Choose a client" : rosterFailed ? "Could not load the clients" : "Loading the clients…"} />
-          </SelectTrigger>
-          <SelectContent>
-            {(clients ?? []).map((c) => (
-              <SelectItem key={c.tag} value={c.tag}>
-                {c.tag}
-                {c.name ? ` · ${c.name}` : ""}
-                {c.status && c.status !== "Active" ? ` (${c.status})` : ""}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <SearchSelect
+          value={tag}
+          onChange={setTag}
+          options={(clients ?? []).map((c) => ({
+            value: c.tag,
+            label: c.tag,
+            hint: [c.name, c.status && c.status !== "Active" ? `(${c.status})` : null].filter(Boolean).join(" ") || null,
+          }))}
+          placeholder={clients ? "Choose a client" : rosterFailed ? "Could not load the clients" : "Loading the clients…"}
+          searchPlaceholder={`Search ${clients?.length ?? 0} clients by tag or name`}
+          emptyText="No client matches"
+          disabled={!clients}
+          ariaLabel="Client"
+          className="w-full"
+        />
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
             Cancel

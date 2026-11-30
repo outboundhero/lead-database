@@ -9,13 +9,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { SearchSelect } from "@/components/ui/search-select";
 import { toast } from "sonner";
 import { normalizeFilterState, type FilterState } from "@/types/filters";
 import type { FilterPreset } from "@/types/database";
@@ -25,7 +19,7 @@ import { useClientRoster } from "@/lib/clients/roster";
 // type yet — carry it locally.
 type Preset = FilterPreset & { client_tag?: string | null };
 
-const NO_TAG = "__none__"; // Radix Select can't use "" as an item value
+const NO_TAG = "__none__"; // the "No client tag" choice (a preset's group key too)
 
 interface FilterPresetsProps {
   currentFilters: FilterState;
@@ -184,22 +178,19 @@ export function FilterPresets({ currentFilters, onLoadPreset }: FilterPresetsPro
             </Button>
           </div>
           {clientTags.length > 0 && (
-            <Select value={newTag} onValueChange={setNewTag}>
-              <SelectTrigger className="h-7 text-xs w-full">
-                <Tag className="h-3 w-3 text-muted-foreground" />
-                <SelectValue placeholder="No client tag" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={NO_TAG} className="text-xs">
-                  No client tag
-                </SelectItem>
-                {clientTags.map((t) => (
-                  <SelectItem key={t.tag} value={t.tag} className="text-xs">
-                    {t.tag}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <SearchSelect
+              value={newTag}
+              onChange={setNewTag}
+              noneOption={{ value: NO_TAG, label: "No client tag" }}
+              options={clientTags.map((t) => ({ value: t.tag, label: t.tag, hint: t.name ?? null }))}
+              placeholder="No client tag"
+              searchPlaceholder={`Search ${clientTags.length} clients by tag or name`}
+              emptyText="No client matches"
+              icon={<Tag className="h-3 w-3 text-muted-foreground" />}
+              size="sm"
+              ariaLabel="Client tag"
+              className="h-7 w-full px-3 text-xs"
+            />
           )}
         </div>
 

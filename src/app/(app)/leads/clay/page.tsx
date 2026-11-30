@@ -27,6 +27,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { SearchSelect } from "@/components/ui/search-select";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -294,25 +295,19 @@ function ClayTab() {
           </div>
         </div>
         {clients.length > 0 && (
-          <Select
+          <SearchSelect
             value={table?.client_tag ?? ""}
-            onValueChange={(tag) => {
+            onChange={(tag) => {
               const t = tables?.find((x) => x.client_tag === tag && x.kind === "companies") ?? tables?.find((x) => x.client_tag === tag);
               if (t) router.replace(`/leads/clay?t=${t.id}`);
             }}
-          >
-            <SelectTrigger className="ml-2 h-9 w-[260px] rounded-full">
-              <SelectValue placeholder="Choose a client" />
-            </SelectTrigger>
-            <SelectContent>
-              {clients.map((t) => (
-                <SelectItem key={t.client_tag} value={t.client_tag}>
-                  {t.client_tag}
-                  {t.client_name ? ` — ${t.client_name}` : ""}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            options={clients.map((t) => ({ value: t.client_tag, label: t.client_tag, hint: t.client_name }))}
+            placeholder="Choose a client"
+            searchPlaceholder={`Search ${clients.length} clients by tag or name`}
+            emptyText="No client matches"
+            ariaLabel="Client"
+            className="ml-2 h-9 w-[260px] rounded-full"
+          />
         )}
         <div className="ml-auto flex items-center gap-2">
           <Button size="sm" variant="outline" onClick={() => setInboundOpen(true)}>
