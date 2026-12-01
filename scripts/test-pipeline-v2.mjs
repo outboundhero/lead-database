@@ -29,6 +29,7 @@ import { contactSummary } from "./lib/enrich/project-contacts.mjs";
 import { resetClientChecks } from "./lib/enrich/client-checks.mjs";
 import { requeueRowsForHeldKeys, requeueWaitingTemplateRows, resetCompanyActions } from "./lib/enrich/company-actions.mjs";
 import { absentKeyNote, OPTIONAL_KEYS } from "./lib/enrich/pipeline-actions.mjs";
+import { linkedinLink } from "./lib/enrich/email-vendors.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
 import { settingsFrom } from "./lib/enrich/settings.mjs";
 import { evaluate, makeContext } from "./lib/enrich/formula.mjs";
@@ -136,10 +137,11 @@ async function addPersonRow(t, { companyRowId, key, person, email = "", stage = 
   }
   return Number(r.id);
 }
+/** linkedin: true for a made-up link, false for none, or the field's own text (an AI search's "N/A"). */
 const madeUpPerson = (first, last, record, { linkedin = true, title = "Office Manager" } = {}) => ({
   profile: { first_name: first, last_name: last, full_name: `${first} ${last}`, title },
   company: { summary: { name: nameOf(record) }, link: { domain: record.link.domain } },
-  link: linkedin ? { linkedin: `https://linkedin.${HOST}/in/${first.toLowerCase()}-${RUN}` } : {},
+  link: linkedin === true ? { linkedin: `https://linkedin.${HOST}/in/${first.toLowerCase()}-${RUN}` } : linkedin ? { linkedin } : {},
   location: { city: "Springfield", state: "Illinois", country: "United States" },
 });
 
@@ -757,6 +759,25 @@ async function partE() {
   check("no domain for the name search: Findymail by LinkedIn URL (P#51), read as .email into Use Work Email",
     lReq?.path === "/api/search/business-profile" && lReq.body?.linkedin_url === `https://linkedin.${HOST}/in/lena-${RUN}` && l1.cell("find_work_email_findymail")?.note === "Run condition not met" && l1.values.use_work_email === `lena@${dom("finder")}`,
     JSON.stringify({ path: lReq?.path, use: l1.values.use_work_email, p46: l1.cell("find_work_email_findymail")?.note }));
+  // The AI people searches write "N/A" for a link they did not find: no finder is sent that as a link (2026-12-01).
+  check("linkedinLink: a LinkedIn web address is a link; N/A, none, a blank or another site's address is not",
+    linkedinLink("https://www.linkedin.com/in/someone") === "https://www.linkedin.com/in/someone" && linkedinLink("www.linkedin.com/in/someone") === "www.linkedin.com/in/someone" &&
+      linkedinLink(`https://linkedin.${HOST}/in/x`) !== "" && ["N/A", "n/a", "none", "Not found", "-", "", null, "https://www.facebook.com/someone"].every((v) => linkedinLink(v) === ""));
+  const nadia = await addNoEmail("Nadia", "Nolink", { linkedin: "N/A" });
+  const sentBefore = net.requests.length;
+  const na1 = await work(nadia, { env: { ...KEYS, ...FINDER_KEYS }, settings: SP });
+  const sentNa = net.requests.slice(sentBefore);
+  const asLink = sentNa.filter((x) => x.body?.linkedin_url !== undefined || x.body?.data?.linkedin_url !== undefined);
+  check("a LinkedIn field of N/A, the name searches finding nothing: the three LinkedIn finders send nothing and read as No LinkedIn URL, and the row ends done, not failed",
+    asLink.length === 0 && sentNa.length > 0 && na1.status === "done" &&
+      ["find_work_email_from_linkedin_url_findymail", "find_work_email_and_enrich_person_from_linkedin_url", "find_work_email_from_linkedin_url_anymail_finder"]
+        .every((k) => na1.cell(k)?.status !== "error" && (na1.cell(k)?.status !== "empty" || na1.cell(k).note === "No LinkedIn URL")) &&
+      na1.cell("find_work_email_from_linkedin_url_anymail_finder")?.note === "No LinkedIn URL",
+    JSON.stringify({
+      status: na1.status, sentAsLink: asLink.map((x) => x.vendor), sent: sentNa.map((x) => x.vendor),
+      cells: Object.fromEntries(["find_work_email_from_linkedin_url_findymail", "find_work_email_and_enrich_person_from_linkedin_url", "find_work_email_from_linkedin_url_anymail_finder", "use_work_email"]
+        .map((k) => [k, `${na1.cell(k)?.status}: ${na1.cell(k)?.note ?? ""}`])),
+    }));
   net.vendorFail.findymail = 401;
   const rex = await addNoEmail("Rex", "Refused");
   const r1 = await work(rex, { env: { ...KEYS, FINDYMAIL_API_KEY: FINDER_KEYS.FINDYMAIL_API_KEY }, settings: SP });

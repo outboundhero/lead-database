@@ -35,6 +35,26 @@ import { answerWith, capped, paidHttpJson } from "./http.mjs";
 import { takeVendorCall, vendorWaitNote } from "./spend.mjs";
 
 const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
+
+/**
+ * A person's LinkedIn link as a finder may be sent it, else "" (2026-12-01). The AI people searches write
+ * "N/A" when they find no link, and Anymail Finder refused every request that carried one (HTTP 400, 292
+ * times in a day), which failed the person's email step. A link is a web address on a LinkedIn host
+ * (linkedin.com, or any host whose name starts "linkedin."); anything else is no link, and nothing is sent.
+ *
+ * @param {unknown} v
+ * @returns {string}
+ */
+export function linkedinLink(v) {
+  const s = text(v);
+  if (!s) return "";
+  try {
+    const u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`);
+    return u.hostname.includes(".") && /(^|\.)linkedin\./i.test(u.hostname) ? s : "";
+  } catch {
+    return "";
+  }
+}
 const TIMEOUT_MS = 60_000;
 
 // What a 429 that is really "out of credits" says. Such an answer is never sent
@@ -146,7 +166,7 @@ export async function findymailByName(ctx) {
 /** P#51: Findymail by the person's LinkedIn URL. Value { email, contact }: P#52, P#53 and P#55 read .email. */
 export async function findymailByLinkedin(ctx) {
   const { inputs } = ctx;
-  const url = text(inputs.profile_url);
+  const url = linkedinLink(inputs.profile_url);
   if (!url) return { status: "empty", note: "No LinkedIn URL" };
   return findymail("business-profile", { linkedin_url: url }, ctx, { profile_url: url });
 }
@@ -207,7 +227,7 @@ export async function prospeoByName(ctx) {
 /** P#52: Prospeo by the person's LinkedIn URL. Value: Prospeo's person, whose email is { email, status }: P#53 and P#55 read .email.email. */
 export async function prospeoByLinkedin(ctx) {
   const { inputs } = ctx;
-  const url = text(inputs.personal_linkedin_url);
+  const url = linkedinLink(inputs.personal_linkedin_url);
   if (!url) return { status: "empty", note: "No LinkedIn URL" };
   const out = await prospeo({ linkedin_url: url }, ctx, { onlyVerified: true, request: { personal_linkedin_url: url, only_verified_email: true } });
   if (out.fail) return out.fail;
@@ -252,6 +272,9 @@ export async function anymailFinder(ctx) {
   } catch {
     request = { ...request, body: body ?? null };
   }
+  // P#53 names the person's LinkedIn link: it is sent only with a real one (linkedinLink), as P#51 and P#52 are.
+  const sent = request.body && typeof request.body === "object" ? request.body : null;
+  if (sent && Object.hasOwn(sent, "linkedin_url") && !linkedinLink(sent.linkedin_url)) return { status: "empty", note: "No LinkedIn URL" };
   const wait = await dayCall("anymail_finder", ctx);
   if (wait) return wait;
   const r = await send({ url: u.href, method, headers, body: method === "GET" ? undefined : body, key, request });
