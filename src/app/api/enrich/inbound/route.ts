@@ -1,12 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import type { PoolClient } from "pg";
 import { requireRole } from "@/lib/enrich/auth";
+import { hasPermission, type UserRole } from "@/types/auth";
 import { withTx } from "@/lib/enrich/db";
 import { ensureClientTables, isTablesRefusal } from "@/lib/enrich/gmaps";
 import { ACCEPTED_NAMES_MAX, checkName, inboundUrl, makeToken, maskedInboundUrl, normName, siteOrigin } from "@/lib/enrich/inbound";
 import { workerState } from "@/lib/enrich/queries";
 import { logAudit } from "@/lib/api/log-audit";
 import { cleanTag, TAG_RE } from "@/lib/aiark/server";
+import { planText, SCRAPER_CARDS_CAPABILITY } from "../../../../../scripts/lib/enrich/scraper-cards.mjs";
+import { cleanScraperCards, scraperCardsFrom } from "../../../../../scripts/lib/enrich/settings.mjs";
 
 // The Clay tab's Inbound URLs (migration 129): each client's own address for
 // the GMaps Scraper app's chunks, POST /api/enrich/intake/<token>.
@@ -74,6 +77,8 @@ export interface InboundClient {
   switched_on: boolean;
   /** Has targeting rules: without them its places stop at the area check. */
   has_rules: boolean;
+  /** Its GMaps scraper card as the scraper cards job last saw it; null when the job has not looked at it. */
+  card: CardView | null;
 }
 
 export interface InboundList {
@@ -82,9 +87,58 @@ export interface InboundList {
   site: boolean;
   /** The worker's last heartbeat, and whether it releases held places. Null when no worker has run. */
   worker: { online: boolean; releases: boolean } | null;
+  /** The scraper cards job (143), or null before migration 143 is applied. */
+  cards: CardsSummary | null;
 }
 
-const ACTIONS = ["create", "rotate", "revoke", "reveal", "accept_name", "drop_name"] as const;
+/** One client's GMaps scraper card as the scraper cards job last saw it (enrich_scraper_cards, 143). */
+export interface CardView {
+  state: "ok" | "would_change" | "applying" | "changed" | "held" | "no_card" | "no_url" | "skipped" | "error";
+  /** Why, when the job says: "Churned: its card is left alone.", "Held: ...", "Its URL was revoked ...". */
+  note: string | null;
+  /** The last plan (dry run) or what was done (apply), in words: "add it to the card, switch off 2 other URLs". */
+  plan: string;
+  /** How many different URLs on the card (not this database's) the job has switched off and not put back: what holding the client puts back. */
+  switched_off: number;
+  checked_at: string;
+  changed_at: string | null;
+  last_error: string | null;
+}
+
+export interface CardsSummary {
+  /** The setting's version (its updated_at): a save sends it back and is refused when the setting changed since. */
+  version: string;
+  enabled: boolean;
+  mode: "dry_run" | "apply";
+  every_minutes: number;
+  /** When not empty, the only clients the job looks at (a pilot). */
+  tags: string[];
+  /** Clients put back as the job found them and then left alone. */
+  hold_tags: string[];
+  /** The newest run, if any (dry_run counts what it would do). */
+  last_run: {
+    started_at: string;
+    finished_at: string | null;
+    mode: "dry_run" | "apply";
+    urls_made: number;
+    cards_ok: number;
+    cards_changed: number;
+    urls_added: number;
+    urls_switched_off: number;
+    cards_held: number;
+    no_card: number;
+    skipped: number;
+    errors: number;
+    note: string | null;
+  } | null;
+  /**
+   * The worker's side: whether it runs the job, which settings it lacks (names only), the site origin it builds
+   * URLs from (not a secret) and whether that is this site's. Null when no worker has run.
+   */
+  worker: { capable: boolean; missing: string[]; origin: string | null; origin_matches: boolean } | null;
+}
+
+const ACTIONS = ["create", "rotate", "revoke", "reveal", "accept_name", "drop_name", "card_settings"] as const;
 type Action = (typeof ACTIONS)[number];
 const NO_SITE = "The site address (NEXT_PUBLIC_SITE_URL) is not set, so no inbound URL can be shown. Nothing was changed.";
 const LIVE = `client_tag = $1 AND target = 'companies' AND revoked_at IS NULL`;
@@ -135,7 +189,92 @@ function view(r: Row): InboundClient {
     held: r.held,
     switched_on: r.switched_on === true,
     has_rules: r.has_rules === true,
+    card: null,
   };
+}
+
+type CardRow = {
+  client_tag: string;
+  state: CardView["state"];
+  note: string | null;
+  plan: Array<{ do: string }> | null;
+  switched_off: number;
+  checked_at: string;
+  changed_at: string | null;
+  last_error: string | null;
+};
+
+/** The worker's side of the scraper cards job, from its heartbeat; the origin is compared with this site's. */
+function cardsWorker(worker: Awaited<ReturnType<typeof workerState>>): CardsSummary["worker"] {
+  if (!worker) return null;
+  const caps = worker.info?.capabilities;
+  const block = (worker.info as { scraper_cards?: { missing?: unknown; origin?: unknown } } | undefined)?.scraper_cards;
+  const origin = typeof block?.origin === "string" ? block.origin : null;
+  return {
+    capable: Array.isArray(caps) && caps.includes(SCRAPER_CARDS_CAPABILITY),
+    missing: Array.isArray(block?.missing) ? block.missing.filter((m): m is string => typeof m === "string") : [],
+    origin,
+    origin_matches: origin !== null && origin === siteOrigin(),
+  };
+}
+
+/** Why Apply can't be switched on now (the worker can't run it safely), or null when it can. */
+function applyRefusal(w: CardsSummary["worker"]): string | null {
+  if (!w) return "No enrichment worker has run yet, so Apply can't be switched on.";
+  if (!w.capable) return "The worker running now predates the scraper cards job, so Apply can't be switched on until the new worker is deployed.";
+  if (w.missing.length) return `The worker lacks ${w.missing.join(", ")}, so Apply can't be switched on.`;
+  if (!w.origin_matches) {
+    return `The worker builds URLs on ${w.origin ?? "no address"}, not on this site's address (${siteOrigin() ?? "not set"}), so Apply can't be switched on. Set NEXT_PUBLIC_SITE_URL on the enrich-worker to this site's address.`;
+  }
+  return null;
+}
+
+/**
+ * The scraper cards job's side of the list (migration 143): each client's card
+ * and the job's switch, newest run and worker support. Null before 143 is
+ * applied, so the list still loads.
+ */
+async function cardsOf(c: PoolClient, only: string | null, worker: Awaited<ReturnType<typeof workerState>>) {
+  const { rows: [ready] } = await c.query<{ ok: boolean }>(
+    `SELECT to_regclass('public.enrich_scraper_cards') IS NOT NULL AND to_regclass('public.enrich_scraper_card_runs') IS NOT NULL AS ok`
+  );
+  if (!ready?.ok) return { summary: null, byTag: new Map<string, CardView>() };
+  const { rows } = await c.query<CardRow>(
+    `SELECT client_tag, state, note, plan,
+            (SELECT count(DISTINCT e->>'id')::int FROM jsonb_array_elements(switched_off) e
+              WHERE coalesce(e->>'kind', 'other') = 'other') AS switched_off,
+            checked_at, changed_at, last_error
+       FROM enrich_scraper_cards WHERE $1::text IS NULL OR client_tag = $1`,
+    [only]
+  );
+  const byTag = new Map<string, CardView>(
+    rows.map((r) => [
+      r.client_tag,
+      {
+        state: r.state,
+        note: r.note,
+        plan: planText((Array.isArray(r.plan) ? r.plan : []) as Parameters<typeof planText>[0]),
+        switched_off: r.switched_off,
+        checked_at: r.checked_at,
+        changed_at: r.changed_at,
+        last_error: r.last_error,
+      },
+    ])
+  );
+  const { rows: [setting] } = await c.query<{ value: unknown; version: string }>(
+    `SELECT value, updated_at::text AS version FROM enrich_settings WHERE key = 'scraper_cards'`
+  );
+  const { rows: [run] } = await c.query<NonNullable<CardsSummary["last_run"]>>(
+    `SELECT started_at, finished_at, mode, urls_made, cards_ok, cards_changed, urls_added, urls_switched_off, cards_held, no_card, skipped, errors, note
+       FROM enrich_scraper_card_runs ORDER BY started_at DESC LIMIT 1`
+  );
+  const summary: CardsSummary = {
+    version: setting?.version ?? "",
+    ...scraperCardsFrom(setting?.value),
+    last_run: run ?? null,
+    worker: cardsWorker(worker),
+  };
+  return { summary, byTag };
 }
 
 export async function GET(req: NextRequest) {
@@ -172,8 +311,10 @@ export async function GET(req: NextRequest) {
         );
         const worker = await workerState(c);
         const caps = worker?.info?.capabilities;
+        const cards = await cardsOf(c, only, worker);
         return {
-          clients: rows.map(view),
+          clients: rows.map((r) => ({ ...view(r), card: cards.byTag.get(r.tag) ?? null })),
+          cards: cards.summary,
           site: siteOrigin() !== null,
           worker: worker ? { online: worker.online, releases: Array.isArray(caps) && caps.includes("held_release") } : null,
         };
@@ -189,6 +330,82 @@ export async function GET(req: NextRequest) {
 
 type Done = { status: number; error?: string; body?: Record<string, unknown>; audit?: string };
 
+const cardsWord = (v: { enabled: boolean; mode: string }) => (!v.enabled ? "off" : v.mode === "apply" ? "apply" : "dry run");
+
+/**
+ * POST { action: "card_settings", version, cards: { enabled?, mode?, every_minutes?, tags?, hold_tags? } }:
+ * the scraper cards job's switch and client lists (143). version is the one the
+ * sheet loaded (CardsSummary.version): 409 with changed when the setting moved
+ * since. Anything left out is kept, so the sheet saves the lists without sending
+ * the switch, and the lists sent must name clients in client_tags. Admin only: in
+ * apply mode the job switches off every URL but the client's own on each
+ * client's scraper card. Turning Apply on is refused while the worker can't run
+ * it safely (applyRefusal): not deployed, missing a setting, or building URLs
+ * on another site's address. One audit line naming each change.
+ */
+async function cardSettings(body: Record<string, unknown>, auth: { user: { id: string }; role: UserRole }) {
+  if (!hasPermission(auth.role, "admin")) {
+    return NextResponse.json({ error: "Only an admin can change the scraper cards job." }, { status: 403 });
+  }
+  try {
+    const out = await withTx(
+      async (c) => {
+        const { rows: [ready] } = await c.query<{ ok: boolean }>(`SELECT to_regclass('public.enrich_scraper_card_runs') IS NOT NULL AS ok`);
+        if (!ready?.ok) return { status: 409, error: "The scraper cards job needs migration 143 first. Nothing was changed." } as const;
+        const { rows: [stored] } = await c.query<{ value: unknown; version: string }>(
+          `SELECT value, updated_at::text AS version FROM enrich_settings WHERE key = 'scraper_cards' FOR UPDATE`
+        );
+        if (typeof body.version !== "string") return { status: 400, error: "version is required" } as const;
+        // A sheet loaded before someone else's change must not save over it (it could widen Apply to every client).
+        if (body.version !== (stored?.version ?? "")) {
+          return { status: 409, error: "The scraper cards settings changed since this sheet loaded them, so nothing was saved. It now shows them as they are.", changed: true } as const;
+        }
+        const { value, errors } = cleanScraperCards(body.cards, stored?.value);
+        if (!value) return { status: 400, error: errors.join(" ") } as const;
+        // The client lists sent must name clients in the client list: a typo would otherwise hold or pilot nobody.
+        const sentCards = (body.cards ?? {}) as Record<string, unknown>;
+        const sent = [...(sentCards.tags === undefined ? [] : value.tags), ...(sentCards.hold_tags === undefined ? [] : value.hold_tags)];
+        if (sent.length) {
+          const { rows: known } = await c.query<{ tag: string }>(`SELECT tag FROM client_tags WHERE tag = ANY($1::text[])`, [sent]);
+          const have = new Set(known.map((k) => k.tag));
+          const unknown = [...new Set(sent.filter((t) => !have.has(t)))];
+          if (unknown.length) return { status: 400, error: `Not in the client list: ${unknown.join(", ")}. Nothing was changed.` } as const;
+        }
+        const before = scraperCardsFrom(stored?.value);
+        // Turning Apply on needs a worker that can run it safely. A save while Apply is already on (the lists, a
+        // client put on Held to undo it) goes through whatever the worker's state.
+        if (value.enabled && value.mode === "apply" && !(before.enabled && before.mode === "apply")) {
+          const refusal = applyRefusal(cardsWorker(await workerState(c)));
+          if (refusal) return { status: 409, error: `${refusal} Nothing was changed.` } as const;
+        }
+        await c.query(
+          `INSERT INTO enrich_settings (key, value, updated_by) VALUES ('scraper_cards', $1, $2)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+          [JSON.stringify(value), auth.user.id]
+        );
+        return { status: 200, value, before } as const;
+      },
+      { timeoutMs: 10_000 }
+    );
+    if ("error" in out) return NextResponse.json({ error: out.error, ...("changed" in out ? { changed: true } : {}) }, { status: out.status });
+    const list = (tags: string[]) => (tags.length ? tags.join(", ") : "none");
+    const changes = [
+      cardsWord(out.before) !== cardsWord(out.value) || out.before.every_minutes !== out.value.every_minutes
+        ? `switched from ${cardsWord(out.before)} to ${cardsWord(out.value)}, every ${out.value.every_minutes} minutes`
+        : null,
+      JSON.stringify(out.before.tags) !== JSON.stringify(out.value.tags) ? `only these clients: ${list(out.value.tags)}` : null,
+      JSON.stringify(out.before.hold_tags) !== JSON.stringify(out.value.hold_tags) ? `held clients: ${list(out.value.hold_tags)}` : null,
+    ].filter(Boolean);
+    if (changes.length) {
+      await logAudit({ action: "scraper_cards", performedBy: auth.user.id, details: `Scraper cards ${changes.join("; ")}` });
+    }
+    return NextResponse.json({ cards: out.value }, { headers: { "Cache-Control": "no-store" } });
+  } catch (err) {
+    console.error("enrich/inbound card_settings:", err instanceof Error ? err.message : "");
+    return NextResponse.json({ error: "Could not change the scraper cards job" }, { status: 500 });
+  }
+}
+
 async function liveUrl(c: PoolClient, tag: string) {
   const { rows } = await c.query<{ id: string; token: string; accepted_names: string[] }>(
     `SELECT id, token, accepted_names FROM enrich_inbound_urls WHERE ${LIVE} FOR UPDATE`,
@@ -197,7 +414,7 @@ async function liveUrl(c: PoolClient, tag: string) {
   return rows[0] ?? null;
 }
 
-async function act(c: PoolClient, action: Action, tag: string, rawName: unknown, actor: string): Promise<Done> {
+async function act(c: PoolClient, action: Exclude<Action, "card_settings">, tag: string, rawName: unknown, actor: string): Promise<Done> {
   switch (action) {
     case "create": {
       const { rows: [client] } = await c.query(`SELECT tag FROM client_tags WHERE tag = $1`, [tag]);
@@ -283,6 +500,7 @@ export async function POST(req: NextRequest) {
   }
   const action = (ACTIONS as readonly unknown[]).includes(body?.action) ? (body.action as Action) : null;
   if (!action) return NextResponse.json({ error: `action must be one of ${ACTIONS.join(", ")}` }, { status: 400 });
+  if (action === "card_settings") return cardSettings(body, auth);
   const tag = cleanTag(body.tag);
   if (!TAG_RE.test(tag)) return NextResponse.json({ error: "tag is not a client tag" }, { status: 400 });
   if ((action === "create" || action === "rotate" || action === "reveal") && !siteOrigin()) {

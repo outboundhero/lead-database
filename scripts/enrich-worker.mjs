@@ -190,6 +190,7 @@ import { SHARING_CAPABILITY, sharePushConfig } from "./lib/overlap-topup.mjs";
 import { newShareMemory, SHARE_EVERY_MS, shareRefusals, shareRound } from "./lib/share/step.mjs";
 import { SHARE_UNREADY } from "./lib/share/db.mjs";
 import { QUESTION_JOBS_CAPABILITY, questionStep } from "./lib/questions/jobs.mjs";
+import { cardsConfig, runScraperCards, safeText, SCRAPER_CARDS_CAPABILITY } from "./lib/enrich/scraper-cards.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
 
 const env = process.env;
@@ -639,6 +640,10 @@ async function heartbeat({ starting = false, stopping = false } = {}) {
     sharing: { push_auto: Boolean(sharePush), refusals: shareRefusals(shareMemory) },
     // Question jobs (139): the step's counters, the job it last looked at and why that job waits, if it does.
     questions: { ...questionState },
+    // Scraper cards (143): the settings this worker lacks for them (names only, never values), the site origin it
+    // builds URLs from (not a secret: the Clay tab checks it against the web's), and its last run or why it did
+    // nothing at its last look.
+    scraper_cards: { missing: cardsConfig(env).missing, origin: cardsConfig(env).origin, ...cardsState },
     host: os.hostname(),
     pid: process.pid,
     stopped: stopping,
@@ -910,6 +915,68 @@ async function shareStep() {
   }
 }
 
+// ── Scraper cards (migration 143) ───────────────────────────────────────────
+// A look every 60 s, not awaited, with a busy flag (scripts/lib/enrich/scraper-cards.mjs).
+// While enrich_settings.scraper_cards is on and a run is due (every_minutes, or
+// at once after a switch of mode), each client's GMaps scraper card is kept on
+// its inbound URL only; dry_run plans it and changes nothing. Its statements run
+// on a pool of their own. Without the site address and the scraper app's
+// database address and key it does nothing, and the heartbeat names what is
+// missing, never a value.
+
+CAPABILITIES.push(SCRAPER_CARDS_CAPABILITY);
+const CARDS_LOOK_MS = 60_000;
+const cardsPool = new pg.Pool({
+  connectionString: env.DATABASE_URL,
+  max: 2,
+  keepAlive: true,
+  connectionTimeoutMillis: 30_000,
+  idleTimeoutMillis: 30_000,
+  query_timeout: 70_000,
+});
+cardsPool.on("error", (e) => log(`scraper cards pool idle-client error: ${e.message}`)); // never crash the loop
+/** For the heartbeat: the last run's counts, or why the last look did nothing (idle: off, config, not_due). */
+const cardsState = { last_run: null, last_look: null };
+let cardsBusy = false;
+let cardsInFlight = Promise.resolve();
+let cardsUnreadyLogged = false;
+let cardsConfigLogged = false;
+
+async function cardsStep() {
+  if (cardsBusy) return;
+  cardsBusy = true;
+  try {
+    // Read fresh, not from the 30-second cache: a change of the switch or its client lists counts at once.
+    const settings = await readSettings(pool, { maxAgeMs: 0 });
+    const r = await runScraperCards(cardsPool, { settings, env, log, shouldStop: () => shuttingDown });
+    cardsUnreadyLogged = false;
+    if ("idle" in r && r.idle) {
+      cardsState.last_look = r.idle;
+      if (r.idle === "config" && !cardsConfigLogged) {
+        log(`scraper cards: switched on, but ${(r.missing ?? []).join(", ")} not set on this worker, so nothing is done`);
+        cardsConfigLogged = true;
+      }
+      return;
+    }
+    cardsConfigLogged = false;
+    cardsState.last_look = "ran";
+    cardsState.last_run = { at: new Date().toISOString(), ...r };
+    const would = r.mode === "apply" ? "" : "would be ";
+    log(`scraper cards (${r.mode === "apply" ? "apply" : "dry run"}): ${r.urls_made} URL(s) ${would}made, ${r.cards_changed} card(s) ${would}changed ` +
+      `(${r.urls_added} URL(s) ${would}added, ${r.urls_switched_off} ${would}switched off), ${r.cards_ok} already right, ${r.no_card} with no card, ` +
+      `${r.cards_held} held, ${r.skipped} skipped${r.errors ? `, ${r.errors} error(s)` : ""}${r.note ? `; ${r.note}` : ""}`);
+  } catch (e) {
+    if (e?.code === "42P01") {
+      if (!cardsUnreadyLogged) log("scraper cards are idle: migration 143 is not applied");
+      cardsUnreadyLogged = true;
+      return;
+    }
+    log(`scraper cards: ${safeText(e?.message ?? e)}`);
+  } finally {
+    cardsBusy = false;
+  }
+}
+
 // ── Question variables (migration 139) ──────────────────────────────────────
 // One step a loop, not awaited, with a busy flag (scripts/lib/questions/jobs.mjs).
 // Its statements run on a pool of their own, so a long gather page or a slice's
@@ -1129,6 +1196,7 @@ async function main() {
   let lastFound = 0;
   let lastShare = 0;
   let lastQuestion = 0;
+  let lastCards = 0;
   while (!shuttingDown) {
     try {
       if (!questionBusy && Date.now() - lastQuestion > (questionState.idle ? QUESTION_IDLE_MS : 0)) {
@@ -1157,6 +1225,11 @@ async function main() {
       if (Date.now() - lastWaitingSweep > SWEEP_WAITING_MS) {
         lastWaitingSweep = Date.now();
         sweepWaitingTemplateRows();
+      }
+      if (Date.now() - lastCards > CARDS_LOOK_MS) {
+        lastCards = Date.now();
+        // A run still busy keeps its own promise, so a stopping worker waits for it.
+        if (!cardsBusy) cardsInFlight = cardsStep();
       }
       // The 60-second block and the heartbeat, beside the rows (not awaited): each starts when its time has come.
       if (!housekeepingBusy) housekeepingInFlight = housekeeping();
@@ -1198,6 +1271,9 @@ async function main() {
   // And the question step in flight: told to stop, it ends after the lead (or gather page) it is on.
   await questionInFlight;
   await questionPool.end().catch(() => {});
+  // And the scraper cards run in flight: told to stop, it ends after the client it is on.
+  await cardsInFlight;
+  await cardsPool.end().catch(() => {});
   // The 60-second block and the heartbeat in flight end first, so the stopping heartbeat is the last one written,
   // then their pool closes.
   await housekeepingInFlight;

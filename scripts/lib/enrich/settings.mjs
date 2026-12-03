@@ -81,6 +81,8 @@ export const POOL_NAME = /^[a-z][a-z0-9_]{0,31}$/;
 export const SHARE_MODES = Object.freeze(["preview", "apply"]);
 /** weekly_topup.pull_mode: off makes no pull; prepare writes pulls a manager starts; auto starts them within the budget. */
 export const TOPUP_PULL_MODES = Object.freeze(["off", "prepare", "auto"]);
+/** scraper_cards.mode (143): dry_run plans and changes nothing; apply makes the URLs and changes the scraper cards. */
+export const SCRAPER_CARD_MODES = Object.freeze(["dry_run", "apply"]);
 /**
  * The shape a never-contact inboxes pattern must have to be used: letters,
  * digits, @ _ . - and the escape \. only, alternatives joined by | and none
@@ -256,6 +258,14 @@ export const SETTINGS_DEFAULTS = frozen({
     rows_per_day: 5000,
     chunk_rows: 500,
   },
+  /**
+   * The scraper cards job (143): off, dry run, every 15 minutes. On, the worker
+   * keeps each client's GMaps scraper card on its inbound URL only
+   * (scripts/lib/enrich/scraper-cards.mjs). tags: when not empty, only these
+   * clients are looked at (a pilot). hold_tags: clients put back as the job
+   * found them and then left alone.
+   */
+  scraper_cards: { enabled: false, mode: "dry_run", every_minutes: 15, tags: [], hold_tags: [] },
 });
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -556,6 +566,56 @@ export function cleanNeverContactInboxes(input, stored) {
 }
 
 /**
+ * @typedef {{ enabled: boolean, mode: "dry_run" | "apply", every_minutes: number, tags: string[], hold_tags: string[] }} ScraperCards
+ */
+
+/**
+ * The scraper cards switch as the Clay tab's Inbound URLs sheet sends it
+ * ({ enabled?, mode?, every_minutes?, tags?, hold_tags? }), checked. Anything
+ * left out keeps its stored value, so saving the client lists alone never
+ * changes the switch.
+ *
+ * @param {unknown} input
+ * @param {unknown} stored  the scraper_cards value as stored
+ * @returns {{ value: ScraperCards | null, errors: string[] }}
+ */
+export function cleanScraperCards(input, stored) {
+  if (!isObject(input)) return { value: null, errors: ["Scraper cards: must be the switch, its mode or its client lists."] };
+  const v = /** @type {Record<string, unknown>} */ (input);
+  const before = scraperCardsFrom(stored);
+  const errors = [];
+  const c = checks(errors);
+  const enabled = v.enabled === undefined ? before.enabled : c.flag(v.enabled, "Scraper cards");
+  const mode = v.mode === undefined ? before.mode : SCRAPER_CARD_MODES.includes(/** @type {string} */ (v.mode)) ? /** @type {"dry_run" | "apply"} */ (v.mode) : null;
+  if (!mode) errors.push(`Scraper cards: the mode must be ${SCRAPER_CARD_MODES.join(" or ")}.`);
+  const every_minutes = v.every_minutes === undefined ? before.every_minutes : c.num(v.every_minutes, 5, 1440, "Scraper cards: minutes between runs");
+  const tags = v.tags === undefined ? before.tags : c.tags(v.tags, "Scraper cards' clients");
+  const hold_tags = v.hold_tags === undefined ? before.hold_tags : c.tags(v.hold_tags, "Scraper cards' held clients");
+  return errors.length
+    ? { value: null, errors }
+    : { value: { enabled, mode: /** @type {"dry_run" | "apply"} */ (mode), every_minutes, tags, hold_tags }, errors };
+}
+
+/**
+ * The scraper cards setting as stored, laid over the defaults: a mode it does
+ * not know reads as dry_run, so a typo can never apply.
+ *
+ * @param {unknown} v
+ * @returns {ScraperCards}
+ */
+export function scraperCardsFrom(v) {
+  const s = objectOr(v);
+  const d = SETTINGS_DEFAULTS.scraper_cards;
+  return {
+    enabled: bool(s.enabled, d.enabled),
+    mode: s.mode === "apply" ? "apply" : "dry_run",
+    every_minutes: whole(s.every_minutes, 5, 1440, d.every_minutes),
+    tags: tagsOf(s.tags),
+    hold_tags: tagsOf(s.hold_tags),
+  };
+}
+
+/**
  * The starter list of excluded keywords (enrich_settings.linkedin_starter_keywords)
  * as the LinkedIn seed wrote it: the items trimmed, once each (case aside), at
  * most 120 characters each and 2,000 in all; anything malformed reads as not
@@ -742,6 +802,7 @@ function tracksOf(v) {
  *   overlap_sharing: OverlapSharing,
  *   weekly_topup: WeeklyTopup,
  *   never_contact_inboxes: NeverContactInboxes,
+ *   scraper_cards: { enabled: boolean, mode: "dry_run" | "apply", every_minutes: number, tags: string[], hold_tags: string[] },
  *   flagOn: (name: string, tag: string, ctx?: FlagContext) => boolean,
  * }} PipelineSettings
  * @typedef {{ enabled: boolean, tags: string[], mode: "preview" | "apply", pools: Record<string, string[]>,
@@ -937,6 +998,7 @@ export function settingsFrom(rows) {
     overlap_sharing,
     weekly_topup,
     never_contact_inboxes,
+    scraper_cards: scraperCardsFrom(byKey.get("scraper_cards")),
     /** @type {(name: string, tag: string, ctx?: FlagContext) => boolean} */
     flagOn: (name, tag, ctx) => flagOn(settings, name, tag, ctx),
   };

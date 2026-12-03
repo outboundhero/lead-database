@@ -4059,7 +4059,8 @@ scraper: a URL is pasted on the client's card there like a Clay URL.
   `intakeKeyStatus()` stays: it is the `AIARK_AUTO_ADD_KEY` check of `POST
   /api/aiark/add/auto` and `POST /api/companies/promote/auto`. A hand-seeded Companies
   table takes CSV imports only.
-- **Per client, by hand:** create the URL on the Clay tab; add it on the client's card
+- **Per client, by hand** (the scraper cards job does this for every client that has a
+  card: see "Scraper cards (migration 143)"): create the URL on the Clay tab; add it on the client's card
   in the scraper app and click Test; check the Test shows on this client's row; then
   delete the client's Clay URLs from the card at once (while both are there, the
   scraper app splits the client's chunks between them, it never copies). Places then
@@ -4094,6 +4095,131 @@ scraper: a URL is pasted on the client's card there like a Clay URL.
   refuses to run while any row is held or any client is on the switch's list.
   `test-companies.mjs` lost its E1 (the shared-key intake), so it counts 167; the seven
   suites of phases 2 to 4 must still pass.
+
+### Scraper cards (migration 143)
+
+The enrichment worker puts each client's inbound URL on its card in the GMaps Scraper
+app and switches the card's other URLs off, so no one pastes URLs by hand and a new
+client is covered on its own. Asked for on 2026-12-04: every client gets its URL, the
+existing URLs on the scraper cards come off, the database URL goes on. Ships OFF
+(`enrich_settings.scraper_cards` `{ enabled: false, mode: "dry_run", every_minutes: 15,
+tags: [], hold_tags: [] }`).
+
+- **How it reaches the scraper app:** the scraper app keeps a card's URLs in its own
+  database (`clay_webhooks`: `client_id`, `url`, `label`, `status` active | full |
+  disabled, `last_error`, `priority`, unique per card and URL) and sends a client's
+  places to its active URLs in turn, lowest priority number first (gmaps-UI
+  `src/lib/clay-pool.ts`). Its add route needs a signed-in user and its screens can't
+  switch a disabled URL back on (only a full one), so the job uses that database's
+  REST API (PostgREST) with its service key. Only the worker holds it:
+  `GMAPS_SUPABASE_URL` (https) and `GMAPS_SUPABASE_SERVICE_KEY`, plus
+  `NEXT_PUBLIC_SITE_URL` (public https: no http, localhost, private address or .local
+  name) to build the full URL. Nothing in the scraper app's code changes.
+- **Which clients** (`scripts/lib/enrich/scraper-cards.mjs` `runScraperCards()`), in
+  `client_tags` order, only those on `tags` when that list is set (a pilot), plus held
+  ones: a held client is put back first, whatever its status (below). Then churned ones
+  are left alone (`isChurned()`: a status holding "churn", as the rest of the app reads
+  it, so "Confirmed Churn" too), and so are clients with no status at all (`leftAlone()`:
+  the sheet sync leaves a tag joined with "&" without one, so whether it is live can't be
+  told; its line says so). A client whose newest URL was revoked on the Clay tab
+  (revoked, no `replaced_by`) is left alone until someone creates a new one. A client
+  with no card gets nothing, not even a URL (the card is the scraper client whose slug
+  is the tag in lower case; a tag the two apps split differently shows "No card" and is
+  done by hand).
+- **A run:** reads the scraper app's clients and every card URL first (a run that can't
+  read them changes nothing anywhere). Before each client it reads the setting again
+  from the database (the worker reads it with no cache for this job), so Off, a change
+  of mode or a change of either client list stops the run before the next client; a
+  save of the setting (its `updated_at` trigger) also makes the next run due at once.
+  For each client: makes its URL when it has none, with its three pipeline tables,
+  under the Create button's per-client lock (one audit line, "Inbound URL created for
+  X by the scraper cards job"); reads the card again and plans from that read; sends
+  the intake's Test to the URL (`probeUrl()`, source `JOB_TEST_SOURCE`, so the intake
+  answers it as any Test but notes nothing and the Clay tab's "Last Test" stays the
+  scraper app's: a 200 from this database's intake naming the client, no redirect
+  followed), and changes nothing on the card when it fails; records the plan as
+  `applying`; adds the URL to the card (label "Lead database", priority 100) or
+  switches it back on, and only once that went through switches every other URL on
+  the card off: status `disabled` with `OFF_NOTE` ("Switched off by the lead database
+  (scraper cards job)") in its `last_error`, never deleted, each one written to the
+  client's undo list (`switched_off`) as soon as it is off. A URL this database made
+  for the client before (rotated or revoked), or for another client, is switched off
+  too. A card a run left `applying` (cut off half way) or `error` (a change failed part
+  way) has its plan's switched-off URLs that are off now added to the undo list at the
+  next look, in either mode (that touches no card), before anything rewrites the record. One audit line per changed card ("Scraper
+  card for X: database URL added, 2 other URLs switched off"). Clients the scraper app
+  has and `client_tags` does not are counted in the run's note and left alone.
+- **Held clients** (`hold_tags`), the undo (`planRestore()`): each URL in the client's
+  undo list that is not this database's (Clay's and the like), still on the card, still
+  off and not marked dead by the scraper app ("Clay 404" or "Clay 410") is switched
+  back on to its status before (active or full), once per row (a row in the list twice,
+  because the scraper app marked it full in between, comes back as its latest entry
+  says). Its note is not required: the scraper app clears `last_error` when a forward
+  that was already on its way goes through. Then this database's URL is switched off
+  with `HELD_NOTE`, but only when the card will have another active URL that is not this
+  database's (another client's URL of ours is refused by name, an old one answers 404);
+  otherwise it stays on, so the card is never left with nothing to send to (a card moved
+  by hand has nothing to put back). The put-back happens on
+  Apply only (a dry run lists it). Taking a client off the list hands it back to the
+  job, which puts its card back on the database URL at the next apply.
+- **Dry run** plans all of it and changes nothing: no URL made, no Test sent, no card
+  touched. The plan is kept per client.
+- **When:** the worker looks once a minute (`CARDS_LOOK_MS`); a run starts when none of
+  the same mode started in the last `every_minutes` (5 to 1440) and none of any mode
+  is still going (a run left going over 10 minutes no longer counts), checked under
+  a transaction lock. A switch of mode therefore runs at the next look. A stopping
+  worker ends the run after the client it is on.
+- **Records** (server-only: RLS on, no policy, the run counter's sequence revoked too):
+  `enrich_scraper_cards` (one row per client: `state` ok | would_change | applying |
+  changed | held | no_card | no_url | skipped | error, a `note` saying why, the last
+  `plan` or what was done, `switched_off` with each row's id, kind, label and status
+  before (what a hold puts back), `checked_at`, `changed_at`, `last_error`) and
+  `enrich_scraper_card_runs` (one row per run with its counts and a note). Plans,
+  records, errors and logs never hold an address (a Clay webhook URL is a secret) or
+  the key: labels and errors go through `safeText()`, the REST client takes the key
+  out. Card URLs are read in pages until an empty page.
+- **The Clay tab:** the Inbound URLs sheet shows "Scraper cards" with Off, Dry run and
+  Apply (admin only), "Only these clients" and "Held clients", the address the worker
+  builds URLs on, the newest run in words, and a warning while the worker lacks the
+  capability (`scraper_cards` in its heartbeat), a setting (the heartbeat's
+  `scraper_cards.missing` names them, never a value), or builds URLs on another address
+  than this site's (the heartbeat's `scraper_cards.origin`). The lists are saved on
+  their own ("Save the lists" sends only them, so a sheet loaded under Apply can't turn
+  Apply back on), and the switch waits while they have unsaved edits (a typed list is
+  never dropped by a change of mode). Apply asks first and names exactly the clients it
+  changes ("these clients only: ..." or "EVERY client ..."); saving a different pilot
+  list while Apply is on asks too. Each client's row shows its card (right, the dry
+  run's plan, being changed, what was changed and when, held, left alone and why, no
+  card yet, or the error), when it was checked, the URLs a hold would put back, and
+  whether it is off the pilot list. Routes: `GET /api/enrich/inbound` carries `cards`
+  (null before 143) and each client's `card`; `POST /api/enrich/inbound { action:
+  "card_settings", cards: { enabled?, mode?, every_minutes?, tags?, hold_tags? } }`
+  (admin; `version` is required: the setting's `updated_at` as the sheet loaded it,
+  `CardsSummary.version`, and a save is refused with 409 `changed` when the setting
+  moved since, so a stale sheet can't widen Apply or undo someone's Off; anything left
+  out is kept; the lists sent must name clients in `client_tags`; `cleanScraperCards()`;
+  turning Apply on is refused with 409 while the worker isn't deployed with the job,
+  lacks a setting, or builds on another address, while a save with Apply already on
+  goes through; one audit line naming each change).
+- ⚠ **Apply moves every client's places off Clay.** Once a card holds only its database
+  URL, its Google Maps places come only to the lead database, held until the client is
+  on the Company pulls switch. Check the dry run first, and start with one or two
+  clients on "Only these clients".
+- **Tests:** stop the worker, then `node --env-file=.env.local
+  scripts/test-scraper-cards.mjs` (local database only, 143 applied; made-up `SCTEST_*`
+  clients, one with the made-up Clay originals as its own variant; a stand-in scraper
+  app in memory and a stand-in Test; everything removed at the end and the setting put
+  back). It covers the plans and the put-back (notes cleared by the scraper app, dead
+  URLs, a card left with nothing on), the setting and partial saves, the churn and
+  no-status rules, the REST client (paging, headers, errors without the key or an
+  address), the Test, dry run and apply runs, a failed Test (nothing changed), the plan
+  kept before the first change, a switch-off failing part way (the undo list already
+  holds the first), a card left `applying` recovered, a rotated URL, held clients put
+  back (a churned one too) and handed back, a pilot list, switching off or changing
+  the lists mid-run, a save making a run due, an unreadable scraper app, the timing,
+  access to the tables, the route (admin only, Apply refusals, lists alone, audit
+  lines) and the intake answering the job's Test without noting it. No network: `fetch`
+  refuses every address.
 
 ### Upload no-email rows (migration 130)
 

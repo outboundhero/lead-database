@@ -17,6 +17,7 @@ import {
 import { checkName, INTAKE_ANSWERS, isPassingDbError, isToken, normName, REFUSED_NOTES } from "@/lib/enrich/inbound";
 import { insertRows } from "@/lib/enrich/insert-rows";
 import { locationFilterEcho } from "../../../../../../scripts/lib/enrich/maps-place.mjs";
+import { JOB_TEST_SOURCE } from "../../../../../../scripts/lib/enrich/scraper-cards.mjs";
 
 // POST /api/enrich/intake/<token>: Google Maps places from the GMaps Scraper
 // app, one chunk at a time, for the client whose inbound URL this is
@@ -118,10 +119,14 @@ async function receive(c: PoolClient, token: string, raw: string): Promise<Answe
   const tag = url.client_tag;
   const accepted = url.accepted_names ?? [];
 
-  // The scraper app's Test: notes when and with what name (it sends none today), makes nothing.
+  // The scraper app's Test: notes when and with what name (it sends none today), makes nothing. The scraper cards
+  // job's own Test (migration 143, source JOB_TEST_SOURCE) gets the same answer and notes nothing, so the Clay
+  // tab's "Last Test" stays the scraper app's.
   if (isTestCall(body)) {
     const sent = (body as Record<string, unknown>).client;
-    await c.query(`UPDATE enrich_inbound_urls SET last_test_at = now(), last_test_name = $2 WHERE id = $1`, [url.id, normName(sent) || null]);
+    if ((body as Record<string, unknown>).source !== JOB_TEST_SOURCE) {
+      await c.query(`UPDATE enrich_inbound_urls SET last_test_at = now(), last_test_name = $2 WHERE id = $1`, [url.id, normName(sent) || null]);
+    }
     const { rows: [s] } = await c.query<{ on: boolean }>(`SELECT public.fn_enrich_company_switch_on($1) AS on`, [tag]);
     const answer: Record<string, unknown> = { ok: true, test: true, client_tag: tag, table: MAPS_TABLE_NAME, switched_on: s?.on === true };
     if (sent !== undefined) {

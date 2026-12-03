@@ -9,7 +9,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
-import type { InboundClient, InboundList } from "@/app/api/enrich/inbound/route";
+import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
+import type { CardsSummary, InboundClient, InboundList } from "@/app/api/enrich/inbound/route";
 import type { MapsDelivery } from "@/app/api/enrich/table/route";
 
 // The Clay tab's Inbound URLs (migration 129): each client's own address for
@@ -84,7 +85,213 @@ async function copyText(text: string, what: string) {
 }
 
 const HOW_IT_WORKS =
-  "Put a client's URL on its card in the GMaps Scraper app, click Test there, then check here that the Test shows on this client's row. Then remove the client's Clay URLs from the card. Places arrive held and cost nothing until the client is switched on (Company pulls, in the Companies tab's settings).";
+  "Each client's URL goes on its card in the GMaps Scraper app, and its Clay URLs come off the card. Scraper cards below does that for every client; by hand: put the URL on the card, click Test there, check the Test shows on this client's row, then remove the Clay URLs. Places arrive held and cost nothing until the client is switched on (Company pulls, in the Companies tab's settings).";
+
+const cardsHow = (minutes: number) =>
+  `Every ${minutes} minutes, and at once after a change here, for every client that isn't churned, has a status and has a card in the GMaps Scraper app: a client with no URL gets one (with its tables), the URL must answer its Test, then it goes on the card and every other URL on the card is switched off. Nothing is deleted. Dry run lists the changes and makes none.`;
+
+/** The Apply confirm, naming exactly which clients it changes. */
+function applyConfirm(cards: CardsSummary): string {
+  const who = cards.tags.length
+    ? `the scraper cards of these clients only: ${cards.tags.join(", ")}`
+    : "the scraper card of EVERY client that isn't churned, has a status and has a card";
+  const held = cards.hold_tags.length ? ` Held clients (${cards.hold_tags.join(", ")}) are put back instead.` : "";
+  return `Apply on ${who}. On each card the client's lead database URL is added and every other URL is switched off, Clay webhooks included (nothing is deleted). Clients without a URL get one, with their tables. Their Google Maps places then come only to the lead database, held until each client is switched on.${held} To undo a client later, put it on Held. Go ahead?`;
+}
+
+type CardsInput = { enabled?: boolean; mode?: "dry_run" | "apply"; tags?: string[]; hold_tags?: string[] };
+
+/** A refused save; changed: the setting moved since the sheet loaded it (the sheet loads it again). */
+class CardsError extends Error {
+  constructor(message: string, readonly changed: boolean) {
+    super(message);
+  }
+}
+
+/** Changes the scraper cards job's switch, or its client lists alone (admin only), as of the version the sheet loaded. */
+async function cardsAction(cards: CardsInput, version: string) {
+  const res = await fetch("/api/enrich/inbound", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action: "card_settings", cards, version }),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new CardsError(typeof j.error === "string" ? j.error : "Could not change the scraper cards job", j.changed === true);
+}
+
+/** Tags typed into a box: split on commas, spaces or new lines, upper case, once each. */
+const tagsIn = (text: string) => [...new Set(text.split(/[\s,]+/).map((t) => t.trim().toUpperCase()).filter(Boolean))];
+const sameTags = (a: string[], b: string[]) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+
+/** The newest run in words. */
+function runText(r: NonNullable<CardsSummary["last_run"]>): string {
+  const dry = r.mode !== "apply";
+  const would = dry ? "would " : "";
+  const n = (v: number, one: string, many = `${one}s`) => `${fmt(v)} ${v === 1 ? one : many}`;
+  const parts = [
+    `${dry ? "would make" : "made"} ${n(r.urls_made, "URL")}`,
+    `${dry ? "would change" : "changed"} ${n(r.cards_changed, "card")} (${would}add ${n(r.urls_added, "URL")}, ${would}switch off ${fmt(r.urls_switched_off)})`,
+    `${n(r.cards_ok, "card")} already right`,
+    r.cards_held ? `${n(r.cards_held, "held client")}` : null,
+    `${n(r.no_card, "client")} with no card in the scraper app`,
+    r.skipped ? `${n(r.skipped, "client")} left alone (churned, no status, or its URL revoked)` : null,
+    r.errors ? n(r.errors, "error") : null,
+  ].filter(Boolean);
+  const head = `Last ${dry ? "dry run" : "run"} ${when(r.started_at)}${r.finished_at ? "" : " (still going)"}`;
+  return `${head}: ${parts.join(" · ")}${r.note ? `. ${r.note}` : ""}.`;
+}
+
+/** The scraper cards job (migration 143): its switch, its client lists, the worker's side and the newest run. */
+function ScraperCardsPanel({ cards, onChanged }: { cards: CardsSummary | null; onChanged: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [pilot, setPilot] = useState<string | null>(null);
+  const [hold, setHold] = useState<string | null>(null);
+  if (!cards) return <Note tone="info">Scraper cards: migration 143 is not applied yet.</Note>;
+  const value = !cards.enabled ? "off" : cards.mode;
+  const pilotText = pilot ?? cards.tags.join(", ");
+  const holdText = hold ?? cards.hold_tags.join(", ");
+  // Edits not saved yet: the switch waits for them, so a typed list is never dropped by a change of mode.
+  const listsChanged = (pilot !== null && !sameTags(tagsIn(pilot), cards.tags)) || (hold !== null && !sameTags(tagsIn(hold), cards.hold_tags));
+  const applyOn = cards.enabled && cards.mode === "apply";
+  const send = async (input: CardsInput, done: string) => {
+    setBusy(true);
+    try {
+      await cardsAction(input, cards.version);
+      toast.success(done);
+      setPilot(null);
+      setHold(null);
+      onChanged();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not change the scraper cards job");
+      if (e instanceof CardsError && e.changed) onChanged(); // show the setting as it is now; the typed lists stay
+    } finally {
+      setBusy(false);
+    }
+  };
+  const set = async (v: "off" | "dry_run" | "apply") => {
+    if (v === value || busy || listsChanged) return;
+    if (v === "apply" && !window.confirm(applyConfirm(cards))) return;
+    await send(
+      v === "off" ? { enabled: false } : { enabled: true, mode: v },
+      v === "off"
+        ? "Scraper cards switched off. A run already going stops before its next client."
+        : v === "apply"
+          ? "Scraper cards: apply is on. The worker runs it within a minute."
+          : "Scraper cards: dry run is on. The worker runs it within a minute."
+    );
+  };
+  const saveLists = async () => {
+    const tags = tagsIn(pilotText);
+    const hold_tags = tagsIn(holdText);
+    if (applyOn && !sameTags(tags, cards.tags)) {
+      const who = tags.length ? `these clients only: ${tags.join(", ")}` : "EVERY client that isn't churned, has a status and has a card";
+      if (!window.confirm(`Apply is on, so this changes which scraper cards it changes, from the next look: ${who}. Go ahead?`)) return;
+    }
+    await send({ tags, hold_tags }, applyOn ? "Saved. Apply uses the new lists from its next look, within a minute." : "Scraper cards' client lists saved");
+  };
+  const w = cards.worker;
+  const workerNote = !w
+    ? "No enrichment worker has run yet, so nothing is done."
+    : !w.capable
+      ? "The worker running now predates the scraper cards job, so nothing is done until the new worker is deployed."
+      : w.missing.length
+        ? `The worker lacks ${w.missing.join(", ")}, so nothing is done. Add ${w.missing.length === 1 ? "it" : "them"} to the enrich-worker's variables on Railway.`
+        : !w.origin_matches
+          ? `The worker builds URLs on ${w.origin ?? "no address"}, not on this site's address, so Apply can't be switched on. Set NEXT_PUBLIC_SITE_URL on the enrich-worker to this site's address.`
+          : null;
+  return (
+    <div className="space-y-2 rounded-xl border border-border/70 p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-[13px] font-semibold">Scraper cards</span>
+        <span className={cn(listsChanged && "pointer-events-none opacity-50")} title={listsChanged ? "Save or undo the client lists first" : undefined}>
+          <IosSegmentedControl
+            size="sm"
+            value={value}
+            onChange={(v) => void set(v)}
+            options={[
+              { value: "off", label: "Off" },
+              { value: "dry_run", label: "Dry run" },
+              { value: "apply", label: "Apply" },
+            ]}
+          />
+        </span>
+        {busy && <Loader2 className="size-3.5 animate-spin text-muted-foreground" />}
+        {listsChanged && <span className="text-[12px] text-[var(--warning)]">Save or undo the client lists before switching.</span>}
+      </div>
+      <p className="text-[12px] leading-relaxed text-muted-foreground">{cardsHow(cards.every_minutes)}</p>
+      {(cards.enabled || cards.mode === "apply") && workerNote && <Note tone="warning">{workerNote}</Note>}
+      {w?.origin && w.origin_matches && <p className="text-[12px] text-muted-foreground">URLs are built on {w.origin}.</p>}
+      <div className="grid gap-2 sm:grid-cols-2">
+        <label className="space-y-1 text-[12px]">
+          <span className="font-medium">Only these clients</span>
+          <Input value={pilotText} onChange={(e) => setPilot(e.target.value)} placeholder="All clients" className="h-8 text-[12.5px]" />
+          <span className="block text-muted-foreground">Blank: every client. A tag or two first is a good start.</span>
+        </label>
+        <label className="space-y-1 text-[12px]">
+          <span className="font-medium">Held clients</span>
+          <Input value={holdText} onChange={(e) => setHold(e.target.value)} placeholder="None" className="h-8 text-[12.5px]" />
+          <span className="block text-muted-foreground">
+            On Apply, their cards are put back as the job found them (the URLs it switched off back on, this database&apos;s URL off when something else is on), then left alone. Dry run only lists it.
+          </span>
+        </label>
+      </div>
+      {listsChanged && (
+        <div className="flex items-center gap-2">
+          <Button size="xs" variant="tinted" disabled={busy} onClick={() => void saveLists()}>
+            Save the lists
+          </Button>
+          <Button size="xs" variant="ghost" disabled={busy} onClick={() => { setPilot(null); setHold(null); }}>
+            Undo
+          </Button>
+        </div>
+      )}
+      {cards.last_run ? (
+        <p className="text-[12px] leading-relaxed">{runText(cards.last_run)}</p>
+      ) : (
+        cards.enabled && !workerNote && <p className="text-[12px] text-muted-foreground">Waiting for the worker&apos;s first run: it looks once a minute.</p>
+      )}
+    </div>
+  );
+}
+
+/** A client's scraper card as the job last saw it, in one line, with when it was checked. */
+function CardLine({ c, pilot, hold }: { c: InboundClient; pilot: string[]; hold: string[] }) {
+  const card = c.card;
+  if (!card) return null;
+  const outside = pilot.length > 0 && !pilot.includes(c.tag) && !hold.includes(c.tag);
+  const off = card.switched_off
+    ? ` · ${fmt(card.switched_off)} other URL${card.switched_off === 1 ? "" : "s"} switched off by the job (to undo, put ${c.tag} on Held and Apply)`
+    : "";
+  const text =
+    card.state === "ok"
+      ? "Scraper card: only this URL is on."
+      : card.state === "would_change"
+        ? `Scraper card, dry run: would ${card.plan}.`
+        : card.state === "applying"
+          ? `Scraper card being changed: ${card.plan}.`
+          : card.state === "changed"
+            ? `Scraper card changed ${when(card.changed_at) ?? ""}: ${card.plan}.`
+            : card.state === "held"
+              ? `${card.note ?? "Held."}${card.plan ? ` (${card.plan})` : ""}`
+              : card.state === "skipped"
+                ? card.note ?? "Left alone."
+                : card.state === "no_card"
+                  ? `No card for ${c.tag} in the scraper app yet.${card.note ? ` ${card.note}` : ""}`
+                  : card.state === "no_url"
+                    ? `Scraper card: ${card.last_error ?? "the URL could not be made."}`
+                    : `Scraper card: ${card.last_error ?? "the last change did not go through."}`;
+  const tone = card.state === "error" || card.state === "no_url" ? "text-destructive" : card.state === "ok" ? "text-[var(--success)]" : "text-muted-foreground";
+  return (
+    <p className={cn("text-[12px] leading-relaxed", tone)}>
+      {card.state === "ok" && <Check className="mr-1 inline size-3" />}
+      {text}
+      <span className="text-muted-foreground">
+        {off} · checked {when(card.checked_at) ?? ""}
+        {outside ? " · not on Only these clients, so the job is not looking at it now" : ""}
+      </span>
+    </p>
+  );
+}
 
 /** The worker's state, as a warning about held places, or null when all is well. */
 function workerWarning(worker: InboundList["worker"]): string | null {
@@ -184,6 +391,7 @@ function InboundUrlsBody({ onChanged }: { onChanged?: () => void }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 pb-4">
       <p className="text-[12.5px] leading-relaxed text-muted-foreground">{HOW_IT_WORKS}</p>
+      {list && <ScraperCardsPanel cards={list.cards ?? null} onChanged={load} />}
       {list && !list.site && (
         <Note tone="warning">The site address (NEXT_PUBLIC_SITE_URL) is not set, so no URL can be made or shown.</Note>
       )}
@@ -218,6 +426,8 @@ function InboundUrlsBody({ onChanged }: { onChanged?: () => void }) {
           <ClientCard
             key={c.tag}
             c={c}
+            pilot={list?.cards?.tags ?? []}
+            hold={list?.cards?.hold_tags ?? []}
             site={list?.site ?? false}
             url={shown[c.tag] ?? null}
             busy={busy?.startsWith(`${c.tag}:`) ? busy.slice(c.tag.length + 1) : null}
@@ -269,6 +479,8 @@ function SwitchState({ c }: { c: InboundClient }) {
 
 function ClientCard({
   c,
+  pilot,
+  hold,
   site,
   url,
   busy,
@@ -277,6 +489,9 @@ function ClientCard({
   onRun,
 }: {
   c: InboundClient;
+  /** The scraper cards job's "Only these clients" list, if any, and its held clients. */
+  pilot: string[];
+  hold: string[];
   site: boolean;
   url: string | null;
   busy: string | null;
@@ -350,7 +565,7 @@ function ClientCard({
               onClick={() => {
                 if (
                   window.confirm(
-                    `Revoke ${c.tag}'s inbound URL? It stops at once: the scraper app disables it, and the client's chunks wait there until a new URL is on its card.`
+                    `Revoke ${c.tag}'s inbound URL? It stops at once: the scraper app disables it, and the client's chunks wait there until a new URL is on its card. The scraper cards job leaves a revoked client alone until someone creates a new URL here.`
                   )
                 ) {
                   void onRun("revoke");
@@ -464,6 +679,8 @@ function ClientCard({
           </Button>
         </div>
       )}
+
+      <CardLine c={c} pilot={pilot} hold={hold} />
 
       <div className="flex flex-wrap items-center gap-2 text-[12px]">
         {!c.has_rules && (
