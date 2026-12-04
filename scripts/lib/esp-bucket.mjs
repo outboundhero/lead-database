@@ -10,17 +10,22 @@
 // Microsoft / Outlook, Mimecast, Proofpoint, Zoho — but match generously so
 // future enrichment values route correctly without a code change.
 
-const SEG_PATTERNS = [
+// Exported so the refill (scripts/lib/campaign-refill.mjs) builds its SQL
+// bucket test from the same lists.
+export const SEG_PATTERNS = Object.freeze([
   "mimecast", "proofpoint", "barracuda", "ironscales", "abnormal", "avanan",
   "sophos", "trend micro", "trendmicro", "cisco", "ironport", "messagelabs",
   "symantec", "broadcom", "fortinet", "fortimail", "trustwave", "mxlogic",
   "mx layer", "spamtitan", "mailguard", "perception point", "agari", "area 1",
   "greathorn", "zerospam", "libraesva", "hornetsecurity", "retarus", "vipre",
-];
+]);
+
+/** An ESP value that is Microsoft's; checked before the gateways. */
+export const OUTLOOK_RE = /microsoft|outlook|office\s*365|o365|exchange/;
 
 export function espBucket(esp) {
   const v = String(esp ?? "").toLowerCase();
-  if (/microsoft|outlook|office\s*365|o365|exchange/.test(v)) return "outlook";
+  if (OUTLOOK_RE.test(v)) return "outlook";
   if (SEG_PATTERNS.some((s) => v.includes(s))) return "seg";
   return "default";
 }

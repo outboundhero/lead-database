@@ -5642,7 +5642,7 @@ node scripts/campaign-cap-trim.mjs --status=<plan id>
   it, `removing` → `waiting`, later `restored` / `dropped` by step 3; one open row
   per contact and campaign).
 - **For step 3:** a trimmed contact still has its `sent` push item, so the
-  refill must not let "already sent for this client" skip a `waiting` row.
+  refill's put-back batches carry no `skipAlreadySent` (see the refill section).
 - **Size (12-03 numbers):** about 1.25M contacts in 45 campaigns; about 85K list
   pages and 12.5K removal calls, so hours at 4 req/s and 2 lanes per install,
   resumable.
@@ -5659,6 +5659,84 @@ node scripts/campaign-cap-trim.mjs --status=<plan id>
   (`short`); a 429; others' removals before and during the run; a lost answer;
   a run that dies after a removal; Bison answering OK but keeping the contacts;
   a reset; the watchdog; `--status`.
+
+## 50K campaign cap, step 3: the refill on the 1st and 15th (migration 146, 2026-12-05)
+
+Tops each client's live main campaigns up to the cap twice a month, by
+queueing ordinary push batches (`push_options.source = 'refill'`), so the push
+worker still checks every lead: the client's rules, never-contact,
+ReplyRouter's lists, the fit gate and the cap itself. The team's spec
+(2026-12-02): "previously removed contacts first, then new ones".
+
+- **Runs as** the Railway cron service `campaign-refill`, daily (05:00 UTC
+  suggested: its batches then clear before the team's own pushes queue behind
+  them, as the worker takes batches oldest first), start command
+  `node scripts/campaign-refill.mjs`, build command
+  `echo 'worker service: no next build'`. Env: `DATABASE_URL`,
+  `EMAILBISON_KEYS`, `REPLYROUTER_URL`, `HARD_RESET_FEED_KEY`.
+- **Switch:** `enrich_settings.campaign_refill` =
+  `{"enabled": true, "new_leads": false, "days": [1, 15], "max_new_per_campaign": 500}`.
+  No row is off. `new_leads` is off unless exactly `true` (put-backs only);
+  `days` 1 to 28, default the 1st and 15th; `max_new_per_campaign` optional.
+  It also needs the cap switch on (the push guard keeps a campaign at the cap)
+  and the hard-reset feed (refused, a red run, without it).
+- **The cycle** is the latest cycle day (UTC) on or before today. It runs on its
+  day or the first run after it; a campaign left `busy` (a push to it still being
+  gathered, the client's ReplyRouter reset running) or `failed` is tried again
+  the next day; the cycle is finished once nothing is busy or failed, and is
+  never run twice (`campaign_refill_runs`, one live run per cycle). A run
+  limited with `--client` never finishes a cycle.
+- **Each run first settles** the trimmed contacts it queued before, by their
+  push item in the refill batch: sent = `restored`; held at the cap again, a
+  cancelled push or a failed batch = `waiting` again; refused = `dropped` with
+  the push's reason; left out at gather (bounced, not valid) = `dropped`.
+- **Per client** that can receive (`fn_client_receive_block`), and per campaign:
+  room = the cap − Bison's `total_leads` − what open pushes already bring it
+  (unfinished items, ids not gathered yet). Filled in this order:
+  1. contacts the trim took out of it (`campaign_cap_backlog` `waiting`), oldest
+     first, found by address when the trim had no lead id;
+  2. leads a push held back at the cap whose latest item for the client is
+     still that hold (ours, and ReplyRouter's hard-reset import's), oldest first;
+  3. with `new_leads` on, new leads of the campaign's side and ESP bucket:
+     `fn_lead_filter_conditions` with the client's rules (`applyClientTargeting`),
+     the side, Mimecast left out (the Leads page's default), the push's base
+     gate, never sent to the client, nothing tried for it in the last 30 days,
+     not held; by lead id, at most `max_new_per_campaign`.
+- **Where a contact goes back:** its own campaign while it is a live main
+  campaign of the client; else (archived, finished) the client's one live
+  campaign of the same install and ESP bucket; with none, or two, it waits.
+  New leads only go to a slot's single live campaign; a slot with two live
+  campaigns (a March and a June set) gets none, as the export popup leaves it.
+- **The batches** (at most 25,000 ids each), as the promotion push makes them:
+  no creator, the client's rules kept (`target_market`), forced, the fit gate's
+  status (`scoring` for a gated client), the client's question variable when its
+  pushes send one (then only leads with a written value go; the rest wait), one
+  audit line each. A put-back names the campaign with its side and no bucket and
+  carries no `skipAlreadySent` (a trimmed contact was sent before); a new-leads
+  batch names the slot's bucket and carries `skipAlreadySent`. One transaction
+  per campaign writes its batches, marks its trimmed contacts `queued` and its
+  line, under an advisory lock on the client.
+- **Report:** `campaign_refill_lines`, one per client and campaign (and one per
+  client left out as a whole): room, in flight, trimmed / held / new, what waits
+  and why, batch ids, status `queued` / `full` / `nothing` / `skipped` / `busy` /
+  `failed`. `node scripts/campaign-refill.mjs --report[=<run id>]` prints a run;
+  `--preview [--client=…]` writes what a cycle would queue and queues nothing.
+- **Until step 5** (finished contacts out), a full campaign stays full: the
+  refill mostly fills campaigns under the cap (new leads, once on) and puts back
+  contacts only where room appears.
+- **Tests:** `node --env-file=.env.local scripts/test-campaign-refill.mjs`
+  (local database only, 145 and 146 applied, under the shared lock, no other
+  push batch open; made-up clients `XQ8A` to `XQ8G`, leads in Wyoming and
+  Vermont, a made-up Bison on three installs keeping its state in a file, a
+  made-up ReplyRouter feed; the cap is 40; no network; about 5 s): the rules one
+  by one (the SQL bucket checked against `espBucket` in the database, the copied
+  constants against their TypeScript sources); the guards; a preview; a live
+  cycle (order, retargeting, room, in-flight, question variable, fit gate,
+  churned, ambiguous, busy, the same day again, the next day, a finished cycle);
+  the next cycle (settling, new leads by every rule, a per-campaign limit); and
+  end to end through the real push worker (a trimmed contact sent before goes
+  back in, a bounced one is refused, one is held at the cap again), settled by
+  the next run.
 
 ## Known issues / TODO
 

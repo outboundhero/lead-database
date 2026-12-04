@@ -1,0 +1,430 @@
+// The 50K cap, step 3: the refill on the 1st and 15th. The rules and the
+// statements behind scripts/campaign-refill.mjs (see its head for a run), kept
+// here so scripts/test-campaign-refill.mjs checks them one by one.
+//
+// What goes into a campaign with room, in this order (the team's spec,
+// 2026-12-02: "previously removed contacts first, then new ones"):
+//   1. contacts the trim took out of it (campaign_cap_backlog 'waiting'),
+//      oldest removal first;
+//   2. leads a push held back from it at the cap (a push item 'skipped' with
+//      CAP_REASON that is still the lead's latest item for the client: ours,
+//      and ReplyRouter's hard-reset import's), oldest first;
+//   3. only with "new_leads" on: new leads for the client, of the campaign's
+//      side (B2B/B2C install) and ESP bucket, by the client's rules, never sent
+//      to the client, not tried for it in the last RETRY_DAYS, not held.
+// A contact whose campaign is archived or finished goes to the client's one
+// live campaign of the same install and bucket instead; with none, or two, it
+// waits. New leads only ever go to a slot's single live campaign.
+
+import { CAP_REASON } from "./campaign-cap.mjs";
+import { isNurtureName } from "./campaign-cap-trim.mjs";
+import { OUTLOOK_RE, SEG_PATTERNS, suggestBucketFromName } from "./esp-bucket.mjs";
+import { ELIGIBLE } from "./enrich/fit-push.mjs";
+import { campaignTag, FINISHED_CAMPAIGN_STATUSES } from "./push-attach.mjs";
+import { loadQuestionSettings, questionSwitchOn } from "./questions/settings.mjs";
+
+/** The switch's enrich_settings key. */
+export const REFILL_SETTING_KEY = "campaign_refill";
+export const REFILL_SETTINGS_SQL = `SELECT value FROM enrich_settings WHERE key = '${REFILL_SETTING_KEY}'`;
+/** worker_locks key: one live refill at a time. */
+export const REFILL_LEASE_KEY = "campaign-refill";
+/** push_options.source of a refill's push batches. */
+export const REFILL_SOURCE = "refill";
+/** The cycle days of the month (UTC) when the switch names none. */
+export const DEFAULT_DAYS = Object.freeze([1, 15]);
+/** Lead ids per push batch. */
+export const BATCH_MAX = 25_000;
+/** A lead the client's pushes tried in this many days is not "new" (a skip is not retried at once). */
+export const RETRY_DAYS = 30;
+/** New leads read per statement. */
+export const NEW_CHUNK = 5_000;
+/** As src/types/filters.ts DEFAULT_ESP_EXCLUDE: what the Leads page leaves out unless an operator adds it. */
+export const DEFAULT_ESP_EXCLUDE = Object.freeze(["Mimecast"]);
+/** As src/lib/bison/push-batch-core.ts TARGET_MARKET_COLUMNS: the client's rules kept on each batch. */
+export const TARGET_MARKET_COLUMNS =
+  "countries, include_locations, exclude_locations, exclude_industries, exclude_keywords, require_location, allow_inferred_location, commercial_cleaning";
+/** A line in one of these needs nothing more this cycle; 'busy' and 'failed' are tried again on the next run. */
+export const FINAL_LINE_STATUSES = new Set(["queued", "full", "nothing", "skipped"]);
+const BUCKET_NAMES = { seg: "SEG", outlook: "Outlook", default: "Google + Custom" };
+
+/**
+ * The switch as the refill uses it. Off unless "enabled" is exactly true; new
+ * leads only with "new_leads" exactly true; the cycle days 1 to 28 (every
+ * month has them), else the 1st and 15th; max_new_per_campaign a whole number
+ * of at least 1, else no limit but the room. Pure.
+ *
+ * @param {unknown} value
+ * @returns {{ enabled: boolean, newLeads: boolean, days: number[], maxNewPerCampaign: number | null }}
+ */
+export function refillSettings(value) {
+  const v = value && typeof value === "object" && !Array.isArray(value) ? /** @type {Record<string, any>} */ (value) : {};
+  const days = Array.isArray(v.days)
+    ? [...new Set(v.days.filter((x) => Number.isInteger(x) && x >= 1 && x <= 28))].sort((a, b) => a - b)
+    : [];
+  const max = v.max_new_per_campaign;
+  return {
+    enabled: v.enabled === true,
+    newLeads: v.new_leads === true,
+    days: days.length ? days : [...DEFAULT_DAYS],
+    maxNewPerCampaign: Number.isSafeInteger(max) && max >= 1 ? max : null,
+  };
+}
+
+/** The switch, read. A database without enrich_settings is off. */
+export async function readRefillSettings(db) {
+  try {
+    const { rows } = await db.query(REFILL_SETTINGS_SQL);
+    return refillSettings(rows[0]?.value ?? null);
+  } catch (e) {
+    if (e?.code === "42P01") return refillSettings(null);
+    throw e;
+  }
+}
+
+/**
+ * The cycle a day belongs to: the latest cycle day (UTC) on or before it, as
+ * YYYY-MM-DD. Pure.
+ *
+ * @param {string | Date} today
+ * @param {number[]} [days]
+ */
+export function cycleDate(today, days = DEFAULT_DAYS) {
+  const d = typeof today === "string" ? new Date(`${today.slice(0, 10)}T00:00:00Z`) : new Date(today);
+  if (Number.isNaN(d.getTime())) throw new Error("cycleDate: not a date");
+  const list = [...days].sort((a, b) => a - b);
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth();
+  const inMonth = list.filter((x) => x <= d.getUTCDate());
+  const at = inMonth.length ? Date.UTC(y, m, inMonth[inMonth.length - 1]) : Date.UTC(y, m - 1, list[list.length - 1]);
+  return new Date(at).toISOString().slice(0, 10);
+}
+
+const reEscape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const sqlText = (s) => `'${String(s).replace(/'/g, "''")}'`;
+
+/**
+ * A lead's ESP bucket in SQL, exactly as espBucket() decides it: Microsoft's
+ * first, then the security gateways, else default.
+ *
+ * @param {string} [col]
+ */
+export function bucketSql(col = "l.esp") {
+  const v = `lower(coalesce(${col}, ''))`;
+  return `(CASE WHEN ${v} ~ ${sqlText(OUTLOOK_RE.source)} THEN 'outlook' ` +
+         `WHEN ${v} ~ ${sqlText(SEG_PATTERNS.map(reEscape).join("|"))} THEN 'seg' ELSE 'default' END)`;
+}
+
+/** An install as push batches store it: the bare domain, lower case. */
+export const normInstall = (v) => String(v ?? "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+export const slotKey = (install, bucket) => `${install}|${bucket}`;
+export const campaignKey = (install, id) => `${normInstall(install)}#${String(id)}`;
+
+/** One of the client's main campaigns that can still take leads: "TAG: …", not Nurture, not finished or archived. */
+export function isLiveMain(c, tag) {
+  if (!c || campaignTag(c.name) !== String(tag ?? "").trim().toUpperCase()) return false;
+  if (isNurtureName(c.name)) return false;
+  return !FINISHED_CAMPAIGN_STATUSES.has(String(c.status ?? "").trim().toLowerCase());
+}
+
+/** The client's installs: install -> side. */
+export function sidesOf({ b2b, b2c }) {
+  const out = new Map();
+  if (normInstall(b2b)) out.set(normInstall(b2b), "b2b");
+  if (normInstall(b2c) && !out.has(normInstall(b2c))) out.set(normInstall(b2c), "b2c");
+  return out;
+}
+
+/**
+ * The client's current campaign per install and ESP bucket (a "slot"): its
+ * one live main campaign there, or, with two or more, none (which one is meant
+ * is the team's call, as the export popup leaves it). A campaign whose name
+ * names no bucket counts as Google + Custom, as the push worker routes it.
+ * Pure.
+ *
+ * @param {any[]} campaigns  every campaign read from Bison, each with instance_url
+ * @param {{ tag: string, b2b?: string | null, b2c?: string | null }} client
+ * @returns {Map<string, { install: string, side: string, bucket: string, campaign: any | null, ambiguous?: any[] }>}
+ */
+export function campaignSlots(campaigns, { tag, b2b, b2c }) {
+  const sides = sidesOf({ b2b, b2c });
+  const found = new Map();
+  for (const c of campaigns) {
+    const install = normInstall(c?.instance_url);
+    const side = sides.get(install);
+    if (!side || !isLiveMain(c, tag)) continue;
+    const bucket = suggestBucketFromName(c.name) ?? "default";
+    const k = slotKey(install, bucket);
+    if (!found.has(k)) found.set(k, { install, side, bucket, list: [] });
+    found.get(k).list.push(c);
+  }
+  const out = new Map();
+  for (const [k, s] of found) {
+    out.set(k, s.list.length === 1
+      ? { install: s.install, side: s.side, bucket: s.bucket, campaign: s.list[0] }
+      : { install: s.install, side: s.side, bucket: s.bucket, campaign: null, ambiguous: [...s.list].sort((a, b) => Number(a.id) - Number(b.id)) });
+  }
+  return out;
+}
+
+/**
+ * Where a contact taken out of (or held back from) a campaign goes back: the
+ * campaign itself while it is one of the client's live main campaigns on one
+ * of its installs; else the one live campaign of the same install and bucket;
+ * else { why } (it waits). Pure.
+ *
+ * @param {{ instance_url: string, campaign_id: string | number }} ref
+ * @param {{ byKey: Map<string, any>, slots: Map<string, any>, sides: Map<string, string>, tag: string }} ctx
+ */
+export function putBackTarget(ref, { byKey, slots, sides, tag }) {
+  const install = normInstall(ref.instance_url);
+  const c = byKey.get(campaignKey(install, ref.campaign_id));
+  if (!c) return { why: "its campaign is no longer in Bison" };
+  const side = sides.get(install);
+  if (!side) return { why: `its campaign is not on ${tag}'s installs` };
+  if (isLiveMain(c, tag)) return { campaign: c, side, instead: false };
+  if (campaignTag(c.name) !== tag || isNurtureName(c.name)) return { why: "its campaign is not one of the client's main campaigns now" };
+  const bucket = suggestBucketFromName(c.name) ?? "default";
+  const status = String(c.status ?? "").trim().toLowerCase() || "finished";
+  const s = slots.get(slotKey(install, bucket));
+  if (s?.campaign) return { campaign: s.campaign, side: s.side, instead: true };
+  if (s?.ambiguous) return { why: `its campaign is ${status}, and two campaigns could take its place (${s.ambiguous.map((x) => `#${x.id}`).join(", ")})` };
+  return { why: `its campaign is ${status}, and ${tag} has no live ${BUCKET_NAMES[bucket]} campaign on that install` };
+}
+
+/**
+ * The campaigns a held push item was held back from: every target when its
+ * error is CAP_REASON; with several targets ("#1: …; #2: …") the ones whose
+ * reason is CAP_REASON. Pure.
+ *
+ * @param {{ target_campaigns?: any, error?: string | null }} item
+ * @returns {Array<{ id: string, instance_url: string }>}
+ */
+export function heldTargets(item) {
+  const list = Array.isArray(item?.target_campaigns) ? item.target_campaigns : [];
+  const targets = list.filter((t) => t && typeof t === "object" && t.id != null && /^\d+$/.test(String(t.id)))
+    .map((t) => ({ id: String(t.id), instance_url: normInstall(t.instance_url) }));
+  const err = String(item?.error ?? "");
+  if (err === CAP_REASON) return targets;
+  const held = new Set();
+  for (const m of err.matchAll(/#(\d+): ([^;]*)/g)) if (m[2].trim() === CAP_REASON) held.add(m[1]);
+  return targets.filter((t) => held.has(t.id));
+}
+
+/** Room left in a campaign: the cap minus its count and what is already on its way to it. */
+export const roomOf = ({ limit, total, inFlight }) => Math.max(0, limit - total - inFlight);
+
+/**
+ * What became of a trimmed contact queued back, by its refill batch and its
+ * push item there: { status: 'restored' | 'waiting' | 'dropped', why } or
+ * { status: null } while the push has not finished with it. Pure.
+ *
+ * @param {{ batchStatus: string | null, item: { status: string, error?: string | null } | null }} p
+ */
+export function queuedOutcome({ batchStatus, item }) {
+  if (batchStatus == null || batchStatus === "cancelled" || batchStatus === "error") return { status: "waiting", why: null };
+  if (!item) {
+    return batchStatus === "processing" || batchStatus === "complete"
+      ? { status: "dropped", why: "the push left it out (bounced, not valid or no email now)" }
+      : { status: null, why: null };
+  }
+  if (item.status === "sent") return { status: "restored", why: null };
+  if (item.status === "pending" || item.status === "pushing") return { status: null, why: null };
+  const err = String(item.error ?? "");
+  if (item.status === "skipped" && (err.includes(CAP_REASON) || err === "batch cancelled")) return { status: "waiting", why: null };
+  return { status: "dropped", why: err || (item.status === "failed" ? "the push failed" : "the push skipped it") };
+}
+
+/** The push options of a refill batch. A put-back must not leave out a lead sent to the client before (a trimmed contact was). */
+export function refillPushOptions({ kind, cycle, runId }) {
+  return {
+    includeAlreadyPushed: false, onlyNewSinceLast: false, retryFailed: false,
+    source: REFILL_SOURCE, kind, cycle, run: runId, force: true,
+    ...(kind === "new" ? { skipAlreadySent: true } : {}),
+  };
+}
+
+/**
+ * A campaign as a refill batch names it. A put-back names no bucket, so the
+ * worker routes no lead elsewhere by its ESP; new leads name the slot's bucket.
+ */
+export function batchCampaign(c, { side, bucket = null }) {
+  return { id: String(c.id), name: String(c.name ?? ""), instance_url: normInstall(c.instance_url), side, ...(bucket ? { bucket } : {}) };
+}
+
+/** Splits ids into batches of at most BATCH_MAX. */
+export function chunks(ids, size = BATCH_MAX) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
+  return out;
+}
+
+// ── Statements ───────────────────────────────────────────────────────────────
+
+/** Every client, its installs, and why it cannot receive leads now (null = it can). $1 = tags to keep, or null for all. */
+export const CLIENTS_SQL =
+  `SELECT upper(btrim(ct.tag)) AS tag, ct.b2b_instance, ct.b2c_instance, public.fn_client_receive_block(ct.tag) AS block
+     FROM client_tags ct
+    WHERE ct.tag IS NOT NULL AND btrim(ct.tag) <> '' AND ($1::text[] IS NULL OR upper(btrim(ct.tag)) = ANY ($1::text[]))
+    ORDER BY 1`;
+
+/** A client's trimmed contacts waiting to go back, oldest removal first, with our lead id (found by address when the trim had none). */
+export const TRIMMED_SQL =
+  `SELECT b.id::text AS id, b.instance_url, b.campaign_id, b.bison_lead_id::text AS bison_lead_id, b.email,
+          coalesce(b.lead_id, l.id)::text AS lead_id
+     FROM campaign_cap_backlog b
+     LEFT JOIN leads l ON b.lead_id IS NULL AND l.email = lower(b.email)
+    WHERE b.client_tag = $1 AND b.status = 'waiting'
+    ORDER BY b.id`;
+
+/**
+ * A client's leads held back at the cap, whose latest item for the client is
+ * still that hold, and that a push would still take (the worker's base gate:
+ * an address, not bounced, valid or unchecked); oldest first. $2 = CAP_REASON.
+ */
+export const HELD_SQL =
+  `SELECT x.lead_id, x.batch_id, x.target_campaigns, x.error, x.created_at FROM (
+     SELECT DISTINCT ON (i.lead_id) i.lead_id::text AS lead_id, i.batch_id::text AS batch_id, i.target_campaigns, i.error, b.created_at
+       FROM push_batches b JOIN push_items i ON i.batch_id = b.id JOIN leads l ON l.id = i.lead_id
+      WHERE b.client_tag = $1 AND i.status = 'skipped' AND strpos(coalesce(i.error, ''), $2) > 0 AND ${ELIGIBLE}
+        AND NOT EXISTS (SELECT 1 FROM push_items i2 JOIN push_batches b2 ON b2.id = i2.batch_id
+                         WHERE i2.lead_id = i.lead_id AND b2.client_tag = $1 AND b2.id <> b.id AND b2.created_at >= b.created_at)
+      ORDER BY i.lead_id, b.created_at DESC
+   ) x ORDER BY x.created_at, x.lead_id`;
+
+/**
+ * What is already on its way to each campaign: the unfinished items of open
+ * batches naming it, and the ids of those not gathered yet. A filters batch
+ * not gathered yet has no known size (unknown = true).
+ */
+export const IN_FLIGHT_SQL =
+  `SELECT lower(regexp_replace(regexp_replace(coalesce(c->>'instance_url', ''), '^https?://', ''), '/.*$', '')) AS install,
+          c->>'id' AS campaign_id,
+          sum(CASE WHEN o.status = 'processing' THEN o.unfinished ELSE coalesce(cardinality(o.selected_ids), 0) END)::int AS n,
+          bool_or(o.status <> 'processing' AND coalesce(cardinality(o.selected_ids), 0) = 0) AS unknown
+     FROM (SELECT b.id, b.status, b.campaigns, b.selected_ids,
+                  CASE WHEN b.status = 'processing'
+                       THEN (SELECT count(*) FROM push_items i WHERE i.batch_id = b.id AND i.status IN ('pending', 'pushing'))
+                       ELSE 0 END AS unfinished
+             FROM push_batches b WHERE b.status IN ('pending', 'scoring', 'gathering', 'processing')) o
+     CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(o.campaigns) = 'array' THEN o.campaigns ELSE '[]'::jsonb END) c
+    GROUP BY 1, 2`;
+
+/** The client's leads already on their way in an open push (an unfinished item, or an id not gathered yet). */
+export const IN_FLIGHT_LEADS_SQL =
+  `SELECT DISTINCT s.lead_id::text AS lead_id FROM (
+     SELECT i.lead_id FROM push_items i JOIN push_batches b ON b.id = i.batch_id
+      WHERE b.client_tag = $1 AND i.status IN ('pending', 'pushing') AND b.status IN ('pending', 'scoring', 'gathering', 'processing')
+     UNION ALL
+     SELECT t.lead_id FROM push_batches b CROSS JOIN LATERAL unnest(b.selected_ids) AS t(lead_id)
+      WHERE b.client_tag = $1 AND b.status IN ('pending', 'scoring', 'gathering')
+   ) s`;
+
+/**
+ * New leads for one client, side and bucket. conds: fn_lead_filter_conditions
+ * of {applyClientTargeting, emailSide, esp exclude} (trusted SQL, as the push
+ * worker's gather joins them). $1 tag, $2 bucket, $3 RETRY_DAYS, $4 CAP_REASON,
+ * $5 the last id read (or null), $6 how many, $7 the question variable's id.
+ *
+ * @param {string[]} conds
+ * @param {{ withVar?: boolean }} [opts]
+ */
+export function newLeadsSql(conds, { withVar = false } = {}) {
+  const where = conds.length ? conds.join(" AND ") : "TRUE";
+  return `WITH pend AS (
+      SELECT DISTINCT t.id FROM push_batches pb CROSS JOIN LATERAL unnest(pb.selected_ids) AS t(id)
+       WHERE pb.client_tag = $1 AND pb.status IN ('pending', 'scoring', 'gathering'))
+    SELECT l.id::text AS id FROM leads l
+     WHERE ${where} AND ${ELIGIBLE} AND ${bucketSql("l.esp")} = $2
+       AND NOT EXISTS (SELECT 1 FROM push_items pi JOIN push_batches pb ON pb.id = pi.batch_id
+                        WHERE pi.lead_id = l.id AND pb.client_tag = $1
+                          AND (pi.status IN ('sent', 'pending', 'pushing')
+                               OR pb.created_at > now() - make_interval(days => $3::int)
+                               OR (pi.status = 'skipped' AND strpos(coalesce(pi.error, ''), $4) > 0)))
+       AND NOT EXISTS (SELECT 1 FROM pend WHERE pend.id = l.id)${withVar ? `
+       AND EXISTS (SELECT 1 FROM lead_question_values v
+                    WHERE v.variable_id = $7::uuid AND v.lead_id = l.id AND v.status = 'done' AND btrim(coalesce(v.value, '')) <> '')` : ""}
+       AND ($5::uuid IS NULL OR l.id > $5::uuid)
+     ORDER BY l.id LIMIT $6`;
+}
+
+/** Of these leads, the ones with a written value of the question variable ($1 variable, $2 ids). */
+export const WRITTEN_SQL =
+  `SELECT v.lead_id::text AS lead_id FROM lead_question_values v
+    WHERE v.variable_id = $1::uuid AND v.lead_id = ANY ($2::uuid[]) AND v.status = 'done' AND btrim(coalesce(v.value, '')) <> ''`;
+
+/** A push batch as a refill queues it (never with an empty id list: the worker would gather the whole table). */
+export function insertBatchSql({ withVar = false } = {}) {
+  return `INSERT INTO push_batches (created_by, campaigns, filters, target_market, selected_ids, range_from, range_to, max_leads,
+                                   client_tag, email_side, push_options, status${withVar ? ", question_variable_id, question_variable_name" : ""})
+          SELECT NULL, $1::jsonb, NULL, $2::jsonb, $3::uuid[], NULL, NULL, NULL, $4, NULL, $5::jsonb, $6${withVar ? ", $7::uuid, $8" : ""}
+           WHERE cardinality($3::uuid[]) > 0
+          RETURNING id::text AS id`;
+}
+
+/** Trimmed contacts queued back and their refill items (reconcile). */
+export const RECONCILE_SQL =
+  `SELECT b.id::text AS id, pb.status AS batch_status, pi.status AS item_status, pi.error AS item_error
+     FROM campaign_cap_backlog b
+     LEFT JOIN push_batches pb ON pb.id = b.refill_batch_id
+     LEFT JOIN push_items pi ON pi.batch_id = b.refill_batch_id AND pi.lead_id = b.lead_id
+    WHERE b.status = 'queued'`;
+
+/**
+ * The question variable the client's pushes send (139), when its switch is on
+ * and a live one is chosen for the client; else null. As
+ * src/lib/companies/promote-push.ts questionVariableOf.
+ */
+export async function questionVariableOf(db, tag) {
+  if (!questionSwitchOn(await loadQuestionSettings(db), tag)) return null;
+  const { rows: [ready] } = await db.query(
+    `SELECT to_regclass('public.client_question_settings') IS NOT NULL AND to_regclass('public.question_variables') IS NOT NULL AS ok`);
+  if (!ready?.ok) return null;
+  const { rows: [v] } = await db.query(
+    `SELECT v.id::text AS id, v.name FROM client_question_settings s JOIN question_variables v ON v.id = s.variable_id
+      WHERE s.client_tag = $1 AND v.archived_at IS NULL`, [tag]);
+  return v?.name ? { id: v.id, name: String(v.name) } : null;
+}
+
+/**
+ * Every campaign on one install, every page, or a throw (a short list must
+ * never look complete). Waits out a 429; a network error or 5xx is tried
+ * three times. Each row gets its instance_url.
+ *
+ * @param {string} install
+ * @param {string} key
+ * @param {{ fetchFn?: typeof fetch, gapMs?: number, sleep?: (ms: number) => Promise<void> }} [opts]
+ */
+export async function listInstallCampaigns(install, key, { fetchFn = globalThis.fetch, gapMs = 250, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  const get = async (page) => {
+    for (let a = 1, waits = 0; ; ) {
+      let res;
+      try {
+        res = await fetchFn(`https://${install}/api/campaigns?page=${page}`, {
+          headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+          signal: AbortSignal.timeout(45_000),
+        });
+      } catch (e) {
+        if (a++ >= 3) throw new Error(`${install}: campaigns page ${page}: ${e instanceof Error ? e.message : "network error"}`);
+        await sleep(2000 * a);
+        continue;
+      }
+      if (res.status === 429 && waits++ < 12) {
+        const ra = Number(res.headers?.get?.("retry-after"));
+        await sleep(Number.isFinite(ra) && ra > 0 ? Math.min(ra, 300) * 1000 : 45_000);
+        continue;
+      }
+      const json = await res.json().catch(() => null);
+      if (res.ok && json && Array.isArray(json.data)) return json;
+      if (res.status < 500 || a++ >= 3) throw new Error(`${install}: campaigns page ${page}: HTTP ${res.status}`);
+      await sleep(2000 * a);
+    }
+  };
+  const first = await get(1);
+  const last = Math.max(1, Number(first.meta?.last_page ?? 1) || 1);
+  const rows = [...first.data];
+  for (let p = 2; p <= last; p++) {
+    if (gapMs > 0) await sleep(gapMs);
+    rows.push(...(await get(p)).data);
+  }
+  return rows.map((c) => ({ ...c, instance_url: install }));
+}

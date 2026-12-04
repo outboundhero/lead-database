@@ -3,7 +3,8 @@
 // This file is step 1 of the cap build, the push worker's guard
 // (scripts/push-worker.mjs). The leads it holds back are skipped with
 // CAP_REASON, the reason the refill (step 3) looks for when room appears. The
-// trim (step 2) is scripts/campaign-cap-trim.mjs; the refill comes later.
+// trim (step 2) is scripts/campaign-cap-trim.mjs, the refill (step 3)
+// scripts/campaign-refill.mjs.
 // Shipped OFF.
 //
 // THE SWITCH: enrich_settings.campaign_cap = {"enabled": true, "limit": 50000}.
