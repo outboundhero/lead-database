@@ -297,8 +297,9 @@ CATEGORIZE_PROVIDER           # optional force: openai | anthropic
 CATEGORIZE_MODEL              # optional model override
 GOOGLE_SERVICE_ACCOUNT_B64    # base64 service-account JSON (Sheets, readonly scope)
 CLIENTS_SHEET_ID              # client-groups workbook ("Sheet1" = the two group columns)
-CLIENT_TRACKER_SHEET_ID       # roster + statuses + onboarding tabs — needed by the WEB service too
+CLIENT_TRACKER_SHEET_ID       # the onboarding workbook: its "Onboarding Form Responses" tab IS the client list — needed by the WEB service too
 ONBOARDING_SHEET_ID           # optional; Groups-tab workbook for /api/clients/sync-groups
+CLIENT_SYNC_MAX_REMOVALS      # optional; how many clients one client sync may remove (default 25)
 TAXONOMY_SHEET_ID             # category taxonomy workbook
 PUSH_RATE / PUSH_CONCURRENCY / PUSH_CLAIM_BATCH / PUSH_BATCH_FOCUS / PUSH_REFRESH_MS
                               # push-worker throughput knobs (see Push throughput)
@@ -1379,10 +1380,45 @@ through the app — probe with the anon key to confirm enforcement is real.
 
 ## Clients page: client status and the sync buttons
 
+### The client list is the onboarding tab (2026-12-04)
+
+**Which clients exist, and their status, type and name, come only from the
+"Onboarding Form Responses" tab** of the onboarding workbook
+(`CLIENT_TRACKER_SHEET_ID`): the sheet every platform uses (user, 2026-12-04).
+The GMaps Scraper app builds its clients from the same tab the same way, so both
+hold the same clients under the same tags (235 on 2026-12-04, matched one for one).
+The merge is `scripts/lib/onboarding-roster.mjs`, shared by the cron and "Sync with
+sheet":
+
+- Clients: "Client Abbreviation", split exactly as the scraper app splits it (on
+  `" & "`, `" / "` or `" AND "` with the spaces, both halves 3+ characters). A tag
+  joined without spaces stays ONE client. A client on two rows takes the later row.
+- Status ("Status"), type ("Client Type"), name ("Company Name", column J; blank
+  for most rows, and then the name is the tag: the upsert keeps old values where
+  it gets null, so a blank would keep a stale name).
+- Sheet1 and the Groups tab only give the Bison group of a client the tab lists;
+  the owner tab only its owner. **The "Client Tracker" tab is no longer read.**
+- A run that would remove more than **25** clients is refused (409 from the
+  button), so a damaged sheet cannot empty the list. `CLIENT_SYNC_MAX_REMOVALS`
+  on a service changes the number; the script also takes `--max-removals=N`.
+- Columns are found by header, so a moved column still reads; a missing
+  "Client Abbreviation" or "Status" header fails the run with nothing written.
+- `node --env-file=.env.local scripts/sync-clients-from-sheet.mjs --dry-run`
+  prints the clients it would add and remove and every status, type, name and
+  group it would change. Tests: `scripts/test-onboarding-roster.mjs` and
+  `scripts/test-churn-dates.mjs` (local database, rolled back).
+
+What the old roster (Client Tracker + Sheet1) got wrong, found 2026-12-04: it
+split every `&`, so a joined tag became two made-up halves that no other platform
+has (and the onboarding status went to the halves, leaving the joined tag with
+none); clients only on the onboarding tab never got in; clients only on the
+tracker did. The rules sync (`sync-client-targeting-from-sheet.mjs`) already read
+the onboarding tab with the scraper's split; its "second-chance split" only fires
+when every half is a known client, which no longer happens.
+
 **Status lives in the sheet, not the app.** `client_tags.status` is whatever the
-sheet says; anything containing "churn" renders as Churned (greyed row, excluded
-from the Active filter). Precedence during a sync: **Onboarding Form Responses
-col E** (authoritative) > Client Tracker col H (health) > the owner/status tab.
+onboarding tab says; anything containing "churn" renders as Churned (greyed row,
+excluded from the Active filter).
 
 The Active/Churned badge on each row IS a button (`PATCH /api/clients`, writes
 "Confirmed Churn" / "Healthy"), but ⚠ **a sheet-stamped status overwrites that
@@ -1398,12 +1434,15 @@ Three buttons, each doing a *different* amount of work:
 | Refresh stats | `POST /api/clients/refresh` | Recomputes lead counts from the DB; touches no sheet |
 
 `sync-sheet` (owner/admin/manager) mirrors `sync-clients-from-sheet.mjs` exactly —
-same COALESCE upsert (a roster-only tracker row can never NULL out an instance
-mapping), same delete-absent-tags step, one transaction — so running it and the
-cron concurrently converges to the same rows. It reports what changed
-(`added`, `statusChanged`, `removed`) rather than just "done". It needs
-`CLIENT_TRACKER_SHEET_ID` on the **web** service, which was missing until
-2026-09-09 (the crons had it, the web service did not).
+same merge (`onboarding-roster.mjs`), same COALESCE upsert (a client with no group
+this run can never NULL out an instance mapping), same delete-absent-tags step
+and removal cap, one transaction — so running it and the cron concurrently
+converges to the same rows. Both must run the same code: deploy the web service
+and `client-sync` together, or each would undo the other's list every 6 hours.
+It reports what changed (`added`, `statusChanged`, `namesChanged`, `removed`,
+`removedTags`) rather than just "done". It needs `CLIENT_TRACKER_SHEET_ID` on the
+**web** service, which was missing until 2026-09-09 (the crons had it, the web
+service did not).
 
 ⚠ Statuses drift in bulk. A single manual sync on 2026-09-09 applied **73**
 status flips that had accumulated in the sheet — that is normal, not a bug.

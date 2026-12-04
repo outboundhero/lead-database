@@ -125,8 +125,8 @@ export default function ClientsPage() {
     }
   }
 
-  // Full sheet sync — the same merge the 6-hourly cron runs (roster, names,
-  // statuses, types, group mappings), on demand.
+  // Full sheet sync — the same merge the 6-hourly cron runs (the onboarding
+  // tab's clients, names, statuses and types; group mappings), on demand.
   async function syncSheet() {
     setSyncingSheet(true);
     const id = toast.loading("Syncing clients from the sheets…");
@@ -139,7 +139,8 @@ export default function ClientsPage() {
       const parts: string[] = [];
       if (data.added?.length) parts.push(`${data.added.length} new (${data.added.join(", ")})`);
       if (data.statusChanged?.length) parts.push(`${data.statusChanged.length} status change${data.statusChanged.length === 1 ? "" : "s"}`);
-      if (data.removed) parts.push(`${data.removed} removed`);
+      if (data.namesChanged) parts.push(`${data.namesChanged} name${data.namesChanged === 1 ? "" : "s"} changed`);
+      if (data.removed) parts.push(`${data.removed} removed${data.removedTags?.length ? ` (${data.removedTags.join(", ")})` : ""}`);
       toast.success(
         parts.length ? `Synced ${data.total} clients — ${parts.join(" · ")}` : `Synced ${data.total} clients — nothing changed`,
         { id, duration: parts.length ? 8000 : 4000 }

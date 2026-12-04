@@ -39,6 +39,7 @@ import crypto from "node:crypto";
 import { createRequire, register } from "node:module";
 import { pathToFileURL } from "node:url";
 import { BISON_GROUPS, GROUPS_TAB_GID } from "./lib/bison-groups.mjs";
+import { ONBOARDING_RANGE } from "./lib/onboarding-roster.mjs";
 
 const url = process.env.DATABASE_URL;
 if (!url || !["127.0.0.1", "localhost"].includes(new URL(url).hostname)) {
@@ -80,6 +81,9 @@ const ENV = {
   CLIENT_TRACKER_SHEET_ID: IDS.tracker,
   ONBOARDING_SHEET_ID: IDS.groups,
   DATABASE_URL: url,
+  // The syncs delete every client the made-up onboarding tab does not list (the local database's own,
+  // inside the rolled-back transaction): far more than the 25 one run may remove by default.
+  CLIENT_SYNC_MAX_REMOVALS: "100000",
 };
 Object.assign(process.env, ENV); // the routes read process.env (sync-groups at load time)
 
@@ -285,7 +289,7 @@ const mdy = (iso) => `${Number(iso.slice(5, 7))}/${Number(iso.slice(8, 10))}/${i
 
 const OK_PLACES = [{ country: "US", state: "AZ" }, { country: "US", state: "AZ", city: "Tucson" }];
 // t: the letter after CHTEST_; status and type as the onboarding form gives them; sheet1: its group in
-// Sheet1 (null: only the Client Tracker lists it); seed: the group saved before the read;
+// Sheet1 (null: only the onboarding tab lists it); seed: the group saved before the read;
 // tab: [[group, churn cell], ...] on the Groups tab (none: not listed); places: its rules
 // (undefined: no rules row); then what read 1 must record and the reason it cannot receive.
 const CAST = [
@@ -362,18 +366,16 @@ function setSheets({ cast = CAST, tab = groupsTab(cast), readable = true } = {})
   const s1 = CAST.filter((x) => x.sheet1 === 1).map((x) => x.tag);
   const s2 = CAST.filter((x) => x.sheet1 === 2).map((x) => x.tag);
   for (let i = 0; i < Math.max(s1.length, s2.length); i++) sheet1.push([s1[i] ?? "", s2[i] ?? ""]);
-  const tracker = [["Company Name", "Client Abbreviation", "", "", "", "", "", "Health"],
-    ...CAST.map((x) => [`Chtest ${x.t} Co`, x.tag, "", "", "", "", "", ""])];
-  const onboarding = [["Abbreviation", "", "", "", "Status", "Client Type"],
-    ...CAST.map((x) => [x.tag, "", "", "", x.status, x.type])];
+  // The client list (2026-12-04): the onboarding tab alone, its columns found by header.
+  const onboarding = [["Client Abbreviation", "Email Address", "Timestamp", "Onboarding Call", "Status", "Client Type", "", "", "", "Company Name"],
+    ...CAST.map((x) => [x.tag, "", "", "", x.status, x.type, "", "", "", `Chtest ${x.t} Co`])];
   sheets = {
     groupsMeta: readable
       ? [{ properties: { sheetId: 7, title: "Other" } }, { properties: { sheetId: GROUPS_TAB_GID, title: "Groups" } }]
       : [{ properties: { sheetId: 7, title: "Other" } }],
     values: new Map([
       [`${IDS.clients}|Sheet1!A1:B400`, sheet1],
-      [`${IDS.tracker}|'Client Tracker'!A1:H1000`, tracker],
-      [`${IDS.tracker}|'Onboarding Form Responses'!A1:F3000`, onboarding],
+      [`${IDS.tracker}|${ONBOARDING_RANGE}`, onboarding],
       [`${IDS.groups}|'Groups'!A1:L400`, tab],
     ]),
   };
@@ -576,10 +578,28 @@ await rolledBack(async (c) => {
     return { status: res.status, body: res.body };
   };
   setSheets();
+  // More removals than CLIENT_SYNC_MAX_REMOVALS: a 409 that names them, and nothing written.
+  const everything = async () => (await c.query(`SELECT md5(coalesce(string_agg(t::text, '|' ORDER BY t.tag), '')) AS h FROM client_tags t`)).rows[0].h;
+  const h0 = await everything();
+  const audits0 = T.audits.length;
+  process.env.CLIENT_SYNC_MAX_REMOVALS = "2";
+  const r0 = await post();
+  process.env.CLIENT_SYNC_MAX_REMOVALS = ENV.CLIENT_SYNC_MAX_REMOVALS;
+  check("too many removals: 409 naming them, nothing written, nothing audited",
+    r0.status === 409 && /Refusing to remove \d+ clients in one run \(more than 2\)/.test(r0.body?.error ?? "")
+      && (r0.body?.removeWouldBe?.length ?? 0) > 2 && (await everything()) === h0 && T.audits.length === audits0,
+    JSON.stringify(r0.body).slice(0, 300));
   const from = net.requests.length;
   const r1 = await post();
   check("read 1: 200", r1.status === 200, JSON.stringify(r1.body).slice(0, 400));
   checkRequests("sync-sheet", from);
+  check("read 1: the onboarding tab is read, the Client Tracker tab never",
+    net.requests.slice(from).some((r) => r.range === ONBOARDING_RANGE) && !net.requests.slice(from).some((r) => /Client Tracker/.test(r.range ?? "")),
+    JSON.stringify(net.requests.slice(from).map((r) => r.range)));
+  check("read 1: the answer names the removed clients and counts the names changed",
+    Array.isArray(r1.body?.removedTags) && r1.body.removedTags.length === r1.body.removed && r1.body.removed > 0
+      && r1.body.removedTags.every((t) => !t.startsWith(PREFIX)) && Number.isInteger(r1.body?.namesChanged),
+    JSON.stringify({ removed: r1.body?.removed, n: r1.body?.removedTags?.length, names: r1.body?.namesChanged }));
   checkRead1("sync-sheet read 1", await states(c));
   const gt = r1.body?.groupsTab;
   check("read 1: the answer's groupsTab says what the cells held and what was recorded",

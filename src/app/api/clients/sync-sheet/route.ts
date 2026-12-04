@@ -8,21 +8,28 @@ import {
   BISON_GROUPS, GROUPS_TAB_GID, GROUPS_TAB_RENDER, ONBOARDING_SHEET_DEFAULT, churnReport, groupsTabA1,
   lockClientTagsSync, parseGroupsTab, recordGroupsTab,
 } from "../../../../../scripts/lib/bison-groups.mjs";
+import {
+  ONBOARDING_RANGE, buildClientList, maxRemovalsFrom, parseOnboardingRoster, removals, tooManyRemovalsMessage,
+} from "../../../../../scripts/lib/onboarding-roster.mjs";
 
 // POST /api/clients/sync-sheet — on-demand FULL client sync, same merge as the
 // 6-hourly client-sync cron (scripts/sync-clients-from-sheet.mjs), so a client
 // added or churned in the sheet shows up now instead of within 6 hours.
 //
-// Sources, merged in cron order:
-//   1. CLIENTS_SHEET_ID "Sheet1" cols A/B      -> tags + group/instance pair
-//   2. optional owner/status tab (same book)    -> owner, status
-//   3. tracker "Client Tracker" tab             -> full roster + name + health
-//   4. tracker "Onboarding Form Responses" tab  -> status (authoritative) + type
-//   5. tracker "Groups" tab (2026-11-18)        -> the group of every roster tag it
+// The client list (2026-12-04) is the onboarding workbook's "Onboarding Form
+// Responses" tab, the sheet every platform uses: its clients, statuses, types
+// and names (scripts/lib/onboarding-roster.mjs, the cron's merge too). The
+// other sources only fill in a client that tab lists:
+//   1. CLIENTS_SHEET_ID "Sheet1" cols A/B      -> group/instance pair
+//   2. optional owner tab (same book)           -> owner
+//   3. tracker "Groups" tab (2026-11-18)        -> the group of every client it
 //      lists, over Sheet1's (Sheet1 had drifted: CCGNWA/CCHS). Unreadable -> no
 //      group is written at all, so saved groups are kept.
-// Then one transaction: upsert-with-COALESCE (a roster-only row never clears an
-// instance mapping) and delete tags absent from every sheet — identical
+// The "Client Tracker" tab is no longer read.
+// Then one transaction: upsert-with-COALESCE (a client with no group never
+// clears an instance mapping) and delete the clients the onboarding tab no
+// longer lists, refused (409) when that is more than CLIENT_SYNC_MAX_REMOVALS
+// (default 25) — identical
 // semantics to the cron, so running both concurrently converges to the same row.
 //
 // Churn dates (2026-11-20, migration 132): the Groups tab is read with raw
@@ -35,10 +42,6 @@ import {
 
 export const maxDuration = 120;
 
-const cleanTag = (v: unknown) => String(v ?? "").trim().toUpperCase();
-const isTag = (v: string) =>
-  !!v && !/^(true|false|missing in group|owner|status|notes)$/i.test(v) && !/^b2[bc]\b/i.test(v);
-
 const GROUPS = BISON_GROUPS as Record<number, { b2b: string; b2c: string }>;
 
 interface ClientRow {
@@ -46,11 +49,11 @@ interface ClientRow {
   group_no: number | null;
   b2b: string | null;
   b2c: string | null;
-  owner?: string | null;
-  status?: string | null;
-  name?: string | null;
-  client_type?: string | null;
-  source?: string | null;
+  owner: string | null;
+  status: string | null;
+  name: string;
+  client_type: string | null;
+  source: string;
 }
 
 export async function POST() {
@@ -74,24 +77,27 @@ export async function POST() {
     );
   }
 
-  const clients = new Map<string, ClientRow>();
   const warnings: string[] = [];
   let groupsTab: ReturnType<typeof parseGroupsTab> | null = null; // set only when the Groups tab was read
+  let list: ClientRow[];
   try {
     const token = await getAccessToken(parseServiceAccount(saB64));
 
-    // 1. Groups sheet: two columns of tags.
-    const rows = await readRange(token, sheetId, "Sheet1!A1:B400");
-    for (const row of rows.slice(1)) {
-      for (const [col, group] of [[0, 1], [1, 2]] as const) {
-        const tag = cleanTag(row[col]);
-        if (isTag(tag) && !clients.has(tag)) {
-          clients.set(tag, { tag, group_no: group, ...GROUPS[group], source: "groups_sheet" });
-        }
-      }
+    // The client list: the onboarding tab. Required: a run that cannot read it writes nothing.
+    const onboardingSheetId =
+      process.env.CLIENT_TRACKER_SHEET_ID || process.env.ONBOARDING_SHEET_ID || ONBOARDING_SHEET_DEFAULT;
+    const roster = parseOnboardingRoster(await readRange(token, onboardingSheetId, ONBOARDING_RANGE));
+    if (roster.error !== undefined) throw new Error(roster.error);
+    if (roster.twice.length) {
+      warnings.push(`On more than one row of the onboarding tab (the later row taken): ${roster.twice.join(", ")}.`);
     }
+    if (!roster.nameColumn) warnings.push("The onboarding tab has no Company Name column, so every name is the tag.");
 
-    // 2. Optional owner/status tab in the same workbook.
+    // 1. Groups sheet: two columns of tags, for the Bison group of listed clients.
+    const sheet1 = await readRange(token, sheetId, "Sheet1!A1:B400");
+
+    // 2. Optional owner tab in the same workbook (owner only; the status is the onboarding tab's).
+    let owners: string[][] | null = null;
     try {
       const meta = await sheetsGet<{ sheets?: Array<{ properties?: { title?: string } }> }>(
         token, `${sheetId}?fields=sheets.properties.title`
@@ -99,81 +105,33 @@ export async function POST() {
       const extra = (meta.sheets ?? [])
         .map((s) => s.properties?.title ?? "")
         .find((t) => /project|added|owner/i.test(t));
-      if (extra) {
-        const ex = await readRange(token, sheetId, `'${extra.replace(/'/g, "''")}'!A1:K400`);
-        for (const row of ex.slice(1)) {
-          for (const [tCol, oCol, sCol] of [[0, 1, 2], [5, 6, 7]] as const) {
-            const c = clients.get(cleanTag(row[tCol]));
-            if (c) {
-              if (row[oCol]) c.owner = String(row[oCol]).trim();
-              if (row[sCol]) c.status = String(row[sCol]).trim();
-            }
-          }
-        }
-      }
+      if (extra) owners = await readRange(token, sheetId, `'${extra.replace(/'/g, "''")}'!A1:K400`);
     } catch (e) {
-      warnings.push(`owner/status tab skipped: ${e instanceof Error ? e.message : e}`);
+      warnings.push(`owner tab skipped: ${e instanceof Error ? e.message : e}`);
     }
 
-    // 3 + 4. Client Tracker roster + Onboarding statuses/types.
-    const trackerId = process.env.CLIENT_TRACKER_SHEET_ID;
-    if (trackerId) {
-      const tv = await readRange(token, trackerId, "'Client Tracker'!A1:H1000");
-      for (const row of tv.slice(1)) {
-        const name = (row[0] ?? "").trim();
-        const health = (row[7] ?? "").trim();
-        for (const raw of (row[1] ?? "").trim().split(/\s*&\s*/)) {
-          const tag = cleanTag(raw);
-          if (!isTag(tag)) continue;
-          const existing = clients.get(tag);
-          if (existing) {
-            if (name) existing.name = name;
-            if (health) existing.status = health;
-          } else {
-            clients.set(tag, {
-              tag, group_no: null, b2b: null, b2c: null,
-              name: name || null, status: health || null, source: "tracker",
-            });
-          }
-        }
-      }
-      try {
-        const ob = await readRange(token, trackerId, "'Onboarding Form Responses'!A1:F3000");
-        for (const row of ob.slice(1)) {
-          const status = (row[4] ?? "").trim();
-          const clientType = (row[5] ?? "").trim();
-          for (const raw of (row[0] ?? "").trim().split(/\s*&\s*|\s*\/\s*/)) {
-            const c = clients.get(cleanTag(raw));
-            if (!c) continue;
-            if (status) c.status = status;
-            if (clientType) c.client_type = clientType;
-          }
-        }
-      } catch (e) {
-        warnings.push(`Onboarding tab skipped: ${e instanceof Error ? e.message : e}`);
-      }
-    } else {
-      warnings.push("CLIENT_TRACKER_SHEET_ID not set — roster/status merge skipped.");
-    }
-
-    // 5. Groups tab: the group the team keeps current wins over Sheet1. Raw
+    // 3. Groups tab: the group the team keeps current wins over Sheet1. Raw
     //    values, so a churn date cell comes as a day number.
     try {
       const groupsSheetId = process.env.ONBOARDING_SHEET_ID || ONBOARDING_SHEET_DEFAULT;
       const title = await tabTitleByGid(token, groupsSheetId, GROUPS_TAB_GID);
       const parsed = parseGroupsTab(await readRange(token, groupsSheetId, groupsTabA1(title), GROUPS_TAB_RENDER));
       if (parsed.error || !parsed.groups) throw new Error(parsed.error ?? "no groups parsed");
-      for (const [tag, group] of parsed.groups as Map<string, number>) {
-        const c = clients.get(tag);
-        if (!c) continue;   // the tab never adds a tag; the roster stays Sheet1 + Client Tracker
-        Object.assign(c, { group_no: group, ...GROUPS[group], source: "groups_tab" });
-      }
       groupsTab = parsed;
     } catch (e) {
-      for (const c of clients.values()) { c.group_no = null; c.b2b = null; c.b2c = null; }
       warnings.push(
         `Groups tab unreadable (${e instanceof Error ? e.message : e}): no groups and no churn dates written this run.`
       );
+    }
+
+    const built = buildClientList({
+      roster: roster.clients, sheet1, owners,
+      groupsTab: groupsTab && groupsTab.groups ? { groups: groupsTab.groups as Map<string, number> } : null,
+      groups: GROUPS,
+    });
+    list = built.list as ClientRow[];
+    if (built.notOnRoster.sheet1.length) {
+      warnings.push(`Sheet1 tags not on the onboarding tab, so not clients: ${built.notOnRoster.sheet1.join(", ")}.`);
     }
   } catch (e) {
     return NextResponse.json(
@@ -181,8 +139,6 @@ export async function POST() {
       { status: 502 }
     );
   }
-
-  const list = [...clients.values()];
   if (list.length === 0) {
     return NextResponse.json(
       { error: "Refusing to sync: 0 client tags parsed (sheet read likely failed)." },
@@ -193,17 +149,24 @@ export async function POST() {
   const pool = getPool();
   const conn = await pool.connect();
   let removed = 0;
+  let removedTags: string[] = [];
   // Diff base, so the response can say what actually changed. Read in the
   // transaction, after the lock, so another sync cannot slip in between.
-  let beforeByTag = new Map<string, { tag: string; status: string | null; group_no: number | null }>();
+  type Before = { tag: string; status: string | null; group_no: number | null; name: string | null };
+  let beforeByTag = new Map<string, Before>();
   let record: Awaited<ReturnType<typeof recordGroupsTab>> | null = null;
   try {
     await conn.query("begin");
     await lockClientTagsSync(conn);
-    const before = await conn.query<{ tag: string; status: string | null; group_no: number | null }>(
-      `select tag, status, group_no from client_tags`
-    );
+    const before = await conn.query<Before>(`select tag, status, group_no, name from client_tags`);
     beforeByTag = new Map(before.rows.map((r) => [r.tag, r]));
+    // More removals than one run may make: refused before anything is written.
+    const rem = removals(before.rows.map((r) => r.tag), list, maxRemovalsFrom(process.env));
+    if (rem.tooMany) {
+      await conn.query("rollback");
+      return NextResponse.json({ error: tooManyRemovalsMessage(rem), removeWouldBe: rem.remove }, { status: 409 });
+    }
+    removedTags = rem.remove;
     await conn.query(
       `insert into client_tags (tag, group_no, b2b_instance, b2c_instance, owner, status, name, client_type, source, synced_at)
        select * from unnest($1::text[], $2::int[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], array_fill(now(), array[$10::int]))
@@ -247,6 +210,7 @@ export async function POST() {
 
   const added: string[] = [];
   const statusChanged: Array<{ tag: string; from: string | null; to: string | null }> = [];
+  let namesChanged = 0;
   for (const c of list) {
     const b = beforeByTag.get(c.tag);
     if (!b) { added.push(c.tag); continue; }
@@ -254,6 +218,7 @@ export async function POST() {
     if ((b.status ?? null) !== (to ?? null)) {
       statusChanged.push({ tag: c.tag, from: (b.status as string | null) ?? null, to: to ?? null });
     }
+    if ((b.name ?? null) !== c.name) namesChanged++;
   }
 
   const churn = churnReport(groupsTab);
@@ -262,8 +227,9 @@ export async function POST() {
     action: "Clients Synced From Sheet",
     performedBy: profile.email ?? user.id,
     details:
-      `${list.length} tags in sheets · ${added.length} added · ` +
-      `${statusChanged.length} status changes · ${removed} removed · ` +
+      `${list.length} clients on the onboarding tab · ${added.length} added · ` +
+      `${statusChanged.length} status changes · ${namesChanged} names changed · ${removed} removed` +
+      `${removedTags.length ? ` (${removedTags.join(", ")})` : ""} · ` +
       (recorded
         ? `Groups tab: ${recorded.listed} listed, ${churn.dates.length} churn dates, ${churn.unreadable.length} unreadable`
         : "Groups tab: not recorded"),
@@ -274,7 +240,9 @@ export async function POST() {
     total: list.length,
     added,
     statusChanged,
+    namesChanged,
     removed,
+    removedTags,
     warnings,
     groupsTab: groupsTab ? { ...churn, recorded } : null,
   });
