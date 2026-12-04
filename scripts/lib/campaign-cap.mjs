@@ -2,8 +2,9 @@
 // attaches a lead to a campaign that already holds the cap's limit of leads.
 // This file is step 1 of the cap build, the push worker's guard
 // (scripts/push-worker.mjs). The leads it holds back are skipped with
-// CAP_REASON, the reason the refill (step 3) looks for when room appears; the
-// trim (step 2) and the refill come later. Shipped OFF.
+// CAP_REASON, the reason the refill (step 3) looks for when room appears. The
+// trim (step 2) is scripts/campaign-cap-trim.mjs; the refill comes later.
+// Shipped OFF.
 //
 // THE SWITCH: enrich_settings.campaign_cap = {"enabled": true, "limit": 50000}.
 // No row, or "enabled" anything but true, is off, and the worker attaches

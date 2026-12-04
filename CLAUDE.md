@@ -5580,6 +5580,86 @@ Now every push does, in the push worker (`scripts/lib/replyrouter-lists.mjs`).
   the reasons and no Bison call for a skipped lead; a client never copied waits;
   no exclusion copy = nothing pushed; untagged) and the route's switch.
 
+## 50K campaign cap, step 2: the trim (migration 145, 2026-12-04)
+
+Takes the excess out of every campaign over the cap that can still send:
+contacts never emailed in that campaign, newest lead first, until the campaign
+is at the cap. Every contact taken out is recorded for the refill (step 3) to
+put back first. A person runs it (`scripts/campaign-cap-trim.mjs`, rules in
+`scripts/lib/campaign-cap-trim.mjs`); nothing runs on its own.
+
+```
+node scripts/campaign-cap-trim.mjs --dry-run [--tag=ABC,XYZ] [--instance=…] [--campaign=<install>#<id>]
+node scripts/campaign-cap-trim.mjs --confirm=<plan id> [--only=<install>#<id>,…] [--max=N] [--lanes=2] [--rps=4]
+node scripts/campaign-cap-trim.mjs --status=<plan id>
+```
+
+- **The plan (`--dry-run`)** reads Bison's campaign lists (every page, or a
+  failure: a short list must never look complete) and plans every campaign over
+  the cap with its excess (`total_leads` minus the cap; on 2026-12-02 that count
+  equalled the listed contacts in 338 of 354 campaigns). Left alone, with why:
+  finished or archived, Nurture (ReplyRouter's), no client in the name, an
+  unknown client, not on the client's installs, worked by the trim in the last
+  hour (Bison's count may trail it), the client's ReplyRouter hard reset still
+  running. It reads each planned campaign's newest 30 contacts and says how many
+  would go. Removes nothing; works with the switch off.
+- **What may go** (`pickVerdict`, fails closed: anything missing, null or of
+  another type stays): this campaign's entry `in_sequence` with `emails_sent` 0
+  (a contact emailed by another campaign may go: a reply to that email belongs
+  there); no reply and no interest in any campaign entry, and the lead's own
+  reply count 0; not bounced, unsubscribed or inactive in the workspace. Bison's
+  campaign lead list carries all of it per row (checked live 2026-12-04).
+- **The real run (`--confirm`)** needs: the plan made in the last 24 hours (or
+  already started: run it again within 7 days to carry on), the cap switch ON
+  with the plan's limit (read again per campaign: switched off or a new limit
+  stops the run), and `REPLYROUTER_URL` + `HARD_RESET_FEED_KEY` (each client's
+  reset is read again right before its campaigns). One run at a time
+  (`worker_locks` `campaign-cap-trim`, renewed every 5 minutes). Per campaign it
+  takes out at most the plan's excess and at most the live excess, walking
+  Bison's lead list newest lead id first (`GET /api/campaigns/{id}/leads`,
+  cursor `{"leads.id":N}`, 15 a page) and removing in calls of up to 100
+  (`DELETE /api/campaigns/{id}/leads`) within ~10 s of reading them.
+  - A listed contact someone else took out first (the 422 names it) is not
+    recorded and counts toward the cap; near the end the live count is read once
+    more, so others' removals never push a campaign under the cap.
+  - Each contact is written `removing` BEFORE its call and `waiting` once Bison
+    says it is out; a run cut off between the two reads those contacts live
+    next time. A lost answer followed by a 422 = removed by us.
+  - After the first removal in a campaign two removed contacts are read live;
+    if Bison still has them `in_sequence`, that campaign stops `failed`.
+  - 429 = wait (Retry-After, else 45 s), every lane on that install. A first
+    SIGINT/SIGTERM or `--watchdog=<min>` stops between calls; run again to carry on.
+- **Order:** newest lead id first: the team's default until Nick answers
+  (Bison's list goes by lead id, which is close to "added last").
+- **Held at push are not here:** the push guard's held leads stay `push_items`
+  `skipped` with `campaign at the 50K cap`, as ReplyRouter's hard-reset import
+  records its own; the refill reads both.
+- **Tables (145, server-only, RLS on, no browser grants):**
+  `campaign_cap_trim_runs` (a plan and its real run), `campaign_cap_trims` (one
+  per campaign over the cap: planned or skipped, progress, cursor, what it left
+  in by why; a CHECK keeps `removed <= planned`), `campaign_cap_backlog` (one row
+  per contact: Bison id, address as Bison spells it, our `lead_id` when we hold
+  it, `removing` → `waiting`, later `restored` / `dropped` by step 3; one open row
+  per contact and campaign).
+- **For step 3:** a trimmed contact still has its `sent` push item, so the
+  refill must not let "already sent for this client" skip a `waiting` row.
+- **Size (12-03 numbers):** about 1.25M contacts in 45 campaigns; about 85K list
+  pages and 12.5K removal calls, so hours at 4 req/s and 2 lanes per install,
+  resumable.
+- **Rollout:** apply 145; the cap switch on; a dry run; then `--max=100` on one
+  campaign and look (Bison's count, a removed contact); then the rest.
+- **Tests:** `node --env-file=.env.local scripts/test-campaign-cap-trim.mjs`
+  (local database only, 145 applied, under the shared lock; made-up clients
+  `XQ7A` to `XQ7C`, a made-up Bison on two installs keeping its state in a file,
+  a made-up ReplyRouter feed; the cap is 20; no network; about 35 s): the rules
+  one by one; the plan (planned, skipped and why, the newest-30 look, paging, a
+  tag search, one campaign, no feed, worked in the last hour); every refusal and
+  the lease; `--max` then carrying on (newest first, exactly the excess, each
+  contact's record, calls of at most `--per-call`); too few that may go
+  (`short`); a 429; others' removals before and during the run; a lost answer;
+  a run that dies after a removal; Bison answering OK but keeping the contacts;
+  a reset; the watchdog; `--status`.
+
 ## Known issues / TODO
 
 - [ ] Reoon bulk endpoint batch size — confirm exact cap from docs before tuning `VALIDATION_BATCH_SIZE`
