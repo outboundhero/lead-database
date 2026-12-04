@@ -43,6 +43,7 @@ import { eligibilitySql, enqueueLeadCompanies, fitCheckOn, FIT_SKIP } from "./li
 import { isSharePush } from "./lib/overlap-topup.mjs";
 import { planTarget, inSequenceElsewhere, attachBody, verifyForced, itemOutcome } from "./lib/push-attach.mjs";
 import { CAP_REASON, CapTracker, campaignTotal, capKey, readCapSettings } from "./lib/campaign-cap.mjs";
+import { RR_GATE_SQL, readRrSettings, rrConfig, rrReadiness, rrSkipReason, syncPass } from "./lib/replyrouter-lists.mjs";
 import { directLookupUnsafe, exactEmailMatch } from "./lib/bison-lookup.mjs";
 import {
   appendExtraVars, extraVarsFor, fixedVariableName, holdsValue, installHasVariable, loadQuestionValues,
@@ -519,6 +520,56 @@ async function capNow() {
   return capSetting.value;
 }
 
+// REPLYROUTER'S LISTS (scripts/lib/replyrouter-lists.mjs; migration 144; switch
+// enrich_settings.replyrouter_lists, shipped OFF). The switch, read like the
+// cap's: at most every 30 s, a failed read keeps the last value.
+let rrSetting = null; // { at, value: { enabled } }
+async function rrNow() {
+  if (rrSetting && Date.now() - rrSetting.at < CAP_SETTING_TTL_MS) return rrSetting.value;
+  try {
+    const value = await readRrSettings(pool);
+    if (!rrSetting || rrSetting.value.enabled !== value.enabled) {
+      console.log(`replyrouter lists ${value.enabled ? "on: every push leaves out ReplyRouter's exclusions and service-area removals" : "off"}`);
+    }
+    rrSetting = { at: Date.now(), value };
+  } catch (e) {
+    if (!rrSetting) throw e;
+    console.warn(`replyrouter lists: could not read the switch (${e instanceof Error ? e.message : e}); it stays ${rrSetting.value.enabled ? "on" : "off"}`);
+    rrSetting.at = Date.now();
+  }
+  return rrSetting.value;
+}
+// The copies' sync runs in this worker only when it has the three variables
+// (any one worker with them keeps every copy fresh; a lease in rr_sync_state
+// lets one at a time copy a list). The check itself only reads the copies.
+const RR = rrConfig(env);
+const rrOwner = randomUUID();
+let rrSyncing = false;
+async function rrSyncTick() {
+  if (!RR.ok || rrSyncing || shuttingDown) return;
+  rrSyncing = true;
+  try {
+    for (const r of await syncPass(pool, RR, { owner: rrOwner })) {
+      if (r.status === "error") console.warn(`replyrouter lists: ${r.feed}${r.tag ? ` ${r.tag}` : ""} not copied: ${r.error}`);
+      else if (r.status === "ok" || r.status === "partial") {
+        console.log(`replyrouter lists: ${r.feed}${r.tag ? ` ${r.tag}` : ""} copied` +
+          (r.feed === "exclusions" ? ` (${r.rows} change(s) in ${r.pages} page(s)${r.status === "partial" ? ", more next pass" : ""})`
+            : ` (${r.full ? "full" : "changes"}: ${r.contacts} contact(s), ${r.places} place(s)${r.droppedPlaces ? `, ${r.droppedPlaces} unusable place(s) left out` : ""})`));
+      }
+    }
+  } catch (e) {
+    console.warn(`replyrouter lists: sync pass failed: ${e instanceof Error ? e.message : e}`);
+  } finally {
+    rrSyncing = false;
+  }
+}
+let rrWaitLoggedAt = 0;
+const rrWaitLog = (msg) => {
+  if (Date.now() - rrWaitLoggedAt < 60_000) return;
+  rrWaitLoggedAt = Date.now();
+  console.warn(`replyrouter lists: ${msg}`);
+};
+
 // ---------------------------------------------------------------------------
 // Queue plumbing — every item write is fenced on the claim_token taken at claim
 // time (push_items PK is (batch_id, lead_id)).
@@ -813,6 +864,18 @@ async function pushCycle() {
   // The cap's switch, before anything is claimed: a failed read stops the cycle
   // here, never with leads claimed.
   const cap = await capNow();
+  // ReplyRouter's lists, the same way. While the check is on and the exclusion
+  // list has never been read to the end, nothing is claimed: no push runs
+  // without it (the sync, rrSyncTick, fills it in).
+  const rr = await rrNow();
+  if (rr.enabled) {
+    const r0 = await rrReadiness(pool, []);
+    if (!r0.exclusions) {
+      rrWaitLog(r0.missing ? "the check is on but migration 144 is not applied: no push runs"
+        : `the check is on and ReplyRouter's exclusion list has not been copied yet: no push runs${RR.ok ? "" : ` (this worker cannot copy it: no ${RR.missing.join(", ")})`}`);
+      return false;
+    }
+  }
 
   // OLDEST BATCHES FIRST, and only a few of them at a time.
   //
@@ -1080,6 +1143,45 @@ async function pushCycle() {
     });
   }
 
+  // REPLYROUTER'S LISTS, the check (scripts/lib/replyrouter-lists.mjs): one
+  // statement per client per cycle, like the eligibility above, against the
+  // copies. A client whose service-area list was never copied waits: its leads
+  // go back to the queue untouched.
+  const rrSkip = new Map(); // `${tag}|${leadId}` -> reason
+  const rrWait = new Set(); // tags ('' = no client) whose leads go back untouched
+  const rrCount = { skipped: 0, waited: 0 };
+  if (rr.enabled) {
+    const byTag = new Map();
+    for (const it of items) {
+      const tag = String(batchOf.get(it.batch_id)?.client_tag ?? "").trim().toUpperCase();
+      if (!byTag.has(tag)) byTag.set(tag, []);
+      byTag.get(tag).push(it.lead_id);
+    }
+    // Claimed leads are at stake here: a failure sends them back untouched
+    // rather than throwing the cycle (which would strand them as 'pushing').
+    try {
+      const ready = await rrReadiness(pool, [...byTag.keys()]);
+      for (const tag of byTag.keys()) {
+        if (!ready.exclusions || (tag && ready.tags.get(tag) !== true)) rrWait.add(tag);
+      }
+      await runPool([...byTag.entries()].filter(([tag]) => !rrWait.has(tag)), 4, async ([tag, leadIds]) => {
+        try {
+          const { rows } = await pool.query(RR_GATE_SQL, [[...new Set(leadIds)], tag || null]);
+          for (const r of rows) {
+            const why = rrSkipReason(r);
+            if (why) rrSkip.set(`${tag}|${r.id}`, why);
+          }
+        } catch (e) {
+          rrWait.add(tag);
+          rrWaitLog(`could not check ${tag || "untagged"} leads: ${e instanceof Error ? e.message : e}`);
+        }
+      });
+    } catch (e) {
+      for (const tag of byTag.keys()) rrWait.add(tag);
+      rrWaitLog(`could not read the copies' state: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+
   // CONCURRENT, not serial. Each lead is mostly WAITING on Bison (a ~274ms
   // lookup, then a create), so one-at-a-time left the process idle for most of
   // every second. Items are independent — each write is fenced on its own claim
@@ -1107,6 +1209,23 @@ async function pushCycle() {
     if (batch.client_tag && ineligible.has(`${batch.client_tag}|${item.lead_id}`)) {
       await setItem(item, token, { status: "skipped", error: "ineligible per client targeting at push time", claimed_at: null });
       return;
+    }
+    // REPLYROUTER'S LISTS (only while the check is on): a client whose copy is
+    // not here yet waits, untouched; a lead on a list is skipped with its reason,
+    // before any Bison call.
+    if (rr.enabled) {
+      const rrTag = String(batch.client_tag ?? "").trim().toUpperCase();
+      if (rrWait.has(rrTag)) {
+        await releaseItems([item], token);
+        rrCount.waited++;
+        return;
+      }
+      const rrWhy = rrSkip.get(`${rrTag}|${item.lead_id}`);
+      if (rrWhy) {
+        await setItem(item, token, { status: "skipped", error: rrWhy, claimed_at: null });
+        rrCount.skipped++;
+        return;
+      }
     }
     // Fit gate (only while it applies to the client): no score yet, or no key to score by.
     const fitReason = batch.client_tag ? fitSkip.get(`${batch.client_tag}|${item.lead_id}`) : undefined;
@@ -1497,6 +1616,12 @@ async function pushCycle() {
     console.log(`campaign cap: held ${n} lead(s) for the refill: ` +
       [...capHeld.entries()].map(([k, c]) => `${k} (${c})`).join(", "));
   }
+  if (rrCount.skipped) console.log(`replyrouter lists: skipped ${rrCount.skipped} lead(s) on ReplyRouter's lists`);
+  if (rrCount.waited) {
+    rrWaitLog(`${rrCount.waited} lead(s) went back to the queue: no copy yet of the service-area list of ` +
+      [...rrWait].map((t) => t || "untagged batches").join(", "));
+    await sleep(POLL_MS); // they are claimed again next cycle: never spin on them
+  }
   if (TIMING) {
     const total = Date.now() - t.start;
     console.log(
@@ -1519,8 +1644,15 @@ console.log(
   `focus ${BATCH_FOCUS === 0 ? "all batches" : `${BATCH_FOCUS} per install`}, ` +
   `owns ${INSTANCE ?? (SPAN_ONLY ? "batches spanning 2 installs" : "every install")}, ` +
   `parallel sending ${ALLOW_PARALLEL ? "on" : "off"}, spot check ${SPOT_CHECK}, ` +
-  `keys: ${Object.keys(KEY_MAP).length} mapped${DEFAULT_KEY ? " + default" : ""}${ONCE ? ", once" : ""}`
+  `keys: ${Object.keys(KEY_MAP).length} mapped${DEFAULT_KEY ? " + default" : ""}${ONCE ? ", once" : ""}, ` +
+  `replyrouter lists sync ${RR.ok ? "on" : `off (no ${RR.missing.join(", ")})`}`
 );
+if (RR.ok) {
+  // One pass before the first cycle (a PUSH_WORKER_ONCE run is then
+  // deterministic), then every 30 s beside the cycles.
+  await rrSyncTick();
+  if (!ONCE) setInterval(() => { void rrSyncTick(); }, 30_000).unref();
+}
 let lastSweep = 0;
 let lastRefresh = 0;
 while (!shuttingDown) {

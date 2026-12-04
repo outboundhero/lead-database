@@ -10,6 +10,7 @@ import { findCursorForRangeStart } from "@/lib/exports/skip-cursor";
 import { getPool } from "@/lib/db/pool";
 import { gateEnabled } from "../../../../../scripts/lib/enrich/fit-push.mjs";
 import { capEnabled } from "../../../../../scripts/lib/campaign-cap.mjs";
+import { rrEnabled } from "../../../../../scripts/lib/replyrouter-lists.mjs";
 
 // Push leads into an Email Bison campaign (two-step: create in Bison, then
 // attach to campaign — see src/lib/bison/push-leads.ts). Runs synchronously
@@ -87,6 +88,23 @@ export async function POST(request: NextRequest) {
   } catch (e) {
     return NextResponse.json(
       { error: `Failed to read the campaign cap: ${e instanceof Error ? e.message : String(e)}` },
+      { status: 500 }
+    );
+  }
+
+  // REPLYROUTER'S LISTS (scripts/lib/replyrouter-lists.mjs; shipped OFF): this
+  // route does not check ReplyRouter's exclusions or service-area removals.
+  // While that check is on it is closed, as for the cap.
+  try {
+    if (await rrEnabled(getPool())) {
+      return NextResponse.json(
+        { error: "This push route is closed while ReplyRouter's exclusion and service-area check is on. Push from the Leads tab (Send to Bison), which applies it." },
+        { status: 410 }
+      );
+    }
+  } catch (e) {
+    return NextResponse.json(
+      { error: `Failed to read the ReplyRouter lists switch: ${e instanceof Error ? e.message : String(e)}` },
       { status: 500 }
     );
   }

@@ -285,6 +285,9 @@ VALIDATION_BATCH_SIZE         # default 100
 VALIDATION_REVALIDATE_DAYS    # default 45
 COSTING_API_KEY               # Bearer key ReplyRouter uses for GET /api/costing (web service only, ≥32 chars; unset/short = every call 500)
 COSTING_ENVIRONMENT           # optional; product.environment in the costing feed (default production)
+REPLYROUTER_URL               # push workers: ReplyRouter's address, for the copy of its exclusion + service-area lists (144)
+EXCLUSIONS_API_KEY            # push workers: ReplyRouter's key for GET /api/exclusions/blocked
+SERVICE_AREA_API_KEY          # push workers: ReplyRouter's key for GET /api/service-area/blocked
 EMAILBISON_KEYS               # JSON: instance domain -> token. FOUR Bison installs
                               #   group 1: app.outboundhero.co   + personal.cleaningoutbound.com
                               #   group 2: app.facilityreach.com + personal.outboundclean.com
@@ -5524,6 +5527,58 @@ the same reason, for the refill).
   a full campaign holds every lead before any Bison call; a count that cannot be
   read attaches nothing; the switch's limit; one open and one full target gives
   the partial note), off again, and the route's switch.
+
+## ReplyRouter's exclusions and service-area removals on every push (migration 144, 2026-12-04)
+
+ReplyRouter keeps contacts out of campaigns: its exclusion list (opt-outs, wrong
+person and similar) and each client's service-area removals. Our pushes applied
+neither (ReplyRouter's ask, 2026-12-04, "that applies to today's pushes too").
+Now every push does, in the push worker (`scripts/lib/replyrouter-lists.mjs`).
+
+- **Switch:** `enrich_settings.replyrouter_lists` = `{"enabled": true}`. No row
+  is off, and pushes run exactly as before.
+- **The copies** (144: `rr_exclusions`, `rr_service_area_blocks`,
+  `rr_service_area_places`, `rr_sync_state`; server-only, RLS on, no browser
+  grants). Any push worker with `REPLYROUTER_URL`, `EXCLUSIONS_API_KEY` and
+  `SERVICE_AREA_API_KEY` copies the lists, whether the check is on or not: one
+  pass at start, then every 30 s; each list at most every 5 minutes; one worker
+  at a time per list (a lease in `rr_sync_state`); a failed copy is tried again
+  after a minute, and the last good copy stays in use.
+  - Exclusions: `GET /api/exclusions/blocked`, as the changes since the last row
+    read (`since` + `after` = its change time and address, ReplyRouter's own
+    paging rule; 5,000 a page, at most 40 pages a pass, the rest at once after).
+  - Service area: `GET /api/service-area/blocked?tag=` for every client with a
+    push open. The contacts in full the first time and once a day, else the
+    changes since ReplyRouter's `next_since`; `removed_places` is the full list
+    on every read and replaces the client's rows (a cancelled change drops out).
+- **The check** (`RR_GATE_SQL`, one statement per client per cycle, before any
+  Bison call for the lead):
+  - excluded: skipped `ReplyRouter exclusion: <category>`, for every client;
+    scope `others` lets the clients in its `own_tags` keep the contact (an
+    untagged batch counts as another client);
+  - taken out of this client's service area: skipped for this client only;
+  - in a place this client removed, from its removal date (UTC): a ZIP place is
+    the first 5 digits of `leads.postal_code`; a city place is the city (case and
+    spaces aside) and the state together; a state place is `state_code`, a code
+    in `state`, or the state's name (`geo_admin1`). Exact, no radius, US leads
+    only (no country counts as US); other clients are not affected.
+  - A skipped lead is never retried and never reaches the refill.
+- **Never blind:** with the check on, no push runs until the exclusion list has
+  been read to the end once; a client whose service-area list was never copied
+  waits (its leads go back to the queue untouched and the worker sleeps a poll).
+- **`POST /api/bison/push`** answers 410 while the check is on, as for the cap.
+- **Not changed:** the share settle gives these skips its generic held note.
+- **Rollout:** apply 144; add the three variables to the push-worker services;
+  Deploy Latest Commit on them; wait for the "copied" log lines; switch on.
+- **Tests:** `node --env-file=.env.local scripts/test-push-rr-lists.mjs` (local
+  database only, 144 applied, under the shared lock; made-up clients `XQ6A` to
+  `XQ6C`; a made-up ReplyRouter paging and filtering exactly as its code at
+  2ac16ff; no network; about 10 s): the module, the copy (pages, changes only,
+  leases, failures, places replaced, readiness), the check's statement on
+  crafted leads (every scope, contacts, ZIP / city+state / state places, removal
+  dates, US only, other clients, untagged), the worker end to end (off; on with
+  the reasons and no Bison call for a skipped lead; a client never copied waits;
+  no exclusion copy = nothing pushed; untagged) and the route's switch.
 
 ## Known issues / TODO
 
