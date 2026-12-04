@@ -15,6 +15,11 @@
 //           entry); every write is logged with the file's sha256 and who ran it.
 // --only    these clients only (the starter list is written all the same).
 // --report  also writes the report to this file (outside the repo).
+// --clay-filters-only  (migration 147) with --apply, writes only each row's
+//           Clay search lists (clay_filters: titles, title match, titles left
+//           out, seniority, sizes, industries, people a company) into rows that
+//           exist: places, keywords, notes, flags and the starter list stay as
+//           stored. Each write is logged with the file's sha256.
 //
 // It refuses a layout other than normalized.json version 3 with its
 // seed_picks block, records the file's sha256, never touches client_targeting
@@ -27,7 +32,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import pg from "pg";
 import { loadGeo } from "./lib/aiark/geo.mjs";
-import { applySeed, isInside, planSeed, readSeedFile } from "./lib/aiark/linkedin-seed.mjs";
+import { applyClayFilters, applySeed, clayListsLine, isInside, planSeed, readSeedFile } from "./lib/aiark/linkedin-seed.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -36,6 +41,7 @@ const flag = (name) => {
   return i >= 0 ? args[i + 1] ?? null : null;
 };
 const APPLY = args.includes("--apply");
+const CLAY_ONLY = args.includes("--clay-filters-only");
 const file = flag("file");
 const reportFile = flag("report");
 const only = flag("only") ? flag("only").split(",").map((t) => t.trim().toUpperCase()).filter(Boolean) : null;
@@ -83,15 +89,21 @@ try {
   await c.query(APPLY ? "BEGIN" : "BEGIN READ ONLY");
   await c.query("SET LOCAL lock_timeout = '5s'");
   const plan = await planSeed(c, seed, { only });
-  say(`${APPLY ? "Seeding" : "Dry run (nothing written)"}: ${seed.clients.length} clients in the file, sha256 ${seed.sha256}`);
+  say(`${APPLY ? (CLAY_ONLY ? "Writing the Clay lists only" : "Seeding") : "Dry run (nothing written)"}: ${seed.clients.length} clients in the file, sha256 ${seed.sha256}`);
   say(`  rows planned: ${plan.rows.length} (${plan.rows.filter((r) => r.kind === "people").length} people, ${plan.rows.filter((r) => r.kind === "companies").length} companies)`);
   say(`  starter list: ${plan.starter.items.length} keywords, version ${plan.starter.version}`);
   for (const s of plan.skipped) say(`  skipped ${s.tag}: ${s.why}`);
   for (const r of plan.rows) {
     const v = r.value;
     say(`  ${r.tag} ${r.kind}: ${v.include_locations.length} places, ${v.exclude_locations.length} left out, ${v.unplaced.length} unplaced, ${v.exclude_keywords.length} keywords${v.copied_from ? `, copied from ${v.copied_from}` : ""}${v.flags?.length ? ` [${v.flags.join(", ")}]` : ""}`);
+    say(`    Clay lists: ${clayListsLine(v.clay_filters)}`);
   }
-  if (APPLY) {
+  if (APPLY && CLAY_ONLY) {
+    const out = await applyClayFilters(c, plan, { sha256: seed.sha256, seededBy: `${os.userInfo().username}@${os.hostname()}` });
+    await c.query("COMMIT");
+    say(`Written (Clay lists only): rows ${summary(out.rows)}`);
+    for (const r of out.rows.filter((x) => x.status === "refused")) say(`  refused ${r.tag} ${r.kind}: ${(r.errors ?? []).join("; ")}`);
+  } else if (APPLY) {
     const out = await applySeed(c, plan, { sha256: seed.sha256, seededBy: `${os.userInfo().username}@${os.hostname()}`, geo: await loadGeoInOrder(c) });
     await c.query("COMMIT");
     say(`Written: starter list ${out.starter.status}; rows ${summary(out.rows)}`);

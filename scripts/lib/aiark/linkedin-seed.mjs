@@ -20,14 +20,21 @@
 //   4. writes the starter list once, then one row per client and kind
 //      (seedLinkedinRow): never over a person's save, nothing when unchanged,
 //      each write logged with the file's sha256;
-//   5. never touches client_targeting, the linkedin_sources switch or its list.
+//   5. never touches client_targeting, the linkedin_sources switch or its list;
+//   6. (migration 147) stores the search's own lists in clay_filters: its job
+//      titles, title match, titles left out, seniority, company sizes,
+//      industries and people a company, rebuilt from the copy's profiles,
+//      lists and the search's delta (clay-lists.mjs), with what AI Ark can't
+//      take listed. A kind copied from the other kind, or a search the copy
+//      holds no settings for, stores none: the standard filters apply.
 //
 // Plain JavaScript: the seed script and the tests share it.
 
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { LINKEDIN_FLAGS, LINKEDIN_KINDS, seedLinkedinRow, writeStarter } from "./linkedin-settings.mjs";
+import { LINKEDIN_FLAGS, LINKEDIN_KINDS, seedClayFilters, seedLinkedinRow, writeStarter } from "./linkedin-settings.mjs";
+import { clayFiltersFrom, rebuildClaySearch } from "./clay-lists.mjs";
 import { normTag } from "../enrich/settings.mjs";
 
 /** The normalized.json layout this seed reads: version 3, with seed_picks. */
@@ -51,7 +58,8 @@ export const PLACE_FIELDS = Object.freeze(["countries", "states", "states_exclud
  *   campaigns_not_seeded?: Array<{ kind: string, campaign: string | null, clay_tag: string, source_id: string, set_up_at: string,
  *                                  status: string, records: number | null }> }} SeedClient
  * @typedef {{ path: string, sha256: string, starter: { items: string[], version: number, source: string },
- *   clients: Array<[string, SeedClient]> }} SeedFile
+ *   clients: Array<[string, SeedClient]>, claySearches?: Record<string, ReturnType<typeof rebuildClaySearch>> }} SeedFile
+ *   claySearches: each pick's search rebuilt from the copy (by Clay source id; null when the copy holds no settings for it)
  */
 
 export class SeedLayoutError extends Error {
@@ -145,11 +153,20 @@ export function readSeedFile(file, { repoRoot }) {
   const errors = checkSeedLayout(json);
   if (errors.length) throw new SeedLayoutError(errors);
   const s = json.lists[STARTER_LIST];
+  const clients = Object.entries(json.seed_picks.clients);
+  const claySearches = {};
+  for (const [, c] of clients) {
+    for (const k of LINKEDIN_KINDS) {
+      const id = c?.[k]?.source_id;
+      if (id && !Object.hasOwn(claySearches, id)) claySearches[id] = rebuildClaySearch(json, id);
+    }
+  }
   return {
     path: realpathSync(file),
     sha256,
     starter: { items: s.items, version: s.version, source: typeof s.source === "string" ? s.source : "normalized.json" },
-    clients: Object.entries(json.seed_picks.clients),
+    clients,
+    claySearches,
   };
 }
 
@@ -822,12 +839,17 @@ export async function planSeed(db, file, { only = null, cities = null } = {}) {
       let keywords;
       let copied = null;
       let provenance;
+      let clayFilters = null;
       if (own) {
         const cv = conv[k];
         places = cv;
         keywords = kwClean(own.keywords_exclude);
         provenance = provenanceOf(own);
         notes.push(...cv.notes);
+        // The search's own lists (migration 147); none when the copy holds no settings for it.
+        const rebuilt = file.claySearches ? (file.claySearches[own.source_id] ?? null) : undefined;
+        if (rebuilt) clayFilters = clayFiltersFrom(rebuilt.settings, { kind: k });
+        else if (rebuilt === null) notes.push("The Clay copy holds no settings for this search, so the standard filters apply to its titles, sizes and industries.");
         if (inverted[k]) {
           places = conv[o];
           flags.push("review");
@@ -841,7 +863,11 @@ export async function planSeed(db, file, { only = null, cities = null } = {}) {
         }
         if (own.include_style?.length) {
           flags.push("include_style");
-          notes.push(`Clay's search also named what to find (${own.include_style.join(", ")}), which is not carried over: the standard filters apply.`);
+          notes.push(
+            clayFilters
+              ? `Clay's search also named what to find (${own.include_style.join(", ")}): its industries and seniority are sent where AI Ark has them; its keywords to find are not carried over.`
+              : `Clay's search also named what to find (${own.include_style.join(", ")}), which is not carried over: the standard filters apply.`
+          );
         }
       } else {
         copied = o;
@@ -871,6 +897,7 @@ export async function planSeed(db, file, { only = null, cities = null } = {}) {
           notes,
           flags: [...new Set(flags)],
           copied_from: copied,
+          clay_filters: clayFilters,
         },
         provenance,
       });
@@ -897,4 +924,42 @@ export async function applySeed(db, plan, { sha256, seededBy, geo }) {
     rows.push({ tag: r.tag, kind: r.kind, ...out });
   }
   return { starter, rows };
+}
+
+/**
+ * Writes only each planned row's Clay search lists (migration 147, the seed
+ * script's --clay-filters-only), inside the caller's transaction: the places,
+ * keywords, notes and flags already stored are left exactly as they are, and
+ * the starter list is not touched (seedClayFilters: a client and kind with no
+ * row is left alone; logged with the file's sha256).
+ *
+ * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db
+ * @param {Awaited<ReturnType<typeof planSeed>>} plan
+ * @param {{ sha256: string, seededBy: string }} opts
+ * @returns {Promise<{ rows: Array<{ tag: string, kind: string, status: string, errors?: string[] }> }>}
+ */
+export async function applyClayFilters(db, plan, { sha256, seededBy }) {
+  const rows = [];
+  for (const r of plan.rows) {
+    const out = await seedClayFilters(db, { tag: r.tag, kind: r.kind, clayFilters: r.value.clay_filters ?? null, sha256, seededBy });
+    rows.push({ tag: r.tag, kind: r.kind, ...out });
+  }
+  return { rows };
+}
+
+/** One line of a planned row's Clay lists, counts only (the report never prints a value). */
+export function clayListsLine(f) {
+  if (!f) return "standard filters";
+  const bands = (f.employee_bands ?? []).map((b) => (b.end ? `${b.start ?? 1}-${b.end}` : `${b.start ?? 1}+`)).join(" ") || "any size";
+  const notSent = (f.not_sent ?? []).length;
+  return [
+    f.titles?.length ? `${f.titles.length} titles (${String(f.title_mode).toLowerCase()})` : null,
+    f.exclude_titles?.length ? `${f.exclude_titles.length} titles left out` : null,
+    f.seniority?.length ? `${f.seniority.length} seniority` : null,
+    `size ${bands}`,
+    f.industries?.length ? `${f.industries.length} industries to find` : null,
+    `${f.exclude_industries?.length ?? 0} industries left out`,
+    f.people_per_company ? `${f.people_per_company} a company` : null,
+    notSent ? `${notSent} not sent` : null,
+  ].filter(Boolean).join(", ");
 }

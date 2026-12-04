@@ -8,6 +8,11 @@
 //   Ark people filters (client_people_filters) when it has them, here and on
 //   the AI Ark tab alike (filtersFor in standard-filters.mjs, scope "linkedin").
 //   The standard keywords and company types always go.
+//   A client whose row holds its own Clay search lists (clay_filters,
+//   migration 147, clay-lists.mjs) searches with those instead: its job
+//   titles, title match, titles left out, seniority, sizes, industries and
+//   people a company, as its Clay search held them (filters.from "clay"). They
+//   are for LinkedIn only: the AI Ark tab never reads them.
 //   The client's own, per kind (people, companies): places to include and to
 //   exclude, Clay values the seed could not place (shown, never searched), and
 //   excluded keywords (client_linkedin_settings).
@@ -48,6 +53,7 @@
 // Plain JavaScript: the routes, the worker, the seed script and the tests share it.
 
 import { accountFilters, cleanPeopleFilters, VALUE_MAX } from "./filters.mjs";
+import { clayFiltersOf } from "./clay-lists.mjs";
 import { placeKeyOf } from "./company-filters.mjs";
 import { readCompetitors } from "./competitors.mjs";
 import { cityKey, entryKey, findState, placeString } from "./geo.mjs";
@@ -69,8 +75,9 @@ import { normTag, starterFrom } from "../enrich/settings.mjs";
  * A client_linkedin_settings row as read (version = updated_at as text).
  * @typedef {LinkedinOwn & { client_tag: string, kind: LinkedinKind, notes: string[], flags: string[], source: "clay" | "manual",
  *   copied_from: LinkedinKind | null, clay_source_id: string | null, clay_campaign: string | null, clay_set_up_at: string | null,
- *   clay_fingerprint: string | null, seed_sha256: string | null, seeded_at: string | null, updated_by: string | null,
- *   created_at: string, updated_at: string, version: string }} LinkedinRow
+ *   clay_fingerprint: string | null, clay_filters: Record<string, unknown> | null, seed_sha256: string | null, seeded_at: string | null,
+ *   updated_by: string | null, created_at: string, updated_at: string, version: string }} LinkedinRow
+ *   clay_filters: the Clay search's own lists (migration 147; clay-lists.mjs), or null
  */
 /**
  * The starter keywords as read, with their row's version (updated_at as text).
@@ -83,7 +90,8 @@ import { normTag, starterFrom } from "../enrich/settings.mjs";
  *   tag: string, kind: LinkedinKind,
  *   from: "row" | "rules_and_starter",
  *   own: LinkedinOwn,
- *   filters: { value: Record<string, any>, from: "saved" | "cleaning" },
+ *   filters: { value: Record<string, any>, from: "clay" | "saved" | "cleaning", peoplePerCompany: number | null,
+ *     notSent: Array<{ field: string, value: string, why: string }>, renamed: Array<{ field: string, from: string, to: string }> },
  *   cleaning: true,
  *   keywords: { standard: string[], list: { name: string, from: "database" | "fallback", terms: number, added: string[] },
  *     own: string[], union: string[], sent: string[], checkedAfter: string[] },
@@ -97,7 +105,10 @@ import { normTag, starterFrom } from "../enrich/settings.mjs";
  *   version: string,
  * }} EffectiveLinkedin
  *   own: the client's own lists as stored (the row's, or derived for a client with no row: rules places, starter keywords);
- *   filters.from "cleaning": the standard filters (never "none" on LinkedIn);
+ *   filters.from "clay": the row's own Clay search lists (clay_filters), which win over the saved AI Ark filters and the
+ *     standard ones; "cleaning": the standard filters (never "none" on LinkedIn); peoplePerCompany: the Clay search's
+ *     people a company (null: the settings sheet's); notSent and renamed: Clay values AI Ark can't take, or takes under
+ *     another name, shown on the AI Ark tab;
  *   keywords.checkedAfter: keywords of the union AI Ark's request could not take: "checked after the pull (AI Ark limit)";
  *   keywords.list: the built-in competitors list (added: its terms the union holds beside the standard and own ones);
  *   competitors: the list as read (readCompetitors), which the request builders leave out too (the 069 seed when undefined);
@@ -128,7 +139,7 @@ export const LINKEDIN_FLAGS = Object.freeze({
   review: "Held for review: Clay's search left out the client's own cities, so this kind took the other kind's places",
   company_list: "Clay looked only inside a list of companies; seeded as a search of the area",
   whole_countries: "The places are whole countries",
-  include_style: "Clay's search named what to find (industries, keywords or seniority), which is not carried over",
+  include_style: "Clay's search named what to find (industries, keywords or seniority): industries and seniority are sent where AI Ark has them, keywords to find are not",
   unconfirmed_match: "The Clay tag's match to this client is not confirmed",
   campaigns_not_seeded: "The client's other Clay campaigns were not seeded (see the notes)",
 });
@@ -175,6 +186,12 @@ function unplacedOf(u) {
 /** Do two sets of lists hold the same values in the same order? */
 export function sameOwn(a, b) {
   return JSON.stringify(ownOf(a)) === JSON.stringify(ownOf(b));
+}
+
+/** JSON with every object's keys in order, so a value read back from jsonb (which reorders keys) compares equal. */
+export function canonJson(v) {
+  const sort = (x) => (Array.isArray(x) ? x.map(sort) : isObject(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, sort(x[k])])) : x);
+  return JSON.stringify(sort(v));
 }
 
 // ── Keywords (D-P4-3) ───────────────────────────────────────────────────────
@@ -536,9 +553,13 @@ export function resolveLinkedin({ tag, kind, row, targeting, starter, saved, cli
   if (own.include_locations.length && !search.include.length) {
     blockers.push(`None of ${t}'s ${fmtN(own.include_locations.length)} LinkedIn ${kind} places is inside its sending rules, so nothing would be searched. ${NOT_SEARCHED_FIX} Or change the LinkedIn places on the AI Ark tab.`);
   }
+  // The row's own Clay search lists win (migration 147); else the saved AI Ark filters, else the standard ones.
+  const clay = row ? clayFiltersOf(row.clay_filters) : null;
   const savedValue = saved ? Object.fromEntries(Object.entries(saved).filter(([k]) => k !== "version" && k !== "updated_at")) : null;
   const f = filtersFor(savedValue, { clientType, scope: "linkedin" });
-  const filters = { value: f.from === "saved" ? cleanPeopleFilters(f.value).value : f.value, from: f.from === "saved" ? "saved" : "cleaning" };
+  const filters = clay
+    ? { value: clay.value, from: "clay", peoplePerCompany: clay.peoplePerCompany, notSent: clay.notSent, renamed: clay.renamed }
+    : { value: f.from === "saved" ? cleanPeopleFilters(f.value).value : f.value, from: f.from === "saved" ? "saved" : "cleaning", peoplePerCompany: null, notSent: [], renamed: [] };
   const versions = {
     own: ownVersionOf({ row, targeting, starter }),
     filters: saved ? String(saved.version ?? "") || null : null,
@@ -568,7 +589,7 @@ export function resolveLinkedin({ tag, kind, row, targeting, starter, saved, cli
 // ── Reading (database) ──────────────────────────────────────────────────────
 
 const ROW_FIELDS = `client_tag, kind, include_locations, exclude_locations, unplaced, exclude_keywords, notes, flags, source, copied_from,
-  clay_source_id, clay_campaign, clay_set_up_at, clay_fingerprint, seed_sha256, seeded_at, updated_by, created_at, updated_at,
+  clay_source_id, clay_campaign, clay_set_up_at, clay_fingerprint, clay_filters, seed_sha256, seeded_at, updated_by, created_at, updated_at,
   updated_at::text AS version`;
 
 /**
@@ -785,11 +806,13 @@ export async function seedLinkedinRow(db, { tag, kind, value, provenance = {}, s
     clay_campaign: provenance.clay_campaign ?? null,
     clay_set_up_at: provenance.clay_set_up_at ?? null,
     clay_fingerprint: provenance.clay_fingerprint ?? null,
+    clay_filters: isObject(value?.clay_filters) ? value.clay_filters : null,
   };
   if (row) {
     const sameExtra =
       JSON.stringify([row.notes, row.flags, row.copied_from, row.clay_source_id, row.clay_campaign, row.clay_fingerprint]) ===
         JSON.stringify([extra.notes, extra.flags, extra.copied_from, extra.clay_source_id, extra.clay_campaign, extra.clay_fingerprint]) &&
+      canonJson(row.clay_filters ?? null) === canonJson(extra.clay_filters) &&
       (row.clay_set_up_at === null) === (extra.clay_set_up_at === null) &&
       (row.clay_set_up_at === null || new Date(row.clay_set_up_at).getTime() === new Date(extra.clay_set_up_at).getTime());
     if (sameExtra && sameOwn(row, own)) return { status: "unchanged" };
@@ -797,22 +820,55 @@ export async function seedLinkedinRow(db, { tag, kind, value, provenance = {}, s
   await db.query(
     `INSERT INTO client_linkedin_settings (client_tag, kind, include_locations, exclude_locations, unplaced, exclude_keywords, notes, flags,
                                            source, copied_from, clay_source_id, clay_campaign, clay_set_up_at, clay_fingerprint, seed_sha256,
-                                           seeded_at, updated_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'clay', $9, $10, $11, $12, $13, $14, now(), NULL)
+                                           seeded_at, updated_by, clay_filters)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'clay', $9, $10, $11, $12, $13, $14, now(), NULL, $15)
      ON CONFLICT (client_tag, kind) DO UPDATE
        SET include_locations = EXCLUDED.include_locations, exclude_locations = EXCLUDED.exclude_locations, unplaced = EXCLUDED.unplaced,
            exclude_keywords = EXCLUDED.exclude_keywords, notes = EXCLUDED.notes, flags = EXCLUDED.flags, source = 'clay',
            copied_from = EXCLUDED.copied_from, clay_source_id = EXCLUDED.clay_source_id, clay_campaign = EXCLUDED.clay_campaign,
            clay_set_up_at = EXCLUDED.clay_set_up_at, clay_fingerprint = EXCLUDED.clay_fingerprint, seed_sha256 = EXCLUDED.seed_sha256,
-           seeded_at = now(), updated_by = NULL`,
+           seeded_at = now(), updated_by = NULL, clay_filters = EXCLUDED.clay_filters`,
     [t, kind, JSON.stringify(own.include_locations), JSON.stringify(own.exclude_locations), JSON.stringify(own.unplaced), own.exclude_keywords,
-     extra.notes, extra.flags, extra.copied_from, extra.clay_source_id, extra.clay_campaign, extra.clay_set_up_at, extra.clay_fingerprint, sha256]
+     extra.notes, extra.flags, extra.copied_from, extra.clay_source_id, extra.clay_campaign, extra.clay_set_up_at, extra.clay_fingerprint, sha256,
+     extra.clay_filters === null ? null : JSON.stringify(extra.clay_filters)]
   );
   await db.query(
     `INSERT INTO client_linkedin_settings_log (client_tag, kind, action, seeded_by, seed_sha256, before, after) VALUES ($1, $2, 'seed', $3, $4, $5, $6)`,
     [t, kind, seededBy, sha256, row ? JSON.stringify({ from: "row", ...ownOf(row) }) : null, JSON.stringify({ from: "row", ...own, ...extra })]
   );
   return { status: row ? "replaced" : "written" };
+}
+
+/**
+ * The seed's write of a client's Clay search lists alone (migration 147, the
+ * seed's --clay-filters-only): the row's clay_filters and nothing else, so the
+ * places and keywords stay exactly as stored. A client and kind with no row is
+ * left alone (no_row); a row that already holds these lists is not written
+ * (unchanged). Lists no person edits, so a row a person saved gets them too.
+ * Logged as a seed write, with the row's own lists before and after unchanged.
+ * In the caller's transaction.
+ *
+ * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db
+ * @param {{ tag: string, kind: LinkedinKind, clayFilters: Record<string, unknown> | null, sha256: string, seededBy: string }} opts
+ * @returns {Promise<{ status: "written" | "unchanged" | "no_row" | "refused", errors?: string[] }>}
+ */
+export async function seedClayFilters(db, { tag, kind, clayFilters, sha256, seededBy }) {
+  const t = normTag(tag);
+  if (!LINKEDIN_KINDS.includes(kind)) return { status: "refused", errors: [`kind must be people or companies, not "${kind}"`] };
+  if (!/^[0-9a-f]{64}$/.test(String(sha256 ?? ""))) return { status: "refused", errors: ["the seed file's sha256 is missing"] };
+  if (!seededBy) return { status: "refused", errors: ["who ran the seed is missing"] };
+  const value = isObject(clayFilters) ? clayFilters : null;
+  await lockTag(db, t);
+  const row = await readLinkedinRow(db, t, kind, { lock: true });
+  if (!row) return { status: "no_row" };
+  if (canonJson(row.clay_filters ?? null) === canonJson(value)) return { status: "unchanged" };
+  await db.query(`UPDATE client_linkedin_settings SET clay_filters = $3 WHERE client_tag = $1 AND kind = $2`, [t, kind, value === null ? null : JSON.stringify(value)]);
+  const own = ownOf(row);
+  await db.query(
+    `INSERT INTO client_linkedin_settings_log (client_tag, kind, action, seeded_by, seed_sha256, before, after) VALUES ($1, $2, 'seed', $3, $4, $5, $6)`,
+    [t, kind, seededBy, sha256, JSON.stringify({ from: "row", ...own, clay_filters: row.clay_filters ?? null }), JSON.stringify({ from: "row", ...own, clay_filters: value })]
+  );
+  return { status: "written" };
 }
 
 /**

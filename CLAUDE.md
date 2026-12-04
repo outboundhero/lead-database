@@ -3776,6 +3776,31 @@ spends nothing.
   type. A client's saved AI Ark people filters (`client_people_filters`) replace the titles,
   sizes and industries; the standard keywords and company types always go. The AI Ark tab
   keeps its own rule (standard filters for `Cleaning` clients only): one function, two scopes.
+- **Each client's own Clay search lists (migration 147, 2026-12-05, user: "load them", so a
+  LinkedIn pull finds the people Clay did):** `client_linkedin_settings.clay_filters` holds,
+  per client and kind, the job titles, the title match (Clay's smart is `SMART`, "contain"
+  `WORD`, exact keyword match `STRICT`), titles left out, seniority, company sizes (Clay's
+  bands as AI Ark ranges, touching ones joined, clipped to an employee range), industries
+  to find and to leave out, and people a company of the client's Clay search
+  (`scripts/lib/aiark/clay-lists.mjs`). When a row holds them, that client's LinkedIn
+  searches use them in place of the saved AI Ark filters and the standard ones
+  (`filters.from` `clay`; the standard keywords, the competitors list and company types
+  still go), and a LinkedIn people run takes its people a company over the settings sheet's.
+  The AI Ark tab never reads them. An industry is sent as AI Ark's exact catalog value
+  (`scripts/lib/aiark/industries.mjs`: static.ai-ark.com/ark/industries.csv as read
+  2026-12-05, 902 values, plus LinkedIn's pre-2022 names for the same industry, e.g.
+  "Government Relations" is "government relations services"); LinkedIn's finer 2022
+  industries ("Courts of Law", "Hospitals") have no AI Ark value and are not mapped to a
+  broader one (that would leave out more than the client asked): they, Clay's job functions,
+  its keywords to find and a seniority AI Ark lacks are kept in `not_sent` with why and shown
+  on the AI Ark tab, never sent. Rebuilt by the seed from the Clay copy (each search's
+  profile, then its delta, then `clay_form.fields`, as the copy's how_to_read says); a kind
+  copied from the other kind, or a search the copy holds no settings for (22 of the 302
+  picks), stores none and keeps the standard filters. `--clay-filters-only` (with
+  `--apply`) writes this column alone into rows that exist, leaving places, keywords, notes
+  and flags as stored; each write is logged. No person edits it, so a manager's save keeps it.
+  Measured on the copy (280 searches): 0 errors; per search about 9 industries left out are
+  not sent; 61 searches take 13 people a company, others 3 to 17.
 - **Each client's own, per kind** (people, companies): places to search, places left out
   and excluded keywords in `client_linkedin_settings` (server-only, RLS on, no policy),
   in `client_targeting`'s place format. Seeded from the client's newest Clay search of each
@@ -3908,11 +3933,18 @@ spends nothing.
 - ⚠ **Migration 128 must be in the database before this code runs:** the pulls list reads
   `aiark_company_runs.source`, every company pull writes it, and the worker's people runs
   and copy steps read the new columns. Order: 125, 126, 127, then 128.
+- ⚠ **Migration 147 must be in the database before the code that reads `clay_filters`:** every
+  read of a client's LinkedIn row selects it (the AI Ark tab's card, counts, pulls and people
+  runs). It adds the nullable column and a check (an object or nothing), nothing else.
 - **Tests:** stop the worker, then `LITEST_TMP=<folder outside the repo> node --env-file=.env.local
   scripts/test-linkedin.mjs` (local database only; made-up `LITEST_` clients, invented places
   and keywords, removed at the end; every setting put back). No network: AI Ark answers
   through the demo transport and `fetch` refuses every address. Part R runs the routes for
-  real through the TypeScript loader. The six suites of phases 2 and 3 must still pass.
+  real through the TypeScript loader. Part Q and C10d (147) cover the Clay lists: the industry
+  list and renames, a search rebuilt from a made-up copy, its lists as AI Ark filters, the
+  resolver and request bodies, a people run's people a company, the seed's writes, a
+  manager's save keeping them and `--clay-filters-only`. The six suites of phases 2 and 3 must
+  still pass.
 
 ### Inbound URLs (migration 129)
 

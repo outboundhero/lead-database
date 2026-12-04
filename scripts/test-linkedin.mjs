@@ -34,6 +34,11 @@
 //      rails: with linkedin_sources off, the AI Ark tab, company pulls, people
 //      runs, pushes and exports behave exactly as before 128
 //   R. (Builder L2) the routes and their refusals
+//   Q. (migration 147) each client's own Clay search lists: AI Ark's industry
+//      list and LinkedIn's renames, a search rebuilt from a made-up copy, its
+//      lists as AI Ark filters (what can't be sent named), the resolver and the
+//      request bodies using them for LinkedIn only, the seed's writes, a
+//      manager's save keeping them, and the Clay lists written alone
 
 import pg from "pg";
 import os from "node:os";
@@ -56,14 +61,16 @@ import { cityKey } from "./lib/aiark/geo.mjs";
 import { excludedTitlesFor, peopleSourceInfo, peopleSources } from "./lib/aiark/people-requests.mjs";
 import { filtersFor, scopeOf, standardFor } from "./lib/aiark/standard-filters.mjs";
 import {
-  canonEntry, checkPlaces, cleanOwnInput, keywordsFor, linkedinSettingsFor, logFor, narrowPlaces, NOT_SEARCHED, NOT_SEARCHED_EXCLUDED, NOT_SEARCHED_FIX, outsideRules,
-  ownOf, ownVersionOf, placeFromText, placeText, readLinkedinRow, readStarter, resolveLinkedin, saveLinkedinSettings, seedLinkedinRow, writeStarter,
+  canonEntry, canonJson, checkPlaces, cleanOwnInput, keywordsFor, linkedinSettingsFor, logFor, narrowPlaces, NOT_SEARCHED, NOT_SEARCHED_EXCLUDED, NOT_SEARCHED_FIX, outsideRules,
+  ownOf, ownVersionOf, placeFromText, placeText, readLinkedinRow, readStarter, resolveLinkedin, saveLinkedinSettings, seedClayFilters, seedLinkedinRow, writeStarter,
 } from "./lib/aiark/linkedin-settings.mjs";
+import { bandsFrom, clayFiltersFrom, clayFiltersOf, findClaySearch, rebuildClaySearch } from "./lib/aiark/clay-lists.mjs";
+import { AIARK_INDUSTRIES, aiarkIndustry, LINKEDIN_RENAMES } from "./lib/aiark/industries.mjs";
 import {
   EXCLUDE_PLACES_BYTES, LINKEDIN_LABELS, linkedinCompanyRequests, linkedinPeopleRequests, linkedinRunFilters, linkedinTargeting,
 } from "./lib/aiark/linkedin-requests.mjs";
 import { bringCompanyIn, linkedinCompanyFor, pickArea } from "./lib/aiark/linkedin-people.mjs";
-import { buildCityIndex, checkSeedLayout, convertPick, planSeed, readSeedFile, SeedLayoutError } from "./lib/aiark/linkedin-seed.mjs";
+import { applyClayFilters, buildCityIndex, checkSeedLayout, clayListsLine, convertPick, planSeed, readSeedFile, SeedLayoutError } from "./lib/aiark/linkedin-seed.mjs";
 import { advanceOnePeopleRun, approveBuy, cancelPeopleRun, createPeopleRun, PeopleRunRefused, personRowCells } from "./lib/aiark/people-runs.mjs";
 import { CLIENT_ACTIONS, companyKeywordHit, companyTermHit, geoFor, resetClientChecks } from "./lib/enrich/client-checks.mjs";
 import { COMPANY_ACTIONS } from "./lib/enrich/company-actions.mjs";
@@ -669,6 +676,195 @@ function partO3() {
   check("a company with no room left gets nobody", pickArea(rows, { room: (c) => (c === "c1" ? 0 : 2), maxBuys: 100 }).every((x) => x.company_id !== "c1"));
 }
 
+// ── Q. Each client's own Clay search lists (migration 147) ──────────────────
+
+/** A made-up Clay copy with profiles, named lists and searches (invented values only), for the rebuild. */
+function madeUpClayCopy() {
+  return {
+    profiles: {
+      "p-people": {
+        kind: "people",
+        settings: {
+          titles: { base: "titles.Q" }, exclude_titles: { base: "exclude_titles.Q" }, title_mode: "smart", seniority: null,
+          industries_exclude: { base: "industries.Q" }, sizes: ["2-10", "11-50", "51-200"], countries: ["United States"], limit: 25000, limit_per_company: 13,
+        },
+      },
+      "p-companies": { kind: "companies", settings: { industries_exclude: { base: "industries.Q" }, sizes: ["2-10", "11-50", "10,001+"], countries: ["United States"], limit: 25000 } },
+    },
+    lists: {
+      "titles.Q": { items: ["Quux Manager", "Quux Director", "Quux Supervisor"] },
+      "titles.Q2": ["Zorb Lead"],
+      "exclude_titles.Q": ["Quux Intern", "Quux Student"],
+      "industries.Q": ["Facilities Services", "Government Relations", "Courts of Law", "Food & Beverages"],
+    },
+    clients: {
+      LITEST_CL: {
+        lists: { seniority: ["Owner", "C-Suite", "Certified"], kw: ["quux things"] },
+        searches: [
+          {
+            kind: "people", source_id: "s_q_people", profile: "p-people",
+            delta: { titles: { add: ["Zorb Captain"], remove: ["quux  supervisor"] }, exclude_titles: null, seniority: "@seniority", limit_per_company: 7, keywords_include: "@kw" },
+            clay_form: { fields: { title_mode: "contain" }, clay_only: { cluster_count: 5 } },
+          },
+          {
+            kind: "companies", source_id: "s_q_companies", profile: "p-companies", delta: { sizes: { from_size_split: true } },
+            size_split: { parts: [{ source_id: "s_q_companies", sizes: ["51-200", "201-500"] }, { source_id: "s_q_other", sizes: ["1"] }] },
+          },
+          { kind: "people", source_id: "s_q_base", profile: "p-people", delta: { titles: { base: "titles.Q2" }, industries_exclude: { base: "industries.MISSING" } } },
+        ],
+      },
+    },
+  };
+}
+
+function partQ() {
+  section("Q1. AI Ark's industry list and LinkedIn's renames (migration 147)");
+  check("the catalog: 902 values, once each, all lower case",
+    AIARK_INDUSTRIES.length === 902 && new Set(AIARK_INDUSTRIES).size === 902 && AIARK_INDUSTRIES.every((v) => v === v.toLowerCase()));
+  check("every rename names a catalog value", Object.values(LINKEDIN_RENAMES).every((v) => AIARK_INDUSTRIES.includes(v)));
+  const ind = (n) => JSON.stringify(aiarkIndustry(n));
+  check("a name AI Ark has: the same value; a rename: AI Ark's name for the same industry; a finer industry: none",
+    ind("Facilities Services") === '{"value":"facilities services","how":"same"}' && ind("Government Relations") === '{"value":"government relations services","how":"renamed"}' &&
+      ind("Food & Beverages") === '{"value":"food and beverage services","how":"renamed"}' && aiarkIndustry("Courts of Law") === null && aiarkIndustry("") === null);
+
+  section("Q2. A Clay search rebuilt from the copy: profile, delta, clay_form");
+  const copy = madeUpClayCopy();
+  const people = rebuildClaySearch(copy, "s_q_people");
+  check("the base list less 'remove' (matched trimmed, case-folded, spaces collapsed), then 'add'",
+    JSON.stringify(people?.settings.titles) === JSON.stringify(["Quux Manager", "Quux Director", "Zorb Captain"]), JSON.stringify(people?.settings.titles));
+  check("null unsets the profile's list; '@name' is the client's own list; a plain value replaces; clay_form.fields last",
+    people.settings.exclude_titles === null && JSON.stringify(people.settings.seniority) === JSON.stringify(["Owner", "C-Suite", "Certified"]) &&
+      people.settings.limit_per_company === 7 && people.settings.title_mode === "contain" && people.settings.countries[0] === "United States" && people.tag === "LITEST_CL");
+  const companies = rebuildClaySearch(copy, "s_q_companies");
+  check("from_size_split: the sizes of the split's part that is this search", JSON.stringify(companies?.settings.sizes) === JSON.stringify(["51-200", "201-500"]));
+  const based = rebuildClaySearch(copy, "s_q_base");
+  check("a delta's own base list; a list the copy lacks is named, never guessed",
+    JSON.stringify(based?.settings.titles) === JSON.stringify(["Zorb Lead"]) && JSON.stringify(based.unresolved) === JSON.stringify(["industries_exclude"]) &&
+      based.settings.industries_exclude?.length === 0);
+  check("a search the copy doesn't hold: null", rebuildClaySearch(copy, "s_nowhere") === null && findClaySearch(copy, null) === null);
+
+  section("Q3. Into AI Ark's filters");
+  const fp = clayFiltersFrom(people.settings, { kind: "people" });
+  check("titles and 'contain' as a WORD match, titles left out unset, people a company kept",
+    fp.title_mode === "WORD" && fp.titles.length === 3 && fp.exclude_titles.length === 0 && fp.people_per_company === 7);
+  check("seniority as AI Ark's levels, a level it lacks not sent; keywords to find not carried over",
+    JSON.stringify(fp.seniority) === JSON.stringify(["owner", "c_suite"]) && fp.not_sent.some((x) => x.field === "seniority" && x.value === "Certified") &&
+      fp.not_sent.some((x) => x.field === "keywords_include" && x.value === "quux things"));
+  check("touching size bands joined into one AI Ark range", JSON.stringify(fp.employee_bands) === JSON.stringify([{ start: 2, end: 200 }]));
+  check("industries left out: AI Ark's values, renames under its name, a finer one not sent with why",
+    JSON.stringify(fp.exclude_industries) === JSON.stringify(["facilities services", "government relations services", "food and beverage services"]) &&
+      fp.renamed.length === 2 && fp.renamed[0].from === "Government Relations" &&
+      fp.not_sent.some((x) => x.field === "industries_exclude" && x.value === "Courts of Law" && /no industry of this name/.test(x.why)));
+  const fc = clayFiltersFrom(companies.settings, { kind: "companies" });
+  check("a companies search: sizes and industries only",
+    fc.titles.length === 0 && fc.people_per_company === null && JSON.stringify(fc.employee_bands) === JSON.stringify([{ start: 51, end: 500 }]) && fc.exclude_industries.length === 3);
+  check("title modes: exact keyword match is STRICT, none set is SMART",
+    clayFiltersFrom({ titles: ["Quux"], title_exact_keyword_match: true }, { kind: "people" }).title_mode === "STRICT" &&
+      clayFiltersFrom({ titles: ["Quux"] }, { kind: "people" }).title_mode === "SMART");
+  const b = (sizes, o) => JSON.stringify(bandsFrom(sizes, o).bands);
+  check("size bands: gaps kept apart, the open top band, an employee range clips them, a range alone, a label that isn't one named",
+    b(["1", "11-50", "10,001+"]) === '[{"start":1,"end":1},{"start":11,"end":50},{"start":10001}]' &&
+      b(["2-10", "11-50", "51-200"], { min: 5, max: 100 }) === '[{"start":5,"end":100}]' && b([], { min: 4, max: 900 }) === '[{"start":4,"end":900}]' &&
+      bandsFrom(["huge"]).notSent[0]?.value === "huge");
+  check("people a company outside 1 to 100: not kept",
+    clayFiltersFrom({ titles: ["Q"], limit_per_company: 0 }, { kind: "people" }).people_per_company === null &&
+      clayFiltersFrom({ titles: ["Q"], limit_per_company: 101 }, { kind: "people" }).people_per_company === null);
+  const stored = clayFiltersOf({ ...fp, titles: [" Quux Manager ", "quux manager"], people_per_company: 500 });
+  check("the stored value checked: cleaned, people a company out of range dropped; nothing stored: null",
+    stored?.value.titles.length === 1 && stored.peoplePerCompany === null && stored.notSent.length === fp.not_sent.length &&
+      clayFiltersOf(null) === null && clayFiltersOf([1]) === null && clayFiltersOf("x") === null);
+
+  section("Q4. The resolver and the requests use a client's Clay lists, for LinkedIn only");
+  const rules = { include_locations: [place("Quuxville")], exclude_locations: [], version: "rules-q" };
+  const starter = { items: ["quux diner"], version: 1, source: "made up", sha256: null, seeded_at: null, updatedAt: "starter-q", loaded: true };
+  const rowOf = (kind, clay) => ({
+    client_tag: "LITEST_Q", kind, include_locations: [place("Quuxville")], exclude_locations: [], unplaced: [], exclude_keywords: ["quuxable diner"],
+    notes: [], flags: [], source: "clay", copied_from: null, clay_filters: clay, version: `row-${kind}`,
+  });
+  const savedFilters = { ...EMPTY_PEOPLE_FILTERS, titles: ["Saved Quux"], version: "saved-q" };
+  const ep = resolveLinkedin({ tag: "LITEST_Q", kind: "people", row: rowOf("people", fp), targeting: rules, starter, saved: savedFilters, clientType: "Cleaning" });
+  check("a row with Clay lists: they win over the saved AI Ark filters and the standard ones",
+    ep.filters.from === "clay" && JSON.stringify(ep.filters.value.titles) === JSON.stringify(fp.titles) && ep.filters.peoplePerCompany === 7 &&
+      ep.filters.notSent.length === fp.not_sent.length && ep.filters.renamed.length === 2);
+  check("... the standard keywords still go", ep.keywords.standard.length > 0 && ep.keywords.union.includes("quuxable diner"));
+  const none = resolveLinkedin({ tag: "LITEST_Q", kind: "people", row: rowOf("people", null), targeting: rules, starter, saved: savedFilters, clientType: "Cleaning" });
+  check("a row without them: as before (saved, else standard)", none.filters.from === "saved" && none.filters.peoplePerCompany === null && none.filters.notSent.length === 0);
+  check("the AI Ark tab's rule never reads them",
+    filtersFor(savedFilters, { clientType: "Cleaning", scope: "ai_ark" }).from === "saved" && filtersFor(null, { clientType: "Cleaning", scope: "ai_ark" }).from === "cleaning");
+  const pr = linkedinPeopleRequests({ effective: ep, geo: GEO });
+  const body = JSON.stringify(pr.requests);
+  check("the people search sends the Clay titles with their match, sizes and industries left out, nothing of the saved filters or not sent",
+    pr.requests.length > 0 && body.includes("Zorb Captain") && body.includes('"mode":"WORD"') && body.includes('"range":[{"start":2,"end":200}]') &&
+      body.includes("government relations services") && !body.includes("Saved Quux") && !body.includes("Courts of Law"),
+    pr.blockers.join("; "));
+  const ec = resolveLinkedin({ tag: "LITEST_Q", kind: "companies", row: rowOf("companies", fc), targeting: rules, starter, saved: null, clientType: "Cleaning" });
+  const cr = linkedinCompanyRequests({ effective: ec, geo: GEO });
+  const cbody = JSON.stringify(cr.requests);
+  check("the company search sends the Clay sizes and industries left out",
+    cr.requests.length > 0 && cbody.includes('"range":[{"start":51,"end":500}]') && cbody.includes("food and beverage services"), cr.blockers.join("; "));
+}
+
+async function partQdb(geo) {
+  section("Q5. Migration 147, the seed's write and a manager's save (rolled back)");
+  await rolledBack(async (c) => {
+    const st = await addMadeUpCities(c);
+    const T = tagOf("CLAYQ");
+    await makeClient(c, T, { places: [place("Quuxville", st.state)] });
+    const col = (await c.query(`SELECT data_type FROM information_schema.columns WHERE table_name = 'client_linkedin_settings' AND column_name = 'clay_filters'`)).rows[0];
+    check("clay_filters: a jsonb column", col?.data_type === "jsonb");
+    const lists = clayFiltersFrom(rebuildClaySearch(madeUpClayCopy(), "s_q_people").settings, { kind: "people" });
+    const value = {
+      include_locations: [place("Quuxville", st.state)], exclude_locations: [], unplaced: [], exclude_keywords: ["quuxable diner"], notes: [], flags: [], copied_from: null,
+      clay_filters: lists,
+    };
+    const prov = { clay_source_id: "s_q_people", clay_campaign: null, clay_set_up_at: "2026-07-01T00:00:00.000Z", clay_fingerprint: null };
+    const w1 = await seedLinkedinRow(c, { tag: T, kind: "people", value, provenance: prov, sha256: "f".repeat(64), seededBy: "litest@host", geo });
+    const r1 = await readLinkedinRow(c, T, "people");
+    check("the seed writes the Clay lists with the row", w1.status === "written" && r1?.clay_filters?.titles?.length === 3 && r1.clay_filters.people_per_company === 7);
+    const w2 = await seedLinkedinRow(c, { tag: T, kind: "people", value, provenance: prov, sha256: "f".repeat(64), seededBy: "litest@host", geo });
+    check("the same again, read back from jsonb (keys reordered): unchanged", w2.status === "unchanged" && canonJson(r1.clay_filters) === canonJson(lists));
+    await c.query("SAVEPOINT q");
+    let refused = null;
+    try {
+      await c.query(`UPDATE client_linkedin_settings SET clay_filters = '[1]'::jsonb WHERE client_tag = $1`, [T]);
+    } catch (e) {
+      refused = e;
+    }
+    await c.query("ROLLBACK TO SAVEPOINT q");
+    check("the column holds an object or nothing (a check refuses a list)", refused?.code === "23514", refused?.message ?? "no error");
+    const live = await linkedinSettingsFor(c, { tag: T, kind: "people" });
+    check("read live: the client's LinkedIn people search uses its Clay lists", live.filters.from === "clay" && live.filters.peoplePerCompany === 7);
+    const saved = await saveLinkedinSettings(c, { tag: T, kind: "people", input: { ...ownOf(r1), exclude_keywords: ["quux by hand"] }, version: live.versions.own, userId: randomUUID(), geo });
+    const r2 = await readLinkedinRow(c, T, "people");
+    check("a manager's save keeps the Clay lists",
+      saved.status === 200 && r2.source === "manual" && canonJson(r2.clay_filters) === canonJson(lists) && JSON.stringify(r2.exclude_keywords) === JSON.stringify(["quux by hand"]));
+
+    section("Q6. The Clay lists alone (the seed's --clay-filters-only)");
+    const changed = { ...lists, people_per_company: 9 };
+    const logN = async () => (await c.query(`SELECT count(*)::int AS n FROM client_linkedin_settings_log WHERE client_tag = $1`, [T])).rows[0].n;
+    const n0 = await logN();
+    const q1 = await seedClayFilters(c, { tag: T, kind: "people", clayFilters: changed, sha256: "f".repeat(64), seededBy: "litest@host" });
+    const r3 = await readLinkedinRow(c, T, "people");
+    const last = (await c.query(`SELECT action, seeded_by, before, after FROM client_linkedin_settings_log WHERE client_tag = $1 ORDER BY id DESC LIMIT 1`, [T])).rows[0];
+    check("written into a row a person saved, its places and keywords untouched",
+      q1.status === "written" && r3.clay_filters.people_per_company === 9 && r3.source === "manual" &&
+        JSON.stringify(r3.exclude_keywords) === JSON.stringify(["quux by hand"]) && r3.include_locations.length === 1);
+    check("... logged as a seed write: the lists the same before and after, the Clay lists before and after",
+      (await logN()) === n0 + 1 && last.action === "seed" && last.seeded_by === "litest@host" && last.before.clay_filters.people_per_company === 7 &&
+        last.after.clay_filters.people_per_company === 9 && JSON.stringify(last.before.exclude_keywords) === JSON.stringify(last.after.exclude_keywords));
+    const q2 = await seedClayFilters(c, { tag: T, kind: "people", clayFilters: changed, sha256: "f".repeat(64), seededBy: "litest@host" });
+    check("the same again: unchanged, nothing logged", q2.status === "unchanged" && (await logN()) === n0 + 1);
+    check("no row for the kind: left alone",
+      (await seedClayFilters(c, { tag: T, kind: "companies", clayFilters: changed, sha256: "f".repeat(64), seededBy: "x@y" })).status === "no_row" && !(await readLinkedinRow(c, T, "companies")));
+    check("no sha256 or no runner: refused",
+      (await seedClayFilters(c, { tag: T, kind: "people", clayFilters: changed, sha256: "", seededBy: "x@y" })).status === "refused" &&
+        (await seedClayFilters(c, { tag: T, kind: "people", clayFilters: changed, sha256: "f".repeat(64), seededBy: "" })).status === "refused");
+    const out = await applyClayFilters(c, { rows: [{ tag: T, kind: "people", value: { clay_filters: null } }, { tag: T, kind: "companies", value: { clay_filters: lists } }] }, { sha256: "f".repeat(64), seededBy: "litest@host" });
+    check("a planned row with no Clay lists clears them; a kind with no row is left alone",
+      JSON.stringify(out.rows.map((r) => r.status)) === '["written","no_row"]' && (await readLinkedinRow(c, T, "people")).clay_filters === null);
+  });
+}
+
 // ── C. Builder L1 ───────────────────────────────────────────────────────────
 
 const C_GEO_IDS = 9_990_100_000; // invented cities committed for part C, removed at the end
@@ -1063,6 +1259,17 @@ async function partC() {
     [heldPerson.id, n4Row.id, lpTables.people, T_PEOPLE, `held.${RUN}@${TEST_HOST}`.toLowerCase()]
   );
 
+  // Migration 147: a client whose LinkedIn row holds its own Clay lists. The run (rolled back) takes its people a company.
+  const clayRun = await rolledBack(async (c) => {
+    await c.query(`UPDATE client_linkedin_settings SET clay_filters = $2 WHERE client_tag = $1 AND kind = 'people'`,
+      [T_PEOPLE, JSON.stringify({ ...EMPTY_PEOPLE_FILTERS, titles: ["Quux Wrangler"], people_per_company: 5, not_sent: [], renamed: [] })]);
+    const eff = await linkedinSettingsFor(c, { tag: T_PEOPLE, kind: "people" });
+    return createPeopleRun(c, { tag: T_PEOPLE, mode: "demo", source: "linkedin", maxPeople: null, createdBy: null, settings: S, version: eff.version });
+  });
+  check("a client with its own Clay lists: the run takes its people a company over the sheet's, asks its titles, and says where they came from",
+    clayRun.filters.people_per_company === 5 && clayRun.filters.linkedin.filters_from === "clay" && JSON.stringify(clayRun.filters.bodies).includes("Quux Wrangler"),
+    JSON.stringify({ ppc: clayRun.filters.people_per_company, from: clayRun.filters.linkedin.filters_from }));
+
   const ptx = recording(ptx0);
   const run1 = await newPeopleRun(T_PEOPLE, { settings: S, version: peff.version });
   const run1Src = await one(`SELECT kind, label FROM enrich_sources WHERE id = $1`, [run1.source_id]);
@@ -1300,6 +1507,34 @@ async function partC10(g) {
     review.value.flags.includes("include_style") && review.value.flags.includes("unconfirmed_match") && review.value.flags.includes("campaigns_not_seeded") && review.value.notes.some((n) => /Made-up older/.test(n)));
   check("a tag with no client_tags row is skipped, with why", plan.skipped.some((s) => s.tag === "LITEST_NOT_A_CLIENT" && /client_tags/.test(s.why)));
 
+  section("C10d. The plan carries each search's own Clay lists (migration 147)");
+  const copyQ = madeUpClayCopy();
+  const fileQ = {
+    starter: { items: ["quux diner"], version: 1, source: "made up" },
+    clients: [
+      ["LITEST_Q1", { people: { ...pickOf({ states: ["Zedland"], cities: ["Quuxville"] }, ["quux one"]), source_id: "s_q_people" }, companies: null }],
+      ["LITEST_Q2", {
+        people: { ...pickOf({ states: ["Zedland"], cities: ["Quuxville"] }), source_id: "s_q_missing" },
+        companies: { ...pickOf({ states: ["Zedland"] }), source_id: "s_q_companies", include_style: ["industries_include"] },
+      }],
+    ],
+    claySearches: { s_q_people: rebuildClaySearch(copyQ, "s_q_people"), s_q_missing: null, s_q_companies: rebuildClaySearch(copyQ, "s_q_companies") },
+  };
+  const planQ = await planSeed(stubDb(["LITEST_Q1", "LITEST_Q2"]), fileQ, { cities: ix });
+  const rq = (t, k) => planQ.rows.find((r) => r.tag === t && r.kind === k);
+  check("an own search: its Clay lists",
+    rq("LITEST_Q1", "people")?.value.clay_filters?.titles.length === 3 && rq("LITEST_Q1", "people").value.clay_filters.people_per_company === 7);
+  check("a kind copied from the other: no Clay lists (the standard filters)",
+    rq("LITEST_Q1", "companies")?.value.copied_from === "people" && rq("LITEST_Q1", "companies").value.clay_filters === null);
+  check("a search the copy holds no settings for: none, and a note says so",
+    rq("LITEST_Q2", "people")?.value.clay_filters === null && rq("LITEST_Q2", "people").value.notes.some((n) => /holds no settings/.test(n)));
+  check("an include-style search: its industries go where AI Ark has them, and the note says so",
+    rq("LITEST_Q2", "companies")?.value.clay_filters?.exclude_industries.length === 3 && rq("LITEST_Q2", "companies").value.notes.some((n) => /sent where AI Ark has them/.test(n)));
+  const lineQ = clayListsLine(rq("LITEST_Q1", "people").value.clay_filters);
+  check("the report's line: counts only", lineQ === "3 titles (word), 2 seniority, size 2-200, 3 industries left out, 7 a company, 3 not sent" && clayListsLine(null) === "standard filters", lineQ);
+  check("a file read with no Clay copy in it: no lists, no note (as before 147)",
+    (await planSeed(stubDb(["LITEST_Q1"]), { ...fileQ, claySearches: undefined }, { cities: ix })).rows.every((r) => r.value.clay_filters === null && !r.value.notes.some((n) => /holds no settings/.test(n))));
+
   section("C10c. The seed CLI on a made-up file (local database)");
   const S1 = tagOf("SEED1");
   const S2 = tagOf("SEED2");
@@ -1308,14 +1543,18 @@ async function partC10(g) {
   const dir = mkdtempSync(path.join(process.env.LITEST_TMP ?? os.tmpdir(), "litest-seed-"));
   const starterBefore = await one(`SELECT value, updated_at FROM enrich_settings WHERE key = 'linkedin_starter_keywords'`);
   try {
+    const clayCopy = madeUpClayCopy();
     const v3 = {
       about: { version: 3, what: "made up for test-linkedin" },
-      lists: { "keywords_exclude.starter": { items: ["quux diner", "quux kiosk"], version: 1, source: "made up" } },
+      lists: { "keywords_exclude.starter": { items: ["quux diner", "quux kiosk"], version: 1, source: "made up" }, ...clayCopy.lists },
+      profiles: clayCopy.profiles,
+      // S1's people pick (t_litest) is a search of the made-up Clay copy; S2's companies pick is one the copy doesn't hold.
+      clients: { [S1]: { lists: {}, searches: [{ kind: "people", source_id: "t_litest", profile: "p-people", delta: {} }] } },
       seed_picks: {
         version: 1, rule: "made up",
         clients: {
           [S1]: { people: pickOf({ states: [g.stateName], cities: ["Quuxville", "Barville", "St. Quuxbury", "Greater Quuxville Area"] }, ["quuxable diner"]), companies: null },
-          [S2]: { people: null, companies: pickOf({ states: [g.stateName], cities: ["Farville"] }, []) },
+          [S2]: { people: null, companies: { ...pickOf({ states: [g.stateName], cities: ["Farville"] }, []), source_id: "t_litest_c" } },
         },
       },
     };
@@ -1341,6 +1580,18 @@ async function partC10(g) {
     if (saved.status !== 200) console.log(`  (the hand save answered ${saved.status}: ${saved.error})`);
     const apply3 = cli("--file", f, "--only", `${S1},${S2}`, "--apply");
     check("a person's save is kept by a later --apply", apply3.status === 0 && /kept_manual 1/.test(apply3.stdout) && JSON.stringify((await readLinkedinRow(pool, S1, "people")).exclude_keywords) === JSON.stringify(["quux saved by hand"]));
+    check("--apply wrote the search's Clay lists with the row; the dry run listed them as counts",
+      rowP?.clay_filters?.titles?.length === 3 && rowP.clay_filters.people_per_company === 13 && rowC?.clay_filters === null && /Clay lists: 3 titles \(smart\)/.test(dry.stdout));
+    // The Clay copy changes: --clay-filters-only writes the lists alone, even into the row a person saved.
+    v3.lists["titles.Q"] = { items: ["Quux Manager", "Quux Director", "Quux Supervisor", "Quux Chief"] };
+    writeFileSync(f, JSON.stringify(v3));
+    const n3 = await logCount();
+    const clayOnly = cli("--file", f, "--only", `${S1},${S2}`, "--apply", "--clay-filters-only");
+    const rowP4 = await readLinkedinRow(pool, S1, "people");
+    check("--clay-filters-only writes the Clay lists alone: the person's keywords and the places as they were, one log entry",
+      clayOnly.status === 0 && /Clay lists only/.test(clayOnly.stdout) && /written 1/.test(clayOnly.stdout) && rowP4.clay_filters?.titles?.length === 4 &&
+        JSON.stringify(rowP4.exclude_keywords) === JSON.stringify(["quux saved by hand"]) && rowP4.include_locations.length === 3 && rowP4.source === "manual" && (await logCount()) === n3 + 1,
+      `${clayOnly.stdout.slice(-300)} ${clayOnly.stderr.slice(-300)}`);
     const inRepo = cli("--file", path.join(REPO, "package.json"));
     const reportInRepo = cli("--file", f, "--report", path.join(REPO, "seed-report.txt"));
     writeFileSync(path.join(dir, "v2.json"), JSON.stringify({ ...v3, about: { version: 2 } }));
@@ -1847,8 +2098,10 @@ try {
   await cleanup();
   partA();
   partO3();
+  partQ();
   const geo = await loadGeo(pool);
   await partB(geo);
+  await partQdb(geo);
   await partC();
   await partR();
   section("Z. Nothing left the machine, and the database's sends are as they were");

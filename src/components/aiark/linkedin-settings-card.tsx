@@ -630,15 +630,25 @@ function Standard({ view }: { view: LinkedinSettingsView }) {
   return (
     <div>
       <p className="text-[12.5px] leading-relaxed">
-        {s.from === "saved"
-          ? "This client's own AI Ark people filters (above) replace the standard titles, sizes and industries: "
-          : "Same for every client, the standard filters: "}
+        {s.from === "clay"
+          ? "This client's own Clay search lists replace the standard titles, sizes and industries: "
+          : s.from === "saved"
+            ? "This client's own AI Ark people filters (above) replace the standard titles, sizes and industries: "
+            : "Same for every client, the standard filters: "}
         {view.kind === "people" ? `${fmt(s.titles)} job titles (${s.titleMode.toLowerCase()} match), ${fmt(s.excludeTitles)} titles left out, ` : ""}
-        {bands}, {fmt(s.excludeIndustries)} industries left out, no {types} companies, and {fmt(s.keywords.length)} standard keywords left out, sent first,
+        {bands}, {s.industries ? `${fmt(s.industries)} industries to find, ` : ""}
+        {fmt(s.excludeIndustries)} industries left out
+        {view.kind === "people" && s.peoplePerCompany ? `, at most ${fmt(s.peoplePerCompany)} people a company` : ""}, no {types} companies, and{" "}
+        {fmt(s.keywords.length)} standard keywords left out, sent first,
         then the {fmt(s.competitors.terms.length)} terms of the built-in list &ldquo;{s.competitors.name}&rdquo; (
         <Link href={s.competitors.editHref} className="underline">edit it on the Lists page</Link>).
-        {s.from === "saved" ? " The standard keywords, the list and company types still go." : ""}
+        {s.from !== "cleaning" ? " The standard keywords, the list and company types still go." : ""}
       </p>
+      {s.notSent.length > 0 && (
+        <p className="mt-1 text-[12px] leading-relaxed text-[var(--warning)]">
+          {fmt(s.notSent.length)} of the Clay search&apos;s values are not sent to AI Ark (it has no value for them): see the lists.
+        </p>
+      )}
       {s.competitors.note && <p className="mt-1 text-[12px] leading-relaxed text-[var(--warning)]">{s.competitors.note}</p>}
       <button type="button" onClick={() => setOpen((v) => !v)} className="mt-1 flex items-center gap-1 text-[12px] font-medium text-primary">
         <ChevronDown className={cn("size-3.5 transition-transform", open && "rotate-180")} />
@@ -648,13 +658,30 @@ function Standard({ view }: { view: LinkedinSettingsView }) {
         <div className="mt-2 space-y-2">
           {view.kind === "people" && <ChipList label="Job titles" items={s.filters.titles} />}
           {view.kind === "people" && <ChipList label="Titles left out" items={s.filters.exclude_titles} />}
+          {view.kind === "people" && s.filters.seniority.length > 0 && <ChipList label="Seniority" items={s.filters.seniority} />}
+          {s.filters.industries.length > 0 && <ChipList label="Industries to find" items={s.filters.industries} />}
           <ChipList label="Industries left out" items={s.filters.exclude_industries} />
+          {s.renamed.length > 0 && <ChipList label="Sent under AI Ark's name for the same industry" items={s.renamed.map((r) => `${r.from} = ${r.to}`)} />}
+          {notSentGroups(s.notSent).map((g) => (
+            <ChipList key={g.why} label={`Not sent: ${g.why}`} items={g.values} />
+          ))}
           <ChipList label="Standard keywords" items={s.keywords} />
           <ChipList label={`Competitors list: ${s.competitors.name}`} items={s.competitors.terms} />
         </div>
       )}
     </div>
   );
+}
+
+/** The Clay values not sent, one group per reason, values once each in their order. */
+function notSentGroups(list: Array<{ field: string; value: string; why: string }>): Array<{ why: string; values: string[] }> {
+  const by = new Map<string, string[]>();
+  for (const x of list) {
+    const values = by.get(x.why) ?? [];
+    if (!values.includes(x.value)) values.push(x.value);
+    by.set(x.why, values);
+  }
+  return [...by].map(([why, values]) => ({ why, values }));
 }
 
 function ChipList({ label, items }: { label: string; items: string[] }) {

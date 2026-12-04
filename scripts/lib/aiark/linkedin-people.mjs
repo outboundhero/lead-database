@@ -15,8 +15,9 @@
 //          bought), the client's exclusion terms and every one of its LinkedIn
 //          keywords on the company ("excluded", never bought), the registry.
 //          The Preview's company objects are kept for the run.
-//   Pick   once the Look is done: per AI Ark company, at most
-//          linkedin_sources.people_per_company, less the company's usable
+//   Pick   once the Look is done: per AI Ark company, at most the client's
+//          own Clay search's people a company (clay_filters, migration 147),
+//          else linkedin_sources.people_per_company, less the company's usable
 //          contacts already in the client's People table and this run's people
 //          already in the database there; people with a track phrase first
 //          (track order, then rank), then the others in AI Ark's order; every
@@ -127,7 +128,8 @@ export async function createLinkedinPeopleRun(db, { tag, mode, source, maxPeople
     linkedin: linkedinRunFilters(effective),
     bodies: built.requests,
     bodies_per_batch: 1,
-    people_per_company: s.linkedin_sources.people_per_company,
+    // The client's own Clay search's people a company (migration 147), else the settings sheet's.
+    people_per_company: effective.filters?.peoplePerCompany ?? s.linkedin_sources.people_per_company,
     pages_per_search: pp.pages_per_search,
     cleaning: true,
     notes: built.notes,

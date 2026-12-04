@@ -95,15 +95,27 @@ export interface LinkedinSettingsView {
     unplaced: Array<UnplacedValue & { suggestionTexts: string[] }>;
     exclude_keywords: string[];
   };
-  /** The same for every client (D-P4-1), read only: the standard filters, or the client's saved AI Ark people filters. */
+  /**
+   * Read only: the client's own Clay search lists (migration 147), else its saved AI Ark people filters, else the
+   * standard filters, the same for every client (D-P4-1).
+   */
   standard: {
-    from: "saved" | "cleaning";
+    /** clay: the client's own Clay search lists (migration 147), which replace the standard ones for its LinkedIn searches. */
+    from: "clay" | "saved" | "cleaning";
     titles: number;
     titleMode: string;
     excludeTitles: number;
     bands: EmployeeBand[];
+    /** Industries to find (a Clay search that named them), as AI Ark spells them. */
+    industries: number;
     excludeIndustries: number;
     companyTypes: string[];
+    /** The client's own Clay search's people a company, or null (the settings sheet's applies). */
+    peoplePerCompany: number | null;
+    /** Clay values AI Ark can't take, with why: not sent. */
+    notSent: Array<{ field: string; value: string; why: string }>;
+    /** Clay industry names AI Ark lists under its own name for the same industry. */
+    renamed: Array<{ field: string; from: string; to: string }>;
     /** The standard keywords, always sent first. */
     keywords: string[];
     /**
