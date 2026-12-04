@@ -1978,6 +1978,21 @@ async function partR() {
     check("GET /api/companies/people/setup: the LinkedIn people search (a client with no row: rules and starter)",
       ps.linkedin?.kind === "people" && ps.linkedin.from === "rules_and_starter" && ps.linkedin.places === 2 && ps.linkedin.keywords.union >= 2 && ps.linkedin.searches >= 1,
       JSON.stringify(ps.linkedin));
+    // Migration 147: the row client's people search with its own Clay lists (put back after).
+    await pool.query(`UPDATE client_linkedin_settings SET clay_filters = $2 WHERE client_tag = $1 AND kind = 'people'`, [
+      R, JSON.stringify({ ...EMPTY_PEOPLE_FILTERS, titles: ["Quux Wrangler"], people_per_company: 6, not_sent: [{ field: "industries_exclude", value: "Quux Courts", why: "made up" }], renamed: [] }),
+    ]);
+    const psClay = (await call(routes.peopleSetup.GET, { query: { tag: R } })).body;
+    const lsClay = (await get({ tag: R, kind: "people" })).body;
+    await pool.query(`UPDATE client_linkedin_settings SET clay_filters = NULL WHERE client_tag = $1 AND kind = 'people'`, [R]);
+    check("a client with its own Clay lists: the people panel's plan shows its people a company; the AI Ark tab shows the lists and what is not sent (147)",
+      psClay.linkedin?.switch?.peoplePerCompany === 6 && lsClay.people?.standard?.from === "clay" && lsClay.people.standard.peoplePerCompany === 6 &&
+        lsClay.people.standard.titles === 1 && lsClay.people.standard.notSent.length === 1 && lsClay.switch?.peoplePerCompany !== undefined,
+      JSON.stringify({ plan: psClay.linkedin?.switch, standard: lsClay.people?.standard ? { from: lsClay.people.standard.from, ppc: lsClay.people.standard.peoplePerCompany } : null }));
+    const psBack = (await call(routes.peopleSetup.GET, { query: { tag: R } })).body;
+    const sheetPpc = settingsFrom(await all(`SELECT key, value FROM enrich_settings`)).linkedin_sources.people_per_company;
+    check("... and without them, the settings sheet's people a company again",
+      sheetPpc !== 6 && psBack.linkedin?.switch?.peoplePerCompany === sheetPpc, JSON.stringify({ back: psBack.linkedin?.switch, sheetPpc }));
 
     section("R7. O1 and O2 as the page and the routes show them");
     // How the page reads the engine's answer, on a made-up one (the made-up geo of part A): the

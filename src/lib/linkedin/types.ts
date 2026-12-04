@@ -184,6 +184,10 @@ export interface LinkedinSwitchView {
   /** linkedin_companies and linkedin_people: the switch and the parent pipeline both on for the client. */
   companies: boolean;
   people: boolean;
+  /**
+   * The settings sheet's people a company; in the Companies tab's plan of a people search, the client's own Clay
+   * search's (migration 147) when it has one, as the run takes it.
+   */
   peoplePerCompany: number;
 }
 

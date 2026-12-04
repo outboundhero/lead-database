@@ -335,9 +335,11 @@ export async function linkedinPlanView(
   const e = await linkedinSettingsFor(c, { tag, kind });
   const built = linkedinPlanOf(e, g);
   const area = areaOf(e);
+  const sw = switchView(settings, tag);
   return {
     kind,
-    switch: switchView(settings, tag),
+    // A people search buys at most the client's own Clay search's people a company when it has one (migration 147).
+    switch: kind === "people" && e.filters.peoplePerCompany ? { ...sw, peoplePerCompany: e.filters.peoplePerCompany } : sw,
     from: e.from,
     places: e.own.include_locations.length,
     placesSent: area.sent.length,
