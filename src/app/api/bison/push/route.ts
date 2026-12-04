@@ -9,6 +9,7 @@ import { bisonAuthFor, bisonInstances, normalizeDomain } from "@/lib/bison/keys"
 import { findCursorForRangeStart } from "@/lib/exports/skip-cursor";
 import { getPool } from "@/lib/db/pool";
 import { gateEnabled } from "../../../../../scripts/lib/enrich/fit-push.mjs";
+import { capEnabled } from "../../../../../scripts/lib/campaign-cap.mjs";
 
 // Push leads into an Email Bison campaign (two-step: create in Bison, then
 // attach to campaign — see src/lib/bison/push-leads.ts). Runs synchronously
@@ -69,6 +70,23 @@ export async function POST(request: NextRequest) {
   } catch (e) {
     return NextResponse.json(
       { error: `Failed to read the fit gate: ${e instanceof Error ? e.message : String(e)}` },
+      { status: 500 }
+    );
+  }
+
+  // THE 50K CAMPAIGN CAP (scripts/lib/campaign-cap.mjs; shipped OFF): this
+  // route attaches without counting the campaign. While the cap is on it is
+  // closed; pushes go through /api/bison/push-batch, whose worker applies it.
+  try {
+    if (await capEnabled(getPool())) {
+      return NextResponse.json(
+        { error: "This push route is closed while the 50K campaign cap is on. Push from the Leads tab (Send to Bison), which applies the cap." },
+        { status: 410 }
+      );
+    }
+  } catch (e) {
+    return NextResponse.json(
+      { error: `Failed to read the campaign cap: ${e instanceof Error ? e.message : String(e)}` },
       { status: 500 }
     );
   }

@@ -5474,6 +5474,57 @@ the client's campaigns, the way an Exports push of those rows would.
   second round, two asks at once, a retried settle), held and dropped with their
   reasons, the route's key, the worker's ask and wiring, the fit panel.
 
+## 50K campaign cap, step 1: the push guard (2026-12-04)
+
+The team's rule (2026-12-02): no campaign holds more than 50,000 leads. Step 1
+is the push worker's guard; the trim of over-cap campaigns (step 2) and the
+1st/15th refill (step 3) come later. ReplyRouter caps its own attach paths
+(its hard-reset import records each lead it holds as a skipped push item with
+the same reason, for the refill).
+
+- **Switch:** `enrich_settings.campaign_cap` = `{"enabled": true, "limit": 50000}`.
+  No row, or `enabled` anything but `true`, is off, and the worker then does
+  exactly what it did before (it reads no campaign count). The worker reads the
+  switch at most every 30 s, so no deploy is needed to turn it on or off. A
+  failed read keeps the last value; with none read yet the cycle stops before it
+  claims anything.
+- **What it does** (`scripts/lib/campaign-cap.mjs`, `scripts/push-worker.mjs`):
+  each cycle first reads the count (`GET /api/campaigns/{id}`, `total_leads`) of
+  every campaign the claimed batches can attach to, at most once a minute a
+  campaign. A campaign read as full holds its leads before any lookup or create.
+  At attach time the room is checked again before each chunk (under 2 chunks of
+  room, the count is read again before every chunk); what does not fit is held.
+- **Held leads** are recorded like any other "will not go in": the item ends
+  `skipped` with `error = 'campaign at the 50K cap'` (`CAP_REASON`), or `sent`
+  with `partial: not added to #<id>: campaign at the 50K cap` when another
+  target took it. The refill looks for exactly this text. One log line per cycle
+  says what was held, per campaign.
+- **Bison's count trails an attach on an active campaign.** The tracker keeps
+  the last count read plus what this process attached since, and while this
+  process attached to the campaign within 10 minutes a new read never lowers
+  that (and never counts the same lead twice). After 10 minutes without an
+  attach from here a read is taken as it is again, so trimmed leads, or leads
+  Bison silently left out, stop counting.
+- **What it cannot see:** another process attaching at the same moment (the
+  span worker and an install worker can share a campaign). Each reads before it
+  attaches, so the overshoot is at most about a chunk or two. Accepted.
+- **Count unreadable** (an error, a 404, an answer without `total_leads`):
+  nothing is attached to that campaign and its leads are tried again, failing
+  after MAX_ATTEMPTS like any other attach error. Never attached on a guess.
+- **`POST /api/bison/push`** (the synchronous route no screen calls) answers 410
+  while the cap is on, as it does while the fit gate is on.
+- **Not changed:** the share settle (`scripts/lib/share/settle.mjs`) gives the
+  cap's skip its generic held note ("not sent: skipped by the push worker") and
+  retries it daily; a share push into a full campaign is held, never sent.
+- **Tests:** `node --env-file=.env.local scripts/test-push-cap.mjs` (local
+  database only, under the shared lock; made-up client `XQ5A`, made-up leads at
+  `xq5.xxtest.example`, a made-up Bison whose campaigns keep a count, one of them
+  trailing every attach; no network; about 25 s): the pure module, the worker
+  off (no count read) and on (exactly the room, with the count trailing or not;
+  a full campaign holds every lead before any Bison call; a count that cannot be
+  read attaches nothing; the switch's limit; one open and one full target gives
+  the partial note), off again, and the route's switch.
+
 ## Known issues / TODO
 
 - [ ] Reoon bulk endpoint batch size — confirm exact cap from docs before tuning `VALIDATION_BATCH_SIZE`

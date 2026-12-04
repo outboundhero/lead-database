@@ -42,6 +42,7 @@ import { espBucket } from "./lib/esp-bucket.mjs";
 import { eligibilitySql, enqueueLeadCompanies, fitCheckOn, FIT_SKIP } from "./lib/enrich/fit-push.mjs";
 import { isSharePush } from "./lib/overlap-topup.mjs";
 import { planTarget, inSequenceElsewhere, attachBody, verifyForced, itemOutcome } from "./lib/push-attach.mjs";
+import { CAP_REASON, CapTracker, campaignTotal, capKey, readCapSettings } from "./lib/campaign-cap.mjs";
 import { directLookupUnsafe, exactEmailMatch } from "./lib/bison-lookup.mjs";
 import {
   appendExtraVars, extraVarsFor, fixedVariableName, holdsValue, installHasVariable, loadQuestionValues,
@@ -201,6 +202,9 @@ const batchScope = (alias) =>
       ? `and (select count(distinct cc->>'instance_url')
                 from jsonb_array_elements(${alias}.campaigns) cc) > 1`
       : "";
+
+// The install domain a campaign's instance_url stands for (authFor's rule).
+const domainOf = (instanceUrl) => (instanceUrl ? normalizeDomain(instanceUrl) : DEFAULT_DOMAIN);
 
 // Returns { base, key, domain } for a campaign's instance, or null when no key covers it.
 function authFor(instanceUrl) {
@@ -482,6 +486,37 @@ function campaignInfo(auth, id) {
   campaignInfoCache.set(k, { at: Date.now(), p });
   p.catch(() => campaignInfoCache.delete(k));
   return p;
+}
+
+// THE 50K CAMPAIGN CAP (scripts/lib/campaign-cap.mjs; shipped OFF, switch
+// enrich_settings.campaign_cap). A campaign's lead count, read fresh every
+// time: campaignInfo above caches ten minutes and keeps no count. A campaign
+// Bison no longer has (404) or an answer without a count throws, and the leads
+// bound for it are tried again.
+async function campaignSize(auth, id) {
+  return campaignTotal(await bison(auth, "GET", `/api/campaigns/${encodeURIComponent(id)}`), id);
+}
+// What this process knows of each campaign's count, across cycles.
+const capTracker = new CapTracker();
+// The switch, read at most every 30 s. A failed read keeps the last value; with
+// none read yet it throws, and the cycle stops before it claims anything.
+const CAP_SETTING_TTL_MS = 30_000;
+let capSetting = null; // { at, value: { enabled, limit } }
+async function capNow() {
+  if (capSetting && Date.now() - capSetting.at < CAP_SETTING_TTL_MS) return capSetting.value;
+  try {
+    const value = await readCapSettings(pool);
+    const was = capSetting?.value;
+    if (!was || was.enabled !== value.enabled || was.limit !== value.limit) {
+      console.log(value.enabled ? `campaign cap on: no campaign gets more than ${value.limit} leads` : "campaign cap off");
+    }
+    capSetting = { at: Date.now(), value };
+  } catch (e) {
+    if (!capSetting) throw e;
+    console.warn(`campaign cap: could not read the switch (${e instanceof Error ? e.message : e}); it stays ${capSetting.value.enabled ? "on" : "off"}`);
+    capSetting.at = Date.now();
+  }
+  return capSetting.value;
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +810,9 @@ async function pushCycle() {
   const mark = (k, from) => { if (TIMING) t[k] = Date.now() - from; };
   const tClaim = Date.now();
   const token = randomUUID();
+  // The cap's switch, before anything is claimed: a failed read stops the cycle
+  // here, never with leads claimed.
+  const cap = await capNow();
 
   // OLDEST BATCHES FIRST, and only a few of them at a time.
   //
@@ -894,6 +932,28 @@ async function pushCycle() {
   // The written question values of the leads whose batch names a variable: one
   // statement per variable, none when no batch names one (scripts/lib/push-question-var.mjs).
   const qValues = await loadQuestionValues(pool, items, batchOf);
+  // THE 50K CAP: the count of every campaign this cycle's batches can attach
+  // to, read before any lead is worked (at most once a minute a campaign), so
+  // a full campaign holds its leads before any lookup or create, from the first
+  // cycle on. A failed read here only means the attach-time read decides.
+  if (cap.enabled) {
+    const due = new Map(); // tracker key -> { auth, id }
+    for (const b of batchRows) {
+      for (const c of b.campaigns ?? []) {
+        const auth = authFor(c.instance_url);
+        if (!auth || c.id == null) continue; // the lead's own path fails these
+        const k = capKey(auth.domain, c.id);
+        if (!due.has(k) && capTracker.needsRead(k, cap.limit, 0)) due.set(k, { auth, id: String(c.id) });
+      }
+    }
+    await runPool([...due.entries()], CONCURRENCY, async ([k, { auth, id }]) => {
+      try {
+        capTracker.noteRead(k, await campaignSize(auth, id));
+      } catch (e) {
+        console.warn(`campaign cap: could not read ${auth.domain} #${id} before the cycle: ${e instanceof Error ? e.message : e}`);
+      }
+    });
+  }
 
   // B2B vs B2C is decided by the ADDRESS DOMAIN — freemail (gmail/yahoo/aol/…)
   // is B2C, a company domain is B2B. This is the same definition the Leads
@@ -937,6 +997,15 @@ async function pushCycle() {
   const markBlocked = (item, campaignId, reason) => {
     if (!blockedByItem.has(keyOf(item))) blockedByItem.set(keyOf(item), new Map());
     blockedByItem.get(keyOf(item)).set(String(campaignId), reason);
+  };
+  // A lead the 50K cap holds back from one campaign: recorded like any other
+  // "will not go in" (the item ends skipped, or sent with a partial note), and
+  // counted for one log line at the end of the cycle.
+  const capHeld = new Map(); // `${domain} #${campaignId}` -> leads held this cycle
+  const holdForCap = (item, domain, campaignId) => {
+    markBlocked(item, campaignId, CAP_REASON);
+    const k = `${domain} #${campaignId}`;
+    capHeld.set(k, (capHeld.get(k) ?? 0) + 1);
   };
 
   // Per-cycle cache of each client tag's eligibility WHERE clause. Rebuilt
@@ -1134,6 +1203,28 @@ async function pushCycle() {
       }
       return;
     }
+    // THE 50K CAP, before any Bison call for this lead: a target this process
+    // has just read as full (CapTracker.knownFull) holds the lead now, so no
+    // lookup or create is spent on a lead that cannot go in. A target with no
+    // such reading is checked at attach time below.
+    const attachedBefore = new Set((item.attached_ids ?? []).map(String));
+    const full = new Set();
+    if (cap.enabled) {
+      for (const t of targets) {
+        const d = domainOf(t.instance_url);
+        if (!attachedBefore.has(String(t.id)) && capTracker.knownFull(capKey(d, t.id), cap.limit)) {
+          full.add(String(t.id));
+          holdForCap(item, d, t.id);
+        }
+      }
+      if (full.size && targets.every((t) => attachedBefore.has(String(t.id)) || full.has(String(t.id)))) {
+        // Nothing left to send: keep its targets, and the finalize below writes the outcome.
+        if (!(await setItem(item, token, { target_campaigns: targets }))) return;
+        item.target_campaigns = targets;
+        finals.push(item);
+        return;
+      }
+    }
     const bisonIds = { ...(item.bison_ids ?? {}) };
     // The lead as Bison holds it, per install: null = created by this push (in
     // no campaign yet). planTarget reads its status and campaigns.
@@ -1142,6 +1233,7 @@ async function pushCycle() {
       // One create per DISTINCT instance involved (Bison lead ids are
       // per-workspace); crash recovery reuses any previously-persisted id.
       for (const t of targets) {
+        if (full.has(String(t.id))) continue; // held for the cap above
         const auth = authFor(t.instance_url);
         if (!auth) {
           const domain = t.instance_url ? normalizeDomain(t.instance_url) : DEFAULT_DOMAIN;
@@ -1188,6 +1280,7 @@ async function pushCycle() {
       const attached = new Set(item.attached_ids ?? []);
       for (const t of targets) {
         if (attached.has(String(t.id))) continue; // already attached on an earlier attempt
+        if (full.has(String(t.id))) continue; // held for the cap above
         const auth = authFor(t.instance_url);
         const bisonLead = bisonLeads[auth.domain] ?? null;
         // Names and states of the campaigns the lead is in sequence in, so
@@ -1275,9 +1368,36 @@ async function pushCycle() {
   // different installs, and this loop used to run one campaign at a time behind
   // the rate gate — so a cycle spanning 13 campaigns paid all of them in series.
   await runPool([...toAttach.values()], CONCURRENCY, async ({ auth, campaignId, entries }) => {
+    const ck = capKey(auth.domain, campaignId);
     for (let i = 0; i < entries.length; i += ATTACH_CHUNK) {
-      const chunk = entries.slice(i, i + ATTACH_CHUNK).filter((e) => !fatalBatches.has(e.item.batch_id));
+      let chunk = entries.slice(i, i + ATTACH_CHUNK).filter((e) => !fatalBatches.has(e.item.batch_id));
       if (chunk.length === 0) continue;
+      // THE 50K CAP: attach only while the campaign has room, by its count read
+      // from Bison (scripts/lib/campaign-cap.mjs; under 2 chunks of room, read
+      // again before every chunk). What does not fit is held with the cap's
+      // reason, for the refill. With the count unreadable nothing goes in, and
+      // the leads are tried again (failed after MAX_ATTEMPTS, like any attach).
+      let lastChunk = false;
+      if (cap.enabled) {
+        let room;
+        try {
+          if (capTracker.needsRead(ck, cap.limit, 2 * ATTACH_CHUNK)) capTracker.noteRead(ck, await campaignSize(auth, campaignId));
+          room = capTracker.room(ck, cap.limit);
+        } catch (e) {
+          const err = new Error(`could not read campaign #${campaignId}'s lead count for the 50K cap: ${e instanceof Error ? e.message : String(e)}`);
+          for (const r of entries.slice(i)) if (!fatalBatches.has(r.item.batch_id)) errByItem.set(keyOf(r.item), err);
+          return;
+        }
+        if (room < chunk.length) {
+          const fits = Math.max(0, room);
+          for (const r of [...chunk.slice(fits), ...entries.slice(i + ATTACH_CHUNK)]) {
+            if (!fatalBatches.has(r.item.batch_id)) holdForCap(r.item, auth.domain, campaignId);
+          }
+          if (fits === 0) return;
+          chunk = chunk.slice(0, fits);
+          lastChunk = true; // everything after this chunk is held
+        }
+      }
       try {
         await bison(auth, "POST", `/api/campaigns/${campaignId}/leads/attach-leads`,
           attachBody(chunk.map((e) => e.leadId), ALLOW_PARALLEL));
@@ -1302,10 +1422,12 @@ async function pushCycle() {
             }
           }
         }
+        let landed = 0;
         for (const e of chunk) {
           if (missing?.has(String(e.leadId))) markBlocked(e.item, campaignId, "Bison did not add it, even with parallel sending on");
-          else markOk(e.item, campaignId);
+          else { markOk(e.item, campaignId); landed++; }
         }
+        if (cap.enabled) capTracker.noteAdded(ck, landed);
       } catch (e) {
         if (e.status === 401 || e.status === 403) {
           for (const { item } of chunk) {
@@ -1314,27 +1436,29 @@ async function pushCycle() {
               await failBatch(item.batch_id, e.message);
             }
           }
-          continue;
-        }
-        if (e.status === 422 && BISON_BLOCKED_RE.test(e.message)) {
+        } else if (e.status === 422 && BISON_BLOCKED_RE.test(e.message)) {
           // Per-lead separation, CONCURRENTLY. Roughly one lead in ten is
           // already in another sequence, which is enough to 422 a whole
           // hundred-lead chunk — and this then re-attached all hundred one at a
           // time to find them. Same calls, no longer in series.
+          let added = 0;
           await runPool(chunk, CONCURRENCY, async (entry) => {
             try {
               await bison(auth, "POST", `/api/campaigns/${campaignId}/leads/attach-leads`,
                 attachBody([entry.leadId], ALLOW_PARALLEL));
               markOk(entry.item, campaignId);
+              added++;
             } catch (e2) {
               if (e2.status === 422 && BISON_BLOCKED_RE.test(e2.message)) markBlocked(entry.item, campaignId, BISON_REFUSED);
               else errByItem.set(keyOf(entry.item), e2);
             }
           });
-          continue;
+          if (cap.enabled) capTracker.noteAdded(ck, added);
+        } else {
+          for (const { item } of chunk) errByItem.set(keyOf(item), e);
         }
-        for (const { item } of chunk) errByItem.set(keyOf(item), e);
       }
+      if (lastChunk) return;
     }
   });
 
@@ -1368,6 +1492,11 @@ async function pushCycle() {
     }
   });
   mark("final", tFinal);
+  if (capHeld.size) {
+    const n = [...capHeld.values()].reduce((a, b) => a + b, 0);
+    console.log(`campaign cap: held ${n} lead(s) for the refill: ` +
+      [...capHeld.entries()].map(([k, c]) => `${k} (${c})`).join(", "));
+  }
   if (TIMING) {
     const total = Date.now() - t.start;
     console.log(
