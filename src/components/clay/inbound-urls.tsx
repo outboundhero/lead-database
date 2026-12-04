@@ -88,13 +88,13 @@ const HOW_IT_WORKS =
   "Each client's URL goes on its card in the GMaps Scraper app, and its Clay URLs come off the card. Scraper cards below does that for every client; by hand: put the URL on the card, click Test there, check the Test shows on this client's row, then remove the Clay URLs. Places arrive held and cost nothing until the client is switched on (Company pulls, in the Companies tab's settings).";
 
 const cardsHow = (minutes: number) =>
-  `Every ${minutes} minutes, and at once after a change here, for every client that isn't churned, has a status and has a card in the GMaps Scraper app: a client with no URL gets one (with its tables), the URL must answer its Test, then it goes on the card and every other URL on the card is switched off. Nothing is deleted. Dry run lists the changes and makes none.`;
+  `Every ${minutes} minutes, and at once after a change here, for every client with a card in the GMaps Scraper app, churned clients included: a client with no URL gets one (with its tables), the URL must answer its Test, then it goes on the card and every other URL on the card is switched off. Nothing is deleted. Dry run lists the changes and makes none.`;
 
 /** The Apply confirm, naming exactly which clients it changes. */
 function applyConfirm(cards: CardsSummary): string {
   const who = cards.tags.length
     ? `the scraper cards of these clients only: ${cards.tags.join(", ")}`
-    : "the scraper card of EVERY client that isn't churned, has a status and has a card";
+    : "the scraper card of EVERY client with a card, churned clients included";
   const held = cards.hold_tags.length ? ` Held clients (${cards.hold_tags.join(", ")}) are put back instead.` : "";
   return `Apply on ${who}. On each card the client's lead database URL is added and every other URL is switched off, Clay webhooks included (nothing is deleted). Clients without a URL get one, with their tables. Their Google Maps places then come only to the lead database, held until each client is switched on.${held} To undo a client later, put it on Held. Go ahead?`;
 }
@@ -134,7 +134,7 @@ function runText(r: NonNullable<CardsSummary["last_run"]>): string {
     `${n(r.cards_ok, "card")} already right`,
     r.cards_held ? `${n(r.cards_held, "held client")}` : null,
     `${n(r.no_card, "client")} with no card in the scraper app`,
-    r.skipped ? `${n(r.skipped, "client")} left alone (churned, no status, or its URL revoked)` : null,
+    r.skipped ? `${n(r.skipped, "client")} left alone (its URL revoked on this tab)` : null,
     r.errors ? n(r.errors, "error") : null,
   ].filter(Boolean);
   const head = `Last ${dry ? "dry run" : "run"} ${when(r.started_at)}${r.finished_at ? "" : " (still going)"}`;
@@ -184,7 +184,7 @@ function ScraperCardsPanel({ cards, onChanged }: { cards: CardsSummary | null; o
     const tags = tagsIn(pilotText);
     const hold_tags = tagsIn(holdText);
     if (applyOn && !sameTags(tags, cards.tags)) {
-      const who = tags.length ? `these clients only: ${tags.join(", ")}` : "EVERY client that isn't churned, has a status and has a card";
+      const who = tags.length ? `these clients only: ${tags.join(", ")}` : "EVERY client with a card, churned clients included";
       if (!window.confirm(`Apply is on, so this changes which scraper cards it changes, from the next look: ${who}. Go ahead?`)) return;
     }
     await send({ tags, hold_tags }, applyOn ? "Saved. Apply uses the new lists from its next look, within a minute." : "Scraper cards' client lists saved");

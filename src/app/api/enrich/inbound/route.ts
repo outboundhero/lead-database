@@ -94,7 +94,7 @@ export interface InboundList {
 /** One client's GMaps scraper card as the scraper cards job last saw it (enrich_scraper_cards, 143). */
 export interface CardView {
   state: "ok" | "would_change" | "applying" | "changed" | "held" | "no_card" | "no_url" | "skipped" | "error";
-  /** Why, when the job says: "Churned: its card is left alone.", "Held: ...", "Its URL was revoked ...". */
+  /** Why, when the job says: "Held: ...", "Its URL was revoked ...". */
   note: string | null;
   /** The last plan (dry run) or what was done (apply), in words: "add it to the card, switch off 2 other URLs". */
   plan: string;

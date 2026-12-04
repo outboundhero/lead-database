@@ -4156,12 +4156,12 @@ tags: [], hold_tags: [] }`).
   name) to build the full URL. Nothing in the scraper app's code changes.
 - **Which clients** (`scripts/lib/enrich/scraper-cards.mjs` `runScraperCards()`), in
   `client_tags` order, only those on `tags` when that list is set (a pilot), plus held
-  ones: a held client is put back first, whatever its status (below). Then churned ones
-  are left alone (`isChurned()`: a status holding "churn", as the rest of the app reads
-  it, so "Confirmed Churn" too), and so are clients with no status at all (`leftAlone()`:
-  the sheet sync leaves a tag joined with "&" without one, so whether it is live can't be
-  told; its line says so). A client whose newest URL was revoked on the Clay tab
-  (revoked, no `replaced_by`) is left alone until someone creates a new one. A client
+  ones: a held client is put back first, whatever its status (below). Every other client
+  is looked at whatever its status, churned or none (2026-12-04: every scraper card is
+  to carry the database URL, and since bf81c9e the client list and the scraper app's are
+  both the onboarding tab, so they hold the same clients). A client whose newest URL
+  was revoked on the Clay tab (revoked, no `replaced_by`) is left alone until someone
+  creates a new one. A client
   with no card gets nothing, not even a URL (the card is the scraper client whose slug
   is the tag in lower case; a tag the two apps split differently shows "No card" and is
   done by hand).
@@ -4249,8 +4249,8 @@ tags: [], hold_tags: [] }`).
   clients, one with the made-up Clay originals as its own variant; a stand-in scraper
   app in memory and a stand-in Test; everything removed at the end and the setting put
   back). It covers the plans and the put-back (notes cleared by the scraper app, dead
-  URLs, a card left with nothing on), the setting and partial saves, the churn and
-  no-status rules, the REST client (paging, headers, errors without the key or an
+  URLs, a card left with nothing on), the setting and partial saves, churned and
+  no-status clients done like any other, the REST client (paging, headers, errors without the key or an
   address), the Test, dry run and apply runs, a failed Test (nothing changed), the plan
   kept before the first change, a switch-off failing part way (the undo list already
   holds the first), a card left `applying` recovered, a rotated URL, held clients put

@@ -15,13 +15,13 @@
 // REST client and the Test are driven with stand-ins.
 //
 //   P. one card's plan and a held client's put-back (pure)
-//   C. the setting, the configuration, the churn rule and safe text
+//   C. the setting, the configuration and safe text
 //   A. the REST client (paging until an empty page, headers, bodies, errors without the key or an
 //      address) and the Test of a URL
 //   D. runs: off, not configured, a dry run (nothing changes, no Test), the due rule, apply (the Test
 //      first, a failed Test changes nothing, URL made with its tables only when a card exists, the plan
-//      kept before the first change, the note on each URL switched off), churned clients (any status
-//      holding "churn", a joined tag by its parts), a revoked URL left alone, a second and third apply,
+//      kept before the first change, the note on each URL switched off), churned clients and a joined
+//      tag with no status done like any other, a revoked URL left alone, a second and third apply,
 //      a rotated URL, a held client put back, a pilot list, switching off mid-run, an unreadable
 //      scraper app, a run still going, the records, the audit lines, no address kept
 //   R. the route: the list's cards and summary, and the switch (admin only, Apply refused while the
@@ -32,7 +32,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { checker, dropPaidKeys, installNet, localDatabaseUrl, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
 import { cleanScraperCards, scraperCardsFrom, settingsFrom } from "./lib/enrich/settings.mjs";
 import {
-  CARD_LABEL, cardsConfig, HELD_NOTE, intakeUrl, isChurned, JOB_TEST_SOURCE, leftAlone, OFF_NOTE, planCard, planRestore, planText, probeUrl,
+  CARD_LABEL, cardsConfig, HELD_NOTE, intakeUrl, JOB_TEST_SOURCE, OFF_NOTE, planCard, planRestore, planText, probeUrl,
   publicOrigin, runScraperCards, safeText, SCRAPER_CARDS_CAPABILITY, ScraperApiError, scraperApi, tokenOf,
 } from "./lib/enrich/scraper-cards.mjs";
 
@@ -236,10 +236,10 @@ function partP() {
   check("another URL already on: this URL goes off", JSON.stringify(otherOn.actions.map((a) => [a.do, a.id])) === '[["switch_off","6"]]' && !otherOn.ownStays);
 }
 
-// ── C. Setting, configuration, churn, safe text ─────────────────────────────
+// ── C. Setting, configuration, safe text ────────────────────────────────────
 
 function partC() {
-  section("C. The setting, the configuration, the churn rule and safe text");
+  section("C. The setting, the configuration and safe text");
   check("default: off, dry run, every 15 minutes, no lists", JSON.stringify(settingsFrom([]).scraper_cards) === '{"enabled":false,"mode":"dry_run","every_minutes":15,"tags":[],"hold_tags":[]}');
   check("a mode it does not know reads as dry run, never apply", scraperCardsFrom({ enabled: true, mode: "APPLY" }).mode === "dry_run" && scraperCardsFrom({ mode: "apply" }).mode === "apply");
   check("minutes outside 5 to 1440 read as 15", scraperCardsFrom({ every_minutes: 1 }).every_minutes === 15 && scraperCardsFrom({ every_minutes: 2000 }).every_minutes === 15);
@@ -258,11 +258,6 @@ function partC() {
   check("the scraper app's address must be https with no user name", cardsConfig({ ...ENV, GMAPS_SUPABASE_URL: "http://scraper.sctest.example" }).missing.includes("GMAPS_SUPABASE_URL") &&
     cardsConfig({ ...ENV, GMAPS_SUPABASE_URL: "https://u:p@scraper.sctest.example" }).missing.includes("GMAPS_SUPABASE_URL"));
   check("a blank key counts as missing", cardsConfig({ ...ENV, GMAPS_SUPABASE_SERVICE_KEY: "  " }).missing.includes("GMAPS_SUPABASE_SERVICE_KEY"));
-  check("churned: any status holding churn, in any case", isChurned({ status: "Churned" }) && isChurned({ status: "Confirmed Churn" }) &&
-    isChurned({ status: "churned - Nov" }) && !isChurned({ status: "Active" }) && !isChurned({ status: "Good Terms" }) && !isChurned({ status: null }));
-  check("left alone: churned, or no status at all (a joined tag gets none); Paused or Good Terms are acted on",
-    /Churned/.test(leftAlone({ status: "Confirmed Churn" }) ?? "") && /No status/.test(leftAlone({ status: null }) ?? "") && /No status/.test(leftAlone({ status: "  " }) ?? "") &&
-    leftAlone({ status: "Active" }) === null && leftAlone({ status: "Paused" }) === null && leftAlone({ status: "Good Terms" }) === null);
   const partial = cleanScraperCards({ hold_tags: ["sctest_a"] }, { enabled: true, mode: "apply", every_minutes: 20, tags: ["X1"] });
   check("a save of the lists alone keeps the switch, its mode and its pace", JSON.stringify(partial.value) === '{"enabled":true,"mode":"apply","every_minutes":20,"tags":["X1"],"hold_tags":["SCTEST_A"]}', JSON.stringify(partial));
   check("safe text takes addresses out and keeps 200 characters", safeText("failed at https://a.example/x?key=1 and ftp://b") === "failed at [address] and [address]" && safeText("x".repeat(300)).length === 200);
@@ -364,21 +359,26 @@ async function partD() {
 
   // A dry run.
   const dry = await run("dry_run");
-  check("dry run: the counts it would do", dry.mode === "dry_run" && dry.urls_made === 1 && dry.cards_changed === 4 && dry.cards_ok === 1 && dry.no_card === 2 &&
-    dry.skipped === 6 && dry.cards_held === 0 && dry.urls_added === 4 && dry.urls_switched_off === 6 && dry.errors === 0, JSON.stringify(dry));
+  check("dry run: the counts it would do", dry.mode === "dry_run" && dry.urls_made === 3 && dry.cards_changed === 7 && dry.cards_ok === 1 && dry.no_card === 4 &&
+    dry.skipped === 1 && dry.cards_held === 0 && dry.urls_added === 7 && dry.urls_switched_off === 9 && dry.errors === 0, JSON.stringify(dry));
   check("... the unlisted scraper client is noted, not touched", /1 scraper app client not in the client list/.test(dry.note ?? ""), dry.note);
   check("... nothing was changed in the scraper app, and no Test was sent", S.calls.add.length === 0 && S.calls.status.length === 0 && S.calls.probe.length === 0);
-  check("... no URL was made (B and N still have none)", (await one(`SELECT count(*)::int AS n FROM enrich_inbound_urls WHERE client_tag = ANY($1::text[])`, [[B, N]])).n === 0);
+  check("... no URL was made (B, D, the joined tag and N still have none)", (await one(`SELECT count(*)::int AS n FROM enrich_inbound_urls WHERE client_tag = ANY($1::text[])`, [[B, D, PQ, N]])).n === 0);
   const dB = await cardRow(B);
   check("... B's plan: make the URL, add it, switch off its Clay URL", dB?.state === "would_change" && planText(dB.plan) === "make the URL, add it to the card, switch off 1 other URL", JSON.stringify(dB));
   check("... A, F and G would change, C is right, E and N have no card (N: its URL comes with its card)",
     (await cardRow(A))?.state === "would_change" && (await cardRow(F))?.state === "would_change" && (await cardRow(G))?.state === "would_change" &&
     (await cardRow(C))?.state === "ok" && (await cardRow(E))?.state === "no_card" && (await cardRow(N))?.state === "no_card" && /made once its card/.test((await cardRow(N))?.note ?? ""));
-  check("... churned clients (Churned, Confirmed Churn) get no record", (await cardRow(D)) === undefined && (await cardRow(H)) === undefined);
-  check("... the joined tag with no status: left alone, and its line says why", (await cardRow(PQ))?.state === "skipped" && /No status/.test((await cardRow(PQ))?.note ?? ""));
+  const [dD, dH, dPQ] = [await cardRow(D), await cardRow(H), await cardRow(PQ)];
+  check("... churned clients are planned like any other: D (Churned, no URL yet) make, add, switch off its Clay URL; H (Confirmed Churn) add, switch off",
+    dD?.state === "would_change" && planText(dD.plan) === "make the URL, add it to the card, switch off 1 other URL" &&
+    dH?.state === "would_change" && planText(dH.plan) === "add it to the card, switch off 1 other URL", JSON.stringify([dD, dH]));
+  check("... the joined tag with no status too: make, add, switch off", dPQ?.state === "would_change" && planText(dPQ.plan) === "make the URL, add it to the card, switch off 1 other URL", JSON.stringify(dPQ));
+  check("... churned P and Q have no card: no card, their URL comes with it", ["no_card", "no_card"].join() === [(await cardRow(P))?.state, (await cardRow(Q))?.state].join() &&
+    /made once its card/.test((await cardRow(P))?.note ?? ""));
   check("... R's revoked URL: skipped, with why", (await cardRow(R))?.state === "skipped" && /revoked on the Clay tab/.test((await cardRow(R))?.note ?? ""));
   const dryRun = await one(`SELECT * FROM enrich_scraper_card_runs WHERE id = $1`, [dry.runId]);
-  check("... the run is recorded, finished, with its counts", dryRun?.mode === "dry_run" && dryRun.finished_at !== null && dryRun.cards_changed === 4 && dryRun.skipped === 6 && dryRun.urls_switched_off === 6);
+  check("... the run is recorded, finished, with its counts", dryRun?.mode === "dry_run" && dryRun.finished_at !== null && dryRun.cards_changed === 7 && dryRun.skipped === 1 && dryRun.urls_switched_off === 9);
 
   // The due rule.
   const again = await run("dry_run");
@@ -392,14 +392,23 @@ async function partD() {
   };
   const ap = await run("apply");
   S.on.add = null;
-  check("a switch to apply runs at once: the counts it did", ap.mode === "apply" && ap.urls_made === 1 && ap.cards_changed === 3 && ap.urls_added === 3 &&
-    ap.urls_switched_off === 5 && ap.cards_ok === 1 && ap.no_card === 2 && ap.skipped === 6 && ap.errors === 1, JSON.stringify(ap));
+  check("a switch to apply runs at once: the counts it did", ap.mode === "apply" && ap.urls_made === 3 && ap.cards_changed === 6 && ap.urls_added === 6 &&
+    ap.urls_switched_off === 8 && ap.cards_ok === 1 && ap.no_card === 4 && ap.skipped === 1 && ap.errors === 1, JSON.stringify(ap));
   check("the plan was kept as 'applying' before the first change", stateAtAdd === "applying", String(stateAtAdd));
-  check("each card was read again before its change", S.calls.webhooksOf >= 4, String(S.calls.webhooksOf));
-  check("a Test before each changed card, none for a card already right", JSON.stringify([...new Set(S.calls.probe)].sort()) === JSON.stringify([A, B, F, G].sort()), JSON.stringify(S.calls.probe));
+  check("each card was read again before its change", S.calls.webhooksOf >= 8, String(S.calls.webhooksOf));
+  check("a Test before each changed card, none for a card already right", JSON.stringify([...new Set(S.calls.probe)].sort()) === JSON.stringify([A, B, D, F, G, H, PQ].sort()), JSON.stringify(S.calls.probe));
   const bUrl = await one(`SELECT token FROM enrich_inbound_urls WHERE client_tag = $1 AND revoked_at IS NULL`, [B]);
   const bTables = await all(`SELECT kind, template FROM enrich_tables WHERE client_tag = $1 ORDER BY kind`, [B]);
   check("B's URL was made, with its three pipeline tables", Boolean(bUrl?.token) && JSON.stringify(bTables.map((t) => t.template)) === '["companies_v2","inboxes_v1","people_v1"]', JSON.stringify(bTables));
+  const made = {};
+  for (const t of [D, PQ]) {
+    made[t] = {
+      url: await one(`SELECT token FROM enrich_inbound_urls WHERE client_tag = $1 AND revoked_at IS NULL`, [t]),
+      tables: (await all(`SELECT template FROM enrich_tables WHERE client_tag = $1 ORDER BY kind`, [t])).map((x) => x.template),
+    };
+  }
+  check("churned D and the joined tag with no status: their URLs made, each with its three pipeline tables",
+    [D, PQ].every((t) => Boolean(made[t].url?.token) && JSON.stringify(made[t].tables) === '["companies_v2","inboxes_v1","people_v1"]'), JSON.stringify(made));
   check("N (no card): no URL made, no tables", (await one(`SELECT count(*)::int AS n FROM enrich_inbound_urls WHERE client_tag = $1`, [N])).n === 0 &&
     (await one(`SELECT count(*)::int AS n FROM enrich_tables WHERE client_tag = $1`, [N])).n === 0);
   check("A's card: its URL added and on, both Clay URLs switched off with the job's note, the one already off left alone",
@@ -407,9 +416,10 @@ async function partD() {
     statusOf("a1") === "disabled" && rowOf("a1").last_error === OFF_NOTE && statusOf("a2") === "disabled" && statusOf("a3") === "disabled" && rowOf("a3").last_error === null);
   check("B's card: its new URL added, its Clay URL switched off", ours(B, bUrl.token).length === 1 && statusOf("b1") === "disabled");
   check("C's card left as it was", statusOf("c1") === "active" && S.calls.status.every((x) => !hooksOf(C).some((h) => h.id === x.id)));
-  check("churned clients' cards untouched (D, H, the joined tag), and no URL made for D",
-    statusOf("d1") === "active" && statusOf("h1") === "active" && statusOf("pq1") === "active" &&
-    (await one(`SELECT count(*)::int AS n FROM enrich_inbound_urls WHERE client_tag = $1`, [D])).n === 0);
+  check("churned clients' cards (D, H) and the joined tag's: the database URL added and on, the Clay URL switched off with the job's note",
+    [[D, made[D].url?.token, "d1"], [H, tokens[H], "h1"], [PQ, made[PQ].url?.token, "pq1"]].every(([t, tok, name]) =>
+      ours(t, tok).length === 1 && ours(t, tok)[0].status === "active" && statusOf(name) === "disabled" && rowOf(name).last_error === OFF_NOTE) &&
+    ["changed", "changed", "changed"].join() === [(await cardRow(D))?.state, (await cardRow(H))?.state, (await cardRow(PQ))?.state].join());
   check("R (revoked): no new URL, its card untouched", statusOf("r1") === "active" && (await one(`SELECT count(*)::int AS n FROM enrich_inbound_urls WHERE client_tag = $1 AND revoked_at IS NULL`, [R])).n === 0);
   check("F's card: its own URL switched back on, its old URL and another client's switched off",
     statusOf("f1") === "active" && rowOf("f1").last_error === null && statusOf("f2") === "disabled" && statusOf("f3") === "disabled");
@@ -424,24 +434,25 @@ async function partD() {
   const records = await all(`SELECT client_tag, note, plan, switched_off, last_error FROM enrich_scraper_cards WHERE client_tag = ANY($1::text[])`, [TAGS]);
   check("no record keeps an address", records.every((r) => noAddress(r)), JSON.stringify(records).slice(0, 300));
   const audits = (await all(`SELECT action, details FROM audit_logs WHERE created_at >= $1 AND details LIKE '%SCTEST_%' ORDER BY created_at`, [t0])).map((r) => `${r.action}: ${r.details}`);
-  check("audit lines: B's URL made, and each changed card; none for G",
-    audits.includes(`enrich_inbound_url: Inbound URL created for ${B} by the scraper cards job`) &&
+  check("audit lines: the URLs made (B, D, the joined tag), and each changed card; none for G",
+    [B, D, PQ].every((t) => audits.includes(`enrich_inbound_url: Inbound URL created for ${t} by the scraper cards job`)) &&
     audits.includes(`scraper_card: Scraper card for ${A}: database URL added, 2 other URLs switched off`) &&
     audits.includes(`scraper_card: Scraper card for ${B}: database URL added, 1 other URL switched off`) &&
     audits.includes(`scraper_card: Scraper card for ${F}: database URL added, 2 other URLs switched off`) &&
+    [D, H, PQ].every((t) => audits.includes(`scraper_card: Scraper card for ${t}: database URL added, 1 other URL switched off`)) &&
     !audits.some((a) => a.includes(G)) && audits.every((a) => noAddress(a)), audits.join(" | "));
 
   // A second apply: only G left to do.
   S.fail.probeFor = null;
   await clearRuns();
   const ap2 = await run("apply");
-  check("a second apply: G done now, the others already right, no URL made", ap2.cards_changed === 1 && ap2.cards_ok === 4 && ap2.urls_made === 0 && ap2.errors === 0, JSON.stringify(ap2));
+  check("a second apply: G done now, the others already right, no URL made", ap2.cards_changed === 1 && ap2.cards_ok === 7 && ap2.urls_made === 0 && ap2.errors === 0, JSON.stringify(ap2));
   check("... G's card: its URL on, its Clay URL off", ours(G, tokens[G]).length === 1 && statusOf("g1") === "disabled" && (await cardRow(G))?.state === "changed");
-  check("... no card holds a URL of ours twice", [A, B, C, F, G].every((t) => new Set(hooksOf(t).map((h) => h.url)).size === hooksOf(t).length));
+  check("... no card holds a URL of ours twice", [A, B, C, D, F, G, H, PQ].every((t) => new Set(hooksOf(t).map((h) => h.url)).size === hooksOf(t).length));
   const statusCalls = S.calls.status.length;
   await clearRuns();
   const ap3 = await run("apply");
-  check("a third apply changes nothing", ap3.cards_changed === 0 && ap3.cards_ok === 5 && S.calls.status.length === statusCalls && S.calls.add.length === 3, JSON.stringify(ap3));
+  check("a third apply changes nothing", ap3.cards_changed === 0 && ap3.cards_ok === 8 && S.calls.status.length === statusCalls && S.calls.add.length === 6, JSON.stringify(ap3));
 
   // A rotated URL.
   // A rotation as the Clay tab does it: revoke the live URL, add the new one, link the old to it.
@@ -474,7 +485,7 @@ async function partD() {
   const hb = await run("apply", { hold: [A] });
   check("held again: its card left as it is", hb.cards_held === 1 && (await cardRow(A))?.state === "held" && /left as it is|leaves its card/.test((await cardRow(A))?.note ?? "") && statusOf("a1") === "active");
 
-  // Held comes before the churn rule: a churned client on Held is still put back.
+  // Held goes by the hold list alone, whatever the status: a churned client on Held is put back too.
   await pool.query(`UPDATE client_tags SET status = 'Confirmed Churn' WHERE tag = $1`, [B]);
   await clearRuns();
   const hc = await run("apply", { tags: [B], hold: [B] });

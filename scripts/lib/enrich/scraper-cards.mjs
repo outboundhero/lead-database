@@ -25,9 +25,9 @@
 //        dead by the scraper app are switched back on to their status before,
 //        and this database's URL is switched off when the card will have
 //        another active URL;
-//      - a churned client (a status holding "churn", as the rest of the app
-//        reads it) or one with no status (a tag joined with "&" gets none from
-//        the sheet sync) is left alone;
+//      - every other client is looked at whatever its status, churned or none
+//        (2026-12-04: every scraper card carries the database URL; the client
+//        list and the scraper app's both come from the onboarding tab);
 //      - a client whose newest URL was revoked on the Clay tab (revoked, not
 //        replaced by a rotation) is left alone until someone makes a new one;
 //      - its card is the scraper client whose slug is the tag in lower case;
@@ -55,8 +55,8 @@
 // mode dry_run does step 1, plans step 2 and records it, and changes nothing:
 // no URL is made, no Test is sent, no card is touched.
 //
-// What it never does: delete a row in the scraper app, touch a churned client
-// or a scraper client that is not in client_tags, store or log a card's URL
+// What it never does: delete a row in the scraper app, touch a scraper client
+// that is not in client_tags, store or log a card's URL
 // (a Clay webhook URL is a secret: plans keep kinds, labels with any address
 // taken out, and statuses), or log the key.
 //
@@ -183,22 +183,6 @@ export function cardsConfig(env) {
   if (!base) missing.push("GMAPS_SUPABASE_URL");
   if (!key) missing.push("GMAPS_SUPABASE_SERVICE_KEY");
   return { origin, base, key, missing };
-}
-
-/** Is a client churned, as the rest of the app reads a status: it holds "churn" ("Churned", "Confirmed Churn"), in any case. */
-export function isChurned(client) {
-  return String(client?.status ?? "").trim().toLowerCase().includes("churn");
-}
-
-/**
- * Why the job leaves a client alone, or null when it may act on it: churned, or
- * no status at all (the sheet sync leaves a tag joined with "&" without one, so
- * whether it is a live client can't be told).
- */
-export function leftAlone(client) {
-  if (isChurned(client)) return "Churned: its card is left alone.";
-  if (!String(client?.status ?? "").trim()) return "No status in the client list, so the job leaves its card alone. Give it a status, or do its card by hand.";
-  return null;
 }
 
 /**
@@ -581,7 +565,7 @@ export async function runScraperCards(pool, { settings, env, log = () => {}, api
       rowsOf.get(h.client_id).push(h);
     }
 
-    const { rows: clients } = await pool.query(`SELECT tag, status FROM client_tags ORDER BY tag`);
+    const { rows: clients } = await pool.query(`SELECT tag FROM client_tags ORDER BY tag`);
     const { rows: urls } = await pool.query(
       `SELECT client_tag, token, revoked_at IS NULL AS live, replaced_by IS NOT NULL AS replaced, created_at
          FROM enrich_inbound_urls WHERE target = 'companies' ORDER BY created_at`
@@ -701,22 +685,6 @@ export async function runScraperCards(pool, { settings, env, log = () => {}, api
 
         // Whatever follows rewrites the client's record: a half-done change is filed in the undo list first.
         if (card) await recover(tag, rowsOf.get(card.id) ?? [], entriesOf(tag));
-
-        // Churned, or no status: left alone.
-        const why = leftAlone(client);
-        if (why) {
-          counts.skipped++;
-          if (isChurned(client)) {
-            // Only a record already there is updated: churned clients are many, and most never had a card.
-            await pool.query(
-              `UPDATE enrich_scraper_cards SET state = 'skipped', note = $2, plan = '[]', checked_at = now(), last_error = NULL WHERE client_tag = $1`,
-              [tag, why]
-            );
-          } else {
-            await recordCard(pool, tag, { cardId, state: "skipped", note: why });
-          }
-          continue;
-        }
 
         // A URL a person revoked stays revoked until someone makes a new one.
         const last = newest.get(tag);
