@@ -56,6 +56,7 @@ import { addState, autoAddConfig, beginAdd, emailFound, EXTRA_FIELDS, finishAdd,
 import { cityKey, findState } from "./lib/aiark/geo.mjs";
 import { ck } from "./lib/lead-places.mjs";
 import { advanceOneRun, aiArkFor, createRun, PART_MAX, partMax, runDue, webhookFor } from "./lib/aiark/runs.mjs";
+import { planLists } from "./lib/aiark/list-set.mjs";
 import { ACTIVE_RUN_SQL, SERIES_MAX, startRun } from "./lib/aiark/start-run.mjs";
 import { CLIENT_ACTIONS, likelyAddresses, resetClientChecks, wholeTermSource } from "./lib/enrich/client-checks.mjs";
 import { runRow as engineRow } from "./lib/enrich/engine.mjs";
@@ -410,6 +411,107 @@ async function partA(geo) {
   check("the web app asks for 1 a second unless AIARK_RPS_WEB says otherwise", /env\.AIARK_RPS_WEB && Number\.isFinite\(rps\) \? rps : 1/.test(server) && !/export \{[^}]*aiArkFor[^}]*\} from/.test(server));
 }
 
+/** A5. Rolling exclusion lists, as planned from counts alone (list-set.mjs). */
+function listPlans() {
+  section("A5. Rolling exclusion lists: the plan");
+  const CAP = 10_000;
+  const now = Date.UTC(2026, 11, 8, 12);
+  const hour = 3600_000;
+  const base = { cap: CAP, maxSlots: 10, now, refreshMs: 23 * hour, lifeMs: 24 * hour };
+  /** Slots of one part each, counts newest first (as a set made from the start is), made an hour ago. */
+  const newestFirst = (counts, made = now - hour) => ({
+    slots: counts.map(() => ({ made })),
+    parts: counts.map((n, k) => ({ slot: k, n, now: n, rank: counts.length - 1 - k })),
+  });
+  const plan = (set, extra) => planLists({ ...base, ...set, ...extra });
+  const makes = (p) => p.slots.filter((a) => a.action === "make").map((a) => (a.slot === null ? "new" : a.slot)).join();
+
+  {
+    const p = plan(newestFirst(Array(10).fill(CAP)), { fresh: 1500, below: 5000, held: 106_500, want: 100_000 });
+    check("10 full lists and a job's 1,500 new people: the oldest 1,500 come off the oldest list and the new ones take their room — 1 list",
+      p.make === 1 && p.drop === 1500 && makes(p) === "9" && p.pieces.length === 1 && p.pieces[0].slot === 9 && p.pieces[0].size === 1500 && !p.merge && p.refresh === 0,
+      JSON.stringify(p));
+  }
+  {
+    // 2026-12-07, a pull's own lists: 90,636 people at 15:46, then jobs of 9,267, 733, 10,000 and 1,888.
+    const day = [];
+    let s = newestFirst([...Array(9).fill(CAP), 636]);
+    let p = plan(s, { fresh: 9267, below: 0, held: 99_903, want: 99_903 });
+    day.push(p.make);
+    const step1 = p.make === 1 && p.drop === 0 && makes(p) === "9" && !p.merge;
+    // The 636 oldest and the 9,267 new now share list 9; the next 733 bring the total past 100,000.
+    s = { slots: s.slots, parts: [...s.parts.slice(0, 9), { slot: 9, n: 636, now: 636, rank: 0 }, { slot: 9, n: 9267, now: 9267, rank: 10 }] };
+    p = plan(s, { fresh: 733, below: 0, held: 100_636, want: 100_000 });
+    day.push(p.make);
+    const step2 = p.make === 1 && p.drop === 636 && p.gone.join() === "9" && makes(p) === "9" && p.merge;
+    s = { slots: s.slots, parts: [...s.parts.slice(0, 9), { slot: 9, n: CAP, now: CAP, rank: 10 }] };
+    p = plan(s, { fresh: CAP, below: 636, held: 110_636, want: 100_000 });
+    day.push(p.make);
+    const step3 = p.make === 1 && p.drop === CAP && p.slots.find((a) => a.slot === 8)?.action === "remove" && makes(p) === "new";
+    check("that day again: 10 lists to start, then 1 for each job, not 10 (13 lists, not 40)",
+      step1 && step2 && step3 && 10 + day.reduce((a, b) => a + b, 0) === 13, `${day.join("+")} ${JSON.stringify(p)}`);
+  }
+  {
+    // List 0 holds the oldest 1,000 and the newest 9,000; the new 3,000 push out all 1,000 and 2,000 of list 1.
+    const parts = [{ slot: 0, n: 1000, now: 1000, rank: 0 }, { slot: 0, n: 9000, now: 9000, rank: 10 }];
+    for (let k = 1; k < 10; k++) parts.push({ slot: k, n: CAP, now: CAP, rank: k });
+    const p = plan({ slots: Array.from({ length: 10 }, () => ({ made: now - hour })), parts }, { fresh: 3000, below: 50_000, held: 153_000, want: 100_000 });
+    check("new people pushing out more than one list's old people: both lists are made again, the newest list's share joining its newest part — 2 lists",
+      p.make === 2 && makes(p) === "0,1" && p.trimmed === 2 && p.pieces.map((x) => `${x.slot}:${x.size}`).join() === "0:1000,1:2000" && p.merge,
+      JSON.stringify(p));
+  }
+  {
+    const p = plan(newestFirst([CAP, CAP, 5000]), { fresh: 3000, below: 0, held: 28_000, want: 28_000 });
+    check("growing, with room in an old list: the new people go into the one list they fit best — 1 list",
+      p.make === 1 && makes(p) === "2" && p.drop === 0 && !p.merge, JSON.stringify(p));
+  }
+  {
+    const p = plan(newestFirst([5000]), { fresh: 2000, below: 0, held: 7000, want: 7000 });
+    check("room in the newest list: the new people join its part — 1 list, still one part", p.make === 1 && makes(p) === "0" && p.merge, JSON.stringify(p));
+  }
+  {
+    const p = plan(newestFirst(Array(5).fill(CAP)), { fresh: 15_000, below: 0, held: 65_000, want: 65_000 });
+    check("more new people than a list takes: split over the fewest lists — 2 new", p.make === 2 && makes(p) === "new,new" && p.pieces.map((x) => x.size).join() === "10000,5000", JSON.stringify(p));
+  }
+  {
+    const p = plan(newestFirst(Array(10).fill(CAP)), { fresh: 0, below: 7, held: 100_007, want: 100_000 });
+    check("nothing new and nothing old: no list made", p.make === 0 && p.refresh === 0 && p.slots.every((a) => a.action === "keep"), JSON.stringify(p));
+  }
+  {
+    const s = newestFirst(Array(10).fill(CAP));
+    s.slots[3] = { made: now - 23.5 * hour };
+    s.slots[5] = { made: now - 25 * hour };
+    const p = plan(s, { fresh: 0, below: 0, held: 100_000, want: 100_000 });
+    check("a list past 23 hours is due a refresh (made only if the budget allows), one past 24 hours must be made again",
+      p.make === 1 && makes(p) === "5" && p.refresh === 1 && p.slots[3].action === "refresh", JSON.stringify(p));
+  }
+  {
+    const s = newestFirst([CAP, 6000]);
+    s.parts[1] = { ...s.parts[1], now: 6001 };
+    const p = plan(s, { fresh: 0, below: 0, held: 16_001, want: 16_001 });
+    check("someone registered inside a list's stretch since it was made: that list is made again", p.make === 1 && makes(p) === "1", JSON.stringify(p));
+    s.parts[0] = { ...s.parts[0], now: CAP + 1 };
+    check("  … and when that list would pass 10,000: made from the start", Boolean(plan(s, { fresh: 0, below: 0, held: 16_002, want: 16_002 }).scratch));
+  }
+  {
+    const s = newestFirst([CAP, CAP]);
+    check("counts that don't add up to the people held: made from the start", Boolean(plan(s, { fresh: 10, below: 0, held: 20_011, want: 20_011 }).scratch));
+    check("lists holding fewer than they should (older people missing): made from the start", Boolean(plan(s, { fresh: 0, below: 5, held: 20_005, want: 20_005 }).scratch));
+    check("more new people than 10 lists can hold: made from the start", Boolean(plan(newestFirst(Array(10).fill(CAP)), { fresh: 120_000, below: 0, held: 220_000, want: 100_000 }).scratch));
+  }
+  {
+    const p = plan(newestFirst([...Array(9).fill(CAP), 2000]), { fresh: CAP, below: 0, held: 102_000, want: 100_000 });
+    check("the oldest list left with nobody is dropped, and its place goes to a new list — 1 list",
+      p.make === 1 && p.slots[9].action === "remove" && makes(p) === "new", JSON.stringify(p));
+  }
+  {
+    const s = newestFirst(Array(10).fill(CAP));
+    s.slots[9] = { made: now - 23.5 * hour };
+    const p = plan(s, { fresh: 1500, below: 0, held: 101_500, want: 100_000 });
+    check("a list due a refresh anyway takes the new people at no extra cost", p.make === 1 && makes(p) === "9" && p.refresh === 0, JSON.stringify(p));
+  }
+}
+
 // ── B. Runs against the database ────────────────────────────────────────────
 
 const TERMINAL = new Set(["done", "stopped", "error", "cancelled"]);
@@ -425,9 +527,12 @@ const search = (places = ["Dayton, Ohio"]) => ({
 const SEVERAL_PLACES = ["Dayton, Ohio", "Akron, Ohio", "Toledo, Ohio", "Canton, Ohio", "Parma, Ohio"];
 const TEN_PLACES = [...SEVERAL_PLACES, "Lorain, Ohio", "Hamilton, Ohio", "Youngstown, Ohio", "Springfield, Ohio", "Kettering, Ohio"];
 
-async function newRun({ strategy = "single", size, people = TEST_PEOPLE, mode = "demo", requests = null, progress = {}, part = null }) {
-  // Every run here starts with the day's list budget unused; spendLists uses it up.
+async function newRun({ strategy = "single", size, people = TEST_PEOPLE, mode = "demo", requests = null, progress = {}, part = null, keepSets = false }) {
+  // Every run here starts with the day's list budget unused; spendLists uses it up. It also
+  // starts with no set of lists to take over unless a test asks (keepSets): each test's
+  // stand-in for AI Ark knows only the lists made through it.
   await pool.query(`UPDATE aiark_runs SET progress = progress - 'lists_log' WHERE id = ANY($1::uuid[])`, [created.runs]);
+  if (!keepSets) await pool.query(`UPDATE aiark_runs SET progress = progress - 'list_set' WHERE id = ANY($1::uuid[]) AND finished_at IS NOT NULL`, [created.runs]);
   const geo = await loadGeo(pool);
   const targeting = await one(`SELECT * FROM client_targeting WHERE client_tag = $1`, [TAG]);
   const built = buildRequests({ targeting, people, geo });
@@ -741,6 +846,7 @@ async function partB() {
 
   await heldJobs();
   await lists();
+  await rollingLists();
   await adoption();
   await writes();
   await brake();
@@ -1346,7 +1452,9 @@ async function lists() {
     await due(run.id);
     const st = await drive(run.id, cf);
     const r = await runRow(run.id);
-    check("three jobs: one list for the people held, then one more each for the new ones", st === "done" && made === 3 && r.progress.lists.length === 3 && r.progress.lists[0] === first && r.progress.lists_log.length === 3, `${st} ${made} made, ${r.progress.lists.length} held`);
+    check("three jobs: one list for the people held, then one each for the new ones (under 10,000 held: the one list, made again)",
+      st === "done" && made === 3 && r.progress.lists.length === 1 && r.progress.lists[0] !== first && r.progress.lists_log.length === 3 && r.progress.list_set?.slots.length === 1,
+      `${st} ${made} made, ${r.progress.lists.length} held`);
   }
   {
     const tx = createDemoTransport({ jobMs: 0 });
@@ -1392,7 +1500,7 @@ async function lists() {
     await holdPeople(1);
     await step(cf);
     const r = await runRow(run.id);
-    check("new people and all 10 lists in use: a full rebuild", r.progress.lists.length === 1 && !r.progress.lists[0].startsWith("full-") && r.progress.excluded === n + 1, `${r.progress.lists} ${r.progress.excluded} of ${n + 1}`);
+    check("lists from before sets (no parts to roll): a set made from the start replaces them", r.progress.lists.length === 1 && !r.progress.lists[0].startsWith("full-") && r.progress.excluded === n + 1 && r.progress.list_set?.slots.length === 1, `${r.progress.lists} ${r.progress.excluded} of ${n + 1}`);
     await dropHeldPeople();
     await due(run.id);
     await drive(run.id, cf);
@@ -1422,7 +1530,7 @@ async function lists() {
     const cf = demoClient(overlay(tx, async (req) => {
       if (!req.url.endsWith("/v1/lists")) return;
       calls++;
-      if (calls === 2) savedByList2 = (await runRow(id)).progress.lists_new?.ids.length;
+      if (calls === 2) savedByList2 = (await runRow(id)).progress.list_build?.slots.length;
       if (calls >= 3 && broke < 3) {
         broke++;
         return ans(500, { status: 500, error: "unexpected error" });
@@ -1433,11 +1541,11 @@ async function lists() {
     await step(cf);
     const a = await runRow(run.id);
     check("each list is saved as it is made, before the next is asked for", savedByList2 === 1, String(savedByList2));
-    check("a list failing part-way: the ones made are saved, and nothing is posted", a.attempts === 1 && a.progress.lists_new?.ids.length === 2 && a.progress.lists_log.length === 2 && !a.progress.job, JSON.stringify(a.progress.lists_new?.ids.length));
+    check("a list failing part-way: the ones made are saved, and nothing is posted", a.attempts === 1 && a.progress.list_build?.slots.length === 2 && a.progress.lists_log.length === 2 && !a.progress.job, JSON.stringify(a.progress.list_build?.slots.length));
     await due(run.id);
     await step(cf);
     const b = await runRow(run.id);
-    check("  … and the retry carries on instead of making them again", tx.state.listsMade === needed && b.progress.lists.length === needed && b.progress.excluded === held && b.progress.lists_log.length === needed && !b.progress.lists_new, `${tx.state.listsMade} made of ${needed}, ${b.progress.lists?.length} held`);
+    check("  … and the retry carries on instead of making them again", tx.state.listsMade === needed && b.progress.lists.length === needed && b.progress.excluded === held && b.progress.lists_log.length === needed && !b.progress.list_build && b.progress.list_set?.partial === false, `${tx.state.listsMade} made of ${needed}, ${b.progress.lists?.length} held`);
     await due(run.id);
     await drive(run.id, cf);
   }
@@ -1507,6 +1615,164 @@ async function lists() {
     const s = await tableStats(run.table_id, run.id);
     check("  … and nobody is bought twice", s.keys === r.pulled && r.pulled === 300, `${s.keys} of ${r.pulled}`);
   }
+}
+
+/** B10b. Rolling lists at full size: past 100,000 people held, a list or two a job, and exactly the newest 100,000 left out. */
+async function rollingLists() {
+  section("B10b. Rolling exclusion lists at full size");
+  const tx = createDemoTransport({ jobMs: 0 });
+  let made = 0;
+  let failing = 0;
+  // Counts the lists made; `failing` turns the next tries into 500s.
+  const listing = overlay(tx, (req) => {
+    if (!req.url.endsWith("/v1/lists")) return undefined;
+    if (failing > 0) {
+      failing--;
+      return ans(500, { status: 500, error: "unexpected error" });
+    }
+    made++;
+    return undefined;
+  });
+  const cf = demoClient(listing);
+  /** People bought earlier, all at one moment, as one statement's page write leaves them. */
+  const hold = (n, minutesAgo = 0) =>
+    pool.query(
+      `INSERT INTO aiark_people (person_id, demo, pulled_at) SELECT 'aiark-test-' || gen_random_uuid(), true, now() - make_interval(mins => $2) FROM generate_series(1, $1)`,
+      [n, minutesAgo]
+    );
+  const newest = async () =>
+    (await pool.query(
+      `SELECT person_id FROM aiark_people WHERE demo AND pulled_at < now() AND NOT (run_id IS NULL AND people_run_id IS NOT NULL)
+        ORDER BY pulled_at DESC, person_id DESC LIMIT 100000`
+    )).rows.map((r) => r.person_id);
+  /** A run's lists against the registry: at most 10, none over 10,000, and together exactly the newest 100,000 held. */
+  const exact = async (id) => {
+    const r = await runRow(id);
+    const lists = r.progress.lists ?? [];
+    const union = new Set();
+    let biggest = 0;
+    let empty = 0;
+    for (const l of lists) {
+      const v = tx.listValues(l);
+      biggest = Math.max(biggest, v.length);
+      if (!v.length) empty++;
+      for (const p of v) union.add(p);
+    }
+    const want = await newest();
+    const missing = want.filter((p) => !union.has(p)).length;
+    const extra = union.size - (want.length - missing);
+    const ok = lists.length <= 10 && biggest <= 10_000 && !empty && want.length === 100_000 && missing === 0 && extra === 0 &&
+      r.progress.excluded === 100_000 && !r.progress.lists_short;
+    return { ok, why: `${lists.length} lists, biggest ${biggest}, ${empty} unknown, ${missing} missing, ${extra} extra, excluded ${r.progress.excluded}, short ${r.progress.lists_short} ${r.progress.lists_note ?? ""}` };
+  };
+  /** An export run of 20 people worked one slice: its lists made, then its job posted. */
+  const firstSlice = async (clientFor = cf) => {
+    const run = await newRun({ strategy: "export", size: 20, requests: [search()], keepSets: true });
+    const before = made;
+    await step(clientFor);
+    return { run, made: made - before, row: await runRow(run.id) };
+  };
+  const finish = async (id) => {
+    await due(id);
+    return drive(id, cf);
+  };
+  /** The set the next run takes over: the newest created run's, the others' dropped so no other is picked. */
+  const onlySet = async () => {
+    const { id } = (await pool.query(`SELECT id FROM aiark_runs WHERE id = ANY($1::uuid[]) AND progress ? 'list_set' ORDER BY created_at DESC LIMIT 1`, [created.runs])).rows[0];
+    await pool.query(`UPDATE aiark_runs SET progress = progress - 'list_set' WHERE id = ANY($1::uuid[]) AND id <> $2`, [created.runs, id]);
+    return { id, set: (await runRow(id)).progress.list_set };
+  };
+
+  // 105,000 people bought over five hours, a batch every half hour.
+  for (let b = 0; b < 10; b++) await hold(10_500, 300 - b * 30);
+
+  const a = await firstSlice();
+  let x = await exact(a.run.id);
+  check("no set anywhere: 10 lists made from the start, exactly the newest 100,000", a.made === 10 && a.row.progress.list_set?.slots.length === 10 && x.ok, `${a.made} made; ${x.why}`);
+  await finish(a.run.id);
+
+  await hold(1500);
+  const b = await firstSlice();
+  x = await exact(b.run.id);
+  const kept = (b.row.progress.lists ?? []).filter((l) => a.row.progress.lists.includes(l)).length;
+  check("the next run starts from that set: 1,520 new people (a job's 20 and 1,500 more) cost 1 list, the other 9 are kept",
+    b.made === 1 && b.row.progress.lists_log?.length === 1 && kept === 9 && x.ok, `${b.made} made, ${kept} kept; ${x.why}`);
+  await finish(b.run.id);
+
+  await hold(12_000);
+  const c = await firstSlice();
+  x = await exact(c.run.id);
+  check("12,020 new people push out more than one list's old people: 2 lists", c.made === 2 && x.ok, `${c.made} made; ${x.why}`);
+  await finish(c.run.id);
+
+  {
+    // Two lists needed, and the second fails all three tries: the first is kept, and the retry makes only the second.
+    await hold(12_000);
+    let calls = 0;
+    const armed = demoClient(async (req) => {
+      if (req.url.endsWith("/v1/lists") && ++calls === 2) failing = 3;
+      return listing(req);
+    });
+    const d = await firstSlice(armed);
+    const mid = d.row;
+    await due(d.run.id);
+    const before = made;
+    await step(cf);
+    x = await exact(d.run.id);
+    const r = await runRow(d.run.id);
+    check("a list failing part-way through a roll: the one made is kept, the retry makes only the other, and the lists come out exact",
+      d.made === 1 && mid.attempts === 1 && mid.progress.lists_log?.length === 1 && !mid.progress.job && made - before === 1 && r.progress.lists_log?.length === 2 && x.ok,
+      `${d.made} then ${made - before} made, attempts ${mid.attempts}, ${r.progress.lists_log?.length} logged; ${x.why}`);
+    await finish(d.run.id);
+  }
+  {
+    // Two lists needed and one left today: an export run makes none and does not post.
+    await hold(12_000);
+    const run = await newRun({ strategy: "export", size: 20, requests: [search()], keepSets: true });
+    await spendLists(run.id, 44);
+    const before = made;
+    let posts = 0;
+    const st = await drive(run.id, demoClient(async (req) => {
+      if (isPost(req)) posts++;
+      return listing(req);
+    }));
+    const r = await runRow(run.id);
+    check("two lists needed and one left today: an export run makes none, does not post, and says how many it needed",
+      st === "stopped" && posts === 0 && made === before && /2 more are needed/.test(r.progress.lists_note ?? "") && /budget ran out/.test(r.stop_reason ?? ""),
+      `${st} posts ${posts}, ${made - before} made, ${r.progress.lists_note}`);
+  }
+  {
+    // The newest list past 23 hours and another past 24: the gone one is made again and the old one refreshed.
+    const { id, set } = await onlySet();
+    const old = set.slots.findIndex((s) => s.parts.some((q) => JSON.stringify(q.hi) === JSON.stringify(set.hi)));
+    const gone = old === 0 ? 1 : 0;
+    const ago = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+    await setProgress(id, { list_set: { ...set, slots: set.slots.map((s, k) => (k === old ? { ...s, made: ago(23.5) } : k === gone ? { ...s, made: ago(25) } : s)) } });
+    const e = await firstSlice();
+    x = await exact(e.run.id);
+    const ids = e.row.progress.list_set.slots.map((s) => s.id);
+    check("a list past 24 hours is made again and one past 23 refreshed, the rest kept",
+      x.ok && !ids.includes(set.slots[old].id) && !ids.includes(set.slots[gone].id) && e.made >= 2 && e.made <= 4, `${e.made} made; ${x.why}`);
+    await finish(e.run.id);
+  }
+  {
+    // Someone registered inside a full list since it was made: it can't take them, so the set is made from the start.
+    const { set } = await onlySet();
+    const full = set.slots.find((s) => s.parts.length === 1 && s.parts[0].n === 10_000 && s.parts[0].lo);
+    const [q] = full.parts;
+    await pool.query(
+      `INSERT INTO aiark_people (person_id, demo, pulled_at)
+       SELECT person_id || '0', true, pulled_at FROM aiark_people
+        WHERE demo AND person_id LIKE 'aiark-test-%' AND (pulled_at, person_id) > ($1::timestamptz, $2::text) AND (pulled_at, person_id) <= ($3::timestamptz, $4::text)
+        ORDER BY pulled_at, person_id OFFSET 5000 LIMIT 1`,
+      [q.lo[0], q.lo[1], q.hi[0], q.hi[1]]
+    );
+    const f = await firstSlice();
+    x = await exact(f.run.id);
+    check("someone registered inside a full list: the set is made from the start (10 lists) and comes out exact", f.made === 10 && x.ok, `${f.made} made; ${x.why}`);
+    await finish(f.run.id);
+  }
+  await dropHeldPeople();
 }
 
 /** B11. An export whose answer was lost is taken back only when it can only be ours. */
@@ -2240,9 +2506,10 @@ async function parts() {
         all.every((r) => r.progress.series.id === id && r.progress.series.total === 100) && sizes.join() === "40,40,20",
       `${all.map((r) => `${r.status}:${r.size_requested}:${r.pulled}:${r.stop_reason}`).join(" ")} posts ${sizes.join()}`);
     check("  … nobody bought twice across the parts, each part's people registered to it", people.size === 100 && rows === 100 && registered.n === 100, `${people.size} people, ${rows} rows, ${registered.n} registered`);
-    check("  … each next part adds one exclusion list, for the people the part before bought, to the ones it was handed",
-      lists - listsBefore === 2 && b.progress.lists.length === a.progress.lists.length + 1 && JSON.stringify(b.progress.lists.slice(0, -1)) === JSON.stringify(a.progress.lists) &&
-        b.progress.excluded === a.progress.excluded + 40 && c.progress.lists.length === b.progress.lists.length + 1 && c.progress.excluded === b.progress.excluded + 40,
+    check("  … each next part starts from the lists of the part before and pays one list, for the people that part bought",
+      lists - listsBefore === 2 && b.progress.lists_log?.length === 1 && c.progress.lists_log?.length === 1 &&
+        b.progress.lists.length === a.progress.lists.length && c.progress.lists.length === b.progress.lists.length &&
+        b.progress.excluded === a.progress.excluded + 40 && c.progress.excluded === b.progress.excluded + 40,
       `${lists - listsBefore} made, ${a.progress.lists.length} → ${b.progress.lists?.length} → ${c?.progress.lists?.length}`);
     check("  … each part paid only for its own job", all.reduce((t, r) => t + Number(r.credits_used), 0) === tx.state.charged, `${all.map((r) => r.credits_used).join("+")} vs ${tx.state.charged}`);
   }
@@ -3577,6 +3844,7 @@ const t0 = Date.now();
 try {
   const geo = await loadGeo(pool);
   await partA(geo);
+  listPlans();
   const b = await partB();
   await dropRuleData();
   await partC(b);

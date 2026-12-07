@@ -2561,8 +2561,9 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   chain of parts, each an ordinary run tied by `progress.series` = `{ id, part, total,
   before }`. The finish of a part that bought its whole size queues the next part in
   the same transaction (`finishAndQueue` in runs.mjs, under the client's run lock):
-  the same searches from the location group reached, and the part's exclusion lists
-  while they live, so the next part only adds a list for the people just bought. A
+  the same searches from the location group reached; its first job starts from the
+  freshest set of exclusion lists (the part before's), so it pays a list only for the
+  people just bought. A
   cancel, stop, error, "No more matches" or another pull of the client ends the
   chain. Each part is checked, added and handed to the email finders like any
   finished run. `AIARK_PART_MAX` shrinks parts for tests only. An export job's pages
@@ -2585,6 +2586,27 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   less bought), null for a count of some places or when the database is slow; the
   tab offers "All new" from it. Measured before the change (two 10,000-person pulls,
   11-24): about 18 minutes for AI Ark to prepare an export and 38 minutes to read it in.
+- **Rolling exclusion lists (2026-12-08, no migration).** Every export job asks AI Ark
+  to leave out the newest 100,000 registry people: 10 lists of 10,000, 50 new lists a
+  day, each gone after 24 h (`LIST_BUDGET` 45, shared with company pulls and LinkedIn
+  people runs). The old `buildLists` made all 10 again whenever a job had bought anyone,
+  so past ~90,000 held people every job cost 10 lists and ~4 jobs a day ran (2026-12-07:
+  a 29,199 pull stopped at 21,888, 40 lists for 4 jobs). Now `progress.list_set` keeps
+  the lists as slots of key ranges over `(pulled_at, person_id)` (planned by
+  `scripts/lib/aiark/list-set.mjs`, applied by `roll` in runs.mjs): before a job every
+  range is recounted in one statement, people past the newest 100,000 come off the
+  oldest ranges, the new people go where there is room, and only changed slots are made
+  again: 1 list a job, 2 when the new people span two slots, and still exactly the
+  newest 100,000 (test-aiark B10b checks the lists' ids against the registry at full
+  size). The set is shared: a run starts from the freshest whole set any run of its mode
+  holds (`bestSet`), so a new pull, another client or the next part pays only for the
+  people bought since. A list past 23 h is refreshed when the budget allows; past 24 h it
+  is made again. A set is made from scratch (`rebuild`: `progress.list_build`, list by
+  list, resumable, the old lists kept until the new ones leave out as many) only when
+  there is none or the registry changed under it. A person registered inside a full slot
+  forces that (10 lists once): a D43 adoption keeps its old `pulled_at` (none on
+  production as of 12-07). Lists from before sets (no `list_set`) are never rolled, so
+  the first job after the deploy makes 10.
 - **Standard filters for cleaning clients** (`scripts/lib/aiark/cleaning-filters.mjs`;
   AI Ark searches only, never the send gate, `client_targeting`, the Outcome checks
   or Clay tables): the owner's final lists, overlaps included (2026-11-03). A client

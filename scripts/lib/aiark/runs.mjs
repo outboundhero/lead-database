@@ -58,9 +58,10 @@
 // total, before }. Each part is finished, added and handed to the email
 // finders as any run is. When a part has bought its whole size and the series
 // wants more, the finish that ends it queues the next part in the same
-// transaction: the same searches from the location group it reached, and its
-// exclusion lists while they live, so the next part only adds a list for the
-// people just bought. A cancel, a stop, an error, "No more matches" or another
+// transaction: the same searches from the location group it reached. Its
+// first job starts from the freshest set of exclusion lists any run holds (the
+// part before's), so it only pays a list for the people just bought. A
+// cancel, a stop, an error, "No more matches" or another
 // pull of the client ends the chain; when the last part bought its whole size,
 // its stop_reason says why there is no next one.
 //
@@ -74,6 +75,7 @@ import {
   AiArkError, clip, createAiArk, EXPORT_MAX, LIST_MAX, LISTS_PER_DAY, LISTS_PER_REQUEST, PAGE_MAX, SEARCH_CAP, personInputs,
 } from "./client.mjs";
 import { createDemoTransport, DEMO_TOKEN } from "./demo.mjs";
+import { planLists } from "./list-set.mjs";
 import { PERSON_SEARCH_KEYS, RUN_COLUMNS, RUN_INPUT_KEYS } from "./columns.mjs";
 import { keywordsOfRun } from "./filters.mjs";
 import { companyKeywordHit } from "../enrich/client-checks.mjs";
@@ -391,10 +393,10 @@ function seriesOf(run, progress) {
 
 /**
  * The next part's starting cursor: its place in the series, the location group
- * the finished part reached, and the finished part's exclusion lists while AI
- * Ark still has them. With those, the next part's buildLists only adds a list
- * for the people registered since (the ones just bought) instead of making
- * every list again.
+ * the finished part reached, and the lists the finished part used while AI Ark
+ * still has them (shown on the page until its first job). That job starts from
+ * the finished part's set of lists, the freshest there is, so it only pays a
+ * list for the people registered since (the ones just bought).
  */
 function nextPartProgress(p, series, done) {
   return {
@@ -730,12 +732,30 @@ async function writePage(ctx, people) {
 }
 
 // ── Exclusion lists ─────────────────────────────────────────────────────────
+//
+// A run's lists are a set of slots (list-set.mjs explains them):
+// progress.list_set = { slots: [{ id, made, parts: [{ lo, hi, n }] }], at, hi,
+// partial }, a key being [pulled_at as text, person_id]. A set is the same
+// people for every client, so a run starts from the freshest whole set any run
+// of its mode holds, and a job's new people cost a list or two instead of all
+// of them. A set is made from the start only when there is none, or the
+// registry changed under it: progress.list_build, one list at a time, newest
+// people first, each saved as it is made.
+//
+// progress.lists, excluded and lists_at are what the requests and the AI Ark
+// page read: the lists AI Ark still has, the people they leave out, and when
+// the oldest of them was made.
 
 /** Registry rows the tab treats as bought: everyone but the people only a people run of the Companies tab bought (D43). */
 const TAB_HELD = `NOT (run_id IS NULL AND people_run_id IS NOT NULL)`;
 
 const listsStale = (p) => !p.lists_at || Date.now() - Date.parse(p.lists_at) > LIST_REFRESH_MS;
 const listsAlive = (p) => Boolean(p.lists_at) && Date.now() - Date.parse(p.lists_at) < LIST_LIFE_MS;
+const slotAlive = (s) => Date.now() - Date.parse(s.made) < LIST_LIFE_MS;
+const peopleIn = (slot) => slot.parts.reduce((t, q) => t + q.n, 0);
+const keyOf = (row) => [row.t, row.id];
+const partsJson = (parts) =>
+  JSON.stringify(parts.map((q, i) => ({ i, lo_t: q.lo?.[0] ?? null, lo_id: q.lo?.[1] ?? null, hi_t: q.hi[0], hi_id: q.hi[1] })));
 
 /**
  * Exclusion lists this mode made in the last 24 hours, by the AI Ark tab's
@@ -762,116 +782,389 @@ export async function listsMadeToday(db, mode) {
   return made;
 }
 
+// Everyone held and every part of a set counted in one statement, so the counts are of one moment.
+const SNAPSHOT_SQL = `
+  WITH h AS MATERIALIZED (
+    SELECT pulled_at AS t, person_id AS id FROM aiark_people WHERE demo = $1 AND pulled_at < now() AND ${TAB_HELD}
+  ), x AS (
+    SELECT x.*, row_number() OVER (ORDER BY x.hi_t, x.hi_id) - 1 AS rank
+      FROM jsonb_to_recordset($2::jsonb) AS x(i int, lo_t timestamptz, lo_id text, hi_t timestamptz, hi_id text)
+  ), top AS (
+    SELECT hi_t, hi_id FROM x ORDER BY rank DESC LIMIT 1
+  ), bottom AS (
+    SELECT lo_t, lo_id FROM x ORDER BY rank LIMIT 1
+  )
+  SELECT now()::text AS at,
+         (SELECT count(*) FROM h)::int AS held,
+         (SELECT count(*) FROM h, top WHERE (h.t, h.id) > (top.hi_t, top.hi_id))::int AS fresh,
+         (SELECT count(*) FROM h, bottom WHERE bottom.lo_t IS NOT NULL AND (h.t, h.id) <= (bottom.lo_t, bottom.lo_id))::int AS below,
+         (SELECT coalesce(jsonb_agg(jsonb_build_object('i', x.i, 'rank', x.rank, 'n',
+                   (SELECT count(*) FROM h WHERE (x.lo_t IS NULL OR (h.t, h.id) > (x.lo_t, x.lo_id)) AND (h.t, h.id) <= (x.hi_t, x.hi_id)))), '[]'::jsonb)
+            FROM x) AS parts`;
+
+// The key of the n-th oldest person after a key (OFFSET n - 1): where the people that come off end.
+const DROP_KEY_SQL = `
+  SELECT pulled_at::text AS t, person_id AS id FROM aiark_people
+   WHERE demo = $1 AND pulled_at < $2::timestamptz AND ${TAB_HELD}
+     AND ($3::timestamptz IS NULL OR (pulled_at, person_id) > ($3::timestamptz, $4::text))
+   ORDER BY pulled_at, person_id OFFSET $5 LIMIT 1`;
+
+// The keys at given places among the people after a key, oldest first: where each piece of the new people ends.
+const PIECE_KEYS_SQL = `
+  SELECT rn::int AS rn, t, id FROM (
+    SELECT row_number() OVER (ORDER BY pulled_at, person_id) AS rn, pulled_at::text AS t, person_id AS id
+      FROM aiark_people
+     WHERE demo = $1 AND pulled_at < $2::timestamptz AND ${TAB_HELD} AND (pulled_at, person_id) > ($3::timestamptz, $4::text)
+  ) q WHERE rn = ANY($5::int[])`;
+
+// The people of a slot's parts, with the part each is in.
+const SLOT_PEOPLE_SQL = `
+  SELECT x.i, a.person_id AS id
+    FROM aiark_people a
+    JOIN jsonb_to_recordset($3::jsonb) AS x(i int, lo_t timestamptz, lo_id text, hi_t timestamptz, hi_id text)
+      ON (x.lo_t IS NULL OR (a.pulled_at, a.person_id) > (x.lo_t, x.lo_id)) AND (a.pulled_at, a.person_id) <= (x.hi_t, x.hi_id)
+   WHERE a.demo = $1 AND a.pulled_at < $2::timestamptz AND NOT (a.run_id IS NULL AND a.people_run_id IS NOT NULL)`;
+
+// The next list of a set made from the start: up to $5 people at or before a key ($3, $4), newest first.
+const CHUNK_SQL = `
+  SELECT person_id AS id, pulled_at::text AS t FROM aiark_people
+   WHERE demo = $1 AND pulled_at < $2::timestamptz AND ${TAB_HELD}
+     AND ($3::timestamptz IS NULL OR (pulled_at, person_id) <= ($3::timestamptz, $4::text))
+   ORDER BY pulled_at DESC, person_id DESC LIMIT $5`;
+
+// The whole set holding the newest people among the other runs of a mode, newer than this run's own ($4, $5).
+const BEST_SET_SQL = `
+  SELECT id, set FROM (
+    SELECT id, progress->'list_set' AS set,
+           CASE WHEN jsonb_typeof(progress#>'{list_set,hi}') = 'array' THEN (progress#>>'{list_set,hi,0}')::timestamptz END AS hi_t,
+           progress#>>'{list_set,hi,1}' AS hi_id
+      FROM aiark_runs
+     WHERE mode = $1 AND id <> $2 AND jsonb_typeof(progress->'list_set') = 'object'
+  ) r
+   WHERE hi_t IS NOT NULL AND coalesce(set->>'partial', 'false') <> 'true'
+     AND CASE WHEN jsonb_typeof(set->'slots') = 'array'
+              THEN EXISTS (SELECT 1 FROM jsonb_array_elements(set->'slots') s
+                            WHERE (s->>'made')::timestamptz > now() - make_interval(secs => $3))
+              ELSE false END
+     AND ($4::timestamptz IS NULL OR (hi_t, hi_id) > ($4::timestamptz, $5::text))
+   ORDER BY hi_t DESC, hi_id DESC
+   LIMIT 1`;
+
 /**
- * Asks AI Ark to leave out the people already bought: the most recent up to
- * 10 × 10,000, as far as today's list budget allows. Lists are reused, because
- * the budget is what runs out: while they are younger than 23 hours, people
- * registered since get one more list. Only when that can't be done does a
- * rebuild replace them, and never with fewer than the run already holds.
- *
- * Lists are made one at a time and saved as they are made, so a retry carries
- * on instead of spending the budget again. An error worth retrying is rethrown
- * (a run that can't get past it ends like any other); a list AI Ark refuses
- * outright ends the attempt with what was made.
- *
- * progress.lists_short says the lists fall short of what they should cover.
- * A single run carries on with a note, because it checks the registry before
- * buying. An export run does not post, because those people would be bought
- * again.
+ * What a run's requests use now: its set's lists AI Ark still has, or lists
+ * from before sets while AI Ark has them. An empty set (nobody held) counts as
+ * made when it was set up, so a single run doesn't look for lists every page.
  */
-async function buildLists(ctx) {
-  const { pool, client, run } = ctx;
-  const demo = run.mode === "demo";
-  const p = ctx.progress;
-  const made = await listsMadeToday(pool, run.mode);
-  // People only the Companies tab's people runs bought are not left out (D43).
-  const { rows: [{ held, fresh, at }] } = await pool.query(
-    `SELECT count(*)::int AS held, count(*) FILTER (WHERE pulled_at >= $2::timestamptz)::int AS fresh, now()::text AS at
-       FROM aiark_people WHERE demo = $1 AND pulled_at < now() AND ${TAB_HELD}`,
-    [demo, p.lists_through ?? null]
-  );
-  const budget = Math.max(0, LIST_BUDGET - made);
-  const want = Math.min(held, LISTS_PER_REQUEST * LIST_MAX);
-  const alive = listsAlive(p);
-  const lists = alive ? p.lists ?? [] : [];
-  const covered = alive ? p.excluded ?? 0 : 0;
-
-  // plan: the lists being made. { adds: true } joins the run's lists, anything else replaces them.
-  const resumed = Boolean(p.lists_new) && Date.now() - Date.parse(p.lists_new.started) < LIST_REFRESH_MS;
-  let plan = resumed ? p.lists_new : null;
-  if (!plan) {
-    const reusable = !listsStale(p) && covered + fresh >= want;
-    const more = Math.ceil(fresh / LIST_MAX);
-    if (reusable && fresh && more <= budget && lists.length + more <= LISTS_PER_REQUEST) plan = { adds: true, since: p.lists_through, want: fresh };
-    else if (reusable && !fresh) plan = null;
-    else if (Math.ceil(want / LIST_MAX) <= budget) plan = { want };
-    else if (run.strategy === "single" && Math.min(budget * LIST_MAX, want) > covered) plan = { want: budget * LIST_MAX };
-    if (plan) plan = { ...plan, at, started: new Date().toISOString(), ids: [], count: 0 };
+function inUse(p) {
+  const set = p.list_set;
+  if (set && Array.isArray(set.slots)) {
+    const alive = set.slots.filter(slotAlive);
+    const oldest = alive.map((s) => s.made).sort()[0] ?? (set.slots.length ? null : set.made_at ?? null);
+    return { lists: alive.map((s) => s.id), excluded: alive.reduce((t, s) => t + peopleIn(s), 0), lists_at: oldest };
   }
+  return listsAlive(p) ? { lists: p.lists ?? [], excluded: p.excluded ?? 0, lists_at: p.lists_at } : { lists: [], excluded: 0, lists_at: null };
+}
 
+/**
+ * Who a run's lists leave out, as far as its progress tells: the stretches its
+ * live lists hold, or the ids of lists from before sets. A list made again
+ * with the same people leaves this unchanged.
+ */
+function leftOut(p) {
+  const set = p.list_set;
+  if (set && Array.isArray(set.slots)) {
+    return JSON.stringify(set.slots.filter(slotAlive).flatMap((s) => s.parts.map((q) => JSON.stringify([q.lo, q.hi, q.n]))).sort());
+  }
+  return JSON.stringify(listsAlive(p) ? p.lists ?? [] : []);
+}
+
+/**
+ * The set a run works from: its own, or a whole one holding newer people that
+ * another run of its mode made (copied into this run's progress, so its lists
+ * are this run's from now on). A set still being made from the start
+ * ("partial") is not handed between runs, nor one AI Ark no longer has.
+ */
+async function bestSet(ctx) {
+  const own = ctx.progress.list_set;
+  const usable = Boolean(own) && !own.partial && Array.isArray(own.slots) && own.slots.some(slotAlive) && Array.isArray(own.hi);
+  const { rows: [other] } = await ctx.pool.query(BEST_SET_SQL, [
+    ctx.run.mode, ctx.run.id, LIST_LIFE_MS / 1000, usable ? own.hi[0] : null, usable ? own.hi[1] : null,
+  ]);
+  if (other) {
+    ctx.progress = { ...ctx.progress, list_set: other.set };
+    ctx.log?.(`AI Ark run ${ctx.run.id.slice(0, 8)}: starts from the exclusion lists of run ${String(other.id).slice(0, 8)}`);
+    return other.set;
+  }
+  return usable ? own : null;
+}
+
+/** A list of these people, or why AI Ark refused it. An error worth retrying is rethrown: the lists saved so far stand. */
+async function newList(ctx, ids) {
+  try {
+    return { id: await ctx.client.createList(ids) };
+  } catch (e) {
+    if (!(e instanceof AiArkError) || e.retryable || e.kind === "key" || e.kind === "credits") throw e;
+    return { refused: e.message };
+  }
+}
+
+const logList = (ctx) => ({ lists_log: [...(ctx.progress.lists_log ?? []), new Date().toISOString()] });
+
+/**
+ * Brings a set up to the registry (list-set.mjs plans it): people past the
+ * newest 100,000 come off its oldest parts, the people registered since go
+ * where there is room, and only slots whose people changed are made again,
+ * plus any due a refresh while the budget allows. An export run makes them
+ * all or none: short of the budget, nothing is made and it does not post. A
+ * single run makes what the budget allows. Each list is saved as it is made,
+ * in an order that keeps every saved set an unbroken stretch: slots that only
+ * lose people first, then the new people oldest first.
+ *
+ * Returns { scratch } when the set must be made from the start instead.
+ */
+async function roll(ctx, set, budget) {
+  const { pool, run } = ctx;
+  const demo = run.mode === "demo";
+  const flat = [];
+  set.slots.forEach((s, k) => s.parts.forEach((q) => flat.push({ slot: k, ...q })));
+  if (!flat.length) return { scratch: "no lists yet" };
+  const { rows: [snap] } = await pool.query(SNAPSHOT_SQL, [demo, partsJson(flat)]);
+  const counted = new Map((snap.parts ?? []).map((x) => [Number(x.i), x]));
+  const held = snap.held;
+  const want = Math.min(held, LISTS_PER_REQUEST * LIST_MAX);
+  const plan = planLists({
+    slots: set.slots.map((s) => ({ made: Date.parse(s.made) })),
+    parts: flat.map((q, i) => ({ slot: q.slot, n: q.n, now: Number(counted.get(i)?.n ?? 0), rank: Number(counted.get(i)?.rank ?? i) })),
+    fresh: snap.fresh,
+    below: snap.below,
+    held,
+    want,
+    cap: LIST_MAX,
+    maxSlots: LISTS_PER_REQUEST,
+    now: Date.now(),
+    refreshMs: LIST_REFRESH_MS,
+    lifeMs: LIST_LIFE_MS,
+  });
+  if (plan.scratch) return { scratch: plan.scratch };
+  if (plan.make > budget && run.strategy !== "single") return { done: false, need: plan.make, budget, held, want };
+
+  // Where the people that come off end, and where each piece of the new people ends.
+  const byRank = flat.map((q, i) => ({ q, rank: Number(counted.get(i)?.rank ?? i) })).sort((a, b) => a.rank - b.rank);
+  const top = byRank[byRank.length - 1].q.hi;
+  const bottom = byRank[0].q.lo;
+  let dropKey = null;
+  if (plan.trimmed !== null) {
+    const { rows: [k] } = await pool.query(DROP_KEY_SQL, [demo, snap.at, bottom?.[0] ?? null, bottom?.[1] ?? null, plan.drop - 1]);
+    if (!k) return { scratch: "the oldest people moved" };
+    dropKey = keyOf(k);
+  }
+  const bounds = [];
+  if (plan.pieces.length) {
+    const ranks = [];
+    let c = 0;
+    for (const piece of plan.pieces) ranks.push((c += piece.size));
+    const { rows } = await pool.query(PIECE_KEYS_SQL, [demo, snap.at, top[0], top[1], ranks]);
+    const found = new Map(rows.map((r) => [Number(r.rn), keyOf(r)]));
+    for (const r of ranks) {
+      if (!found.has(r)) return { scratch: "the new people moved" };
+      bounds.push(found.get(r));
+    }
+  }
+  /** A slot's parts after the plan: the kept ones (the trimmed one from the drop key, the newest one taking the first piece), then its pieces. */
+  const specsOf = (a) => {
+    const specs = a.parts.map((i) => ({
+      lo: i === plan.trimmed ? dropKey : flat[i].lo,
+      hi: plan.merge && i === plan.newest ? bounds[0] : flat[i].hi,
+      n: flat[i].n,
+    }));
+    for (const j of a.pieces) if (!(plan.merge && j === 0)) specs.push({ lo: j === 0 ? top : bounds[j - 1], hi: bounds[j], n: 0 });
+    return specs;
+  };
+
+  // The set as saved: removed slots go at once (nobody in them is wanted any more), kept slots drop parts that ran out.
+  const slots = set.slots.map((s, k) => {
+    const a = plan.slots.find((x) => x.slot === k);
+    if (a.action === "remove") return null;
+    if (a.action === "make") return s; // keeps its old people until its new list is made
+    return { ...s, parts: specsOf(a) };
+  });
+  let hi = top;
+  let left = budget;
   let refused = null;
-  for (let left = budget; plan && plan.count < plan.want && left > 0; left--) {
-    const { rows } = await pool.query(
-      `SELECT person_id FROM aiark_people
-        WHERE demo = $1 AND pulled_at < $2::timestamptz AND ($3::timestamptz IS NULL OR pulled_at >= $3::timestamptz) AND ${TAB_HELD}
-        ORDER BY pulled_at DESC, person_id OFFSET $4 LIMIT $5`,
-      [demo, plan.at, plan.since ?? null, plan.count, Math.min(LIST_MAX, plan.want - plan.count)]
-    );
-    if (!rows.length) break;
-    let id;
-    try {
-      id = await client.createList(rows.map((x) => x.person_id));
-    } catch (e) {
-      if (!(e instanceof AiArkError) || e.retryable || e.kind === "key" || e.kind === "credits") throw e;
-      refused = e.message;
+  let made = 0;
+  const save = async () => {
+    ctx.progress = { ...ctx.progress, list_set: { ...set, slots: slots.filter(Boolean), hi, partial: false } };
+    await savePosition(ctx);
+  };
+  const make = async (a) => {
+    const specs = specsOf(a);
+    const { rows } = await pool.query(SLOT_PEOPLE_SQL, [demo, snap.at, partsJson(specs)]);
+    if (!rows.length) {
+      // Nobody left in it (gone from the registry since it was counted): no list to make.
+      if (a.slot !== null) slots[a.slot] = null;
+      await save();
+      return true;
+    }
+    if (rows.length > LIST_MAX) {
+      refused = `a list would hold ${fmt(rows.length)} people`;
+      return false;
+    }
+    const got = await newList(ctx, rows.map((r) => r.id));
+    if (got.refused) {
+      refused = got.refused;
+      return false;
+    }
+    const n = specs.map(() => 0);
+    for (const r of rows) n[Number(r.i)]++;
+    const slot = { id: got.id, made: new Date().toISOString(), parts: specs.map((q, i) => ({ lo: q.lo, hi: q.hi, n: n[i] })) };
+    if (a.slot === null) slots.push(slot);
+    else slots[a.slot] = slot;
+    if (a.pieces.length) hi = bounds[Math.max(...a.pieces)];
+    left--;
+    made++;
+    ctx.progress = { ...ctx.progress, ...logList(ctx) };
+    await save();
+    return true;
+  };
+
+  await save();
+  const first = (a) => (a.pieces.length ? 1 + Math.min(...a.pieces) : 0);
+  const hard = plan.slots.filter((a) => a.action === "make").sort((a, b) => first(a) - first(b));
+  let done = true;
+  for (const a of hard) {
+    if (left <= 0 || !(await make(a))) {
+      done = false;
       break;
     }
-    plan = { ...plan, ids: [...plan.ids, id], count: plan.count + rows.length };
-    ctx.progress = { ...ctx.progress, lists_new: plan, lists_log: [...(ctx.progress.lists_log ?? []), new Date().toISOString()] };
+  }
+  if (done) {
+    // Lists due a refresh, oldest first, while the budget allows: they still work until they are 24 hours old.
+    const due = plan.slots.filter((a) => a.action === "refresh").sort((a, b) => Date.parse(set.slots[a.slot].made) - Date.parse(set.slots[b.slot].made));
+    for (const a of due) if (left <= 0 || !(await make(a))) break;
+    ctx.progress = { ...ctx.progress, list_set: { ...ctx.progress.list_set, at: snap.at } };
+  }
+  return { done, made, held, want, refused, need: done ? 0 : plan.make - made, budget };
+}
+
+/**
+ * Makes a set from the start: the newest people first, a list at a time, each
+ * saved as it is made (progress.list_build), so a retry carries on. The run
+ * keeps the lists it has until the new ones leave out as many (it never trades
+ * them for fewer); a run with none uses each new list at once. With too few
+ * lists left today an export run makes none; a single run makes what the
+ * budget allows when that leaves out more people than it does now.
+ */
+async function rebuild(ctx, budget, build) {
+  const { pool, run } = ctx;
+  const demo = run.mode === "demo";
+  const before = inUse(ctx.progress);
+  let plan = build;
+  if (!plan) {
+    const { rows: [h] } = await pool.query(
+      `SELECT count(*)::int AS held, now()::text AS at FROM aiark_people WHERE demo = $1 AND pulled_at < now() AND ${TAB_HELD}`,
+      [demo]
+    );
+    const want = Math.min(h.held, LISTS_PER_REQUEST * LIST_MAX);
+    let target = null;
+    if (Math.ceil(want / LIST_MAX) <= budget) target = want;
+    else if (run.strategy === "single" && Math.min(budget * LIST_MAX, want) > before.excluded) target = budget * LIST_MAX;
+    if (target === null) return { done: false, held: h.held, want };
+    plan = { at: h.at, started: new Date().toISOString(), held: h.held, whole: want, want: target, count: 0, cursor: null, end: false, slots: [] };
+  }
+  const install = () => {
+    const finished = plan.count >= plan.want || plan.end;
+    if (finished || !before.lists.length || plan.count >= before.excluded) {
+      const set = { slots: plan.slots, at: plan.at, hi: plan.slots[0]?.parts[0]?.hi ?? null, partial: !(finished && plan.want >= plan.whole), made_at: plan.started };
+      ctx.progress = { ...ctx.progress, list_set: set };
+    }
+  };
+  let refused = null;
+  for (let left = budget; plan.count < plan.want && !plan.end && left > 0; left--) {
+    const take = Math.min(LIST_MAX, plan.want - plan.count);
+    const { rows } = await pool.query(CHUNK_SQL, [demo, plan.at, plan.cursor?.[0] ?? null, plan.cursor?.[1] ?? null, take + 1]);
+    if (!rows.length) {
+      plan = { ...plan, end: true };
+      break;
+    }
+    const people = rows.slice(0, take);
+    const more = rows.length > take;
+    const got = await newList(ctx, people.map((r) => r.id));
+    if (got.refused) {
+      refused = got.refused;
+      break;
+    }
+    const lo = more ? keyOf(rows[take]) : null;
+    const slot = { id: got.id, made: new Date().toISOString(), parts: [{ lo, hi: keyOf(people[0]), n: people.length }] };
+    plan = { ...plan, slots: [...plan.slots, slot], count: plan.count + people.length, cursor: lo, end: !more };
+    ctx.progress = { ...ctx.progress, list_build: plan, ...logList(ctx) };
+    install();
     await savePosition(ctx);
   }
+  const finished = plan.count >= plan.want || plan.end;
+  ctx.progress = { ...ctx.progress, list_build: finished ? undefined : plan };
+  install();
+  return { done: finished && plan.want >= plan.whole, held: plan.held, want: plan.whole, refused, resumed: Boolean(build) && finished };
+}
 
-  let ids = lists;
-  let excluded = covered;
-  let listsAt = alive ? p.lists_at : null;
-  let through = p.lists_through ?? null;
-  let leftOut = fresh;
-  if (plan?.adds) {
-    ids = [...lists, ...plan.ids];
-    excluded = covered + plan.count;
-    leftOut = plan.want - plan.count;
-    if (!leftOut) through = plan.at;
-  } else if (plan && (plan.count >= covered || !alive)) {
-    ids = plan.ids;
-    excluded = plan.count;
-    listsAt = plan.started;
-    through = plan.at;
-    leftOut = 0;
+/**
+ * Asks AI Ark to leave out the people already bought: the most recent up to
+ * 10 × 10,000, as far as today's list budget allows. The run's set is brought
+ * up to date (roll), or made from the start when there is none (rebuild).
+ *
+ * progress.lists_short says the lists fall short of what they should leave
+ * out. A single run carries on with a note, because it checks the registry
+ * before buying. An export run does not post, because those people would be
+ * bought again.
+ */
+async function buildLists(ctx) {
+  const { pool, run } = ctx;
+  const before = leftOut(ctx.progress);
+  const logged = (ctx.progress.lists_log ?? []).length;
+  const budget = Math.max(0, LIST_BUDGET - (await listsMadeToday(pool, run.mode)));
+  const build = ctx.progress.list_build;
+  let out;
+  if (build && Date.now() - Date.parse(build.started) < LIST_REFRESH_MS) {
+    out = await rebuild(ctx, budget, build);
+  } else {
+    // A start too old to finish: its lists are near their end.
+    if (build) ctx.progress = { ...ctx.progress, list_build: undefined };
+    const set = await bestSet(ctx);
+    out = set ? await roll(ctx, set, budget) : { scratch: "no lists yet" };
+    if (out.scratch) {
+      if (set) ctx.log?.(`AI Ark run ${run.id.slice(0, 8)}: exclusion lists made from the start (${out.scratch})`);
+      out = await rebuild(ctx, budget, null);
+    }
   }
-  const short = excluded < want || leftOut > 0;
-  const note = refused
-    ? `AI Ark refused an exclusion list (${refused}); the rest are left out.`
+  const use = inUse(ctx.progress);
+  const short = !out.done;
+  const note = out.refused
+    ? `AI Ark refused an exclusion list (${out.refused}); the rest are left out.`
     : short
-      ? `Not enough exclusion lists left today (AI Ark allows ${LISTS_PER_DAY} a day): they cover ${fmt(excluded)} of the ${fmt(want)} people they should, so people bought before may come back.`
-      : excluded < held
-        ? `Left out the ${fmt(excluded)} most recently bought of ${fmt(held)} people (AI Ark takes 100,000 a search).`
+      ? out.need
+        ? `Not enough exclusion lists left today (AI Ark allows ${LISTS_PER_DAY} a day): ${fmt(out.need)} more are needed to leave out everyone already bought and ${fmt(out.budget)} are left, so people bought before may come back.`
+        : `Not enough exclusion lists left today (AI Ark allows ${LISTS_PER_DAY} a day): they cover ${fmt(use.excluded)} of the ${fmt(out.want)} people they should, so people bought before may come back.`
+      : use.excluded < out.held
+        ? `Left out the ${fmt(use.excluded)} most recently bought of ${fmt(out.held)} people (AI Ark takes 100,000 a search).`
         : null;
-  // New lists change what a search returns, so a single run's page number means nothing any more.
-  const changed = ids.join() !== (p.lists ?? []).join();
+  // Lists leaving out other people change what a search returns, so a single run's page number
+  // means nothing any more. A list made again with the same people changes nothing.
+  const changed = leftOut(ctx.progress) !== before;
   ctx.progress = {
     ...ctx.progress,
-    lists: ids,
-    lists_at: listsAt,
-    lists_through: through,
-    lists_new: null,
-    excluded,
+    lists: use.lists,
+    lists_at: use.lists_at,
+    lists_through: ctx.progress.list_set?.at ?? null,
+    excluded: use.excluded,
+    lists_new: undefined,
     lists_short: short,
     lists_note: note,
     ...(changed && run.strategy === "single" ? { page: 0 } : {}),
   };
   await savePosition(ctx);
-  // People registered while a cut-short rebuild waited still need their list.
-  if (resumed) await buildLists(ctx);
+  const n = (ctx.progress.lists_log ?? []).length - logged;
+  if (n) ctx.log?.(`AI Ark run ${run.id.slice(0, 8)}: ${n} exclusion list${n === 1 ? "" : "s"} made, ${fmt(use.excluded)} people left out`);
+  // People registered while a start that was cut short waited still need their list.
+  if (out.resumed) await buildLists(ctx);
 }
 
 // ── single: Preview pages + Export Single per new person ────────────────────

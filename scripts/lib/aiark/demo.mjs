@@ -584,6 +584,8 @@ export function createDemoTransport({ balance = 25_000, latencyMs = 0, jobMs = 4
   }
 
   handle.state = state;
+  /** For tests: the ids an exclusion list holds (none for a list this stand-in never made). */
+  handle.listValues = (id) => [...(lists.get(id) ?? [])];
   /** For tests: the facts a company id's people carry (the company as the stand-in knows it). */
   handle.companyFacts = (id) => companyIndex.get(String(id)) ?? madeUpCompany(String(id));
   return handle;
