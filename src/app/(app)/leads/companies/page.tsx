@@ -3,29 +3,27 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertTriangle, Gauge, Info, KeyRound, Loader2, MailCheck, RefreshCw, Settings2, Store } from "lucide-react";
-import { toast } from "sonner";
+import { AlertTriangle, Gauge, Info, KeyRound, Loader2, MailCheck, RefreshCw, Search, Settings2, Store, UserSearch } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { AccessDenied } from "@/components/layout/access-denied";
 import { useHasPermission } from "@/lib/context/role-context";
 import { ClientSelector } from "@/components/filters/client-selector";
-import { cr, FiltersCard, fmt, isActive, PlanCard, PullCard, PullsCard } from "@/components/companies/pull-panel";
+import { cr, fmt, isActive } from "@/components/companies/pull-panel";
 import { CompaniesTable, CountsStrip } from "@/components/companies/companies-table";
-import { isPeopleActive, KeysList, PeoplePanel, PipelinePills } from "@/components/companies/people-panel";
+import { isPeopleActive, KeysList, PipelinePills } from "@/components/companies/people-panel";
 import { SettingsSheet } from "@/components/companies/settings-sheet";
 import { FitPanel } from "@/components/companies/fit-panel";
 import type { CompaniesSetup, CompanyCounts, CompanyRun, CompanyWorker, PeopleRun, PeopleSetup } from "@/lib/companies/types";
 
-// The Companies tab: pick a client, see what AI Ark will be asked for its
-// companies (its places and exclusions from its rules, its size and industries
-// from the AI Ark tab), count, and pull. The enrichment worker buys the
-// companies into the client's Companies table on the Clay tab and works each
-// one there with the original Clay steps (area, exclusions, website, the
-// office's general emails, Reoon). People runs then look for the people at
-// those companies on AI Ark, one a track, and buy them after a manager's
-// click. A company is listed here once it has a usable general email or a
-// usable person email, held ones included. Nothing here writes leads.
+// The Companies tab: pick a client and see its companies and people as the
+// pipeline works them: the counts, the fit scoring and every company listed
+// once it has a usable general email or a usable person email, held ones
+// included. Pulls start on the Clay tab since 2026-12-08: the client's
+// Companies table pulls companies (AI Ark or LinkedIn) and its People table
+// finds people, into those tables, where the original Clay steps work each
+// row (area, exclusions, website, the office's general emails, Reoon). This
+// page links there. Nothing here writes leads.
 
 const KEY_LABELS: Record<string, string> = { OPENAI_API_KEY: "OpenAI", ENRICH_REOON_API_KEY: "Reoon" };
 
@@ -211,23 +209,6 @@ function CompaniesTab() {
 
   if (!canView) return <AccessDenied />;
 
-  const cancel = async (run: CompanyRun) => {
-    if (!window.confirm("Cancel this pull? Nothing new is bought. Every company pulled so far stays in the client's table and is still worked.")) return;
-    try {
-      const res = await fetch("/api/companies/runs/cancel", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: run.id }),
-      });
-      const j = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(j.error ?? "Could not cancel the pull");
-      toast.success("Pull cancelled");
-      setRuns((rs) => rs.map((r) => (r.id === run.id ? { ...r, status: "cancelled" } : r)));
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Could not cancel the pull");
-    }
-  };
-
   return (
     <div className="flex flex-col gap-4 pb-10">
       <div className="flex flex-wrap items-center gap-3">
@@ -324,38 +305,21 @@ function CompaniesTab() {
         <>
           <CountsStrip counts={counts} />
           <KeysList people={people} />
-          <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-            <div className="flex min-w-0 flex-col gap-4">
-              <PlanCard tag={tag} setup={setup} />
-              <FiltersCard tag={tag} setup={setup} />
-              {/* keyed: a plan and its runs belong to one client */}
-              <PeoplePanel
-                key={tag}
-                tag={tag}
-                setup={setup}
-                people={people}
-                runs={peopleRuns}
-                onStarted={(run) => {
-                  if (run.client_tag === tagRef.current) setPeopleRuns((rs) => [run, ...rs.filter((r) => r.id !== run.id)]);
-                }}
-                onChanged={loadPeople}
-                onReload={loadPeople}
-              />
-            </div>
-            <div className="flex min-w-0 flex-col gap-4">
-              {/* keyed: a count belongs to one client */}
-              <PullCard
-                key={tag}
-                tag={tag}
-                setup={setup}
-                runs={runs}
-                onStarted={(run) => {
-                  if (run.client_tag === tagRef.current) setRuns((rs) => [run, ...rs.filter((r) => r.id !== run.id)]);
-                }}
-                onReload={load}
-              />
-              <PullsCard tag={tag} runs={runs} onCancel={cancel} />
-            </div>
+          <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-card p-4 text-[13px] shadow-ios">
+            <p className="min-w-0 flex-1 leading-relaxed">
+              <span className="font-semibold">Pulls are on the Clay tab.</span> Pull companies from {tag}&apos;s Companies table there, and find
+              people from its People table (AI Ark or LinkedIn).
+            </p>
+            <Button size="sm" asChild>
+              <Link href={`/leads/clay?client=${encodeURIComponent(tag)}&kind=companies&pull=companies`}>
+                <Search /> Pull companies
+              </Link>
+            </Button>
+            <Button size="sm" variant="outline" asChild>
+              <Link href={`/leads/clay?client=${encodeURIComponent(tag)}&kind=people&pull=people`}>
+                <UserSearch /> Find people
+              </Link>
+            </Button>
           </div>
           {/* keyed: the fit panel shows one client's promotion and gate, read again after a settings save (promotion's switch is there) */}
           <FitPanel key={`fit-${tag}-${settingsSaves}`} tag={tag} />

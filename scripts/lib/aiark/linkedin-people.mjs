@@ -102,7 +102,8 @@ export async function createLinkedinPeopleRun(db, { tag, mode, source, maxPeople
     refuse(`${tag}'s LinkedIn people settings, its rules or its saved AI Ark filters changed since this page loaded them. Reload to see them; nothing was started.`, { changed: true });
   }
   const { geo } = await geoFor(db);
-  const built = linkedinPeopleRequests({ effective, geo });
+  // By role, within the pages the unsplit search would read (linkedinPeopleRequests).
+  const built = linkedinPeopleRequests({ effective, geo, tracks: s.people_tracks ?? null, pagesPerSearch: pp.pages_per_search });
   if (built.blockers.length) refuse(built.blockers.join(" "));
   if (!built.requests.length) refuse(`${tag}'s LinkedIn people search has nothing to ask AI Ark, so nothing was started.`);
   const tables = await ensureTables(db, tag, { settings: s });
@@ -130,7 +131,8 @@ export async function createLinkedinPeopleRun(db, { tag, mode, source, maxPeople
     bodies_per_batch: 1,
     // The client's own Clay search's people a company (migration 147), else the settings sheet's.
     people_per_company: effective.filters?.peoplePerCompany ?? s.linkedin_sources.people_per_company,
-    pages_per_search: pp.pages_per_search,
+    pages_per_search: built.pagesPerSearch ?? pp.pages_per_search,
+    roles: built.roles,
     cleaning: true,
     notes: built.notes,
     variant: tables.variant ?? "default",
@@ -310,7 +312,7 @@ async function screenArea(ctx, kit, people, { search, page }) {
     let held = null;
     if (!f.company_id) verdict = "no_company";
     else {
-      const company = { name: f.company, domain: "", industry: f.industry, description: f.description };
+      const company = { name: f.company, domain: f.company_domain ?? "", industry: f.industry, description: f.description };
       const r = await kit.screenOne(ctx, f, company);
       verdict = r.verdict;
       held = r.held_lead_id ?? null;
@@ -468,32 +470,42 @@ export async function lookByArea(ctx, kit) {
 
 // ── Pick ────────────────────────────────────────────────────────────────────
 
+/** The order a LinkedIn Look buys its people in (2026-12-08): facility and office, then operations, then owners or CEOs, then the client's other titles. */
+export const AREA_PICK_ORDER = ["facility_office", "operations", "ceo"];
+/** An owner or CEO at a company with fewer staff than this is not bought or copied by a LinkedIn Look (2026-12-08). */
+export const SMALL_COMPANY_STAFF = 11;
+
+/** A Look's owner or CEO at a company AI Ark gives fewer than SMALL_COMPANY_STAFF staff (a company of unknown size is kept). */
+export const smallCompanyOwner = (r) => r.track === "ceo" && Number.isFinite(Number(r.staff)) && Number(r.staff) > 0 && Number(r.staff) < SMALL_COMPANY_STAFF;
+
 /**
  * The run's picks, worked out from its candidates (pure): per AI Ark company,
- * up to `room(company)` people, people with a track phrase first (track
- * order, then rank), then the others in AI Ark's order (seq); every company's
+ * up to `room(company)` people, people with a track phrase first (`order`,
+ * then rank), then the others in AI Ark's order (seq); every company's
  * first before any second (companies in the order AI Ark first showed them);
  * at most `maxBuys` to buy. Bought-before people (with an email in the
- * registry) are copied free and are not counted against maxBuys.
+ * registry) are copied free and are not counted against maxBuys. A row
+ * `skip` answers true for is neither bought nor copied.
  *
- * @param {Array<{ person_id: string, company_id: string, verdict: string, track: string | null, rank: number | null, seq: number | null, copy_ok?: boolean }>} rows
- * @param {{ room: (companyId: string) => number, maxBuys: number }} opts
+ * @param {Array<{ person_id: string, company_id: string, verdict: string, track: string | null, rank: number | null, seq: number | null, copy_ok?: boolean, staff?: number | null }>} rows
+ * @param {{ room: (companyId: string) => number, maxBuys: number, order?: string[], skip?: ((row: object) => boolean) | null }} opts
  * @returns {Array<{ person_id: string, company_id: string, buy: boolean }>} in the order they are bought
  */
-export function pickArea(rows, { room, maxBuys }) {
+export function pickArea(rows, { room, maxBuys, order: trackOrder = TRACKS, skip = null }) {
   const byCompany = new Map();
   for (const r of rows) {
     if (!r.company_id) continue;
     const buy = r.verdict === "candidate";
     if (!buy && !(r.verdict === "bought_before" && r.copy_ok)) continue;
+    if (skip && skip(r)) continue;
     if (!byCompany.has(r.company_id)) byCompany.set(r.company_id, []);
     byCompany.get(r.company_id).push({ ...r, buy });
   }
-  const order = (x) => (x.track && TRACKS.includes(x.track) ? TRACKS.indexOf(x.track) : TRACKS.length);
+  const order = (x) => (x.track && trackOrder.includes(x.track) ? trackOrder.indexOf(x.track) : trackOrder.length);
   const seqOf = (x) => (Number.isFinite(Number(x.seq)) && x.seq !== null ? Number(x.seq) : Number.MAX_SAFE_INTEGER);
   const lists = [];
   for (const [companyId, list] of byCompany) {
-    list.sort((a, b) => order(a) - order(b) || (order(a) < TRACKS.length ? Number(a.rank ?? 0) - Number(b.rank ?? 0) : 0) || seqOf(a) - seqOf(b) || (a.person_id < b.person_id ? -1 : 1));
+    list.sort((a, b) => order(a) - order(b) || (order(a) < trackOrder.length ? Number(a.rank ?? 0) - Number(b.rank ?? 0) : 0) || seqOf(a) - seqOf(b) || (a.person_id < b.person_id ? -1 : 1));
     const n = Math.max(0, Math.floor(room(companyId)));
     if (n) lists.push({ first: Math.min(...list.map(seqOf)), list: list.slice(0, n) });
   }
@@ -525,9 +537,12 @@ async function pickByArea(ctx, kit) {
     await c.query("BEGIN");
     const { rows: [held] } = await c.query(`SELECT 1 FROM aiark_people_runs WHERE id = $1 AND claim_token = $2 FOR UPDATE`, [run.id, run.claim_token]);
     if (!held) throw new kit.LostClaim();
+    // staff: the company's size as the Preview showed it (an owner at a small one is skipped).
     const { rows } = await c.query(
-      `SELECT c.person_id, c.company_id, c.verdict, c.track, c.rank, c.seq, (a.email IS NOT NULL) AS copy_ok
+      `SELECT c.person_id, c.company_id, c.verdict, c.track, c.rank, c.seq, (a.email IS NOT NULL) AS copy_ok,
+              CASE WHEN (pc.record#>>'{summary,staff,total}') ~ '^[0-9]+$' THEN (pc.record#>>'{summary,staff,total}')::int END AS staff
          FROM aiark_people_candidates c LEFT JOIN aiark_people a ON a.person_id = c.person_id
+         LEFT JOIN aiark_people_preview_companies pc ON pc.run_id = c.run_id AND pc.company_id = c.company_id
         WHERE c.run_id = $1 AND c.pick = 'none' AND c.company_id IS NOT NULL AND c.verdict IN ('candidate', 'bought_before', 'held')`,
       [run.id]
     );
@@ -544,7 +559,12 @@ async function pickByArea(ctx, kit) {
     const have = new Map(usable.map((u) => [u.company_id, u.n]));
     for (const r of rows) if (r.verdict === "held") have.set(r.company_id, (have.get(r.company_id) ?? 0) + 1);
     const perCompany = Math.max(1, Number(run.filters?.people_per_company) || 13);
-    const picks = pickArea(rows, { room: (id) => perCompany - (have.get(id) ?? 0), maxBuys: Math.max(0, Number(run.max_people) - Number(run.bought ?? 0)) });
+    const picks = pickArea(rows, {
+      room: (id) => perCompany - (have.get(id) ?? 0),
+      maxBuys: Math.max(0, Number(run.max_people) - Number(run.bought ?? 0)),
+      order: AREA_PICK_ORDER,
+      skip: smallCompanyOwner,
+    });
     if (picks.length) {
       await c.query(`UPDATE aiark_people_candidates SET pick = 'picked' WHERE run_id = $1 AND person_id = ANY($2::text[]) AND pick = 'none'`, [
         run.id, picks.map((x) => x.person_id),

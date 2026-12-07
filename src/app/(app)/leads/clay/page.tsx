@@ -47,6 +47,7 @@ import { InboundStrip, InboundUrlsSheet } from "@/components/clay/inbound-urls";
 import { ClientSetupSheet, isSetupTab, type SetupTab } from "@/components/clay/client-setup-sheet";
 import { promptFocusOf, type PromptFocus } from "@/components/clay/prompts-tab";
 import { UploadRowsStrip } from "@/components/clay/upload-rows";
+import { PullSheet, type PullKind } from "@/components/clay/pull-sheets";
 import { ROW_STATUSES, type EnrichColumn, type EnrichTableSummary, type RowsPage, type RowStatus, type WorkerState } from "@/lib/enrich/types";
 import type { TableDetailView } from "@/app/api/enrich/table/route";
 import type { AddState } from "@/lib/aiark/types";
@@ -202,6 +203,14 @@ function ClayTab() {
   });
   // Bumped after the sheet saved something, so the open table reads its columns again.
   const [setupTick, setSetupTick] = useState(0);
+  // The pull sheet of the open client's Companies or People table: opened by its button, or the
+  // address (?client=TAG&kind=people&pull=people, which the Companies tab links to).
+  const [pull, setPull] = useState<PullKind | null>(() => {
+    const p = params.get("pull");
+    return p === "companies" || p === "people" ? p : null;
+  });
+  const linkClient = params.get("client")?.trim().toUpperCase() || null;
+  const linkKind = params.get("kind") === "people" ? "people" : "companies";
 
   // A failed refresh keeps the tables already on screen; only a first load that
   // fails says so, rather than reading as "No Clay tables yet".
@@ -224,14 +233,19 @@ function ClayTab() {
     if (canView) loadTables();
   }, [canView, loadTables]);
 
-  // With no table in the address, the first client's Companies table opens (the linked client's, from ?setup=).
+  // With no table in the address, the first client's Companies table opens (the linked client's: ?client= with
+  // ?kind=, or ?setup=).
   const linkTag = setup.tag;
   useEffect(() => {
     if (!tables?.length || (tableId && tables.some((t) => t.id === tableId))) return;
-    const linked = linkTag ? tables.find((t) => t.client_tag === linkTag && t.kind === "companies") : undefined;
+    const byClient = linkClient
+      ? tables.find((t) => t.client_tag === linkClient && t.kind === linkKind && t.template) ??
+        tables.find((t) => t.client_tag === linkClient && t.kind === linkKind)
+      : undefined;
+    const linked = byClient ?? (linkTag ? tables.find((t) => t.client_tag === linkTag && t.kind === "companies") : undefined);
     const first = linked ?? tables.find((t) => t.kind === "companies") ?? tables[0];
     router.replace(`/leads/clay?t=${first.id}`);
-  }, [tables, tableId, router, linkTag]);
+  }, [tables, tableId, router, linkTag, linkClient, linkKind]);
 
   /** Closes the Client setup sheet, and takes ?setup= and ?tab= out of the address so a reload doesn't open it again. */
   const closeSetup = () => {
@@ -425,6 +439,16 @@ function ClayTab() {
                     </SelectContent>
                   </Select>
                 )}
+                {table.template && table.kind === "companies" && (
+                  <Button size="sm" onClick={() => setPull("companies")}>
+                    <Search /> Pull companies
+                  </Button>
+                )}
+                {table.template && table.kind === "people" && (
+                  <Button size="sm" onClick={() => setPull("people")}>
+                    <UserSearch /> Find people
+                  </Button>
+                )}
                 {table.template && (
                   <Button size="sm" variant="outline" onClick={() => router.push(`/leads/companies?client=${encodeURIComponent(table.client_tag)}`)}>
                     <Store /> Companies tab
@@ -453,6 +477,20 @@ function ClayTab() {
             onEditPrompt={(focus) => setSetup({ open: true, tag: table.client_tag, tab: "prompts", focus })}
           />
         </>
+      )}
+      {table && (
+        <PullSheet
+          kind={pull ?? (table.kind === "people" ? "people" : "companies")}
+          tag={table.client_tag}
+          open={pull !== null}
+          onOpenChange={(o) => {
+            if (o) return;
+            setPull(null);
+            // A reload doesn't open the sheet again.
+            if (params.get("pull") !== null) router.replace(`/leads/clay?t=${table.id}`);
+          }}
+          onChanged={loadTables}
+        />
       )}
       <InboundUrlsSheet
         open={inboundOpen}

@@ -195,7 +195,13 @@ export function LinkedinPlanBox({ tag, plan }: { tag: string; plan: LinkedinPlan
         {fmt(k.union)} left out, {fmt(k.sent)} phrases sent
         {k.checkedAfter ? <span className="block text-[12px] text-muted-foreground">{fmt(k.checkedAfter)} checked after the pull (AI Ark limit)</span> : null}
       </Row>
-      <Row label="Filters">the standard titles, sizes, industries and company types, the same for every client</Row>
+      <Row label="Filters">
+        {plan.filtersFrom === "clay"
+          ? "this client's own Clay search lists (job titles, titles left out, company sizes, industries left out)"
+          : plan.filtersFrom === "saved"
+            ? "this client's saved AI Ark filters"
+            : "the standard titles, sizes, industries and company types, the same for every client"}
+      </Row>
       {(plan.notes.length > 0 || plan.pullBlockers.length > 0) && (
         <ul className="space-y-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
           {plan.pullBlockers.map((n) => (

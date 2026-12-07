@@ -145,9 +145,19 @@ export function keywordsView(e: Effective): LinkedinKeywordsView {
   return { union: e.keywords.union.length, sent: e.keywords.sent.length, checkedAfter: checkedAfterOf(e) };
 }
 
-/** The request bodies of a LinkedIn search of the resolver's kind, with its blockers and notes (no AI Ark call). */
-export function linkedinPlanOf(e: Effective, g: Geo): Built {
-  return e.kind === "people" ? linkedinPeopleRequests({ effective: e, geo: g }) : linkedinCompanyRequests({ effective: e, geo: g });
+/**
+ * The request bodies of a LinkedIn search of the resolver's kind, with its
+ * blockers and notes (no AI Ark call). A people search given the settings goes
+ * out by role, its pages spread as a run's are (linkedinPeopleRequests).
+ */
+export function linkedinPlanOf(e: Effective, g: Geo, settings?: Settings | null): Built & { pagesPerSearch?: number | null } {
+  if (e.kind !== "people") return linkedinCompanyRequests({ effective: e, geo: g });
+  return linkedinPeopleRequests({
+    effective: e,
+    geo: g,
+    tracks: settings?.people_tracks ?? null,
+    pagesPerSearch: settings?.people_pipeline?.pages_per_search ?? null,
+  }) as Built & { pagesPerSearch?: number | null };
 }
 
 const planOf = (built: Built): LinkedinPlan => ({
@@ -199,7 +209,7 @@ export async function settingsView(
   { tag, kind, g, effective }: { tag: string; kind: LinkedinKind; g: Geo; effective?: Effective }
 ): Promise<LinkedinSettingsView> {
   const e = effective ?? (await linkedinSettingsFor(c, { tag, kind }));
-  const built = linkedinPlanOf(e, g);
+  const built = linkedinPlanOf(e, g, kind === "people" ? await readSettingsNow(c) : null);
   const rules = await readTargeting(c, e.tag);
   const log = await logFor(c, { tag: e.tag, kind, limit: 10 });
   const row = e.row;
@@ -321,7 +331,7 @@ export async function previewView(
     exclude_keywords: shape.value.exclude_keywords,
   } as unknown as NonNullable<Parameters<typeof resolveLinkedin>[0]["row"]>;
   const e = resolveLinkedin({ tag: t, kind, row: draft, targeting, starter, saved, clientType: client?.client_type ?? null, competitors });
-  const built = linkedinPlanOf(e, g);
+  const built = linkedinPlanOf(e, g, kind === "people" ? await readSettingsNow(c) : null);
   return { plan: planOf(built), keywords: keywordsView(e), ...areaView(e, g), errors };
 }
 
@@ -333,7 +343,7 @@ export async function linkedinPlanView(
   { tag, kind, settings, g }: { tag: string; kind: LinkedinKind; settings: Settings; g: Geo }
 ): Promise<LinkedinPlanView> {
   const e = await linkedinSettingsFor(c, { tag, kind });
-  const built = linkedinPlanOf(e, g);
+  const built = linkedinPlanOf(e, g, settings);
   const area = areaOf(e);
   const sw = switchView(settings, tag);
   return {
@@ -349,6 +359,8 @@ export async function linkedinPlanView(
     unplaced: e.own.unplaced.length,
     keywords: { union: e.keywords.union.length, sent: e.keywords.sent.length, checkedAfter: checkedAfterOf(e).length },
     searches: built.requests.length,
+    pagesPerSearch: kind === "people" ? built.pagesPerSearch ?? null : null,
+    filtersFrom: e.filters.from,
     blockers: [...built.blockers],
     pullBlockers: [...built.pullBlockers],
     notes: [...built.notes],

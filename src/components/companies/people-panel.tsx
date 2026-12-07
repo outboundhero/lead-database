@@ -137,8 +137,9 @@ export function PeoplePanel({
   const current = runs.find((r) => r.client_tag === tag && isPeopleActive(r)) ?? null;
   const max = plan.settings.max_people_per_run;
   const linkedin = source === "linkedin" && li ? li : null;
-  // A LinkedIn Look: each search to its page cap at most; a Buy: the run's most people, at most people a company at one company.
-  const liLook = linkedin ? { min: linkedin.searches, max: linkedin.searches * plan.settings.pages_per_search } : null;
+  // A LinkedIn Look: each search to its page cap at most (split by role, within the unsplit search's pages); a Buy: the run's most people, at most people a company at one company.
+  const liPages = linkedin ? linkedin.pagesPerSearch ?? plan.settings.pages_per_search : 0;
+  const liLook = linkedin ? { min: linkedin.searches, max: linkedin.searches * liPages } : null;
   const startWhyNot =
     (linkedin ? (liWhy ?? linkedin.blockers[0]) : plan.blockers[0]) ??
     (!modes[mode].ready ? modes[mode].why ?? "Not available" :
@@ -278,10 +279,10 @@ export function PeoplePanel({
         {linkedin && liLook ? (
           <div className="space-y-1 rounded-xl bg-muted/60 px-3 py-2 text-[12.5px] leading-relaxed">
             <p>
-              <b>Look:</b> at least {fmt(liLook.min)} credit{liLook.min === 1 ? "" : "s"} ({fmt(linkedin.searches)} search{linkedin.searches === 1 ? "" : "es"} of the client&apos;s places, one page each), at most {fmt(liLook.max)} (every search to {fmt(plan.settings.pages_per_search)} pages). People outside the client&apos;s sending rules or matching its keywords are left out for free.
+              <b>Look:</b> at least {fmt(liLook.min)} credit{liLook.min === 1 ? "" : "s"} ({fmt(linkedin.searches)} search{linkedin.searches === 1 ? "" : "es"} of the client&apos;s places, one page each), at most {fmt(liLook.max)} (every search to {fmt(liPages)} page{liPages === 1 ? "" : "s"}). People outside the client&apos;s sending rules or matching its keywords, and people already in the database (by name, company or the company&apos;s email domain), are left out for free.
             </p>
             <p>
-              <b>Buy:</b> at most {fmt(maxPeople || 0)} people this run, up to {fmt(linkedin.switch.peoplePerCompany)} at one company: 1 credit each with an email, plus {MISS} a miss if a miss is charged (not yet seen live). Each bought person&apos;s company is brought into the client&apos;s Companies table.
+              <b>Buy:</b> at most {fmt(maxPeople || 0)} people this run, up to {fmt(linkedin.switch.peoplePerCompany)} at one company: facility and office people first, then operations, then owners and CEOs (none at a company under 11 staff), then the client&apos;s other titles. 1 credit each with an email, plus {MISS} a miss if a miss is charged (not yet seen live). Each bought person&apos;s company is brought into the client&apos;s Companies table.
             </p>
           </div>
         ) : (

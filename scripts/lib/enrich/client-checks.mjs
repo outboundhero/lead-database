@@ -275,6 +275,67 @@ async function byNameAndCompany(db, first, last, company) {
   return rows.filter((r) => fits(last, r.last_name));
 }
 
+/**
+ * Where an index range for the strings that start with `p` ends: `p` with its
+ * last letter or digit stepped up ("dan" to "dao", "daz" to "db"). Any
+ * collation that keeps letters and digits in order puts every string that
+ * starts with `p` between the two; the LIKE that goes with it keeps only those.
+ */
+function rangeEnd(p) {
+  for (let i = p.length - 1; i >= 0; i--) {
+    if (/[a-y0-8]/.test(p[i])) return p.slice(0, i) + String.fromCharCode(p.charCodeAt(i) + 1);
+  }
+  return null;
+}
+
+/**
+ * Leads at the company's email domain under a Preview's name: the same first
+ * name and a last name that fits the masked one ("Pa***i"). A Preview has no
+ * email and the company's name in the database is often another spelling
+ * ("The Commerce" for "The Commerce Group"), so the name-and-company check
+ * misses people the database holds; in a 2026-12-07 LinkedIn test, 4 of 30
+ * people bought were leads already, each at the company's domain.
+ *
+ * The addresses come from what the mask shows, never from guesses at the
+ * hidden letters: first@, firstl@ and first.l@ exactly, and narrow ranges of
+ * the email index for those starting first.la, firstla, fla, f.la, first_la
+ * and first-la (la: the letters shown). A range is read from the index alone
+ * (a few milliseconds), and only ranges of 3 letters or more. A whole first
+ * name as a range ("dan…", "michael…") read up to 70 MB a lookup on 2026-12-08,
+ * so it is never one. The Bison copy is asked the exact addresses only: its
+ * index can't serve a range without reading every row in it.
+ */
+async function byDomainAndMask(db, first, mask, domain) {
+  const f = nameKey(first).replace(/[^a-z0-9]/g, "");
+  const shown = nameKey(text(mask).split("*")[0]).replace(/[^a-z0-9]/g, "");
+  const d = text(domain).toLowerCase().replace(/^www\./, "");
+  if (f.length < 2 || !shown || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(d) || FREE_MAIL.has(d)) return [];
+  const exact = [...new Set([f, `${f}${shown[0]}`, `${f}.${shown[0]}`])].map((s) => `${s}@${d}`);
+  const ranges = [...new Set([`${f}.${shown}`, `${f}${shown}`, `${f[0]}${shown}`, `${f[0]}.${shown}`, `${f}_${shown}`, `${f}-${shown}`])]
+    .filter((p) => p.replace(/[^a-z0-9]/g, "").length >= 3)
+    .map((p) => ({ lo: p, hi: rangeEnd(p), like: `${likeText(p)}%@${likeText(d)}` }))
+    .filter((r) => r.hi);
+  const { rows } = await db.query(
+    `WITH hit AS (
+       SELECT e AS email FROM unnest($1::text[]) AS e
+       UNION
+       SELECT x.email FROM unnest($2::text[], $3::text[], $4::text[]) AS r(lo, hi, pat)
+       CROSS JOIN LATERAL (SELECT l.email FROM leads l WHERE l.email >= r.lo AND l.email < r.hi AND l.email LIKE r.pat) x
+     )
+     SELECT h.email, l.id AS lead_id, l.first_name, l.last_name, l.is_bounced, l.bounce_type, l.is_suppressed,
+            s.email IS NOT NULL AS listed, s.reason,
+            b.email IS NOT NULL AS in_bison, b.first_name AS bison_first, b.last_name AS bison_last
+       FROM hit h
+       LEFT JOIN leads l ON l.email = h.email
+       LEFT JOIN suppressed_emails s ON s.email = h.email
+       LEFT JOIN LATERAL (SELECT x.email, x.first_name, x.last_name FROM bison_leads x WHERE lower(x.email) = h.email LIMIT 1) b ON true
+      WHERE l.id IS NOT NULL OR b.email IS NOT NULL`,
+    [exact, ranges.map((r) => r.lo), ranges.map((r) => r.hi), ranges.map((r) => r.like)]
+  );
+  const fits = (heldFirst, heldLast) => Boolean(nameKey(heldFirst)) && nameKey(heldFirst) === nameKey(first) && fitsMask(mask, heldLast);
+  return rows.filter((r) => (r.lead_id && fits(r.first_name, r.last_name)) || (r.in_bison && fits(r.bison_first, r.bison_last)));
+}
+
 // What decides the Outcome comes first.
 const weight = (r) => (r.listed || r.is_suppressed ? 0 : r.is_bounced ? 1 : r.lead_id ? 2 : 3);
 const strongest = (rows) => rows.reduce((a, b) => (weight(b) < weight(a) ? b : a));
@@ -294,6 +355,9 @@ async function leadLookup({ inputs, db }) {
   if (likely.length) return heldAnswer(strongest(likely), LIKELY_ADDRESS);
   const same = await byNameAndCompany(db, first, last, companyAsHeld(inputs.company));
   if (same.length) return heldAnswer(strongest(same), NAME_AND_COMPANY);
+  // A Preview's masked name: leads at the company's domain whose name fits it, before anything is bought.
+  const atDomain = last.includes("*") ? await byDomainAndMask(db, first, last, inputs.domain) : [];
+  if (atDomain.length) return heldAnswer(strongest(atDomain), LIKELY_ADDRESS);
   return { status: "empty", note: "This person came with no usable email. Nothing in the lead database or its copy of Email Bison matches their likely addresses, and no lead has the same name and company" };
 }
 

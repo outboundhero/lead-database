@@ -528,6 +528,8 @@ function factsOf(p) {
     person_id: text(p?.id),
     company_id: text(co.id),
     company: text(co.summary?.name ?? co.name),
+    // The company's web domain, as personInputs reads it: a Preview's masked name is looked for at it among the leads.
+    company_domain: bareDomain(co.link?.domain) || bareDomain(co.link?.website) || "",
     industry: text(co.summary?.industry),
     description: clip(text(co.summary?.description), 2_000),
     first_name: text(prof.first_name),

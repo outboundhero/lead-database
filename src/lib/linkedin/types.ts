@@ -256,6 +256,10 @@ export interface LinkedinPlanView {
   unplaced: number;
   keywords: { union: number; sent: number; checkedAfter: number };
   searches: number;
+  /** A people search's pages a search may read (split by role, within the unsplit search's pages); null for companies. */
+  pagesPerSearch?: number | null;
+  /** Where the titles, sizes and industries come from: "clay" the client's own Clay search lists, "saved" its saved AI Ark filters, else the standard ones. */
+  filtersFrom?: string | null;
   blockers: string[];
   pullBlockers: string[];
   notes: string[];

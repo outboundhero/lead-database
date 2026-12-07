@@ -67,9 +67,9 @@ import {
 import { bandsFrom, clayFiltersFrom, clayFiltersOf, findClaySearch, rebuildClaySearch } from "./lib/aiark/clay-lists.mjs";
 import { AIARK_INDUSTRIES, aiarkIndustry, LINKEDIN_RENAMES } from "./lib/aiark/industries.mjs";
 import {
-  EXCLUDE_PLACES_BYTES, LINKEDIN_LABELS, linkedinCompanyRequests, linkedinPeopleRequests, linkedinRunFilters, linkedinTargeting,
+  EXCLUDE_PLACES_BYTES, LINKEDIN_LABELS, linkedinCompanyRequests, linkedinPeopleRequests, linkedinRunFilters, linkedinTargeting, titlesByRole,
 } from "./lib/aiark/linkedin-requests.mjs";
-import { bringCompanyIn, linkedinCompanyFor, pickArea } from "./lib/aiark/linkedin-people.mjs";
+import { AREA_PICK_ORDER, bringCompanyIn, linkedinCompanyFor, pickArea, smallCompanyOwner } from "./lib/aiark/linkedin-people.mjs";
 import { applyClayFilters, buildCityIndex, checkSeedLayout, clayListsLine, convertPick, planSeed, readSeedFile, SeedLayoutError } from "./lib/aiark/linkedin-seed.mjs";
 import { advanceOnePeopleRun, approveBuy, cancelPeopleRun, createPeopleRun, PeopleRunRefused, personRowCells } from "./lib/aiark/people-runs.mjs";
 import { CLIENT_ACTIONS, companyKeywordHit, companyTermHit, geoFor, resetClientChecks } from "./lib/enrich/client-checks.mjs";
@@ -363,6 +363,24 @@ function partA() {
       pr.notes.some((n) => /checked after the pull \(AI Ark limit\)/.test(n)) && !pr.notes.some((n) => /not applied/i.test(n)) && !pr.notes.some((n) => n.startsWith("AI Ark's limits leave room for")) &&
       JSON.stringify(pr.report.linkedin.keywords.checkedAfter) === JSON.stringify(people.keywords.checkedAfter));
   check("the sheet's exclusion terms are not sent: the made-up rules are the resolver's", JSON.stringify(linkedinTargeting(people).exclude_terms) === JSON.stringify(people.own.exclude_keywords));
+  // By role (2026-12-08): each role's titles in searches of their own, the pages spread within what the unsplit search would read.
+  const split = linkedinPeopleRequests({ effective: people, geo: GEO, tracks: TRACKS_FIX, pagesPerSearch: 5 });
+  const groups = titlesByRole(people.filters.value.titles, TRACKS_FIX);
+  check("by role: facility and office titles first, then operations, then owners, then the other titles",
+    JSON.stringify(split.roles?.map((r) => r.role)) === JSON.stringify(groups.map((g) => g.role)) && groups[0].role === "facility_office" && groups.at(-1).role === "other" &&
+      groups.reduce((n, g) => n + g.titles.length, 0) === people.filters.value.titles.length,
+    JSON.stringify(split.roles));
+  check("  … each in searches of its own: the first role's searches ask only its titles",
+    split.requests.length === split.roles.reduce((n, r) => n + r.searches, 0) && split.requests.length > pr.requests.length &&
+      split.requests.slice(0, split.roles[0].searches).every((b) => b.contact.experience.latest.title.any.include.content.every((t) => /\boffice\b/i.test(t))));
+  check("  … the pages spread so the Look reads no more than before the split", split.pagesPerSearch >= 1 && split.pagesPerSearch * split.requests.length <= 5 * pr.requests.length, `${split.pagesPerSearch} x ${split.requests.length} vs 5 x ${pr.requests.length}`);
+  check("  … a note says so, and the unsplit search's request-size note is gone",
+    split.notes.some((n) => n.startsWith("The search goes out by role") && /as before the split/.test(n)) && !split.notes.some((n) => n.startsWith("AI Ark limits how much one request can hold")));
+  check("  … the same places, excluded titles and keywords in every search", split.requests.every((b) => JSON.stringify(b.contact.location) === JSON.stringify(body.contact.location) &&
+    JSON.stringify(b.contact.experience.latest.title.any.exclude) === JSON.stringify(body.contact.experience.latest.title.any.exclude) && JSON.stringify(b.account) === JSON.stringify(body.account)));
+  check("no people tracks: one search over every title, as before", linkedinPeopleRequests({ effective: people, geo: GEO, tracks: null, pagesPerSearch: 5 }).roles === null &&
+    linkedinPeopleRequests({ effective: people, geo: GEO, tracks: null, pagesPerSearch: 5 }).requests.length === pr.requests.length);
+  check("titles all of one role: nothing to split", titlesByRole(["Office Manager", "Office Administrator"], TRACKS_FIX) === null);
   const companies = resolveLinkedin({ tag: "LITEST_A", kind: "companies", row, targeting: rules, starter, saved: null, clientType: "Non-Cleaning" });
   const cr = linkedinCompanyRequests({ effective: companies, geo: GEO });
   check("a company search: any office in the places, the standard sizes, industries and company types",
@@ -674,6 +692,27 @@ function partO3() {
   const capped = pickArea(rows, { room: () => 13, maxBuys: 3 });
   check("at most max_people to buy; copies are free and not counted", capped.filter((x) => x.buy).length === 3 && capped.some((x) => x.person_id === "p7" && !x.buy));
   check("a company with no room left gets nobody", pickArea(rows, { room: (c) => (c === "c1" ? 0 : 2), maxBuys: 100 }).every((x) => x.company_id !== "c1"));
+
+  section("A12. A LinkedIn Look buys by role, and no owners of tiny companies (2026-12-08)");
+  const roleRows = [
+    cand("o1", "small", 1, { track: "ceo", rank: 0, staff: 4 }),
+    cand("o2", "big", 2, { track: "ceo", rank: 0, staff: 120 }),
+    cand("f1", "big", 3, { track: "facility_office", rank: 0, staff: 120 }),
+    cand("op1", "big", 4, { track: "operations", rank: 0, staff: 120 }),
+    cand("x1", "big", 5, { track: null, staff: 120 }),
+    cand("o3", "unsized", 6, { track: "ceo", rank: 0, staff: null }),
+    cand("oc", "small2", 7, { verdict: "bought_before", copy_ok: true, track: "ceo", rank: 0, staff: 3 }),
+    cand("f2", "small3", 8, { track: "facility_office", rank: 0, staff: 5 }),
+  ];
+  const byRole = pickArea(roleRows, { room: () => 13, maxBuys: 100, order: AREA_PICK_ORDER, skip: smallCompanyOwner });
+  check("at one company: facility and office first, then operations, then owners, then the client's other titles",
+    JSON.stringify(byRole.filter((x) => x.company_id === "big").map((x) => x.person_id)) === JSON.stringify(["f1", "op1", "o2", "x1"]), JSON.stringify(byRole));
+  check("an owner or CEO at a company under 11 staff is neither bought nor copied", !byRole.some((x) => ["o1", "oc"].includes(x.person_id)));
+  check("  … but other roles at a small company are, and an owner at a company of unknown size is kept", byRole.some((x) => x.person_id === "f2") && byRole.some((x) => x.person_id === "o3"));
+  check("the line is 11 staff: 10 is small, 11 is not; only owners and CEOs", smallCompanyOwner({ track: "ceo", staff: 10 }) && !smallCompanyOwner({ track: "ceo", staff: 11 }) && !smallCompanyOwner({ track: "facility_office", staff: 2 }) && !smallCompanyOwner({ track: "ceo", staff: null }));
+  check("without the options, the old order and no skip (AI Ark tab runs are unchanged)",
+    JSON.stringify(pickArea(roleRows, { room: () => 13, maxBuys: 100 }).filter((x) => x.company_id === "big").map((x) => x.person_id)) === JSON.stringify(["op1", "f1", "o2", "x1"]) &&
+      pickArea(roleRows, { room: () => 13, maxBuys: 100 }).some((x) => x.person_id === "o1"));
 }
 
 // ── Q. Each client's own Clay search lists (migration 147) ──────────────────

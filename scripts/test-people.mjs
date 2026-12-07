@@ -1252,7 +1252,12 @@ async function partB11() {
   const rowEmail = row ? (await cellsOf(row.id)).email : null;
   const reg = await one(`SELECT run_id, row_id, people_run_id, email FROM aiark_people WHERE person_id = $1`, [pick.preview.id]);
   const runsSrc = source("scripts/lib/aiark/runs.mjs");
-  check("D43: the tab's exclusion lists leave out people only the pipeline bought", (tr.progress.excluded === tabHeld || tr.progress.lists_short === true) && (runsSrc.match(/AND \$\{TAB_HELD\}/g) ?? []).length === 3, `${tr.progress.excluded} vs ${tabHeld}`);
+  // Every statement that counts or lists the tab's held people for its exclusion lists filters on TAB_HELD (rolling lists, 2026-12-07):
+  // the snapshot, the drop key, the piece keys, a set's first lists and the held count, and the export's bought-before lookup; a slot's people under an alias.
+  const tabHeldUses = (runsSrc.match(/AND \$\{TAB_HELD\}/g) ?? []).length;
+  check("D43: the tab's exclusion lists leave out people only the pipeline bought",
+    (tr.progress.excluded === tabHeld || tr.progress.lists_short === true) && tabHeldUses === 6 && /NOT \(a\.run_id IS NULL AND a\.people_run_id IS NOT NULL\)/.test(runsSrc),
+    `${tr.progress.excluded} vs ${tabHeld}, ${tabHeldUses} uses`);
   check("D43: a tab single run meets such a person and adds them, with the registry's email", tr.status === "done" && Boolean(row) && rowEmail === pipelineEmail, `${tr.status} ${tr.last_error ?? ""} ${rowEmail}`);
   check("D43: copied free: no Export Single for them, and the run's credits are what AI Ark charged", !singleIds.includes(pick.preview.id) && Number(tr.credits_used) === txT.state.charged && tr.pulled === 3);
   check("D43: the registry row is now the tab run's, with its row (the way back from the pipeline finds it)", reg.run_id === single.id && String(reg.row_id) === String(row?.id) && reg.people_run_id === world.otherRun);

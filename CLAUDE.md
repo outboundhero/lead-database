@@ -3823,6 +3823,39 @@ spends nothing.
   and flags as stored; each write is logged. No person edits it, so a manager's save keeps it.
   Measured on the copy (280 searches): 0 errors; per search about 9 industries left out are
   not sent; 61 searches take 13 people a company, others 3 to 17.
+- **Better people, no repeats, pulls on the Clay tab (2026-12-08, no migration; user: "fix
+  both, check leads before buying", "it should be in clay tab section only").** The first live
+  LinkedIn test (one client, 30 bought) found 22 founders of companies with 2 to 10 staff, no
+  facility or office managers (21 of 982 seen: AI Ark ranks founders first, and a Look read
+  500 of 10,565 matches a search), and 5 people already leads under another company spelling.
+  - *By role* (`linkedinPeopleRequests` with the people tracks, `titlesByRole`): the client's
+    titles go out in searches of their own per role, `ROLE_ORDER` facility and office,
+    operations, owner or CEO, then the other titles; each `buildRequests` call is a role's
+    titles x the place groups. The pages are spread so a Look reads no more than the unsplit
+    search would (`pages_per_search` x unsplit searches, divided over the split ones, at
+    least 1 each; stored as the run's `filters.pages_per_search`, the split in
+    `filters.roles`). A split with a blocker or over `MAX_REQUESTS` goes out unsplit.
+  - *Buy order* (`pickArea` with `order: AREA_PICK_ORDER`): facility and office first, then
+    operations, then owners or CEOs, then other titles; companies still in the order AI Ark
+    first showed them, which the role split makes facility-first. An owner or CEO at a
+    company the Preview gives fewer than 11 staff (`smallCompanyOwner`) is neither bought nor
+    copied; unknown size is kept. AI Ark tab people runs keep the old order and no skip.
+  - *Leads before buying* (`byDomainAndMask` in `client-checks.mjs` lead_lookup, every people
+    run): a Preview's masked name ("Pa***i") is looked for at the company's web domain (now in
+    `factsOf` as `company_domain`): first@, firstl@, first.l@ exactly, and narrow ranges of
+    the email index for first.la…, firstla…, fla…, f.la…, first_la…, first-la… (3+ letters),
+    read from the index alone; the name must fit (first name equal, last name fits the mask).
+    ⚠ A whole first name as a range ("dan…", "michael…") read up to 70 MB a lookup on
+    production, so it is never one; the Bison copy (plain index scan, a heap read per entry)
+    gets the exact addresses only. About 0.2 s a person from outside Sydney, mostly the round
+    trip. It would have caught 4 of the test's 5; the 5th's address belongs to a lead with
+    another name.
+  - *UI*: the pull panels left the Companies tab. On the Clay tab a client's pipeline
+    Companies table has **Pull companies** and its People table **Find people**, each a sheet
+    (`src/components/clay/pull-sheets.tsx`) holding the same panels, loaded and polled only
+    while open. The Companies tab links there (`/leads/clay?client=TAG&kind=people&pull=people`,
+    which the Clay tab reads). The LinkedIn panel's Filters line now says where the lists come
+    from (`filtersFrom`: clay, saved or the standard ones).
 - **Each client's own, per kind** (people, companies): places to search, places left out
   and excluded keywords in `client_linkedin_settings` (server-only, RLS on, no policy),
   in `client_targeting`'s place format. Seeded from the client's newest Clay search of each

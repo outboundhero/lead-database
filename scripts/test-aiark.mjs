@@ -3416,7 +3416,51 @@ async function beforeThePipeline() {
 
   let asked = 0;
   const counting = { query: (sql, params) => { if (/unnest\(\$1::text\[\]\) AS e/.test(sql)) asked++; return pool.query(sql, params); } };
-  check("a masked last name makes no address guesses, even with a domain", (await work({ last_name: "Ex***e", full_name: "Pat Ex***e" }, { db: counting })).cell("outcome").value === "Already in the database" && asked === 0, String(asked));
+  check("a masked last name held by name and company looks up no addresses", (await work({ last_name: "Ex***e", full_name: "Pat Ex***e" }, { db: counting })).cell("outcome").value === "Already in the database" && asked === 0, String(asked));
+  await reset();
+
+  // A masked name at the company's domain (2026-12-08): the addresses its shown letters give, before anything is bought.
+  const masked = { company: "Elsewhere Inc", last_name: "Ex***e", full_name: "Pat Ex***e" };
+  const atDomain = [`pat@${d}`, `pate@${d}`, `pat.e@${d}`, `pat.example@${d}`, `patexample@${d}`, `pexample@${d}`, `p.example@${d}`, `pat_example@${d}`, `pat-example@${d}`];
+  const missed = [];
+  for (const address of atDomain) {
+    await lead(address);
+    const r = await work(masked);
+    const v = r.cell("in_database").value;
+    if (r.cell("outcome").value !== "Already in the database" || v?.matched_on !== "likely address" || v?.address !== address) missed.push(address);
+    await reset();
+  }
+  check("a masked name: a lead at the company's domain at any address its shown letters give is held (first@, firstl@, first.l@, first.la…, firstla…, fla…, f.la…, first_la…, first-la…)", missed.length === 0, missed.join());
+  await lead(`example.pat@${d}`);
+  check("  … never one that needs the hidden letters guessed (example.pat@)", (await outcome(masked)) === "No email");
+  await reset();
+  await lead(`pat.example@${d}`, { first_name: "Priya" });
+  check("  … under another first name: No email", (await outcome(masked)) === "No email");
+  await reset();
+  await lead(`pat.smith@${d}`, { last_name: "Smith" });
+  check("  … under a last name the mask doesn't fit: No email", (await outcome(masked)) === "No email");
+  await reset();
+  await lead(`pat.example@${d}`);
+  check("  … not at another domain, nor with none", (await outcome({ ...masked, domain: "other.example" })) === "No email" && (await outcome({ ...masked, domain: undefined })) === "No email");
+  let rangesAsked = 0;
+  const rangeWatch = { query: (sql, params) => { if (/CROSS JOIN LATERAL \(SELECT l\.email FROM leads l/.test(sql)) rangesAsked++; return pool.query(sql, params); } };
+  check("  … nor at a free-mail domain (pat.example@gmail.com is many people): nothing is looked up", (await work({ ...masked, domain: "gmail.com" }, { db: rangeWatch })).cell("outcome").value === "No email" && rangesAsked === 0, String(rangesAsked));
+  await reset();
+  await pool.query(`INSERT INTO bison_leads (instance_url, bison_id, email, first_name, last_name) VALUES ($1, 21, $2, 'Pat', 'Example')`, [d, `PAT@${d}`]);
+  check("  … only in the copy of Email Bison at an exact address (first@): held", (await outcome(masked)) === "Already in the database");
+  await reset();
+  await pool.query(`INSERT INTO bison_leads (instance_url, bison_id, email, first_name, last_name) VALUES ($1, 22, $2, 'Pat', 'Example')`, [d, `pat.example@${d}`]);
+  check("  … the copy is asked the exact addresses only (its index can't serve a range without reading every row)", (await outcome(masked)) === "No email");
+  await reset();
+  await lead(`pat.example@${d}`, { is_bounced: true, bounce_type: "hard" });
+  check("  … a bounced lead found that way: Bounced, before anything is bought", (await outcome(masked)) === "Bounced");
+  await reset();
+  const short = { ...masked, last_name: "E***", full_name: "Pat E***" };
+  await lead(`pat.example@${d}`);
+  check("  … a one-letter mask (E***) still finds first.e… and pate… (ranges of 4 letters)", (await outcome(short)) === "Already in the database");
+  await reset();
+  await lead(`pexample@${d}`);
+  check("  … but not pexample@: a 2-letter range (pe…) is too broad to read", (await outcome(short)) === "No email");
   await reset();
 
   await lead(`someone@${d}`, { company: "100xxClean" });

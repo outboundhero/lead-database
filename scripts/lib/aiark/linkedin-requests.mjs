@@ -29,12 +29,12 @@
 // Plain JavaScript: the routes, the worker and the tests share it.
 
 import { ARRAY_MAX } from "./client.mjs";
-import { buildRequests, bytes, PLACES_BYTES } from "./filters.mjs";
+import { buildRequests, bytes, MAX_REQUESTS, PLACES_BYTES } from "./filters.mjs";
 import { buildCompanyRequests, pickCompanyFilters } from "./company-filters.mjs";
 import { placeString } from "./geo.mjs";
 import { LINKEDIN_LABELS } from "./linkedin-labels.mjs";
 import { CHECKED_AFTER, NOT_SEARCHED_FIX } from "./linkedin-settings.mjs";
-import { registerPeopleSource } from "./people-requests.mjs";
+import { registerPeopleSource, trackOf } from "./people-requests.mjs";
 
 /** Excluded places go in every search: at most this many bytes of them (an include group's budget). */
 export const EXCLUDE_PLACES_BYTES = PLACES_BYTES;
@@ -168,19 +168,75 @@ export function linkedinCompanyRequests({ effective, geo }) {
 }
 
 /**
- * The People Preview bodies of a client's LinkedIn people search: one per
- * group of titles x group of places, as buildRequests makes them, with the
+ * The roles a LinkedIn people search is split by, in the order their people
+ * are bought (pickArea's AREA_PICK_ORDER); the client's titles in none of them
+ * go in searches of their own, last.
+ */
+export const ROLE_ORDER = ["facility_office", "operations", "ceo"];
+const ROLE_WORDS = { facility_office: "facility and office", operations: "operations", ceo: "owner or CEO", other: "other titles" };
+const LIMIT_NOTE = "AI Ark limits how much one request can hold";
+
+/**
+ * The client's titles by role, as a Look gives its people their track (the
+ * people tracks' phrases, trackOf), in ROLE_ORDER and then the rest; null when
+ * there is nothing to split.
+ */
+export function titlesByRole(titles, tracks) {
+  if (!tracks || !Array.isArray(tracks.order) || !Array.isArray(titles) || titles.length < 2) return null;
+  const by = new Map([...ROLE_ORDER, "other"].map((r) => [r, []]));
+  for (const t of titles) {
+    const track = trackOf(t, tracks)?.track;
+    by.get(ROLE_ORDER.includes(track) ? track : "other").push(t);
+  }
+  const groups = [...by].filter(([, list]) => list.length).map(([role, list]) => ({ role, titles: list }));
+  return groups.length > 1 ? groups : null;
+}
+
+/**
+ * The People Preview bodies of a client's LinkedIn people search, with the
  * resolver's places (the person's own place), keywords and people filters,
  * and cleaning on. A Look pages through each body.
  *
- * @param {{ effective: import("./linkedin-settings.mjs").EffectiveLinkedin, geo: object }} opts  effective.kind "people"
- * @returns {{ requests: object[], report: object, notes: string[], blockers: string[], pullBlockers: string[], targeting: ReturnType<typeof linkedinTargeting> }}
+ * Given the people tracks, the titles go out by role (2026-12-08): AI Ark
+ * puts founders first, so in one search over every title a Look read 500 of
+ * 10,565 matches and found 21 facility or office people in 982 (a client's first
+ * LinkedIn test). Each role's titles get searches of their own (as
+ * buildRequests makes them: a group of titles x a group of places), in
+ * ROLE_ORDER, the other titles last. Given `pagesPerSearch` (the people runs'
+ * setting), the pages are spread so the Look reads no more than it would
+ * have before the split: that setting x the unsplit searches, `pagesPerSearch`
+ * of the answer being what each split search may read. A split that can't be
+ * sent (a blocker, or more searches than a run holds) goes out unsplit.
+ *
+ * @param {{ effective: import("./linkedin-settings.mjs").EffectiveLinkedin, geo: object, tracks?: object | null, pagesPerSearch?: number | null }} opts  effective.kind "people"
+ * @returns {{ requests: object[], report: object, notes: string[], blockers: string[], pullBlockers: string[], targeting: ReturnType<typeof linkedinTargeting>,
+ *             roles: Array<{ role: string, titles: number, searches: number }> | null, pagesPerSearch: number | null }}
  */
-export function linkedinPeopleRequests({ effective, geo }) {
+export function linkedinPeopleRequests({ effective, geo, tracks = null, pagesPerSearch = null }) {
   if (effective?.kind !== "people") throw new Error("linkedinPeopleRequests needs the resolver's people settings");
   const targeting = linkedinTargeting(effective);
-  const built = buildRequests({ targeting, people: effective.filters.value, geo, cleaning: true, competitors: effective.competitors });
-  return { ...linkedinParts(effective, built, "people", geo), targeting };
+  const people = effective.filters.value;
+  const build = (p) => buildRequests({ targeting, people: p, geo, cleaning: true, competitors: effective.competitors });
+  const whole = build(people);
+  const pages = Number.isInteger(pagesPerSearch) && pagesPerSearch > 0 ? pagesPerSearch : null;
+  const unsplit = () => ({ ...linkedinParts(effective, whole, "people", geo), targeting, roles: null, pagesPerSearch: pages });
+  const groups = whole.blockers.length ? null : titlesByRole(people?.titles, tracks);
+  if (!groups) return unsplit();
+  const parts = groups.map((g) => ({ ...g, built: build({ ...people, titles: g.titles }) }));
+  const requests = parts.flatMap((x) => x.built.requests);
+  if (parts.some((x) => x.built.blockers.length) || !requests.length || requests.length > MAX_REQUESTS) return unsplit();
+  const budget = pages ? pages * Math.max(1, whole.requests.length) : null;
+  const perSearch = budget ? Math.max(1, Math.floor(budget / requests.length)) : null;
+  const roles = parts.map((x) => ({ role: x.role, titles: x.titles.length, searches: x.built.requests.length }));
+  const plural = (n, one) => `${fmt(n)} ${one}${n === 1 ? "" : "es"}`;
+  const notes = whole.notes.filter((n) => !n.startsWith(LIMIT_NOTE));
+  notes.push(
+    `The search goes out by role, so each role's people get pages of their own and owners can't crowd out facility managers: ${roles
+      .map((r) => `${ROLE_WORDS[r.role]} (${fmt(r.titles)} title${r.titles === 1 ? "" : "s"}, ${plural(r.searches, "search")})`)
+      .join(", ")}, ${plural(requests.length, "search")} in all${perSearch ? `, each read to ${fmt(perSearch)} page${perSearch === 1 ? "" : "s"} at most (${fmt(budget)} pages in all, as before the split)` : ""}.`
+  );
+  const merged = { ...whole, requests, notes, report: { ...whole.report, roles } };
+  return { ...linkedinParts(effective, merged, "people", geo), targeting, roles, pagesPerSearch: perSearch ?? pages };
 }
 
 /**
