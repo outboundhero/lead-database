@@ -96,8 +96,9 @@ const SHEET_ID = process.env.ONBOARDING_SHEET_ID || "1MGqSgGNoeN6WgjZnT7_Ij_nZft
 const TAB_GID = 581954884;
 // Two model tiers: the client's verbatim location/exclusion prompts were
 // written for ChatGPT (GPT-4o-class) — 4o-mini repetition-loops on them and
-// prunes explicit city lists. Taxonomy matching + include phrases stay on mini.
-const MODEL = "gpt-4o-mini";
+// prunes explicit city lists. Taxonomy matching + include phrases run on
+// gpt-6-luna with its reasoning off (see aiJson); gpt-4o-mini did them until 2026-12-08.
+const MODEL = "gpt-6-luna";
 const TEXT_MODEL = process.env.TARGETING_TEXT_MODEL || "gpt-4o";
 
 // A cleaning company must never be pitched to another cleaning company. Applied
@@ -121,7 +122,7 @@ const CLEANING_INDUSTRY_EXCLUSIONS = [
   "commercial cleaning", "commercial janitorial", "commercial maintenance",
   "property maintenance", "property services",
 ];
-const PRICES = { "gpt-4o-mini": [0.15 / 1e6, 0.6 / 1e6], "gpt-4o": [2.5 / 1e6, 10 / 1e6] };
+const PRICES = { "gpt-6-luna": [0.1 / 1e6, 0.5 / 1e6], "gpt-4o-mini": [0.15 / 1e6, 0.6 / 1e6], "gpt-4o": [2.5 / 1e6, 10 / 1e6] };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const usage = { cost: 0, calls: 0 };
 const addUsage = (model, json) => {
@@ -202,7 +203,9 @@ async function aiJson(system, user, { maxTokens = 8000 } = {}) {
         method: "POST",
         headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: MODEL, temperature: 0, max_tokens: maxTokens,
+          // gpt-6-luna is a reasoning model: OpenAI takes temperature only with
+          // reasoning_effort "none", and max_completion_tokens in place of max_tokens.
+          model: MODEL, reasoning_effort: "none", temperature: 0, max_completion_tokens: maxTokens,
           response_format: { type: "json_object" },
           messages: [{ role: "system", content: system }, { role: "user", content: user }],
         }),

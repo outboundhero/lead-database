@@ -32,7 +32,7 @@ const SHEET_ID =
 const ONBOARDING_TAB_GID = 581954884;
 
 // Rough per-client estimate from observed runs: one gpt-4o location call plus
-// one gpt-4o exclusion call dominate; taxonomy matching is batched on mini.
+// one gpt-4o exclusion call dominate; taxonomy matching is batched on gpt-6-luna.
 // Deliberately generous so the number shown is never a surprise underestimate.
 const EST_USD_PER_CLIENT = 0.05;
 

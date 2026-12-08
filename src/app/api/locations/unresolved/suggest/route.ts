@@ -40,7 +40,8 @@ Respond JSON: {"kind":"city|state|foreign|junk|unknown","country":string|null,"s
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
       body: JSON.stringify({
-        model: "gpt-4o-mini", temperature: 0, response_format: { type: "json_object" },
+        // gpt-6-luna with its reasoning off: OpenAI takes temperature only with reasoning_effort "none".
+        model: "gpt-6-luna", reasoning_effort: "none", temperature: 0, response_format: { type: "json_object" },
         messages: [
           { role: "system", content: system },
           { role: "user", content: JSON.stringify({ text: variation, sample_leads: sample }) },

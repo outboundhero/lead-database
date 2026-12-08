@@ -86,6 +86,7 @@ globalThis.fetch = async (input, init = {}) => {
     let content;
     if (msgs[0]?.role === "system") {
       ai.calls.categories++;
+      ai.categoriesBody = body;
       const tags = [...String(msgs[1]?.content ?? "").matchAll(/^([A-Z0-9_&-]+):$/gm)].map((m) => m[1]);
       content = JSON.stringify(Object.fromEntries(tags.map((t) => [t, { include: [], exclude: [] }])));
     } else if (String(msgs[0]?.content ?? "").includes("inclusion-location list")) {
@@ -496,6 +497,10 @@ async function partS() {
       same(d1.exclude_terms, ["restaurant", "restaurants", "xq2 diner"]),
     out1);
   check("the summary names each client whose places were kept", out1.includes(`2 client(s): places kept (edited by hand): ${A}, ${D}`), out1);
+  const cb = ai.categoriesBody ?? {};
+  check("the categories call asks gpt-6-luna with its reasoning off, temperature 0 and max_completion_tokens (never max_tokens)",
+    cb.model === "gpt-6-luna" && cb.reasoning_effort === "none" && cb.temperature === 0 && Number.isInteger(cb.max_completion_tokens) && !("max_tokens" in cb),
+    JSON.stringify({ model: cb.model, reasoning_effort: cb.reasoning_effort, temperature: cb.temperature, max_completion_tokens: cb.max_completion_tokens, max_tokens: cb.max_tokens }));
 
   const calls = JSON.stringify(ai.calls);
   const vA = (await rowOf(A)).v;

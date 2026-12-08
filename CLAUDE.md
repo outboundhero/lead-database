@@ -294,7 +294,7 @@ EMAILBISON_KEYS               # JSON: instance domain -> token. FOUR Bison insta
                               # (b2b + b2c per group; every client belongs to one group)
 EMAILBISON_API_KEY            # single/default Bison token (fallback for any instance)
 EMAILBISON_BASE_URL           # optional; default instance domain
-OPENAI_API_KEY                # gpt-4o-mini — categorize worker AI tier (preferred)
+OPENAI_API_KEY                # gpt-6-luna — categorize worker AI tier (preferred)
 ANTHROPIC_API_KEY             # claude-haiku-4-5 — alternative categorize provider
 CATEGORIZE_PROVIDER           # optional force: openai | anthropic
 CATEGORIZE_MODEL              # optional model override
@@ -591,7 +591,7 @@ still-uncategorized COMPANY:
 | Tier | Method | Cost |
 |---|---|---|
 | 0 | Taxonomy keywords vs company name (weight 3) / domain / sample question; single strict winner | free |
-| 1 | AI: `gpt-4o-mini` (default, via `OPENAI_API_KEY`) or `claude-haiku-4-5` (via `ANTHROPIC_API_KEY`), 25 companies/call, strict JSON schema (category enum) | ~$0.00004/company (4o-mini) |
+| 1 | AI: `gpt-6-luna` with its reasoning off (default, via `OPENAI_API_KEY`; `CATEGORIZE_MODEL=gpt-4o-mini` goes back) or `claude-haiku-4-5` (via `ANTHROPIC_API_KEY`), 25 companies/call, strict JSON schema (category enum) | ~$0.00004/company on 4o-mini; Luna's list price is lower (not measured here) |
 
 Taxonomy lives in `lead_categories` (seed: `npm run seed-categories file.json
 [--replace]`). Manual assignments never overwritten; `Other` = nothing fits.
@@ -607,7 +607,10 @@ yielded `NaN`, an infinite loop, and an unhandled pg error.
 
 **To turn the AI tier on** (pending client cost approval): drop `--keyword-only`
 from the Railway start command, confirm `OPENAI_API_KEY` is set on
-`categorize-worker`, then `DELETE FROM worker_locks WHERE key='categorize-worker'`.
+`categorize-worker` and that `CATEGORIZE_MODEL` / `CATEGORIZE_PROVIDER` are empty
+(they are, 2026-12-08; a value there replaces the `gpt-6-luna` default), deploy the
+latest commit (a push does not redeploy workers), then
+`DELETE FROM worker_locks WHERE key='categorize-worker'`.
 The loop fix is already shipped, so the historical blocker is gone.
 
 ## Live Bison read (NEW)
@@ -2211,7 +2214,7 @@ when it reproduces the charge exactly (`metered`). Never estimates or proration.
 
 **Where each cost can come from (investigated 2026-10-27):** no vendor gives
 exact money through an API we hold today.
-- OpenAI (targeting sync gpt-4o / gpt-4o-mini; Locations "AI suggestion"):
+- OpenAI (targeting sync gpt-4o / gpt-6-luna; Locations "AI suggestion" gpt-6-luna):
   exact only via the Costs API, which needs an org **Admin key** — the
   `sk-svcacct-` key gets 403 "Missing scopes: api.usage.read". Project
   `proj_Q7LMqWQeLhiVayKkUYZqbpPM`. ⚠ Costs amounts are JSON floats with up to

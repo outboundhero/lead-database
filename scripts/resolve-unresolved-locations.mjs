@@ -57,7 +57,7 @@ async function ai(system, user, tries = 5) {
       const res = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${KEY}` },
-        body: JSON.stringify({ model: "gpt-4o-mini", temperature: 0, response_format: { type: "json_object" },
+        body: JSON.stringify({ model: "gpt-6-luna", reasoning_effort: "none", temperature: 0, response_format: { type: "json_object" },
           messages: [{ role: "system", content: system }, { role: "user", content: user }] }),
       });
       if (res.status === 429 || res.status >= 500) throw new Error(`HTTP ${res.status}`);

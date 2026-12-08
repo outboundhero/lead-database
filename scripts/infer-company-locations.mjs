@@ -10,7 +10,7 @@ import "dotenv/config";
  *   C2 area codes — company_phone/phone NANP area code -> state+country
  *      (partial: state-level). Free, deterministic.
  *   C3 ccTLD — .ca/.co.uk/.com.au/.co.nz/.ie domain -> country only. Free.
- *   C4 AI — gpt-4o-mini per DISTINCT company (name+domain), answers validated
+ *   C4 AI — gpt-6-luna per DISTINCT company (name+domain), answers validated
  *      against geo_locations (an invented place is rejected) and cached in
  *      company_locations forever.
  *
@@ -240,7 +240,7 @@ Respond JSON: {"results":[{"i":<index>,"city":string|null,"state_code":string|nu
           const res = await fetch("https://api.openai.com/v1/chat/completions", {
             method: "POST",
             headers: { "Content-Type": "application/json", Authorization: `Bearer ${KEY}` },
-            body: JSON.stringify({ model: "gpt-4o-mini", temperature: 0, response_format: { type: "json_object" },
+            body: JSON.stringify({ model: "gpt-6-luna", reasoning_effort: "none", temperature: 0, response_format: { type: "json_object" },
               messages: [{ role: "system", content: SYSTEM }, { role: "user", content: JSON.stringify(payload) }] }),
           });
           if (res.status === 429 || res.status >= 500) throw new Error(`HTTP ${res.status}`);

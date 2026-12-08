@@ -13,7 +13,7 @@
 //           company categories to uncategorized leads.  All free.
 //   Step 2  Companies still uncategorized -> keyword tier (taxonomy keywords
 //           vs company name / domain / sample question).  Free.
-//   Step 3  Remainder -> AI (gpt-4o-mini by default, or Claude Haiku), 25
+//   Step 3  Remainder -> AI (gpt-6-luna by default, or Claude Haiku), 25
 //           companies per call, strict JSON schema restricted to the taxonomy
 //           names (or 'Other'). Gated on OPENAI_API_KEY / ANTHROPIC_API_KEY
 //           (no key = keyword-only).
@@ -32,7 +32,7 @@
 // Env:
 //   DATABASE_URL           required — Supabase pooler URL
 //   CATEGORIZE_LIMIT       optional — max companies per run (default 50000)
-//   OPENAI_API_KEY         optional — enables the AI tier (gpt-4o-mini)
+//   OPENAI_API_KEY         optional — enables the AI tier (gpt-6-luna)
 //   ANTHROPIC_API_KEY      optional — alternative provider (claude-haiku-4-5)
 //   CATEGORIZE_PROVIDER    optional — force 'openai' or 'anthropic'
 //   CATEGORIZE_MODEL       optional — override the model id
@@ -90,14 +90,17 @@ async function releaseLock(client) {
   } catch { /* lease expires on its own */ }
 }
 
-// Provider: OpenAI (gpt-4o-mini, default when OPENAI_API_KEY is set) or
+// Provider: OpenAI (gpt-6-luna, default when OPENAI_API_KEY is set) or
 // Anthropic (claude-haiku-4-5). Force with CATEGORIZE_PROVIDER=openai|anthropic.
 const PROVIDER =
   process.env.CATEGORIZE_PROVIDER ||
   (process.env.OPENAI_API_KEY ? "openai" : "anthropic");
 const MODEL =
   process.env.CATEGORIZE_MODEL ||
-  (PROVIDER === "openai" ? "gpt-4o-mini" : "claude-haiku-4-5");
+  (PROVIDER === "openai" ? "gpt-6-luna" : "claude-haiku-4-5");
+// gpt-6-luna is a reasoning model. It runs with its reasoning off, as gpt-4o-mini
+// ran, so no reasoning tokens share the token cap; any other model gets no effort.
+const REASONING_EFFORT = PROVIDER === "openai" && /^gpt-6/i.test(MODEL) ? "none" : null;
 const AI_BATCH = parseInt(process.env.CATEGORIZE_AI_BATCH ?? "25", 10);
 const PAGE = parseInt(process.env.CATEGORIZE_PAGE ?? "1000", 10);
 const OTHER = "Other";
@@ -230,7 +233,8 @@ async function classifyByAI(anthropic, subjects, systemPrompt, schema) {
       },
       body: JSON.stringify({
         model: MODEL,
-        max_tokens: 4096,
+        max_completion_tokens: 4096,
+        ...(REASONING_EFFORT ? { reasoning_effort: REASONING_EFFORT } : {}),
         messages: [
           { role: "system", content: systemPrompt },
           { role: "user", content: `Classify these businesses:\n${numbered}` },
@@ -247,7 +251,7 @@ async function classifyByAI(anthropic, subjects, systemPrompt, schema) {
     const json = await res.json();
     const choice = json.choices?.[0];
     if (choice?.finish_reason === "length") {
-      throw new Error("AI response truncated (max_tokens) — lower CATEGORIZE_AI_BATCH");
+      throw new Error("AI response truncated (max_completion_tokens) — lower CATEGORIZE_AI_BATCH");
     }
     const { results } = JSON.parse(choice?.message?.content ?? "{}");
     return {
@@ -543,7 +547,9 @@ async function main() {
     console.log(`  company-less leads classified: ${resolved.length}/${orphans.length}`);
   }
 
-  const [inRate, outRate] = PROVIDER === "openai" ? [0.15, 0.6] : [1, 5]; // $/MTok: gpt-4o-mini vs haiku-4-5
+  // $/MTok (in, out) by model; an OpenAI model not listed is priced as gpt-4o-mini.
+  const OPENAI_RATES = { "gpt-6-luna": [0.1, 0.5], "gpt-4o-mini": [0.15, 0.6] };
+  const [inRate, outRate] = PROVIDER === "openai" ? (OPENAI_RATES[MODEL] ?? [0.15, 0.6]) : [1, 5]; // haiku-4-5: [1, 5]
   const estCost = (aiInputTokens / 1e6) * inRate + (aiOutputTokens / 1e6) * outRate;
   console.log(
     `categorize-worker done: keyword=${counts.keyword} ai=${counts.ai} other=${counts.other} unresolved=${counts.unresolved} errors=${counts.errors}` +

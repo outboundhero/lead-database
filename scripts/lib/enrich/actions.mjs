@@ -326,7 +326,7 @@ async function aiWeb({ inputs, config, env, settings, db, row, column }) {
   const examples = Number(config.examples_count) > 0 && typeof config.examples_text === "string" ? config.examples_text : null;
   const prompt = text(inputs.prompt);
   if (!prompt) return { status: "empty", note: "Empty prompt" };
-  let model = config.model || "gpt-4o-mini";
+  let model = config.model || "gpt-6-luna";
   let setting = null;
   if (config.model_setting) {
     setting = settings?.models?.[config.model_setting] ?? null;
