@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AlertTriangle, ChevronDown, Info, Loader2, Play, Search, Square, Table2 } from "lucide-react";
 import { toast } from "sonner";
@@ -387,7 +387,7 @@ export function PullCard({
   const { modes, pipeline, worker, plan } = setup;
   const li = setup.linkedin;
   const [mode, setMode] = useState<RunMode>(() => (modes.demo.ready ? "demo" : "live"));
-  const [source, setSource] = useState<PullSource>("ai_ark");
+  const [source, setSource] = useState<PullSource>(() => (linkedinWhyNot(li, tag, worker) ? "ai_ark" : "linkedin"));
   const [count, setCount] = useState<HeldCount | null>(null);
   const [counting, setCounting] = useState(false);
   const [size, setSize] = useState(() => Math.min(100, pipeline.maxPullSize));
@@ -398,10 +398,13 @@ export function PullCard({
     setMode((m) => (modes[m].ready ? m : modes.demo.ready ? "demo" : "live"));
   }, [modes]);
 
-  // LinkedIn while it can be used for this client; back to AI Ark when it can't any more.
+  // LinkedIn is the default while it can be used for this client (2026-12-08), unless the
+  // manager picked a source themselves; back to AI Ark when LinkedIn can't be used any more.
   const liWhy = linkedinWhyNot(li, tag, worker);
+  const picked = useRef(false);
   useEffect(() => {
     if (liWhy) setSource("ai_ark");
+    else if (!picked.current) setSource("linkedin");
   }, [liWhy]);
   const linkedin = source === "linkedin" && li ? li : null;
 
@@ -527,6 +530,7 @@ export function PullCard({
           <SourcePicker
             value={source}
             onChange={(v) => {
+              picked.current = true;
               setSource(v);
               setCount(null);
             }}

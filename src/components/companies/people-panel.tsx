@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AlertTriangle, ChevronDown, Loader2, Play, ShoppingCart, Square, Table2, Users } from "lucide-react";
 import { toast } from "sonner";
@@ -106,7 +106,7 @@ export function PeoplePanel({
 }) {
   const { modes, worker } = setup;
   const [mode, setMode] = useState<RunMode>(() => (modes.demo.ready ? "demo" : "live"));
-  const [source, setSource] = useState<PullSource>("ai_ark");
+  const [source, setSource] = useState<PullSource>(() => (people && !linkedinWhyNot(people.linkedin ?? null, tag, worker) ? "linkedin" : "ai_ark"));
   const [maxPeople, setMaxPeople] = useState<number>(() => Math.min(30, people?.plan.settings.max_people_per_run ?? 30));
   const [starting, setStarting] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -116,12 +116,21 @@ export function PeoplePanel({
     setMode((m) => (modes[m].ready ? m : modes.demo.ready ? "demo" : "live"));
   }, [modes]);
 
-  // LinkedIn while it can be used for this client; back to AI Ark when it can't any more.
+  // LinkedIn is the default once it can be used for this client (2026-12-08), unless the
+  // manager picked a source themselves; back to AI Ark when LinkedIn can't be used any more.
+  // While the people setup loads, liWhy is null but nothing is known yet: liReady waits for it.
   const li = people?.linkedin ?? null;
   const liWhy = people ? linkedinWhyNot(li, tag, worker) : null;
+  const liReady = Boolean(people) && liWhy === null;
+  const picked = useRef(false);
   useEffect(() => {
     if (liWhy) setSource("ai_ark");
-  }, [liWhy]);
+    else if (liReady && !picked.current) setSource("linkedin");
+  }, [liWhy, liReady]);
+  const pickSource = (v: PullSource) => {
+    picked.current = true;
+    setSource(v);
+  };
 
   if (!people) {
     return (
@@ -222,7 +231,7 @@ export function PeoplePanel({
       <div className="space-y-4 text-[13px]">
         <div className="flex flex-wrap items-center gap-3">
           <span className="w-20 text-[12.5px] text-muted-foreground">Search</span>
-          <SourcePicker value={source} onChange={setSource} linkedinWhy={liWhy} />
+          <SourcePicker value={source} onChange={pickSource} linkedinWhy={liWhy} />
         </div>
         {linkedin && <LinkedinPlanBox tag={tag} plan={linkedin} />}
         {!linkedin && plan.blockers.length > 0 && (

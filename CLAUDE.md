@@ -3856,6 +3856,13 @@ spends nothing.
     while open. The Companies tab links there (`/leads/clay?client=TAG&kind=people&pull=people`,
     which the Clay tab reads). The LinkedIn panel's Filters line now says where the lists come
     from (`filtersFrom`: clay, saved or the standard ones).
+  - *LinkedIn is the panels' default (2026-12-08, user: "make linkedin the default in the
+    panels")*: Pull companies and Find people open on Search = LinkedIn whenever
+    `linkedinWhyNot` finds nothing against it (switch on, client listed, the pipeline it needs
+    on, a worker that does LinkedIn), and on AI Ark otherwise. A manager's own pick of a source
+    stays until the sheet closes (the sheet body is keyed per kind and client, so it resets);
+    the people panel waits for its setup before choosing, since a null reason while loading
+    is not "usable". The switch was put on for 106 clients the same day (enrich_settings).
 - **Each client's own, per kind** (people, companies): places to search, places left out
   and excluded keywords in `client_linkedin_settings` (server-only, RLS on, no policy),
   in `client_targeting`'s place format. Seeded from the client's newest Clay search of each
