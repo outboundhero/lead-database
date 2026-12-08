@@ -164,7 +164,11 @@ export function PeoplePanel({
     const what =
       mode === "demo"
         ? `a DEMO ${which}people run for ${tag}? The people are made up, and nothing is bought from AI Ark.`
-        : `a LIVE ${which}people run for ${tag}? The Look costs at least ${fmt(look.min)} and at most ${fmt(look.max)} AI Ark credits. Nothing is bought until you click Buy.`;
+        : `a LIVE ${which}people run for ${tag}? The Look costs at least ${fmt(look.min)} and at most ${fmt(look.max)} AI Ark credits. ${
+            plan.autoBuy
+              ? `Auto-buy is on, so the picks are then bought straight away, with no Buy click: up to ${fmt(maxPeople)} people, 1 credit for each email found.`
+              : "Nothing is bought until you click Buy."
+          }`;
     if (!window.confirm(`Start ${what}`)) return;
     setStarting(true);
     try {
@@ -288,7 +292,7 @@ export function PeoplePanel({
         {linkedin && liLook ? (
           <div className="space-y-1 rounded-xl bg-muted/60 px-3 py-2 text-[12.5px] leading-relaxed">
             <p>
-              <b>Look:</b> at least {fmt(liLook.min)} credit{liLook.min === 1 ? "" : "s"} ({fmt(linkedin.searches)} search{linkedin.searches === 1 ? "" : "es"} of the client&apos;s places, one page each), at most {fmt(liLook.max)} (every search to {fmt(liPages)} page{liPages === 1 ? "" : "s"}). People outside the client&apos;s sending rules or matching its keywords, and people already in the database (by name, company or the company&apos;s email domain), are left out for free.
+              <b>Look:</b> at least {fmt(liLook.min)} credit{liLook.min === 1 ? "" : "s"} ({fmt(linkedin.searches)} search{linkedin.searches === 1 ? "" : "es"} of the client&apos;s places, one page each), at most {fmt(liLook.max)} (every search to {fmt(liPages)} page{liPages === 1 ? "" : "s"}). People outside the client&apos;s sending rules or matching its keywords, and people already in the database (by name and company), are left out for free. AI Ark&apos;s search gives no company email domain, so a lead filed under another spelling of the company is caught by its address once bought.
             </p>
             <p>
               <b>Buy:</b> at most {fmt(maxPeople || 0)} people this run, up to {fmt(linkedin.switch.peoplePerCompany)} at one company: facility and office people first, then operations, then owners and CEOs (none at a company under 11 staff), then the client&apos;s other titles. 1 credit each with an email, plus {MISS} a miss if a miss is charged (not yet seen live). Each bought person&apos;s company is brought into the client&apos;s Companies table.

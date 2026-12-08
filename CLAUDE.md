@@ -3840,9 +3840,17 @@ spends nothing.
     first showed them, which the role split makes facility-first. An owner or CEO at a
     company the Preview gives fewer than 11 staff (`smallCompanyOwner`) is neither bought nor
     copied; unknown size is kept. AI Ark tab people runs keep the old order and no skip.
-  - *Leads before buying* (`byDomainAndMask` in `client-checks.mjs` lead_lookup, every people
-    run): a Preview's masked name ("Pa***i") is looked for at the company's web domain (now in
-    `factsOf` as `company_domain`): first@, firstl@, first.l@ exactly, and narrow ranges of
+  - *Leads before buying* (`byDomainAndMask` in `client-checks.mjs` lead_lookup): a masked name
+    ("Pa***i") is looked for at the company's web domain. ⚠ Corrected 2026-12-08: this runs only
+    when the domain is known, i.e. in AI Ark tab people runs (the Companies table's domain). A
+    LinkedIn Look's People Preview carries no company domain (see "Preview has a masked last
+    name and no LinkedIn or domain" above), so `factsOf`'s `company_domain` is always empty
+    there and the check never fires; the tests passed on fixtures with `link.domain`. No cheap
+    way to get it before a buy exists: AI Ark's company search has no company-id filter, a
+    name search or People Search costs more than it saves, and the free sources
+    (aiark_companies, aiark_people by company) covered 50 of the 913 companies of the 12-07
+    Look and none of its 30 picks. A lead filed under another company spelling is caught
+    after the buy, by its address. Lookups: first@, firstl@, first.l@ exactly, and narrow ranges of
     the email index for first.la…, firstla…, fla…, f.la…, first_la…, first-la… (3+ letters),
     read from the index alone; the name must fit (first name equal, last name fits the mask).
     ⚠ A whole first name as a range ("dan…", "michael…") read up to 70 MB a lookup on
