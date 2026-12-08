@@ -5650,9 +5650,15 @@ Now every push does, in the push worker (`scripts/lib/replyrouter-lists.mjs`).
     in `state`, or the state's name (`geo_admin1`). Exact, no radius, US leads
     only (no country counts as US); other clients are not affected.
   - A skipped lead is never retried and never reaches the refill.
-- **Never blind:** with the check on, no push runs until the exclusion list has
-  been read to the end once; a client whose service-area list was never copied
-  waits (its leads go back to the queue untouched and the worker sleeps a poll).
+- **Never blind, never stuck:** with the check on, no push runs until the
+  exclusion list has been read to the end once. A client whose service-area list
+  was never copied waits for the first read (its leads go back to the queue
+  untouched and the worker sleeps a poll). If that read FAILS (ReplyRouter refused
+  the key, timed out or answered badly), its leads go ahead with the exclusion
+  list only, the worker warns once a minute ("no service-area list yet for …"),
+  and the client's service-area removals apply from the first read that works.
+  (2026-12-07: ReplyRouter refused the service-area key and every push waited
+  about two hours, until the check was switched off.)
 - **`POST /api/bison/push`** answers 410 while the check is on, as for the cap.
 - **Not changed:** the share settle gives these skips its generic held note.
 - **Rollout:** apply 144; add the three variables to the push-worker services;
@@ -5664,8 +5670,10 @@ Now every push does, in the push worker (`scripts/lib/replyrouter-lists.mjs`).
   leases, failures, places replaced, readiness), the check's statement on
   crafted leads (every scope, contacts, ZIP / city+state / state places, removal
   dates, US only, other clients, untagged), the worker end to end (off; on with
-  the reasons and no Bison call for a skipped lead; a client never copied waits;
-  no exclusion copy = nothing pushed; untagged) and the route's switch.
+  the reasons and no Bison call for a skipped lead; a client never read waits;
+  a client whose read failed goes with the exclusion list only, then its
+  removals apply once a read works; no exclusion copy = nothing pushed;
+  untagged) and the route's switch.
 
 ## 50K campaign cap, step 2: the trim (migration 145, 2026-12-04)
 

@@ -31,7 +31,9 @@
 //      US only, other clients unaffected, untagged batches
 //   W. the push worker: off = every lead sent (the copy still runs); on = the
 //      reasons recorded and no Bison call for a skipped lead; a client never
-//      copied waits untouched; no exclusion copy = nothing claimed; untagged
+//      read waits untouched; one whose read failed goes with the exclusion list
+//      only, then its removals apply once a read works; no exclusion copy =
+//      nothing claimed; untagged
 //   R. the synchronous route closes while the check is on
 //   N. nothing reached the network, everything removed
 
@@ -196,12 +198,15 @@ const LOG_FILE = join(tmpdir(), `xq6-log-${RUN}.jsonl`);
 const WORKER = fileURLToPath(new URL("./push-worker.mjs", import.meta.url));
 const readLog = () => (existsSync(LOG_FILE) ? readFileSync(LOG_FILE, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
 
-function runWorker(step) {
+// rr false = a worker without ReplyRouter's variables: it checks against the
+// copies but never copies anything itself.
+function runWorker(step, { rr = true } = {}) {
+  const rrEnv = rr ? { REPLYROUTER_URL: `https://${RRH}`, EXCLUSIONS_API_KEY: EXK, SERVICE_AREA_API_KEY: SAK } : {};
   const r = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(PRELOAD)}`, WORKER], {
     env: {
       ...process.env, DATABASE_URL: url, EMAILBISON_KEYS: JSON.stringify(KEYS), PUSH_WORKER_ONCE: "1", PUSH_INSTANCE: I1,
       PUSH_RATE: "500", PUSH_CONCURRENCY: "8", PUSH_SPOT_CHECK: "0", PUSH_CLAIM_BATCH: "200",
-      REPLYROUTER_URL: `https://${RRH}`, EXCLUSIONS_API_KEY: EXK, SERVICE_AREA_API_KEY: SAK,
+      ...rrEnv,
       XQ6_PLAN: PLAN_FILE, XQ6_LOG: LOG_FILE, XQ6_STEP: step,
     },
     encoding: "utf8",
@@ -439,8 +444,12 @@ async function partS() {
   const ready = await rrReadiness(pool, [A, B, "xq6-nobody"]);
   check("S9. readiness: the exclusion list complete; a client copied is ready; a client that failed or was never copied is not",
     ready.exclusions === true && ready.tags.get(A) === true && ready.tags.get(B) === false && ready.tags.get("XQ6-NOBODY") === false);
+  check("S9. ... the client whose read failed is unreadable, with the error; a client copied or never tried is not",
+    /-> 500/.test(ready.unreadable.get(B) ?? "") && !ready.unreadable.has(A) && !ready.unreadable.has("XQ6-NOBODY"),
+    JSON.stringify([...ready.unreadable]));
   const gone = await rrReadiness({ query: async () => { throw Object.assign(new Error("relation does not exist"), { code: "42P01" }); } }, [A]);
-  check("S9. ... without migration 144 nothing is ready", gone.exclusions === false && gone.missing === true && gone.tags.get(A) === false);
+  check("S9. ... without migration 144 nothing is ready",
+    gone.exclusions === false && gone.missing === true && gone.tags.get(A) === false && gone.unreadable.size === 0);
 
   rrPlan.serviceArea[B] = { rows: [], places: [] };
   await pool.query(`UPDATE rr_sync_state SET tried_at = now() - interval '2 minutes' WHERE feed = 'service_area' AND client_tag = $1`, [B]);
@@ -557,7 +566,8 @@ async function partW() {
     a_ex: await lead("w1-a-ex"), a_others: await lead("w1-a-others"), a_sa: await lead("w1-a-sa"), a_zip: await lead("w1-a-zip", { postal_code: "75201" }),
     a_clean: await lead("w1-a-clean"),
     b_others: await lead("w1-b-others"), b_sa: await lead("w1-b-sa"), b_clean: await lead("w1-b-clean"),
-    c1: await lead("w2-c1"), c2: await lead("w2-c2"),
+    c1: await lead("w2-c1"), c2: await lead("w2-c2"), c_ex: await lead("w2-c-ex"), c_sa: await lead("w2-c-sa"),
+    c3: await lead("w2-c3"), c_sa2: await lead("w2-c-sa2"),
     d1: await lead("w3-d1"), d2: await lead("w3-d2"),
     u_ex: await lead("w4-u-ex"), u_others: await lead("w4-u-others"), u_zip: await lead("w4-u-zip", { postal_code: "75201" }),
   };
@@ -581,6 +591,7 @@ async function partW() {
         { email: L.b_others.email, updated_at: iso(7e5), category: "Interested elsewhere", scope: "others", own_tags: [A], lifted: false },
         { email: L.u_ex.email, updated_at: iso(6e5), category: "Do Not Contact", scope: "all", own_tags: [], lifted: false },
         { email: L.u_others.email, updated_at: iso(6e5), category: "Interested elsewhere", scope: "others", own_tags: [A], lifted: false },
+        { email: L.c_ex.email, updated_at: iso(6e5), category: "Do Not Contact", scope: "all", own_tags: [], lifted: false },
       ],
       serviceArea: {
         [A]: {
@@ -588,7 +599,8 @@ async function partW() {
           places: [{ type: "zip", label: "75201", state: "TX", city: null, zip: "75201", removal_date: dayOffset(-1), change_id: 1 }],
         },
         [B]: { rows: [], places: [] },
-        [C]: { rows: [], places: [], fail: true },
+        // C's list cannot be read until W2c (ReplyRouter answers 500).
+        [C]: { rows: [L.c_sa, L.c_sa2].map((l) => ({ email: l.email, created_at: iso(5e5), lifted_at: null, change_id: 2 })), places: [], fail: true },
       },
     },
   };
@@ -627,20 +639,47 @@ async function partW() {
   check("W1. Bison is never asked about a skipped lead", ![L.a_ex, L.a_sa, L.a_zip, L.b_others].some((l) => bisonNames(log1, l)));
   check("W1. the worker logs what it skipped", /replyrouter lists: skipped \d+ lead\(s\) on ReplyRouter's lists/.test(r1.out));
 
-  // ── W2: a client never copied waits ──
-  const B2 = await batch(C, [L.c1.id, L.c2.id], 964);
-  const r2 = runWorker("w2");
+  // ── W2: a client whose service-area list was never read ──
+  // W2a: never tried (this worker has no ReplyRouter variables, so it copies nothing): the leads wait.
+  const C_LEADS = [L.c1, L.c2, L.c_ex, L.c_sa];
+  const B2 = await batch(C, C_LEADS.map((l) => l.id), 964);
+  const r2 = runWorker("w2", { rr: false });
   const i2 = await itemsByLead(B2);
-  check("W2. a client whose list was never copied: its leads go back to the queue untouched (pending, no attempt, no Bison call)",
-    r2.status === 0 && [L.c1, L.c2].every((l) => i2[l.id]?.status === "pending" && i2[l.id].attempts === 0 && i2[l.id].claimed_at === null) &&
-      ![L.c1, L.c2].some((l) => bisonNames(byStep("w2"), l)), JSON.stringify(i2));
+  const st2 = await one(`SELECT count(*)::int AS n FROM rr_sync_state WHERE feed = 'service_area' AND client_tag = $1`, [C]);
+  check("W2. a client whose list was never tried: its leads go back to the queue untouched (pending, no attempt, no Bison call)",
+    r2.status === 0 && st2.n === 0 && /replyrouter lists sync off/.test(r2.out) &&
+      C_LEADS.every((l) => i2[l.id]?.status === "pending" && i2[l.id].attempts === 0 && i2[l.id].claimed_at === null) &&
+      !C_LEADS.some((l) => bisonNames(byStep("w2"), l)), JSON.stringify({ i2, st2 }));
   check("W2. ... and the worker says why", /went back to the queue: no copy yet of the service-area list of XQ6C/.test(r2.out), r2.out.slice(-400));
+
+  // W2b: the read FAILS (ReplyRouter answers 500): no more waiting. The exclusion list still applies;
+  // the service-area list it could not read does not (2026-12-07: a refused key held every push).
+  const r2b = runWorker("w2b");
+  const i2b = await itemsByLead(B2);
+  const st2b = await one(`SELECT ok_at IS NULL AS never_read, error FROM rr_sync_state WHERE feed = 'service_area' AND client_tag = $1`, [C]);
+  check("W2. a client whose read failed: its leads go ahead; an excluded one is still skipped with the reason",
+    r2b.status === 0 && st2b?.never_read === true && /-> 500/.test(st2b?.error ?? "") &&
+      [L.c1, L.c2].every((l) => i2b[l.id]?.status === "sent") &&
+      i2b[L.c_ex.id]?.status === "skipped" && i2b[L.c_ex.id].error === "ReplyRouter exclusion: Do Not Contact", JSON.stringify({ i2b, st2b }));
+  check("W2. ... a contact on the list it could not read goes too", i2b[L.c_sa.id]?.status === "sent", JSON.stringify(i2b[L.c_sa.id]));
+  check("W2. ... Bison is never asked about the excluded lead", !bisonNames(byStep("w2b"), L.c_ex));
+  check("W2. ... and the worker says why, once",
+    /no service-area list yet for XQ6C \(last read: [^)]*-> 500[^\n]*their leads go ahead with the exclusion list only/.test(r2b.out) &&
+      (r2b.out.match(/no service-area list yet for/g) ?? []).length === 1, r2b.out.slice(-600));
+
+  // W2c: once a read works, the client's removals apply.
   wPlan.rr.serviceArea[C].fail = false;
   writeFileSync(PLAN_FILE, JSON.stringify(wPlan));
   await pool.query(`UPDATE rr_sync_state SET tried_at = now() - interval '2 minutes' WHERE feed = 'service_area' AND client_tag = $1`, [C]);
-  const r2b = runWorker("w2b");
-  const i2b = await itemsByLead(B2);
-  check("W2. ... once copied, they go", r2b.status === 0 && [L.c1, L.c2].every((l) => i2b[l.id]?.status === "sent"), JSON.stringify(i2b));
+  const B2c = await batch(C, [L.c3.id, L.c_sa2.id], 967);
+  const r2c = runWorker("w2c");
+  const i2c = await itemsByLead(B2c);
+  const st2c = await one(`SELECT ok_at IS NOT NULL AS read_ok, error FROM rr_sync_state WHERE feed = 'service_area' AND client_tag = $1`, [C]);
+  check("W2. ... once a read works: the error cleared, a contact on the list skipped with the reason, a clean lead sent",
+    r2c.status === 0 && st2c?.read_ok === true && st2c.error === null &&
+      i2c[L.c_sa2.id]?.status === "skipped" && i2c[L.c_sa2.id].error === "ReplyRouter service-area removal: contact taken out for this client" &&
+      i2c[L.c3.id]?.status === "sent", JSON.stringify({ i2c, st2c }));
+  check("W2. ... and no warning about it any more", !/no service-area list yet for/.test(r2c.out), r2c.out.slice(-400));
 
   // ── W3: no exclusion copy = nothing claimed ──
   await pool.query(`UPDATE rr_sync_state SET complete_at = NULL WHERE feed = 'exclusions' AND client_tag = ''`);

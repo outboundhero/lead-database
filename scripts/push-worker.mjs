@@ -563,12 +563,17 @@ async function rrSyncTick() {
     rrSyncing = false;
   }
 }
-let rrWaitLoggedAt = 0;
-const rrWaitLog = (msg) => {
-  if (Date.now() - rrWaitLoggedAt < 60_000) return;
-  rrWaitLoggedAt = Date.now();
-  console.warn(`replyrouter lists: ${msg}`);
+// One warning a minute of each kind, so a waiting client does not fill the log.
+const everyMinute = () => {
+  let at = 0;
+  return (/** @type {string} */ msg) => {
+    if (Date.now() - at < 60_000) return;
+    at = Date.now();
+    console.warn(`replyrouter lists: ${msg}`);
+  };
 };
+const rrWaitLog = everyMinute();
+const rrUnreadLog = everyMinute();
 
 // ---------------------------------------------------------------------------
 // Queue plumbing — every item write is fenced on the claim_token taken at claim
@@ -1145,10 +1150,15 @@ async function pushCycle() {
 
   // REPLYROUTER'S LISTS, the check (scripts/lib/replyrouter-lists.mjs): one
   // statement per client per cycle, like the eligibility above, against the
-  // copies. A client whose service-area list was never copied waits: its leads
-  // go back to the queue untouched.
+  // copies. A client whose service-area list was never copied waits for the
+  // first read: its leads go back to the queue untouched. If that read FAILED
+  // (ReplyRouter refused the key, timed out, answered badly), they go ahead with
+  // the exclusion list only; the client's service-area removals apply from the
+  // first read that works. (2026-12-07: a refused service-area key held every
+  // push for about two hours.)
   const rrSkip = new Map(); // `${tag}|${leadId}` -> reason
   const rrWait = new Set(); // tags ('' = no client) whose leads go back untouched
+  const rrUnread = new Map(); // tag -> the failed read's error: exclusions only this cycle
   const rrCount = { skipped: 0, waited: 0 };
   if (rr.enabled) {
     const byTag = new Map();
@@ -1162,7 +1172,16 @@ async function pushCycle() {
     try {
       const ready = await rrReadiness(pool, [...byTag.keys()]);
       for (const tag of byTag.keys()) {
-        if (!ready.exclusions || (tag && ready.tags.get(tag) !== true)) rrWait.add(tag);
+        if (!ready.exclusions) rrWait.add(tag);
+        else if (tag && ready.tags.get(tag) !== true) {
+          const failedRead = ready.unreadable.get(tag);
+          if (failedRead !== undefined) rrUnread.set(tag, failedRead);
+          else rrWait.add(tag);
+        }
+      }
+      if (rrUnread.size) {
+        rrUnreadLog(`no service-area list yet for ${[...rrUnread.keys()].join(", ")} (last read: ` +
+          `${[...new Set(rrUnread.values())].join("; ").slice(0, 300)}); their leads go ahead with the exclusion list only`);
       }
       await runPool([...byTag.entries()].filter(([tag]) => !rrWait.has(tag)), 4, async ([tag, leadIds]) => {
         try {

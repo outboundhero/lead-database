@@ -31,9 +31,14 @@
 //       radius, US leads only; other clients are not affected.
 //     A skipped lead gets the reason ("ReplyRouter exclusion: <category>",
 //     "ReplyRouter service-area removal: ...") and is never retried.
-//     Until the exclusion list has been read to the end once, no push runs; a
-//     client whose service-area list was never read waits (its leads go back to
-//     the queue untouched). A copy that later fails to refresh is still used.
+//     Until the exclusion list has been read to the end once, no push runs. A
+//     client whose service-area list was never read waits for the first read
+//     (its leads go back to the queue untouched); if that read FAILS (ReplyRouter
+//     refused the key, timed out or answered badly), its leads go ahead with the
+//     exclusion list only, and its service-area removals apply from the first
+//     read that works. (2026-12-07: ReplyRouter refused the service-area key and
+//     every push waited about two hours.) A copy that later fails to refresh is
+//     still used.
 
 /** The enrich_settings key of the check's switch. */
 export const RR_SETTING_KEY = "replyrouter_lists";
@@ -470,25 +475,30 @@ export async function syncPass(pool, cfg, { owner, fetchFn = globalThis.fetch, b
 
 /**
  * Whether the copies can be used: the exclusion list read to the end once,
- * and each client's service-area list read once. Tables not there yet
- * (migration 144 not applied): nothing is ready.
+ * and each client's service-area list read once. A client whose list was never
+ * read and whose last read FAILED is in `unreadable` (tag -> the error): the
+ * push does not wait for it (see the header). Tables not there yet (migration
+ * 144 not applied): nothing is ready.
  *
  * @param {Db} db
  * @param {string[]} tags
- * @returns {Promise<{ exclusions: boolean, tags: Map<string, boolean>, missing?: boolean }>}
+ * @returns {Promise<{ exclusions: boolean, tags: Map<string, boolean>, unreadable: Map<string, string>, missing?: boolean }>}
  */
 export async function rrReadiness(db, tags) {
   const T = [...new Set((tags ?? []).map(upperTag).filter(Boolean))];
-  const ready = { exclusions: false, tags: new Map(T.map((t) => [t, false])) };
+  const ready = { exclusions: false, tags: new Map(T.map((t) => [t, false])), unreadable: new Map() };
   try {
     const { rows } = await db.query(
-      `SELECT feed, client_tag, complete_at IS NOT NULL AS complete, ok_at IS NOT NULL AS ok FROM rr_sync_state
+      `SELECT feed, client_tag, complete_at IS NOT NULL AS complete, ok_at IS NOT NULL AS ok, error FROM rr_sync_state
         WHERE (feed = 'exclusions' AND client_tag = '') OR (feed = 'service_area' AND client_tag = ANY ($1::text[]))`,
       [T]
     );
     for (const r of rows) {
       if (r.feed === "exclusions") ready.exclusions = r.complete === true;
-      else ready.tags.set(r.client_tag, r.ok === true);
+      else {
+        ready.tags.set(r.client_tag, r.ok === true);
+        if (r.ok !== true && r.error) ready.unreadable.set(r.client_tag, String(r.error));
+      }
     }
     return ready;
   } catch (e) {
