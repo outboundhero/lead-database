@@ -33,8 +33,6 @@ import { CandidatesList } from "./candidates-list";
 // with the standard titles, picks up to the settings' people a company, and
 // brings each bought person's company into the client's table.
 
-/** Export Single's price for a person with no email: 0 by AI Ark's docs, not yet seen live, so the estimate allows this. */
-const MISS = 0.5;
 const usd = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 export const PEOPLE_RUN_STATUS: Record<PeopleRunStatus, { label: string; cls: string }> = {
@@ -196,7 +194,7 @@ export function PeoplePanel({
   const act = async (run: PeopleRun, what: "buy" | "cancel") => {
     const ask =
       what === "buy"
-        ? `Buy for this run? ${fmt(Math.min(run.picked, run.max_people))} people picked: at most ${fmt(Math.min(run.picked, run.max_people))} credits, plus ${MISS} a miss if a miss is charged (not yet seen live).`
+        ? `Buy for this run? ${fmt(Math.min(run.picked, run.max_people))} people picked: at most ${fmt(Math.min(run.picked, run.max_people))} credits: 1 for each email found, nothing for a person with no email.`
         : "Cancel this people run? Nothing new is bought. Everyone bought or copied so far stays in the client's People table and is still worked.";
     if (!window.confirm(ask)) return;
     setBusy(run.id);
@@ -295,7 +293,7 @@ export function PeoplePanel({
               <b>Look:</b> at least {fmt(liLook.min)} credit{liLook.min === 1 ? "" : "s"} ({fmt(linkedin.searches)} search{linkedin.searches === 1 ? "" : "es"} of the client&apos;s places, one page each), at most {fmt(liLook.max)} (every search to {fmt(liPages)} page{liPages === 1 ? "" : "s"}). People outside the client&apos;s sending rules or matching its keywords, and people already in the database (by name and company), are left out for free. AI Ark&apos;s search gives no company email domain, so a lead filed under another spelling of the company is caught by its address once bought.
             </p>
             <p>
-              <b>Buy:</b> at most {fmt(maxPeople || 0)} people this run, up to {fmt(linkedin.switch.peoplePerCompany)} at one company: facility and office people first, then operations, then owners and CEOs (none at a company under 11 staff), then the client&apos;s other titles. 1 credit each with an email, plus {MISS} a miss if a miss is charged (not yet seen live). Each bought person&apos;s company is brought into the client&apos;s Companies table.
+              <b>Buy:</b> at most {fmt(maxPeople || 0)} people this run, up to {fmt(linkedin.switch.peoplePerCompany)} at one company: facility and office people first, then operations, then owners and CEOs (none at a company under 11 staff), then the client&apos;s other titles. 1 credit for each email found; a person with no email costs nothing. Each bought person&apos;s company is brought into the client&apos;s Companies table.
             </p>
           </div>
         ) : (
@@ -304,7 +302,7 @@ export function PeoplePanel({
               <b>Look:</b> at least {fmt(e.lookMin)} credit{e.lookMin === 1 ? "" : "s"} ({fmt(e.searches)} search{e.searches === 1 ? "" : "es"} of {fmt(plan.settings.ids_per_search)} companies, one page each), at most {fmt(e.lookMax)} (every search to {fmt(plan.settings.pages_per_search)} pages).
             </p>
             <p>
-              <b>Buy:</b> at most {fmt(Math.min(e.buyMax, maxPeople || 0))} people (one a track, 3 a company, at most {fmt(maxPeople || 0)} this run): 1 credit each with an email, plus {MISS} a miss if a miss is charged (not yet seen live).
+              <b>Buy:</b> at most {fmt(Math.min(e.buyMax, maxPeople || 0))} people (one a track, 3 a company, at most {fmt(maxPeople || 0)} this run): 1 credit for each email found; a person with no email costs nothing.
             </p>
             {plan.aiSearches && (
               <p>
@@ -356,7 +354,7 @@ export function PeoplePanel({
             ))}
             {current.status === "looked" && (
               <p className="text-[12.5px]">
-                Buying the picks costs at most <b>{fmt(Math.min(current.picked, current.max_people))}</b> credits, plus {MISS} a miss if a miss is charged (not yet seen live).
+                Buying the picks costs at most <b>{fmt(Math.min(current.picked, current.max_people))}</b> credits: 1 for each email found, nothing for a person with no email.
                 {current.copied ? ` ${fmt(current.copied)} bought before are already copied in free.` : ""}
               </p>
             )}

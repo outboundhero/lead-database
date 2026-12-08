@@ -83,8 +83,9 @@ const SCREEN_THREADS = 4;
 const SETTLE_CHUNK = 2_000;
 /** The most companies one run takes; the next run takes the rest. */
 export const COMPANIES_MAX = 10_000;
-/** Export Single's price when no email comes back: 0 by AI Ark's docs, not yet seen live. The estimates allow this much. */
-export const MISS_ESTIMATE = 0.5;
+/** Export Single's price when no email comes back: 0, as AI Ark's docs say and as seen live on 2026-12-07 (people run
+ * 8c5b1d18: 30 buys, 7 with no email, 35 credits = 12 Preview pages + 23 emails). */
+export const MISS_ESTIMATE = 0;
 const ACTIVE = ["queued", "running", "looked"];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

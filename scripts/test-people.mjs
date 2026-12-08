@@ -555,7 +555,7 @@ async function partA() {
   section("A7. The brake");
   check("searches x pages a search + max people x 1.25 + 10", peopleSpendCeiling({ batches: 3, max_people: 30, filters: { pages_per_search: 5, bodies_per_batch: 1 } }) === 3 * 5 + 38 + 10);
   check("each batch counted once per group of titles", peopleSpendCeiling({ batches: 2, max_people: 1, filters: { pages_per_search: 4, bodies_per_batch: 2 } }) === 2 * 2 * 4 + 2 + 10);
-  check("a miss is allowed for at 0.5 credits in the estimates", MISS_ESTIMATE === 0.5);
+  check("a miss (no email) costs nothing in the estimates, as seen live on 12-07", MISS_ESTIMATE === 0);
 }
 
 // ── B. Against the database ─────────────────────────────────────────────────

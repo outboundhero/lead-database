@@ -227,7 +227,7 @@ async function attachRunStats(c: PoolClient, rows: RunRow[]): Promise<PeopleRun[
   }));
 }
 
-/** What the pause shows: at most this many credits for the picks, plus MISS_ESTIMATE a miss if a miss is charged. */
+/** A person with no email costs this much in the estimates: 0 (seen live 2026-12-07). */
 export const missEstimate = MISS_ESTIMATE;
 
 // ── Keyset cursors ──────────────────────────────────────────────────────────
