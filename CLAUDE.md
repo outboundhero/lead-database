@@ -3863,6 +3863,14 @@ spends nothing.
     stays until the sheet closes (the sheet body is keyed per kind and client, so it resets);
     the people panel waits for its setup before choosing, since a null reason while loading
     is not "usable". The switch was put on for 106 clients the same day (enrich_settings).
+  - *A linked client never lands on another client's table (2026-12-08)*: the Clay tab's
+    `?client=TAG` link (the Companies tab's Pull companies / Find people) used to fall back to
+    the first client's Companies table when TAG had no table of that kind, and its pull sheet
+    then opened for THAT client. Now TAG's own tables of another kind open first; with no
+    tables at all, TAG keeps its own "no Clay tables yet" card (`bareTag`) whose buttons and
+    sheet are TAG's. Its first pull makes all three tables (`ensureTemplateTable` and
+    `createPeopleRun` call `ensurePipelineTables`), `onChanged` reloads the list and the page
+    moves to them with the sheet still open (its body is keyed per kind and client).
 - **Each client's own, per kind** (people, companies): places to search, places left out
   and excluded keywords in `client_linkedin_settings` (server-only, RLS on, no policy),
   in `client_targeting`'s place format. Seeded from the client's newest Clay search of each

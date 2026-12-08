@@ -234,13 +234,18 @@ function ClayTab() {
   }, [canView, loadTables]);
 
   // With no table in the address, the first client's Companies table opens (the linked client's: ?client= with
-  // ?kind=, or ?setup=).
+  // ?kind=, or ?setup=). A linked client never lands on another client's table (2026-12-08): with tables of
+  // another kind only, its own open; with none at all, it stays on its own "no tables yet" view (bareTag),
+  // whose pull sheet makes them on the first pull.
   const linkTag = setup.tag;
   useEffect(() => {
     if (!tables?.length || (tableId && tables.some((t) => t.id === tableId))) return;
+    if (linkClient && !tables.some((t) => t.client_tag === linkClient)) return;
     const byClient = linkClient
       ? tables.find((t) => t.client_tag === linkClient && t.kind === linkKind && t.template) ??
-        tables.find((t) => t.client_tag === linkClient && t.kind === linkKind)
+        tables.find((t) => t.client_tag === linkClient && t.kind === linkKind) ??
+        tables.find((t) => t.client_tag === linkClient && t.template) ??
+        tables.find((t) => t.client_tag === linkClient)
       : undefined;
     const linked = byClient ?? (linkTag ? tables.find((t) => t.client_tag === linkTag && t.kind === "companies") : undefined);
     const first = linked ?? tables.find((t) => t.kind === "companies") ?? tables[0];
@@ -260,6 +265,10 @@ function ClayTab() {
   };
 
   const table = tables?.find((t) => t.id === tableId) ?? null;
+  // A linked client (?client=) with no Clay tables yet: its own view and pull sheet, not another client's.
+  const bareTag = tables && linkClient && !tableId && !tables.some((t) => t.client_tag === linkClient) ? linkClient : null;
+  // The client the pull sheet is for: the open table's, or the linked client's while it has no tables.
+  const pullTag = table?.client_tag ?? bareTag;
 
   // While the open AI Ark run is still pulling, keep its progress in the run picker current.
   const pulling = table?.run && (table.run.status === "queued" || table.run.status === "running" || finishing(table.run));
@@ -361,7 +370,27 @@ function ClayTab() {
         </div>
       )}
 
-      {tables && tables.length === 0 && (
+      {bareTag && (
+        <div className="rounded-2xl bg-card p-10 text-center shadow-ios">
+          <p className="text-[15px] font-semibold">{bareTag} has no Clay tables yet</p>
+          <p className="mt-1 text-[13px] text-muted-foreground">
+            Its first company pull or people search makes its Companies, People and General tables.
+          </p>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            <Button size="sm" onClick={() => setPull("companies")}>
+              <Search /> Pull companies
+            </Button>
+            <Button size="sm" onClick={() => setPull("people")}>
+              <UserSearch /> Find people
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => router.push(`/leads/companies?client=${encodeURIComponent(bareTag)}`)}>
+              <Store /> Companies tab
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {tables && tables.length === 0 && !bareTag && (
         <div className="rounded-2xl bg-card p-10 text-center shadow-ios">
           <p className="text-[15px] font-semibold">No Clay tables yet</p>
           <p className="mt-1 text-[13px] text-muted-foreground">
@@ -478,16 +507,17 @@ function ClayTab() {
           />
         </>
       )}
-      {table && (
+      {pullTag && (
         <PullSheet
-          kind={pull ?? (table.kind === "people" ? "people" : "companies")}
-          tag={table.client_tag}
+          kind={pull ?? (table ? (table.kind === "people" ? "people" : "companies") : linkKind)}
+          tag={pullTag}
           open={pull !== null}
           onOpenChange={(o) => {
             if (o) return;
             setPull(null);
-            // A reload doesn't open the sheet again.
-            if (params.get("pull") !== null) router.replace(`/leads/clay?t=${table.id}`);
+            // A reload doesn't open the sheet again (a client with no tables keeps its own view).
+            if (params.get("pull") !== null)
+              router.replace(table ? `/leads/clay?t=${table.id}` : `/leads/clay?client=${encodeURIComponent(pullTag)}&kind=${linkKind}`);
           }}
           onChanged={loadTables}
         />
