@@ -329,6 +329,47 @@ export function sizeText(staff) {
   return band;
 }
 
+/** Does AI Ark give the company a headcount or a band? */
+export function sizeKnown(staff) {
+  const total = Number(staff?.total);
+  const start = Number(staff?.range?.start);
+  return (Number.isFinite(total) && total > 0) || (Number.isFinite(start) && start > 0);
+}
+
+/**
+ * Is the company inside the bands? AI Ark's docs don't say whether it reads the
+ * headcount or the band, and they disagree in its own examples, so either one
+ * counts. A company whose size AI Ark doesn't know is in no band.
+ */
+export function inBands(staff, bands) {
+  const fits = (n) => bands.some((b) => (b.start == null || n >= Number(b.start)) && (b.end == null || n <= Number(b.end)));
+  const total = Number(staff?.total);
+  if (Number.isFinite(total) && total > 0 && fits(total)) return true;
+  const start = Number(staff?.range?.start);
+  const end = Number(staff?.range?.end);
+  if (!Number.isFinite(start) || start <= 0) return false;
+  return bands.some((b) => (b.end == null || start <= Number(b.end)) && (b.start == null || !Number.isFinite(end) || end >= Number(b.start)));
+}
+
+/**
+ * Company size N/A: AI Ark can't ask for companies whose size it doesn't know,
+ * so such a pull asks for any size and checks each person against the bands
+ * here. "" keeps the person: the company is inside the bands, or AI Ark doesn't
+ * know its size (what N/A asks for). "No company": AI Ark gives the person no
+ * company at all. Otherwise the company's size, which is outside the bands.
+ * Plain ASCII, so the cell survives a write that keeps plain text only.
+ *
+ * @param {any} person  an AI Ark person (Preview item, export result or Export Single answer)
+ * @param {Array<{ start?: number, end?: number }>} bands
+ */
+export function sizeCheck(person, bands) {
+  const co = person?.company ?? {};
+  const cs = co.summary ?? {};
+  if (!text(cs.name ?? co.name) && !text(co.link?.domain) && !bareDomain(co.link?.website)) return "No company";
+  if (!sizeKnown(cs.staff) || inBands(cs.staff, bands)) return "";
+  return `Outside the size ranges: ${sizeText(cs.staff).replace(/–/g, "-")}`;
+}
+
 /**
  * The input cells for one person, from a Preview item (masked last name, no
  * email), an Export Single answer or an export result. Every value is text.

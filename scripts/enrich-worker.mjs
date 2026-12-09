@@ -630,6 +630,9 @@ async function heartbeat({ starting = false, stopping = false } = {}) {
       slices: aiark.slices,
       company_slices: aiark.company_slices,
       people_slices: aiark.people_slices,
+      // Company size N/A: this worker checks each person of such a pull against the size bands
+      // (sizeCheck in scripts/lib/aiark/client.mjs). The AI Ark tab starts one only when this is true.
+      size_check: true,
     },
     // The fit loop (phase 3): what the scorer is doing and why, and the loop's counters.
     fit: { ...fitLoopStatus(), loop: { ...fitState }, promote_auto: Boolean(promoteAuto) },

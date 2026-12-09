@@ -27,6 +27,8 @@ export interface PeopleFilters {
   seniority: string[];
   departments: string[];
   employee_bands: EmployeeBand[];
+  /** Company size N/A: also companies whose size AI Ark doesn't know. Only with at least one band; people pulls only. */
+  employee_size_unknown: boolean;
   industries: string[];
   exclude_industries: string[];
 }
@@ -63,6 +65,8 @@ export interface PlanReport {
   seniority?: string[];
   departments?: string[];
   bands?: EmployeeBand[];
+  /** Company size N/A is on: the searches ask for any size and the pull checks the bands after. */
+  sizeUnknown?: boolean;
   industries?: number;
   excludeIndustries?: number;
   commercialCleaning?: boolean;
@@ -111,6 +115,8 @@ export interface AiArkRun {
   excluded: number | null;
   /** One at a time: people whose Preview company held an excluded keyword, skipped before their email was bought. */
   keyword_skipped: number | null;
+  /** One-at-a-time pulls with company size N/A: people passed over before buying (a known size outside the bands, or no company). */
+  size_skipped: number | null;
   job_state: string | null;
   /**
    * A part of an export pull larger than PART_SIZE: which part (the first is

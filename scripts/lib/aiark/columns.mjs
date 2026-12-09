@@ -22,6 +22,10 @@ const COLUMNS = [
   { key: "domain", name: "Company domain", kind: "input", data_type: "url" },
   { key: "company_industry", name: "Industry", kind: "input", description: "AI Ark's industry for the company." },
   { key: "company_size", name: "Employees", kind: "input", description: "AI Ark's headcount figure or band for the company." },
+  {
+    key: "size_check", name: "Company size check", kind: "input", provider: "Client rules", hidden: true,
+    description: "Only in a pull made with company size N/A on, which asks AI Ark for any size: the company's size when it is known and outside the client's size ranges, or No company when AI Ark gives the person none. Those people are not added. Empty: inside the ranges, or a size AI Ark doesn't know.",
+  },
   { key: "city", name: "City", kind: "input", description: "Where the person is, as AI Ark has it." },
   { key: "state", name: "State", kind: "input" },
   { key: "country", name: "Country", kind: "input" },
@@ -76,10 +80,12 @@ const COLUMNS = [
       ` : {{in_database}}?.bounced ? "Bounced"` +
       ` : {{in_database}}?.lead_id || {{in_database}}?.in_bison ? "Already in the database"` +
       ` : {{in_area}} === false ? "Outside the client's area"` +
+      ` : {{size_check}} === "No company" ? "No company"` +
+      ` : {{size_check}} ? "Outside the company size"` +
       ` : {{rule_match}} ? "Excluded by the client's rules"` +
       ` : !${USABLE} ? "No email"` +
       ` : "Ready to add"`,
-    description: "Ready to add: a valid email, not already in the database or on the never-contact list, inside the client's area and clear of its exclusions. Those people go to the lead database when the pull has finished. No email: the same checks passed, and no usable address. They wait here for the email-finding steps, and go to the database if one finds an address. Email still being checked: AI Ark had not finished when the run stopped waiting; nothing updates these rows later, and later runs leave the person out.",
+    description: "Ready to add: a valid email, not already in the database or on the never-contact list, inside the client's area and clear of its exclusions. Those people go to the lead database when the pull has finished. No email: the same checks passed, and no usable address. They wait here for the email-finding steps, and go to the database if one finds an address. Email still being checked: AI Ark had not finished when the run stopped waiting; nothing updates these rows later, and later runs leave the person out. Outside the company size / No company: only in a pull made with company size N/A on (Company size check); never added.",
   },
 
   // ── Later phases: two of the steps still to come, shown and not run yet.

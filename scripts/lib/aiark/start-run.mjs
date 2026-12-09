@@ -78,6 +78,19 @@ export async function enrichWorkerOnline(db) {
 }
 
 /**
+ * Does the enrichment worker check company size after a pull? A pull made with
+ * company size N/A on asks AI Ark for any size, and the worker leaves out the
+ * people outside the bands (sizeCheck in client.mjs); a worker from before that
+ * would add them. Its heartbeat says so (aiark.size_check).
+ * @param {Db} db
+ * @returns {Promise<boolean>}
+ */
+export async function enrichWorkerChecksSize(db) {
+  const { rows } = await db.query(`SELECT info FROM enrich_worker_state ORDER BY last_seen DESC LIMIT 1`);
+  return rows[0]?.info?.aiark?.size_check === true;
+}
+
+/**
  * @param {Db} db
  * @param {string} tag
  * @returns {Promise<any>} { tag, name, client_type, status } or null
@@ -115,7 +128,7 @@ export async function targetingOf(db, tag) {
  */
 export async function savedPeople(db, tag, { lock = false } = {}) {
   const { rows } = await db.query(
-    `SELECT titles, title_mode, exclude_titles, seniority, departments, employee_bands, industries, exclude_industries,
+    `SELECT titles, title_mode, exclude_titles, seniority, departments, employee_bands, employee_size_unknown, industries, exclude_industries,
             updated_at, updated_at::text AS version
        FROM client_people_filters WHERE client_tag = $1${lock ? " FOR UPDATE" : ""}`,
     [tag]
@@ -269,7 +282,8 @@ export function topupPullRefusal(settings, tag, clientType) {
  * @param {Db} db
  * @param {{ tag: string, mode: "live" | "demo", strategy: "single" | "export", size: number, matchCount?: number | null,
  *           versions?: { people: string | null, rules: string | null } | null, places?: unknown, topupPullId?: string | null,
- *           createdBy?: string | null, geo: any, workerOnline?: (db: any) => Promise<boolean> }} opts
+ *           createdBy?: string | null, geo: any, workerOnline?: (db: any) => Promise<boolean>,
+ *           workerChecksSize?: (db: any) => Promise<boolean> }} opts
  *   size: people asked for, at most 10,000 one at a time and SERIES_MAX by export job;
  *   versions: null skips the version check (the worker reads the current rows); geo: loadGeo()'s value, or a function giving it.
  * @returns {Promise<{ run: any, pull: any | null } | { status: number, error: string, code: string, changed?: boolean }>}
@@ -277,7 +291,7 @@ export function topupPullRefusal(settings, tag, clientType) {
 export async function startRun(db, opts) {
   const {
     tag, mode, strategy, size, matchCount = null, versions = null, places = null, topupPullId = null, createdBy = null,
-    geo, workerOnline = enrichWorkerOnline,
+    geo, workerOnline = enrichWorkerOnline, workerChecksSize = enrichWorkerChecksSize,
   } = opts;
   // One run holds at most PART_MAX people. A one-at-a-time pull is one run; an export pull of more is a series of parts.
   if (!Number.isInteger(size) || size < 1) return { status: 400, error: "A pull's size must be a whole number of at least 1.", code: "size" };
@@ -311,6 +325,14 @@ export async function startRun(db, opts) {
   }
   const clientType = client.client_type ?? null;
   const people = peopleFor(saved, clientType);
+  // Company size N/A asks AI Ark for any size; only a worker that checks the size after the pull may run it.
+  if (mode === "live" && people.value.employee_size_unknown && !(await workerChecksSize(db))) {
+    return {
+      status: 409,
+      error: "Company size N/A needs the newer version of the service that runs pulls, and it isn't running yet, so nothing was started. Untick N/A to pull with the size ranges alone.",
+      code: "worker_size_check",
+    };
+  }
 
   /** @type {any} */
   let pull = null;

@@ -36,6 +36,8 @@ const BANDS: { label: string; start: number; end?: number }[] = [
   { label: "5,001–10,000", start: 5001, end: 10000 },
   { label: "10,001+", start: 10001 },
 ];
+/** The N/A chip beside the bands: companies whose size AI Ark doesn't know (employee_size_unknown). */
+const SIZE_NA = "na";
 
 const SENIORITY_LABEL: Record<string, string> = {
   founder: "Founder", owner: "Owner", partner: "Partner", c_suite: "C-suite", vp: "VP", director: "Director",
@@ -58,6 +60,8 @@ const OUTCOMES: { key: string; cls: string }[] = [
   { key: "Bought in an earlier run", cls: "bg-muted text-muted-foreground" },
   { key: "No email", cls: "bg-muted text-muted-foreground" },
   { key: "Outside the client's area", cls: "bg-[var(--warning)]/15 text-[var(--warning)]" },
+  { key: "Outside the company size", cls: "bg-[var(--warning)]/15 text-[var(--warning)]" },
+  { key: "No company", cls: "bg-[var(--warning)]/15 text-[var(--warning)]" },
   { key: "Excluded by the client's rules", cls: "bg-[var(--warning)]/15 text-[var(--warning)]" },
   { key: "Email still being checked", cls: "bg-muted text-muted-foreground" },
   { key: "Bounced", cls: "bg-destructive/12 text-destructive" },
@@ -77,7 +81,7 @@ function canonical(f: PeopleFilters) {
   const sorted = (a: string[]) => [...a].sort();
   return JSON.stringify([
     f.title_mode, sorted(f.titles), sorted(f.exclude_titles), sorted(f.seniority), sorted(f.departments),
-    sorted(f.employee_bands.map(bandKey)), sorted(f.industries), sorted(f.exclude_industries),
+    sorted(f.employee_bands.map(bandKey)), Boolean(f.employee_size_unknown), sorted(f.industries), sorted(f.exclude_industries),
   ]);
 }
 const countKeyOf = (tag: string, mode: RunMode, f: PeopleFilters) => `${tag}|${mode}|${canonical(f)}`;
@@ -637,19 +641,28 @@ function AiArkTab() {
                       ...form.employee_bands
                         .filter((b) => !BANDS.some((x) => bandKey(x) === bandKey(b)))
                         .map((b) => ({ value: bandKey(b), label: `${fmt(b.start)}${b.end ? `–${fmt(b.end)}` : "+"}` })),
+                      // N/A goes beside a band: with none, any size is asked for, N/A included.
+                      ...(form.employee_bands.length ? [{ value: SIZE_NA, label: "N/A" }] : []),
                     ]}
-                    values={form.employee_bands.map(bandKey)}
-                    onChange={(keys) =>
-                      set(
-                        "employee_bands",
-                        keys.map((k) => {
+                    values={[...form.employee_bands.map(bandKey), ...(form.employee_size_unknown ? [SIZE_NA] : [])]}
+                    onChange={(keys) => {
+                      const bands = keys
+                        .filter((k) => k !== SIZE_NA)
+                        .map((k) => {
                           const b = BANDS.find((x) => bandKey(x) === k) ?? form.employee_bands.find((x) => bandKey(x) === k)!;
                           return { start: b.start, ...(b.end ? { end: b.end } : {}) };
-                        })
-                      )
-                    }
+                        });
+                      setForm((f) => (f ? { ...f, employee_bands: bands, employee_size_unknown: bands.length > 0 && keys.includes(SIZE_NA) } : f));
+                    }}
                   />
                   {form.employee_bands.length === 0 && <p className="mt-1 text-[11.5px] text-muted-foreground">Any size</p>}
+                  {form.employee_size_unknown && form.employee_bands.length > 0 && (
+                    <p className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">
+                      N/A: AI Ark can&apos;t ask for companies whose size it doesn&apos;t know, so pulls and counts ask for any size. After the
+                      pull, people at a company whose size is known and outside these ranges, or with no company, are marked and not added.
+                      An export job still pays for them; a one-at-a-time pull skips them before buying.
+                    </p>
+                  )}
                 </Field>
                 <Field label="Industries" hint="AI Ark's industry names (lower-case). Leave empty for any industry; the client's exclusions still apply.">
                   <TagInput values={form.industries} onChange={(v) => set("industries", v)} placeholder="facilities services…" maxTags={300} splitOn={null} />
@@ -663,7 +676,8 @@ function AiArkTab() {
                 </div>
                 <p className="text-[12px] leading-relaxed text-muted-foreground">
                   Company size and industries also apply to company pulls on the{" "}
-                  <Link className="underline" href={`/leads/companies?client=${encodeURIComponent(tag)}`}>Companies tab</Link>.
+                  <Link className="underline" href={`/leads/companies?client=${encodeURIComponent(tag)}`}>Companies tab</Link>
+                  {form.employee_size_unknown ? ", which keep the size ranges without N/A" : ""}.
                 </p>
                 {planErrors.length > 0 && (
                   <ul className="space-y-1 rounded-xl bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
@@ -700,7 +714,11 @@ function AiArkTab() {
                   </Row>
                   <Row label="Seniority">{plan.report.seniority?.length ? plan.report.seniority.map((s) => SENIORITY_LABEL[s] ?? s).join(", ") : "any"}</Row>
                   <Row label="Departments">{plan.report.departments?.length ? plan.report.departments.join(", ") : "any"}</Row>
-                  <Row label="Company size">{plan.report.bands?.length ? plan.report.bands.map((b) => `${fmt(b.start)}${b.end ? `–${fmt(b.end)}` : "+"}`).join(", ") : "any"}</Row>
+                  <Row label="Company size">
+                    {plan.report.bands?.length
+                      ? `${plan.report.bands.map((b) => `${fmt(b.start)}${b.end ? `–${fmt(b.end)}` : "+"}`).join(", ")}${plan.report.sizeUnknown ? " or N/A (any size asked, checked after the pull)" : ""}`
+                      : "any"}
+                  </Row>
                   <Row label="Companies">
                     leaving out {fmt(plan.report.excludeTerms?.sent)} exclusion term{plan.report.excludeTerms?.sent === 1 ? "" : "s"}
                     {plan.report.excludeTerms?.standard
@@ -998,7 +1016,8 @@ function RunRow({ run, onCancel }: { run: AiArkRun; onCancel: () => void }) {
         {run.skipped_held
           ? ` · ${fmt(run.skipped_held)} bought before, ${run.strategy === "export" ? "bought again by the export" : "skipped"}`
           : ""}
-        {run.keyword_skipped ? ` · ${fmt(run.keyword_skipped)} at a company holding an excluded keyword, not bought` : ""}{" "}
+        {run.keyword_skipped ? ` · ${fmt(run.keyword_skipped)} at a company holding an excluded keyword, not bought` : ""}
+        {run.size_skipped ? ` · ${fmt(run.size_skipped)} at a company outside the size ranges or with no company, not bought` : ""}{" "}
         · {cr(run.credits_used)} credits
         {run.match_count != null ? ` · ${fmt(run.match_count)} matched at the count` : ""}
         {waiting ? " · AI Ark is preparing the export" : ""}

@@ -47,6 +47,19 @@ export const COMPANY_TERMS_BYTES = 1_900;
 export const BANDS_NOTE =
   "AI Ark's company size filter takes ranges only, with no way to ask for companies whose size it doesn't know, so they are probably left out.";
 
+/** "8–6,800, 10,001+": size bands as the tab writes them. */
+const bandsText = (bands) =>
+  bands.map((b) => (b.end != null ? `${Number(b.start ?? 1).toLocaleString("en-US")}–${Number(b.end).toLocaleString("en-US")}` : `${Number(b.start).toLocaleString("en-US")}+`)).join(", ");
+
+/** Said when company size N/A is on (people searches only): what the search asks and what the pull does after. */
+export function sizeUnknownNote(bands) {
+  return (
+    `Company size N/A is on. AI Ark can't ask for companies whose size it doesn't know, so these searches ask for any size, and counts include every size. ` +
+    `After the pull, anyone at a company whose size is known and outside ${bandsText(bands)}, or with no company at all, is marked and not added. ` +
+    `An export job still pays for them (0.5 credit each, 1 with an email); a one-at-a-time pull checks before buying.`
+  );
+}
+
 // Where excluded keywords are looked for. For companies: the fields the lead
 // database checks a client's terms against (AI Ark refused the same request with
 // all five of its sources). For people: the two that say what a person does now
@@ -79,12 +92,14 @@ export const CLEANING_DEFAULTS = {
   seniority: [],
   departments: [],
   employee_bands: CLEANING_EMPLOYEE_BANDS,
+  employee_size_unknown: false,
   industries: [],
   exclude_industries: CLEANING_EXCLUDE_INDUSTRIES,
 };
 
 export const EMPTY_PEOPLE_FILTERS = {
-  titles: [], title_mode: "SMART", exclude_titles: [], seniority: [], departments: [], employee_bands: [], industries: [], exclude_industries: [],
+  titles: [], title_mode: "SMART", exclude_titles: [], seniority: [], departments: [], employee_bands: [], employee_size_unknown: false,
+  industries: [], exclude_industries: [],
 };
 
 const clean = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
@@ -144,12 +159,19 @@ export function cleanPeopleFilters(input) {
     employee_bands.push({ ...(start !== null ? { start } : {}), ...(end !== null ? { end } : {}) });
   }
   if (employee_bands.length > MAX_BANDS) errors.push(`At most ${MAX_BANDS} company size bands`);
+  // N/A: companies whose size AI Ark doesn't know, beside the bands. With no band
+  // the search already takes any size, N/A included, so it needs at least one.
+  const sizeUnknown = f.employee_size_unknown === true;
+  if (sizeUnknown && !employee_bands.length) errors.push("Company size N/A goes with at least one size range (with none, any size is asked for, N/A included)");
 
   for (const [name, arr] of [["Job titles", titles], ["Excluded titles", exclude_titles], ["Departments", departments], ["Industries", industries], ["Excluded industries", exclude_industries]]) {
     if (arr.length > ARRAY_MAX) errors.push(`${name}: AI Ark takes at most ${ARRAY_MAX} values (${arr.length} given)`);
   }
   return {
-    value: { titles, title_mode, exclude_titles, seniority: seniority.filter((s) => SENIORITY.includes(s)), departments, employee_bands, industries, exclude_industries },
+    value: {
+      titles, title_mode, exclude_titles, seniority: seniority.filter((s) => SENIORITY.includes(s)), departments, employee_bands,
+      employee_size_unknown: sizeUnknown && employee_bands.length > 0, industries, exclude_industries,
+    },
     errors,
   };
 }
@@ -222,9 +244,13 @@ export function pack(values, capacity) {
  * is "checked after the pull", never dropped.
  *
  * `filters` holds employee_bands, industries and exclude_industries (a whole
- * people-filters object is fine; nothing else is read).
+ * people-filters object is fine; nothing else is read). `sizeUnknown`: company
+ * size N/A, which people searches alone pass (buildRequests). AI Ark's size
+ * filter takes ranges only, so the search then asks for any size (`anySize`)
+ * and the pull checks the bands after (sizeCheck in client.mjs). Company pulls
+ * keep the ranges.
  */
-export function accountFilters({ targeting, filters, cleaning = false, competitors = undefined }) {
+export function accountFilters({ targeting, filters, cleaning = false, competitors = undefined, sizeUnknown = false }) {
   const p = { ...EMPTY_PEOPLE_FILTERS, ...(filters ?? {}) };
   const clientTerms = Array.isArray(targeting?.exclude_terms) ? targeting.exclude_terms.map(clean).filter(Boolean) : [];
   const standardTerms = cleaning ? CLEANING_EXCLUDE_KEYWORDS : [];
@@ -258,8 +284,9 @@ export function accountFilters({ targeting, filters, cleaning = false, competito
   const industries = list(p.industries, { lower: true, tooLong }).slice(0, ARRAY_MAX);
   const excludeIndustries = list(p.exclude_industries, { lower: true, tooLong }).slice(0, ARRAY_MAX);
 
+  const anySize = sizeUnknown === true && bands.length > 0;
   const account = {};
-  if (bands.length) account.employeeSize = { type: "RANGE", range: bands.map((b) => ({ ...b })) };
+  if (bands.length && !anySize) account.employeeSize = { type: "RANGE", range: bands.map((b) => ({ ...b })) };
   if (industries.length || excludeIndustries.length) {
     // Excluded industries are exact catalog values: "real estate" must not also
     // leave out "commercial real estate", which nobody asked to lose.
@@ -280,7 +307,7 @@ export function accountFilters({ targeting, filters, cleaning = false, competito
   const termsCovered = terms.length - checkedAfter.length;
   return {
     account, terms, merged, companyTerms, termsCovered, checkedAfter, standardTerms, clientTerms, list: listUsed, listAll, listTerms, listAdded,
-    bands, industries, excludeIndustries, tooLong,
+    bands, anySize, industries, excludeIndustries, tooLong,
   };
 }
 
@@ -317,6 +344,18 @@ export function keywordsRecord(acct) {
 export function keywordsOfRun(run) {
   const union = run?.filters?.keywords?.union;
   return Array.isArray(union) ? [...new Set(union.map((s) => clean(s).toLowerCase()).filter(Boolean))] : [];
+}
+
+/**
+ * The size bands a pull checks each person against after the pull: those of a
+ * pull made with company size N/A on, whose searches asked AI Ark for any size
+ * (sizeCheck in client.mjs). Null for any other pull, whose search sent the
+ * bands and needs no check.
+ */
+export function sizeBandsOfRun(run) {
+  const p = run?.filters?.people;
+  const bands = Array.isArray(p?.employee_bands) ? p.employee_bands : [];
+  return p?.employee_size_unknown === true && bands.length ? bands : null;
 }
 
 /**
@@ -388,7 +427,7 @@ export function buildRequests({ targeting, people, geo, cleaning = false, compet
   if (placesOut.length > ARRAY_MAX) notes.push(`Only the first ${ARRAY_MAX} of ${placesOut.length} excluded places are sent; all are re-checked after the pull.`);
 
   // The company part (size, industries, company types, keywords) is shared with company searches.
-  const acct = accountFilters({ targeting, filters: p, cleaning, competitors });
+  const acct = accountFilters({ targeting, filters: p, cleaning, competitors, sizeUnknown: p.employee_size_unknown === true });
   const { terms, merged, standardTerms, clientTerms, bands, industries, excludeIndustries, termsCovered } = acct;
   // The people keywords (headline, summary) stay the standard ones: the competitors list is company keywords.
   const peopleTerms = condensePhrases(standardTerms);
@@ -402,7 +441,7 @@ export function buildRequests({ targeting, people, geo, cleaning = false, compet
   const excludeTitles = list(p.exclude_titles, { tooLong }).slice(0, ARRAY_MAX);
   const seniority = list(p.seniority, { lower: true, tooLong }).filter((s) => SENIORITY.includes(s));
   const departments = list(p.departments, { lower: true, tooLong }).slice(0, ARRAY_MAX);
-  if (bands.length) notes.push(BANDS_NOTE);
+  if (bands.length) notes.push(acct.anySize ? sizeUnknownNote(bands) : BANDS_NOTE);
   tooLong.push(...acct.tooLong);
   if (tooLong.length) notes.push(`${tooLong.length} filter ${tooLong.length === 1 ? "value is" : "values are"} over ${VALUE_MAX} characters and left out.`);
   const mode = TITLE_MODES.includes(p.title_mode) ? p.title_mode : "SMART";
@@ -492,6 +531,8 @@ export function buildRequests({ targeting, people, geo, cleaning = false, compet
       seniority,
       departments,
       bands,
+      // Only with N/A on, so every other client's answer stays exactly as before.
+      ...(acct.anySize ? { sizeUnknown: true } : {}),
       industries: industries.length,
       excludeIndustries: excludeIndustries.length,
       commercialCleaning: Boolean(targeting.commercial_cleaning),

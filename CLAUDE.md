@@ -2610,6 +2610,25 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   forces that (10 lists once): a D43 adoption keeps its old `pulled_at` (none on
   production as of 12-07). Lists from before sets (no `list_set`) are never rolled, so
   the first job after the deploy makes 10.
+- **Company size N/A (2026-12-10, migration 149).** AI Ark's size filter takes ranges
+  only (`employeeSize` is `RANGE`; revenue and founded year have ALL/NONE, size has
+  not), so a search with size bands leaves out every company whose size AI Ark doesn't
+  know. The tab's N/A chip (`client_people_filters.employee_size_unknown`, off by
+  default, only beside at least one band) sends the client's people searches with no
+  `employeeSize` (`accountFilters(..., sizeUnknown)`); the run keeps the bands in
+  `filters.people` (`sizeBandsOfRun`), and the worker checks every person against them
+  (`sizeCheck` in `scripts/lib/aiark/client.mjs`, the either-headcount-or-band rule
+  company pulls use): a known size outside the bands, or no company at all, fills the
+  hidden `size_check` input and the Outcome says "Outside the company size" / "No
+  company" (after the area, before the rules: never added, never sent to the finders).
+  An export job pays for those people (0.5, 1 with an email); a one-at-a-time pull
+  skips them before buying from the Preview's company size (`progress.size_skipped`),
+  free registry copies included. Counts include every size. Company pulls keep the
+  ranges (`buildCompanyRequests` never passes the flag). A live N/A pull starts only
+  when the worker's heartbeat says `aiark.size_check`: an older worker would add
+  everyone. Measured 2026-12-04 on one client (AI Ark's raw counts): 34,691 in
+  8–6,800; 168,989 with no size filter, of which ~106k size unknown and ~28k a known
+  size outside the bands.
 - **Standard filters for cleaning clients** (`scripts/lib/aiark/cleaning-filters.mjs`;
   AI Ark searches only, never the send gate, `client_targeting`, the Outcome checks
   or Clay tables): the owner's final lists, overlaps included (2026-11-03). A client

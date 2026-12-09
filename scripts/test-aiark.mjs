@@ -39,7 +39,8 @@
 //
 // B also covers an export job's pages written one statement each (B16), an
 // export pull of every match run as a chain of parts (B17, with parts of a few
-// made-up people through AIARK_PART_MAX) and the sizes a pull may ask for (B18).
+// made-up people through AIARK_PART_MAX), the sizes a pull may ask for (B18) and
+// company size N/A (A1b, B19: any size asked for, the bands checked after).
 
 import pg from "pg";
 import ts from "typescript";
@@ -47,9 +48,12 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { AiArkError, clip, createAiArk, personInputs } from "./lib/aiark/client.mjs";
+import { AiArkError, clip, createAiArk, personInputs, sizeCheck } from "./lib/aiark/client.mjs";
 import { createDemoTransport, DEMO_TOKEN } from "./lib/aiark/demo.mjs";
-import { buildRequests, cleanPeopleFilters, CLEANING_DEFAULTS, condensePhrases, EMPTY_PEOPLE_FILTERS, loadGeo } from "./lib/aiark/filters.mjs";
+import {
+  BANDS_NOTE, buildRequests, cleanPeopleFilters, CLEANING_DEFAULTS, condensePhrases, EMPTY_PEOPLE_FILTERS, loadGeo, sizeBandsOfRun,
+} from "./lib/aiark/filters.mjs";
+import { buildCompanyRequests } from "./lib/aiark/company-filters.mjs";
 import { CLEANING_EXCLUDE_KEYWORDS } from "./lib/aiark/cleaning-filters.mjs";
 import { RUN_COLUMNS } from "./lib/aiark/columns.mjs";
 import { addState, autoAddConfig, beginAdd, emailFound, EXTRA_FIELDS, finishAdd, headcount, IMPORT_COLUMNS, importRow, names, pullsToAdd, requestAdd } from "./lib/aiark/add.mjs";
@@ -57,10 +61,10 @@ import { cityKey, findState } from "./lib/aiark/geo.mjs";
 import { ck } from "./lib/lead-places.mjs";
 import { advanceOneRun, aiArkFor, createRun, PART_MAX, partMax, runDue, webhookFor } from "./lib/aiark/runs.mjs";
 import { planLists } from "./lib/aiark/list-set.mjs";
-import { ACTIVE_RUN_SQL, SERIES_MAX, startRun } from "./lib/aiark/start-run.mjs";
+import { ACTIVE_RUN_SQL, enrichWorkerChecksSize, SERIES_MAX, startRun } from "./lib/aiark/start-run.mjs";
 import { CLIENT_ACTIONS, likelyAddresses, resetClientChecks, wholeTermSource } from "./lib/enrich/client-checks.mjs";
 import { runRow as engineRow } from "./lib/enrich/engine.mjs";
-import { order } from "./lib/enrich/formula.mjs";
+import { evaluate, makeContext, order } from "./lib/enrich/formula.mjs";
 
 const url = process.env.DATABASE_URL;
 if (!url || !["127.0.0.1", "localhost"].includes(new URL(url).hostname)) {
@@ -109,6 +113,61 @@ const TEST_PEOPLE = {
 };
 
 // ── A. No database ──────────────────────────────────────────────────────────
+
+/** A1b. Company size N/A: what is saved, what AI Ark is asked, and who a pull marks. */
+function sizeUnknownFilters(t, geo) {
+  section("A1b. Company size N/A");
+  const B = [{ start: 8, end: 6800 }];
+  const people = { ...CLEANING_DEFAULTS, employee_bands: B, employee_size_unknown: true };
+  const na = buildRequests({ targeting: t, people, geo, cleaning: true });
+  check("N/A: no size filter in any search", na.requests.length > 0 && na.requests.every((q) => q.account && q.account.employeeSize === undefined), JSON.stringify(na.requests[0]?.account?.employeeSize));
+  check("  … the other company filters still go", na.requests.every((q) => q.account?.keyword && q.account?.type));
+  check("  … the report and a note say so, naming the ranges; the usual size note is not given",
+    na.report.sizeUnknown === true && JSON.stringify(na.report.bands) === JSON.stringify(B) &&
+      na.notes.some((n) => n.startsWith("Company size N/A is on") && n.includes("8–6,800")) && !na.notes.includes(BANDS_NOTE), na.notes.join(" | "));
+  const off = buildRequests({ targeting: t, people: { ...people, employee_size_unknown: false }, geo, cleaning: true });
+  check("N/A off: the range goes as before", JSON.stringify(off.requests[0]?.account?.employeeSize) === '{"type":"RANGE","range":[{"start":8,"end":6800}]}' && off.report.sizeUnknown === undefined && off.notes.includes(BANDS_NOTE));
+  const company = buildCompanyRequests({ targeting: t, filters: people, geo, cleaning: true });
+  check("company pulls keep the range with N/A on", company.requests.length > 0 && company.requests.every((q) => JSON.stringify(q.account?.employeeSize) === '{"type":"RANGE","range":[{"start":8,"end":6800}]}'));
+
+  const saved = cleanPeopleFilters({ titles: ["Owner"], employee_bands: B, employee_size_unknown: true });
+  check("saved beside a band: kept", saved.errors.length === 0 && saved.value.employee_size_unknown === true);
+  const alone = cleanPeopleFilters({ titles: ["Owner"], employee_size_unknown: true });
+  check("N/A with no band: refused and not kept", alone.errors.length === 1 && /at least one size range/.test(alone.errors[0]) && alone.value.employee_size_unknown === false, alone.errors.join(" | "));
+  check("only true turns it on", cleanPeopleFilters({ titles: ["Owner"], employee_bands: B, employee_size_unknown: "true" }).value.employee_size_unknown === false);
+  check("off by default, and off in the cleaning defaults", CLEANING_DEFAULTS.employee_size_unknown === false && EMPTY_PEOPLE_FILTERS.employee_size_unknown === false);
+  const pull = (p) => ({ filters: { people: p } });
+  check("a pull checks sizes only when made with N/A and a band",
+    JSON.stringify(sizeBandsOfRun(pull(saved.value))) === JSON.stringify(B) && sizeBandsOfRun(pull({ ...saved.value, employee_size_unknown: false })) === null &&
+      sizeBandsOfRun(pull({ employee_bands: [], employee_size_unknown: true })) === null && sizeBandsOfRun({}) === null && sizeBandsOfRun(null) === null);
+
+  const person = (company) => ({ id: "p1", company });
+  const co = (staff) => ({ summary: { name: "Acme Facilities", ...(staff ? { staff } : {}) }, link: { domain: "acme.example" } });
+  check("inside by headcount: kept", sizeCheck(person(co({ total: 120, range: { start: 51, end: 200 } })), B) === "");
+  check("inside by band: kept", sizeCheck(person(co({ range: { start: 11, end: 50 } })), B) === "");
+  check("a band across the edge (5,001-10,000 against 8-6,800): kept, as AI Ark's range might", sizeCheck(person(co({ range: { start: 5001, end: 10000 } })), B) === "");
+  check("size unknown: kept (what N/A asks for)", sizeCheck(person(co(null)), B) === "" && sizeCheck(person(co({ total: 0 })), B) === "" && sizeCheck(person(co({ range: {} })), B) === "");
+  const big = sizeCheck(person(co({ total: 12000, range: { start: 10001 } })), B);
+  check("known and outside: marked with the size, plain ASCII", big === "Outside the size ranges: 12,000 (10,001+)" && /^[\x20-\x7e]*$/.test(big), big);
+  const small = sizeCheck(person(co({ total: 4, range: { start: 2, end: 10 } })), [{ start: 11, end: 200 }]);
+  check("  … a band written with a plain hyphen", small === "Outside the size ranges: 4 (2-10)", small);
+  check("no company at all: marked", sizeCheck(person(undefined), B) === "No company" && sizeCheck(person(null), B) === "No company" && sizeCheck(person({ summary: {}, link: {} }), B) === "No company");
+  check("a company known by its website alone is a company", sizeCheck(person({ summary: {}, link: { website: "https://www.acme.example/about" } }), B) === "");
+
+  const outcome = RUN_COLUMNS.find((c) => c.key === "outcome");
+  const sc = RUN_COLUMNS.find((c) => c.key === "size_check");
+  check("the pull's table holds the size check as a hidden input", sc?.kind === "input" && sc.hidden === true);
+  const ctx = makeContext();
+  const ready = { email_verdict: "Valid", in_database: {}, in_area: true };
+  const say = (v) => evaluate(ctx, outcome.formula, v);
+  check("Outcome: marked people are left out, under their own names",
+    say({ ...ready, size_check: "No company" }) === "No company" && say({ ...ready, size_check: big }) === "Outside the company size" && say(ready) === "Ready to add" &&
+      say({ ...ready, email_verdict: "Not found", size_check: big }) === "Outside the company size",
+    `${say({ ...ready, size_check: "No company" })} / ${say({ ...ready, size_check: big })} / ${say(ready)}`);
+  check("  … after the database and the area, before the client's rules",
+    say({ ...ready, in_database: { lead_id: 1 }, size_check: big }) === "Already in the database" && say({ ...ready, in_area: false, size_check: big }) === "Outside the client's area" &&
+      say({ ...ready, size_check: big, rule_match: "bar" }) === "Outside the company size");
+}
 
 async function partA(geo) {
   section("A1. Filter mapper");
@@ -163,6 +222,8 @@ async function partA(geo) {
   const over = cleanPeopleFilters({ titles: ["Owner", long], exclude_industries: [`y${long}`] });
   check("a value over 120 characters is refused, not dropped silently", over.errors.length === 1 && /Over 120 characters/.test(over.errors[0]) && JSON.stringify(over.value.titles) === '["Owner"]', over.errors.join(" | "));
   check("  … and the plan says so if one reaches it", buildRequests({ targeting: t, people: { ...CLEANING_DEFAULTS, titles: ["Owner", long] }, geo }).notes.some((n) => n.includes("over 120 characters")));
+
+  sizeUnknownFilters(t, geo);
 
   section("A2. AI Ark client: every documented answer");
   const scripted = (seq) => {
@@ -855,6 +916,7 @@ async function partB() {
   await pageWrites();
   await parts();
   await startSizes();
+  await sizeUnknownPulls();
 
   const left = await one(`SELECT count(*)::int AS n FROM aiark_runs WHERE id = ANY($1::uuid[]) AND finished_at IS NULL`, [created.runs]);
   check("every run here has ended", left.n === 0, `${left.n} still open`);
@@ -2695,6 +2757,89 @@ async function startSizes() {
     `${shown(exact)} ${shown(whole)}`);
 }
 
+/** B19. Company size N/A: AI Ark is asked for any size, and the pull marks or skips who is outside the bands. */
+async function sizeUnknownPulls() {
+  section("B19. Company size N/A");
+  // The demo's companies are 2-10, 11-50, 51-200 or 201-500 people: two inside these bands, two outside.
+  const bands = [{ start: 11, end: 200 }];
+  const people = { ...TEST_PEOPLE, employee_bands: bands, employee_size_unknown: true };
+  const cellsOf = async (tableId) =>
+    (await pool.query(
+      `SELECT r.id,
+              max(c.value #>> '{}') FILTER (WHERE c.column_key = 'company_size') AS size,
+              max(c.value #>> '{}') FILTER (WHERE c.column_key = 'company') AS company,
+              max(c.value #>> '{}') FILTER (WHERE c.column_key = 'domain') AS domain,
+              max(c.value #>> '{}') FILTER (WHERE c.column_key = 'size_check') AS checked
+         FROM enrich_rows r LEFT JOIN enrich_cells c ON c.row_id = r.id
+        WHERE r.table_id = $1 GROUP BY r.id`,
+      [tableId]
+    )).rows;
+  // What the check should say for a row, from its cells: no company, size unknown (kept), or the headcount against the bands.
+  const expected = (r) => {
+    if (!r.company && !r.domain) return "No company";
+    if (!r.size) return null;
+    const total = Number(String(r.size).split(" ")[0].replace(/,/g, ""));
+    return total >= 11 && total <= 200 ? null : `Outside the size ranges: ${String(r.size).replace(/\u2013/g, "-")}`;
+  };
+
+  let sizeAsked = false;
+  const ex = createDemoTransport({ jobMs: 100 });
+  const run = await newRun({ strategy: "export", size: 120, people });
+  const st = await drive(run.id, demoClient(overlay(ex, (req) => { if (JSON.stringify(req.body ?? "").includes("employeeSize")) sizeAsked = true; })));
+  const g = await runRow(run.id);
+  const rows = await cellsOf(run.table_id);
+  const wrong = rows.filter((r) => (r.checked ?? null) !== expected(r));
+  const marked = rows.filter((r) => r.checked).length;
+  check("export pull with N/A: done, AI Ark never asked for a size", st === "done" && g.pulled === 120 && rows.length === 120 && !sizeAsked, `${st} ${g.pulled} rows ${rows.length} size asked ${sizeAsked} ${g.last_error ?? ""}`);
+  check("  … everyone outside the bands marked with their size, nobody inside marked", wrong.length === 0 && marked > 0 && marked < rows.length,
+    `${marked} marked of ${rows.length}; ${wrong.slice(0, 3).map((r) => `${r.size} -> ${r.checked}`).join("; ")}`);
+  check("  … and paid for, as an export job pays for everyone it returns", Number(g.credits_used) === ex.state.charged, `${g.credits_used} vs ${ex.state.charged}`);
+
+  const sx = createDemoTransport();
+  const single = await newRun({ strategy: "single", size: 30, people });
+  const st2 = await drive(single.id, demoClient(sx));
+  const s = await runRow(single.id);
+  const rows2 = await cellsOf(single.table_id);
+  check("one-at-a-time pull with N/A: those outside the bands skipped before buying, none bought",
+    st2 === "done" && s.pulled > 0 && Number(s.progress.size_skipped) > 0 && rows2.length === s.pulled && rows2.every((r) => !r.checked && expected(r) === null),
+    `${st2} pulled ${s.pulled} skipped ${s.progress.size_skipped} rows ${rows2.length} ${rows2.filter((r) => r.checked || expected(r)).map((r) => r.size).slice(0, 3).join("; ")}`);
+
+  const going = await one(ACTIVE_RUN_SQL, [TAG]);
+  if (going) {
+    check("no run of the test client going before startRun is asked", false, JSON.stringify(going));
+    return;
+  }
+  const geo = await loadGeo(pool);
+  const c = await pool.connect();
+  try {
+    await c.query("BEGIN");
+    await c.query(
+      `INSERT INTO client_people_filters (client_tag, titles, title_mode, employee_bands, employee_size_unknown) VALUES ($1, $2, 'WORD', $3, true)
+       ON CONFLICT (client_tag) DO UPDATE SET titles = EXCLUDED.titles, title_mode = EXCLUDED.title_mode, employee_bands = EXCLUDED.employee_bands,
+                                              employee_size_unknown = true`,
+      [TAG, ["Office Manager"], JSON.stringify(bands)]
+    );
+    const live = await startRun(c, { tag: TAG, mode: "live", strategy: "export", size: 10, geo, workerOnline: async () => true, workerChecksSize: async () => false });
+    check("a live pull with N/A is refused while the worker can't check sizes, and nothing is made", live.status === 409 && live.code === "worker_size_check" && !live.run, JSON.stringify(live));
+    const demo = await startRun(c, { tag: TAG, mode: "demo", strategy: "export", size: 10, geo, workerChecksSize: async () => false });
+    check("  … a demo pull isn't held back, and carries N/A and its bands to the run",
+      // The run's filters come back from jsonb, which orders an object's keys its own way.
+      demo.run?.filters?.people?.employee_size_unknown === true && sizeBandsOfRun(demo.run)?.map((b) => `${b.start}-${b.end}`).join() === "11-200" &&
+        demo.run.requests.every((q) => q.account?.employeeSize === undefined),
+      JSON.stringify(demo).slice(0, 300));
+    await c.query(
+      `INSERT INTO enrich_worker_state (id, started_at, last_seen, info) VALUES ('aiark-test-size', now(), now() + interval '1 hour', $1)`,
+      [{ aiark: { size_check: true } }]
+    );
+    const yes = await enrichWorkerChecksSize(c);
+    await c.query(`UPDATE enrich_worker_state SET info = '{"aiark": {}}' WHERE id = 'aiark-test-size'`);
+    check("the worker's heartbeat decides: size_check true, else not", yes === true && (await enrichWorkerChecksSize(c)) === false);
+  } finally {
+    await c.query("ROLLBACK").catch(() => {});
+    c.release();
+  }
+}
+
 // ── C. Outcomes against the database's own rules ────────────────────────────
 
 async function partC({ r1 }) {
@@ -2806,6 +2951,8 @@ async function partC({ r1 }) {
       : o.bounced ? "Bounced"
       : o.indb ? "Already in the database"
       : !o.inside ? "Outside the client's area"
+      : v.size_check === "No company" ? "No company"
+      : v.size_check ? "Outside the company size"
       : o.excluded || titleOut ? "Excluded by the client's rules"
       : !usableEmail ? "No email"
       : "Ready to add";

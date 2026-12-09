@@ -20,7 +20,7 @@
 //
 // Plain JavaScript: the Companies tab's routes and the worker share it.
 
-import { ARRAY_MAX, COMPANY_PRICE } from "./client.mjs";
+import { ARRAY_MAX, COMPANY_PRICE, inBands } from "./client.mjs";
 import {
   accountFilters,
   BANDS_NOTE,
@@ -349,20 +349,6 @@ export function companyMatch({ targeting, request, geo }) {
 function industriesOf(record) {
   const all = [record?.summary?.industry, ...(Array.isArray(record?.industries) ? record.industries : [])];
   return [...new Set(all.map((s) => clean(s).toLowerCase()).filter(Boolean))];
-}
-
-/**
- * Is the company inside the bands? AI Ark's docs don't say whether it reads the
- * headcount or the band, and they disagree in its own examples, so either one counts.
- */
-function inBands(staff, bands) {
-  const fits = (n) => bands.some((b) => (b.start == null || n >= Number(b.start)) && (b.end == null || n <= Number(b.end)));
-  const total = Number(staff?.total);
-  if (Number.isFinite(total) && total > 0 && fits(total)) return true;
-  const start = Number(staff?.range?.start);
-  const end = Number(staff?.range?.end);
-  if (!Number.isFinite(start) || start <= 0) return false;
-  return bands.some((b) => (b.end == null || start <= Number(b.end)) && (b.start == null || !Number.isFinite(end) || end >= Number(b.start)));
 }
 
 /**

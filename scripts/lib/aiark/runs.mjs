@@ -72,12 +72,12 @@
 
 import { randomUUID } from "node:crypto";
 import {
-  AiArkError, clip, createAiArk, EXPORT_MAX, LIST_MAX, LISTS_PER_DAY, LISTS_PER_REQUEST, PAGE_MAX, SEARCH_CAP, personInputs,
+  AiArkError, clip, createAiArk, EXPORT_MAX, LIST_MAX, LISTS_PER_DAY, LISTS_PER_REQUEST, PAGE_MAX, SEARCH_CAP, personInputs, sizeCheck,
 } from "./client.mjs";
 import { createDemoTransport, DEMO_TOKEN } from "./demo.mjs";
 import { planLists } from "./list-set.mjs";
 import { PERSON_SEARCH_KEYS, RUN_COLUMNS, RUN_INPUT_KEYS } from "./columns.mjs";
-import { keywordsOfRun } from "./filters.mjs";
+import { keywordsOfRun, sizeBandsOfRun } from "./filters.mjs";
 import { companyKeywordHit } from "../enrich/client-checks.mjs";
 import { isTopupRunFilters } from "../overlap-topup.mjs";
 
@@ -534,6 +534,18 @@ async function writeRun(ctx, sql, params) {
     ctx.spent = row.used;
     throw e;
   }
+}
+
+/**
+ * A person's cells. `bands`: a pull made with company size N/A on asked AI Ark
+ * for any size, so each person is checked against the bands (sizeCheck); one
+ * outside them, or with no company, gets size_check and the Outcome leaves them
+ * out. Null for any other pull.
+ */
+function inputsOf(record, bands) {
+  const inputs = personInputs(record);
+  const outside = bands ? sizeCheck(record, bands) : "";
+  return outside ? { ...inputs, size_check: outside } : inputs;
 }
 
 /**
@@ -1241,6 +1253,8 @@ async function sliceSingle(ctx) {
   let braked = false;
   const keywords = keywordsOfRun(run);
   let keywordSkipped = 0;
+  const sizeBands = sizeBandsOfRun(run);
+  let sizeSkipped = 0;
   for (const item of res.content) {
     if (ctx.pulled >= run.size_requested) break;
     if (!item?.id || mine.has(item.id)) continue;
@@ -1252,11 +1266,18 @@ async function sliceSingle(ctx) {
       stopping = true;
       break;
     }
+    // Company size N/A: the search asked for any size, so someone at a company of a
+    // known size outside the bands, or with no company, is passed over as a search
+    // with the bands would have: not copied, not bought (the Preview shows the size).
+    if (sizeBands && sizeCheck(item, sizeBands)) {
+      sizeSkipped++;
+      continue;
+    }
     const bought = pipelineOnly.get(item.id);
     if (bought) {
       // Free: the registry's record and email, written as this run's own (the registry row becomes this run's).
       const inputs = {
-        ...personInputs(bought.record ?? item),
+        ...inputsOf(bought.record ?? item, sizeBands),
         ...(bought.email ? { email: String(bought.email).toLowerCase() } : {}),
         ...(bought.email_status ? { email_status: String(bought.email_status) } : {}),
       };
@@ -1288,14 +1309,17 @@ async function sliceSingle(ctx) {
     }
     // No email: AI Ark sends nothing (and charges nothing), so the row keeps
     // what Preview showed — the last name stays masked.
-    await writePerson(ctx, { inputs: got.found ? personInputs(got.person) : personInputs(item), credits: got.credits });
+    await writePerson(ctx, { inputs: got.found ? inputsOf(got.person, sizeBands) : inputsOf(item, sizeBands), credits: got.credits });
     held.add(item.id);
   }
   if (skipped) {
     await ctx.pool.query(`UPDATE aiark_runs SET skipped_held = skipped_held + $2 WHERE id = $1`, [run.id, skipped]);
   }
   // Counted once the page is behind the run (a page repeated after a stop counts its skips then).
-  const kw = keywordSkipped ? { keyword_skipped: Number(ctx.progress.keyword_skipped ?? 0) + keywordSkipped } : {};
+  const kw = {
+    ...(keywordSkipped ? { keyword_skipped: Number(ctx.progress.keyword_skipped ?? 0) + keywordSkipped } : {}),
+    ...(sizeSkipped ? { size_skipped: Number(ctx.progress.size_skipped ?? 0) + sizeSkipped } : {}),
+  };
   if (braked) {
     ctx.progress = { ...ctx.progress, matches, ...kw };
     return { stop: brakeReason(run, ctx.spent) };
@@ -1526,13 +1550,14 @@ async function sliceExport(ctx) {
       )
     : { rows: [] };
   const before = new Map(rows.map((x) => [x.person_id, x]));
+  const sizeBands = sizeBandsOfRun(run);
   const people = [];
   for (const item of res.content) {
     if (!item?.id) continue;
     const prev = before.get(item.id);
     const pulledBefore = prev ? `Bought ${new Date(prev.pulled_at).toISOString().slice(0, 10)}${prev.run_id ? ` (run ${String(prev.run_id).slice(0, 6)})` : ""}` : null;
     // Paid for with the job (above), not per person.
-    people.push({ inputs: personInputs(item), credits: 0, pulledBefore });
+    people.push({ inputs: inputsOf(item, sizeBands), credits: 0, pulledBefore });
   }
   if (people.length) {
     if (ctx.shouldStop()) return { wait: 0 }; // the page is read again on resume

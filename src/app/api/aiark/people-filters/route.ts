@@ -43,14 +43,19 @@ export async function PUT(req: NextRequest) {
       }
       const { rows } = await c.query(
         `INSERT INTO client_people_filters
-                (client_tag, titles, title_mode, exclude_titles, seniority, departments, employee_bands, industries, exclude_industries, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                (client_tag, titles, title_mode, exclude_titles, seniority, departments, employee_bands, employee_size_unknown,
+                 industries, exclude_industries, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          ON CONFLICT (client_tag) DO UPDATE
            SET titles = EXCLUDED.titles, title_mode = EXCLUDED.title_mode, exclude_titles = EXCLUDED.exclude_titles,
                seniority = EXCLUDED.seniority, departments = EXCLUDED.departments, employee_bands = EXCLUDED.employee_bands,
+               employee_size_unknown = EXCLUDED.employee_size_unknown,
                industries = EXCLUDED.industries, exclude_industries = EXCLUDED.exclude_industries, updated_by = EXCLUDED.updated_by
          RETURNING updated_at, updated_at::text AS version`,
-        [tag, f.titles, f.title_mode, f.exclude_titles, f.seniority, f.departments, JSON.stringify(f.employee_bands), f.industries, f.exclude_industries, auth.user.id]
+        [
+          tag, f.titles, f.title_mode, f.exclude_titles, f.seniority, f.departments, JSON.stringify(f.employee_bands), f.employee_size_unknown,
+          f.industries, f.exclude_industries, auth.user.id,
+        ]
       );
       return { updatedAt: rows[0].updated_at as string, version: rows[0].version as string };
     });
@@ -58,7 +63,7 @@ export async function PUT(req: NextRequest) {
     await logAudit({
       action: "aiark_people_filters",
       performedBy: auth.user.id,
-      details: `${tag}: ${f.titles.length} titles (${f.title_mode}), ${f.exclude_titles.length} excluded titles, seniority [${f.seniority.join(", ")}], ${f.departments.length} departments, ${f.employee_bands.length} size bands, ${f.industries.length}/${f.exclude_industries.length} industries`,
+      details: `${tag}: ${f.titles.length} titles (${f.title_mode}), ${f.exclude_titles.length} excluded titles, seniority [${f.seniority.join(", ")}], ${f.departments.length} departments, ${f.employee_bands.length} size bands${f.employee_size_unknown ? " + N/A" : ""}, ${f.industries.length}/${f.exclude_industries.length} industries`,
     });
     return NextResponse.json({ saved: true, updatedAt: out.updatedAt, version: out.version, value: f });
   } catch (err) {
