@@ -58,12 +58,44 @@ const SENDER_PATTERNS = [
   /\b(spamhaus|spamcop|sorbs|barracudacentral|dnsbl)\b/i,
 ];
 
+// "This recipient does not exist" evidence that must beat a gateway NAME
+// (2026-12-10). Gateways relay the recipient server's verdict and stamp their
+// own host names on every NDR they handle: Microsoft 365 NDRs carry
+// "*.eop-*.prod.protection.outlook.com" hosts and Mimecast NDRs link to
+// community.mimecast.com, so a gateway-first order turned "550 5.1.1 user
+// unknown", "5.1.10 RecipientNotFound" and Mimecast "550 Invalid Recipient"
+// into 'gateway' and put dead addresses back. Microsoft "550 5.4.1 Recipient
+// address rejected: Access denied" is directory-based edge blocking, i.e. no
+// such recipient — it used to match the 'policy' rule "access denied".
+// Checked after SENDER_PATTERNS, before GATEWAY_PATTERNS. Only unambiguous
+// wording belongs here: "mailbox unavailable" is the generic SMTP 550 text
+// (also used for policy blocks), so it stays in HARD_PATTERNS, after gateways.
+const INVALID_RECIPIENT_PATTERNS = [
+  /user (unknown|not found|does ?n[o'’]t exist)/i,
+  /unknown (user|recipient)/i,
+  /no such (user|recipient|mailbox|address|person)/i,
+  /recipient (not found|unknown|does ?n[o'’]t exist)/i,
+  /recipientnotfound/i,
+  /invalid recipient/i,
+  /mailbox (not found|does ?n[o'’]t exist)/i,
+  /address (not found|unknown|does ?n[o'’]t exist)/i,
+  /(address|recipient)[^.]{0,30}could(?: not|n['’]?t) be found/i,
+  /was(?: not|n['’]?t) found at /i, // Microsoft 365: "<user> wasn't found at <domain>"
+  /email (account|address) .{0,40}does ?n[o'’]t exist/i,
+  /\b550[ -]5\.1\.1\b/,
+  /\b5\.1\.10\b/,
+  /\b5\.4\.1\b[^\n]{0,80}(access denied|relay)/i,
+  /recipient address rejected: access denied/i,
+];
+
 // Recipient security gateways (Proofpoint, Mimecast, Barracuda ESS, EOP, ...).
 // These block on the RECIPIENT's side — the address itself may be perfectly
 // valid, so gateway bounces are NOT permanent: is_bounced flips back to false
 // and the lead stays eligible for future outreach. Checked after
-// SENDER_PATTERNS (so ip-blacklist context keeps winning) but before
-// HARD_PATTERNS (so a named gateway beats generic "blocked by policy").
+// SENDER_PATTERNS (so ip-blacklist context keeps winning) and after
+// INVALID_RECIPIENT_PATTERNS (a gateway relaying "no such user" is still a dead
+// address), but before HARD_PATTERNS (so a named gateway beats generic
+// "blocked by policy").
 const GATEWAY_PATTERNS = [
   /proofpoint/i,
   /mimecast/i,
@@ -173,6 +205,10 @@ function classifyText(ndr) {
     const m = ndr.match(re);
     if (m) return { type: "sender", matched: m[0] };
   }
+  for (const re of INVALID_RECIPIENT_PATTERNS) {
+    const m = ndr.match(re);
+    if (m) return { type: "hard", matched: m[0] };
+  }
   for (const re of GATEWAY_PATTERNS) {
     const m = ndr.match(re);
     if (m) return { type: "gateway", matched: m[0] };
@@ -227,7 +263,7 @@ export function classifyBounce(text, leadEmail = null) {
   return verdict;
 }
 
-function stripHtml(html) {
+export function stripHtml(html) {
   return (html ?? "")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -293,6 +329,24 @@ const TEST_CORPUS = [
   // RBL listing mentions stay sender-side even without ip/host prefix
   ["554 Service unavailable; blocked using zen.spamhaus.org", "sender"],
   ["Listed at barracudacentral.org - delivery refused", "sender"],
+  // 2026-12-10: "no such recipient" beats a gateway name relayed on the NDR
+  [
+    "Undeliverable: quick intro Remote Server returned '550 5.1.10 RESOLVER.ADR.RecipientNotFound; Recipient not found by SMTP address lookup' Generating server: BN8NAM12FT012.eop-nam12.prod.protection.outlook.com",
+    "hard",
+  ],
+  [
+    "550 5.4.1 Recipient address rejected: Access denied. AS(201806281) [DM6NAM12FT034.eop-nam12.prod.protection.outlook.com]",
+    "hard",
+  ],
+  ["550 Invalid Recipient - https://community.mimecast.com/docs/DOC-1369#550", "hard"],
+  ["550 5.1.1 User unknown (in reply to RCPT TO) mx0a.pphosted.com Proofpoint", "hard"],
+  ["Delivery has failed to these recipients: The email address you entered couldn't be found. Exchange Online Protection", "hard"],
+  ["550 5.4.1 Relay Access Denied", "hard"],
+  // ...while a gateway that names no missing recipient stays 'gateway'
+  ["550 5.7.705 Access denied, tenant has exceeded threshold. DM6NAM12FT034.eop-nam12.prod.protection.outlook.com", "gateway"],
+  ["554 5.7.1 Message blocked by Mimecast: content policy", "gateway"],
+  // ...and a plain "access denied" with no 5.4.1 stays 'policy'
+  ["550 5.7.708 Access denied, traffic not accepted from this IP", "policy"],
 ];
 
 // ─── Worker ──────────────────────────────────────────────────────────────────
@@ -364,15 +418,19 @@ async function markCheckFailed(client, lead, why) {
   );
 }
 
+// One bounce reply -> the text the classifier reads (subject + body).
+export function ndrTextOf(r) {
+  const body = r.text_body?.trim() ? r.text_body : stripHtml(r.html_body);
+  return `${r.subject ?? ""}\n${body ?? ""}`.trim();
+}
+
 function extractNdrText(replies) {
   if (replies.length === 0) return null;
   // Most recent bounce reply carries the definitive NDR
   const sorted = [...replies].sort(
     (a, b) => new Date(b.date_received ?? 0) - new Date(a.date_received ?? 0)
   );
-  const r = sorted[0];
-  const body = r.text_body?.trim() ? r.text_body : stripHtml(r.html_body);
-  return `${r.subject ?? ""}\n${body ?? ""}`.trim();
+  return ndrTextOf(sorted[0]);
 }
 
 async function run({ dryRun }) {
