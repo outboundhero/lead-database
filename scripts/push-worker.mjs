@@ -647,8 +647,15 @@ async function reclaimStale() {
 }
 
 // Recompute counters/finish-state of every active batch from the item rollup
-// (self-heals batches whose final refresh was missed by a crash — cheap: the
-// active-batch set is always tiny).
+// (self-heals batches whose final refresh was missed by a crash). A cancelled
+// batch counts as active only while it is unfinished and for
+// CANCEL_RECOUNT_MIN after it is marked finished: the Exports page's cancel and
+// the Sharing undo mark it finished at once, its leftover items become
+// 'skipped' on the next pass, and an item stuck in 'pushing' is reclaimed after
+// STALE_MIN. After that it is left alone. Until 2026-12-09 every cancelled
+// batch was recounted on every pass, forever: 139 finished ones, 327,585 items
+// re-read each pass, 31 hours of database time since 2026-08-01.
+const CANCEL_RECOUNT_MIN = Math.max(120, 2 * STALE_MIN + 10);
 async function refreshActiveBatches() {
   // Cancelled batches: remaining queued items become 'skipped' (nothing claims
   // them anymore — the push claim only joins 'processing' batches).
@@ -674,10 +681,17 @@ async function refreshActiveBatches() {
                 count(*) filter (where status = 'skipped')                    as skipped,
                 count(*) filter (where status in ('pending','pushing'))       as unfinished
            from push_items
-          where batch_id in (select id from push_batches where status in ('gathering','processing','cancelled'))
+          where batch_id in (select id from push_batches
+                              where status in ('gathering','processing')
+                                 or (status = 'cancelled'
+                                     and (completed_at is null or completed_at > now() - ($1 || ' minutes')::interval)))
           group by batch_id
        ) s
-      where b.id = s.batch_id and b.status in ('gathering','processing','cancelled')`
+      where b.id = s.batch_id
+        and (b.status in ('gathering','processing')
+             or (b.status = 'cancelled'
+                 and (b.completed_at is null or b.completed_at > now() - ($1 || ' minutes')::interval)))`,
+    [CANCEL_RECOUNT_MIN]
   );
   // Cancelled batches finish once nothing is mid-flight.
   await pool.query(
