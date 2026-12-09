@@ -879,7 +879,9 @@ absent).
 - `trg_leads_apply_suppression` fires BEFORE INSERT OR UPDATE OF email, so
   *anything* that writes a lead is covered — import, sync, manual edit.
 - `fn_suppress_email(...)` / `fn_unsuppress_email(...)`, both SECURITY DEFINER,
-  `EXECUTE` granted to `service_role` only.
+  `EXECUTE` granted to `service_role` only (true only since migration 148: until
+  then `anon` and `authenticated` could run them too; see "Grants" under
+  Permissions).
 - Enforced in **both** gates, asymmetrically by design: browse/export has an
   `includeSuppressed: true` escape hatch; **client eligibility has none.**
 - UI: "Never contact" (Ban icon) beside Delete in the leads toolbar and in the
@@ -1381,6 +1383,83 @@ SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND NOT rowsecurity;
 
 ⚠ Enabling RLS is invisible to server code, so it will NOT show up in testing
 through the app — probe with the anon key to confirm enforcement is real.
+
+### Grants: the public key reaches nothing, signed-in sessions only what the pages use (migration 148, 2026-12-10)
+
+The anon key ships in the browser bundle and this repo is public, so anyone can
+call PostgREST as `anon`. Until 148 the default privileges of `postgres` in
+`public` granted every new table, sequence and function to `anon` and
+`authenticated`, and PostgreSQL grants `EXECUTE` on every new function to
+`PUBLIC`; the `REVOKE … FROM PUBLIC` lines in 088 and 091 left the explicit
+grants in place. Measured 2026-12-09: the anon key could run 57 of the 90 app
+functions (29 `SECURITY DEFINER`, including `fn_filter_leads_v2`,
+`fn_export_leads` and the suppression functions), read every row of 15 tables
+through `USING (true)` policies (`bison_leads`, `suppressed_emails`,
+`client_targeting`, `campaign_presets` …), and any signed-in user could change
+their own `user_profiles.role` through PostgREST.
+
+Since 148:
+
+| Role | What it can use in `public` |
+|---|---|
+| `anon` | nothing |
+| `authenticated` | 4 functions: `get_user_role()` (inside 13 RLS policies) and the filter-dropdown RPCs `distinct_values`, `filter_option_counts`, `search_column_values`. 12 tables, only what the pages do: `user_profiles` SELECT + UPDATE(`full_name`); `leads` SELECT, INSERT, DELETE; `lead_history` SELECT, INSERT; `api_tokens` SELECT, INSERT, UPDATE(`is_active`); `export_jobs` SELECT, UPDATE(`status`, `error_message`); SELECT on `api_logs`, `audit_logs`, `dashboard_snapshots`, `upload_batches`, `lead_categories`; and for the two SECURITY INVOKER triggers on `leads`, `suppressed_emails` SELECT(`email`) and `lead_job_titles` SELECT(`lead_id`), INSERT(`lead_id`, `title`), DELETE |
+| `service_role`, `postgres` | unchanged (server routes, workers, crons, ReplyRouter) |
+
+The 14 `USING (true)` read policies are gone; the `suppressed_emails` one is now
+`TO authenticated`, because the "Add lead" trigger reads it as the signed-in user.
+Role changes stay on `/api/admin/update-role` (service role).
+
+⚠ **New objects are closed by default.** 148 also changed the default
+privileges: a table, sequence or function that a migration creates as
+`postgres` is granted to `postgres` and `service_role` only, and new functions
+no longer get `EXECUTE` for `PUBLIC` (a global default, every schema). If a
+**browser** page (the supabase-js session client) needs a new table, column or
+RPC, the same migration must `GRANT` it to `authenticated` (and add a policy).
+Server routes and workers need nothing. A missing grant fails only in the
+browser (PostgREST "permission denied"), never in server-side tests.
+
+Trigger functions need no `EXECUTE` grant to fire (PostgreSQL checks it only at
+`CREATE TRIGGER`), but whatever a `SECURITY INVOKER` trigger function reads or
+writes still needs the writer's grants: that is why `suppressed_emails(email)`
+and `lead_job_titles` keep narrow grants.
+
+148 was applied in the SQL editor after a rolled-back rehearsal on production
+that ran the pages' own calls as a signed-in owner, as `anon` and as
+`service_role` (0 failures); its built-in end-state check refuses to commit any
+other state. The undo script (generated from the live grants) and the
+before/after checks are kept with the ops notes, outside this repo.
+
+Known and unchanged: "Add lead" with a Title fails (`lead_job_titles` has RLS
+with no policy, so the title trigger's insert is refused); the pg_trgm and
+pgstattuple functions in `public` belong to `supabase_admin` and stay runnable
+by `anon` (they expose no lead data).
+
+Check (expect `0 | 0 | 12 | 4`; CASE because SQL does not promise to test the
+`relkind` first):
+
+```sql
+SELECT
+  (SELECT count(*) FROM pg_class c
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND CASE WHEN c.relkind IN ('r', 'p', 'v', 'm', 'f')
+               THEN has_table_privilege('anon', c.oid, 'SELECT,INSERT,UPDATE,DELETE')
+                    OR has_any_column_privilege('anon', c.oid, 'SELECT,INSERT,UPDATE')
+               ELSE false END) AS anon_tables,
+  (SELECT count(*) FROM pg_class c
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege('anon', c.oid, 'USAGE,SELECT,UPDATE')
+               ELSE false END) AS anon_sequences,
+  (SELECT count(*) FROM pg_class c
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND CASE WHEN c.relkind IN ('r', 'p', 'v', 'm', 'f')
+               THEN has_table_privilege('authenticated', c.oid, 'SELECT,INSERT,UPDATE,DELETE')
+                    OR has_any_column_privilege('authenticated', c.oid, 'SELECT,INSERT,UPDATE')
+               ELSE false END) AS authenticated_tables,
+  (SELECT count(*) FROM pg_proc p
+    WHERE p.pronamespace = 'public'::regnamespace AND p.proowner = 'postgres'::regrole
+      AND has_function_privilege('authenticated', p.oid, 'EXECUTE')) AS authenticated_functions;
+```
 
 ---
 
