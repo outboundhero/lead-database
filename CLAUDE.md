@@ -2799,7 +2799,15 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
     every kept keyword as whole words (`companyKeywordHit`) on what each Preview person's
     company shows, before buying the person's email, and skips a match: not bought, not
     registered, counted in `progress.keyword_skipped` (the run's line says "N at a company
-    holding an excluded keyword, not bought"). `client_exclusions` checks every row a
+    holding an excluded keyword, not bought"). **Since 2026-12-11 it also checks the
+    database before buying:** everyone on a Preview page who could still be bought goes
+    through the People runs' own `lead_lookup` (first name, masked last name, company; a
+    Preview has no email or domain), 4 at a time, before the buy loop. Someone the database
+    holds, has bounced or must never contact is not bought and not registered (a later page
+    or run meets them again and checks again), counted in `progress.db_skipped` (the run's
+    line says "N already in our database, not bought"). A failed check throws before
+    anything is bought, so the run backs off. Export jobs are not covered: AI Ark charges a
+    job when it is posted, before anyone in it is seen. `client_exclusions` checks every row a
     keeping pull wrote (the AI Ark tab run's own table; a Companies table row of an AI Ark
     company pull, bought or copied free; not a People table, whose people were checked in
     their pull's table) against the kept union (`pullKeywordsOf`: the row's source, its

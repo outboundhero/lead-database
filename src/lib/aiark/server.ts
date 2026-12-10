@@ -158,6 +158,7 @@ export const RUN_FIELDS = `r.id, r.client_tag, r.mode, r.strategy, r.status, r.s
   (r.status = 'cancelled' AND r.finished_at IS NULL AND jsonb_typeof(r.progress->'job') = 'object') AS finishing,
   r.progress->>'lists_note' AS lists_note, (r.progress->>'excluded')::int AS excluded,
   (r.progress->>'keyword_skipped')::int AS keyword_skipped, (r.progress->>'size_skipped')::int AS size_skipped,
+  (r.progress->>'db_skipped')::int AS db_skipped,
   r.progress #>> '{job,state}' AS job_state,
   r.progress->'series' AS series, (r.progress #>> '{job,track_id}') IS NOT NULL AS export_taken,
   (r.progress #>> '{job,size}')::int AS job_size, up.full_name AS created_by_name`;

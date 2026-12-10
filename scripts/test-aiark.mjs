@@ -3918,6 +3918,83 @@ async function pipelineBought() {
   await pool.query(`DELETE FROM aiark_people WHERE person_id = $1`, [first.id]);
 }
 
+// ── F2. Someone the database already holds, before an email is bought ───────
+
+async function alreadyInDatabase() {
+  section("F2. One at a time: someone the database already holds is not bought (2026-12-11)");
+  const req = search();
+  const watch = (tx, into) => async (r) => {
+    if (r.method === "POST" && r.url.endsWith("/v2/people/export/single")) into.push(JSON.parse(r.body).id);
+    return tx(r);
+  };
+  // A first run, with no such leads, shows which people on the page get bought.
+  const tx1 = createDemoTransport();
+  const singles1 = [];
+  const run1 = await newRun({ size: 5, requests: [req] });
+  const s1 = await drive(run1.id, demoClient(watch(tx1, singles1)));
+  check("setup: a first run buys people from the page", s1 === "done" && singles1.length >= 3, JSON.stringify({ s1, bought: singles1.length }));
+  const ids = singles1.slice(0, 3);
+  // Their full names, from a stand-in of its own (the registry keeps no record for a
+  // tab run's purchase). Someone with no email keeps a masked last name: a full one
+  // that fits the mask is made up for them.
+  const probe = createAiArk({ token: DEMO_TOKEN, transport: createDemoTransport(), wait: fastWait });
+  const onPage = new Map((await probe.preview(req, { page: 0, size: 100 })).content.map((x) => [x.id, x]));
+  const full = new Map();
+  for (const id of ids) {
+    const got = await probe.exportSingle(id);
+    if (got.found) full.set(id, personInputs(got.person));
+    else {
+      const p = personInputs(onPage.get(id) ?? {});
+      const parts = String(p.last_name ?? "").split(/\*+/);
+      const end = /^\p{L}+$/u.test(parts.at(-1) ?? "") ? parts.at(-1) : "";
+      full.set(id, { ...p, last_name: `${parts[0] ?? ""}${end || "x"}` });
+    }
+  }
+  // Three of them become leads, with their full names and companies: one held, one
+  // bounced, one never contact. The registry forgets them, so only the database
+  // check can keep them from being bought again.
+  const kinds = [{ bounced: false, never: false }, { bounced: true, never: false }, { bounced: false, never: true }];
+  const emails = ids.map((_, i) => `held-before-buying-${i}@${TEST_DOMAIN}`);
+  for (const [i, id] of ids.entries()) {
+    const f = full.get(id);
+    await pool.query(
+      `INSERT INTO leads (email, first_name, last_name, company, is_bounced, is_suppressed) VALUES ($1, $2, $3, $4, $5, $6)`,
+      [emails[i], f?.first_name, f?.last_name, f?.company, kinds[i].bounced, kinds[i].never]
+    );
+  }
+  await pool.query(`DELETE FROM aiark_people WHERE person_id = ANY($1::text[])`, [ids]);
+
+  const tx2 = createDemoTransport();
+  const singles2 = [];
+  const run2 = await newRun({ size: 3, requests: [req] });
+  const s2 = await drive(run2.id, demoClient(watch(tx2, singles2)));
+  const a2 = await runRow(run2.id);
+  const reg2 = (await one(`SELECT count(*)::int AS n FROM aiark_people WHERE person_id = ANY($1::text[])`, [ids])).n;
+  check(
+    "held, bounced and never-contact people: no email bought, not registered, counted in db_skipped; the run still fills",
+    s2 === "done" && ids.every((id) => !singles2.includes(id)) && a2.progress.db_skipped === 3 && reg2 === 0 && a2.pulled === 3 &&
+      Number(a2.credits_used) === tx2.state.charged,
+    JSON.stringify({ s2, db_skipped: a2.progress.db_skipped, reg2, pulled: a2.pulled, credits: a2.credits_used, charged: tx2.state.charged,
+      boughtAnyway: singles2.filter((x) => ids.includes(x)).length })
+  );
+  const line = await one(`SELECT (progress->>'db_skipped')::int AS db_skipped FROM aiark_runs WHERE id = $1`, [run2.id]);
+  check("the tab's run line can read the count", line.db_skipped === 3);
+
+  // Control: the same people, with the leads gone, are bought again.
+  await pool.query(`DELETE FROM leads WHERE email = ANY($1::text[])`, [emails]);
+  const tx3 = createDemoTransport();
+  const singles3 = [];
+  const run3 = await newRun({ size: 3, requests: [req] });
+  const s3 = await drive(run3.id, demoClient(watch(tx3, singles3)));
+  const a3 = await runRow(run3.id);
+  check(
+    "control: with the leads gone, the same three are bought and nothing is skipped",
+    s3 === "done" && ids.every((id) => singles3.includes(id)) && !a3.progress.db_skipped && Number(a3.credits_used) === tx3.state.charged,
+    JSON.stringify({ s3, bought: ids.filter((id) => singles3.includes(id)).length, db_skipped: a3.progress.db_skipped })
+  );
+  await pool.query(`DELETE FROM aiark_people WHERE run_id = ANY($1::uuid[])`, [[run1.id, run2.id, run3.id]]);
+}
+
 function cleaningFilters(geo) {
   section("E. The standard filters for cleaning clients");
   const rules = { include_locations: [{ city: "Armonk", state: "NY", country: "US" }], exclude_terms: ["Bar", "JANITORIAL", "cafe"], commercial_cleaning: true };
@@ -4047,6 +4124,7 @@ try {
   await beforeThePipeline();
   await addToDatabase();
   await pipelineBought();
+  await alreadyInDatabase();
   cleaningFilters(geo);
 } catch (e) {
   failed++;

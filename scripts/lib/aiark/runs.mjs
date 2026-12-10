@@ -78,7 +78,7 @@ import { createDemoTransport, DEMO_TOKEN } from "./demo.mjs";
 import { planLists } from "./list-set.mjs";
 import { PERSON_SEARCH_KEYS, RUN_COLUMNS, RUN_INPUT_KEYS } from "./columns.mjs";
 import { keywordsOfRun, sizeBandsOfRun } from "./filters.mjs";
-import { companyKeywordHit } from "../enrich/client-checks.mjs";
+import { CLIENT_ACTIONS, companyKeywordHit } from "../enrich/client-checks.mjs";
 import { isTopupRunFilters } from "../overlap-topup.mjs";
 
 export const LEASE_MIN = 10;
@@ -1207,6 +1207,44 @@ function previewCompany(item) {
   return { company: f.company ?? "", industry: f.company_industry ?? "", description: f.company_description ?? "" };
 }
 
+/** Database checks run at once over a Preview page (each ~0.1 s, never cached). */
+const DB_CHECK_THREADS = 4;
+
+/** Runs fn over items, `threads` at a time. */
+async function mapLimit(items, threads, fn) {
+  let next = 0;
+  const lane = async () => {
+    while (next < items.length) {
+      const i = next++;
+      await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(threads, items.length) }, lane));
+}
+
+/**
+ * Whether the database already holds someone a Preview shows, before anything is
+ * bought for them: the People runs' own check (client-checks.mjs lead_lookup) by
+ * first name, masked last name and company. A Preview has no email and no
+ * domain, so it is the name-and-company match. Someone held, bounced or on the
+ * never-contact list is not bought (user decision 2026-12-11): about a third
+ * of a Preview page was found in an earlier sample. Returns null when nobody
+ * matches.
+ */
+async function heldInDatabase(pool, item) {
+  const f = personInputs(item);
+  const look = await CLIENT_ACTIONS.lead_lookup.run({
+    inputs: { email: "", verdict: "Not found", first_name: f.first_name ?? "", last_name: f.last_name ?? "", full_name: "", company: f.company ?? "", domain: "" },
+    db: pool,
+  });
+  if (look.status === "error") throw new Error(`The database check failed: ${look.note ?? "no details"}`);
+  const v = look.status === "done" ? look.value : null;
+  if (!v) return null;
+  if (v.never_contact) return "never_contact";
+  if (v.bounced) return "bounced";
+  return v.lead_id || v.in_bison ? "held" : null;
+}
+
 async function sliceSingle(ctx) {
   const { run } = ctx;
   if ((ctx.progress.chunk ?? 0) >= run.requests.length) return { done: endReason(ctx.progress) };
@@ -1255,6 +1293,21 @@ async function sliceSingle(ctx) {
   let keywordSkipped = 0;
   const sizeBands = sizeBandsOfRun(run);
   let sizeSkipped = 0;
+  // The database check, free, before the loop: everyone on the page who could
+  // still be bought (not this run's, not bought before, not a free copy, and
+  // past the size and keyword checks), DB_CHECK_THREADS at a time. A failed
+  // check throws before anything is bought; the run backs off and tries again.
+  const inDatabase = new Map();
+  await mapLimit(
+    res.content.filter((it) => it?.id && !mine.has(it.id) && !held.has(it.id) && !pipelineOnly.has(it.id) &&
+      !(sizeBands && sizeCheck(it, sizeBands)) && !(keywords.length && companyKeywordHit(previewCompany(it), keywords))),
+    DB_CHECK_THREADS,
+    async (it) => {
+      const why = await heldInDatabase(ctx.pool, it);
+      if (why) inDatabase.set(it.id, why);
+    }
+  );
+  let dbSkipped = 0;
   for (const item of res.content) {
     if (ctx.pulled >= run.size_requested) break;
     if (!item?.id || mine.has(item.id)) continue;
@@ -1290,6 +1343,12 @@ async function sliceSingle(ctx) {
       keywordSkipped++;
       continue;
     }
+    // Already in the database (held, bounced or never contact): not bought, not
+    // registered, so a later page or run meets them again and checks again.
+    if (inDatabase.has(item.id)) {
+      dbSkipped++;
+      continue;
+    }
     if (ctx.spent + 1 > ceiling) {
       braked = true;
       break;
@@ -1319,6 +1378,7 @@ async function sliceSingle(ctx) {
   const kw = {
     ...(keywordSkipped ? { keyword_skipped: Number(ctx.progress.keyword_skipped ?? 0) + keywordSkipped } : {}),
     ...(sizeSkipped ? { size_skipped: Number(ctx.progress.size_skipped ?? 0) + sizeSkipped } : {}),
+    ...(dbSkipped ? { db_skipped: Number(ctx.progress.db_skipped ?? 0) + dbSkipped } : {}),
   };
   if (braked) {
     ctx.progress = { ...ctx.progress, matches, ...kw };

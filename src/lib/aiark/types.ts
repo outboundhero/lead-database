@@ -117,6 +117,8 @@ export interface AiArkRun {
   keyword_skipped: number | null;
   /** One-at-a-time pulls with company size N/A: people passed over before buying (a known size outside the bands, or no company). */
   size_skipped: number | null;
+  /** One at a time: people the database already holds (held, bounced or never contact), not bought (progress.db_skipped). */
+  db_skipped: number | null;
   job_state: string | null;
   /**
    * A part of an export pull larger than PART_SIZE: which part (the first is

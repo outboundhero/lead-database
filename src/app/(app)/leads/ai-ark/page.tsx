@@ -1017,7 +1017,8 @@ function RunRow({ run, onCancel }: { run: AiArkRun; onCancel: () => void }) {
           ? ` · ${fmt(run.skipped_held)} bought before, ${run.strategy === "export" ? "bought again by the export" : "skipped"}`
           : ""}
         {run.keyword_skipped ? ` · ${fmt(run.keyword_skipped)} at a company holding an excluded keyword, not bought` : ""}
-        {run.size_skipped ? ` · ${fmt(run.size_skipped)} at a company outside the size ranges or with no company, not bought` : ""}{" "}
+        {run.size_skipped ? ` · ${fmt(run.size_skipped)} at a company outside the size ranges or with no company, not bought` : ""}
+        {run.db_skipped ? ` · ${fmt(run.db_skipped)} already in our database, not bought` : ""}{" "}
         · {cr(run.credits_used)} credits
         {run.match_count != null ? ` · ${fmt(run.match_count)} matched at the count` : ""}
         {waiting ? " · AI Ark is preparing the export" : ""}
