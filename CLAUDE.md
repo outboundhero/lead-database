@@ -1355,6 +1355,40 @@ could stream all 8.19M leads, contradicting the `viewer` row in the table above.
 When adding a route, copy an existing gated one; the audit above found 16 routes
 with role checks and 4 relying on middleware position alone.
 
+### ⚠ The middleware verifies nobody: every route checks the caller itself (2026-12-10)
+
+`updateSession` (src/lib/supabase/middleware.ts) calls `getSession()`, which in
+auth-js 2.99.1 only READS the session cookie: no signature check, no call to the
+auth server (`__loadSession` in GoTrueClient.js; Supabase's own docs say never
+to trust it in server code). So a hand-made cookie gets past the middleware
+with **no account**. The middleware is a redirect for the UI, nothing more.
+
+So every handler confirms the caller itself, BEFORE any work:
+`auth.getUser()` on the cookie-bound client (`@/lib/supabase/server`) with a
+401 when there is no user, or `requireRole(min)` from `src/lib/enrich/auth.ts`
+(getUser + the role from `user_profiles`, 401/403); machine routes excluded
+from the middleware use a Bearer key (`intakeKeyStatus` / `costingKeyStatus`:
+fail closed under 32 characters, sha256 + timingSafeEqual) or an `api_tokens`
+token (`validateApiToken`). A check in GET does not protect POST in the same
+file. Pages are covered by the `(app)` layout's `getUser()`, which sends a
+hand-made cookie back to /login.
+
+Found by a read-only sweep of all 137 route files / 175 handlers on
+2026-12-10 (no live request sent): `/api/leads/filter` had no check and served
+full lead rows (200 a call, any filter or offset) to such a cookie;
+`/api/dashboard/refresh` ran `fn_dashboard_stats` for anyone (about 15 parallel
+calls take all 15 web-pool connections); `/api/backups/trigger` read every lead
+into the web process (deleted, with its never-rendered `BackupSection`); GET
+`/api/filters/presets` ignored its own `getUser()` result (no rows leaked only
+because `user_id.eq.` fails the uuid cast). All four now check first: filter =
+getUser (like `/api/leads/count`), refresh = `requireRole("manager")` (like the
+Dashboard page), presets GET = 401. Left without a caller check on purpose:
+`/api/aiark/webhook` (answers 200, reads nothing) and the two 501 stubs under
+`/api/integrations/`. Making the middleware itself verify was rejected for now:
+`getUser()` there adds a Railway→Sydney round trip to every page and request,
+and `getClaims()` only verifies locally if the project uses asymmetric JWT
+signing keys (with the legacy HS256 secret it falls back to `getUser()`).
+
 ### RLS is on for every table (migration 097, 2026-09-09)
 
 All **37** public tables now have `ROW LEVEL SECURITY` enabled. Eight had it off:
@@ -5979,9 +6013,11 @@ ReplyRouter's lists, the fit gate and the cap itself. The team's spec
 - [ ] **Fix `infer-company-locations.mjs` C1 OFFSET-over-GROUP-BY pagination** (keyset
       instead), add a LIMIT to the cohort query, and stop setting `statement_timeout = 0`.
       Lower priority now: the Bison mirror resolved most of the no-location cohort.
-- [ ] **`/api/dashboard/refresh` has no auth of its own** and is behind the session
-      middleware, so the GitHub Action that curls it gets a 307 to `/login` and silently
-      no-ops (`curl --fail` treats a redirect as success). The dashboard is presumably
-      kept fresh by pg_cron instead — confirm, then either add token auth or delete the workflow.
-- [ ] **`/api/leads/filter` uses the service-role key with no in-route auth check** —
-      protected only by middleware position, unlike the other 32 routes. Harden it.
+- [ ] **The daily GitHub Action that curls `/api/dashboard/refresh` is a silent no-op.**
+      The route sits behind the session middleware, so the Action gets a 307 to `/login`
+      (`curl --fail` treats a redirect as success); since 2026-12-10 the route also checks
+      the caller itself (manager and above). Either add token auth plus a Railway cron,
+      or delete the workflow and keep the button.
+- [x] ~~`/api/leads/filter` uses the service-role key with no in-route auth check~~ —
+      **DONE 2026-12-10**: `getUser()` 401 first, as in `/api/leads/count` (see "The
+      middleware verifies nobody" under Permissions).
