@@ -783,6 +783,27 @@ async function partE() {
   const r1 = await work(rex, { env: { ...KEYS, FINDYMAIL_API_KEY: FINDER_KEYS.FINDYMAIL_API_KEY }, settings: SP });
   check("a vendor refusing the key: an error that is not tried again, naming the key but never its value",
     r1.cell("find_work_email_findymail")?.status === "error" && r1.cell("find_work_email_findymail").note === "Findymail refused FINDYMAIL_API_KEY (HTTP 401)" && r1.status === "error");
+  // Findymail answers 422 to a domain it can't search (an IP address, linktr.ee): 48 people stopped there by 11-24 (2026-12-10).
+  net.vendorFail.findymail = 422;
+  const quinn = await addNoEmail("Quinn", "Unusable");
+  net.vendors.prospeo.set("Quinn Unusable", `quinn@${dom("finder")}`);
+  const q1 = await work(quinn, { env: { ...KEYS, FINDYMAIL_API_KEY: FINDER_KEYS.FINDYMAIL_API_KEY, PROSPEO_API_KEY: FINDER_KEYS.PROSPEO_API_KEY }, settings: SP });
+  const qp46 = q1.cell("find_work_email_findymail");
+  check("Findymail refusing the input (HTTP 422): no email from Findymail, so Prospeo (P#47) runs next and its address is used, and the row is not failed",
+    qp46?.status === "empty" && /^Findymail could not use this input \(HTTP 422\)/.test(qp46.note ?? "") &&
+      q1.values.find_work_email_prospeo?.email === `quinn@${dom("finder")}` && q1.values.use_work_email === `quinn@${dom("finder")}` && q1.status !== "error",
+    JSON.stringify({ p46: `${qp46?.status}: ${qp46?.note ?? ""}`, prospeo: q1.values.find_work_email_prospeo, use: q1.values.use_work_email, status: q1.status }));
+  // Anymail Finder answers 400 bad_request to a name it can't use (a name written without a space): 10 people stopped there by 12-10.
+  net.vendorFail.anymail = { status: 400, body: { error: "bad_request", success: false, error_explained: 'The "full_name" should contain at least a first and last name.' } };
+  const hana = await addNoEmail("Hana", "Hangul");
+  net.vendors.anymail.set(`https://linkedin.${HOST}/in/hana-${RUN}`, { email: `hana@${dom("finder")}`, validation: "valid" });
+  net.vendors.enrichley.set(`hana@${dom("finder")}`, { valid: true, result: "ok" });
+  const h1 = await work(hana, { env: { ...KEYS, ANYMAIL_FINDER_API_KEY: FINDER_KEYS.ANYMAIL_FINDER_API_KEY, ENRICHLEY_API_KEY: FINDER_KEYS.ENRICHLEY_API_KEY }, settings: SP });
+  const hp48 = h1.cell("find_work_email_anymail_finder");
+  check("Anymail Finder refusing the name (HTTP 400 naming full_name): no email from it by name, so its LinkedIn search (P#53) runs next, Enrichley (P#54) checks that address and it is used, and the row is not failed",
+    hp48?.status === "empty" && /^Anymail Finder could not use this input \(HTTP 400\): The "full_name"/.test(hp48.note ?? "") &&
+      h1.values.use_work_email === `hana@${dom("finder")}` && h1.status !== "error",
+    JSON.stringify({ p48: `${hp48?.status}: ${hp48?.note ?? ""}`, p53: `${h1.cell("find_work_email_from_linkedin_url_anymail_finder")?.status}`, use: h1.values.use_work_email, status: h1.status }));
 
   section("E3. Enrichley on general and personal addresses (G#41, P#13)");
   const enCo = company("enrich", "Harborview Dental Enrichley");

@@ -88,8 +88,8 @@ function scrub(v, key) {
 }
 
 /** One call (a rate limit waited out and sent again), its answer scrubbed of the key, and the run record. */
-async function send({ url, method = "POST", headers, body, key, request }) {
-  const r = await paidHttpJson(url, { method, headers, body, timeoutMs: TIMEOUT_MS }, { isRateLimit: vendorRateLimited });
+async function send({ url, method = "POST", headers, body, key, request, timeoutMs = TIMEOUT_MS }) {
+  const r = await paidHttpJson(url, { method, headers, body, timeoutMs }, { isRateLimit: vendorRateLimited });
   const json = scrub(r.json, key);
   const error = r.ok ? null : scrub(r.error, key);
   const response = capped(answerWith(json, r.rate_limited ? { rate_limited: r.rate_limited } : {}));
@@ -130,7 +130,8 @@ async function dayCall(vendor, { db, settings }) {
 //   Find from LinkedIn: POST https://app.findymail.com/api/search/business-profile {"linkedin_url"}
 //   Auth: Authorization: Bearer <key>. 200 {"contact": {"name", "domain", "email"}}. One finder
 //   credit only when an email is found. 402 no credits, 423 subscription paused, 429 busy.
-//   UNCONFIRMED: the not-found body (read as: no contact.email, or 404).
+//   Seen live (14 days to 12-10): not found is HTTP 200 with no contact.email (31,364 times);
+//   422 "The domain field is required." is an input it can't use (read below as no email).
 
 const FINDYMAIL = "https://app.findymail.com/api/search";
 
@@ -147,6 +148,14 @@ async function findymail(path, payload, ctx, request) {
   });
   if (r.status === 404) return { status: "empty", note: "Findymail found no email", run: r.run };
   if (r.status === 423) return { status: "error", note: "Findymail: the subscription is paused (HTTP 423)", retryable: false, run: r.run };
+  // 422 is Findymail refusing the input itself: a company domain it can't search (an IP address,
+  // "linktr.ee", seen 2026-11-24), not an outage or a key problem. As an error it stopped the person's
+  // waterfall, so the later finders never ran (48 people stuck by 11-24); as "no email from Findymail"
+  // the next finder runs. The vendor's reason stays in the note. Our request shape is fixed, so a 422
+  // here is about the values sent; 401/402/403/429/5xx keep their own meanings in failure().
+  if (r.status === 422) {
+    return { status: "empty", note: `Findymail could not use this input (HTTP 422)${r.error ? `: ${String(r.error).slice(0, 160)}` : ""}`, run: r.run };
+  }
   if (!r.ok) return failure("Findymail", "FINDYMAIL_API_KEY", r);
   const contact = r.json?.contact ?? r.json?.payload?.contact ?? null;
   const email = address(contact?.email);
@@ -250,6 +259,27 @@ export async function prospeoByLinkedin(ctx) {
 
 export const ANYMAIL_HOST = "api.anymailfinder.com";
 
+// Anymail Finder alone waits 120 s for an answer (2026-12-10). Its slow answers reach the 60 s the others
+// get: in the 14 days to 12-10 its 99th percentile was 51.6 s, 301 answers came at 55-60.65 s and 973 sends
+// were dropped at 60 s. Each dropped send is sent again by the row (another of the day's calls, and a
+// dropped search may still be billed), and two in a row park the person (the lost-send guard): half of
+// the Maps path's parked people on 12-10.
+export const ANYMAIL_TIMEOUT_MS = 120_000;
+
+// A 400 "bad_request" that names one of the inputs we send is Anymail Finder refusing that value, not a
+// problem with the key or the service (2026-12-10, from our run records): 'The "full_name" should contain
+// at least a first and last name.' (names written without a space, such as Korean names in Hangul) and
+// 'Please enter a valid "linkedin_url".' (links with a space, U+200E or "~"). As an error it parked the
+// person; as "no email from Anymail Finder" the next step runs. Any other 400 stays an error.
+const ANYMAIL_INPUT = /\b(full_name|first_name|last_name|domain|company_name|linkedin_url)\b/i;
+
+/** Anymail Finder's reason when it refused one of our inputs (HTTP 400 bad_request naming it), else null. */
+function anymailInputRefused(r) {
+  if (r.status !== 400 || text(r.json?.error).toLowerCase() !== "bad_request") return null;
+  const why = text(r.json?.error_explained);
+  return ANYMAIL_INPUT.test(why) ? why.slice(0, 160) : null;
+}
+
 /** P#48 and P#53. Value: Anymail Finder's answer as sent. */
 export async function anymailFinder(ctx) {
   const { inputs, config, env } = ctx;
@@ -277,8 +307,10 @@ export async function anymailFinder(ctx) {
   if (sent && Object.hasOwn(sent, "linkedin_url") && !linkedinLink(sent.linkedin_url)) return { status: "empty", note: "No LinkedIn URL" };
   const wait = await dayCall("anymail_finder", ctx);
   if (wait) return wait;
-  const r = await send({ url: u.href, method, headers, body: method === "GET" ? undefined : body, key, request });
+  const r = await send({ url: u.href, method, headers, body: method === "GET" ? undefined : body, key, request, timeoutMs: ANYMAIL_TIMEOUT_MS });
   if (r.status === 404) return { status: "empty", note: "Anymail Finder found no email", run: r.run };
+  const refused = anymailInputRefused(r);
+  if (refused) return { status: "empty", note: `Anymail Finder could not use this input (HTTP 400): ${refused}`, run: r.run };
   if (!r.ok) return failure("Anymail Finder", "ANYMAIL_FINDER_API_KEY", r);
   const email = address(r.json?.results?.email);
   const validation = text(r.json?.results?.validation);

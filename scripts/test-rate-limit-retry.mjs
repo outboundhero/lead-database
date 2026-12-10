@@ -28,7 +28,7 @@ import { readFileSync } from "node:fs";
 import { checker } from "./fixtures/test-support.mjs";
 import { askedWaitMs, durationMs, paidHttpJson, RATE_LIMIT_RETRY, rateLimitWaits, setRateLimitDeps } from "./lib/enrich/http.mjs";
 import { ACTIONS, openAiRateLimited, openAiRateLimits, resetOpenAiRateLimits } from "./lib/enrich/actions.mjs";
-import { anymailFinder, enrichleyVerify, findymailByName, prospeoByName, vendorRateLimited } from "./lib/enrich/email-vendors.mjs";
+import { ANYMAIL_TIMEOUT_MS, anymailFinder, enrichleyVerify, findymailByName, prospeoByName, vendorRateLimited } from "./lib/enrich/email-vendors.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
 import { settingsFrom } from "./lib/enrich/settings.mjs";
 
@@ -39,7 +39,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // ── Stand-ins ───────────────────────────────────────────────────────────────
 
-/** What each host answers next, in order: { status, body, headers }, or 0 for no answer at all. */
+/** What each host answers next, in order: { status, body, headers }, 0 for no answer at all, or "timeout" for a send dropped at its timeout. */
 const answers = new Map();
 /** Every request sent: { host, path, body }. */
 let sent = [];
@@ -51,6 +51,7 @@ globalThis.fetch = async (input, init = {}) => {
   const next = answers.get(u.hostname)?.shift();
   if (next === undefined) throw Object.assign(new TypeError("fetch failed: nothing planned for this host"), { cause: { code: "ECONNREFUSED" } });
   if (next === 0) throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+  if (next === "timeout") throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
   return new Response(JSON.stringify(next.body ?? {}), { status: next.status, headers: { "content-type": "application/json", ...(next.headers ?? {}) } });
 };
 
@@ -345,6 +346,21 @@ check("Findymail out of credits (402): one send, not retried", sentTo(FINDYMAIL)
 
 fresh();
 db = fakeDb();
+plan(FINDYMAIL, { status: 422, body: { message: "The domain field must be a valid domain." } }, { status: 200, body: {} });
+const f422 = await findymailByName(ctx(db, { full_name: "Pat Example", company_domain: "192.0.2.10" }));
+check("Findymail refusing the input (422, an IP address as the domain): no email from Findymail, not an error, so the next finder runs; one send, no retry",
+  f422.status === "empty" && /^Findymail could not use this input \(HTTP 422\)/.test(f422.note ?? "") && f422.retryable === undefined && sentTo(FINDYMAIL).length === 1 && slept.length === 0 &&
+    f422.run?.http_status === 422 && same(db.vendorCalls, ["findymail_calls"]),
+  JSON.stringify({ status: f422.status, note: f422.note, sent: sentTo(FINDYMAIL).length }));
+
+fresh();
+db = fakeDb();
+plan(FINDYMAIL, { status: 400, body: { message: "Bad request" } }, { status: 200, body: {} });
+const f400 = await findymailByName(ctx(db, person));
+check("... any other 4xx (400) is still an error, as before", f400.status === "error" && f400.retryable === false && /refused the request \(HTTP 400\)/.test(f400.note ?? ""), JSON.stringify({ note: f400.note }));
+
+fresh();
+db = fakeDb();
 plan(PROSPEO, { status: 429, body: { error: true, error_code: "INSUFFICIENT_CREDITS" } }, { status: 200, body: {} });
 const p1 = await prospeoByName(ctx(db, person));
 check("Prospeo's INSUFFICIENT_CREDITS on a 429 is never sent again: one send, no wait, out of credits",
@@ -376,6 +392,51 @@ db = fakeDb();
 plan(ANYMAIL, { status: 429, body: { error: "rate_limited" }, headers: { "x-ratelimit-reset": "5" } }, { status: 200, body: { success: true, results: { email: "pat@example-dental.example", validation: "valid" } } });
 const am = await anymailFinder(ctx(db, { url: `https://${ANYMAIL}/v5.1/find-email/person`, method: "POST", body: { full_name: "Pat Example", domain: "example-dental.example" } }));
 check("Anymail Finder: the x-ratelimit-reset wait, then found", am.status === "done" && sentTo(ANYMAIL).length === 2 && same(slept, [5000]) && same(db.vendorCalls, ["anymail_finder_calls"]));
+
+// Anymail Finder's refusals of an input, in the shape our run records hold (2026-12-10): no email from it, so the next step runs.
+const AM_PERSON = { url: `https://${ANYMAIL}/v5.1/find-email/person`, method: "POST", body: { full_name: "Hana", domain: "example-dental.example" } };
+fresh();
+db = fakeDb();
+plan(ANYMAIL, { status: 400, body: { error: "bad_request", input: { full_name: "Hana", not_found_error: false }, success: false, error_explained: 'The "full_name" should contain at least a first and last name.' } });
+const amName = await anymailFinder(ctx(db, AM_PERSON));
+check("Anymail Finder refusing a name (400 bad_request naming full_name): no email from Anymail Finder, not an error, so the next step runs; one send, no retry",
+  amName.status === "empty" && /^Anymail Finder could not use this input \(HTTP 400\): The "full_name" should contain/.test(amName.note ?? "") && amName.retryable === undefined &&
+    sentTo(ANYMAIL).length === 1 && slept.length === 0 && amName.run?.http_status === 400 && same(db.vendorCalls, ["anymail_finder_calls"]),
+  JSON.stringify({ status: amName.status, note: amName.note, sent: sentTo(ANYMAIL).length }));
+
+fresh();
+db = fakeDb();
+plan(ANYMAIL, { status: 400, body: { error: "bad_request", input: { linkedin_url: "https://www.linkedin.com/in/pat~example" }, success: false, error_explained: 'Please enter a valid "linkedin_url".' } });
+const amLink = await anymailFinder(ctx(db, { url: `https://${ANYMAIL}/v5.1/find-email/linkedin-url`, method: "POST", body: { linkedin_url: "https://www.linkedin.com/in/pat~example" } }));
+check("... a LinkedIn link it refuses (400 naming linkedin_url): no email from Anymail Finder",
+  amLink.status === "empty" && /could not use this input \(HTTP 400\): Please enter a valid "linkedin_url"/.test(amLink.note ?? "") && sentTo(ANYMAIL).length === 1,
+  JSON.stringify({ status: amLink.status, note: amLink.note }));
+
+fresh();
+db = fakeDb();
+plan(ANYMAIL, { status: 400, body: { error: "bad_request", success: false, error_explained: "Something else is wrong with this request." } });
+const amOther = await anymailFinder(ctx(db, AM_PERSON));
+check("... any other 400 is still an error, not tried again, as before",
+  amOther.status === "error" && amOther.retryable === false && /^Anymail Finder refused the request \(HTTP 400\)/.test(amOther.note ?? ""), JSON.stringify({ note: amOther.note }));
+
+fresh();
+db = fakeDb();
+plan(ANYMAIL, { status: 401, body: { error: "unauthorized", error_explained: 'The "full_name" field (made up) and the key are wrong.' } });
+const am401 = await anymailFinder(ctx(db, AM_PERSON));
+check("... and a refused key (401) is the key's error, even when its text names an input",
+  am401.status === "error" && am401.retryable === false && am401.note === "Anymail Finder refused ANYMAIL_FINDER_API_KEY (HTTP 401)", JSON.stringify({ note: am401.note }));
+
+// Anymail Finder's slow answers reached the 60 s the others get (973 sends dropped in 14 days to 12-10): it alone waits 120 s.
+fresh();
+db = fakeDb();
+plan(ANYMAIL, "timeout");
+const amSlow = await anymailFinder(ctx(db, AM_PERSON));
+plan(FINDYMAIL, "timeout");
+const fSlow = await findymailByName(ctx(db, person));
+check("Anymail Finder waits 120 s for an answer and Findymail still 60 s; a dropped send is tried again by the row, as before",
+  ANYMAIL_TIMEOUT_MS === 120_000 && amSlow.status === "error" && amSlow.retryable === true && /no answer \(timed out after 120s\)/.test(amSlow.note ?? "") &&
+    fSlow.status === "error" && fSlow.retryable === true && /no answer \(timed out after 60s\)/.test(fSlow.note ?? "") && slept.length === 0,
+  JSON.stringify({ anymail: amSlow.note, findymail: fSlow.note }));
 
 check("the vendors' rule: a plain 429 is a rate limit; credits, quota, billing or payment words never",
   vendorRateLimited({ status: 429, json: { message: "Too many requests" }, error: "HTTP 429: ..." }) && vendorRateLimited({ status: 429, json: null, error: null }) &&

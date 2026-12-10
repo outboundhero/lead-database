@@ -3497,9 +3497,17 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
   empty, and never make a row wait. Adapters: `email-vendors.mjs` (Findymail, Prospeo's
   Enrich Person and Enrichley from the vendors' public docs, cited there; Anymail
   Finder sends the original's own request, its Authorization header the key's whole
-  value). ⚠ None has run live: Findymail's not-found answer and Prospeo's email
-  statuses are not documented, and the first supervised run reads them. Finder emails
-  reach Use Work Email with no Reoon check, as in the original.
+  value). All four have run live since 11-23 (about 165k finder calls in the 14 days to
+  12-10). Finder emails reach Use Work Email with no Reoon check, as in the original.
+  **A refused input is "no email from this finder", not an error (2026-12-10).** Findymail's
+  422 (a domain it can't search: an IP, linktr.ee, an unknown TLD) and Anymail Finder's
+  400 `bad_request` naming one of our inputs (`full_name` written without a space,
+  `linkedin_url` with a space, U+200E or `~`) used to fail the step, and every later
+  finder then failed too, so the row parked and never came back (70 People rows by
+  12-10). Now the step is empty with the vendor's reason in its note and the next finder
+  runs. 401/402/403/423/429/5xx and any other 400 keep their meanings. Anymail Finder
+  alone waits 120 s for an answer (the others 60 s): its slow tail reached 60 s, and two
+  dropped sends in a row park the row (the lost-send guard).
 - **Spend caps** (`enrich_spend_daily`, `spend.mjs`, the database's UTC day): the
   pipeline's Reoon share (`spend_caps.reoon_checks_per_day`, 1,500), counted in one
   statement before each check, and the OpenAI dollars per loop

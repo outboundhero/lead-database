@@ -115,7 +115,7 @@ export function installNet() {
     balance: { daily: 400, instant: 0 },
     dead: new Set(), // website hosts that don't answer
     vendors: { findymail: new Map(), prospeo: new Map(), anymail: new Map(), enrichley: new Map() },
-    vendorFail: {}, // vendor -> status to answer once
+    vendorFail: {}, // vendor -> status (or { status, body }) to answer once
     requests: [], // { vendor, path, auth, body }: what the finders and Enrichley were sent
     // The pages the email searches open (page-read.mjs, a fetch with redirect "manual"), by "<origin><path>": an
     // HTML string, or { status, body, headers }. Any other page of a .example site is "<html></html>".
@@ -179,7 +179,7 @@ export function installNet() {
       const failOnce = net.vendorFail[vendor];
       if (failOnce) {
         delete net.vendorFail[vendor];
-        return json(failOnce, { error: "made-up refusal" });
+        return typeof failOnce === "object" ? json(failOnce.status, failOnce.body ?? { error: "made-up refusal" }) : json(failOnce, { error: "made-up refusal" });
       }
       const plans = net.vendors[vendor];
       if (vendor === "findymail") {
