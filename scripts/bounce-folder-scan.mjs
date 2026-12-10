@@ -15,6 +15,9 @@
 // Usage:
 //   node --env-file=.env.local scripts/bounce-folder-scan.mjs --out <dir>
 //     [--days 92 | --since YYYY-MM-DD]   how far back (default 92 days)
+//     [--below-scan <dir>]               instead: everything OLDER than an earlier
+//                                        scan in <dir> — ids below its cutoff id,
+//                                        down to the first bounce (no overlap)
 //     [--installs a.com,b.com]           default: every install in EMAILBISON_KEYS
 //     [--shards 24]                      id slices per install (work queue)
 //     [--walkers 3]                      slices walked at once per install
@@ -96,13 +99,42 @@ const INSTALLS = wanted ? wanted.split(",").map(norm).filter(Boolean) : Object.k
 for (const d of INSTALLS) if (!KEYS[d]) die(`no key for install ${d}`);
 if (INSTALLS.length === 0) die("no installs (EMAILBISON_KEYS is empty)");
 
-// ─── Cutoff ─────────────────────────────────────────────────────────────────
+// ─── Range ──────────────────────────────────────────────────────────────────
+// Default: bounces from a cutoff date (--days / --since) up to the newest one.
+// --below-scan <dir>: everything OLDER than an earlier run of this script, down
+// to the very first bounce. That run read every id >= its cutoff id (`lo` in
+// its state.json, inclusive: see walk()); this one reads every id below it, so
+// the two cover the folder once, with no overlap and no gap.
+const BELOW_SCAN = opt("below-scan", null);
 const sinceArg = opt("since", null);
-const SINCE_MS = sinceArg
-  ? Date.parse(`${sinceArg}T00:00:00Z`)
-  : Date.now() - intOpt("days", 92, 1, 3650) * 86_400_000;
-if (!Number.isFinite(SINCE_MS)) die("--since must be YYYY-MM-DD");
-const SINCE_ISO = new Date(SINCE_MS).toISOString();
+let BELOW = null; // install -> exclusive upper reply id
+if (BELOW_SCAN) {
+  if (sinceArg || opt("days", null) !== null) die("--below-scan reads back to the first bounce: leave out --since / --days");
+  const prevFile = path.join(BELOW_SCAN, "state.json");
+  if (!fs.existsSync(prevFile)) die(`--below-scan: ${prevFile} does not exist`);
+  const prev = JSON.parse(fs.readFileSync(prevFile, "utf8"));
+  if (prev.mode === "below") die(`--below-scan: ${prevFile} is itself a --below-scan run (it already reached the first bounce)`);
+  BELOW = {};
+  for (const d of INSTALLS) {
+    const p = prev.installs?.[d];
+    if (!p) die(`--below-scan: ${d} is not in ${prevFile}`);
+    if (p.empty) {
+      BELOW[d] = 0; // that run found no bounces at all, so there is nothing older
+      continue;
+    }
+    // Without a working crafted cursor that run walked ONE slice from the top
+    // with no lower bound, so it has no boundary to continue below.
+    if (p.craftedOk !== true || !Number.isInteger(p.lo) || p.lo < 0) die(`--below-scan: ${d} has no usable cutoff id in ${prevFile}`);
+    BELOW[d] = p.lo; // 0 = that run already reached the first bounce
+  }
+}
+let SINCE_MS = BELOW
+  ? null
+  : sinceArg
+    ? Date.parse(`${sinceArg}T00:00:00Z`)
+    : Date.now() - intOpt("days", 92, 1, 3650) * 86_400_000;
+if (!BELOW && !Number.isFinite(SINCE_MS)) die("--since must be YYYY-MM-DD");
+let SINCE_ISO = BELOW ? null : new Date(SINCE_MS).toISOString();
 
 // ─── HTTP ───────────────────────────────────────────────────────────────────
 const mkCursor = (id) => Buffer.from(JSON.stringify({ id, _pointsToNextItems: true })).toString("base64");
@@ -171,10 +203,32 @@ let state;
 if (RESUME) {
   if (!fs.existsSync(STATE_FILE)) die(`--resume but ${STATE_FILE} does not exist`);
   state = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-  if (state.since !== SINCE_ISO && sinceArg) die(`state.json is for since=${state.since}, not ${SINCE_ISO}`);
+  const mode = state.mode ?? "since"; // runs from before --below-scan carry no mode
+  if (mode !== (BELOW ? "below" : "since")) {
+    die(mode === "below" ? "state.json is a --below-scan run: pass the same --below-scan" : "state.json is a --since run: leave out --below-scan");
+  }
+  if (BELOW) {
+    for (const d of INSTALLS) {
+      const had = state.installs[d]?.below;
+      if (had !== undefined && had !== BELOW[d]) die(`state.json reads ${d} below id ${had}, not ${BELOW[d]}`);
+    }
+  } else if (sinceArg) {
+    if (state.since !== SINCE_ISO) die(`state.json is for since=${state.since}, not ${SINCE_ISO}`);
+  } else {
+    // No --since given: keep the run's own cutoff (an install not planned yet
+    // would otherwise be planned against "92 days before now").
+    SINCE_ISO = state.since;
+    SINCE_MS = Date.parse(SINCE_ISO);
+  }
 } else {
   if (fs.existsSync(STATE_FILE)) die(`${STATE_FILE} exists — pass --resume or use an empty folder`);
-  state = { since: SINCE_ISO, startedAt: new Date().toISOString(), installs: {} };
+  state = {
+    mode: BELOW ? "below" : "since",
+    since: SINCE_ISO,
+    belowScan: BELOW_SCAN ? path.resolve(BELOW_SCAN) : null,
+    startedAt: new Date().toISOString(),
+    installs: {},
+  };
 }
 const saveState = () => {
   const tmp = `${STATE_FILE}.tmp`;
@@ -185,17 +239,27 @@ const saveState = () => {
 // ─── Plan one install: top id, approximate cutoff id, shard ranges ──────────
 // Binary search on reply id for the cutoff date: the newest bounce below a
 // crafted cursor tells how old the folder is there. ~20 probes an install.
+// With --below-scan there is no date: the top is the newest bounce below the
+// earlier run's cutoff id, and the bottom is the first bounce (lo = 0).
+const fatalError = (msg) => Object.assign(new Error(msg), { fatal: true });
 async function plan(dom, st) {
-  const first = await page(dom, null, st);
-  if (first.rows.length === 0) return { topId: 0, lo: 0, shards: [], empty: true };
+  const below = BELOW ? BELOW[dom] : undefined;
+  const tag = BELOW ? { below } : {};
+  if (below === 0) return { topId: 0, lo: 0, shards: [], empty: true, ...tag };
+  const first = await page(dom, BELOW ? mkCursor(below) : null, st);
+  if (first.rows.length === 0) return { topId: 0, lo: 0, shards: [], empty: true, ...tag };
   const topId = first.rows[0].id;
+  // A cursor returns ids strictly below its own; anything else would re-read
+  // the earlier run's rows.
+  if (BELOW && topId >= below) throw fatalError(`a cursor at id ${below} returned id ${topId}, so the boundary would overlap the earlier scan`);
   // A crafted cursor must reproduce the uncrafted first page, or sharding is unsafe.
   await sleep(PACE);
   const crafted = await page(dom, mkCursor(topId + 1), st);
   const craftedOk = crafted.rows[0]?.id === topId;
+  if (BELOW && !craftedOk) throw fatalError("crafted cursors do not reproduce Bison's pages, so a walk cannot start below the earlier scan");
   let lo = 0;
   let hi = topId + 1;
-  if (craftedOk) {
+  if (craftedOk && !BELOW) {
     while (hi - lo > 2000) {
       const mid = Math.floor((lo + hi) / 2);
       await sleep(PACE);
@@ -213,7 +277,7 @@ async function plan(dom, st) {
     if (top < bottom) break;
     shards.push({ k, top, bottom, cursor: mkCursor(top + 1), rows: 0, pages: 0, done: false, lastDate: null, error: null });
   }
-  return { topId, lo, craftedOk, shards };
+  return { topId, lo, craftedOk, shards, ...tag };
 }
 
 // ─── Walk one shard ─────────────────────────────────────────────────────────
@@ -227,6 +291,12 @@ async function walk(dom, sh, st) {
     const lines = [];
     let crossed = false;
     for (const r of rows) {
+      // Never expected (the slice starts at a cursor of top + 1 and walks down);
+      // such a row belongs to the slice above, which reads it.
+      if (r.id > sh.top) {
+        st.above++;
+        continue;
+      }
       if (r.id < sh.bottom) {
         crossed = true;
         break;
@@ -263,7 +333,7 @@ async function walk(dom, sh, st) {
 }
 
 // ─── Run ────────────────────────────────────────────────────────────────────
-const stats = Object.fromEntries(INSTALLS.map((d) => [d, { pages: 0, rows: 0, r429: 0, retries: 0, errors: 0, ms: 0 }]));
+const stats = Object.fromEntries(INSTALLS.map((d) => [d, { pages: 0, rows: 0, r429: 0, retries: 0, errors: 0, ms: 0, above: 0 }]));
 let stopping = false;
 process.on("SIGINT", () => {
   if (stopping) process.exit(130);
@@ -287,7 +357,10 @@ const timer = setInterval(() => {
   console.log(`[${mins} min] ${parts.join(" | ")}`);
 }, 60_000);
 
-console.log(`bounce-folder-scan: since ${SINCE_ISO}, installs ${INSTALLS.join(", ")}, ${SHARDS} slices x ${WALKERS} walkers, pace ${PACE} ms${MAX_PAGES < Infinity ? `, max ${MAX_PAGES} pages a slice` : ""}${RESUME ? " (resume)" : ""}`);
+const rangeText = BELOW
+  ? `older than ${BELOW_SCAN}, installs ${INSTALLS.map((d) => `${d} (ids < ${BELOW[d]})`).join(", ")}`
+  : `since ${SINCE_ISO}, installs ${INSTALLS.join(", ")}`;
+console.log(`bounce-folder-scan: ${rangeText}, ${SHARDS} slices x ${WALKERS} walkers, pace ${PACE} ms${MAX_PAGES < Infinity ? `, max ${MAX_PAGES} pages a slice` : ""}${RESUME ? " (resume)" : ""}`);
 
 await Promise.all(
   INSTALLS.map(async (dom) => {
@@ -297,7 +370,9 @@ await Promise.all(
         state.installs[dom] = await plan(dom, st);
         saveState();
         const p = state.installs[dom];
-        console.log(`${dom}: top id ${p.topId}, cutoff id ~${p.lo}, crafted cursor ${p.craftedOk ? "ok" : "NOT ok — one slice"}, ${p.shards.length} slice(s)`);
+        if (p.empty) console.log(`${dom}: no bounces ${BELOW ? `below id ${p.below}` : "at all"}`);
+        else if (BELOW) console.log(`${dom}: ids below ${p.below}: top id ${p.topId}, down to the first bounce, ${p.shards.length} slice(s)`);
+        else console.log(`${dom}: top id ${p.topId}, cutoff id ~${p.lo}, crafted cursor ${p.craftedOk ? "ok" : "NOT ok — one slice"}, ${p.shards.length} slice(s)`);
       }
       // Work queue: each walker takes the next unfinished slice. A slice that
       // fails keeps its cursor (not done) for --resume; the walker moves on.
@@ -334,6 +409,6 @@ for (const d of INSTALLS) {
   const s = stats[d];
   const inst = state.installs[d];
   const left = inst?.shards?.filter((x) => !x.done).length ?? 0;
-  console.log(`${d}: ${s.rows} bounces, ${s.pages} pages, 429s ${s.r429}, retries ${s.retries}, errors ${s.errors}, slices not finished ${left}`);
+  console.log(`${d}: ${s.rows} bounces, ${s.pages} pages, 429s ${s.r429}, retries ${s.retries}, errors ${s.errors}, slices not finished ${left}${s.above ? `, rows above their slice skipped ${s.above}` : ""}`);
 }
 console.log(`files: ${OUT}`);
