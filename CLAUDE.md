@@ -694,6 +694,46 @@ poll while active) with per-batch progress + cancel
 (`POST /api/bison/push-batches/cancel`). The synchronous `/api/bison/push`
 remains for API consumers.
 
+### New or reused: every push item is marked (migration 152, 2026-12-11)
+
+So reply rates can be compared between leads new to the database and leads
+already in it, `trg_push_item_origin` (BEFORE INSERT on `push_items`, function
+`fn_push_item_origin`) sets three columns as the gather writes each row. That
+covers every kind of push (Leads > Export, the companies pipeline's automatic
+pushes, share and top-up pushes, refills, resets); the push worker has no part.
+
+- `origin`: `new` when the lead came from a pull (any `leads.source` but
+  `Email Bison`, in any case or spacing; an upload with no source counts as a
+  pull), entered the database in the last 30 days, and was never pushed
+  before; `reused` otherwise; NULL for rows written before 152, a lead id with
+  no lead, or a row the trigger could not mark (an EXCEPTION block writes the
+  row unmarked: a push is never refused over its mark).
+- `origin_source`: `leads.source` at push time.
+- `lead_created_at`: the lead's first `lead_history` 'created' entry (written
+  by `trg_lead_history_insert`). NOT `leads.created_at`: an upload's "Created
+  Date" column (`src/lib/uploads/constants.ts`) can set that to any date. A
+  lead with no 'created' entry predates that trigger and is reused.
+
+"Pushed before" = a row of another batch for the lead that is `sent`, or
+`pending`/`pushing` in a batch still `pending`/`scoring`/`gathering`/
+`processing`. A failed or skipped row, or one left in an errored or cancelled
+batch, never went out and does not count. Any client's batch counts (a lead
+shared to a second client is reused there). Nothing is backfilled: the
+comparison starts when 152 is applied.
+
+- ⚠ **No `SET search_path` on this function.** Together with the EXCEPTION
+  block it made a 5,000-row gather chunk 5x slower (local, side by side:
+  1.4–1.7 s against 0.24–0.33 s; no trigger 0.1 s). Every table is
+  schema-qualified instead. A local timing must plan with index scans
+  (`enable_seqscan = off` on its own connection, as the test does): on the
+  near-empty local tables the planner reads `push_items` whole for every row.
+- Production plans (generic, PG 17, read 2026-12-11): all three lookups are
+  index scans (`leads_pkey`, `idx_lead_history_lead_id`, `idx_push_items_lead`
+  + `push_batches_pkey`) on 27.6M `push_items` and 9.8M `lead_history` rows.
+- Test: `scripts/test-push-origin.mjs` (local, 44 checks: each source, the 30
+  days, each pushed-before status, values an insert brings, a failing read,
+  the 5,000-row timing, and the real worker pushing the same leads twice).
+
 ### Push throughput — what actually made it fast (2026-08-28)
 
 Sustained rate is **~450–700 leads/min**. Four fixes got it there, in order of
