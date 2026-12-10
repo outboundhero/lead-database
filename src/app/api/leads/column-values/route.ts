@@ -11,9 +11,8 @@ import { buildRpcFilters } from "@/lib/filters/build-rpc-filters";
 // the CURRENT filtered view, not the whole table, so the list only ever shows
 // values you could actually reach — the way a spreadsheet filter behaves.
 //
-// Session-authed (unlike /api/leads/filter, which is service-role with no
-// in-route auth — see the CLAUDE.md TODO). The RPC is reached with the service
-// key only after the caller is confirmed.
+// Session-authed, like /api/leads/filter and /api/leads/count. The RPC is
+// reached with the service key only after the caller is confirmed.
 
 // Mirrors the whitelist inside fn_lead_column_values (migration 088). Name and
 // email are deliberately absent: they are near-unique per row, so a value

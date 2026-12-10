@@ -9,12 +9,16 @@ export async function GET() {
     data: { user },
   } = await supabase.auth.getUser();
 
+  if (!user) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
   const admin = createAdminClient();
 
   const { data, error } = await admin
     .from("filter_presets")
     .select("*")
-    .or(`user_id.eq.${user?.id ?? ""},is_shared.eq.true`)
+    .or(`user_id.eq.${user.id},is_shared.eq.true`)
     .order("created_at", { ascending: false });
 
   if (error) {

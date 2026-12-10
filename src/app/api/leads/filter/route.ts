@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { createClient as createSessionClient } from "@/lib/supabase/server";
 import type { FilterState } from "@/types/filters";
 import { DEFAULT_FILTER_STATE } from "@/types/filters";
 import { buildRpcFilters } from "@/lib/filters/build-rpc-filters";
@@ -15,8 +16,17 @@ const supabaseAdmin = createClient(
  * Server-side lead filtering via Supabase RPC.
  * The fn_filter_leads_v2 function has SET statement_timeout = '120s'
  * built in, bypassing the default PostgREST gateway timeout.
+ *
+ * The caller is confirmed HERE, before anything else: the middleware only
+ * reads the session cookie (getSession), and a hand-made cookie passes it
+ * with no account. Until 2026-12-10 this route had no check of its own and
+ * served lead rows to such a cookie. Same check as /api/leads/count.
  */
 export async function POST(req: NextRequest) {
+  const session = await createSessionClient();
+  const { data: { user } } = await session.auth.getUser();
+  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
   try {
     const body = await req.json();
     const filters: FilterState = { ...DEFAULT_FILTER_STATE, ...body };
