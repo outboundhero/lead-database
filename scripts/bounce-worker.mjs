@@ -56,6 +56,12 @@ const SENDER_PATTERNS = [
   /banned sending ip/i,
   // Standalone RBL/blocklist service mentions = OUR ip is listed = sender-side
   /\b(spamhaus|spamcop|sorbs|barracudacentral|dnsbl)\b/i,
+  // Microsoft 365 blocked OUR organization's outbound mail (550 5.7.237,
+  // "your organization's outbound email has been blocked due to sending
+  // activity…"). The message never left our side, so it says nothing about
+  // the lead's address. Seen 2026-10-29/30 across 289 sending domains.
+  /organi[sz]ation['’]s outbound email has been blocked/i,
+  /\b550[ -]5\.7\.237\b/,
 ];
 
 // "This recipient does not exist" evidence that must beat a gateway NAME
@@ -347,6 +353,11 @@ const TEST_CORPUS = [
   ["554 5.7.1 Message blocked by Mimecast: content policy", "gateway"],
   // ...and a plain "access denied" with no 5.4.1 stays 'policy'
   ["550 5.7.708 Access denied, traffic not accepted from this IP", "policy"],
+  // Microsoft blocked our tenant's outbound mail: the lead was never reached
+  [
+    "Remote server returned '550 5.7.237 Your message couldn't be sent because your organization's outbound email has been blocked due to sending activity that doesn't comply with our terms of service.'",
+    "sender",
+  ],
 ];
 
 // ─── Worker ──────────────────────────────────────────────────────────────────
