@@ -852,19 +852,28 @@ otherwise the name is parsed ([esp-bucket.ts](src/lib/bison/esp-bucket.ts)):
 "Gmail + Others" to the naming convention cut unlabelled main campaigns from
 165/1,158 to 34, and those 34 are genuinely bespoke.
 
-**Matching** — [push-worker.mjs](scripts/push-worker.mjs) — the lead's side is
-`email_type === "personal" ? "b2c" : "b2b"`; its bucket is `espBucket(lead.esp)`:
+**Matching** — [push-worker.mjs](scripts/push-worker.mjs) via
+`campaignsForLead` in [push-side.mjs](scripts/lib/push-side.mjs). The lead's side
+is its ADDRESS domain (on `freemail_domains` → b2c, else b2b; never `email_type`);
+its bucket is `espBucket(lead.esp)`. A campaign's side is its stamp, else its
+install against the client's saved installs.
 
-```js
-targets = allCampaigns
-  .filter(c => !sided  || !c.side || c.side === side)
-  .filter(c => !routed || (c.bucket ?? "default") === bucket)
-```
+- **Two installs in the batch:** only the campaigns of the lead's side. A campaign
+  whose side can't be resolved refuses the lead: never both workspaces.
+- **One install** (2026-12-12): when the client has BOTH installs saved and every
+  campaign's side resolves, the same split applies. A lead of the other side gets
+  no target and is skipped with a reason starting `no B2B campaign on this batch`
+  (or B2C); it is not `sent`, so it stays not-yet-pushed. With one install saved, none, or a side that
+  doesn't resolve, every lead goes to the one install, as before. Why: five
+  clients' B2B mains were all archived in Bison (2026-12-07/08), the popup could
+  tick only the B2C set, and that push put business addresses into the B2C workspace. The export
+  popup warns before such a push ([side-coverage.ts](src/lib/bison/side-coverage.ts)).
+- **Then the bucket:** `!routed || (c.bucket ?? "default") === bucket`. No target
+  left → skipped with the reason, never "send it somewhere".
 
-⚠ **Both flags are per-BATCH, not per-campaign.** If *any* campaign in the batch
-carries a bucket, every bucket-less campaign in that batch is treated as
-`default`. If *any* carries a side, only side-less campaigns stay open to
-everyone. Targets are then de-duplicated by `instance_url|id` — a campaign listed
+⚠ **The bucket flag is per-BATCH, not per-campaign.** If *any* campaign in the
+batch carries a bucket, every bucket-less campaign in that batch is treated as
+`default`. Targets are then de-duplicated by `instance_url|id` — a campaign listed
 twice is attached twice and Bison rejects the second as "already in another
 sequence", turning a clean push into a partial failure.
 

@@ -36,12 +36,38 @@ export function sideOfCampaign(campaign, clientTag, instanceSide) {
 }
 
 /**
+ * The sides ('b2b' / 'b2c') the client has an install saved for, read from the
+ * worker's instanceSide map (`${tag}|${install}` -> side, from client_tags).
+ */
+export function savedSidesOf(clientTag, instanceSide) {
+  const sides = new Set();
+  if (!clientTag || !instanceSide) return sides;
+  const prefix = `${clientTag}|`;
+  for (const [key, side] of instanceSide) {
+    if (key.startsWith(prefix) && (side === "b2b" || side === "b2c")) sides.add(side);
+  }
+  return sides;
+}
+
+/**
  * The campaigns a lead may attach to.
  *
  * Returns { targets } or { refuse } — and it REFUSES rather than guessing when
  * the campaigns span two installs and any of them has no resolvable side.
  * Attaching to both workspaces is never an acceptable fallback: it puts the
  * same person in the client's B2B and B2C sequences at once.
+ *
+ * ONE-INSTALL BATCHES (2026-12-12). A batch whose campaigns are all on one
+ * install used to take EVERY lead, whatever its side. When a client's B2B
+ * campaigns were all archived in Bison (five clients on 2026-12-07/08), the
+ * export popup could only tick the B2C set, and a push from it sent the
+ * business addresses into the B2C workspace. Now, when the client
+ * has BOTH installs saved and every campaign's side is known, the batch keeps
+ * the split: a lead of the other side gets no target, so the worker skips it
+ * as "no B2B campaign on this batch" (or B2C) and it stays not-yet-pushed. The
+ * old rule still holds when the client has one install saved or none, or when
+ * a campaign's side cannot be resolved (nothing to split against). Never adds
+ * a target: the result is always a subset of the batch's own campaigns.
  */
 export function campaignsForLead({ campaigns, email, clientTag, freemailDomains, instanceSide }) {
   const all = campaigns ?? [];
@@ -55,10 +81,13 @@ export function campaignsForLead({ campaigns, email, clientTag, freemailDomains,
     };
   }
   const side = sideOfEmail(email, freemailDomains);
-  // A single-install batch has nothing to split, so an unstamped campaign stays
-  // open; a two-install batch was refused above.
-  const targets = instances.size <= 1
-    ? all
-    : all.filter((c) => sideOfCampaign(c, clientTag, instanceSide) === side);
-  return { targets, side };
+  const bySide = () => all.filter((c) => sideOfCampaign(c, clientTag, instanceSide) === side);
+  if (instances.size > 1) return { targets: bySide(), side };
+  // One install: split only against a client with both installs saved, and
+  // only when every campaign here has a known side.
+  const saved = savedSidesOf(clientTag, instanceSide);
+  if (unresolved.length === 0 && saved.has("b2b") && saved.has("b2c")) {
+    return { targets: bySide(), side };
+  }
+  return { targets: all, side };
 }

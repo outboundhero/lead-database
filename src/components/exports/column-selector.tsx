@@ -12,6 +12,7 @@ import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { isNurtureCampaign } from "@/lib/bison/campaigns";
 import { autoPickCampaigns, isClientCampaign, type ClientInstalls } from "@/lib/bison/campaign-autopick";
+import { sideCoverage } from "@/lib/bison/side-coverage";
 import {
   byNewestCampaign, campaignLeadCount, campaignStatus, campaignStatusLabel,
   formatCampaignDate, isArchivedCampaign,
@@ -435,6 +436,17 @@ export function ColumnSelector({
       .map((c) => ({ id: c.id, name: c.name, instance_url: c.instance_url })),
     [campaigns, selectedCampaignKeys]
   );
+  // Will this push reach both of the client's installs? The worker skips the
+  // leads of a side with no ticked campaign (scripts/lib/push-side.mjs), so say
+  // so here (src/lib/bison/side-coverage.ts). Only on the client's own full
+  // list: a free-text search or another client's scope shows part of it, and
+  // an incomplete read could hide a live campaign.
+  const sideWarnings = useMemo(() => {
+    if (destination !== "bison" || !detectedTag || !clientInstalls || campaignsLoading || campaignsError) return [];
+    if (campaignsPartial.length > 0 || tagScope !== detectedTag || campaignSearch.trim().length >= 2) return [];
+    const ticked = campaigns.filter((c) => selectedCampaignKeys.has(campaignKey(c)));
+    return sideCoverage(campaigns, detectedTag, clientInstalls.get(detectedTag), ticked).warnings;
+  }, [destination, detectedTag, clientInstalls, campaignsLoading, campaignsError, campaignsPartial, tagScope, campaignSearch, campaigns, selectedCampaignKeys]);
   // The choice counts only for the client it was made for, and only on a push.
   const questionFor = destination === "bison" && detectedTag !== null && questionChoice.tag === detectedTag;
   const questionSend = questionFor && questionChoice.send && questionChoice.variableId !== null;
@@ -683,6 +695,11 @@ export function ColumnSelector({
                     {autoPickNote.text}
                   </p>
                 )}
+                {sideWarnings.length > 0 && (
+                  <div className="rounded-md bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700">
+                    {sideWarnings.map((w) => <p key={w}>{w}</p>)}
+                  </div>
+                )}
                 {(presets.length > 0 || selectedCampaignKeys.size > 0) && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     {presets.map((p) => (
@@ -909,7 +926,7 @@ export function ColumnSelector({
               </div>
             )}
             <p className="text-[10px] text-muted-foreground mt-1">
-              Every selected campaign receives every lead. Leads are created in Bison, then attached — queued in the background, progress on the Exports page.
+              Each lead goes to the ticked campaign for its side (business email to B2B, personal to B2C) and its mail provider. Leads are created in Bison, then attached — queued in the background, progress on the Exports page.
             </p>
           </div>
         )}
