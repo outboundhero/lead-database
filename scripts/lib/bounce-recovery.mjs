@@ -47,6 +47,10 @@ export async function readSwitch(db) {
     restore: v.restore !== false,
     // Clearing Bison's "bounced" mark (scripts/bounce-recovery-bison.mjs) writes to Bison: off unless set true.
     bisonReset: v.bison_reset === true,
+    // Putting the recovered contacts back into campaigns (scripts/bounce-recovery-repush.mjs): off unless set true.
+    repush: v.repush === true,
+    // Places the put-back leaves free in each target campaign, for new leads (a whole number, default 0).
+    repushKeepFree: int(v.repush_keep_free, 0, 0, Number.MAX_SAFE_INTEGER),
     recheckPriority: int(v.recheck_priority, 2, 1, 4),
     recheckMaxPerRun: int(v.recheck_max_per_run, 20000, 1, 1_000_000),
   };

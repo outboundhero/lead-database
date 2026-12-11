@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { getPool } from "@/lib/db/pool";
 import { SHARE_PUSH_SOURCES } from "../../../../../../scripts/lib/overlap-topup.mjs";
+import { REPUSH_SOURCE } from "../../../../../../scripts/lib/bounce-recovery-source.mjs";
 
 // POST /api/bison/push-batches/retry
 //   { batchId }   requeue that batch's failed contacts
@@ -14,6 +15,13 @@ import { SHARE_PUSH_SOURCES } from "../../../../../../scripts/lib/overlap-topup.
 // once, scripts/lib/share/settle.mjs). { batchId } of one answers 409;
 // { all: true } skips them. With sharing off no such batch exists, so the
 // route behaves as before.
+//
+// The bounce recovery put-back's batches (source "bounce_recovery") are left
+// out the same way: scripts/bounce-recovery-repush.mjs settles each of its
+// contacts once (a refused one is dropped, a cancelled push goes back to
+// waiting) and its undo cancels them; reopening one here would push contacts
+// outside its log and its undo.
+const NOT_HERE: readonly string[] = [...SHARE_PUSH_SOURCES, REPUSH_SOURCE];
 //
 // Only status = 'failed' is requeued — a genuine error where a retry can
 // succeed. 'skipped' is deliberately NEVER retried: those are leads Bison
@@ -61,12 +69,19 @@ export async function POST(request: NextRequest) {
           { status: 409 }
         );
       }
+      if (b && b.source === REPUSH_SOURCE) {
+        await client.query("rollback");
+        return NextResponse.json(
+          { error: "This is a bounce recovery put-back: its contacts are put back by scripts/bounce-recovery-repush.mjs, not from here." },
+          { status: 409 }
+        );
+      }
     }
 
     const scope = retryAll
       ? {
           where: `status = 'failed' and batch_id not in (select id from push_batches where coalesce(push_options->>'source', '') = any($1::text[]))`,
-          params: [[...SHARE_PUSH_SOURCES]] as unknown[],
+          params: [[...NOT_HERE]] as unknown[],
         }
       : { where: `batch_id = $1 and status = 'failed'`, params: [batchId] };
 

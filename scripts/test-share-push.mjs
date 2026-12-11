@@ -712,7 +712,13 @@ async function partG(batchRoute) {
   check("the emailSide split through the shared function keeps only that side's leads", g3.status === 200 && same(s3.selected_ids, [ctx.lc[0]]));
   const g4 = await call(batchRoute.POST, { body: { ...body({ emailSide: "b2b", force: true }), selectedIds: [ctx.lc[0]] } });
   check("... and refuses an empty side (400) rather than queue no ids", g4.status === 400 && /No b2b leads/.test(g4.body.error));
+  // A bounce-recovery put-back of H's (scripts/bounce-recovery-repush.mjs: no email_side, source bounce_recovery), just completed.
+  await pool.query(
+    `INSERT INTO push_batches (campaigns, client_tag, status, selected_ids, push_options, completed_at)
+     VALUES ($1::jsonb, $2, 'complete', $3::uuid[], '{"source": "bounce_recovery", "kind": "repush", "run": 1}'::jsonb, now())`,
+    [JSON.stringify([{ id: "9802", name: `${H}: Other`, instance_url: B2B2, side: "b2b", bucket: "default" }]), H, [ctx.lb[2]]]);
   const g5 = await call(batchRoute.POST, { body: { campaigns: [{ id: 9801, name: `${H}: Main`, instance_url: B2B2 }], selectedIds: [ctx.lb[1]], clientTag: H } });
+  check("a recent bounce-recovery put-back of the client never clashes: the popup push goes through (no 409)", g5.status === 200, JSON.stringify(g5.body).slice(0, 300));
   check("a client with no share push gets the answer as before (no sharePushes key)", g5.status === 200 && !("sharePushes" in g5.body));
 }
 

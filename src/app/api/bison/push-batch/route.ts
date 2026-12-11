@@ -19,6 +19,7 @@ import { logAudit } from "@/lib/api/log-audit";
 import { gateEnabled, scoringStatusFor } from "../../../../../scripts/lib/enrich/fit-push.mjs";
 import { isSharePush } from "../../../../../scripts/lib/overlap-topup.mjs";
 import { PROMOTE_PUSH_SOURCE } from "../../../../../scripts/lib/enrich/promote-push.mjs";
+import { REPUSH_SOURCE } from "../../../../../scripts/lib/bounce-recovery-source.mjs";
 import { loadQuestionSettings, questionSwitchOn } from "../../../../../scripts/lib/questions/settings.mjs";
 import { copyTag } from "../../../../../scripts/lib/questions/names.mjs";
 
@@ -296,7 +297,11 @@ export async function POST(request: NextRequest) {
   // for the client would answer 409 and operators would learn to force it.
   // They are named in the answer instead (sharePushes, only when there are some).
   // Nor does the automatic push of promoted leads (source "promote", migration
-  // 140): it pushes only leads promotion has just made.
+  // 140): it pushes only leads promotion has just made. Nor does the bounce
+  // recovery put-back (source "bounce_recovery", scripts/bounce-recovery-repush.mjs):
+  // it puts back only contacts whose Bison "bounced" mark was cleared, each into
+  // its own client's other campaign, and carries no email_side, so without this
+  // every put-back would make the client's next popup push answer 409.
   let sharePushes: Array<{ id: string; status: string; created_at: string; total: number | null; source: string }> = [];
   if (clientTag && body.force !== true) {
     const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
@@ -308,7 +313,7 @@ export async function POST(request: NextRequest) {
             where client_tag = $1
               and status in ('pending', 'gathering', 'processing', 'complete', 'scoring')
               and created_at >= $2::timestamptz
-              and coalesce(push_options->>'source', '') ${shares ? "in ('share', 'topup')" : `not in ('share', 'topup', '${PROMOTE_PUSH_SOURCE}')`}
+              and coalesce(push_options->>'source', '') ${shares ? "in ('share', 'topup')" : `not in ('share', 'topup', '${PROMOTE_PUSH_SOURCE}', '${REPUSH_SOURCE}')`}
             order by created_at desc
             limit $3`,
           [clientTag, since, limit]

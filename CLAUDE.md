@@ -543,7 +543,7 @@ exclude them.
 "no such recipient" beats a gateway name, Microsoft 5.4.1 is hard, 5.7.237
 "your organization's outbound email has been blocked" is `sender`).
 
-### Bounce recovery (migrations 150, 151, 154; 2026-12-10/11)
+### Bounce recovery (migrations 150, 151, 154, 155; 2026-12-10/12)
 
 Client decisions 2026-12-10: every bounce is read, a hard bounce stays out,
 everything else is re-checked and the valid ones come back.
@@ -558,7 +558,8 @@ everything else is re-checked and the valid ones come back.
   recheck → out.
 - **Switch:** `enrich_settings.bounce_recovery`, with keys `enabled`,
   `flag_out`, `restore`, `bison_reset` (Bison writes; off unless true),
-  `recheck_priority` and `recheck_max_per_run`. Every script is a dry run
+  `repush` (the put-back below; off unless true), `repush_keep_free` (default
+  0), `recheck_priority` and `recheck_max_per_run`. Every script is a dry run
   without `--commit`.
 - **Re-check:** `scripts/bounce-recovery-recheck.mjs` queues the addresses
   with no usable result into `validation_queue` (Reoon daily credits, as
@@ -582,8 +583,52 @@ everything else is re-checked and the valid ones come back.
   - `--max` (at most 20,000) is required with `--commit`.
   - `--undo <run>` sets the contacts that still read `unverified` to
     `unsubscribed`, because Bison can't set "bounced" back.
-- **Tests:** `test-bounce-recovery-load.mjs`, `test-bounce-recovery-apply.mjs`
-  and `test-bounce-recovery-bison.mjs` (fake Bison), all local only.
+- **Back into campaigns:** `scripts/bounce-recovery-repush.mjs` (rules in
+  `scripts/lib/bounce-recovery-repush.mjs`). After the reset no push sends a
+  contact back to its own client, because pushes leave out leads already sent
+  for the client. This step queues ordinary push batches, one per client and
+  target campaign, naming only that campaign (`push_options.source`
+  `bounce_recovery`, no skipAlreadySent). The push worker runs them unchanged.
+  Run by hand; no Railway job.
+  - Target: the client's other "TAG: …" campaign (not Nurture) on the install
+    where it bounced, Active or Draft in Bison, whose name's bucket word is the
+    contact's ESP bucket. Never the campaign it bounced in (kept as first
+    seen). None, or two: it waits.
+  - Skipped for good: the client already emailed it from another campaign
+    (live read there, our copy of its other installs), it ever replied or
+    showed interest, the address side is not the install's, the install is not
+    one of the client's saved ones, client unknown or unclear, never-contact,
+    'out', bounced again after the reset, ReplyRouter's lists, removed as a bad
+    fit. One entry per client and lead across installs.
+  - Waits, looked at again every run: the client can't receive leads, its
+    ReplyRouter hard reset is running, already in another push for the client,
+    no room (the cap minus Bison's count, what is on its way and
+    `repush_keep_free`), the question variable not written, or the live read
+    can't confirm (fails closed).
+  - `--commit` needs `enabled`, `repush`, `--max` (at most 20,000) and
+    ReplyRouter's hard-reset feed. `--check-live N` (dry run) reads N contacts.
+  - Log: `bounce_recovery_repush`, one row per contact (waiting, queued,
+    placed, dropped, skipped, with why); runs `repush` and `repush_undo`;
+    `--report [run]`. Every run settles first: placed after a read-back (2 per
+    batch, all when one is missing, 10 minutes after the batch finished); held
+    at the cap or cancelled: waiting; refused or left out: dropped; contacts
+    'out' since are reported.
+  - Undo: `--undo <run> [--commit]` cancels the run's open batches, waits until
+    every item has finished and 10 more minutes (run it again until it says
+    so), queues each placed contact for removal from its target only (reason
+    `bounce_repush`, every row counted, clashes reported) and marks the rows
+    undone (never queued again). Then
+    `bison-campaign-removal-worker.mjs --reason=bounce_repush`, `--dry-run`
+    first; it keeps anyone who replied. Stop a run with the undo: a cancel on
+    the Exports page only sends its contacts back to waiting. Retry, the
+    24-hour double-push warning and the refill's held leads leave these
+    batches out.
+  - Canary: the first `--commit` is `--max 20`, then a live read-back of those
+    contacts in their new campaigns and a look at bounces before anything
+    larger.
+- **Tests:** `test-bounce-recovery-load.mjs`, `test-bounce-recovery-apply.mjs`,
+  `test-bounce-recovery-bison.mjs` and `test-bounce-recovery-repush.mjs` (fake
+  Bison, the real push and removal workers), all local only.
 
 ---
 

@@ -16,6 +16,7 @@
 // live campaign of the same install and bucket instead; with none, or two, it
 // waits. New leads only ever go to a slot's single live campaign.
 
+import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
 import { CAP_REASON } from "./campaign-cap.mjs";
 import { isNurtureName } from "./campaign-cap-trim.mjs";
 import { OUTLOOK_RE, SEG_PATTERNS, suggestBucketFromName } from "./esp-bucket.mjs";
@@ -280,12 +281,16 @@ export const TRIMMED_SQL =
  * A client's leads held back at the cap, whose latest item for the client is
  * still that hold, and that a push would still take (the worker's base gate:
  * an address, not bounced, valid or unchecked); oldest first. $2 = CAP_REASON.
+ * A hold in a bounce-recovery put-back (push_options.source REPUSH_SOURCE) is
+ * never taken: that step settles its own holds, and the slot's one live
+ * campaign could be the campaign the contact bounced in.
  */
 export const HELD_SQL =
   `SELECT x.lead_id, x.batch_id, x.target_campaigns, x.error, x.created_at FROM (
      SELECT DISTINCT ON (i.lead_id) i.lead_id::text AS lead_id, i.batch_id::text AS batch_id, i.target_campaigns, i.error, b.created_at
        FROM push_batches b JOIN push_items i ON i.batch_id = b.id JOIN leads l ON l.id = i.lead_id
       WHERE b.client_tag = $1 AND i.status = 'skipped' AND strpos(coalesce(i.error, ''), $2) > 0 AND ${ELIGIBLE}
+        AND coalesce(b.push_options->>'source', '') <> '${REPUSH_SOURCE}'
         AND NOT EXISTS (SELECT 1 FROM push_items i2 JOIN push_batches b2 ON b2.id = i2.batch_id
                          WHERE i2.lead_id = i.lead_id AND b2.client_tag = $1 AND b2.id <> b.id AND b2.created_at >= b.created_at)
       ORDER BY i.lead_id, b.created_at DESC

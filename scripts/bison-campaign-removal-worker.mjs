@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // bison-campaign-removal-worker.mjs: takes leads out of campaigns: misrouted
-// leads (2026-09-24 B2B/B2C incident), and bad fits a person approved for
-// removal (fit scoring, migration 126).
+// leads (2026-09-24 B2B/B2C incident), bad fits a person approved for removal
+// (fit scoring, migration 126), and the contacts a bounce-recovery put-back
+// run placed, when that run is undone (scripts/bounce-recovery-repush.mjs
+// --undo).
 //
 //   node scripts/bison-campaign-removal-worker.mjs --reason=misroute --tag=TAG --dry-run
 //   node scripts/bison-campaign-removal-worker.mjs --reason=misroute --tag=TAG
@@ -11,6 +13,9 @@
 //   node scripts/bison-campaign-removal-worker.mjs --reason=fit --tag=TAG --lanes=1 --dry-run
 //   node scripts/bison-campaign-removal-worker.mjs --reason=fit --tag=TAG --lanes=1 --confirm=<dry run id>
 //
+//   node scripts/bison-campaign-removal-worker.mjs --reason=bounce_repush --dry-run
+//   node scripts/bison-campaign-removal-worker.mjs --reason=bounce_repush
+//
 // --reason is required (the run exits 1 without it), and each reason reads
 // only its own rows:
 //
@@ -19,6 +24,14 @@
 //             INSTALL (the same person has a different id on each). Work is
 //             grouped per campaign so one DELETE carries many lead_ids:
 //               DELETE /api/campaigns/{campaign_id}/leads  {lead_ids:[…]}
+//   bounce_repush
+//             'pending' rows too, the same way, one lane only; but each lead
+//             is first read live, as for a fit removal, and is removed only
+//             when Bison shows no reply and no interest anywhere (never
+//             someone who replied in the campaign). One no longer in the
+//             campaign is settled done; one it can't confirm is skipped (with
+//             why); a failed read is tried again. Its dry run reads them live
+//             too, and marks nothing.
 //   fit       'fit_held' rows (fn_queue_fit_removals), which no misroute run
 //             reads. A dry run reads each lead live from Bison, writes a
 //             fit_removal_dry_runs record and prints its id; it marks nothing.
@@ -44,7 +57,7 @@ import os from "node:os";
 import pg from "pg";
 import { randomUUID } from "node:crypto";
 import dotenv from "dotenv";
-import { confirmDryRun, finishRows, heldRows, liveCheck, readLead, recordDryRun } from "./lib/bison/fit-removal.mjs";
+import { confirmDryRun, finishRows, heldRows, liveCheck, readLead, recordDryRun, undoRemovalVerdict } from "./lib/bison/fit-removal.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
 
 const argv = process.argv.slice(2);
@@ -54,10 +67,13 @@ const flag = (n) => {
 };
 const num = (v, d) => (Number.isFinite(Number(v)) && v !== "" && v != null ? Number(v) : d);
 const REASON = typeof flag("reason") === "string" ? flag("reason") : null;
-if (REASON !== "misroute" && REASON !== "fit") {
-  console.error("--reason is required: --reason=misroute (misrouted leads) or --reason=fit (bad fits a person approved)");
+if (REASON !== "misroute" && REASON !== "fit" && REASON !== "bounce_repush") {
+  console.error("--reason is required: --reason=misroute (misrouted leads), --reason=fit (bad fits a person approved) " +
+    "or --reason=bounce_repush (an undone bounce-recovery put-back)");
   process.exit(1);
 }
+// The pending path reads its rows live first for this reason (never removes someone who replied).
+const LIVE_CHECK = REASON === "bounce_repush";
 const DRY = !!flag("dry-run");
 const TAG = typeof flag("tag") === "string" ? flag("tag") : null;
 const INSTANCE = typeof flag("instance") === "string" ? flag("instance") : null;
@@ -65,8 +81,8 @@ const CONFIRM = typeof flag("confirm") === "string" ? flag("confirm") : null;
 const LIMIT = num(flag("limit"), 100000);
 const PACE_MS = num(flag("pace"), 400);
 const PER_CALL = num(flag("per-call"), 100);   // lead_ids per DELETE
-// Campaigns worked at once per install. A fit run uses one lane, always.
-const LANES = REASON === "fit" ? 1 : num(flag("lanes"), 3);
+// Campaigns worked at once per install. A fit or bounce_repush run uses one lane, always.
+const LANES = REASON === "fit" || LIVE_CHECK ? 1 : num(flag("lanes"), 3);
 const MAX_ATTEMPTS = 3;
 
 const ts = () => new Date().toISOString().slice(11, 19);
@@ -236,19 +252,29 @@ async function fitRealRun() {
       `failed ${failed.toLocaleString()}, ${calls} API call(s)${waits ? `, ${waits} rate-limit wait(s)` : ""}`);
 }
 
-/** The misroute run, as it always was, on the misroute rows only. */
-async function misrouteRun() {
+/**
+ * The pending path: the misroute rows, as it always was, or the bounce-recovery
+ * undo's rows (bounce_repush), each reason on its own rows only. For
+ * bounce_repush every row is read live first (undoRemovalVerdict): only a lead
+ * with no reply and no interest anywhere goes into the DELETE; one no longer
+ * in the campaign is settled done, one that can't be confirmed is skipped, a
+ * failed read is tried again (failed after MAX_ATTEMPTS). A dry run marks
+ * nothing and pages on by id, so it never reads one slice twice.
+ */
+async function pendingRun() {
   const { rows: groups } = await q(
     `select instance_url, campaign_id, client_tag, count(*)::int n
        from bison_campaign_removals
-      where status = 'pending' and reason = 'misroute' and attempts < $1
-        ${TAG ? `and client_tag = $${INSTANCE ? 3 : 2}` : ""} ${INSTANCE ? "and instance_url = $2" : ""}
+      where status = 'pending' and reason = $1 and attempts < $2
+        ${TAG ? `and client_tag = $${INSTANCE ? 4 : 3}` : ""} ${INSTANCE ? "and instance_url = $3" : ""}
       group by 1,2,3 order by 4 desc`,
-    [MAX_ATTEMPTS, ...(INSTANCE ? [INSTANCE] : []), ...(TAG ? [TAG] : [])]);
+    [REASON, MAX_ATTEMPTS, ...(INSTANCE ? [INSTANCE] : []), ...(TAG ? [TAG] : [])]);
   if (!groups.length) { log("nothing queued"); return; }
   const total = groups.reduce((s, g) => s + g.n, 0);
   log(`${total.toLocaleString()} removal(s) across ${groups.length} campaign(s)` +
-      `${TAG ? ` for ${TAG}` : ""}${DRY ? " [DRY RUN]" : ""} (pace ${PACE_MS}ms, ${PER_CALL}/call)`);
+      `${TAG ? ` for ${TAG}` : ""}${DRY ? " [DRY RUN]" : ""} (pace ${PACE_MS}ms, ${PER_CALL}/call${LIVE_CHECK ? ", each read live first, one lane" : ""})`);
+  const checked = { remove: 0, absent: 0, skip: 0, retry: 0 };
+  const whys = new Map();
 
   let budget = LIMIT;
   // LANES campaigns in flight per install. Each lane owns one campaign, so the
@@ -262,20 +288,52 @@ async function misrouteRun() {
     if (budget <= 0) break;
     const key = KEYS[g.instance_url];
     if (!key) { log(`  no API key for ${g.instance_url} — skipping campaign ${g.campaign_id}`); continue; }
+    let after = 0; // a dry run marks nothing: it pages on by id
     for (;;) {
       if (budget <= 0) break;
-      const { rows: batch } = await q(
+      const { rows: slice } = await q(
         `select id, bison_lead_id from bison_campaign_removals
-          where status = 'pending' and reason = 'misroute' and attempts < $4 and instance_url = $1 and campaign_id = $2
+          where status = 'pending' and reason = $5 and attempts < $4 and instance_url = $1 and campaign_id = $2 and id > $6
           order by id limit $3`,
-        [g.instance_url, g.campaign_id, Math.min(PER_CALL, budget), MAX_ATTEMPTS]);
-      if (!batch.length) break;
+        [g.instance_url, g.campaign_id, Math.min(PER_CALL, budget), MAX_ATTEMPTS, REASON, after]);
+      if (!slice.length) break;
+      if (DRY) after = Number(slice[slice.length - 1].id);
+      let batch = slice;
+      if (LIVE_CHECK) {
+        // Read live first: removed only with no reply and no interest anywhere.
+        batch = [];
+        for (const row of slice) {
+          const got = await readLive({ instance_url: g.instance_url, bison_lead_id: row.bison_lead_id });
+          const v = undoRemovalVerdict(got, g.campaign_id);
+          checked[v.act]++;
+          if (v.why) whys.set(`${v.act}: ${v.why}`, (whys.get(`${v.act}: ${v.why}`) ?? 0) + 1);
+          if (v.act === "remove") { batch.push(row); continue; }
+          if (DRY) continue;
+          if (v.act === "absent") {
+            await q(`update bison_campaign_removals set status='done', attempts=attempts+1, completed_at=now(), last_error=$2
+                      where id = $1 and status = 'pending'`, [row.id, v.why]);
+            absent++;
+          } else if (v.act === "skip") {
+            await q(`update bison_campaign_removals set status='skipped', attempts=attempts+1, completed_at=now(), last_error=$2
+                      where id = $1 and status = 'pending'`, [row.id, v.why]);
+          } else {
+            await q(`update bison_campaign_removals set status = case when attempts + 1 >= $2 then 'failed' else 'pending' end,
+                            attempts = attempts + 1, last_error = $3 where id = $1 and status = 'pending'`, [row.id, MAX_ATTEMPTS, v.why]);
+            failed++;
+          }
+        }
+        budget -= slice.length - batch.length;
+        if (!batch.length) {
+          if (DRY && slice.length < PER_CALL) break;
+          continue;
+        }
+      }
       const ids = batch.map((r) => Number(r.bison_lead_id));
       if (DRY) {
         log(`  [dry] DELETE ${g.instance_url}/api/campaigns/${g.campaign_id}/leads × ${ids.length}`);
         budget -= ids.length;
         // mark nothing; a dry run must be repeatable
-        if (batch.length < PER_CALL) break; else continue;
+        if (slice.length < PER_CALL) break; else continue;
       }
       let res;
       try {
@@ -337,8 +395,13 @@ async function misrouteRun() {
   };
   await Promise.all(Array.from({ length: Math.max(1, LANES) }, lane));
   const { rows: [left] } = await q(
-    `select count(*)::int n from bison_campaign_removals where status='pending' and reason = 'misroute'${TAG ? " and client_tag=$1" : ""}`,
-    TAG ? [TAG] : []);
+    `select count(*)::int n from bison_campaign_removals where status='pending' and reason = $1${TAG ? " and client_tag=$2" : ""}`,
+    TAG ? [REASON, TAG] : [REASON]);
+  if (LIVE_CHECK) {
+    log(`live check: ${checked.remove.toLocaleString()} to remove, ${checked.absent.toLocaleString()} no longer in the campaign, ` +
+        `${checked.skip.toLocaleString()} kept (replied, interested or can't confirm), ${checked.retry.toLocaleString()} read failed`);
+    for (const [why, n] of whys) log(`  ${n.toLocaleString()} × ${why}`);
+  }
   log(`removed ${removed.toLocaleString()}, already-absent ${absent.toLocaleString()}, failed ${failed.toLocaleString()}, ${calls} API call(s)` +
       `${waits ? `, ${waits} rate-limit wait(s)` : ""} — ${left.n.toLocaleString()} still queued`);
 }
@@ -351,7 +414,7 @@ try {
   if (!lock.length) { log("another run holds the lease, so this run exits"); process.exit(0); }
 
   if (REASON === "fit") await (DRY ? fitDryRun() : fitRealRun());
-  else await misrouteRun();
+  else await pendingRun();
 } catch (e) {
   console.error(ts(), "ERROR", e instanceof Error ? e.message : e);
   process.exitCode = 1;

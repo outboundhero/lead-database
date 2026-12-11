@@ -90,6 +90,26 @@ export function liveCheck(answer, campaignId = null) {
 }
 
 /**
+ * The live check for the bounce-recovery undo's rows (reason bounce_repush),
+ * from one readLead() answer: liveCheck's rule, so a contact who replied or
+ * showed interest anywhere is never taken out. "remove"; "absent" when it is
+ * not in the campaign (any more) or Bison has no such contact (the end state
+ * wanted: settled done); "skip" when the answer can't confirm no reply (or
+ * shows one); "retry" when the read failed. Pure.
+ *
+ * @param {{ ok: boolean, status: number, json: any, why: string | null }} got
+ * @param {string | number} campaignId
+ * @returns {{ act: "remove" | "absent" | "skip" | "retry", why: string | null }}
+ */
+export function undoRemovalVerdict(got, campaignId) {
+  if (!got?.ok) return got?.status === 404 ? { act: "absent", why: "Bison has no such contact" } : { act: "retry", why: `could not read the contact: ${got?.why ?? "no answer"}` };
+  const v = liveCheck(got.json, campaignId);
+  if (v.remove) return { act: "remove", why: null };
+  if (v.why === `${CANNOT_CONFIRM}: the campaign is not among the lead's campaigns`) return { act: "absent", why: "already not in this campaign" };
+  return { act: "skip", why: v.why };
+}
+
+/**
  * Writes a dry run's record and returns its id. It marks no row.
  *
  * @param {Db} db
