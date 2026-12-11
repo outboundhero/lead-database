@@ -17,13 +17,14 @@
 //   P. one card's plan and a held client's put-back (pure)
 //   C. the setting, the configuration and safe text
 //   A. the REST client (paging until an empty page, headers, bodies, errors without the key or an
-//      address) and the Test of a URL
+//      address) and the Test of a URL (a 429, the intake busy, sent again after a short wait)
 //   D. runs: off, not configured, a dry run (nothing changes, no Test), the due rule, apply (the Test
 //      first, a failed Test changes nothing, URL made with its tables only when a card exists, the plan
 //      kept before the first change, the note on each URL switched off), churned clients and a joined
 //      tag with no status done like any other, a revoked URL left alone, a second and third apply,
 //      a rotated URL, a held client put back, a pilot list, switching off mid-run, an unreadable
-//      scraper app, a run still going, the records, the audit lines, no address kept
+//      scraper app, a run still going, the records, the audit lines, no address kept, the real
+//      Test answered 429 then 200 (the card changes) or 429 every time (today's error)
 //   R. the route: the list's cards and summary, and the switch (admin only, Apply refused while the
 //      worker can't run it safely, lists checked, audited)
 
@@ -106,6 +107,26 @@ function standIn({ clients, hooks }) {
     return { ok: u.startsWith(SITE) && tokenOf(u) !== null, why: null };
   };
   return { api, probe, calls, fail, on, clients, hooks };
+}
+
+/**
+ * A stand-in intake for the real Test (probeUrl): it answers these statuses in turn (the last one again after
+ * that, 0 for no answer), a 200 naming the client the Test sent, and the waits are recorded instead of slept.
+ */
+function intakeAnswers(...statuses) {
+  const s = { sends: 0, bodies: [], slept: [] };
+  s.fetchImpl = async (to, init) => {
+    s.bodies.push(init.body);
+    const status = statuses[Math.min(s.sends++, statuses.length - 1)];
+    if (status === 0) throw new TypeError("fetch failed");
+    const body = status === 200 ? { ok: true, test: true, client_tag: JSON.parse(init.body).client } : { error: status === 429 ? "busy, try again shortly" : "made up" };
+    return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  };
+  s.sleep = async (ms) => {
+    s.slept.push(ms);
+  };
+  s.probe = (u, tag) => probeUrl(u, tag, { fetchImpl: s.fetchImpl, sleep: s.sleep });
+  return s;
 }
 
 // ── Setup and cleanup ───────────────────────────────────────────────────────
@@ -226,6 +247,16 @@ function partP() {
     fullOnly.ownStays === true && JSON.stringify(fullOnly.actions.map((a) => [a.do, a.id, a.to])) === '[["switch_on","2","full"]]', JSON.stringify(fullOnly));
   const nothing = planRestore({ rows: [r("6", live, "active"), r("7", "https://clay/7", "disabled", null, "Clay 410: gone")], entries: [{ id: "7", kind: "other", status_before: "active" }], liveUrl: live });
   check("nothing to put back (a card moved by hand, or only dead URLs): no change, this URL stays on", nothing.actions.length === 0 && nothing.ownStays === true, JSON.stringify(nothing));
+  // The scraper app's new wording (2026-12-11): "HTTP 404/410: ..." marks a dead URL exactly as "Clay 404/410: ..." did; any other status does not.
+  const httpWords = planRestore({
+    rows: [r("H4", "https://clay/h4", "disabled", null, "HTTP 404: gone"), r("H10", "https://clay/h10", "disabled", null, "HTTP 410: gone"),
+      r("H29", "https://clay/h29", "disabled", null, "HTTP 429: busy"), r("6", live, "active")],
+    entries: [{ id: "H4", kind: "other", status_before: "active" }, { id: "H10", kind: "other", status_before: "active" }, { id: "H29", kind: "other", status_before: "active" }],
+    liveUrl: live,
+  });
+  check("the scraper app's new 'HTTP 404/410' wording marks a URL dead as 'Clay 404/410' does: never switched back on; an 'HTTP 429' one still comes back",
+    JSON.stringify(httpWords.actions.map((a) => [a.do, a.id])) === JSON.stringify([["switch_on", "H29"], ["switch_off", "6"]]) && !httpWords.keep.includes("H4") && !httpWords.keep.includes("H10"),
+    JSON.stringify(httpWords));
   const twice = planRestore({ rows: [r("R", "https://clay/r", "disabled", null, OFF_NOTE), r("6", live, "active")],
     entries: [{ id: "R", kind: "other", status_before: "active" }, { id: "R", kind: "other", status_before: "full" }], liveUrl: live });
   check("a row in the undo list twice comes back once, as its latest entry says, and decides alone",
@@ -346,6 +377,25 @@ async function partA() {
   check("Test fails on another status, a redirect, a page that is not the intake, another client, a name that does not fit, no answer",
     cases.every(([r, re]) => !r.ok && re.test(r.why ?? "")), JSON.stringify(cases.map(([r]) => r.why)));
   check("... and its reasons hold no address", cases.every(([r]) => noAddress(r.why)));
+
+  // The intake busy (2026-12-11): a 429 is sent again after 2 s, 4 s and 8 s; any other answer, or none, counts at once.
+  const busyOnce = intakeAnswers(429, 200);
+  const passed = await busyOnce.probe(u, "SCTEST_A");
+  check("Test: a 429 (the intake busy), then a 200: the same Test sent again after 2 s, and it passes",
+    passed.ok === true && passed.why === null && busyOnce.sends === 2 && JSON.stringify(busyOnce.slept) === "[2000]" && busyOnce.bodies[0] === busyOnce.bodies[1],
+    JSON.stringify({ passed, sends: busyOnce.sends, slept: busyOnce.slept }));
+  const busyAlways = intakeAnswers(429);
+  const failed = await busyAlways.probe(u, "SCTEST_A");
+  check("... 429 on every send: 4 sends in all, waits of 2, 4 and 8 s, then the same failure as before",
+    JSON.stringify(failed) === JSON.stringify({ ok: false, why: "its Test answered 429" }) && busyAlways.sends === 4 &&
+      JSON.stringify(busyAlways.slept) === "[2000,4000,8000]",
+    JSON.stringify({ failed, sends: busyAlways.sends, slept: busyAlways.slept }));
+  const once = [[intakeAnswers(500, 200), /^its Test answered 500$/], [intakeAnswers(404, 200), /^its Test answered 404$/], [intakeAnswers(0, 200), /could not be sent/]];
+  const onceOut = [];
+  for (const [s] of once) onceOut.push(await s.probe(u, "SCTEST_A"));
+  check("... a 500, a 404 or no answer is not sent again: one send, no wait, the reason as before",
+    once.every(([s, re], i) => !onceOut[i].ok && re.test(onceOut[i].why ?? "") && s.sends === 1 && s.slept.length === 0),
+    JSON.stringify(onceOut.map((r, i) => [r.why, once[i][0].sends, once[i][0].slept])));
 }
 
 // ── D. Runs ─────────────────────────────────────────────────────────────────
@@ -612,6 +662,29 @@ async function partD() {
   const gRec2 = await cardRow(G);
   check("a card left 'error' part way: a dry run files its switched-off URL in the undo list, and changes no card",
     gRec2.switched_off.some((x) => x.id === y1.id && x.recovered === true) && S.calls.status.length === statusCallsBefore, JSON.stringify(gRec2.switched_off));
+
+  // The real Test against a busy intake (2026-12-11): E's card gets a new Clay URL on, so it has a change to make.
+  const e3 = { id: randomUUID(), client_id: card[E], url: "https://api.clay.com/v3/sources/webhook/sctest-e3", label: "Clay", status: "active", priority: 100, last_error: null };
+  S.hooks.push(e3);
+  const busyOnce = intakeAnswers(429, 200);
+  await clearRuns();
+  const bo = await run("apply", { tags: [E], opts: { probe: busyOnce.probe } });
+  const eBusy = await cardRow(E);
+  check("the Test answered 429 (the intake busy), then 200: sent again after 2 s, and the card changes in this run",
+    bo.cards_changed === 1 && bo.errors === 0 && busyOnce.sends === 2 && JSON.stringify(busyOnce.slept) === "[2000]" &&
+      S.hooks.find((h) => h.id === e3.id).status === "disabled" && eBusy?.state === "changed" && eBusy.last_error === null,
+    JSON.stringify({ bo, sends: busyOnce.sends, slept: busyOnce.slept, state: eBusy?.state, error: eBusy?.last_error }));
+  const e4 = { ...e3, id: randomUUID(), url: "https://api.clay.com/v3/sources/webhook/sctest-e4", status: "active", last_error: null };
+  S.hooks.push(e4);
+  const busyAlways = intakeAnswers(429);
+  await clearRuns();
+  const ba = await run("apply", { tags: [E], opts: { probe: busyAlways.probe } });
+  const eFail = await cardRow(E);
+  check("... 429 on every send: 4 sends (waits of 2, 4 and 8 s), then today's error, and nothing on the card changed",
+    ba.errors === 1 && ba.cards_changed === 0 && busyAlways.sends === 4 && JSON.stringify(busyAlways.slept) === "[2000,4000,8000]" &&
+      S.hooks.find((h) => h.id === e4.id).status === "active" && eFail?.state === "error" &&
+      eFail.last_error === "Nothing was changed: the URL failed its Test answered 429.",
+    JSON.stringify({ ba, sends: busyAlways.sends, slept: busyAlways.slept, state: eFail?.state, error: eFail?.last_error }));
 
   // Access to the new tables and the run counter.
   const rls = await all(`SELECT relname, relrowsecurity FROM pg_class WHERE relname IN ('enrich_scraper_cards', 'enrich_scraper_card_runs')`);

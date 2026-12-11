@@ -7,6 +7,10 @@
 //   running(key, prev)  an external call is about to start (the grid shows a spinner)
 //   ran(run)            an external call finished (kept in enrich_cell_runs)
 // Its one write is the shared memory of paid answers (enrich_memory, below).
+// Each cell, run record and remembered answer has its text made safe for jsonb
+// first (jsonb.mjs: no NUL, no lone half of a surrogate pair, in its strings,
+// arrays and plain objects, a formula's too; 2026-12-11), so whatever saves
+// them, or the row's values, is not refused for it.
 //
 // Shared memory: an action column with config.memory (a kind such as
 // email_search_first_v1) and an input memory_key reuses a paid answer any row,
@@ -62,6 +66,7 @@ import { ACTIONS, capped } from "./actions.mjs";
 import { absentKeyNote } from "./pipeline-actions.mjs";
 import { flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./settings.mjs";
 import { PAGE_READ_MEMORY, readsPages, startUrl } from "./page-read.mjs";
+import { jsonbSafe } from "./jsonb.mjs";
 
 const DISPLAY_MAX = 300;
 /** An AI answer of "N/A" (kept as the answer, as in Clay): remembered for the nothing-found days only. */
@@ -97,8 +102,8 @@ async function remember(db, { kind, key, res, provider, table, row, days }) {
            model = EXCLUDED.model, client_tag = EXCLUDED.client_tag, table_id = EXCLUDED.table_id, row_id = EXCLUDED.row_id,
            created_at = now(), expires_at = EXCLUDED.expires_at`,
     [
-      kind, key, res.status, res.status === "done" && !isEmpty(res.value) ? JSON.stringify(res.value) : null,
-      res.status === "done" ? (res.display == null ? null : String(res.display).slice(0, DISPLAY_MAX)) : null,
+      kind, key, res.status, res.status === "done" && !isEmpty(res.value) ? JSON.stringify(jsonbSafe(res.value)) : null,
+      res.status === "done" ? (res.display == null ? null : jsonbSafe(String(res.display).slice(0, DISPLAY_MAX))) : null,
       provider ?? null, res.model ?? null, table?.client_tag ?? null, table?.id ?? null, row?.id ?? null, days,
     ]
   );
@@ -206,14 +211,15 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
     // As in Clay, a failure of an on_error "empty" column (G#19) is read as empty by the steps after it.
     const readAsEmpty = next.status === "error" && col.config?.on_error === "empty";
     const note = next.note ? String(next.note) : null;
-    const cell = {
+    // Made safe after the cuts (a cut can split a surrogate pair): the value the later steps read is the one saved.
+    const cell = jsonbSafe({
       status: next.status,
       value: isEmpty(next.value) ? null : next.value,
       display: next.display !== undefined ? (next.display == null ? null : String(next.display).slice(0, DISPLAY_MAX)) : displayOf(next.value),
       note: readAsEmpty ? `${(note ?? "Failed").slice(0, 1000 - READ_AS_EMPTY.length)}${READ_AS_EMPTY}` : note ? note.slice(0, 1000) : null,
       input_hash: next.input_hash ?? null,
       runs: next.runs ?? 0,
-    };
+    });
     // Downstream formulas see a value only when the cell has one.
     values[col.key] = cell.status === "done" && !isEmpty(cell.value) ? cell.value : undefined;
     if (cell.status === "error" && !readAsEmpty) {
@@ -448,7 +454,7 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
     if (res.status === "error" && res.retryable && !summary.retryable) summary.retryable = `${col.name}: ${res.note}`;
     if (!local) {
       summary.calls++;
-      await hooks.ran?.({
+      await hooks.ran?.(jsonbSafe({
         column_key: col.key,
         status: res.status,
         provider: col.provider ?? col.action,
@@ -458,7 +464,7 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
         http_status: res.run?.http_status ?? null,
         duration_ms: Date.now() - started.getTime(),
         started_at: started.toISOString(),
-      });
+      }));
     }
   }
 

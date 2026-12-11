@@ -17,6 +17,8 @@
 //   D. projections and listing
 //   E. the email finders and Enrichley, by their keys
 //   F. personalisation, switched off and on
+//   G. text Postgres refuses inside jsonb (a NUL, a lone half of a surrogate pair) made safe
+//      before a row's cells (a formula's objects too), run records and shared answers are saved
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -34,6 +36,7 @@ import { runRow } from "./lib/enrich/engine.mjs";
 import { settingsFrom } from "./lib/enrich/settings.mjs";
 import { evaluate, makeContext } from "./lib/enrich/formula.mjs";
 import { companyOutcomeFormula, COMPANY_OUTCOMES } from "./lib/enrich/company-template-v2.mjs";
+import { jsonbSafe, jsonbText } from "./lib/enrich/jsonb.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -888,6 +891,98 @@ async function partF() {
   check("... while a client on the default originals stays off unless shared_text_ok", def.values.email_domain === undefined);
 }
 
+// ── G. Text Postgres refuses inside jsonb ───────────────────────────────────
+
+async function partG() {
+  section("G. Text Postgres refuses inside jsonb (a NUL, a lone half of a surrogate pair), made safe before it is saved");
+  const pair = "\u{1F600}";
+  check("jsonbText: a NUL dropped, a lone half (high or low) made U+FFFD, two halves around a NUL never joined, a whole pair and every other character kept",
+    jsonbText("a\u0000b") === "ab" && jsonbText("x\ud83d") === "x\ufffd" && jsonbText("\ude00y") === "\ufffdy" && jsonbText("\ud83d\u0000\ude00") === "\ufffd\ufffd" &&
+      jsonbText(`ok ${pair} \u0001\t é`) === `ok ${pair} \u0001\t é`);
+  const when = new Date("2026-12-11T00:00:00Z");
+  const safe = jsonbSafe({ "k\u0000ey": ["v\u0000", 1, true, null, { deep: "\ud800" }], when, n: 2.5 });
+  check("jsonbSafe: every string at any depth, object keys too; numbers, booleans, null and a Date kept as they are",
+    JSON.stringify(safe) === JSON.stringify({ key: ["v", 1, true, null, { deep: "\ufffd" }], when, n: 2.5 }) && safe.when === when, JSON.stringify(safe));
+  const refused = async (v) => {
+    try {
+      await pool.query(`SELECT $1::jsonb`, [JSON.stringify(v)]);
+      return null;
+    } catch (e) {
+      return e.message;
+    }
+  };
+  const raw = { nul: "a\u0000b", half: "x\ud83d", "k\u0000": 1 };
+  check("Postgres refuses the raw text in jsonb as the 12-07 and 12-10 saves were refused, and takes it made safe",
+    /unsupported Unicode escape sequence/.test((await refused({ t: raw.nul })) ?? "") && /invalid input syntax for type json/.test((await refused({ t: raw.half })) ?? "") &&
+      (await refused(jsonbSafe(raw))) === null);
+  // A formula's objects come from its own node:vm context (formula.mjs), with that context's Object.prototype.
+  const pageJson = '{"t":"a\\u0000b","k\\u0000":["x\\ud83d"]}';
+  const fromFormula = {
+    cut: evaluate(makeContext(), "({ first: {{name}}.slice(0, 5) })", { name: `Pat ${pair} Smith` }),
+    parsed: evaluate(makeContext(), "JSON.parse({{raw}})", { raw: pageJson }),
+  };
+  const formulaSafe = { cut: { first: "Pat \ufffd" }, parsed: { t: "ab", k: ["x\ufffd"] } };
+  check("... a formula's objects too (one it builds around a cut that splits a pair, one its JSON.parse gives): Postgres refuses them raw and takes them made safe",
+    JSON.stringify(jsonbSafe(fromFormula)) === JSON.stringify(formulaSafe) &&
+      /invalid input syntax for type json/.test((await refused(fromFormula.cut)) ?? "") && /unsupported Unicode escape sequence/.test((await refused(fromFormula.parsed)) ?? "") &&
+      (await refused(jsonbSafe(fromFormula))) === null,
+    JSON.stringify(jsonbSafe(fromFormula)));
+
+  // A company row end to end: its page and its email search's answer hold both, as a scraped page can.
+  const odd = company("oddtext", "Harborview Dental Odd Text");
+  for (const origin of [`https://www.${dom("oddtext")}`, `https://${dom("oddtext")}`]) {
+    net.pages.set(`${origin}/`, "<html><head><title>Odd Text Dental</title></head><body><p>Call the front desk\u0000 at (217) 555-0100 \ud83d</p></body></html>");
+  }
+  // The answer: a NUL, a lone low half, then a whole pair that the 300-character display cuts in two.
+  const head = "N/A\u0000 none on the site \ude00 ";
+  const pad = "x".repeat(299 - head.length);
+  plan("C31", odd, { company_emails_found: `${head}${pad}${pair} end` });
+  plan("C32", odd, { company_emails_found: "N/A" });
+  let r = null;
+  let err = null;
+  try {
+    r = await runCompany(A, odd);
+  } catch (e) {
+    err = e;
+  }
+  check("the row is worked and saved, its summary too: no Postgres refusal", !err && r?.w.status === "done" && Boolean(r?.s), err?.message ?? r?.w.status);
+  const value = `N/A none on the site \ufffd ${pad}${pair} end`;
+  const display = `N/A none on the site \ufffd ${pad}\ufffd`;
+  const cell = await one(`SELECT status, value, display FROM enrich_cells WHERE row_id = $1 AND column_key = 'email_extraction_claygent'`, [r?.rowId ?? 0]);
+  check("... the email search's cell: the NUL dropped and the lone half made U+FFFD, the whole pair kept in the value, the half the display's cut left made U+FFFD",
+    cell?.status === "done" && cell.value?.company_emails_found === value && cell.display === display, JSON.stringify(cell));
+  const run = await one(`SELECT request, response FROM enrich_cell_runs WHERE row_id = $1 AND column_key = 'email_extraction_claygent' ORDER BY id DESC LIMIT 1`, [r?.rowId ?? 0]);
+  check("... its run record: the page's text it sent and the answer, kept the same way",
+    String(run?.request?.pages_text ?? "").includes("Call the front desk at (217) 555-0100 \ufffd") && run?.response?.answer?.company_emails_found === value,
+    JSON.stringify({ pages: String(run?.request?.pages_text ?? "").slice(0, 400), answer: run?.response?.answer }));
+  const mem = await one(`SELECT value, display FROM enrich_memory WHERE row_id = $1 AND value->>'company_emails_found' LIKE 'N/A none%'`, [r?.rowId ?? 0]);
+  check("... and the answer shared with other rows (enrich_memory), kept the same way", mem?.value?.company_emails_found === value && mem.display === display, JSON.stringify(mem));
+
+  // A table's own formula columns that build objects, worked and saved by the worker's own statements.
+  const { rows: [ft] } = await pool.query(`INSERT INTO enrich_tables (client_tag, kind, name) VALUES ($1, 'companies', 'Formula objects (pipeline test)') RETURNING id`, [A]);
+  const formulaCols = [["name", "input", null], ["raw", "input", null], ["cut", "formula", "({ first: {{name}}.slice(0, 5) })"], ["parsed", "formula", "JSON.parse({{raw}})"]];
+  for (const [i, [key, kind, formula]] of formulaCols.entries()) {
+    await pool.query(`INSERT INTO enrich_columns (table_id, key, name, position, kind, formula) VALUES ($1, $2, $2, $3, $4, $5)`, [ft.id, key, i + 1, kind, formula]);
+  }
+  const { rows: [fr] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key) VALUES ($1, 'formula-objects') RETURNING id`, [ft.id]);
+  for (const [key, v] of Object.entries({ name: `Pat ${pair} Smith`, raw: pageJson })) {
+    await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, $2, $3, 'done', $4::jsonb)`, [fr.id, key, ft.id, JSON.stringify(v)]);
+  }
+  let fw = null;
+  let ferr = null;
+  try {
+    fw = await work(Number(fr.id));
+  } catch (e) {
+    ferr = e;
+  }
+  const fcells = await cellsOf(fr.id);
+  const parsed = fcells.parsed?.value ?? {};
+  check("a table's formula columns that build those objects: the row is worked and saved, each cell made safe",
+    !ferr && fw?.status === "done" && fcells.cut?.status === "done" && fcells.parsed?.status === "done" && fcells.cut.value?.first === formulaSafe.cut.first &&
+      Object.keys(parsed).sort().join() === "k,t" && parsed.t === formulaSafe.parsed.t && JSON.stringify(parsed.k) === JSON.stringify(formulaSafe.parsed.k),
+    ferr?.message ?? JSON.stringify({ status: fw?.status, cut: fcells.cut, parsed: fcells.parsed }));
+}
+
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 const baseline = { leads: 0, push: 0 };
@@ -930,6 +1025,7 @@ try {
   await partD(c);
   await partE();
   await partF();
+  await partG();
   check("nothing tried to reach any other address", net.calls.refused === 0, `${net.calls.refused} refused`);
 } catch (e) {
   count.failed++;

@@ -19,7 +19,8 @@
 //       the run record and the heartbeat's latest per model; insufficient_quota
 //       and quota words never sent again; the caps; the lost-send guard
 //   R4. the finders and Enrichley: a 429 waited out with one of the day's
-//       calls; out of credits never sent again; the caps; the lost-send guard
+//       calls; out of credits never sent again; the caps; the lost-send guard;
+//       a company domain that can't work sends nothing by name (2026-12-11)
 //   R5. the worker: the 60-second block and the heartbeat beside the rows on a
 //       pool of their own, a free slot claimed at once, the drain and the stop,
 //       promotion every 2 minutes, the waiting sweep every 5 minutes
@@ -29,6 +30,7 @@ import { checker } from "./fixtures/test-support.mjs";
 import { askedWaitMs, durationMs, paidHttpJson, RATE_LIMIT_RETRY, rateLimitWaits, setRateLimitDeps } from "./lib/enrich/http.mjs";
 import { ACTIONS, openAiRateLimited, openAiRateLimits, resetOpenAiRateLimits } from "./lib/enrich/actions.mjs";
 import { ANYMAIL_TIMEOUT_MS, anymailFinder, enrichleyVerify, findymailByName, prospeoByName, vendorRateLimited } from "./lib/enrich/email-vendors.mjs";
+import { companyDomainProblem, DOMAIN_PROBLEMS } from "./lib/enrich/domain.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
 import { settingsFrom } from "./lib/enrich/settings.mjs";
 
@@ -347,8 +349,8 @@ check("Findymail out of credits (402): one send, not retried", sentTo(FINDYMAIL)
 fresh();
 db = fakeDb();
 plan(FINDYMAIL, { status: 422, body: { message: "The domain field must be a valid domain." } }, { status: 200, body: {} });
-const f422 = await findymailByName(ctx(db, { full_name: "Pat Example", company_domain: "192.0.2.10" }));
-check("Findymail refusing the input (422, an IP address as the domain): no email from Findymail, not an error, so the next finder runs; one send, no retry",
+const f422 = await findymailByName(ctx(db, person));
+check("Findymail refusing the input (422, a domain it can't search): no email from Findymail, not an error, so the next finder runs; one send, no retry",
   f422.status === "empty" && /^Findymail could not use this input \(HTTP 422\)/.test(f422.note ?? "") && f422.retryable === undefined && sentTo(FINDYMAIL).length === 1 && slept.length === 0 &&
     f422.run?.http_status === 422 && same(db.vendorCalls, ["findymail_calls"]),
   JSON.stringify({ status: f422.status, note: f422.note, sent: sentTo(FINDYMAIL).length }));
@@ -358,6 +360,74 @@ db = fakeDb();
 plan(FINDYMAIL, { status: 400, body: { message: "Bad request" } }, { status: 200, body: {} });
 const f400 = await findymailByName(ctx(db, person));
 check("... any other 4xx (400) is still an error, as before", f400.status === "error" && f400.retryable === false && /refused the request \(HTTP 400\)/.test(f400.note ?? ""), JSON.stringify({ note: f400.note }));
+
+// A company domain that can't work (2026-12-11): the by-name finders send nothing and take no call of the day.
+check("companyDomainProblem: an IP address (v4 or v6, with a scheme or a port too), a link page or short link (a page on one too)",
+  companyDomainProblem("192.0.2.10") === DOMAIN_PROBLEMS.ip && companyDomainProblem("http://192.0.2.10:8080/x") === DOMAIN_PROBLEMS.ip &&
+    companyDomainProblem("[2001:db8::1]") === DOMAIN_PROBLEMS.ip && companyDomainProblem("linktr.ee") === DOMAIN_PROBLEMS.linkPage &&
+    companyDomainProblem("https://pat.carrd.co") === DOMAIN_PROBLEMS.linkPage && companyDomainProblem("bit.ly/x1") === DOMAIN_PROBLEMS.linkPage);
+check("... upper case, www. and http(s):// don't matter; a .co.uk domain, the tests' made-up .example ones, a made-up ending, a free-mail host, empty, or nothing read as a host, are left as before",
+  companyDomainProblem("WWW.LINKTR.EE") === DOMAIN_PROBLEMS.linkPage && companyDomainProblem("HTTPS://BIT.LY/x1") === DOMAIN_PROBLEMS.linkPage &&
+    companyDomainProblem("example-dental.co.uk") === null && companyDomainProblem("https://www.Example-Dental.CO.UK/about") === null && companyDomainProblem(person.company_domain) === null &&
+    [null, undefined, "", "  ", "acme dental.com", "x.c0m", "HTTPS://X.C0M", "localhost", "N/A", "gmail.com", "https://www.Gmail.com/", "comcast.net"].every((d) => companyDomainProblem(d) === null));
+
+fresh();
+db = fakeDb();
+const unusable = { "192.0.2.10": DOMAIN_PROBLEMS.ip, "linktr.ee": DOMAIN_PROBLEMS.linkPage };
+const skipped = [];
+for (const [d, why] of Object.entries(unusable)) {
+  for (const find of [findymailByName, prospeoByName]) skipped.push({ why, r: await find(ctx(db, { full_name: "Pat Example", company_domain: d })) });
+}
+check("Findymail and Prospeo by name with an IP address or linktr.ee: nothing sent, no call of the day, no email from them, so the next finder runs",
+  skipped.length === 4 && skipped.every(({ why, r }) => r.status === "empty" && r.note === `No company domain to search with (${why}), so nothing was sent`) &&
+    sent.length === 0 && db.vendorCalls.length === 0,
+  JSON.stringify({ notes: skipped.map((s) => s.r.note), sent: sent.length, calls: db.vendorCalls }));
+
+fresh();
+db = fakeDb();
+plan(FINDYMAIL, { status: 200, body: {} }, { status: 200, body: {} });
+plan(PROSPEO, { status: 400, body: { error: true, error_code: "NO_MATCH" } }, { status: 400, body: { error: true, error_code: "NO_MATCH" } });
+const stillSent = [];
+for (const d of ["x.c0m", "gmail.com"]) {
+  for (const find of [findymailByName, prospeoByName]) stillSent.push(await find(ctx(db, { full_name: "Pat Example", company_domain: d })));
+}
+check("... a made-up ending (x.c0m) or a free-mail host (gmail.com) is still sent by name, as before: one send and one call of the day each",
+  stillSent.every((r) => r.status === "empty" && / found no email$/.test(r.note ?? "")) && sentTo(FINDYMAIL).length === 2 && sentTo(PROSPEO).length === 2 &&
+    same(sentTo(FINDYMAIL).map((x) => JSON.parse(x.body).domain), ["x.c0m", "gmail.com"]) &&
+    same(db.vendorCalls, ["findymail_calls", "prospeo_calls", "findymail_calls", "prospeo_calls"]),
+  JSON.stringify({ notes: stillSent.map((r) => r.note), sent: sent.length, calls: db.vendorCalls }));
+
+fresh();
+db = fakeDb();
+plan(FINDYMAIL, { status: 200, body: { contact: { name: "Pat Example", domain: "example-dental.co.uk", email: "pat@example-dental.co.uk" } } });
+plan(PROSPEO, { status: 200, body: { error: false, person: { full_name: "Pat Example", email: { status: "VERIFIED", revealed: true, email: "pat@example-dental.co.uk" } } } });
+const fCo = await findymailByName(ctx(db, { full_name: "Pat Example", company_domain: "www.example-dental.co.uk" }));
+const pCo = await prospeoByName(ctx(db, { full_name: "Pat Example", company_domain: "www.example-dental.co.uk" }));
+check("... a normal domain is sent as before, as it was given, one call of the day each",
+  fCo.status === "done" && pCo.status === "done" && sentTo(FINDYMAIL).length === 1 && sentTo(PROSPEO).length === 1 &&
+    JSON.parse(sentTo(FINDYMAIL)[0].body).domain === "www.example-dental.co.uk" && JSON.parse(sentTo(PROSPEO)[0].body).data?.company_website === "www.example-dental.co.uk" &&
+    same(db.vendorCalls, ["findymail_calls", "prospeo_calls"]),
+  JSON.stringify({ f: fCo.note, p: pCo.note, calls: db.vendorCalls }));
+
+const AM_NAME = (domain) => ({ url: `https://${ANYMAIL}/v5.1/find-email/person`, method: "POST", body: { full_name: "Pat Example", domain, company_name: "Example Dental" } });
+fresh();
+db = fakeDb();
+const amIp = await anymailFinder(ctx(db, AM_NAME("192.0.2.10")));
+check("Anymail Finder by name with an IP address: nothing sent, no call of the day",
+  amIp.status === "empty" && amIp.note === `No company domain to search with (${DOMAIN_PROBLEMS.ip}), so nothing was sent` && sent.length === 0 && db.vendorCalls.length === 0,
+  JSON.stringify({ ip: amIp.note, sent: sent.length }));
+
+fresh();
+db = fakeDb();
+const amNotFound = { status: 200, body: { success: true, results: { email: null, validation: null } } };
+plan(ANYMAIL, { status: 200, body: { success: true, results: { email: "pat@example-dental.example", validation: "valid" } } }, amNotFound, amNotFound);
+const amLinkPage = await anymailFinder(ctx(db, AM_NAME("linktr.ee")));
+const amMadeUp = await anymailFinder(ctx(db, AM_NAME("x.c0m")));
+const amFreeMail = await anymailFinder(ctx(db, AM_NAME("gmail.com")));
+check("... with linktr.ee, a made-up ending or gmail.com it is still sent, as before, one call of the day each",
+  amLinkPage.status === "done" && amMadeUp.status === "empty" && amFreeMail.status === "empty" &&
+    same(sentTo(ANYMAIL).map((x) => JSON.parse(x.body).domain), ["linktr.ee", "x.c0m", "gmail.com"]) && same(db.vendorCalls, Array(3).fill("anymail_finder_calls")),
+  JSON.stringify({ link: amLinkPage.note, madeUp: amMadeUp.note, free: amFreeMail.note, sent: sentTo(ANYMAIL).length }));
 
 fresh();
 db = fakeDb();

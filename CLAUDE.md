@@ -3014,6 +3014,21 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   Promotion rounds are asked every 2 minutes per client (10 before) and waiting rows
   swept every 5 minutes (hourly before). Tests: `node scripts/test-rate-limit-retry.mjs`
   (no database, no network).
+- **The worker's saves: text jsonb refuses is made safe first (2026-12-11):** the engine
+  makes each cell (value, display, note), run record and shared answer safe before
+  anything saves it, so the row's summary and search text read the same safe values
+  (`scripts/lib/enrich/jsonb.mjs`, as the intake's `wellFormed()`): a lone half of a
+  UTF-16 surrogate pair becomes U+FFFD, then each NUL is dropped, in every string of the
+  value, its arrays and plain objects (a formula's too: they come from its own node:vm
+  context); any other object (a Date, a class instance) is saved as it is. On 12-07 and
+  12-10 a web page's NUL in a run record ("unsupported Unicode escape sequence") and a
+  half pair ("invalid input syntax for type json") failed rows' saves until they parked
+  after 3 tries; `scripts/test-pipeline-v2.mjs` G saves both end to end, and objects a
+  table's formulas build. Rows parked that way before the fix stay `error`: no sweep
+  queues an `error` row again (their `last_error` starts "worker: unsupported Unicode
+  escape sequence" or "worker: invalid input syntax for type json"). Queue them again by
+  hand as the Run route does; "Retry rows with errors" would also force every other
+  failed cell of their tables.
 - **Env:** `AIARK_API_KEY` on **both** the web service (count, balance) and the
   worker (pulls); `AIARK_WEBHOOK_URL` (export runs only) also on **both** — the
   web service offers Export only when it is set, and the worker posts the jobs
@@ -3556,6 +3571,17 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
   runs. 401/402/403/423/429/5xx and any other 400 keep their meanings. Anymail Finder
   alone waits 120 s for an answer (the others 60 s): its slow tail reached 60 s, and two
   dropped sends in a row park the row (the lost-send guard).
+  **A company domain that can't work is not sent by name (2026-12-11,
+  `companyDomainProblem()` in `domain.mjs`).** Findymail (P#46) and Prospeo (P#47) send
+  nothing and take no call of the day when it is an IP address or a link page or short
+  link (linktr.ee, bit.ly, carrd.co ...; tldts reads the host, so case, `www.` and
+  `http(s)://` don't matter): the step is empty, "No company domain to search with
+  (...), so nothing was sent", and the next finder runs. Anymail Finder by name (P#48)
+  skips only the IP address: for a company whose domain was a link page it has answered
+  with an email at another domain (twice from 11-23 to 12-10). Only those two kinds were
+  agreed on 12-11: a made-up ending (".c0m", which Findymail answers with its 422) and a
+  free-mail host are sent as before. In the 14 days to 12-10 the skip would have saved
+  35 Findymail and 5 Prospeo calls with 0 finds lost.
 - **Spend caps** (`enrich_spend_daily`, `spend.mjs`, the database's UTC day): the
   pipeline's Reoon share (`spend_caps.reoon_checks_per_day`, 1,500), counted in one
   statement before each check, and the OpenAI dollars per loop
@@ -4492,9 +4518,15 @@ tags: [], hold_tags: [] }`).
   next look, in either mode (that touches no card), before anything rewrites the record. One audit line per changed card ("Scraper
   card for X: database URL added, 2 other URLs switched off"). Clients the scraper app
   has and `client_tags` does not are counted in the run's note and left alone.
+- **A busy intake (2026-12-11):** a Test answered 429 (the intake works 3 deliveries at
+  once across all clients, so it is busy while the scraper app sends) is sent again
+  after 2, 4 and 8 s (`TEST_BUSY_WAITS_MS`, at most 4 sends) before it counts as
+  failed; any other answer, or none, counts at once. On 12-10, 19 of 152 cards failed
+  their Test with 429 and waited 15 minutes for the next run.
 - **Held clients** (`hold_tags`), the undo (`planRestore()`): each URL in the client's
   undo list that is not this database's (Clay's and the like), still on the card, still
-  off and not marked dead by the scraper app ("Clay 404" or "Clay 410") is switched
+  off and not marked dead by the scraper app ("Clay 404" or "Clay 410", or from 2026-12-11
+  "HTTP 404" or "HTTP 410": the scraper app drops the word Clay; both are read) is switched
   back on to its status before (active or full), once per row (a row in the list twice,
   because the scraper app marked it full in between, comes back as its latest entry
   says). Its note is not required: the scraper app clears `last_error` when a forward
@@ -4555,7 +4587,9 @@ tags: [], hold_tags: [] }`).
   back). It covers the plans and the put-back (notes cleared by the scraper app, dead
   URLs, a card left with nothing on), the setting and partial saves, churned and
   no-status clients done like any other, the REST client (paging, headers, errors without the key or an
-  address), the Test, dry run and apply runs, a failed Test (nothing changed), the plan
+  address), the Test, dry run and apply runs, a failed Test (nothing changed), the Test
+  against a busy intake (429 then 200: the card changes; 429 every time: the same
+  error as before; a 500 is not sent again), the plan
   kept before the first change, a switch-off failing part way (the undo list already
   holds the first), a card left `applying` recovered, a rotated URL, held clients put
   back (a churned one too) and handed back, a pilot list, switching off or changing

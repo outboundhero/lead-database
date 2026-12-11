@@ -29,12 +29,17 @@
 // default) or the day's calls used up, nothing is sent and the cell waits
 // ("needs_key", as when Reoon's share is used up); the worker's waiting sweep
 // (every 5 minutes) queues the row again once the cap allows it. A step that
-// sends nothing (no input, no key, an answer already held) takes no call.
+// sends nothing (no input, a company domain that can't work, no key, an answer
+// already held) takes no call.
 
+import { companyDomainProblem, DOMAIN_PROBLEMS } from "./domain.mjs";
 import { answerWith, capped, paidHttpJson } from "./http.mjs";
 import { takeVendorCall, vendorWaitNote } from "./spend.mjs";
 
 const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
+
+/** A by-name search whose company domain can't work (domain.mjs companyDomainProblem): nothing sent, no call of the day taken. */
+const noDomain = (why) => ({ status: "empty", note: `No company domain to search with (${why}), so nothing was sent` });
 
 /**
  * A person's LinkedIn link as a finder may be sent it, else "" (2026-12-01). The AI people searches write
@@ -169,6 +174,8 @@ export async function findymailByName(ctx) {
   const name = text(inputs.full_name);
   const domain = text(inputs.company_domain);
   if (!name || !domain) return { status: "empty", note: "No full name and domain to search with" };
+  const why = companyDomainProblem(domain);
+  if (why) return noDomain(why);
   return findymail("name", { name, domain }, ctx, { full_name: name, company_domain: domain });
 }
 
@@ -219,6 +226,8 @@ export async function prospeoByName(ctx) {
   const name = text(inputs.full_name);
   const domain = text(inputs.company_domain);
   if (!name || !domain) return { status: "empty", note: "No full name and domain to search with" };
+  const why = companyDomainProblem(domain);
+  if (why) return noDomain(why);
   // Clay's include_catch_all, unset in the original: only verified addresses then.
   const onlyVerified = inputs.include_catch_all !== true && text(inputs.include_catch_all).toLowerCase() !== "true";
   const out = await prospeo({ full_name: name, company_website: domain }, ctx, { onlyVerified, request: { full_name: name, company_domain: domain, only_verified_email: onlyVerified } });
@@ -305,6 +314,12 @@ export async function anymailFinder(ctx) {
   // P#53 names the person's LinkedIn link: it is sent only with a real one (linkedinLink), as P#51 and P#52 are.
   const sent = request.body && typeof request.body === "object" ? request.body : null;
   if (sent && Object.hasOwn(sent, "linkedin_url") && !linkedinLink(sent.linkedin_url)) return { status: "empty", note: "No LinkedIn URL" };
+  // P#48 (by name) sends the company's domain beside its name: an IP address can't be searched, so nothing is sent
+  // (2026-12-11). A link page still goes here: for a company whose domain was one, Anymail has answered with an
+  // email at another domain (twice from 11-23 to 12-10).
+  if (sent && Object.hasOwn(sent, "full_name") && Object.hasOwn(sent, "domain") && companyDomainProblem(sent.domain) === DOMAIN_PROBLEMS.ip) {
+    return noDomain(DOMAIN_PROBLEMS.ip);
+  }
   const wait = await dayCall("anymail_finder", ctx);
   if (wait) return wait;
   const r = await send({ url: u.href, method, headers, body: method === "GET" ? undefined : body, key, request, timeoutMs: ANYMAIL_TIMEOUT_MS });

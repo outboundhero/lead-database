@@ -81,8 +81,15 @@ export const CARDS_ENV = Object.freeze(["NEXT_PUBLIC_SITE_URL", "GMAPS_SUPABASE_
 export const RUN_LEASE_MINUTES = 10;
 /** The source the job's Test carries: the intake answers it as any Test but notes nothing (the Clay tab's "Last Test" stays the scraper app's). */
 export const JOB_TEST_SOURCE = "lead-database-scraper-cards";
-/** last_error as the scraper app writes it when Clay says a URL is gone (gmaps-UI clay-pool.ts: "Clay 404: ..." or "Clay 410: ..."). */
-const DEAD_MARK = /^Clay (404|410)\b/;
+/** The waits before each send again of a Test the intake answered 429 ("busy, try again shortly"): at most 4 sends in all. */
+export const TEST_BUSY_WAITS_MS = Object.freeze([2_000, 4_000, 8_000]);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * last_error as the scraper app writes it when a URL answers that it is gone (gmaps-UI clay-pool.ts): "Clay 404: ..." or
+ * "Clay 410: ...", and from 2026-12-11 "HTTP 404: ..." or "HTTP 410: ..." (the scraper app drops the word Clay now that
+ * most URLs are this database's; agreed to accept both before it switches).
+ */
+const DEAD_MARK = /^(Clay|HTTP) (404|410)\b/;
 
 // As src/lib/enrich/inbound.ts (INTAKE_PATH, TOKEN_PATTERN): the receiving route's path and a token's shape.
 const INTAKE_PATH = "/api/enrich/intake/";
@@ -276,37 +283,50 @@ export function scraperApi({ base, key, fetchImpl = globalThis.fetch, timeoutMs 
  * Sends the intake's Test to a client's URL, as the scraper app's Test button
  * does, with the client's tag as its name: the URL works when the answer is a
  * 200 from this database's intake naming that client (and the name fits).
+ * A 429 is the intake busy, and the same Test is sent again after
+ * TEST_BUSY_WAITS_MS; any other answer, or none, counts at once.
  * Never returns or logs the URL.
  *
+ * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number, sleep?: (ms: number) => Promise<unknown> }} [o]  sleep: the waits (the tests record them)
  * @returns {Promise<{ ok: boolean, why: string | null }>}
  */
-export async function probeUrl(url, tag, { fetchImpl = globalThis.fetch, timeoutMs = 15_000 } = {}) {
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const res = await fetchImpl(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ test: true, source: JOB_TEST_SOURCE, client: tag }),
-      signal: ctl.signal,
-      redirect: "manual",
-    });
-    const text = await res.text();
-    let j = null;
+export async function probeUrl(url, tag, { fetchImpl = globalThis.fetch, timeoutMs = 15_000, sleep = pause } = {}) {
+  for (let busy = 0; ; busy++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
     try {
-      j = JSON.parse(text);
-    } catch {
-      /* not JSON */
+      const res = await fetchImpl(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ test: true, source: JOB_TEST_SOURCE, client: tag }),
+        signal: ctl.signal,
+        redirect: "manual",
+      });
+      const text = await res.text();
+      // 2026-12-11: the intake works 3 deliveries at once across all clients and answers 429 "busy" past that, so
+      // while the scraper app was sending, a Test often got it (19 of 152 cards on 12-10, each then waiting 15
+      // minutes for the next run). The same Test goes again after a short wait; a 429 on the last send fails as before.
+      if (res.status === 429 && busy < TEST_BUSY_WAITS_MS.length) {
+        clearTimeout(timer);
+        await sleep(TEST_BUSY_WAITS_MS[busy]);
+        continue;
+      }
+      let j = null;
+      try {
+        j = JSON.parse(text);
+      } catch {
+        /* not JSON */
+      }
+      if (res.status !== 200) return { ok: false, why: `its Test answered ${res.status}` };
+      if (!j || j.ok !== true || j.test !== true) return { ok: false, why: "its Test answered, but not as this database's intake" };
+      if (j.client_tag !== tag) return { ok: false, why: "its Test answered for another client" };
+      if (j.name_check && j.name_check.fits === false) return { ok: false, why: "its Test answered, but the client name does not fit" };
+      return { ok: true, why: null };
+    } catch (e) {
+      return { ok: false, why: e?.name === "AbortError" ? "its Test got no answer in time" : `its Test could not be sent: ${safeText(e?.message ?? e)}` };
+    } finally {
+      clearTimeout(timer);
     }
-    if (res.status !== 200) return { ok: false, why: `its Test answered ${res.status}` };
-    if (!j || j.ok !== true || j.test !== true) return { ok: false, why: "its Test answered, but not as this database's intake" };
-    if (j.client_tag !== tag) return { ok: false, why: "its Test answered for another client" };
-    if (j.name_check && j.name_check.fits === false) return { ok: false, why: "its Test answered, but the client name does not fit" };
-    return { ok: true, why: null };
-  } catch (e) {
-    return { ok: false, why: e?.name === "AbortError" ? "its Test got no answer in time" : `its Test could not be sent: ${safeText(e?.message ?? e)}` };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
