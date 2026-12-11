@@ -539,10 +539,51 @@ Columns (migration 047): `bounce_type`, `bounce_reason` (NDR snippet),
 visible to all roles) un-hides hard/unknown leads in the table; exports always
 exclude them.
 
-⚠ `node scripts/bounce-worker.mjs --test-classifier` currently fails 3/30: the
-built-in corpus still expects `hard` for the three policy-block NDRs that
-migration 072 deliberately reclassified as `policy`. Production behaviour is
-correct; the test expectations are stale.
+`node scripts/bounce-worker.mjs --test-classifier` passes 40/40 (2026-12-11:
+"no such recipient" beats a gateway name, Microsoft 5.4.1 is hard, 5.7.237
+"your organization's outbound email has been blocked" is `sender`).
+
+### Bounce recovery (migrations 150, 151, 154; 2026-12-10/11)
+
+Client decisions 2026-12-10: every bounce is read, a hard bounce stays out,
+everything else is re-checked and the valid ones come back.
+
+- **Read:** `scripts/bounce-folder-scan.mjs` walks each install's bounced
+  folder (read-only, sliced by reply id, `--resume`, `--below-scan` for older
+  bounces). The files live outside the repo and outside iCloud.
+- **Load:** `scripts/bounce-recovery-load.mjs` writes one `bounce_recovery` row
+  per (install, address): the latest bounce, its verdict, the Bison id and
+  status the scan saw, and the address class: `out` (a hard bounce on any
+  install, any date) or `recheck`. Hard always wins; a class only moves
+  recheck → out.
+- **Switch:** `enrich_settings.bounce_recovery`, with keys `enabled`,
+  `flag_out`, `restore`, `bison_reset` (Bison writes; off unless true),
+  `recheck_priority` and `recheck_max_per_run`. Every script is a dry run
+  without `--commit`.
+- **Re-check:** `scripts/bounce-recovery-recheck.mjs` queues the addresses
+  with no usable result into `validation_queue` (Reoon daily credits, as
+  every check). An address validated within `VALIDATION_REVALIDATE_DAYS` is
+  never queued, because the worker would drop it.
+- **Apply:** `scripts/bounce-recovery-apply.mjs` has two actions, `flag_out`
+  (marks an `out` address's lead bounced/hard) and `restore` (un-marks a lead
+  our database holds as bounced once its check says valid). Every change is
+  logged in `bounce_recovery_changes` with the fields before and after;
+  `--undo <run>` takes a run back.
+- **Bison's own mark:** `scripts/bounce-recovery-bison.mjs` (154). About 98%
+  of re-check addresses are not bounced in our database at all; Bison's
+  "bounced" status on the install where they bounced is what blocks them.
+  - The step sets such a contact to `unverified`
+    (`PATCH /api/leads/{id}/update-status`) when its check says valid under the
+    restore rule, and only if the contact still reads `bounced` and is the same
+    address. An `unsubscribed` contact is never touched.
+  - The campaign it bounced in keeps its own "bounced" row, so it is never
+    emailed there again.
+  - Every contact looked at is logged in `bounce_recovery_bison`.
+  - `--max` (at most 20,000) is required with `--commit`.
+  - `--undo <run>` sets the contacts that still read `unverified` to
+    `unsubscribed`, because Bison can't set "bounced" back.
+- **Tests:** `test-bounce-recovery-load.mjs`, `test-bounce-recovery-apply.mjs`
+  and `test-bounce-recovery-bison.mjs` (fake Bison), all local only.
 
 ---
 

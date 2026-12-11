@@ -45,6 +45,8 @@ export async function readSwitch(db) {
     enabled: v.enabled === true,
     flagOut: v.flag_out !== false,
     restore: v.restore !== false,
+    // Clearing Bison's "bounced" mark (scripts/bounce-recovery-bison.mjs) writes to Bison: off unless set true.
+    bisonReset: v.bison_reset === true,
     recheckPriority: int(v.recheck_priority, 2, 1, 4),
     recheckMaxPerRun: int(v.recheck_max_per_run, 20000, 1, 1_000_000),
   };
