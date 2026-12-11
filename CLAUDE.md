@@ -734,6 +734,36 @@ comparison starts when 152 is applied.
   days, each pushed-before status, values an insert brings, a failing read,
   the 5,000-row timing, and the real worker pushing the same leads twice).
 
+### New-lead batches: the switch (migration 153, 2026-12-11)
+
+Client decisions 2026-12-10: every 2 weeks, on the 1st and the 15th (UTC),
+every client that can receive leads gets new leads bought from AI Ark for up
+to $100, one person at a time with the database checked before each buy. The
+switch is `enrich_settings.new_lead_batches`, read only by
+`scripts/lib/new-leads/settings.mjs` (its own module, like the backfill's, so
+`scripts/lib/enrich/settings.mjs` and the push worker are untouched), and
+edited in its own section of the Companies settings sheet (admins; saved
+through `PUT /api/companies/settings` with the same checks, 409 and audit
+line as every switch). 153 seeds it OFF. **Nothing reads it yet: the batch
+job is step 5.**
+
+- Fields: on/off; `preview` (plan only) or `live`; `receivers` (every client
+  that can receive leads) or `listed` (`tags`), minus `exclude_tags`;
+  `usd_per_client` (100), `usd_batch_cap` (9,000), `min_balance` (10,000 AI
+  Ark credits), `days` ([1, 15]; 1 to 28, at most 4), `start_hour_utc` (14).
+- `usd_per_credit`: AI Ark's price of one credit, from its invoice. No
+  default; the switch can't be turned on without it, because the budget is
+  in dollars and AI Ark charges credits. `creditsFor()` turns dollars into
+  credits exactly (BigInt in millionths of a dollar; a float makes $0.30 at
+  $0.10 two credits).
+- `first_batch` is the save's own: turning the switch on sets it to the next
+  batch day whose start hour is still to come (`nextBatchDay()`), so switching
+  on mid-cycle buys nothing at once; turning it off clears it; the input's
+  value is ignored.
+- Test: `scripts/test-new-lead-batches.mjs` (local, 50 checks: the reads,
+  every refusal, the exact credits, the batch days, 153 twice, and the route
+  end to end with its audit line and 409).
+
 ### Push throughput — what actually made it fast (2026-08-28)
 
 Sustained rate is **~450–700 leads/min**. Four fixes got it there, in order of

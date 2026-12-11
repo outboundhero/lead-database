@@ -12,6 +12,7 @@ import {
   settingsFrom,
 } from "../../../scripts/lib/enrich/settings.mjs";
 import { backfillFrom, cleanDatabaseBackfill } from "../../../scripts/lib/backfill/settings.mjs";
+import { cleanNewLeadBatches, newLeadBatchesFrom } from "../../../scripts/lib/new-leads/settings.mjs";
 import { questionSettingsFrom } from "../../../scripts/lib/questions/settings.mjs";
 import { competitorsFor, geo, modes, peopleOrDefaults } from "@/lib/aiark/server";
 import type { RowStatus, WorkerState } from "@/lib/enrich/types";
@@ -38,6 +39,7 @@ import {
   type ModelSetting,
   type ModelStep,
   type NeverContactInboxesInput,
+  type NewLeadBatchesSettings,
   type OverlapSharingSettings,
   type PipelineSettings,
   type PipelineView,
@@ -156,11 +158,12 @@ export function companyPlanView(...args: Parameters<typeof companyPlan>): Compan
  * overlap_sharing, weekly_topup, never_contact_inboxes: migrations 134 to 136;
  * database_backfill: 138, read by scripts/lib/backfill/settings.mjs, since the
  * worker's settingsFrom does not know it; question_variables: 139, read by
- * scripts/lib/questions/settings.mjs, for the same reason).
+ * scripts/lib/questions/settings.mjs, for the same reason; new_lead_batches:
+ * 153, read by scripts/lib/new-leads/settings.mjs, for the same reason).
  */
 const SETTING_KEYS = [
   "company_pipeline", "people_pipeline", "personalisation", "spend_caps", "models", "linkedin_sources", "promotion",
-  "overlap_sharing", "weekly_topup", "never_contact_inboxes", "database_backfill", "question_variables",
+  "overlap_sharing", "weekly_topup", "never_contact_inboxes", "database_backfill", "question_variables", "new_lead_batches",
 ];
 /** aiark_company_runs.size_requested takes at most 10,000. */
 export const PULL_SIZE_LIMIT = 10_000;
@@ -228,7 +231,15 @@ export function normalizeSettings(rows: { key: string; value: unknown }[]): Pipe
     database_backfill: backfillOf(rows),
     // So does question_variables before 139.
     question_variables: questionVariablesOf(rows),
+    // And new_lead_batches before 153.
+    new_lead_batches: newLeadBatchesOf(rows),
   };
+}
+
+/** new_lead_batches as newLeadBatchesFrom reads it, its lists copied. */
+function newLeadBatchesOf(rows: { key: string; value: unknown }[]): NewLeadBatchesSettings {
+  const n = newLeadBatchesFrom(rows) as NewLeadBatchesSettings;
+  return { ...n, tags: [...n.tags], exclude_tags: [...n.exclude_tags], days: [...n.days] };
 }
 
 /** question_variables as questionSettingsFrom reads it, its client list copied. */
@@ -329,6 +340,7 @@ type SettingsRows = {
   never_contact_inboxes?: Record<string, unknown>;
   database_backfill?: Record<string, unknown>;
   question_variables?: Record<string, unknown>;
+  new_lead_batches?: Record<string, unknown>;
 };
 /** LinkedIn people runs: the most people bought at one company (D-P4-6), as settingsFrom reads it. */
 const PEOPLE_PER_COMPANY_MAX = 100;
@@ -351,7 +363,8 @@ const PEOPLE_PER_COMPANY_MAX = 100;
 export function cleanSettingsInput(
   input: unknown,
   current: PipelineSettings,
-  stored: Partial<SettingsRows> = {}
+  stored: Partial<SettingsRows> = {},
+  { now = new Date() }: { now?: Date } = {}
 ): { value: SettingsRows | null; errors: string[]; changes: string[] } {
   const errors: string[] = [];
   const body = obj(input);
@@ -507,6 +520,14 @@ export function cleanSettingsInput(
       };
     }
   }
+  // New-lead batches (153): optional, checked by scripts/lib/new-leads/settings.mjs, merged over the stored row.
+  // first_batch is the save's own: switching on sets the next batch day, switching off clears it.
+  let newLeads: NewLeadBatchesSettings | null = null;
+  if (body.new_lead_batches !== undefined) {
+    const v = cleanNewLeadBatches(body.new_lead_batches, { previous: current.new_lead_batches, now });
+    if (v.value) newLeads = v.value as NewLeadBatchesSettings;
+    else errors.push(...v.errors);
+  }
   if (errors.length) return { value: null, errors, changes: [] };
 
   const changes: string[] = [];
@@ -636,6 +657,26 @@ export function cleanSettingsInput(
     diff("question model", q0.question_model, question.question_model, modelText);
     questionChanged = changes.length > beforeQuestion;
   }
+  const beforeNewLeads = changes.length;
+  let newLeadsChanged = false;
+  if (newLeads) {
+    const n0 = current.new_lead_batches;
+    const usd = (v: number | null) => (v === null ? "not set" : `$${v.toLocaleString("en-US", { maximumFractionDigits: 6 })}`);
+    const whom = (v: string) => (v === "listed" ? "only the clients listed" : "every client that can receive leads");
+    diff("new-lead batches", n0.enabled, newLeads.enabled, said);
+    diff("new-lead batches' mode", n0.mode, newLeads.mode);
+    diff("new-lead batches' clients", n0.clients, newLeads.clients, whom);
+    diff("new-lead batches' client list", n0.tags, newLeads.tags, listText);
+    diff("clients left out of new-lead batches", n0.exclude_tags, newLeads.exclude_tags, listOf);
+    diff("dollars per client per batch", n0.usd_per_client, newLeads.usd_per_client, usd);
+    diff("AI Ark's dollars per credit", n0.usd_per_credit, newLeads.usd_per_credit, usd);
+    diff("most dollars a batch", n0.usd_batch_cap, newLeads.usd_batch_cap, usd);
+    diff("new-lead batches' lowest AI Ark balance", n0.min_balance, newLeads.min_balance, fmt);
+    diff("new-lead batch days", n0.days, newLeads.days, (v: number[]) => v.join(" and "));
+    diff("new-lead batches' start hour (UTC)", n0.start_hour_utc, newLeads.start_hour_utc);
+    diff("first new-lead batch", n0.first_batch, newLeads.first_batch, (v: string | null) => v ?? "none");
+    newLeadsChanged = changes.length > beforeNewLeads;
+  }
 
   const storedModels = obj(stored.models);
   const models: Record<string, unknown> = { ...storedModels };
@@ -676,6 +717,7 @@ export function cleanSettingsInput(
       ...(inboxes && inboxesChanged ? { never_contact_inboxes: { ...obj(stored.never_contact_inboxes), ...inboxes } } : {}),
       ...(backfill && backfillChanged ? { database_backfill: { ...obj(stored.database_backfill), ...backfill } } : {}),
       ...(question && questionChanged ? { question_variables: { ...obj(stored.question_variables), ...question } } : {}),
+      ...(newLeads && newLeadsChanged ? { new_lead_batches: { ...obj(stored.new_lead_batches), ...newLeads } } : {}),
     },
     errors,
     changes,
@@ -733,6 +775,12 @@ export function settingsInputOf(v: PipelineSettings): SettingsInput {
     },
     database_backfill: { ...v.database_backfill, tags: [...v.database_backfill.tags] },
     question_variables: questionInputOf(v.question_variables),
+    new_lead_batches: {
+      ...v.new_lead_batches,
+      tags: [...v.new_lead_batches.tags],
+      exclude_tags: [...v.new_lead_batches.exclude_tags],
+      days: [...v.new_lead_batches.days],
+    },
   };
 }
 

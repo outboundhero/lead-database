@@ -16,6 +16,7 @@ import {
   type DatabaseBackfillSettings,
   type Effort,
   type ModelStep,
+  type NewLeadBatchesSettings,
   type OverlapSharingSettings,
   type PipelineSettings,
   type PromotionInput,
@@ -26,6 +27,7 @@ import {
   type WeeklyTopupSettings,
 } from "@/lib/companies/types";
 import type { SharingClient } from "@/lib/sharing/types";
+import { newLeadBudget, nextBatchDay } from "../../../scripts/lib/new-leads/settings.mjs";
 
 // The pipeline's settings (enrich_settings), admins only: company pulls, people
 // runs, the LinkedIn searches, personalisation and promotion into leads (with
@@ -53,6 +55,12 @@ import type { SharingClient } from "@/lib/sharing/types";
 // words, the research's most searches, and the research and question models
 // (empty: the pipeline's). Each client's variables are edited on the Clay
 // tab (Client setup, Question variable); jobs start from the export popup.
+// And new-lead batches (migration 153, shipped off): the switch, preview or
+// live, which clients (every client that can receive leads, or a list, minus
+// the ones left out), the dollars per client and per batch, AI Ark's dollars
+// per credit (needed to switch on), the lowest AI Ark balance, the batch days
+// and start hour (UTC). Saving with the switch turned on sets the first batch
+// to the next batch day. Nothing runs the batches yet (step 5).
 
 const NOT_SENT = "__not_sent"; // a Select item can't have an empty value
 
@@ -109,8 +117,22 @@ function toInput(v: PipelineSettings): SettingsInput {
           },
         }
       : {}),
+    ...(v.new_lead_batches
+      ? {
+          new_lead_batches: {
+            ...v.new_lead_batches,
+            tags: [...v.new_lead_batches.tags],
+            exclude_tags: [...v.new_lead_batches.exclude_tags],
+            days: [...v.new_lead_batches.days],
+          },
+        }
+      : {}),
   };
 }
+
+/** Batch days as typed: whole numbers in order, once each; anything else stays as NaN so the save says what is wrong. */
+const daysIn = (values: string[]) => [...new Set(values.map((v) => Number(v.trim())))].sort((a, b) => (Number.isNaN(a) ? 1 : Number.isNaN(b) ? -1 : a - b));
+const usdText = (n: number) => `$${n.toLocaleString("en-US", { maximumFractionDigits: 6 })}`;
 
 const numberIn = (raw: string) => (raw.trim() === "" ? Number.NaN : Number(raw));
 const tagsIn = (values: string[]) => [...new Set(values.map((v) => v.trim().toUpperCase()).filter(Boolean))];
@@ -344,6 +366,8 @@ export function SettingsSheet({
     setForm((f) => (f?.database_backfill ? { ...f, database_backfill: { ...f.database_backfill, [k]: v } } : f));
   const setQuestion = <K extends keyof QuestionVariablesInput>(k: K, v: QuestionVariablesInput[K]) =>
     setForm((f) => (f?.question_variables ? { ...f, question_variables: { ...f.question_variables, [k]: v } } : f));
+  const setNewLeads = <K extends keyof NewLeadBatchesSettings>(k: K, v: NewLeadBatchesSettings[K]) =>
+    setForm((f) => (f?.new_lead_batches ? { ...f, new_lead_batches: { ...f.new_lead_batches, [k]: v } } : f));
 
   const save = async () => {
     if (!form || !state) return;
@@ -391,6 +415,9 @@ export function SettingsSheet({
   const ncFilter = state?.value.never_contact_inboxes?.filter;
   const db = form?.database_backfill;
   const qv = form?.question_variables;
+  const nl = form?.new_lead_batches;
+  const nlSaved = state?.value.new_lead_batches;
+  const nlBudget = nl ? newLeadBudget(nl) : null;
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -670,6 +697,124 @@ export function SettingsSheet({
                     <NumberField label="Largest pull" hint="People one top-up pull may buy, 1 to 10,000." value={wt.max_pull_size} min={1} max={10000} onChange={(n) => setTopup("max_pull_size", n)} />
                     <NumberField label="New pulls a day" hint="Top-up pulls started a day (UTC), 0 to 4." value={wt.pulls_per_day} min={0} max={4} onChange={(n) => setTopup("pulls_per_day", n)} />
                   </div>
+                </Section>
+              )}
+
+              {nl && (
+                <Section>
+                  <Switch
+                    label="New-lead batches"
+                    hint={
+                      nl.enabled
+                        ? `On: on each batch day below, every client it covers gets new leads bought from AI Ark for up to ${usdText(nl.usd_per_client)}, one person at a time with the database checked before every buy. ${
+                            nl.mode === "live" ? "Live: the leads are bought." : "Preview: a batch only plans who would get what and buys nothing."
+                          }`
+                        : nl.usd_per_credit === null || !Number.isFinite(nl.usd_per_credit)
+                          ? "Off. AI Ark charges credits and the budget is in dollars, so enter AI Ark's dollars per credit (from its invoice) below before switching on."
+                          : "Off: no batch runs."
+                    }
+                    checked={nl.enabled}
+                    onChange={(v) => setNewLeads("enabled", v)}
+                  />
+                  <p className="text-[12px] leading-relaxed text-muted-foreground">
+                    {nl.enabled && nlSaved?.enabled && nlSaved.first_batch
+                      ? `First batch: ${nlSaved.first_batch} at ${nlSaved.start_hour_utc}:00 UTC. Nothing is bought before it.`
+                      : nl.enabled
+                        ? `Saving sets the first batch to the next batch day (${nextBatchDay(new Date(), nl.days, nl.start_hour_utc)}), so switching on mid-cycle buys nothing at once.`
+                        : "Switching on sets the first batch to the next batch day, so nothing is bought at once."}{" "}
+                    The batch job that runs these isn&apos;t built yet (step 5): for now this only keeps the settings.
+                  </p>
+                  <div className="flex flex-wrap gap-3">
+                    <Field label="Mode" hint="Preview: a batch only plans who would get what. Live: the leads are bought.">
+                      <Select value={nl.mode} onValueChange={(v) => setNewLeads("mode", v === "live" ? "live" : "preview")}>
+                        <SelectTrigger size="sm" className="h-9 w-full rounded-full text-[13px]" aria-label="New-lead batches mode">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="preview">Preview</SelectItem>
+                          <SelectItem value="live">Live</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </Field>
+                    <Field
+                      label="Clients"
+                      hint="Every client that can receive leads: Active or Healthy, on the Groups tab, not churning, with places in its rules. New clients join by themselves."
+                    >
+                      <Select value={nl.clients} onValueChange={(v) => setNewLeads("clients", v === "listed" ? "listed" : "receivers")}>
+                        <SelectTrigger size="sm" className="h-9 w-full rounded-full text-[13px]" aria-label="New-lead batches clients">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="receivers">Every client that can receive leads</SelectItem>
+                          <SelectItem value="listed">Only the clients listed</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </Field>
+                  </div>
+                  {nl.clients === "listed" && <Clients label="New-lead batches" tags={nl.tags} onChange={(t) => setNewLeads("tags", t)} />}
+                  <Field label="Leave out" hint="These clients get no batch, whichever clients are chosen above.">
+                    <TagInput values={nl.exclude_tags} onChange={(v) => setNewLeads("exclude_tags", tagsIn(v))} placeholder="Add a client tag" maxTags={2000} />
+                  </Field>
+                  <div className="flex flex-wrap gap-3">
+                    <NumberField
+                      label="Dollars per client"
+                      hint="AI Ark credits bought for one client in one batch, in dollars, 1 to 10,000."
+                      value={nl.usd_per_client}
+                      min={1}
+                      max={10000}
+                      step={0.01}
+                      onChange={(n) => setNewLeads("usd_per_client", n)}
+                    />
+                    <NumberField
+                      label="AI Ark's dollars per credit"
+                      hint="What one AI Ark credit costs, from its invoice (the plan's price divided by its credits). Empty: not set, and the switch can't be turned on."
+                      value={nl.usd_per_credit ?? Number.NaN}
+                      min={0}
+                      max={10}
+                      step={0.000001}
+                      onChange={(n) => setNewLeads("usd_per_credit", Number.isFinite(n) ? n : null)}
+                    />
+                    <NumberField
+                      label="Most dollars a batch"
+                      hint="Every client of one batch together, 1 to 1,000,000."
+                      value={nl.usd_batch_cap}
+                      min={1}
+                      max={1000000}
+                      step={0.01}
+                      onChange={(n) => setNewLeads("usd_batch_cap", n)}
+                    />
+                    <NumberField
+                      label="Lowest AI Ark balance"
+                      hint="Buying stops before the balance goes under it (credits), 0 to 10,000,000."
+                      value={nl.min_balance}
+                      min={0}
+                      max={10000000}
+                      onChange={(n) => setNewLeads("min_balance", n)}
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-3">
+                    <Field label="Batch days (UTC)" hint="Days of the month, 1 to 28, at most 4.">
+                      <TagInput
+                        values={nl.days.map((d) => (Number.isFinite(d) ? String(d) : "?"))}
+                        onChange={(v) => setNewLeads("days", daysIn(v))}
+                        placeholder="Add a day"
+                        maxTags={4}
+                      />
+                    </Field>
+                    <NumberField
+                      label="Start hour (UTC)"
+                      hint="0 to 23; 14 is 6 AM Pacific."
+                      value={nl.start_hour_utc}
+                      min={0}
+                      max={23}
+                      onChange={(n) => setNewLeads("start_hour_utc", n)}
+                    />
+                  </div>
+                  <p className="text-[12px] leading-relaxed text-muted-foreground">
+                    {nlBudget && nl.usd_per_credit !== null
+                      ? `At ${usdText(nl.usd_per_credit)} a credit, ${usdText(nl.usd_per_client)} is ${nlBudget.clientCredits.toLocaleString("en-US")} credits per client, and a batch's ${usdText(nl.usd_batch_cap)} is ${nlBudget.batchCredits.toLocaleString("en-US")} credits: ${nlBudget.clientsPaidInFull.toLocaleString("en-US")} clients at the full amount.`
+                      : "Set AI Ark's dollars per credit to see what the dollars come to in credits."}
+                  </p>
                 </Section>
               )}
 

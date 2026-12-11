@@ -46,6 +46,14 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     promotion.auto_push (migration 140: the leads promotion adds are pushed
 //     into the listed clients' campaigns) is refused (400) while 140 is not
 //     applied here; left out, it keeps what is stored.
+//     Also optional, left out = kept as stored: new_lead_batches (migration
+//     153, checked by scripts/lib/new-leads/settings.mjs): the switch (it can't
+//     be turned on without AI Ark's dollars per credit), preview or live, the
+//     clients (every client that can receive leads, or a list, minus the ones
+//     left out), the dollars per client and per batch, the lowest AI Ark
+//     balance, the batch days (1 to 28, at most 4) and start hour (UTC).
+//     first_batch is the save's own: turning the switch on sets it to the next
+//     batch day, turning it off clears it.
 
 export const dynamic = "force-dynamic";
 

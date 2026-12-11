@@ -177,6 +177,34 @@ export interface PipelineSettings {
   database_backfill: DatabaseBackfillSettings;
   /** Question variables (migration 139), as scripts/lib/questions/settings.mjs questionSettingsFrom reads them. Ships off. */
   question_variables: QuestionVariablesSettings;
+  /** New-lead batches (migration 153), as scripts/lib/new-leads/settings.mjs newLeadBatchesFrom reads them. Ships off. */
+  new_lead_batches: NewLeadBatchesSettings;
+}
+
+/**
+ * New-lead batches (enrich_settings.new_lead_batches, migration 153): on the
+ * batch days (UTC), every client that can receive leads (or only the listed
+ * ones), minus the clients left out, gets new leads bought from AI Ark for up
+ * to usd_per_client dollars, the whole batch at most usd_batch_cap, buying
+ * stopping before the AI Ark balance goes under min_balance credits. Dollars
+ * become credits at usd_per_credit (AI Ark's price, from its invoice; null:
+ * not set, and the switch can't be turned on). first_batch is set by the save
+ * when the switch is turned on (the next batch day) and cleared when it is
+ * turned off. Preview only plans; live buys. Nothing reads it until step 5.
+ */
+export interface NewLeadBatchesSettings {
+  enabled: boolean;
+  mode: "preview" | "live";
+  clients: "receivers" | "listed";
+  tags: string[];
+  exclude_tags: string[];
+  usd_per_client: number;
+  usd_per_credit: number | null;
+  usd_batch_cap: number;
+  min_balance: number;
+  days: number[];
+  start_hour_utc: number;
+  first_batch: string | null;
 }
 
 /**
@@ -353,6 +381,8 @@ export interface SettingsInput {
   database_backfill?: DatabaseBackfillSettings;
   /** Optional: left out, what is stored is kept; concurrency is always kept as stored. */
   question_variables?: QuestionVariablesInput;
+  /** Optional: left out, what is stored is kept; first_batch is always set by the save, never taken from here. */
+  new_lead_batches?: NewLeadBatchesSettings;
 }
 
 // ── Runs, worker and counts ─────────────────────────────────────────────────
