@@ -39,7 +39,7 @@ export interface EnrichTableSummary {
   kind: "companies" | "people" | "inboxes" | "ai_ark";
   /**
    * Set on a table made from a template (migration 124): companies_v1 is a
-   * client's Companies table filled by pulls on the Companies tab. Null on a
+   * client's Companies table filled by pulls on the AI Ark tab. Null on a
    * hand-seeded table.
    */
   template?: string | null;

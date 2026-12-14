@@ -8,27 +8,31 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { TagInput } from "@/components/ui/ios/tag-input";
 import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
-import type {
-  LinkedinCounts,
-  LinkedinKind,
-  LinkedinLogEntry,
-  LinkedinOwnInput,
-  LinkedinPreview,
-  LinkedinSettingsCardProps,
-  LinkedinSettingsResponse,
-  LinkedinSettingsView,
-  NarrowedPlace,
-  PlaceView,
-  UnplacedValue,
+import {
+  LINKEDIN_ABOUT,
+  LINKEDIN_SHOWN,
+  type LinkedinCounts,
+  type LinkedinKind,
+  type LinkedinLogEntry,
+  type LinkedinOwnInput,
+  type LinkedinPreview,
+  type LinkedinSettingsCardProps,
+  type LinkedinSettingsResponse,
+  type LinkedinSettingsView,
+  type NarrowedPlace,
+  type PlaceView,
+  type UnplacedValue,
 } from "@/lib/linkedin/types";
 
-// The AI Ark tab's LinkedIn card (migration 128): each client's own places and
-// excluded keywords for its LinkedIn people search and its LinkedIn company
-// search, edited by a manager. Everything else a LinkedIn search sends is the
-// same for every client (the standard filters), shown read only. Loads and
-// saves through /api/aiark/linkedin-settings; every save is logged with the
-// lists before and after. Editing works with the LinkedIn searches switched
-// off: nothing here spends.
+// The AI Ark tab's LinkedIn (AI Ark data) card (migration 128; the label since
+// 2026-12-12, LINKEDIN_SHOWN): each client's own places and excluded keywords
+// for its LinkedIn people search and its LinkedIn company search, edited by a
+// manager. These are AI Ark searches, run on AI Ark with AI Ark credits; Clay is
+// not used. Everything else a LinkedIn search sends is the same for every client
+// (the standard filters) or the client's own Clay search lists, shown read only.
+// Loads and saves through /api/aiark/linkedin-settings; every save is logged
+// with the lists before and after. Editing works with the LinkedIn searches
+// switched off: nothing here spends.
 //
 // What a search would send is shown as it is edited (a preview, 400 ms after
 // the last change): the keywords AI Ark's request can't hold, which are
@@ -95,10 +99,13 @@ function errorsByField(errors: string[]) {
 const drafts = new Map<string, { version: string; draft: Draft }>();
 const draftKey = (tag: string, kind: LinkedinKind) => `${tag}|${kind}`;
 
-export function LinkedinSettingsCard({ tag, onSaved }: LinkedinSettingsCardProps) {
+export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChange }: LinkedinSettingsCardProps) {
   const [data, setData] = useState<LinkedinSettingsResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [kind, setKind] = useState<LinkedinKind>("people");
+  // The search on screen: the page's when it keeps it (a pull panel's edit link opens one), else the card's own.
+  const [ownKind, setOwnKind] = useState<LinkedinKind>("people");
+  const kind = shownKind ?? ownKind;
+  const setKind = onKindChange ?? setOwnKind;
   const [forms, setForms] = useState<Partial<Record<LinkedinKind, Draft>>>({});
   const [previews, setPreviews] = useState<Partial<Record<LinkedinKind, LinkedinPreview & { key: string }>>>({});
   const [previewing, setPreviewing] = useState(false);
@@ -113,7 +120,7 @@ export function LinkedinSettingsCard({ tag, onSaved }: LinkedinSettingsCardProps
       const res = await fetch(`/api/aiark/linkedin-settings?tag=${encodeURIComponent(tag)}`);
       const j = await res.json();
       if (mine !== seq.current) return;
-      if (!res.ok) throw new Error(j.error ?? "Could not load the LinkedIn settings");
+      if (!res.ok) throw new Error(j.error ?? `Could not load the ${LINKEDIN_SHOWN} settings`);
       const r = j as LinkedinSettingsResponse;
       const next: Partial<Record<LinkedinKind, Draft>> = {};
       for (const k of ["people", "companies"] as LinkedinKind[]) {
@@ -132,7 +139,7 @@ export function LinkedinSettingsCard({ tag, onSaved }: LinkedinSettingsCardProps
       setSaveErrors({});
     } catch (e) {
       if (mine !== seq.current) return;
-      setLoadError(e instanceof Error ? e.message : "Could not load the LinkedIn settings");
+      setLoadError(e instanceof Error ? e.message : `Could not load the ${LINKEDIN_SHOWN} settings`);
     }
   }, [tag]);
 
@@ -196,7 +203,7 @@ export function LinkedinSettingsCard({ tag, onSaved }: LinkedinSettingsCardProps
           signal: ctl.signal,
         });
         const j = await res.json();
-        if (!res.ok) throw new Error(j.error ?? "Could not work out the LinkedIn search");
+        if (!res.ok) throw new Error(j.error ?? `Could not work out the ${LINKEDIN_SHOWN} search`);
         setPreviews((p) => ({ ...p, [kind]: { ...(j as LinkedinPreview), key: previewKey } }));
       } catch (e) {
         if ((e as Error).name !== "AbortError") toast.error((e as Error).message);
@@ -241,14 +248,14 @@ export function LinkedinSettingsCard({ tag, onSaved }: LinkedinSettingsCardProps
           drafts.delete(draftKey(tag, k));
           await load();
         } else if (Array.isArray(j.errors)) setSaveErrors((e) => ({ ...e, [k]: j.errors }));
-        throw new Error(j.error ?? "Could not save the LinkedIn settings");
+        throw new Error(j.error ?? `Could not save the ${LINKEDIN_SHOWN} settings`);
       }
       const v = j.view as LinkedinSettingsView;
       setData((d) => (d ? { ...d, [k]: v } : d));
       // Edits made while the save was on its way stay on screen, as unsaved.
       setForms((f) => (f[k] === sent ? { ...f, [k]: draftOf(v) } : f));
       drafts.delete(draftKey(tag, k));
-      toast.success(j.unchanged ? "Nothing changed" : `LinkedIn ${k === "people" ? "people" : "company"} search saved for ${tag}`);
+      toast.success(j.unchanged ? "Nothing changed" : `${LINKEDIN_SHOWN} ${k === "people" ? "people" : "company"} search saved for ${tag}`);
       onSaved?.(v);
     } catch (e) {
       toast.error((e as Error).message);
@@ -269,10 +276,9 @@ export function LinkedinSettingsCard({ tag, onSaved }: LinkedinSettingsCardProps
     <section className="rounded-2xl bg-card p-4 shadow-ios">
       <div className="mb-3 flex items-start gap-3">
         <div className="min-w-0">
-          <h2 className="text-[15px] font-semibold tracking-tight">LinkedIn searches</h2>
+          <h2 className="text-[15px] font-semibold tracking-tight">{LINKEDIN_SHOWN} searches</h2>
           <p className="text-[12px] text-muted-foreground">
-            This client&apos;s own places and excluded keywords for its LinkedIn people search and company search. Everything else is the same for every
-            client.
+            {LINKEDIN_ABOUT} Edit this client&apos;s own places and excluded keywords for its people search and its company search here.
           </p>
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-2">
@@ -316,10 +322,10 @@ export function LinkedinSettingsCard({ tag, onSaved }: LinkedinSettingsCardProps
                 "rounded-full px-2.5 py-1 text-[12px] font-medium",
                 (kind === "people" ? sw.people : sw.companies) ? "bg-[var(--success)]/15 text-[var(--success)]" : "bg-muted text-muted-foreground"
               )}
-              title={`At most ${fmt(sw.peoplePerCompany)} people a company on a LinkedIn people run (one setting for every client).`}
+              title={`At most ${fmt(sw.peoplePerCompany)} people a company on a ${LINKEDIN_SHOWN} people run, one setting for every client.`}
             >
               {!sw.enabled
-                ? "LinkedIn searches off"
+                ? `${LINKEDIN_SHOWN} searches off`
                 : !sw.onList
                   ? "On, but not for this client"
                   : (kind === "people" ? sw.people : sw.companies)
@@ -488,13 +494,17 @@ function KindEditor({
 
       <div className="space-y-3 rounded-xl bg-muted/50 p-3">
         <div className="flex items-center gap-2">
-          <p className="text-[13px] font-medium">What a LinkedIn {kindWord} search sends</p>
+          <p className="text-[13px] font-medium">
+            What a {LINKEDIN_SHOWN} {kindWord} search sends
+          </p>
           {previewing && <Loader2 className="size-3.5 animate-spin text-muted-foreground" />}
           {shown && <span className="text-[12px] text-muted-foreground">with the lists on screen</span>}
         </div>
         <p className="text-[12.5px]">
           {fmt(plan.searches)} search{plan.searches === 1 ? "" : "es"}, {fmt(placesSent.length)} place{placesSent.length === 1 ? "" : "s"} searched
-          {view.kind === "people" ? " (the person's own place)" : " (any office; a LinkedIn pull keeps a company only when its head office is in the client's area)"}.
+          {view.kind === "people"
+            ? " (the person's own place)."
+            : " (any office). A pull of this search keeps a company only when its head office is in the client's area."}
         </p>
         {plan.blockers.length > 0 && (
           <ul className="space-y-1 rounded-xl bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
@@ -532,7 +542,7 @@ function Provenance({ view }: { view: LinkedinSettingsView }) {
   if (view.from === "rules_and_starter") {
     return (
       <p className="rounded-xl bg-[var(--warning)]/12 px-3 py-2 text-[12.5px] leading-relaxed">
-        No LinkedIn settings of its own yet: these are the client&apos;s rules places and the starter keywords
+        No settings of its own yet: these are the client&apos;s rules places and the starter keywords
         {view.starter.loaded ? ` (${fmt(view.starter.items)}, version ${view.starter.version ?? "?"})` : " (not loaded yet)"}. Save to keep its own copy.
       </p>
     );
@@ -553,7 +563,7 @@ function NotSearched({ notSearched, narrowed, rules }: { notSearched: PlaceView[
   if (!rules.places) {
     return (
       <p className="text-[12.5px] text-muted-foreground">
-        The client&apos;s sending rules hold no places, so its LinkedIn places are searched as they are.
+        The client&apos;s sending rules hold no places, so its places here are searched as they are.
       </p>
     );
   }

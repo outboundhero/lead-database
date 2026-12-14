@@ -7,7 +7,7 @@ import { workerState } from "@/lib/enrich/queries";
 // AI Ark run tables (kind ai_ark) come last, newest first, with their run.
 // A run's `finishing` is the AI Ark tab's own test (RUN_FIELDS): cancelled,
 // and still holding the export it paid for. `template` is set on a client's
-// Companies table made by the Companies tab's pulls (companies_v1), which
+// Companies table made by the AI Ark tab's pulls (companies_v1), which
 // comes before any hand-seeded Companies table of the same client.
 
 export const dynamic = "force-dynamic";

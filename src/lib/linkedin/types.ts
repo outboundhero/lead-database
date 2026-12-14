@@ -26,6 +26,18 @@ import type { EmployeeBand, PeopleFilters } from "@/lib/aiark/types";
 export type LinkedinKind = "people" | "companies";
 export const LINKEDIN_KINDS: LinkedinKind[] = ["people", "companies"];
 
+/**
+ * What every screen calls the LinkedIn sources (2026-12-12; the client asked
+ * whether "LinkedIn" meant Clay or AI Ark). Display only: it is never written.
+ * Stored values keep "LinkedIn" (LINKEDIN_LABELS in
+ * scripts/lib/aiark/linkedin-labels.mjs, which isLinkedinSource matches by
+ * that prefix), and so do the server's and the worker's messages.
+ */
+export const LINKEDIN_SHOWN = "LinkedIn (AI Ark data)";
+/** What it is, for the hints: the repo holds nothing on where AI Ark's own data comes from, so the screens don't say. */
+export const LINKEDIN_ABOUT =
+  "An AI Ark search that uses the client's places and keywords from its Clay LinkedIn search. It runs on AI Ark and uses AI Ark credits. Clay is not used.";
+
 /** A place in client_targeting's format: codes, the geo reference's city spelling. */
 export interface PlaceEntry {
   country: string;
@@ -236,13 +248,19 @@ export interface LinkedinSettingsCardProps {
   tag: string;
   /** Called after a save, so the page can reload what depends on it. */
   onSaved?: (view: LinkedinSettingsView) => void;
+  /**
+   * The search on screen, when the page keeps it (a pull panel's edit link opens
+   * the search it names); the card keeps its own when left out.
+   */
+  kind?: LinkedinKind;
+  onKindChange?: (kind: LinkedinKind) => void;
 }
 
-/** The source picker on the Companies tab's pull and people panels. */
+/** The source picker on the AI Ark tab's Pull companies and Find people panels. */
 export type PullSource = "ai_ark" | "linkedin";
 export const PULL_SOURCES: PullSource[] = ["ai_ark", "linkedin"];
 
-/** What the Companies tab's panels show for a LinkedIn source (GET /api/companies/setup and /people/setup add it as `linkedin`). */
+/** What the pull and people panels show for a LinkedIn source (GET /api/companies/setup and /people/setup add it as `linkedin`). */
 export interface LinkedinPlanView {
   kind: LinkedinKind;
   switch: LinkedinSwitchView;

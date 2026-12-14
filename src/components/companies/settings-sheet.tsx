@@ -27,10 +27,11 @@ import {
   type WeeklyTopupSettings,
 } from "@/lib/companies/types";
 import type { SharingClient } from "@/lib/sharing/types";
+import { LINKEDIN_ABOUT, LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 import { newLeadBudget, nextBatchDay } from "../../../scripts/lib/new-leads/settings.mjs";
 
 // The pipeline's settings (enrich_settings), admins only: company pulls, people
-// runs, the LinkedIn searches, personalisation and promotion into leads (with
+// runs, the LinkedIn (AI Ark data) searches, personalisation and promotion into leads (with
 // the push of the leads it adds into the clients' campaigns, migration 140),
 // each switch with its client list (an empty list covers no client), their caps,
 // the daily spend caps (OpenAI, Reoon, and the calls of each email finder and
@@ -518,20 +519,20 @@ export function SettingsSheet({
               {ls && (
                 <Section>
                   <Switch
-                    label="LinkedIn searches"
+                    label={`${LINKEDIN_SHOWN} searches`}
                     hint={
                       ls.enabled
-                        ? "On, for the clients listed below: managers can pull their companies and look for their people through each client's LinkedIn search."
-                        : "Off: no LinkedIn pull or people run can start. Each client's LinkedIn places and keywords can still be edited on the AI Ark tab."
+                        ? `On, for the clients listed below: managers can pull their companies and find their people with each client's ${LINKEDIN_SHOWN} search. ${LINKEDIN_ABOUT}`
+                        : `Off: no ${LINKEDIN_SHOWN} pull or people run can start. Each client's places and keywords for it can still be edited on the AI Ark tab. ${LINKEDIN_ABOUT}`
                     }
                     checked={ls.enabled}
                     onChange={(v) => setLinkedin("enabled", v)}
                   />
-                  <Clients label="LinkedIn searches" tags={ls.tags} onChange={(t) => setLinkedin("tags", t)} />
+                  <Clients label={`${LINKEDIN_SHOWN} searches`} tags={ls.tags} onChange={(t) => setLinkedin("tags", t)} />
                   <div className="flex flex-wrap gap-3">
                     <NumberField
                       label="People a company"
-                      hint="The most people one LinkedIn people run buys at one company, 1 to 100."
+                      hint={`The most people one ${LINKEDIN_SHOWN} people run buys at one company, 1 to 100.`}
                       value={ls.people_per_company}
                       min={1}
                       max={100}
@@ -539,7 +540,7 @@ export function SettingsSheet({
                     />
                   </div>
                   <p className="text-[12px] leading-relaxed text-muted-foreground">
-                    A LinkedIn company search also needs company pulls on for the client; a LinkedIn people search needs people runs on.
+                    A {LINKEDIN_SHOWN} company search also needs company pulls on for the client; its people search needs people runs on.
                   </p>
                 </Section>
               )}

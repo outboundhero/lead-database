@@ -5,6 +5,7 @@ import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { TRACK_LABELS, type Candidate, type CandidatePick, type CandidateVerdict, type CandidatesPage } from "@/lib/companies/types";
+import { LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 
 // A people run's candidates: everyone its Look saw, with the free screen's
 // verdict and the pick, read in keyset pages of 100 from
@@ -16,11 +17,11 @@ export const VERDICT: Record<CandidateVerdict, { label: string; cls: string; hin
   held: { label: "In the database", cls: "bg-[var(--success)]/15 text-[var(--success)]", hint: "A lead with the same name at the company is already held, so the company is skipped." },
   never_contact: { label: "Never contact", cls: "bg-destructive/12 text-destructive", hint: "On the never-contact list." },
   bounced: { label: "Bounced", cls: "bg-destructive/12 text-destructive", hint: "A lead of theirs bounced." },
-  outside: { label: "Outside the area", cls: "bg-muted text-muted-foreground", hint: "Their own place is outside the client's area (on a LinkedIn run, also when no office of their company is inside it)." },
-  excluded: { label: "Excluded", cls: "bg-muted text-muted-foreground", hint: "The company or the title matches the client's exclusions (or, on a LinkedIn run, its LinkedIn keywords)." },
+  outside: { label: "Outside the area", cls: "bg-muted text-muted-foreground", hint: `Their own place is outside the client's area. On a ${LINKEDIN_SHOWN} run, also when no office of their company is inside it.` },
+  excluded: { label: "Excluded", cls: "bg-muted text-muted-foreground", hint: `The company or the title matches the client's exclusions, or on a ${LINKEDIN_SHOWN} run, the keywords of that search.` },
   no_track: { label: "No track", cls: "bg-muted text-muted-foreground", hint: "Their title holds none of the tracks' phrases." },
   bought_before: { label: "Bought before", cls: "bg-[var(--warning)]/15 text-[var(--warning)]", hint: "Another run bought them: copied free with their email, if they had one." },
-  no_company: { label: "No company", cls: "bg-muted text-muted-foreground", hint: "AI Ark gives no company for them (LinkedIn runs), so they are never picked." },
+  no_company: { label: "No company", cls: "bg-muted text-muted-foreground", hint: `AI Ark gives no company for them, so they are never picked. This happens on ${LINKEDIN_SHOWN} runs.` },
 };
 
 export const PICK: Record<CandidatePick, string> = {

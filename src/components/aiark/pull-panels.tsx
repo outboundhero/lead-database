@@ -3,27 +3,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { FiltersCard, isActive, PlanCard, PullCard, PullsCard } from "@/components/companies/pull-panel";
+import { type EditTarget, FiltersCard, isActive, PlanCard, PullCard, PullsCard } from "@/components/companies/pull-panel";
 import { PeoplePanel } from "@/components/companies/people-panel";
 import type { CompaniesSetup, CompanyRun, PeopleRun, PeopleSetup } from "@/lib/companies/types";
 
-// Pulls start from the Clay tab (2026-12-08): a client's Companies table pulls
-// companies (AI Ark or LinkedIn, Clay's Find Companies) and its People table
-// finds people (Clay's Find People), into those same tables. The panels are
-// the ones the Companies tab used to hold, read when the sheet opens and
-// polled only while it is open, on the Companies tab's rules: every 5 s while
-// something is being worked, else every 20 s, a hung request given up after 30 s.
+// The AI Ark tab's Pull companies and Find people (2026-12-12; the client: "AI
+// Ark company and people pulls live only in the AI Ark tab, and the Clay tab is
+// only Clay"). They were a sheet on the Clay tab from 2026-12-08, and on the
+// Companies tab before that. Pull companies brings companies into the client's
+// Companies table on the Clay tab; Find people brings people into its People
+// table, at its companies or in its places. Either can search AI Ark with the
+// client's rules or use LinkedIn (AI Ark data): an AI Ark search with the
+// client's places and keywords from its Clay LinkedIn search. It runs on AI Ark
+// and uses AI Ark credits; nothing here calls Clay. The rows still land in the
+// same Clay-tab tables. Read when the section opens and polled while it is
+// shown: every 5 s while something is being worked, else every 20 s, a hung
+// request given up after 30 s.
 
 export type PullKind = "companies" | "people";
-
-const TITLES: Record<PullKind, string> = { companies: "Pull companies", people: "Find people" };
-const ABOUT: Record<PullKind, string> = {
-  companies:
-    "Companies from AI Ark or LinkedIn in the client's places, into this Companies table, where the pipeline finds their websites and general emails.",
-  people:
-    "People from LinkedIn in the client's places, or at the companies already in its Companies table, into its People table, where the email finders run.",
-};
 
 /** One request that gives up after 30 s, or null when it failed. */
 async function getJson<T>(url: string): Promise<{ ok: boolean; body: T | null; error: string | null }> {
@@ -66,38 +63,31 @@ function usePoll(on: boolean, busy: boolean, tick: () => Promise<void>) {
   }, [on, busy, tick]);
 }
 
-/** The pull sheet of a client's Companies or People table on the Clay tab. */
-export function PullSheet({
+/**
+ * Pull companies (the pull, its pulls, what AI Ark will be asked, the company
+ * filters) or Find people (the people panel) for one client, as one column.
+ * Key it per kind and client: what it shows is read afresh for each.
+ */
+export function PullPanels({
   kind,
   tag,
-  open,
-  onOpenChange,
+  reloadKey,
   onChanged,
+  onEdit,
 }: {
   kind: PullKind;
   tag: string;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  /** A pull or run started or ended: the Clay tab reads its tables again. */
+  /**
+   * Changes when the panels should read their setup again: the People filters
+   * or a LinkedIn (AI Ark data) search was saved beside them, or the page was
+   * reloaded. A count stays while the versions it was made for are current.
+   */
+  reloadKey: number;
+  /** A pull or people run started or ended: the AI Ark tab reads its balance again. */
   onChanged: () => void;
+  /** An edit link: the People filters, or a LinkedIn (AI Ark data) search, beside the panels. */
+  onEdit: (to: EditTarget) => void;
 }) {
-  return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="w-full overflow-y-auto sm:max-w-3xl">
-        <SheetHeader>
-          <SheetTitle>
-            {TITLES[kind]} · {tag}
-          </SheetTitle>
-          <SheetDescription>{ABOUT[kind]}</SheetDescription>
-        </SheetHeader>
-        {/* keyed: what is shown belongs to one client and one kind, and is read afresh each time the sheet opens */}
-        {open && <PullBody key={`${kind}|${tag}`} kind={kind} tag={tag} onChanged={onChanged} />}
-      </SheetContent>
-    </Sheet>
-  );
-}
-
-function PullBody({ kind, tag, onChanged }: { kind: PullKind; tag: string; onChanged: () => void }) {
   const [setup, setSetup] = useState<CompaniesSetup | null>(null);
   const [runs, setRuns] = useState<CompanyRun[]>([]);
   const [people, setPeople] = useState<PeopleSetup | null>(null);
@@ -126,12 +116,13 @@ function PullBody({ kind, tag, onChanged }: { kind: PullKind; tag: string; onCha
     setPeopleRuns(r.body.runs);
   }, [q]);
 
+  // On opening, and again whenever reloadKey changes.
   useEffect(() => {
     load();
     if (kind === "people") loadPeople();
-  }, [kind, load, loadPeople]);
+  }, [kind, load, loadPeople, reloadKey]);
 
-  // Company pulls: their progress, and the Clay tab's tables when one ends.
+  // Company pulls: their progress, and the balance when one ends.
   const pulling = runs.some(isActive);
   const tickRuns = useCallback(async () => {
     const r = await getJson<{ runs: CompanyRun[] }>(`/api/companies/runs?${q}`);
@@ -180,7 +171,7 @@ function PullBody({ kind, tag, onChanged }: { kind: PullKind; tag: string; onCha
 
   if (error && !setup) {
     return (
-      <div className="m-4 rounded-2xl bg-destructive/10 p-4 text-[13px] text-destructive">
+      <div className="rounded-2xl bg-destructive/10 p-4 text-[13px] text-destructive">
         {error}{" "}
         <button type="button" className="font-semibold underline" onClick={() => (kind === "people" ? (load(), loadPeople()) : load())}>
           Try again
@@ -197,7 +188,7 @@ function PullBody({ kind, tag, onChanged }: { kind: PullKind; tag: string; onCha
   }
 
   return (
-    <div className="flex flex-col gap-4 px-4 pb-8">
+    <div className="flex flex-col gap-4">
       {kind === "companies" ? (
         <>
           <PullCard
@@ -209,10 +200,11 @@ function PullBody({ kind, tag, onChanged }: { kind: PullKind; tag: string; onCha
               onChanged();
             }}
             onReload={load}
+            onEdit={onEdit}
           />
           <PullsCard tag={tag} runs={runs} onCancel={cancel} />
           <PlanCard tag={tag} setup={setup} />
-          <FiltersCard tag={tag} setup={setup} />
+          <FiltersCard setup={setup} onEdit={onEdit} />
         </>
       ) : (
         <PeoplePanel
@@ -226,6 +218,7 @@ function PullBody({ kind, tag, onChanged }: { kind: PullKind; tag: string; onCha
           }}
           onChanged={loadPeople}
           onReload={loadPeople}
+          onEdit={onEdit}
         />
       )}
     </div>

@@ -176,7 +176,7 @@ export async function POST(req: NextRequest) {
     }
     if (result === "template") {
       return NextResponse.json(
-        { error: "This Companies table takes only the companies its pulls bring in on the Companies tab, not CSV rows" },
+        { error: "This Companies table takes only the companies its pulls bring in on the AI Ark tab, not CSV rows" },
         { status: 409 }
       );
     }

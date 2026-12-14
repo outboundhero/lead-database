@@ -428,6 +428,8 @@ scripts/lib/enrich/prompt-editor.mjs       - The prompt editor's server side: wh
 src/app/api/enrich/prompts/route.ts        - GET/PUT/DELETE a client's own text for P#60, P#61, G#48, G#49 (139)
 src/components/clay/client-setup-sheet.tsx - The Clay tab's Client setup sheet: Prompts, Location, Question variable (139)
 src/components/clay/prompts-tab.tsx        - Its Prompts tab: each step's text, placeholder chips, Save, Reset to Clay original (139)
+src/components/aiark/pull-panels.tsx       - The AI Ark tab's Pull companies and Find people: the pull and people panels (2026-12-12)
+src/lib/aiark/sections.ts                  - The AI Ark tab's sections (?section=) and aiArkHref, the one link format to them
 scripts/lib/enrich/email-verdict.mjs       - Who found or approved a promoted address: the lead's validation status and source
 scripts/lib/enrich/pull-no-email.mjs       - AI Ark pulls' people with no email: copied into the People table, found addresses handed back
 scripts/clay-fetch-tables.mjs              - Reads clients' Clay tables, read only, for the originals loads (its files hold keys: 0700/0600)
@@ -2823,8 +2825,14 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   URLs (migration 129)"). The no-email rows of a client's uploads go to its People
   (pipeline) table, held (see "Upload no-email rows (migration 130)"), and so, once
   the client is on People runs, do the people its AI Ark tab pulls bought with no
-  email (see "People with no email go to the email finders" below).
-- **AI Ark tab** (`/leads/ai-ark`): pick a client, see what AI Ark will be asked
+  email (see "People with no email go to the email finders" below). No pull starts on
+  the Clay tab (2026-12-12): every AI Ark pull starts on the AI Ark tab and its rows land
+  here; old `?pull=` links redirect there (see "Pulls on the AI Ark tab" under "LinkedIn
+  sources"). Its "AI Ark runs" tab still lists each people pull's own table.
+- **AI Ark tab** (`/leads/ai-ark`): once a client is picked, three sections
+  (`?section=`, `src/lib/aiark/sections.ts`, since 2026-12-12): **Pull people** (this
+  bullet, the default), **Pull companies** and **Find people** (see "Pulls on the AI Ark
+  tab" under "LinkedIn sources"). Pull people: pick a client, see what AI Ark will be asked
   (locations and exclusion terms from `client_targeting`, job titles / seniority /
   company size from `client_people_filters`), count (People Preview, 1 credit a
   search), then pull. Each pull is an `aiark_runs` row and its own Clay-tab table
@@ -3328,14 +3336,18 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   worker running lacks them. Since 2026-11-21 it also lists `pull_no_email` (it copies
   AI Ark pulls' people with no email into People tables and hands found addresses
   back); the heartbeat has no new info field for it.
+- **The pull** (the AI Ark tab's **Pull companies** since 2026-12-12; a sheet on the
+  Clay tab from 2026-12-08; the Companies tab before that, see "Pulls on the AI Ark
+  tab"): what AI Ark will be asked, its company filters (read only: size and industries
+  are saved with the People filters beside it), count (one Company Search page per
+  search: 0.5 credit, plus 0.1 for each further search), pull (up to 100,000: over
+  `max_pull_size` in parts of that size, see "Every match, in parts"), the 10 newest
+  pulls with Cancel (one row a part).
 - **The Companies tab** (`/leads/companies`, manager and up; the settings sheet is
-  admin): pick a client, see what AI Ark will be asked, its company filters (read
-  only: size and industries are saved on the AI Ark tab), count (one Company Search
-  page per search: 0.5 credit, plus 0.1 for each further search), pull (up to 100,000:
-  over `max_pull_size` in parts of that size, see "Every match, in parts"), the 10
-  newest pulls with Cancel (one row a part), counts by outcome that open the
-  Clay section filtered (`?q=`, `?status=`, `?f=col:is.<value>`), and the listed
-  companies in keyset pages (no OFFSET, no row limit). Routes under
+  admin): pick a client, see counts by outcome that open the Clay section filtered
+  (`?q=`, `?status=`, `?f=col:is.<value>`), and the listed companies in keyset pages
+  (no OFFSET, no row limit); its Pull companies and Find people buttons open the AI
+  Ark tab's sections (`aiArkHref`). Routes under
   `src/app/api/companies/` (setup, count, runs, runs/cancel, list, settings), shared
   code in `src/lib/companies/server.ts`. The pull route refuses (409) while pulls are
   off, the worker is offline or lacks `company_runs` (or `company_parts`, for a pull in
@@ -3809,13 +3821,15 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
 - **The Companies tab, phases 2 and 3:** pills for the originals loaded, the people
   switch and today's spend against the caps; "Steps waiting for keys" (from the
   worker's heartbeat); counts by what each listed company shows, people (looked at,
-  held, bought, approved, waiting for Enrichley, no email) and inboxes; the people
-  panel (eligible companies, the tracks read only, the estimate, Look, the candidates,
-  Buy or Cancel, the 10 newest runs); the fit panel (see "Fit scoring") with a "Fit
-  review" link; the list with general emails and up to 3 people inline, the fit score
-  and home-office flag (the scorer's reason on hover), and the filters "with people
-  emails", "with a general email", "fit score at least" and "home office"; "All N"
+  held, bought, approved, waiting for Enrichley, no email) and inboxes; the fit panel
+  (see "Fit scoring") with a "Fit review" link; the list with general emails and up
+  to 3 people inline, the fit score and home-office flag (the scorer's reason on
+  hover), and the filters "with people emails", "with a general email", "fit score at
+  least" and "home office"; "All N"
   opens one company's inboxes and people (`GET /api/companies/contacts`, keyset).
+  The people panel (eligible companies, the tracks read only, the estimate, Look, the
+  candidates, Buy or Cancel, the 10 newest runs) is the AI Ark tab's **Find people**
+  since 2026-12-12 (see "Pulls on the AI Ark tab"); it left the Companies tab on 12-08.
   Routes (manager and up): `GET /api/companies/people/setup?tag=`, `GET` and `POST
   /api/companies/people/runs` (409 while people runs are off or the client is not on
   their list, without a `people_runs` worker, with a run going, the originals or tracks
@@ -3883,8 +3897,9 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
 - **Before a push:** stop the worker; on the local database with 125 to 127 applied run
   `test-originals.mjs`, `test-pipeline-v2.mjs`, `test-companies.mjs`, `test-people.mjs`,
   `test-fit.mjs`, `test-clay-tools.mjs`, `test-ai-examples.mjs`, `test-found-emails.mjs`,
-  `test-originals-by-name.mjs`, `test-personalisation-originals.mjs`, `test-competitors.mjs`
-  and `AIARK_TEST_TAG=<a local cleaning client> test-aiark.mjs`; then `npx tsc --noEmit`,
+  `test-originals-by-name.mjs`, `test-personalisation-originals.mjs`, `test-competitors.mjs`,
+  `test-tab-split.mjs` (no database) and `AIARK_TEST_TAG=<a local cleaning client>
+  test-aiark.mjs`; then `npx tsc --noEmit`,
   `npx eslint`, `npx next build`; then the scans of the added lines, from a scratch
   folder outside the repo: client names (any case) and tags of 3 or more characters
   (exact case) from `client_tags`, the shorter tags checked by hand, anything shaped
@@ -4249,27 +4264,80 @@ spends nothing.
     gets the exact addresses only. About 0.2 s a person from outside Sydney, mostly the round
     trip. It would have caught 4 of the test's 5; the 5th's address belongs to a lead with
     another name.
-  - *UI*: the pull panels left the Companies tab. On the Clay tab a client's pipeline
-    Companies table has **Pull companies** and its People table **Find people**, each a sheet
-    (`src/components/clay/pull-sheets.tsx`) holding the same panels, loaded and polled only
-    while open. The Companies tab links there (`/leads/clay?client=TAG&kind=people&pull=people`,
-    which the Clay tab reads). The LinkedIn panel's Filters line now says where the lists come
-    from (`filtersFrom`: clay, saved or the standard ones).
+  - *UI (2026-12-08 to 2026-12-12)*: the pull panels left the Companies tab for a sheet on
+    the Clay tab (`src/components/clay/pull-sheets.tsx`, opened by **Pull companies** on a
+    client's Companies table and **Find people** on its People table, and by the Companies
+    tab's `/leads/clay?client=TAG&kind=people&pull=people`). Since 2026-12-12 they are on
+    the AI Ark tab and the sheet is gone: see "Pulls on the AI Ark tab" below. The LinkedIn
+    panel's Filters line says where the lists come from (`filtersFrom`: clay, saved or the
+    standard ones).
   - *LinkedIn is the panels' default (2026-12-08, user: "make linkedin the default in the
     panels")*: Pull companies and Find people open on Search = LinkedIn whenever
     `linkedinWhyNot` finds nothing against it (switch on, client listed, the pipeline it needs
     on, a worker that does LinkedIn), and on AI Ark otherwise. A manager's own pick of a source
-    stays until the sheet closes (the sheet body is keyed per kind and client, so it resets);
-    the people panel waits for its setup before choosing, since a null reason while loading
-    is not "usable". The switch was put on for 106 clients the same day (enrich_settings).
+    stays until the section or the client changes (the panels are keyed per section and
+    client, so it resets); the people panel waits for its setup before choosing, since a
+    null reason while loading is not "usable". The switch was put on for 106 clients the same day (enrich_settings).
   - *A linked client never lands on another client's table (2026-12-08)*: the Clay tab's
     `?client=TAG` link (the Companies tab's Pull companies / Find people) used to fall back to
     the first client's Companies table when TAG had no table of that kind, and its pull sheet
     then opened for THAT client. Now TAG's own tables of another kind open first; with no
-    tables at all, TAG keeps its own "no Clay tables yet" card (`bareTag`) whose buttons and
-    sheet are TAG's. Its first pull makes all three tables (`ensureTemplateTable` and
-    `createPeopleRun` call `ensurePipelineTables`), `onChanged` reloads the list and the page
-    moves to them with the sheet still open (its body is keyed per kind and client).
+    tables at all, TAG keeps its own "no Clay tables yet" card (`bareTag`), which since
+    2026-12-12 sends it to the AI Ark tab (Open the AI Ark tab: `?client=TAG&section=
+    pull-companies`). Its first pull there makes all three tables (`ensureTemplateTable` and
+    `createPeopleRun` call `ensurePipelineTables`).
+- **Pulls on the AI Ark tab, and the name "LinkedIn (AI Ark data)" (2026-12-12, no
+  migration; the client, testing: "Keep AI Ark and Clay separate in the UI: AI Ark company
+  and people pulls live only in the AI Ark tab, and the Clay tab is only Clay. Data from
+  both can still land in the same tables", and "Which source is 'LinkedIn'? Is it Clay's
+  Find Companies/People from LinkedIn or AI Ark?").** This reverses 12-08's "it should be
+  in clay tab section only" for the pulls: don't move them back.
+  - *The AI Ark tab* has three sections once a client is picked (`?section=`,
+    `src/lib/aiark/sections.ts`: `sectionOf`, and `aiArkHref`, the one link format):
+    **Pull people** (the people pulls, unchanged, the default), **Pull companies** and
+    **Find people** (`src/components/aiark/pull-panels.tsx`: the Clay sheet's body, moved as
+    it was: read when the section opens, polled every 5 s while something is worked, else
+    every 20 s, a hung request dropped after 30 s, Cancel, and the AI Ark balance read again
+    when a pull starts or ends). The strip and the two panels need only the client, so
+    they open even when the tab's own setup (`/api/aiark/setup`, up to 5 s for the
+    balance) failed; Reload reads them again too. The client's rules, its People filters
+    and the LinkedIn (AI Ark data) card stay on the left in every section; a section switch
+    is a `router.replace` on the same page, so nothing on the left loses its edits. The
+    panels' edit links (an `onEdit` callback, no navigation) scroll to the People filters
+    (element id `people-filters`) or to the LinkedIn card (`linkedin-searches`), opened on
+    the search they name (the page holds the card's `kind`). A People filters save, a
+    LinkedIn save and Reload make the panels read their setup again (`reloadKey`), not
+    remount them: a count stays while the versions it was made for are current, so a
+    LinkedIn save leaves an AI Ark search's count standing.
+    While the People filters hold edits not saved (`edited`, not `dirty`: a client with
+    nothing saved and nothing changed has nothing to save), both sections say the pulls
+    use the saved filters. The AI Ark source is "AI Ark search" in Pull companies and "At
+    its companies (AI Ark)" in Find people (people at the companies in the client's
+    Companies table).
+  - *The Clay tab* has no Pull companies or Find people: its "no Clay tables yet" cards
+    and an empty pipeline table point to the AI Ark tab. An old link
+    (`/leads/clay?client=TAG&kind=…&pull=companies|people`) goes to
+    `/leads/ai-ark?client=TAG&section=pull-companies|find-people` (with no `?client=`, the
+    AI Ark tab asks for one), and no table opens while it does. Its "AI Ark runs" tab and
+    run picker stay as they were (removing them was not agreed): the AI Ark tab's "Open
+    table" lands there, and "Add to the database" for a cancelled pull lives there.
+  - *The Companies tab*'s card says pulls are on the AI Ark tab; its Pull companies and
+    Find people buttons open those sections.
+  - *The name:* every screen calls the source **LinkedIn (AI Ark data)** (`LINKEDIN_SHOWN`
+    in `src/lib/linkedin/types.ts`): the source picker, run badges, the plan box, confirms,
+    the Start button, the LinkedIn card (title, pill, preview, toasts), the settings
+    sheet's switch, client list and hints, the candidates' hints and the Lists page. Its
+    hint (`LINKEDIN_ABOUT`): "An AI Ark search that uses the client's places and keywords
+    from its Clay LinkedIn search. It runs on AI Ark and uses AI Ark credits. Clay is not
+    used." Nothing in the repo says where AI Ark's own data comes from, so no screen calls
+    it LinkedIn's data. Stored values don't change: `LINKEDIN_LABELS` (`isLinkedinSource`
+    matches row sources by the "LinkedIn" prefix), run and source values, audit details,
+    and the server's and worker's messages (route refusals, plan notes, stop reasons),
+    which `test-linkedin.mjs` pins. So a route's refusal toast, a plan note and the
+    Companies list's stored "LinkedIn (AI Ark)" still say LinkedIn; the panels check the
+    switch, the client list and the worker first, in the new words.
+  - *Tests:* `node scripts/test-tab-split.mjs` (no database, no network): the move, the
+    redirect, the links, the labels, the edit links, and `LINKEDIN_LABELS` unchanged.
 - **Each client's own, per kind** (people, companies): places to search, places left out
   and excluded keywords in `client_linkedin_settings` (server-only, RLS on, no policy),
   in `client_targeting`'s place format. Seeded from the client's newest Clay search of each
@@ -4373,10 +4441,13 @@ spends nothing.
   or Remove), the standard filters read only, what a search would send (searches, places
   searched, not searched, keywords checked after the pull, blockers), the switch for the
   client, and the log. Edits are kept per client while the page is open.
-- **The Companies tab:** a Search control (AI Ark, LinkedIn) on the pull panel and the people
-  panel; LinkedIn is disabled with its reason while the switch is off for the client, the
-  pipeline it needs is off, or the worker lacks the capability. Counts, pulls and runs send
-  `source: "linkedin"` and `linkedinVersion`; the pulls and people runs show their source.
+- **The pull and people panels** (the AI Ark tab's Pull companies and Find people since
+  2026-12-12; the Companies tab until 12-08, then a sheet on the Clay tab): a Search control
+  ("AI Ark search" or "At its companies (AI Ark)", and "LinkedIn (AI Ark data)") on the pull
+  panel and the people panel; LinkedIn is disabled with its reason while the switch is
+  off for the client, the pipeline it needs is off, or the worker lacks the capability.
+  Counts, pulls and runs send `source: "linkedin"` and `linkedinVersion`; the pulls and
+  people runs show their source.
   Refusals are 409s with the reason: LinkedIn off or the client not on its list, company
   pulls (for a company search) or people runs (for a people search) off or the client not
   on their list, a worker without `linkedin_sources`, a pull or run of either source going

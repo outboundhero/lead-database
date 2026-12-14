@@ -18,20 +18,21 @@ import {
   type PeopleRunStatus,
   type PeopleSetup,
 } from "@/lib/companies/types";
-import type { PullSource } from "@/lib/linkedin/types";
-import { Card, cr, fmt, LinkedinPlanBox, linkedinWhyNot, Row, SourcePicker } from "./pull-panel";
+import { LINKEDIN_SHOWN, type PullSource } from "@/lib/linkedin/types";
+import { Card, cr, type EditTarget, fmt, LinkedinPlanBox, linkedinWhyNot, Row, SourcePicker } from "./pull-panel";
 import { CandidatesList } from "./candidates-list";
 
-// The Companies tab's people side (phase 2): the people at a client's
-// pipeline companies, from AI Ark. A run Looks first (People Preview by
-// company id, 1 credit a page), screens everyone for free (the database, their
-// own place, the client's exclusions, the track) and picks one person a track
-// at each company; then, on a first run, it waits for a manager's Buy (Export
-// Single per pick, 1 credit with an email). The tracks and their phrases come
-// from the Clay originals; the excluded titles are the AI Ark tab's. A LinkedIn
-// people run (migration 128) looks over the client's LinkedIn places instead,
-// with the standard titles, picks up to the settings' people a company, and
-// brings each bought person's company into the client's table.
+// The AI Ark tab's Find people (src/components/aiark/pull-panels.tsx; phase 2):
+// people for the client's People table, from AI Ark. At its companies, a run
+// Looks first (People Preview by company id, 1 credit a page), screens everyone
+// for free (the database, their own place, the client's exclusions, the track)
+// and picks one person a track at each company; then, on a first run, it waits
+// for a manager's Buy (Export Single per pick, 1 credit with an email). The
+// tracks and their phrases come from the Clay originals; the excluded titles
+// are the People filters'. A LinkedIn (AI Ark data) people run (migration 128)
+// looks over the client's own places instead, with the standard titles, picks
+// up to the settings' people a company, and brings each bought person's company
+// into the client's table.
 
 const usd = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -84,6 +85,12 @@ function Phrases({ phrases }: { phrases: string[] }) {
   );
 }
 
+/** The AI Ark source of a people run, as Find people names it: people at the client's own companies. */
+const AT_ITS_COMPANIES = {
+  label: "At its companies (AI Ark)",
+  title: "People at the companies in the client's Companies table, from AI Ark.",
+};
+
 export function PeoplePanel({
   tag,
   setup,
@@ -92,6 +99,7 @@ export function PeoplePanel({
   onStarted,
   onChanged,
   onReload,
+  onEdit,
 }: {
   tag: string;
   setup: CompaniesSetup;
@@ -101,6 +109,8 @@ export function PeoplePanel({
   /** A run changed on the server (Buy, Cancel): read the runs again. */
   onChanged: () => void;
   onReload: () => void;
+  /** The edit links: the titles left out (People filters) and the LinkedIn (AI Ark data) box. */
+  onEdit: (to: EditTarget) => void;
 }) {
   const { modes, worker } = setup;
   const [mode, setMode] = useState<RunMode>(() => (modes.demo.ready ? "demo" : "live"));
@@ -132,7 +142,7 @@ export function PeoplePanel({
 
   if (!people) {
     return (
-      <Card title="People at these companies">
+      <Card title="Find people">
         <div className="flex min-h-[80px] items-center justify-center text-muted-foreground">
           <Loader2 className="size-4 animate-spin" />
         </div>
@@ -157,7 +167,7 @@ export function PeoplePanel({
     null);
 
   const start = async () => {
-    const which = linkedin ? "LinkedIn " : "";
+    const which = linkedin ? `${LINKEDIN_SHOWN} ` : "";
     const look = liLook ?? { min: e.lookMin, max: e.lookMax };
     const what =
       mode === "demo"
@@ -218,11 +228,11 @@ export function PeoplePanel({
   const tables = plan.tables;
   return (
     <Card
-      title="People at these companies"
+      title="Find people"
       sub={
         linkedin
-          ? `People in the client's LinkedIn places, from AI Ark, up to ${fmt(linkedin.switch.peoplePerCompany)} at a company. Each email is checked as the originals check it.`
-          : "One person a track at each company, from AI Ark: operations, then facility and office, then CEO or owner. Each email is checked as the originals check it."
+          ? `${LINKEDIN_SHOWN}: people in the client's places, by role, up to ${fmt(linkedin.switch.peoplePerCompany)} at a company. Each email is checked as the originals check it.`
+          : "One person a track at each company in the client's Companies table, from AI Ark: operations, then facility and office, then CEO or owner. Each email is checked as the originals check it."
       }
       right={
         <span className={cn("rounded-full px-2.5 py-1 text-[12px] font-medium", plan.on ? "bg-[var(--success)]/15 text-[var(--success)]" : "bg-muted text-muted-foreground")}>
@@ -233,9 +243,9 @@ export function PeoplePanel({
       <div className="space-y-4 text-[13px]">
         <div className="flex flex-wrap items-center gap-3">
           <span className="w-20 text-[12.5px] text-muted-foreground">Search</span>
-          <SourcePicker value={source} onChange={pickSource} linkedinWhy={liWhy} />
+          <SourcePicker value={source} onChange={pickSource} linkedinWhy={liWhy} aiArk={AT_ITS_COMPANIES} />
         </div>
-        {linkedin && <LinkedinPlanBox tag={tag} plan={linkedin} />}
+        {linkedin && <LinkedinPlanBox plan={linkedin} onEdit={onEdit} />}
         {!linkedin && plan.blockers.length > 0 && (
           <ul className="space-y-1 rounded-xl bg-[var(--warning)]/12 px-3 py-2 text-[12.5px]">
             {plan.blockers.map((b) => (
@@ -280,9 +290,9 @@ export function PeoplePanel({
               ) : (
                 <span className="text-muted-foreground">None</span>
               )}{" "}
-              <Link className="font-medium text-primary hover:underline" href={`/leads/ai-ark?client=${encodeURIComponent(tag)}`}>
-                Edit on the AI Ark tab
-              </Link>
+              <button type="button" className="font-medium text-primary hover:underline" onClick={() => onEdit("filters")}>
+                Edit the People filters
+              </button>
             </Row>
           </div>
         )}
@@ -334,7 +344,7 @@ export function PeoplePanel({
           </label>
           <Button onClick={start} disabled={!!startWhyNot || starting} title={startWhyNot ?? undefined}>
             {starting ? <Loader2 className="animate-spin" /> : <Play />} {mode === "demo" ? "Start demo Look" : "Start Look"}
-            {linkedin ? " (LinkedIn)" : ""}
+            {linkedin ? `: ${LINKEDIN_SHOWN}` : ""}
           </Button>
         </div>
         {startWhyNot && <p className="-mt-2 text-[12px] text-muted-foreground">{startWhyNot}.</p>}
@@ -343,7 +353,7 @@ export function PeoplePanel({
           <div className="space-y-2 rounded-xl border border-border/70 p-3">
             <div className="flex flex-wrap items-center gap-2">
               <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-medium", PEOPLE_RUN_STATUS[current.status].cls)}>{PEOPLE_RUN_STATUS[current.status].label}</span>
-              {current.source === "linkedin" && <span className="rounded-full bg-primary/12 px-2 py-0.5 text-[12px] font-medium text-primary">LinkedIn</span>}
+              {current.source === "linkedin" && <span className="rounded-full bg-primary/12 px-2 py-0.5 text-[12px] font-medium text-primary">{LINKEDIN_SHOWN}</span>}
               <span className="text-[12.5px]">{lookSummary(current)}</span>
               {current.mode === "demo" && <span className="text-[12px] text-muted-foreground">demo</span>}
             </div>
@@ -476,7 +486,7 @@ function PeopleRunsList({ runs, onShow, shown }: { runs: PeopleRun[]; onShow: (i
           <li key={r.id} className="space-y-1 px-3 py-2 text-[12.5px]">
             <div className="flex flex-wrap items-center gap-2">
               <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-medium", PEOPLE_RUN_STATUS[r.status].cls)}>{PEOPLE_RUN_STATUS[r.status].label}</span>
-              {r.source === "linkedin" && <span className="rounded-full bg-primary/12 px-2 py-0.5 text-[12px] font-medium text-primary">LinkedIn</span>}
+              {r.source === "linkedin" && <span className="rounded-full bg-primary/12 px-2 py-0.5 text-[12px] font-medium text-primary">{LINKEDIN_SHOWN}</span>}
               <span>{when(r.created_at)}</span>
               <span className="text-muted-foreground">
                 {lookSummary(r)}; {fmt(r.bought)} bought, {fmt(r.with_email)} with an email, {fmt(r.copied)} copied free; {cr(r.credits_used)} credits

@@ -10,16 +10,18 @@ import { Input } from "@/components/ui/input";
 import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
 import type { EmployeeBand, RunMode } from "@/lib/aiark/types";
 import type { CompaniesSetup, CompanyCountResult, CompanyRun, CompanyRunStatus, CompanySeries, CompanyWorker, ModelPrice, PipelineView } from "@/lib/companies/types";
-import type { LinkedinPlanView, PullSource } from "@/lib/linkedin/types";
+import { LINKEDIN_ABOUT, LINKEDIN_SHOWN, type LinkedinKind, type LinkedinPlanView, type PullSource } from "@/lib/linkedin/types";
 
-// The Companies tab's pull side: what AI Ark will be asked for the client, its
-// company filters (read-only: they are saved on the AI Ark tab), the count and
-// the pull, and the client's pulls. Every figure on cost comes from the design's
-// prices (AI Ark 0.1 credit a company; web searches and Reoon checks below).
-// A pull searches either the client's rules (AI Ark) or its LinkedIn search
-// (migration 128: its own places and keywords, edited on the AI Ark tab). A
-// pull bigger than the settings' largest pull runs as parts of that size, one
-// after another, each a row of its own in the Pulls list.
+// The AI Ark tab's Pull companies (src/components/aiark/pull-panels.tsx): what
+// AI Ark will be asked for the client, its company filters (read-only: they are
+// saved with the People filters beside it), the count and the pull, and the
+// client's pulls. Every figure on cost comes from the design's prices (AI Ark
+// 0.1 credit a company; web searches and Reoon checks below). A pull is an AI
+// Ark search of the client's rules, or LinkedIn (AI Ark data): an AI Ark search
+// of the client's own places and keywords (migration 128, edited in the card
+// beside it), shown as LINKEDIN_SHOWN. A pull bigger than the settings' largest
+// pull runs as parts of that size, one after another, each a row of its own in
+// the Pulls list.
 
 export const fmt = (n: number | null | undefined) => (n ?? 0).toLocaleString("en-US");
 export const cr = (n: number | null | undefined) => (n ?? 0).toLocaleString("en-US", { maximumFractionDigits: 1 });
@@ -120,24 +122,50 @@ export function Row({ label, children }: { label: string; children: React.ReactN
   );
 }
 
-// ── The source: AI Ark or LinkedIn ──────────────────────────────────────────
+// ── The source: AI Ark or LinkedIn (AI Ark data) ────────────────────────────
 
 /**
- * Why the client's LinkedIn search of this kind can't be used here, or null:
- * the switch, its client list, the pipeline it needs, and the worker.
+ * Where a panel's edit link goes, beside the panels on the AI Ark tab: the
+ * People filters, or the LinkedIn (AI Ark data) card opened on that search.
+ */
+export type EditTarget = "filters" | LinkedinKind;
+
+/**
+ * Why the client's LinkedIn (AI Ark data) search of this kind can't be used
+ * here, or null: the switch, its client list, the pipeline it needs, and the
+ * worker. Each reason names the source.
  */
 export function linkedinWhyNot(li: LinkedinPlanView | null | undefined, tag: string, worker: CompanyWorker | null): string | null {
-  if (!li) return "The LinkedIn search could not be read";
-  if (!li.switch.enabled) return "LinkedIn searches are off (an admin can switch them on in the settings)";
-  if (!li.switch.onList) return `${tag} is not on the LinkedIn searches' client list (an admin can add it in the settings)`;
-  if (li.kind === "companies" && !li.switch.companies) return "Company pulls are off for this client, and a LinkedIn company search needs them";
-  if (li.kind === "people" && !li.switch.people) return "People runs are off for this client, and a LinkedIn people search needs them";
-  if (!worker?.linkedin) return "The worker that is running doesn't do LinkedIn searches yet";
+  if (!li) return `The ${LINKEDIN_SHOWN} search could not be read`;
+  if (!li.switch.enabled) return `${LINKEDIN_SHOWN} searches are off. An admin can switch them on in the settings`;
+  if (!li.switch.onList) return `${tag} is not on the ${LINKEDIN_SHOWN} client list. An admin can add it in the settings`;
+  if (li.kind === "companies" && !li.switch.companies) return `Company pulls are off for this client, and a ${LINKEDIN_SHOWN} company search needs them`;
+  if (li.kind === "people" && !li.switch.people) return `People runs are off for this client, and a ${LINKEDIN_SHOWN} people search needs them`;
+  if (!worker?.linkedin) return `The worker that is running doesn't do ${LINKEDIN_SHOWN} searches yet`;
   return null;
 }
 
-/** AI Ark (the client's rules) or LinkedIn (its LinkedIn search); LinkedIn is disabled, with its reason, when it can't be used. */
-export function SourcePicker({ value, onChange, linkedinWhy }: { value: PullSource; onChange: (v: PullSource) => void; linkedinWhy: string | null }) {
+/** The AI Ark source's name and hint, as Pull companies shows it. */
+const AI_ARK_SEARCH = {
+  label: "AI Ark search",
+  title: "An AI Ark search in the client's places, leaving out its exclusions (both from its rules), at the size and industries saved with the People filters.",
+};
+
+/**
+ * The AI Ark source (named by the panel) or LinkedIn (AI Ark data); LinkedIn is
+ * disabled, with its reason, when it can't be used. Its hint says what it is.
+ */
+export function SourcePicker({
+  value,
+  onChange,
+  linkedinWhy,
+  aiArk = AI_ARK_SEARCH,
+}: {
+  value: PullSource;
+  onChange: (v: PullSource) => void;
+  linkedinWhy: string | null;
+  aiArk?: { label: string; title: string };
+}) {
   const option = (v: PullSource, label: string, disabled: boolean, title?: string) => (
     <button
       type="button"
@@ -157,33 +185,36 @@ export function SourcePicker({ value, onChange, linkedinWhy }: { value: PullSour
   );
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <div role="tablist" className="inline-flex h-8 w-[220px] items-center rounded-xl bg-[oklch(0.92_0.004_264)] p-0.5 dark:bg-[oklch(0.22_0.005_264)]">
-        {option("ai_ark", "AI Ark", false)}
-        {option("linkedin", "LinkedIn", Boolean(linkedinWhy) && value !== "linkedin", linkedinWhy ?? undefined)}
+      <div role="tablist" className="inline-flex h-8 w-[360px] max-w-full items-center rounded-xl bg-[oklch(0.92_0.004_264)] p-0.5 dark:bg-[oklch(0.22_0.005_264)]">
+        {option("ai_ark", aiArk.label, false, aiArk.title)}
+        {/* the title: why it can't be used when it can't, else what it is */}
+        {option("linkedin", LINKEDIN_SHOWN, Boolean(linkedinWhy) && value !== "linkedin", linkedinWhy ?? LINKEDIN_ABOUT)}
       </div>
-      {linkedinWhy && <span className="text-[12px] text-muted-foreground">LinkedIn: {linkedinWhy}.</span>}
+      {linkedinWhy && <span className="text-[12px] text-muted-foreground">{linkedinWhy}.</span>}
     </div>
   );
 }
 
 /**
- * The client's LinkedIn search as the Companies tab shows it: its places (the
- * ones its sending rules allow are searched), its keywords (the ones AI Ark's
- * request can't hold are checked after the pull), the searches, and what stops
- * it. Its places and keywords are edited on the AI Ark tab.
+ * The client's LinkedIn (AI Ark data) search as the panels show it: its places
+ * (the ones its sending rules allow are searched), its keywords (the ones AI
+ * Ark's request can't hold are checked after the pull), the searches, and what
+ * stops it. Its places and keywords are edited in the card beside the panels.
  */
-export function LinkedinPlanBox({ tag, plan }: { tag: string; plan: LinkedinPlanView }) {
+export function LinkedinPlanBox({ plan, onEdit }: { plan: LinkedinPlanView; onEdit: (to: EditTarget) => void }) {
   const k = plan.keywords;
   return (
     <div className="space-y-2 rounded-xl border border-border/70 p-3 text-[13px]">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-medium">LinkedIn {plan.kind === "people" ? "people" : "company"} search</span>
+        <span className="font-medium">
+          {LINKEDIN_SHOWN} {plan.kind === "people" ? "people" : "company"} search
+        </span>
         <span className="text-[12px] text-muted-foreground">
           {plan.searches} search{plan.searches === 1 ? "" : "es"}
-          {plan.from === "row" ? ", this client's own places and keywords" : ", its rules' places and the starter keywords (no LinkedIn settings of its own yet)"}
+          {plan.from === "row" ? ", this client's own places and keywords" : ", its rules' places and the starter keywords: it has no settings of its own yet"}
         </span>
-        <Button size="xs" variant="outline" className="ml-auto" asChild>
-          <Link href={`/leads/ai-ark?client=${encodeURIComponent(tag)}`}>Edit on the AI Ark tab</Link>
+        <Button size="xs" variant="outline" className="ml-auto" onClick={() => onEdit(plan.kind)}>
+          Edit places and keywords
         </Button>
       </div>
       {plan.blockers.length > 0 && (
@@ -353,10 +384,10 @@ export function PlanCard({ tag, setup }: { tag: string; setup: CompaniesSetup })
 
 // ── Company filters (read-only) ─────────────────────────────────────────────
 
-export function FiltersCard({ tag, setup }: { tag: string; setup: CompaniesSetup }) {
+export function FiltersCard({ setup, onEdit }: { setup: CompaniesSetup; onEdit: (to: EditTarget) => void }) {
   const f = setup.filters;
   const where = f.saved
-    ? `Saved on the AI Ark tab${f.updatedAt ? ` on ${new Date(f.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : ""}.`
+    ? `Saved with the People filters${f.updatedAt ? ` on ${new Date(f.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : ""}.`
     : f.defaultsFrom === "cleaning"
       ? "The standard filters for cleaning clients: nothing is saved for this client yet."
       : "Nothing saved for this client: any size, any industry.";
@@ -366,8 +397,8 @@ export function FiltersCard({ tag, setup }: { tag: string; setup: CompaniesSetup
       title="Company filters"
       sub={where}
       right={
-        <Button size="xs" variant="outline" asChild>
-          <Link href={`/leads/ai-ark?client=${encodeURIComponent(tag)}`}>Edit on the AI Ark tab</Link>
+        <Button size="xs" variant="outline" onClick={() => onEdit("filters")}>
+          Edit the People filters
         </Button>
       }
     >
@@ -393,6 +424,7 @@ export function PullCard({
   runs,
   onStarted,
   onReload,
+  onEdit,
 }: {
   tag: string;
   setup: CompaniesSetup;
@@ -400,6 +432,8 @@ export function PullCard({
   onStarted: (run: CompanyRun) => void;
   /** The rules or filters changed on the server: load them again. */
   onReload: () => void;
+  /** The LinkedIn (AI Ark data) box's edit link. */
+  onEdit: (to: EditTarget) => void;
 }) {
   const { modes, pipeline, worker, plan } = setup;
   const li = setup.linkedin;
@@ -463,7 +497,7 @@ export function PullCard({
     !modes[mode].ready ? modes[mode].why ?? "Not available" :
     !worker?.online ? "The service that runs pulls is off. Counting works" :
     !worker.companyRuns ? "The worker that is running doesn't do company pulls yet. Counting works" :
-    blockers.length ? (linkedin ? "Fix what is listed under the LinkedIn company search" : "Fix what is listed under “What AI Ark will be asked”") :
+    blockers.length ? (linkedin ? `Fix what is listed under the ${LINKEDIN_SHOWN} company search` : "Fix what is listed under “What AI Ark will be asked”") :
     pullBlockers.length ? pullBlockers[0] :
     activeHere ? "This client already has a pull going" :
     !Number.isInteger(size) || size < 1 || size > pipeline.seriesMax ? `Pull between 1 and ${fmt(pipeline.seriesMax)} companies` :
@@ -499,7 +533,7 @@ export function PullCard({
 
   const start = async () => {
     if (!countNow) return;
-    const which = linkedin ? "LinkedIn " : "";
+    const which = linkedin ? `${LINKEDIN_SHOWN} ` : "";
     const parts = inParts ? ` It runs as ${fmt(chain.parts)} parts of up to ${fmt(partSize)}, one after another.` : "";
     const what =
       mode === "demo"
@@ -544,7 +578,7 @@ export function PullCard({
   return (
     <Card
       title="Pull companies"
-      sub="Each company AI Ark returns is added to the client's Companies table, enriched there, and listed below once a general email is found."
+      sub="Each company AI Ark returns is added to the client's Companies table on the Clay tab, enriched there, and listed on the Companies tab once a general email is found."
     >
       <div className="space-y-4">
         <div className="flex flex-wrap items-center gap-3">
@@ -573,7 +607,7 @@ export function PullCard({
             linkedinWhy={liWhy}
           />
         </div>
-        {linkedin && <LinkedinPlanBox tag={tag} plan={linkedin} />}
+        {linkedin && <LinkedinPlanBox plan={linkedin} onEdit={onEdit} />}
 
         <div className="flex flex-wrap items-center gap-2">
           <Button onClick={runCount} variant="outline" disabled={counting || !canCount}>
@@ -758,7 +792,7 @@ function RunRow({ run, onCancel }: { run: CompanyRun; onCancel: () => void }) {
         <span className="text-[13px] font-medium">
           {fmt(run.size_requested)} companies
           {series && ` · Part ${fmt(series.part)} of about ${fmt(partsAbout(series, run.size_requested))}`}
-          {run.source === "linkedin" && <span className="ml-1 rounded-full bg-primary/12 px-1.5 text-[12px] text-primary">LinkedIn</span>}
+          {run.source === "linkedin" && <span className="ml-1 rounded-full bg-primary/12 px-1.5 text-[12px] text-primary">{LINKEDIN_SHOWN}</span>}
           {run.mode === "demo" && <span className="ml-1 rounded-full bg-muted px-1.5 text-[12px] text-muted-foreground">demo</span>}
         </span>
         <span className="text-[12px] text-muted-foreground">

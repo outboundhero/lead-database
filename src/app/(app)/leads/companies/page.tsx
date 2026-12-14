@@ -15,13 +15,16 @@ import { isPeopleActive, KeysList, PipelinePills } from "@/components/companies/
 import { SettingsSheet } from "@/components/companies/settings-sheet";
 import { FitPanel } from "@/components/companies/fit-panel";
 import type { CompaniesSetup, CompanyCounts, CompanyRun, CompanyWorker, PeopleRun, PeopleSetup } from "@/lib/companies/types";
+import { aiArkHref } from "@/lib/aiark/sections";
+import { LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 
 // The Companies tab: pick a client and see its companies and people as the
 // pipeline works them: the counts, the fit scoring and every company listed
 // once it has a usable general email or a usable person email, held ones
-// included. Pulls start on the Clay tab since 2026-12-08: the client's
-// Companies table pulls companies (AI Ark or LinkedIn) and its People table
-// finds people, into those tables, where the original Clay steps work each
+// included. Pulls start on the AI Ark tab since 2026-12-12 (on the Clay tab
+// from 2026-12-08): Pull companies brings companies (an AI Ark search or
+// LinkedIn (AI Ark data)) into the client's Companies table and Find people
+// brings people into its People table, where the original Clay steps work each
 // row (area, exclusions, website, the office's general emails, Reoon). This
 // page links there. Nothing here writes leads.
 
@@ -307,16 +310,16 @@ function CompaniesTab() {
           <KeysList people={people} />
           <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-card p-4 text-[13px] shadow-ios">
             <p className="min-w-0 flex-1 leading-relaxed">
-              <span className="font-semibold">Pulls are on the Clay tab.</span> Pull companies from {tag}&apos;s Companies table there, and find
-              people from its People table (AI Ark or LinkedIn).
+              <span className="font-semibold">Pulls are on the AI Ark tab.</span> Pull companies into {tag}&apos;s Companies table, and find people for
+              its People table, from an AI Ark search or {LINKEDIN_SHOWN}.
             </p>
             <Button size="sm" asChild>
-              <Link href={`/leads/clay?client=${encodeURIComponent(tag)}&kind=companies&pull=companies`}>
+              <Link href={aiArkHref(tag, "pull-companies")}>
                 <Search /> Pull companies
               </Link>
             </Button>
             <Button size="sm" variant="outline" asChild>
-              <Link href={`/leads/clay?client=${encodeURIComponent(tag)}&kind=people&pull=people`}>
+              <Link href={aiArkHref(tag, "find-people")}>
                 <UserSearch /> Find people
               </Link>
             </Button>

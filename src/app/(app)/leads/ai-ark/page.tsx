@@ -14,17 +14,33 @@ import { AccessDenied } from "@/components/layout/access-denied";
 import { useHasPermission } from "@/lib/context/role-context";
 import { ClientSelector } from "@/components/filters/client-selector";
 import { LinkedinSettingsCard } from "@/components/aiark/linkedin-settings-card";
+import { PullPanels } from "@/components/aiark/pull-panels";
+import type { EditTarget } from "@/components/companies/pull-panel";
 import { PART_SIZE, PULL_MAX } from "@/lib/aiark/types";
 import type {
   AiArkPlan, AiArkRun, AiArkSetup, CompetitorsListView, CountResult, EmployeeBand, PeopleFilters, RunMode, RunStatus, RunStrategy,
 } from "@/lib/aiark/types";
+import { aiArkHref, sectionOf, type AiArkSection } from "@/lib/aiark/sections";
+import { LINKEDIN_SHOWN, type LinkedinKind } from "@/lib/linkedin/types";
 
-// The AI Ark tab: pick a client, check what AI Ark would be asked (the
-// client's locations and exclusions from its rules, plus people filters saved
-// here), count, and pull. The enrichment worker works out every person's outcome
-// in the pull's table on the Clay tab. When the pull has finished, people with an
-// email go to the lead database; people with none wait in that table for the
-// email-finding steps, and go on to the database if one finds an address.
+// The AI Ark tab: every AI Ark pull starts here (2026-12-12; the client: "AI Ark
+// company and people pulls live only in the AI Ark tab, and the Clay tab is only
+// Clay"). Pick a client, then a section (?section=, src/lib/aiark/sections.ts):
+//   Pull people     check what AI Ark would be asked (the client's locations
+//                   and exclusions from its rules, plus people filters saved
+//                   here), count, and pull. The enrichment worker works out every
+//                   person's outcome in the pull's table on the Clay tab. When the
+//                   pull has finished, people with an email go to the lead
+//                   database; people with none wait in that table for the
+//                   email-finding steps, and go on to the database if one finds
+//                   an address.
+//   Pull companies  companies into the client's Companies table on the Clay tab,
+//   Find people     and people into its People table: the pull and people panels
+//                   (src/components/aiark/pull-panels.tsx), each by an AI Ark
+//                   search or by LinkedIn (AI Ark data).
+// The client's rules, its People filters and its LinkedIn (AI Ark data) places
+// and keywords stay on the left in every section: company pulls read the size
+// and industries saved there, and both LinkedIn sources read the card.
 
 const BANDS: { label: string; start: number; end?: number }[] = [
   { label: "1–10", start: 1, end: 10 },
@@ -113,6 +129,25 @@ function partsNote(parts: number, mode: RunMode, partBrake: number) {
 
 type HeldCount = CountResult & { key: string };
 
+/** The sections a client's view opens on, each with its one-line hint. */
+const SECTIONS: { section: AiArkSection; label: string; hint: string }[] = [
+  {
+    section: "pull-people",
+    label: "Pull people",
+    hint: "People who match the People filters, from AI Ark. Each pull gets a table of its own on the Clay tab, and people with an email go to the database.",
+  },
+  {
+    section: "pull-companies",
+    label: "Pull companies",
+    hint: `Companies for the client's Companies table on the Clay tab, from an AI Ark search or ${LINKEDIN_SHOWN}.`,
+  },
+  {
+    section: "find-people",
+    label: "Find people",
+    hint: `People for the client's People table on the Clay tab: at the companies in its Companies table, or in its places with ${LINKEDIN_SHOWN}.`,
+  },
+];
+
 export default function AiArkPage() {
   return (
     <Suspense fallback={null}>
@@ -124,7 +159,14 @@ export default function AiArkPage() {
 function AiArkTab() {
   const canView = useHasPermission("manager");
   const router = useRouter();
-  const tag = useSearchParams().get("client")?.toUpperCase() ?? null;
+  const params = useSearchParams();
+  const tag = params.get("client")?.toUpperCase() ?? null;
+  const section = sectionOf(params.get("section"));
+  // Bumped when Pull companies and Find people should read their setup again: a
+  // People filters or LinkedIn (AI Ark data) save beside them, or Reload.
+  const [panelsTick, setPanelsTick] = useState(0);
+  // The search the LinkedIn (AI Ark data) card shows: its own pick, or what a panel's edit link names.
+  const [linkedinKind, setLinkedinKind] = useState<LinkedinKind>("people");
   const [setup, setSetup] = useState<AiArkSetup | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [form, setForm] = useState<PeopleFilters | null>(null);
@@ -311,11 +353,20 @@ function AiArkTab() {
     return () => window.removeEventListener("beforeunload", ask);
   }, [edited]);
 
+  // The pull and people panels' edit links: the People filters, or the LinkedIn
+  // (AI Ark data) card opened on the search the link names, both on the left.
+  const edit = useCallback((to: EditTarget) => {
+    if (to !== "filters") setLinkedinKind(to);
+    document.getElementById(to === "filters" ? "people-filters" : "linkedin-searches")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, []);
+
   if (!canView) return <AccessDenied />;
 
   // What a pull uses now: the saved filters, or a cleaning client's standard ones with none saved.
   const inUse = saved ?? (setup?.people.defaultsFrom === "cleaning" ? setup.people.value : null);
   const dirty = !!form && (!inUse || canonical(form) !== canonical(inUse));
+  // This tab's own setup is in: the left column and Pull people can show.
+  const ready = Boolean(setup && form && plan);
   const set =<K extends keyof PeopleFilters>(k: K, v: PeopleFilters[K]) => setForm((f) => (f ? { ...f, [k]: v } : f));
   // A count only counts for the client, source, filters and rules it was made for.
   const countNow =
@@ -346,6 +397,9 @@ function AiArkTab() {
         setCount((c) => (c && c.key === sentKey ? { ...c, key: countKeyOf(tag, mode, j.value) } : c));
       }
       setSetup((s) => (s ? { ...s, people: { saved: true, updatedAt: j.updatedAt, version: j.version, defaultsFrom: null, value: j.value } } : s));
+      // Company pulls read the saved size and industries, and LinkedIn (AI Ark data) searches may
+      // read the saved filters: the panels read their setup again, and a count made before is redone.
+      setPanelsTick((n) => n + 1);
       toast.success(`People filters saved for ${tag}`);
     } catch (e) {
       toast.error((e as Error).message);
@@ -483,14 +537,14 @@ function AiArkTab() {
           </div>
           <div>
             <h1 className="text-[22px] font-semibold tracking-tight">AI Ark</h1>
-            <p className="text-[12.5px] text-muted-foreground">Pull people from AI Ark into the Clay tab — one table per pull</p>
+            <p className="text-[12.5px] text-muted-foreground">
+              Pull companies and people from AI Ark, including {LINKEDIN_SHOWN}. They land in the client&apos;s tables on the Clay tab.
+            </p>
           </div>
         </div>
         <div className="ml-2">
-          <ClientSelector
-            clientTag={tag}
-            onChange={(t) => router.replace(t ? `/leads/ai-ark?client=${encodeURIComponent(t)}` : "/leads/ai-ark")}
-          />
+          {/* a client switch keeps the section on screen */}
+          <ClientSelector clientTag={tag} onChange={(t) => router.replace(aiArkHref(t, section))} />
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           {setup && <ModePill setup={setup} />}
@@ -502,19 +556,31 @@ function AiArkTab() {
               <AlertTriangle className="size-3.5" /> Worker not running
             </span>
           )}
-          <Button size="sm" variant="outline" onClick={() => keepEdits() && load()} aria-label="Reload">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              if (!keepEdits()) return;
+              load();
+              setPanelsTick((n) => n + 1);
+            }}
+            aria-label="Reload"
+          >
             <RefreshCw />
           </Button>
         </div>
       </div>
+
+      {/* From the client alone: Pull companies and Find people load their own setup, so they open even when this tab's could not load. */}
+      {tag && <SectionStrip section={section} onPick={(s) => router.replace(aiArkHref(tag, s), { scroll: false })} />}
 
       {setup && !setup.modes.live.ready && setup.modes.demo.ready && (
         <div className="flex gap-3 rounded-2xl bg-primary/8 p-4 text-[13px] leading-relaxed">
           <Info className="mt-0.5 size-4 shrink-0 text-primary" />
           <p>
             <span className="font-semibold">Demo mode.</span> AI Ark isn&apos;t connected yet (no <code>AIARK_API_KEY</code>), so counts and pulls use
-            made-up people from a stand-in that never leaves this machine — every web address ends in <code>.example</code> and nothing is bought.
-            Live pulls switch on when the key is added to the web app and the worker.
+            made-up people and companies from a stand-in that never leaves this machine — every web address ends in <code>.example</code> and nothing
+            is bought. Live pulls switch on when the key is added to the web app and the worker.
           </p>
         </div>
       )}
@@ -528,7 +594,7 @@ function AiArkTab() {
         </div>
       )}
 
-      {!setup && !loadError && (
+      {!setup && !loadError && (!tag || section === "pull-people") && (
         <div className="flex min-h-[200px] items-center justify-center text-muted-foreground">
           <Loader2 className="size-5 animate-spin" />
         </div>
@@ -544,351 +610,397 @@ function AiArkTab() {
         </div>
       )}
 
-      {setup && tag && form && plan && (
+      {tag && (ready || section !== "pull-people") && (
         <div className="grid gap-4 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]">
           <div className="flex min-w-0 flex-col gap-4">
-            <Card title="Client rules" sub={setup.client?.name ? `${tag} · ${setup.client.name}` : tag}>
-              {!setup.targeting ? (
-                <p className="text-[13px] text-destructive">
-                  {tag} has no targeting rules yet. Add its locations and exclusions on the{" "}
-                  <Link className="font-medium underline" href="/clients">
-                    Clients page
-                  </Link>{" "}
-                  (Rules), or sync the sheet.
-                </p>
-              ) : (
-                <div className="space-y-2.5 text-[13px]">
-                  <Row label="Locations">
-                    {fmt(setup.targeting.places)} places
-                    {plan.report.locations.examples.length > 0 && (
-                      <span className="text-muted-foreground"> — {plan.report.locations.examples.slice(0, 4).join(" · ")}{setup.targeting.places > 4 ? " …" : ""}</span>
-                    )}
-                  </Row>
-                  <Row label="Exclusions">
-                    {fmt(setup.targeting.excludeTerms)} terms
-                    {plan.report.excludeTerms && plan.report.excludeTerms.sent < plan.report.excludeTerms.total && (
-                      <span className="text-[var(--warning)]"> ({fmt(plan.report.excludeTerms.sent - (plan.report.excludeTerms.standard ?? 0))} sent to AI Ark, all re-checked after)</span>
-                    )}
-                  </Row>
-                  {setup.targeting.commercialCleaning && (
-                    <Row label="Cleaning">Job titles on the cleaning title exclusions are re-checked after the pull</Row>
+            {setup && form && plan ? (
+              <>
+                <Card title="Client rules" sub={setup.client?.name ? `${tag} · ${setup.client.name}` : tag}>
+                  {!setup.targeting ? (
+                    <p className="text-[13px] text-destructive">
+                      {tag} has no targeting rules yet. Add its locations and exclusions on the{" "}
+                      <Link className="font-medium underline" href="/clients">
+                        Clients page
+                      </Link>{" "}
+                      (Rules), or sync the sheet.
+                    </p>
+                  ) : (
+                    <div className="space-y-2.5 text-[13px]">
+                      <Row label="Locations">
+                        {fmt(setup.targeting.places)} places
+                        {plan.report.locations.examples.length > 0 && (
+                          <span className="text-muted-foreground"> — {plan.report.locations.examples.slice(0, 4).join(" · ")}{setup.targeting.places > 4 ? " …" : ""}</span>
+                        )}
+                      </Row>
+                      <Row label="Exclusions">
+                        {fmt(setup.targeting.excludeTerms)} terms
+                        {plan.report.excludeTerms && plan.report.excludeTerms.sent < plan.report.excludeTerms.total && (
+                          <span className="text-[var(--warning)]"> ({fmt(plan.report.excludeTerms.sent - (plan.report.excludeTerms.standard ?? 0))} sent to AI Ark, all re-checked after)</span>
+                        )}
+                      </Row>
+                      {setup.targeting.commercialCleaning && (
+                        <Row label="Cleaning">Job titles on the cleaning title exclusions are re-checked after the pull</Row>
+                      )}
+                      <p className="text-[11.5px] text-muted-foreground">
+                        From the client sheet, last changed {new Date(setup.targeting.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}.
+                        Edit them on the <Link className="underline" href="/clients">Clients page</Link>.
+                      </p>
+                    </div>
                   )}
-                  <p className="text-[11.5px] text-muted-foreground">
-                    From the client sheet, last changed {new Date(setup.targeting.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}.
-                    Edit them on the <Link className="underline" href="/clients">Clients page</Link>.
-                  </p>
-                </div>
-              )}
-            </Card>
+                </Card>
 
-            <Card
-              title="People filters"
-              sub="Saved per client — the client sheets don't have these"
-              right={
-                <div className="flex items-center gap-2">
-                  {dirty && inUse && (
-                    <Button size="xs" variant="ghost" onClick={() => setForm(inUse)}>
-                      Undo changes
-                    </Button>
-                  )}
-                  <Button size="sm" onClick={save} disabled={!dirty || saving || planErrors.length > 0}>
-                    {saving ? <Loader2 className="animate-spin" /> : <Save />} {saved && !dirty ? "Saved" : "Save"}
-                  </Button>
-                </div>
-              }
-            >
-              {!setup.people.saved && (
-                <p className="mb-3 rounded-xl bg-[var(--warning)]/12 px-3 py-2 text-[12.5px] leading-relaxed">
-                  {setup.people.defaultsFrom === "cleaning"
-                    ? "The standard AI Ark filters for cleaning clients, in use for this client as they are. Change anything, then Save, to keep this client's own copy. The standard keywords and company types always apply."
-                    : "Nothing saved for this client yet. Add job titles, seniority or departments, then Save."}
-                </p>
-              )}
-              <div className="space-y-4">
-                <Field label={`Job titles (${fmt(form.titles.length)})`} hint="Their main current job. Smart also finds related titles (“CEO” finds “Chief Executive Officer”); Word needs the words; Strict needs the exact title.">
-                  <TagInput values={form.titles} onChange={(v) => set("titles", v)} placeholder="Office Manager, Facilities Director…" maxTags={300} listClassName={LONG_LIST} />
-                  <IosSegmentedControl
-                    size="sm"
-                    className="mt-2"
-                    value={form.title_mode}
-                    onChange={(v) => set("title_mode", v)}
-                    options={[
-                      { value: "SMART", label: "Smart" },
-                      { value: "WORD", label: "Word" },
-                      { value: "STRICT", label: "Strict" },
-                    ]}
-                  />
-                </Field>
-                <Field label={`Leave out titles (${fmt(form.exclude_titles.length)})`} hint="Matched as words: “sales” leaves out “Sales Manager”. A title left out always wins over a title above.">
-                  <TagInput values={form.exclude_titles} onChange={(v) => set("exclude_titles", v)} placeholder="sales, recruiter…" maxTags={300} listClassName={LONG_LIST} />
-                </Field>
-                <Field label="Seniority">
-                  <Chips
-                    options={setup.suggestions.seniority.map((s) => ({ value: s, label: SENIORITY_LABEL[s] ?? s }))}
-                    values={form.seniority}
-                    onChange={(v) => set("seniority", v)}
-                  />
-                </Field>
-                <Field label="Departments" hint="AI Ark's own department names, written like facility_administration.">
-                  <TagInput values={form.departments} onChange={(v) => set("departments", v)} placeholder="facility_administration…" maxTags={300} />
-                  <Suggest values={form.departments} options={setup.suggestions.departments} onAdd={(v) => set("departments", [...form.departments, v])} />
-                </Field>
-                <Field label="Company size (employees)">
-                  <Chips
-                    options={[
-                      ...BANDS.map((b) => ({ value: bandKey(b), label: b.label })),
-                      // A band that isn't one of the chips (the standard 8–6,800) still shows, and can be switched off.
-                      ...form.employee_bands
-                        .filter((b) => !BANDS.some((x) => bandKey(x) === bandKey(b)))
-                        .map((b) => ({ value: bandKey(b), label: `${fmt(b.start)}${b.end ? `–${fmt(b.end)}` : "+"}` })),
-                      // N/A goes beside a band: with none, any size is asked for, N/A included.
-                      ...(form.employee_bands.length ? [{ value: SIZE_NA, label: "N/A" }] : []),
-                    ]}
-                    values={[...form.employee_bands.map(bandKey), ...(form.employee_size_unknown ? [SIZE_NA] : [])]}
-                    onChange={(keys) => {
-                      const bands = keys
-                        .filter((k) => k !== SIZE_NA)
-                        .map((k) => {
-                          const b = BANDS.find((x) => bandKey(x) === k) ?? form.employee_bands.find((x) => bandKey(x) === k)!;
-                          return { start: b.start, ...(b.end ? { end: b.end } : {}) };
-                        });
-                      setForm((f) => (f ? { ...f, employee_bands: bands, employee_size_unknown: bands.length > 0 && keys.includes(SIZE_NA) } : f));
-                    }}
-                  />
-                  {form.employee_bands.length === 0 && <p className="mt-1 text-[11.5px] text-muted-foreground">Any size</p>}
-                  {form.employee_size_unknown && form.employee_bands.length > 0 && (
-                    <p className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">
-                      N/A: AI Ark can&apos;t ask for companies whose size it doesn&apos;t know, so pulls and counts ask for any size. After the
-                      pull, people at a company whose size is known and outside these ranges, or with no company, are marked and not added.
-                      An export job still pays for them; a one-at-a-time pull skips them before buying.
+                <Card
+                  id="people-filters"
+                  title="People filters"
+                  sub="Saved per client — the client sheets don't have these"
+                  right={
+                    <div className="flex items-center gap-2">
+                      {dirty && inUse && (
+                        <Button size="xs" variant="ghost" onClick={() => setForm(inUse)}>
+                          Undo changes
+                        </Button>
+                      )}
+                      <Button size="sm" onClick={save} disabled={!dirty || saving || planErrors.length > 0}>
+                        {saving ? <Loader2 className="animate-spin" /> : <Save />} {saved && !dirty ? "Saved" : "Save"}
+                      </Button>
+                    </div>
+                  }
+                >
+                  {!setup.people.saved && (
+                    <p className="mb-3 rounded-xl bg-[var(--warning)]/12 px-3 py-2 text-[12.5px] leading-relaxed">
+                      {setup.people.defaultsFrom === "cleaning"
+                        ? "The standard AI Ark filters for cleaning clients, in use for this client as they are. Change anything, then Save, to keep this client's own copy. The standard keywords and company types always apply."
+                        : "Nothing saved for this client yet. Add job titles, seniority or departments, then Save."}
                     </p>
                   )}
-                </Field>
-                <Field label="Industries" hint="AI Ark's industry names (lower-case). Leave empty for any industry; the client's exclusions still apply.">
-                  <TagInput values={form.industries} onChange={(v) => set("industries", v)} placeholder="facilities services…" maxTags={300} splitOn={null} />
-                  <Suggest values={form.industries} options={setup.suggestions.industries} onAdd={(v) => set("industries", [...form.industries, v])} />
-                </Field>
-                <div>
-                  <Field label="Leave out industries" hint="Exact AI Ark industry names: “real estate” doesn't also leave out “commercial real estate”.">
-                    <TagInput values={form.exclude_industries} onChange={(v) => set("exclude_industries", v)} placeholder="restaurants…" maxTags={300} splitOn={null} />
-                  </Field>
-                  {setup.competitors && <CompetitorsLine list={setup.competitors} />}
-                </div>
-                <p className="text-[12px] leading-relaxed text-muted-foreground">
-                  Company size and industries also apply to company pulls on the{" "}
-                  <Link className="underline" href={`/leads/companies?client=${encodeURIComponent(tag)}`}>Companies tab</Link>
-                  {form.employee_size_unknown ? ", which keep the size ranges without N/A" : ""}.
-                </p>
-                {planErrors.length > 0 && (
-                  <ul className="space-y-1 rounded-xl bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
-                    {planErrors.map((e) => (
-                      <li key={e}>{e}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </Card>
+                  <div className="space-y-4">
+                    <Field label={`Job titles (${fmt(form.titles.length)})`} hint="Their main current job. Smart also finds related titles (“CEO” finds “Chief Executive Officer”); Word needs the words; Strict needs the exact title.">
+                      <TagInput values={form.titles} onChange={(v) => set("titles", v)} placeholder="Office Manager, Facilities Director…" maxTags={300} listClassName={LONG_LIST} />
+                      <IosSegmentedControl
+                        size="sm"
+                        className="mt-2"
+                        value={form.title_mode}
+                        onChange={(v) => set("title_mode", v)}
+                        options={[
+                          { value: "SMART", label: "Smart" },
+                          { value: "WORD", label: "Word" },
+                          { value: "STRICT", label: "Strict" },
+                        ]}
+                      />
+                    </Field>
+                    <Field label={`Leave out titles (${fmt(form.exclude_titles.length)})`} hint="Matched as words: “sales” leaves out “Sales Manager”. A title left out always wins over a title above.">
+                      <TagInput values={form.exclude_titles} onChange={(v) => set("exclude_titles", v)} placeholder="sales, recruiter…" maxTags={300} listClassName={LONG_LIST} />
+                    </Field>
+                    <Field label="Seniority">
+                      <Chips
+                        options={setup.suggestions.seniority.map((s) => ({ value: s, label: SENIORITY_LABEL[s] ?? s }))}
+                        values={form.seniority}
+                        onChange={(v) => set("seniority", v)}
+                      />
+                    </Field>
+                    <Field label="Departments" hint="AI Ark's own department names, written like facility_administration.">
+                      <TagInput values={form.departments} onChange={(v) => set("departments", v)} placeholder="facility_administration…" maxTags={300} />
+                      <Suggest values={form.departments} options={setup.suggestions.departments} onAdd={(v) => set("departments", [...form.departments, v])} />
+                    </Field>
+                    <Field label="Company size (employees)">
+                      <Chips
+                        options={[
+                          ...BANDS.map((b) => ({ value: bandKey(b), label: b.label })),
+                          // A band that isn't one of the chips (the standard 8–6,800) still shows, and can be switched off.
+                          ...form.employee_bands
+                            .filter((b) => !BANDS.some((x) => bandKey(x) === bandKey(b)))
+                            .map((b) => ({ value: bandKey(b), label: `${fmt(b.start)}${b.end ? `–${fmt(b.end)}` : "+"}` })),
+                          // N/A goes beside a band: with none, any size is asked for, N/A included.
+                          ...(form.employee_bands.length ? [{ value: SIZE_NA, label: "N/A" }] : []),
+                        ]}
+                        values={[...form.employee_bands.map(bandKey), ...(form.employee_size_unknown ? [SIZE_NA] : [])]}
+                        onChange={(keys) => {
+                          const bands = keys
+                            .filter((k) => k !== SIZE_NA)
+                            .map((k) => {
+                              const b = BANDS.find((x) => bandKey(x) === k) ?? form.employee_bands.find((x) => bandKey(x) === k)!;
+                              return { start: b.start, ...(b.end ? { end: b.end } : {}) };
+                            });
+                          setForm((f) => (f ? { ...f, employee_bands: bands, employee_size_unknown: bands.length > 0 && keys.includes(SIZE_NA) } : f));
+                        }}
+                      />
+                      {form.employee_bands.length === 0 && <p className="mt-1 text-[11.5px] text-muted-foreground">Any size</p>}
+                      {form.employee_size_unknown && form.employee_bands.length > 0 && (
+                        <p className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">
+                          N/A: AI Ark can&apos;t ask for companies whose size it doesn&apos;t know, so pulls and counts ask for any size. After the
+                          pull, people at a company whose size is known and outside these ranges, or with no company, are marked and not added.
+                          An export job still pays for them; a one-at-a-time pull skips them before buying.
+                        </p>
+                      )}
+                    </Field>
+                    <Field label="Industries" hint="AI Ark's industry names (lower-case). Leave empty for any industry; the client's exclusions still apply.">
+                      <TagInput values={form.industries} onChange={(v) => set("industries", v)} placeholder="facilities services…" maxTags={300} splitOn={null} />
+                      <Suggest values={form.industries} options={setup.suggestions.industries} onAdd={(v) => set("industries", [...form.industries, v])} />
+                    </Field>
+                    <div>
+                      <Field label="Leave out industries" hint="Exact AI Ark industry names: “real estate” doesn't also leave out “commercial real estate”.">
+                        <TagInput values={form.exclude_industries} onChange={(v) => set("exclude_industries", v)} placeholder="restaurants…" maxTags={300} splitOn={null} />
+                      </Field>
+                      {setup.competitors && <CompetitorsLine list={setup.competitors} />}
+                    </div>
+                    <p className="text-[12px] leading-relaxed text-muted-foreground">
+                      Company size and industries also apply to company pulls (
+                      <Link className="underline" href={aiArkHref(tag, "pull-companies")}>
+                        Pull companies
+                      </Link>
+                      ){form.employee_size_unknown ? ", which keep the size ranges without N/A" : ""}.
+                    </p>
+                    {planErrors.length > 0 && (
+                      <ul className="space-y-1 rounded-xl bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
+                        {planErrors.map((e) => (
+                          <li key={e}>{e}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </Card>
 
-            <LinkedinSettingsCard tag={tag} />
+                <div id="linkedin-searches" className="scroll-mt-4">
+                  <LinkedinSettingsCard
+                    tag={tag}
+                    kind={linkedinKind}
+                    onKindChange={setLinkedinKind}
+                    // A saved search changes what the LinkedIn (AI Ark data) pulls send: the panels read their setup
+                    // again, and a count of it is redone (a count of the AI Ark search still stands).
+                    onSaved={() => setPanelsTick((n) => n + 1)}
+                  />
+                </div>
+              </>
+            ) : !loadError ? (
+              <div className="flex min-h-[200px] items-center justify-center text-muted-foreground">
+                <Loader2 className="size-5 animate-spin" />
+              </div>
+            ) : null}
           </div>
 
           <div className="flex min-w-0 flex-col gap-4">
-            <Card
-              title="What AI Ark will be asked"
-              sub={plan.searches ? `${plan.searches} search${plan.searches === 1 ? "" : "es"}${dirty ? " · with the filters on screen" : ""}` : undefined}
-              right={planning ? <Loader2 className="size-4 animate-spin text-muted-foreground" /> : null}
-            >
-              {blockers.length > 0 && (
-                <ul className="mb-3 space-y-1 rounded-xl bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
-                  {blockers.map((b) => (
-                    <li key={b}>{b}</li>
-                  ))}
-                </ul>
-              )}
-              {plan.searches > 0 && (
-                <div className="space-y-2 text-[13px]">
-                  <Row label="People in">{fmt(plan.report.locations.total)} places</Row>
-                  <Row label="Job titles">
-                    {plan.report.titles ? `${fmt(plan.report.titles)} (${(plan.report.titleMode ?? "SMART").toLowerCase()} match)` : "any"}
-                    {plan.report.excludeTitles ? `, ${fmt(plan.report.excludeTitles)} left out` : ""}
-                  </Row>
-                  <Row label="Seniority">{plan.report.seniority?.length ? plan.report.seniority.map((s) => SENIORITY_LABEL[s] ?? s).join(", ") : "any"}</Row>
-                  <Row label="Departments">{plan.report.departments?.length ? plan.report.departments.join(", ") : "any"}</Row>
-                  <Row label="Company size">
-                    {plan.report.bands?.length
-                      ? `${plan.report.bands.map((b) => `${fmt(b.start)}${b.end ? `–${fmt(b.end)}` : "+"}`).join(", ")}${plan.report.sizeUnknown ? " or N/A (any size asked, checked after the pull)" : ""}`
-                      : "any"}
-                  </Row>
-                  <Row label="Companies">
-                    leaving out {fmt(plan.report.excludeTerms?.sent)} exclusion term{plan.report.excludeTerms?.sent === 1 ? "" : "s"}
-                    {plan.report.excludeTerms?.standard
-                      ? plan.report.competitors
-                        ? ` (${fmt(plan.report.excludeTerms.standard)} standard, ${fmt(plan.report.excludeTerms.list)} more from the competitors list, the rest this client's)`
-                        : ` (${fmt(plan.report.excludeTerms.standard)} standard, the rest this client's)`
-                      : ""}
-                    {plan.report.excludeTerms?.checkedAfter ? `, ${fmt(plan.report.excludeTerms.checkedAfter)} more checked after the pull` : ""}
-                    {plan.report.industries ? `, in ${fmt(plan.report.industries)} industries` : ""}
-                    {plan.report.excludeIndustries ? `, not in ${fmt(plan.report.excludeIndustries)} industries` : ""}
-                    {plan.report.excludeCompanyTypes?.length ? `, no ${plan.report.excludeCompanyTypes.map((t) => t.replace(/_/g, " ").toLowerCase()).join(" or ")} companies` : ""}
-                  </Row>
-                  {plan.report.peopleKeywords ? (
-                    <Row label="People">leaving out {fmt(plan.report.peopleKeywords)} standard terms in their headline or summary</Row>
-                  ) : null}
-                </div>
-              )}
-              {(plan.notes.length > 0 || (plan.pullBlockers.length > 0 && !blockers.length)) && (
-                <ul className="mt-3 space-y-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
-                  {plan.pullBlockers.map((n) => (
-                    <li key={n} className="flex gap-2 text-[var(--warning)]">
-                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" /> {n}
-                    </li>
-                  ))}
-                  {plan.notes.map((n) => (
-                    <li key={n} className="flex gap-2">
-                      <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {plan.example && (
-                <div className="mt-3">
-                  <button type="button" onClick={() => setShowBody((v) => !v)} className="flex items-center gap-1 text-[12px] font-medium text-primary">
-                    <ChevronDown className={cn("size-3.5 transition-transform", showBody && "rotate-180")} />
-                    {showBody ? "Hide" : "Show"} the request{plan.searches > 1 ? " (first search)" : ""}
-                  </button>
-                  {showBody && (
-                    <pre className="mt-2 max-h-80 overflow-auto rounded-xl bg-muted p-3 text-[11px] leading-snug">{JSON.stringify(plan.example, null, 2)}</pre>
-                  )}
-                </div>
-              )}
-            </Card>
-
-            <Card
-              title="Pull people"
-              sub="People with an email go to the database. People without one stay in the pull's table on the Clay tab, unless the database already holds them. Finding their emails is not built yet."
-            >
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center gap-3">
-                  <span className="w-20 text-[12.5px] text-muted-foreground">From</span>
-                  <IosSegmentedControl
-                    size="sm"
-                    className="w-[220px]"
-                    value={mode}
-                    onChange={(v) => {
-                      setMode(v);
-                      setCount(null);
-                    }}
-                    options={[
-                      { value: "live", label: "AI Ark" },
-                      ...(modes?.demo.ready ? [{ value: "demo" as RunMode, label: "Demo" }] : []),
-                    ]}
-                  />
-                  {mode === "live" && !modes?.live.ready && <span className="text-[12px] text-[var(--warning)]">{modes?.live.why}</span>}
-                </div>
-                <div className="flex flex-wrap items-start gap-3">
-                  <span className="mt-1.5 w-20 text-[12.5px] text-muted-foreground">How</span>
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <IosSegmentedControl
-                      size="sm"
-                      className="w-[260px]"
-                      value={strategy}
-                      onChange={setStrategy}
-                      options={[
-                        { value: "single", label: "One at a time" },
-                        { value: "export", label: "Export job" },
-                      ]}
-                    />
-                    <p className="text-[12px] leading-relaxed text-muted-foreground">
-                      {strategy === "single"
-                        ? "Pages through the matches (1 credit per 100), then gets each new person's email — 1 credit only when one is found. People without an email cost nothing, but keep a hidden last name and no LinkedIn or website, so the pipeline can't find their email."
-                        : "AI Ark exports them in one job per group of up to 300 places, and another for a group that still has people: 0.5 credits a person plus 0.5 for each email found. AI Ark's docs say full names and company websites come even without an email, which the pipeline needs to find one."}
-                      {strategy === "export" && !exportReady && <span className="block text-[var(--warning)]">{modes?.exportLive.why}</span>}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-3">
-                  <span className="w-20 text-[12.5px] text-muted-foreground">How many</span>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={maxSize}
-                    value={Number.isFinite(size) ? size : ""}
-                    onChange={(e) => setSize(Math.floor(Number(e.target.value)))}
-                    className="h-9 w-28 rounded-full text-[13px] tabular-nums"
-                  />
-                  {[100, 500, 1000, 5000].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => setSize(n)}
-                      className={cn("rounded-full px-3 py-1.5 text-[12px] font-medium", size === n ? "bg-primary text-primary-foreground" : "bg-muted hover:bg-accent")}
-                    >
-                      {fmt(n)}
-                    </button>
-                  ))}
-                  {allNew > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSize(allNew)}
-                      title="The count less everyone this client's pulls have bought"
-                      className={cn("rounded-full px-3 py-1.5 text-[12px] font-medium", size === allNew ? "bg-primary text-primary-foreground" : "bg-muted hover:bg-accent")}
-                    >
-                      {allNew < (countNow?.aboutNew ?? 0)
-                        ? `All new: ${fmt(allNew)}, the most ${strategy === "single" ? "one at a time" : "an export job takes"} (about ${fmt(countNow?.aboutNew)})`
-                        : `All new (about ${fmt(allNew)})`}
-                    </button>
-                  )}
-                </div>
-                <p className="-mt-2 text-[12px] leading-relaxed text-muted-foreground">
-                  How many people this pull buys, with or without an email. New leads will be fewer: some have no email, and some are already in the database or outside the client&apos;s rules.
-                </p>
-                <div className="rounded-xl bg-muted/60 px-3 py-2 text-[12.5px] leading-relaxed">
-                  {mode === "demo" ? (
-                    <>About <b>{cr(est.expected)}</b> demo credits (made up — nothing is bought).</>
-                  ) : parts ? (
-                    <>About <b>{cr(est.expected)}</b> AI Ark credits in all ({cr(est.high)} if everyone has an email).</>
-                  ) : (
-                    <>
-                      About <b>{cr(est.expected)}</b> AI Ark credits ({cr(est.high)} if everyone has an email). The run stops itself before passing{" "}
-                      {cr(ceiling)}.
-                    </>
-                  )}{" "}
-                  {parts > 0 && <>{partsNote(parts, mode, partCeiling)}{" "}</>}
-                  <span className="text-muted-foreground">
-                    Assumes 6 in 10 people have an email. People bought before are left out up to AI Ark&apos;s list limits; past those, an export job
-                    can buy some of them again.
-                  </span>
-                  {setup.credits[mode]?.credits != null && (
-                    <span className="block text-muted-foreground">{cr(setup.credits[mode]!.credits)} credits left{mode === "demo" ? " on the demo account" : ""}.</span>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button onClick={runCount} variant="outline" disabled={counting || !modes?.[mode].ready || blockers.length > 0}>
-                    {counting ? <Loader2 className="animate-spin" /> : <Search />} Count matches
-                    <span className="text-[11.5px] text-muted-foreground">
-                      ({plan.searches || 1} credit{(plan.searches || 1) === 1 ? "" : "s"}{mode === "demo" ? ", demo" : ""})
+            {section !== "pull-people" ? (
+              <>
+                {/* edited, not dirty: a client with nothing saved and nothing changed has nothing to save */}
+                {edited && (
+                  <div className="flex gap-2 rounded-2xl bg-[var(--warning)]/12 px-4 py-3 text-[12.5px] leading-relaxed">
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--warning)]" />
+                    <span>
+                      The People filters have changes that aren&apos;t saved. {section === "pull-companies" ? "Company pulls" : "People runs"} use the
+                      saved filters: save the changes first.
                     </span>
-                  </Button>
-                  <Button onClick={start} disabled={!!pullWhyNot || starting} title={pullWhyNot ?? undefined}>
-                    {starting ? <Loader2 className="animate-spin" /> : <Play />} {mode === "demo" ? "Start demo pull" : "Start pull"}
-                  </Button>
-                </div>
-                {pullWhyNot && tag && <p className="-mt-2 text-[12px] text-muted-foreground">{pullWhyNot}.</p>}
-                {countNow && <CountView count={countNow} tag={tag} />}
-              </div>
-            </Card>
+                  </div>
+                )}
+                {/* keyed: each section and client is read afresh */}
+                <PullPanels
+                  key={`${section}|${tag}`}
+                  kind={section === "pull-companies" ? "companies" : "people"}
+                  tag={tag}
+                  reloadKey={panelsTick}
+                  onChanged={refreshQuietly}
+                  onEdit={edit}
+                />
+              </>
+            ) : setup && form && plan ? (
+              <>
+                <Card
+                  title="What AI Ark will be asked"
+                  sub={plan.searches ? `${plan.searches} search${plan.searches === 1 ? "" : "es"}${dirty ? " · with the filters on screen" : ""}` : undefined}
+                  right={planning ? <Loader2 className="size-4 animate-spin text-muted-foreground" /> : null}
+                >
+                  {blockers.length > 0 && (
+                    <ul className="mb-3 space-y-1 rounded-xl bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
+                      {blockers.map((b) => (
+                        <li key={b}>{b}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {plan.searches > 0 && (
+                    <div className="space-y-2 text-[13px]">
+                      <Row label="People in">{fmt(plan.report.locations.total)} places</Row>
+                      <Row label="Job titles">
+                        {plan.report.titles ? `${fmt(plan.report.titles)} (${(plan.report.titleMode ?? "SMART").toLowerCase()} match)` : "any"}
+                        {plan.report.excludeTitles ? `, ${fmt(plan.report.excludeTitles)} left out` : ""}
+                      </Row>
+                      <Row label="Seniority">{plan.report.seniority?.length ? plan.report.seniority.map((s) => SENIORITY_LABEL[s] ?? s).join(", ") : "any"}</Row>
+                      <Row label="Departments">{plan.report.departments?.length ? plan.report.departments.join(", ") : "any"}</Row>
+                      <Row label="Company size">
+                        {plan.report.bands?.length
+                          ? `${plan.report.bands.map((b) => `${fmt(b.start)}${b.end ? `–${fmt(b.end)}` : "+"}`).join(", ")}${plan.report.sizeUnknown ? " or N/A (any size asked, checked after the pull)" : ""}`
+                          : "any"}
+                      </Row>
+                      <Row label="Companies">
+                        leaving out {fmt(plan.report.excludeTerms?.sent)} exclusion term{plan.report.excludeTerms?.sent === 1 ? "" : "s"}
+                        {plan.report.excludeTerms?.standard
+                          ? plan.report.competitors
+                            ? ` (${fmt(plan.report.excludeTerms.standard)} standard, ${fmt(plan.report.excludeTerms.list)} more from the competitors list, the rest this client's)`
+                            : ` (${fmt(plan.report.excludeTerms.standard)} standard, the rest this client's)`
+                          : ""}
+                        {plan.report.excludeTerms?.checkedAfter ? `, ${fmt(plan.report.excludeTerms.checkedAfter)} more checked after the pull` : ""}
+                        {plan.report.industries ? `, in ${fmt(plan.report.industries)} industries` : ""}
+                        {plan.report.excludeIndustries ? `, not in ${fmt(plan.report.excludeIndustries)} industries` : ""}
+                        {plan.report.excludeCompanyTypes?.length ? `, no ${plan.report.excludeCompanyTypes.map((t) => t.replace(/_/g, " ").toLowerCase()).join(" or ")} companies` : ""}
+                      </Row>
+                      {plan.report.peopleKeywords ? (
+                        <Row label="People">leaving out {fmt(plan.report.peopleKeywords)} standard terms in their headline or summary</Row>
+                      ) : null}
+                    </div>
+                  )}
+                  {(plan.notes.length > 0 || (plan.pullBlockers.length > 0 && !blockers.length)) && (
+                    <ul className="mt-3 space-y-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+                      {plan.pullBlockers.map((n) => (
+                        <li key={n} className="flex gap-2 text-[var(--warning)]">
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" /> {n}
+                        </li>
+                      ))}
+                      {plan.notes.map((n) => (
+                        <li key={n} className="flex gap-2">
+                          <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {plan.example && (
+                    <div className="mt-3">
+                      <button type="button" onClick={() => setShowBody((v) => !v)} className="flex items-center gap-1 text-[12px] font-medium text-primary">
+                        <ChevronDown className={cn("size-3.5 transition-transform", showBody && "rotate-180")} />
+                        {showBody ? "Hide" : "Show"} the request{plan.searches > 1 ? " (first search)" : ""}
+                      </button>
+                      {showBody && (
+                        <pre className="mt-2 max-h-80 overflow-auto rounded-xl bg-muted p-3 text-[11px] leading-snug">{JSON.stringify(plan.example, null, 2)}</pre>
+                      )}
+                    </div>
+                  )}
+                </Card>
 
-            <Card title="Pulls" sub={`${tag}'s AI Ark runs, newest first`}>
-              {runs.length === 0 ? (
-                <p className="text-[13px] text-muted-foreground">No pulls for {tag} yet.</p>
-              ) : (
-                <div className="divide-y divide-border/60">
-                  {runs.map((r) => (
-                    <RunRow key={r.id} run={r} onCancel={() => cancel(r)} />
-                  ))}
-                </div>
-              )}
-            </Card>
+                <Card
+                  title="Pull people"
+                  sub="People with an email go to the database. People without one stay in the pull's table on the Clay tab, unless the database already holds them. Finding their emails is not built yet."
+                >
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="w-20 text-[12.5px] text-muted-foreground">From</span>
+                      <IosSegmentedControl
+                        size="sm"
+                        className="w-[220px]"
+                        value={mode}
+                        onChange={(v) => {
+                          setMode(v);
+                          setCount(null);
+                        }}
+                        options={[
+                          { value: "live", label: "AI Ark" },
+                          ...(modes?.demo.ready ? [{ value: "demo" as RunMode, label: "Demo" }] : []),
+                        ]}
+                      />
+                      {mode === "live" && !modes?.live.ready && <span className="text-[12px] text-[var(--warning)]">{modes?.live.why}</span>}
+                    </div>
+                    <div className="flex flex-wrap items-start gap-3">
+                      <span className="mt-1.5 w-20 text-[12.5px] text-muted-foreground">How</span>
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <IosSegmentedControl
+                          size="sm"
+                          className="w-[260px]"
+                          value={strategy}
+                          onChange={setStrategy}
+                          options={[
+                            { value: "single", label: "One at a time" },
+                            { value: "export", label: "Export job" },
+                          ]}
+                        />
+                        <p className="text-[12px] leading-relaxed text-muted-foreground">
+                          {strategy === "single"
+                            ? "Pages through the matches (1 credit per 100), then gets each new person's email — 1 credit only when one is found. People without an email cost nothing, but keep a hidden last name and no LinkedIn or website, so the pipeline can't find their email."
+                            : "AI Ark exports them in one job per group of up to 300 places, and another for a group that still has people: 0.5 credits a person plus 0.5 for each email found. AI Ark's docs say full names and company websites come even without an email, which the pipeline needs to find one."}
+                          {strategy === "export" && !exportReady && <span className="block text-[var(--warning)]">{modes?.exportLive.why}</span>}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="w-20 text-[12.5px] text-muted-foreground">How many</span>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={maxSize}
+                        value={Number.isFinite(size) ? size : ""}
+                        onChange={(e) => setSize(Math.floor(Number(e.target.value)))}
+                        className="h-9 w-28 rounded-full text-[13px] tabular-nums"
+                      />
+                      {[100, 500, 1000, 5000].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => setSize(n)}
+                          className={cn("rounded-full px-3 py-1.5 text-[12px] font-medium", size === n ? "bg-primary text-primary-foreground" : "bg-muted hover:bg-accent")}
+                        >
+                          {fmt(n)}
+                        </button>
+                      ))}
+                      {allNew > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSize(allNew)}
+                          title="The count less everyone this client's pulls have bought"
+                          className={cn("rounded-full px-3 py-1.5 text-[12px] font-medium", size === allNew ? "bg-primary text-primary-foreground" : "bg-muted hover:bg-accent")}
+                        >
+                          {allNew < (countNow?.aboutNew ?? 0)
+                            ? `All new: ${fmt(allNew)}, the most ${strategy === "single" ? "one at a time" : "an export job takes"} (about ${fmt(countNow?.aboutNew)})`
+                            : `All new (about ${fmt(allNew)})`}
+                        </button>
+                      )}
+                    </div>
+                    <p className="-mt-2 text-[12px] leading-relaxed text-muted-foreground">
+                      How many people this pull buys, with or without an email. New leads will be fewer: some have no email, and some are already in the database or outside the client&apos;s rules.
+                    </p>
+                    <div className="rounded-xl bg-muted/60 px-3 py-2 text-[12.5px] leading-relaxed">
+                      {mode === "demo" ? (
+                        <>About <b>{cr(est.expected)}</b> demo credits (made up — nothing is bought).</>
+                      ) : parts ? (
+                        <>About <b>{cr(est.expected)}</b> AI Ark credits in all ({cr(est.high)} if everyone has an email).</>
+                      ) : (
+                        <>
+                          About <b>{cr(est.expected)}</b> AI Ark credits ({cr(est.high)} if everyone has an email). The run stops itself before passing{" "}
+                          {cr(ceiling)}.
+                        </>
+                      )}{" "}
+                      {parts > 0 && <>{partsNote(parts, mode, partCeiling)}{" "}</>}
+                      <span className="text-muted-foreground">
+                        Assumes 6 in 10 people have an email. People bought before are left out up to AI Ark&apos;s list limits; past those, an export job
+                        can buy some of them again.
+                      </span>
+                      {setup.credits[mode]?.credits != null && (
+                        <span className="block text-muted-foreground">{cr(setup.credits[mode]!.credits)} credits left{mode === "demo" ? " on the demo account" : ""}.</span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button onClick={runCount} variant="outline" disabled={counting || !modes?.[mode].ready || blockers.length > 0}>
+                        {counting ? <Loader2 className="animate-spin" /> : <Search />} Count matches
+                        <span className="text-[11.5px] text-muted-foreground">
+                          ({plan.searches || 1} credit{(plan.searches || 1) === 1 ? "" : "s"}{mode === "demo" ? ", demo" : ""})
+                        </span>
+                      </Button>
+                      <Button onClick={start} disabled={!!pullWhyNot || starting} title={pullWhyNot ?? undefined}>
+                        {starting ? <Loader2 className="animate-spin" /> : <Play />} {mode === "demo" ? "Start demo pull" : "Start pull"}
+                      </Button>
+                    </div>
+                    {pullWhyNot && tag && <p className="-mt-2 text-[12px] text-muted-foreground">{pullWhyNot}.</p>}
+                    {countNow && <CountView count={countNow} tag={tag} />}
+                  </div>
+                </Card>
+
+                <Card title="Pulls" sub={`${tag}'s AI Ark runs, newest first`}>
+                  {runs.length === 0 ? (
+                    <p className="text-[13px] text-muted-foreground">No pulls for {tag} yet.</p>
+                  ) : (
+                    <div className="divide-y divide-border/60">
+                      {runs.map((r) => (
+                        <RunRow key={r.id} run={r} onCancel={() => cancel(r)} />
+                      ))}
+                    </div>
+                  )}
+                </Card>
+              </>
+            ) : null}
           </div>
         </div>
       )}
@@ -1079,9 +1191,41 @@ function CompetitorsLine({ list }: { list: CompetitorsListView }) {
   );
 }
 
-function Card({ title, sub, right, children }: { title: string; sub?: string; right?: React.ReactNode; children: React.ReactNode }) {
+/** Pull people, Pull companies or Find people, and what the one open does. */
+function SectionStrip({ section, onPick }: { section: AiArkSection; onPick: (s: AiArkSection) => void }) {
+  const open = SECTIONS.find((s) => s.section === section);
   return (
-    <section className="rounded-2xl bg-card p-4 shadow-ios">
+    <div>
+      <div role="tablist" aria-label="What to pull" className="flex items-center gap-1 border-b border-border/60">
+        {SECTIONS.map((s) => {
+          const active = s.section === section;
+          return (
+            <button
+              key={s.section}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              title={s.hint}
+              onClick={() => !active && onPick(s.section)}
+              className={cn(
+                "-mb-px border-b-2 px-3 py-2 text-[13.5px] font-medium transition-colors",
+                active ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"
+              )}
+            >
+              {s.label}
+            </button>
+          );
+        })}
+      </div>
+      {open && <p className="mt-2 text-[12.5px] text-muted-foreground">{open.hint}</p>}
+    </div>
+  );
+}
+
+function Card({ id, title, sub, right, children }: { id?: string; title: string; sub?: string; right?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    // An id is a target of the panels' edit links: it scrolls into view below a small margin.
+    <section id={id} className={cn("rounded-2xl bg-card p-4 shadow-ios", id && "scroll-mt-4")}>
       <div className="mb-3 flex items-start gap-3">
         <div className="min-w-0">
           <h2 className="text-[15px] font-semibold tracking-tight">{title}</h2>
