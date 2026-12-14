@@ -877,6 +877,82 @@ comparison starts when 152 is applied.
   days, each pushed-before status, values an insert brings, a failing read,
   the 5,000-row timing, and the real worker pushing the same leads twice).
 
+### New vs reused report (A8 v1, no migration, 2026-12-14)
+
+The weekly answer to "inside the same campaign, do leads new to the database
+get more replies than reused ones?". `scripts/report-new-vs-reused.mjs` (rules
+in `scripts/lib/report-new-vs-reused.mjs`) is READ-ONLY: our push records, each
+statement in its own read-only transaction, and one Bison read per contact
+(`GET /api/leads/{id}`). It writes files only, outside the repo (a folder inside
+it is refused). A person runs it weekly and sends the files on. There is no
+migration, cron or page.
+
+- **New** for a client means the lead's FIRST push item for that client
+  (earliest batch, any status) is one of these:
+  - marked `new` (152);
+  - in a new-lead batch: promotion since 2026-11-25, a client run's push
+    (promotion's source plus `push_options.client_run`), or A6's `swap`;
+  - unmarked, with 152's rule worked out again at that batch's time saying new.
+  It is the first item, not the latest, because 152 marks a held new lead
+  pushed again after 30 days as reused. A lead shared to a second client is
+  reused there. New leads are split by the kind of that first batch
+  (`client_run`, `promote`, `rr_reset`, `export`, …), so ReplyRouter resets'
+  new rows and client-run pulls are reported apart.
+- **Who is read:**
+  - every new lead placed (a `sent` item with the campaign in `attached_ids`);
+  - a reused sample of up to 1,000 per campaign that has a new lead placed or
+    waiting. It is taken in hash order from the client's other batches that
+    name the campaign, keeping leads reused by the same rule.
+  The sample is drawn once, recorded in `state/sample.jsonl` and NEVER drawn
+  again, so A6's swap can't skew it: a full campaign's sample is fixed by the
+  first run that sees a new lead waiting there. New leads held at the cap are
+  "waiting for room", never placed.
+- **Outcomes** come from Bison's entry for the campaign:
+  - never listed: "not in the campaign", left out of the rates;
+  - listed before, not now: "gone after placement", or swapped out / trimmed
+    out when `campaign_cap_backlog` (read by campaign through the trims) says so.
+  A gone placement KEEPS its last-seen entry, so a reply seen before it went
+  still counts. ReplyRouter's exclusion since placement is noted beside it.
+- **Measures:**
+  - the headline: any reply (replies ≥ 1, or Bison's `replied`) among contacts
+    whose sequence is over (`sequence_finished`, `replied`, `unsubscribed`;
+    bounces left out);
+  - beside it: bounced, of contacted (emails sent ≥ 1).
+  Interested is left out of v1. Per campaign the report shows new minus reused
+  (Newcombe interval; cells under 100 flagged). Per client and overall it shows
+  the Mantel-Haenszel difference (Sato's variance) over campaigns with at least
+  30 in the measure's denominator in both groups. Never a raw pool.
+- **Reads:**
+  - Our side: `push_batches` whole (5K rows), then index reads only: lead ids by
+    batch (`push_items_pkey`), rows marked new by batch, items by lead
+    (`idx_push_items_lead`), leads and history by key, trims by campaign, and
+    `rr_exclusions` by address. A settled batch's marked rows are kept in
+    `state/batch-scans.json` and never read again. `--explain` prints each
+    generic plan. On production (generic plans, PG 17, read 2026-12-14) every
+    statement but the `push_batches` read is an index scan; the lead ids come
+    from an index-only scan of `push_items_pkey`.
+  - Bison: the repo's client (`bisonClient`: a 429 waits, a 5xx is tried again),
+    2 a second per install (`--rps`, at most 4), resumable from the run folder's
+    `reads.jsonl`. A contact whose sequence is over, or that is gone, is read
+    again only every 28 days (`--full-read` reads them all).
+- **Files:**
+  - `--out` (default `~/database-outboundhero-data/a8-report/<UTC date>`):
+    `summary.md`, `summary.json`, `by-campaign.csv`, `pooled.csv`, `funnel.csv`
+    (new leads only, our records), `units.csv`, and copies of the sample and of
+    each placement's record.
+  - `--state` (default `…/a8-report/state`): `sample.jsonl`, `seen.json` (each
+    placement's last-seen entry) and `batch-scans.json`.
+- **Runs:** run it once (even with `--no-bison`) before A6's swap first takes
+  contacts out, so the full campaigns' samples are fixed first. Then
+  `--tag <one client> --max-reads 200`, with 5 contacts checked by hand in
+  Bison; then weekly. `--no-bison` reads our records only. A SIGINT writes the
+  report from what was read; run the same `--out` again to carry on.
+- Test: `scripts/test-report-new-vs-reused.mjs` (142 checks). Parts A-F are pure,
+  with a fake Bison behind `bisonClient`. Parts G-H use the local database only,
+  under the lock, with made-up clients. They run the script end to end over two
+  weeks: the sample stays frozen, gone placements are kept, and a resumed run
+  reads nothing again.
+
 ### New-lead batches: the switch (migration 153, 2026-12-11)
 
 Client decisions 2026-12-10: every 2 weeks, on the 1st and the 15th (UTC),
