@@ -13,7 +13,9 @@
 //
 //   C. company rows end to end: filters, the database first, the website, the
 //      first general email, the email searches, inbox rows, strict rules, caps
-//      and the sweep, the people side, a second pass, ai_web's requests, quirks
+//      and the sweep, the people side, a second pass, ai_web's requests, quirks;
+//      a Find Companies from LinkedIn (Clay) row (migration 158): its pull's
+//      excluded keywords caught through clay_run, its head office judged alone
 //   D. projections and listing
 //   E. the email finders and Enrichley, by their keys
 //   F. personalisation, switched off and on
@@ -37,6 +39,7 @@ import { settingsFrom } from "./lib/enrich/settings.mjs";
 import { evaluate, makeContext } from "./lib/enrich/formula.mjs";
 import { companyOutcomeFormula, COMPANY_OUTCOMES } from "./lib/enrich/company-template-v2.mjs";
 import { jsonbSafe, jsonbText } from "./lib/enrich/jsonb.mjs";
+import { clayCompanyInputs } from "./lib/clay/map.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -243,6 +246,42 @@ async function partC() {
   const compiledOutcome = (await one(`SELECT formula FROM enrich_columns WHERE table_id = $1 AND key = 'company_outcome'`, [tables[A].companies])).formula;
   check("Outcome: a table without the inclusion list compiles the Outcome without it, with the filters line",
     !compiledOutcome.includes("inclusion_keywords_filter") && compiledOutcome.includes("Stopped by the client's filters"));
+
+  section("C1b. A Find Companies from LinkedIn (Clay) row: its pull's keywords (clay_run) and its head office");
+  // A Clay pull's row, as scripts/lib/clay/runs.mjs writes it (clayCompanyInputs): the pull keeps its keywords' whole
+  // union in clay_runs.filters (158), which the row's rule_match reads through clay_run.
+  const clayRun = randomUUID();
+  await pool.query(
+    `INSERT INTO clay_runs (id, client_tag, kind, mode, status, size_requested, table_id, filters, finished_at)
+     VALUES ($1, $2, 'companies', 'demo', 'done', 25, $3, $4, now())`,
+    [clayRun, A, tables[A].companies, JSON.stringify({ keywords: { union: ["pvclaykeyword"] } })]
+  );
+  const addClayRow = async (n, over) => {
+    const record = { clay_company_id: `pvtest${RUN}${n}`.replace(/[^A-Za-z0-9]/g, ""), name: `Clay Row ${n} ${RUN}`, domain: dom(`clay${n}`), country: "United States",
+      location: "Springfield, Illinois, United States", industry: "Medical Practices", size: "11-50 employees", type: "Privately Held", description: "A made-up practice.", ...over };
+    const inputs = clayCompanyInputs(record, { runId: clayRun, clientTag: A });
+    const { rows: [r] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text) VALUES ($1, $2, '') RETURNING id`, [tables[A].companies, `clay:${inputs.clay_id}`]);
+    await pool.query(
+      `INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display)
+       SELECT $1, kv.key, $2, 'done', to_jsonb(kv.value), left(kv.value, 300) FROM jsonb_each_text($3::jsonb) AS kv`,
+      [r.id, tables[A].companies, JSON.stringify(inputs)]
+    );
+    const w = await work(Number(r.id));
+    await drain(A);
+    return { rowId: Number(r.id), w, s: await summaryOf(r.id), cells: await cellsOf(r.id) };
+  };
+  const clayHit = await addClayRow(1, { description: "We are a pvclaykeyword practice." });
+  check("a keyword the Clay pull kept is caught after the pull on the Clay row: Excluded by the client's rules, nothing paid",
+    clayHit.s.outcome === "Excluded by the client's rules" && valueOf(clayHit.cells, "rule_match") === `Excluded keyword "pvclaykeyword" in the company description` &&
+      /Clay pull's excluded keyword/.test(clayHit.cells.rule_match?.note ?? "") && clayHit.w.paid.openai + clayHit.w.paid.reoon + clayHit.w.paid.probe === 0,
+    JSON.stringify({ outcome: clayHit.s?.outcome, rule: clayHit.cells.rule_match }));
+  check("... and it projects as LinkedIn (Clay), with no AI Ark id", clayHit.s.source === "LinkedIn (Clay)" && clayHit.s.aiark_id === null, JSON.stringify(clayHit.s));
+  net.dead.add(dom("clay2"));
+  const clayPass = await addClayRow(2, {});
+  check("a Clay row without one passes the exclusions, naming the Clay pull's keywords; its head office alone is judged (Clay was asked for it)",
+    clayPass.cells.rule_match?.status === "empty" && /Clay pull's 1 excluded keywords/.test(clayPass.cells.rule_match?.note ?? "") &&
+      valueOf(clayPass.cells, "office")?.inside === true && valueOf(clayPass.cells, "office")?.hq === true && /Clay was asked for head offices only/.test(clayPass.cells.office?.note ?? ""),
+    JSON.stringify({ rule: clayPass.cells.rule_match, office: clayPass.cells.office }));
 
   section("C2. The database first (D28)");
   const heldCo = company("heldp", "Harborview Dental Held");
@@ -991,6 +1030,8 @@ let spendBefore = null;
 async function cleanup() {
   const tbl = (await all(`SELECT id FROM enrich_tables WHERE starts_with(client_tag, $1)`, [PREFIX])).map((r) => r.id);
   await pool.query(`DELETE FROM aiark_people_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
+  // The Clay pull C1b made (migration 158), when this database has its table.
+  if ((await one(`SELECT to_regclass('public.clay_runs') IS NOT NULL AS ok`)).ok) await pool.query(`DELETE FROM clay_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
   await pool.query(`DELETE FROM enrich_memory WHERE starts_with(client_tag, $1) OR table_id = ANY($2::uuid[])`, [PREFIX, tbl]);
   await pool.query(`DELETE FROM enrich_tables WHERE id = ANY($1::uuid[])`, [tbl]);
   await pool.query(`DELETE FROM enrich_originals WHERE starts_with(variant, 'pvtest')`);

@@ -16,7 +16,10 @@
 //                      table), against the excluded keywords that pull kept
 //                      (filters.keywords: the standard ones, the built-in
 //                      competitors list and the client's own), found through
-//                      the row's source, as whole words
+//                      the row's source, as whole words; on a Find Companies
+//                      from LinkedIn (Clay) row, against its Clay pull's
+//                      keywords (clay_runs.filters.keywords.union, read
+//                      through the row's clay_run, migration 158), the same way
 //
 // Each mirrors the database's own rule (fn_client_eligibility_conditions):
 // exclusion terms match anywhere in the company name and industry, cleaning
@@ -470,6 +473,7 @@ async function clientArea({ inputs, table, row, db }) {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const linkedinCache = new Map(); // run id -> its keywords (a run's stored filters never change)
+const clayCache = new Map(); // Clay pull id -> its keywords (a pull's stored filters never change)
 const pullCache = new Map(); // source id -> the keywords its pull kept, or null (a run's stored filters never change)
 const CACHE_MAX = 200;
 
@@ -530,6 +534,27 @@ export async function linkedinKeywordsOf(db, runId) {
   const list = lowerUnion(rows[0]?.union);
   if (linkedinCache.size > CACHE_MAX) linkedinCache.delete(linkedinCache.keys().next().value);
   if (list) linkedinCache.set(runId, list);
+  return list;
+}
+
+/**
+ * The excluded keywords a Find Companies from LinkedIn (Clay) pull stored
+ * (clay_runs.filters.keywords.union: the standard ones, the built-in
+ * competitors list and the client's own, all of them, in Clay's query or
+ * not), lower case; null when the pull holds none (or before migration 158).
+ */
+export async function clayKeywordsOf(db, runId) {
+  if (clayCache.has(runId)) return clayCache.get(runId);
+  let rows;
+  try {
+    ({ rows } = await db.query(`SELECT filters -> 'keywords' -> 'union' AS union FROM clay_runs WHERE id = $1::uuid`, [runId]));
+  } catch (e) {
+    if (e?.code === "42P01") return null;
+    throw e;
+  }
+  const list = lowerUnion(rows[0]?.union);
+  if (clayCache.size > CACHE_MAX) clayCache.delete(clayCache.keys().next().value);
+  if (list) clayCache.set(runId, list);
   return list;
 }
 
@@ -624,6 +649,23 @@ async function clientExclusions({ inputs, table, row, db }) {
       return { status: "done", value: display, display, note: `Matches the client's LinkedIn excluded keyword "${k.term}" (as whole words, as AI Ark matches the keywords it is sent; checked after the pull, sent to AI Ark or not)` };
     }
   }
+  // A Clay row: its pull's excluded keywords, every one of them, as whole words (as Clay's search matches them).
+  const clayRun = text(inputs.clay_run);
+  let clayCount = 0;
+  if (clayRun) {
+    if (!UUID.test(clayRun)) return { status: "error", note: `The row names a Clay pull that is not one ("${clayRun.slice(0, 40)}")`, retryable: false };
+    const keywords = await clayKeywordsOf(db, clayRun);
+    if (!keywords) return { status: "error", note: "The Clay pull that wrote this row holds no excluded keywords, so they could not be checked", retryable: false };
+    clayCount = keywords.length;
+    const k = companyKeywordHit(inputs, keywords.filter((x) => !terms.includes(x)));
+    if (k) {
+      const display = `Excluded keyword "${k.term}" in the ${k.label}`;
+      return {
+        status: "done", value: display, display,
+        note: `Matches the Clay pull's excluded keyword "${k.term}" (the standard keywords, the built-in competitors list and the client's own terms, as whole words, as Clay's search matches them; checked after the pull, in Clay's query or not)`,
+      };
+    }
+  }
   let titleNote = "";
   if (t.commercial_cleaning) {
     const { terms: titleTerms, rx } = await cleaningTitles(db, row?.next_run_at);
@@ -639,7 +681,7 @@ async function clientExclusions({ inputs, table, row, db }) {
   // matches the ones it is sent. The client's own terms among them were matched the stricter way above; as whole
   // words they also catch what that misses ("Pressure-Washing Pros" for "pressure washing"), as the search would have.
   let pullCount = 0;
-  if (!run) {
+  if (!run && !clayRun) {
     const keywords = await pullKeywordsOf(db, table, row);
     if (keywords) {
       pullCount = keywords.length;
@@ -653,7 +695,11 @@ async function clientExclusions({ inputs, table, row, db }) {
       }
     }
   }
-  const linkedinNote = run ? ` and the LinkedIn pull's ${linkedinCount} excluded keywords` : pullCount ? ` and the pull's ${pullCount} excluded keywords` : "";
+  const linkedinNote = run
+    ? ` and the LinkedIn pull's ${linkedinCount} excluded keywords`
+    : clayRun
+      ? ` and the Clay pull's ${clayCount} excluded keywords`
+      : pullCount ? ` and the pull's ${pullCount} excluded keywords` : "";
   return { status: "empty", note: `Clear of the client's ${terms.length} exclusion terms${linkedinNote}${titleNote}` };
 }
 
@@ -769,6 +815,7 @@ export const CLIENT_ACTIONS = {
 export function resetClientChecks() {
   targetingCache.clear();
   linkedinCache.clear();
+  clayCache.clear();
   pullCache.clear();
   variableCache.clear();
   variablesTable = null;

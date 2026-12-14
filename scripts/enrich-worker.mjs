@@ -164,9 +164,10 @@
 // (never the web's): it goes in Clay's clay-api-key header and nowhere else,
 // never in a log line, the heartbeat or the database. With it, the worker reads
 // the key's workspace once at the start and the free credit balance every 15
-// minutes, for the heartbeat (info.clay); nothing is searched or spent yet.
-// CLAY_RPS (1): Clay calls a second. CLAY_DEMO=1: demo Clay searches with
-// made-up records (local work only).
+// minutes, for the heartbeat (info.clay), and its Clay loop works the Clay
+// tab's pulls (Find Companies from LinkedIn (Clay)), each page spending Clay
+// search results. CLAY_RPS (1): Clay calls a second. CLAY_DEMO=1: demo Clay
+// searches with made-up records (local work only).
 // ENRICH_CONCURRENCY (6), ENRICH_POLL_MS (2000: the wait when nothing is
 // claimable), ENRICH_STALE_MIN (15), ENRICH_WORKER_ID ("enrich-worker"),
 // ENRICH_ONCE=1 (drain the queue, then exit).
@@ -212,6 +213,8 @@ import { QUESTION_JOBS_CAPABILITY, questionStep } from "./lib/questions/jobs.mjs
 import { cardsConfig, runScraperCards, safeText, SCRAPER_CARDS_CAPABILITY } from "./lib/enrich/scraper-cards.mjs";
 import { advanceClientRuns, CLIENT_RUNS_CAPABILITY, releaseLease } from "./lib/client-runs/advance.mjs";
 import { createClayHealth } from "./lib/clay/health.mjs";
+import { advanceOneClayRun, clayRunDue } from "./lib/clay/runs.mjs";
+import { CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
 
 const env = process.env;
@@ -676,7 +679,8 @@ async function heartbeat({ starting = false, stopping = false } = {}) {
     client_runs: { ...clientRunsState },
     // Clay (158): CLAY_API_KEY set or not (never its value), the key's workspace (read once), its data credits (read
     // every 15 minutes), why the last free read failed, and this process's Clay calls. Never the key owner's email.
-    clay: clayHealth.info(),
+    // loop: the Clay pulls' loop (slices, the pull last worked, idle, its last error).
+    clay: { ...clayHealth.info(), loop: { ...clayState } },
     host: os.hostname(),
     pid: process.pid,
     stopped: stopping,
@@ -1139,6 +1143,48 @@ async function clayHealthStep() {
   }
 }
 
+// ── Clay pulls (migration 158): their own loop ──────────────────────────────
+// Find Companies from LinkedIn (Clay), started on the Clay tab: one slice at a
+// time (scripts/lib/clay/runs.mjs advanceOneClayRun: one page of a pull,
+// written in one statement), beside the AI Ark loop and never sharing its
+// throttle (Clay's own pace: one call at a time, CLAY_RPS a second, shared with
+// the free reads above). Its statements run on a pool of their own. A stopping
+// worker asks Clay nothing new (every wait ends), writes the page in flight and
+// is waited for before the pools close; a draining one (ENRICH_ONCE) exits
+// only once the loop is idle and no Clay pull is due. Upload a worker only when
+// no Clay pull is mid-page: a page Clay answered and the worker never wrote is
+// counted as possibly used, and can't be read again.
+
+CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);
+const clayPool = new pg.Pool({
+  connectionString: env.DATABASE_URL,
+  max: 2,
+  keepAlive: true,
+  connectionTimeoutMillis: 30_000,
+  idleTimeoutMillis: 30_000,
+  query_timeout: 70_000,
+});
+clayPool.on("error", (e) => log(`Clay pool idle-client error: ${e.message}`)); // never crash the loop
+/** For the heartbeat (info.clay.loop): slices worked, the pull last worked, whether the loop is idle, its last error. */
+const clayState = { slices: 0, active: null, idle: true, last_error: null };
+
+async function clayLoop() {
+  while (!shuttingDown) {
+    clayState.idle = false;
+    let worked = null;
+    try {
+      worked = await advanceOneClayRun({ pool: clayPool, env, log, shouldStop: () => shuttingDown });
+      if (worked) clayState.slices++;
+    } catch (e) {
+      clayState.last_error = String(e?.message ?? e).slice(0, 300);
+      log(`Clay loop error: ${e.message}`);
+    }
+    clayState.active = worked;
+    clayState.idle = !worked;
+    await sleep(worked ? 50 : POLL_MS);
+  }
+}
+
 // ── Template rows waiting on a key or a cap: queued again once it cleared ───
 
 let sweepBusy = false;
@@ -1297,6 +1343,7 @@ async function main() {
   lastBeat = Date.now();
   const runs = aiarkLoop();
   const fits = fitLoop();
+  const clays = clayLoop();
   let lastAdd = 0;
   let lastWaitingSweep = 0;
   let lastPromote = 0;
@@ -1362,8 +1409,8 @@ async function main() {
         safeProcess(r).finally(rowFinished);
       }
       if (ONCE && !claimed.length && inFlight === 0 && !housekeepingBusy && housekept === blocksBefore &&
-        aiark.idle && fitState.idle && !questionBusy && questionState.idle &&
-        !(await runDue(pool)) && !(await companyRunDue(pool)) && !(await peopleRunDue(pool))) break;
+        aiark.idle && fitState.idle && !questionBusy && questionState.idle && clayState.idle &&
+        !(await runDue(pool)) && !(await companyRunDue(pool)) && !(await peopleRunDue(pool)) && !(await clayRunDue(clayPool))) break;
       // Rows taken and slots still free: there may be more, so ask again at once. Otherwise wait for a row to finish
       // (its slot is claimed for at once) or, at most, POLL_MS: then nothing was claimable and the queue is read again.
       if (claimed.length && inFlight < CONCURRENCY) continue;
@@ -1384,6 +1431,10 @@ async function main() {
   await runs;
   // The fit loop's step in flight is waited for too: an OpenAI call already sent is written before the pool closes.
   await fits;
+  // So is the Clay slice in flight: told to stop, it asks Clay nothing new (its waits end at once), and a page Clay
+  // already answered is written before its pool closes.
+  await clays;
+  await clayPool.end().catch(() => {});
   // So is the share round in flight (told to stop, it ends after the step it is on), then its own pool closes.
   await shareInFlight;
   await sharePool.end().catch(() => {});

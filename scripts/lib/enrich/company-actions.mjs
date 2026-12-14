@@ -54,23 +54,30 @@ const isTrue = (v) => v === true || text(v).toLowerCase() === "true";
 
 /** judgePlace's note for a Google Maps place: Google Maps gave the place, not AI Ark, and it is placed, not a person. */
 const placeNote = (note) => text(note).replace(/^AI Ark gave /, "Google Maps gave ").replace(/ this person$/, " it");
+/** judgePlace's note for a Clay row's head office: Clay gave it, not AI Ark, and a company is placed, not a person. */
+const clayNote = (note) => text(note).replace(/^AI Ark gave /, "Clay gave ").replace(/ this person$/, " this company");
 
 async function clientOffice({ inputs, table, row, db }) {
   const t = await targetingFor(db, table.client_tag, row?.next_run_at);
   if (!t) return { status: "error", note: `${table.client_tag} has no targeting rules`, retryable: false };
   // A Google Maps row (maps-place.mjs: its place id is set, or its cid when Google sent no place id) has one office, the place itself.
   const mapsRow = Boolean(text(inputs.place_id) || text(inputs.cid));
+  // A Clay row (scripts/lib/clay/map.mjs: its Clay id is set) has one office, the head office Clay gave; Clay was asked for it.
+  const clayRow = !mapsRow && Boolean(text(inputs.clay_id));
   const offices = parseOffices(inputs.offices);
   if (!offices.length) {
     const why = mapsRow
       ? "Google Maps gave no address for this place, so the lead database couldn't place it"
-      : "AI Ark gave no office for this company, so the lead database couldn't place it";
+      : clayRow
+        ? "Clay gave no location for this company, so the lead database couldn't place it"
+        : "AI Ark gave no office for this company, so the lead database couldn't place it";
     return { status: "done", value: { inside: false, hq: false, office: null, why, offices_inside: 0 }, display: "Can't tell", note: why };
   }
-  // Only a LinkedIn pull writes hq_only, and only on its own AI Ark rows.
+  // A LinkedIn pull writes hq_only on its own AI Ark rows, and a Clay pull on its rows.
   const hqOnly = !mapsRow && isTrue(inputs.hq_only);
+  const hqWhy = clayRow ? "Clay was asked for head offices only" : "a LinkedIn pull keeps head offices only";
   if (hqOnly && !offices.some((o) => o.hq)) {
-    const why = "AI Ark gave no head office for this company, and a LinkedIn pull keeps head offices only, so the lead database couldn't place it";
+    const why = `${clayRow ? "Clay" : "AI Ark"} gave no head office for this company, and ${hqWhy}, so the lead database couldn't place it`;
     return { status: "done", value: { inside: false, hq: false, office: null, why, offices_inside: 0 }, display: "Can't tell", note: why };
   }
   const { geo } = await geoFor(db);
@@ -100,12 +107,12 @@ async function clientOffice({ inputs, table, row, db }) {
   if (hqOnly && !chosen) {
     const cantTell = shown.verdict.display === "Can't tell";
     const branches = inside.length;
-    const why = shown.verdict.note;
+    const why = clayRow ? clayNote(shown.verdict.note) : shown.verdict.note;
     return {
       status: "done",
       value: { inside: false, hq: true, office, why, offices_inside: branches },
       display: cantTell ? "Can't tell" : "Outside (head office)",
-      note: `The head office is not in the client's area, and a LinkedIn pull keeps head offices only: ${why}.${branches ? ` ${plural(branches, "other office is", "other offices are")} inside; an AI Ark pull of the same company would count ${branches === 1 ? "it" : "them"}.` : ""}`,
+      note: `The head office is not in the client's area, and ${hqWhy}: ${why}.${branches ? ` ${plural(branches, "other office is", "other offices are")} inside; an AI Ark pull of the same company would count ${branches === 1 ? "it" : "them"}.` : ""}`,
     };
   }
   if (chosen) {
@@ -118,12 +125,13 @@ async function clientOffice({ inputs, table, row, db }) {
         note: `The place is in the client's area: ${why}.`,
       };
     }
-    const which = chosen.office.hq ? (hqOnly ? "The head office (a LinkedIn pull keeps head offices only)" : "The head office") : "A branch (the head office is not inside)";
+    const which = chosen.office.hq ? (hqOnly ? `The head office (${hqWhy})` : "The head office") : "A branch (the head office is not inside)";
+    const insideWhy = clayRow ? clayNote(chosen.verdict.note) : chosen.verdict.note;
     return {
       status: "done",
-      value: { inside: true, hq: Boolean(chosen.office.hq), office, why: chosen.verdict.note, offices_inside: inside.length },
+      value: { inside: true, hq: Boolean(chosen.office.hq), office, why: insideWhy, offices_inside: inside.length },
       display: "Inside",
-      note: `${which} is in the client's area: ${chosen.verdict.note}. ${plural(inside.length, "office is", "offices are")} inside, of ${judged.length}.`,
+      note: `${which} is in the client's area: ${insideWhy}. ${plural(inside.length, "office is", "offices are")} inside, of ${judged.length}.`,
     };
   }
   const cantTell = shown.verdict.display === "Can't tell";
@@ -136,11 +144,12 @@ async function clientOffice({ inputs, table, row, db }) {
       note: `${cantTell ? "Can't tell whether the place is in the client's area" : "The place is not in the client's area"}: ${why}`,
     };
   }
+  const outsideWhy = clayRow ? clayNote(shown.verdict.note) : shown.verdict.note;
   return {
     status: "done",
-    value: { inside: false, hq: false, office, why: shown.verdict.note, offices_inside: 0 },
+    value: { inside: false, hq: false, office, why: outsideWhy, offices_inside: 0 },
     display: cantTell ? "Can't tell" : "Outside",
-    note: `None of the ${plural(judged.length, "office", "offices")} is in the client's area. ${shown.office.hq ? "Head office" : "First office"}: ${shown.verdict.note}`,
+    note: `None of the ${plural(judged.length, "office", "offices")} is in the client's area. ${shown.office.hq ? "Head office" : "First office"}: ${outsideWhy}`,
   };
 }
 

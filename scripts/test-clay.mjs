@@ -1,15 +1,20 @@
 #!/usr/bin/env node
-// Checks for the Clay searches, phase 1 (migration 158): the Clay client
+// Checks for the Clay searches (migration 158): phase 1, the Clay client
 // (scripts/lib/clay/client.mjs), the allowance and its reserve
 // (scripts/lib/clay/quota.mjs), the refusals, the worker's free reads
 // (health.mjs), the clay_search setting and its save on the settings sheet,
-// and migration 158 itself.
+// and migration 158 itself; phase 2, Find Companies from LinkedIn (Clay): the
+// query builder (query.mjs, fields.mjs), the records as rows (map.mjs), the
+// engine (runs.mjs, start.mjs), the row checks on a Clay row, the Clay tab's
+// routes and the worker's Clay loop.
 //
 // LOCAL DATABASE ONLY, under the shared local-database lock. It applies 158
 // (idempotent) and leaves it applied; it writes made-up clay_quota rows
 // (workspace ids starting cltest-) and removes them; it saves every
 // enrich_settings row the settings route reads and puts them back as they were.
-// Rows of clay_runs are only ever written inside transactions it rolls back.
+// Parts E and R make made-up clients (tags starting CLTEST_), their tables,
+// Clay pulls, rows and records, switch company pulls and the Clay searches on
+// for those clients only, and remove all of it and put the switches back.
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-clay.mjs
 //
@@ -45,14 +50,31 @@
 //      with its audit line, refused when wrong, a field left out kept, a key
 //      the sheet doesn't know kept
 //   H. the worker's free reads: /me once, the balance every 15 minutes, a
-//      failure in plain words, no email; the worker's wiring
-//   Z. nothing reached a network, the key in no log line, the settings back
+//      failure in plain words, no email; the worker's wiring (the Clay loop,
+//      waited for at shutdown, counted in the drain, the clay_search capability)
+//   Q. no database: the query builder (every value one of Clay's, the places on
+//      the head office, the lists in use, what gives way when a query is too
+//      long: the held domains, then the keywords, never the filters; places
+//      split into queries; blocked only when one place's filters don't fit),
+//      and a Clay company record as a Companies row
+//   E. Find Companies from LinkedIn (Clay) on the stand-in: a Start's
+//      refusals, the tables made with the Clay inputs, slices (the probe, the
+//      size left, the allowance kept), the dedupe after each page, every answer
+//      (lost twice and three times in a row, an expired search, a 402 for the
+//      period and for credits, a 400, a 401), a worker that stopped mid-page,
+//      cancel, the reserve, the switches off, a stopping worker, a lead run's
+//      stamp, and the row checks on a Clay row (its pull's keywords, the head
+//      office, the projection)
+//   R. the routes: roles, the panel's plan, a Start, the poll, a Cancel,
+//      clearing a pause, with their audit lines
+//   Z. nothing reached a network, the key in no log line, the settings back,
+//      nothing made left
 
 import pg from "pg";
 import dns from "node:dns";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { dropPaidKeys, localDatabaseUrl, routeLoader } from "./fixtures/test-support.mjs";
+import { dropPaidKeys, inTx, localDatabaseUrl, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
 import {
   CLAY_BASE_URL, ClayError, clayFor, createClay, keyFingerprint, keyProblem, REQUEST_MAX, REQUEST_MAX_SMALL, resetClayClients, rpsOf,
 } from "./lib/clay/client.mjs";
@@ -64,6 +86,18 @@ import {
 import { CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal } from "./lib/clay/refusals.mjs";
 import { CLAY_READ_EVERY_MS, createClayHealth } from "./lib/clay/health.mjs";
 import { CLAY_SEARCH_RANGES, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
+import { CLAY_COMPANY_SIZES, CLAY_COMPANY_TYPES, CLAY_INDUSTRIES, clayIndustriesFor, clayIndustry, isClayCountry, sizeParts } from "./lib/clay/fields.mjs";
+import { clayListsOf, clayValue, companyQueryPlan, keywordsToSend, notCovered, placeUnits, withHeld } from "./lib/clay/query.mjs";
+import { clayCompanyInputs, companyKey, headOfficeOf, linkedinKey } from "./lib/clay/map.mjs";
+import { CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
+import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue } from "./lib/clay/runs.mjs";
+import { cancelClayRun, CLAY_SIZE_MAX, clayPlan, clayRunsFor, heldDomains, startClayPull } from "./lib/clay/start.mjs";
+import { keywordsFor } from "./lib/aiark/linkedin-settings.mjs";
+import { isLinkedinSource } from "./lib/aiark/linkedin-labels.mjs";
+import { COMPANY_ACTIONS } from "./lib/enrich/company-actions.mjs";
+import { CLIENT_ACTIONS, resetClientChecks } from "./lib/enrich/client-checks.mjs";
+import { companySummaryV2 } from "./lib/enrich/project-company.mjs";
+import { COMPANY_CLAY_INPUT_KEYS, COMPANY_INPUT_KEYS_V2 } from "./lib/enrich/company-template-v2.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -905,7 +939,7 @@ let savedRows = null;
 async function partS() {
   section("S. The settings route: clay_search on the sheet");
   savedRows = await all(`SELECT key, value, updated_by FROM enrich_settings WHERE key = ANY($1::text[])`, [ROUTE_KEYS]);
-  const { T, route, srcModule, call } = routeLoader("71000000-0000-4000-8000-0000000000cc");
+  const { T, route, srcModule, call } = loader();
   const settings = await route("companies/settings");
   const { settingsInputOf } = await srcModule("lib/companies/server.ts");
   const row = async () => (await one(`SELECT value FROM enrich_settings WHERE key = 'clay_search'`))?.value ?? null;
@@ -1006,17 +1040,717 @@ async function partH() {
 
   section("H2. The worker's wiring");
   const w = source("scripts/enrich-worker.mjs");
-  check("the heartbeat carries clay (key set or not, workspace, credits), never the key's value",
-    w.includes("clay: clayHealth.info(),") && w.includes(`"AIARK_API_KEY", "CLAY_API_KEY"].map((k) => \`\${k} \${env[k] ? "set" : "missing"}\`)`) && !/env\.CLAY_API_KEY\s*[},)]/.test(w.replace(/Boolean\(env\.CLAY_API_KEY\)/g, "")));
+  check("the heartbeat carries clay (key set or not, workspace, credits, the Clay loop), never the key's value",
+    w.includes("clay: { ...clayHealth.info(), loop: { ...clayState } },") && w.includes(`"AIARK_API_KEY", "CLAY_API_KEY"].map((k) => \`\${k} \${env[k] ? "set" : "missing"}\`)`) && !/env\.CLAY_API_KEY\s*[},)]/.test(w.replace(/Boolean\(env\.CLAY_API_KEY\)/g, "")));
   check("its reads run beside the rows on their own timer, and a stopping worker waits for the one in flight",
     w.includes("clayHealthInFlight = clayHealthStep();") && w.includes("await clayHealthInFlight;") && w.includes("createClayHealth({ env, shouldStop: () => shuttingDown })"));
-  check("no Clay search capability yet (the searches come next)", !w.includes(`CAPABILITIES.push(CLAY_SEARCH_CAPABILITY)`) && !w.includes(`"clay_search"`));
+  check("the worker says it can do Clay searches (clay_search), with its Clay loop on a pool of its own",
+    w.includes("CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);") && CLAY_SEARCH_CAPABILITY === "clay_search" && w.includes("const clays = clayLoop();") &&
+      w.includes("advanceOneClayRun({ pool: clayPool, env, log, shouldStop: () => shuttingDown })"));
+  check("a stopping worker waits for the Clay slice in flight before the pools close (issue 3)",
+    w.indexOf("await clays;") > w.indexOf("while (inFlight > 0 && Date.now() < deadline)") && w.indexOf("await clays;") < w.indexOf("await clayPool.end()") &&
+      w.indexOf("await clays;") < w.indexOf("await pool.end();"));
+  check("a draining worker (ENRICH_ONCE) exits only once the Clay loop is idle and no Clay pull is due", w.includes("questionState.idle && clayState.idle &&") &&
+    w.includes("!(await clayRunDue(clayPool))) break;"));
   const lib = (f) => source(`scripts/lib/clay/${f}`);
+  const CLAY_LIB = ["client.mjs", "quota.mjs", "demo.mjs", "refusals.mjs", "health.mjs", "fields.mjs", "query.mjs", "map.mjs", "labels.mjs", "runs.mjs", "start.mjs"];
   check("scripts/lib/clay writes no console line; only clayFor (client.mjs) and the health reads (whether it is set) read CLAY_API_KEY",
-    ["client.mjs", "quota.mjs", "demo.mjs", "refusals.mjs", "health.mjs"].every((f) => !/console\./.test(lib(f))) &&
-      ["quota.mjs", "demo.mjs", "refusals.mjs"].every((f) => !lib(f).includes("env.CLAY_API_KEY")) && lib("client.mjs").includes("env.CLAY_API_KEY"));
+    CLAY_LIB.every((f) => !/console\./.test(lib(f))) &&
+      CLAY_LIB.filter((f) => f !== "client.mjs" && f !== "health.mjs").every((f) => !/env\.CLAY_API_KEY/.test(lib(f))) && lib("client.mjs").includes("env.CLAY_API_KEY"));
+  const web = ["src/lib/clay/server.ts", "src/lib/clay/types.ts", "src/app/api/clay/search/setup/route.ts", "src/app/api/clay/search/runs/route.ts",
+    "src/app/api/clay/search/runs/cancel/route.ts", "src/app/api/clay/search/pause/clear/route.ts", "src/components/clay/clay-search-sheet.tsx"];
+  check("the web never reads a Clay key or asks Clay (every Clay call is the worker's)", web.every((f) => !/env\.CLAY_API_KEY|clayFor\(|createClay\(|api\.clay\.com/.test(source(f))));
+  check("every new Clay route checks the caller's role itself", web.filter((f) => f.endsWith("route.ts")).every((f) => /await requireRole\("(manager|admin)"\)/.test(source(f))) &&
+    /requireRole\("admin"\)/.test(source("src/app/api/clay/search/pause/clear/route.ts")));
   const support = source("scripts/fixtures/test-support.mjs");
   check("every test drops CLAY_API_KEY from its environment", /"CLAY_API_KEY",/.test(support));
+}
+
+// ── Q. The query builder and the record mapping (no database) ───────────────
+
+const QGEO = {
+  countryName: new Map([["US", "United States"], ["CA", "Canada"]]),
+  stateName: new Map([["US|CA", "California"], ["US|WA", "Washington"], ["US|NV", "Nevada"], ["US|IL", "Illinois"], ["CA|ON", "Ontario"]]),
+};
+const qKeywords = keywordsFor(["made-up own term", "Another Own Term", "has \"quotes\""]);
+/** A made-up client's companies settings, as linkedinSettingsFor answers them. */
+function qEffective({ clay = undefined, include, exclude = [], keywords = qKeywords, blockers = [], notSearched = [] } = {}) {
+  const lists = clay === undefined
+    ? {
+        titles: [], title_mode: "SMART", exclude_titles: [], seniority: [], departments: [], employee_bands: [{ start: 1, end: 200 }], employee_size_unknown: false,
+        industries: ["facilities services", "janitorial service"], exclude_industries: ["legal", "real estate"], people_per_company: null,
+        not_sent: [
+          { field: "keywords_include", value: "office cleaning", why: "Clay's keywords to find are not carried over" },
+          { field: "industries_exclude", value: "Courts of Law", why: "AI Ark has no industry of this name" },
+          { field: "industries_include", value: "Not An Industry Anywhere", why: "AI Ark has no industry of this name" },
+          { field: "job_functions", value: "Operations", why: "Clay's job functions are not carried over" },
+        ],
+        renamed: [{ field: "industries_include", from: "Janitorial Services", to: "janitorial service" }],
+      }
+    : clay;
+  return {
+    tag: "CLTEST_Q", kind: "companies", from: "row", row: lists ? { clay_filters: lists } : null,
+    own: { include_locations: include ?? [], exclude_locations: exclude, unplaced: [], exclude_keywords: [] },
+    search: { include: include ?? [{ country: "US", state: "CA", city: "San Diego" }, { country: "US", state: "CA", city: "La Mesa" }, { country: "US", state: "WA" }], exclude, notSearched, replaced: [] },
+    keywords, blockers, versions: { own: "row:x", rules: "r" },
+  };
+}
+
+function partQ() {
+  section("Q1. Every value sent is one of Clay's (fields.mjs)");
+  check("457 industries, 9 company sizes, 8 company types, the countries", CLAY_INDUSTRIES.length === 457 && CLAY_COMPANY_SIZES.length === 9 && CLAY_COMPANY_TYPES.length === 8 &&
+    isClayCountry("United States") && isClayCountry("Canada") && !isClayCountry("US"));
+  check("an AI Ark industry is Clay's name, with LinkedIn's other name of the same industry when Clay lists it",
+    same(clayIndustriesFor("janitorial service"), ["Janitorial Services"]) && same(clayIndustriesFor("it services and it consulting"), ["IT Services and IT Consulting", "Information Technology and Services"]) &&
+      same(clayIndustriesFor("real estate"), ["Real Estate"]) && same(clayIndustriesFor("legal"), []) && clayIndustry("FACILITIES SERVICES") === "Facilities Services" && clayIndustry("Food & Beverages") === "Food & Beverages");
+  check("sizes: bands on Clay's bucket edges are buckets, others an employee range (unknown sizes left out, as AI Ark did)",
+    same(sizeParts([{ start: 1, end: 200 }]), { buckets: ["1", "2-10", "11-50", "51-200"], ranges: [] }) &&
+      same(sizeParts([{ start: 8, end: 6800 }]), { buckets: [], ranges: [{ start: 8, end: 6800 }] }) &&
+      same(sizeParts([{ start: 201 }]), { buckets: ["201-500", "501-1,000", "1,001-5,000", "5,001-10,000", "10,001+"], ranges: [] }));
+  check("a value with a double quote, a backslash or a control character is never put in a query; spaces and line breaks become one space",
+    clayValue('a "b"') === null && clayValue("a\\b") === null && clayValue("a\u0007b") === null && clayValue("a\nb") === '"a b"' && clayValue("  plain  text ") === '"plain text"');
+
+  section("Q2. Find Companies from LinkedIn (Clay): the query from the client's Clay lists");
+  const p = companyQueryPlan({ effective: qEffective(), geo: QGEO, held: ["held-1.cltest.example", "held-2.cltest.example"] });
+  const text = p.queries[0]?.text ?? "";
+  check("one query, under the longest allowed, reading 'select from companies where'", p.queries.length === 1 && text.startsWith("select from companies\nwhere ") && text.length <= 8000 && p.blockers.length === 0,
+    JSON.stringify({ n: p.queries.length, b: p.blockers }));
+  check("the head office in the places: cities grouped by state, a whole state, one locations.any",
+    text.includes(`locations.any(is_headquarters = true and (country_name = "United States" and ((state_or_province = "California" and city in ("San Diego", "La Mesa")) or state_or_province = "Washington")))`), text.slice(0, 400));
+  const p2 = companyQueryPlan({ effective: qEffective({ exclude: [{ country: "US", state: "NV" }] }), geo: QGEO });
+  check("the client's places left out: not locations.any(...) on the head office", p2.queries[0].text.includes(`not locations.any(is_headquarters = true and (country_name = "United States" and state_or_province = "Nevada"))`));
+  check("industries to find in Clay's spelling, the renamed one under the client's Clay name, a not-sent Clay value added",
+    text.includes(`industry in ("Facilities Services", "Janitorial Services")`) && !text.includes("Not An Industry Anywhere") &&
+      p.notSent.some((n) => n.value === "Not An Industry Anywhere" && n.why === "not one of Clay's industries"));
+  check("industries left out keep a company with none (is_null), a value Clay lacks is listed as not sent",
+    text.includes(`(industry is_null or industry not_in ("Real Estate", "Courts of Law"))`) && p.notSent.some((n) => n.value === "legal"));
+  check("sizes, company types (Government Agency, Self Employed) and Clay's keywords to find (with the industries)",
+    text.includes(`company_size in ("1", "2-10", "11-50", "51-200")`) && text.includes(`(company_type is_null or company_type not_in ("Government Agency", "Self Employed"))`) &&
+      text.includes(`description contains ("office cleaning")`));
+  check("a people filter (job functions) is listed as not sent", p.notSent.some((n) => n.field === "job_functions" && /people filter/.test(n.why)));
+  check("the excluded keywords: whole-word contains on the description, empty kept, condensed, a keyword with a quote not sent (still checked after)",
+    /\(description is_null or not \(description contains \("Remote", /.test(text) && text.includes(`"made-up own term"`) && !text.includes("quotes") &&
+      p.keywords.cannot.includes('has "quotes"') && p.keywords.union.includes('has "quotes"'));
+  check("the held domains last: clay.exclude_company_identifiers with the client's newest", text.endsWith(`\n  and clay.exclude_company_identifiers(("held-1.cltest.example", "held-2.cltest.example"))`) && p.queries[0].held === 2);
+  check("no limit and no count in the query (a pull reads to its size)", !/\blimit\b/.test(text) && !/count\(/.test(text));
+  const std = companyQueryPlan({ effective: qEffective({ clay: null }), geo: QGEO });
+  check("no Clay lists of its own: the standard lists (sizes 8 to 6,800, the standard industries left out), never the AI Ark tab's save",
+    std.lists.from === "standard" && std.queries[0].text.includes("(estimated_employee_count >= 8 and estimated_employee_count <= 6800)") &&
+      std.queries[0].text.includes(`"Janitorial Services"`) && clayListsOf({ row: { clay_filters: { industries: ["dental"] } } }).from === "clay");
+  const none = companyQueryPlan({ effective: qEffective({ include: [] }), geo: QGEO });
+  check("no places at all: blocked (it would reach companies everywhere), no query", none.queries.length === 0 && /no places Clay can be asked for/.test(none.blockers.join(" ")));
+  const bad = companyQueryPlan({ effective: qEffective({ include: [{ country: "ZZ", state: "QQ" }, { country: "US", state: "XX" }, { country: "US", state: "IL", city: "Bad \"City\"" }, { country: "US", state: "IL", city: "Springfield" }] }), geo: QGEO });
+  check("a place Clay can't be asked for is not sent, with why; the rest are", bad.queries[0].text.includes(`city in ("Springfield")`) &&
+    bad.notSent.filter((n) => n.field === "places").length === 3, JSON.stringify(bad.notSent));
+  const blocked = companyQueryPlan({ effective: qEffective({ blockers: ["A made-up blocker."] }), geo: QGEO });
+  check("the resolver's blockers block the pull", blocked.queries.length === 0 && blocked.blockers.includes("A made-up blocker."));
+
+  section("Q3. The longest query: what gives way (held domains first, then keywords; the filters never)");
+  const many = Array.from({ length: 400 }, (_, i) => `held-${i}.cltest.example`);
+  const roomy = companyQueryPlan({ effective: qEffective(), geo: QGEO, held: many, queryChars: 8000, excludeMax: 200 });
+  check("held domains: only as many as fit, never over the most (exclude_max 200)", roomy.queries[0].held <= 200 && roomy.queries[0].chars <= 8000 && roomy.queries[0].held > 50,
+    JSON.stringify({ held: roomy.queries[0].held, chars: roomy.queries[0].chars }));
+  const tight = companyQueryPlan({ effective: qEffective(), geo: QGEO, held: many, queryChars: 2400, excludeMax: 200 });
+  check("a shorter limit: the held domains give way first, then the keywords; every query under the limit",
+    tight.queries.length === 1 && tight.queries[0].chars <= 2400 && tight.queries[0].held < roomy.queries[0].held && tight.queries[0].keywords <= roomy.queries[0].keywords,
+    JSON.stringify(tight.queries.map((q) => [q.chars, q.keywords, q.held])));
+  const tighter = companyQueryPlan({ effective: qEffective(), geo: QGEO, held: many, queryChars: 1500, excludeMax: 200 });
+  check("... shorter still: no held domain fits, the keywords that do go in, the rest are checked after the pull (and said so)",
+    tighter.queries[0].held === 0 && tighter.queries[0].keywords < roomy.queries[0].keywords && tighter.keywords.cut.length > 0 && tighter.queries[0].chars <= 1500 &&
+      tighter.notes.some((n) => /did not fit/.test(n) && /checked after the pull/.test(n)), JSON.stringify(tighter.queries.map((q) => [q.chars, q.keywords, q.held])));
+  check("... the keywords that went in are the union's first (the standard ones before the client's own)",
+    same(tighter.keywords.inEveryQuery, keywordsToSend(qKeywords).ordered.slice(0, tighter.queries[0].keywords)) && notCovered(qKeywords.union, tighter.keywords.inEveryQuery).length === tighter.keywords.cut.length);
+  const cities = Array.from({ length: 700 }, (_, i) => ({ country: "US", state: "IL", city: `Madeupville Number ${i}` }));
+  const split = companyQueryPlan({ effective: qEffective({ include: cities }), geo: QGEO, queryChars: 8000 });
+  check("filters too long with every place: the places are split into queries, each under the limit with room for keywords, every city in one of them",
+    split.queries.length > 1 && split.queries.every((q) => q.chars <= 8000 && q.keywords > 0) &&
+      split.queries.reduce((n, q) => n + (q.text.match(/"Madeupville Number \d+"/g) ?? []).length, 0) === 700 && split.notes.some((n) => /split into/.test(n)),
+    JSON.stringify(split.queries.map((q) => q.chars)));
+  const huge = companyQueryPlan({ effective: qEffective({ clay: { industries: Array.from({ length: 1 }, () => "facilities services"), exclude_industries: [], employee_bands: [],
+    not_sent: Array.from({ length: 400 }, (_, i) => ({ field: "keywords_include", value: `made up keyword to find number ${i}`, why: "x" })) } }), geo: QGEO, queryChars: 2000 });
+  check("one place's filters alone too long: blocked, with why, nothing asked", huge.queries.length === 0 && /are longer than Clay's longest query/.test(huge.blockers.join(" ")), huge.blockers.join(" ").slice(0, 300));
+  const withHeldOnly = withHeld("select from companies", ["a.cltest.example"], { limit: 1000, max: 5 });
+  check("withHeld on a query with no where makes the exclusion its where", withHeldOnly.text === `select from companies\nwhere clay.exclude_company_identifiers(("a.cltest.example"))` && withHeldOnly.held === 1);
+  check("placeUnits: a whole state takes in its own cities (not sent twice)",
+    same(placeUnits([{ country: "US", state: "CA", city: "San Diego" }, { country: "US", state: "CA" }], QGEO).units, [{ country: "United States", state: "California" }]));
+
+  section("Q4. A Clay company record as a Companies row (map.mjs)");
+  const rec = {
+    clay_company_id: 880000001, name: "Made-up Facilities Co", size: "11-50 employees", type: "Privately Held", domain: "HTTPS://www.MadeUp-Co.cltest.example/about",
+    country: "United States", industry: "Facilities Services", location: "Springfield, Illinois, United States", description: "A made-up company.\u0000",
+    linkedin_url: "https://www.linkedin.example/company/made-up-co/", annual_revenue: null, total_funding_amount_range_usd: null,
+  };
+  const runId = "11111111-2222-4333-8444-555555555555";
+  const inputs = clayCompanyInputs(rec, { runId, clientTag: "CLTEST_Q" });
+  check("the inputs: name, the bare domain and its website, LinkedIn, industry, size, type, description, client tag",
+    inputs.company === "Made-up Facilities Co" && inputs.domain === "madeup-co.cltest.example" && inputs.website === "https://madeup-co.cltest.example" &&
+      inputs.linkedin === rec.linkedin_url && inputs.industry === "Facilities Services" && inputs.employees === "11-50 employees" && inputs.company_type === "Privately Held" &&
+      inputs.description === "A made-up company." && inputs.client_tag === "CLTEST_Q", JSON.stringify(inputs));
+  check("the head office from Clay's one location (city, state; the country dropped), the one office, hq_only, clay_id and clay_run",
+    same(JSON.parse(inputs.offices), [{ street: "", city: "Springfield", state: "Illinois", country: "United States", postal_code: "", hq: true }]) && inputs.office_count === "1" &&
+      inputs.hq_only === "true" && inputs.clay_id === "880000001" && inputs.clay_run === runId);
+  check("every input is a Companies input key (COMPANY_INPUT_KEYS_V2 holds clay_id and clay_run)",
+    Object.keys(inputs).every((k) => COMPANY_INPUT_KEYS_V2.includes(k)) && COMPANY_CLAY_INPUT_KEYS.every((k) => COMPANY_INPUT_KEYS_V2.includes(k)));
+  check("the source label starts Find, never LinkedIn (a LinkedIn (AI Ark data) row is told apart by that)",
+    inputs.source === CLAY_LABELS.companies && inputs.source.startsWith("Find") && !isLinkedinSource(inputs.source) && isClaySource(inputs.source) && !isClaySource("LinkedIn companies (AI Ark)"));
+  check("a location of one part is read as the state; none, no office", headOfficeOf("Ontario", "Canada")?.state === "Ontario" && headOfficeOf("", null) === null &&
+    !("offices" in clayCompanyInputs({ clay_company_id: 1, name: "X" }, { runId, clientTag: "T" })));
+  check("LinkedIn keys: lower case, no scheme, no www., no trailing slash or query; anything else none",
+    linkedinKey("HTTPS://WWW.LinkedIn.example/company/Made-Up/?x=1") === "linkedin.example/company/made-up" && linkedinKey("https://uk.linkedin.com/in/made-up-person-cltest/") === "linkedin.com/in/made-up-person-cltest" &&
+      linkedinKey("https://example.com/company/x") === null && linkedinKey("") === null);
+  check("a company's key: its domain, else its name", companyKey("www.A.cltest.example", "A") === "a.cltest.example" && companyKey(null, " Made  Up ") === "name:made up" && companyKey(null, "") === null);
+}
+
+// ── E. Find Companies from LinkedIn (Clay) on the stand-in (local database) ─
+// Made-up clients (tags CLTEST_...), each with the made-up originals as its
+// own variant, its own LinkedIn companies row (Clay lists, places, keywords)
+// and rules; company pulls and the Clay searches switched on for them only,
+// then put back. Clay is the stand-in, through a client made with the made-up
+// key; the pages a test needs are scripted. Everything made is removed.
+
+const CL = "CLTEST_";
+const E_TAGS = { main: `${CL}CO1`, dupe: `${CL}CO2`, faults: `${CL}CO3`, other: `${CL}CO4`, noplace: `${CL}CO5`, route: `${CL}CO6` };
+const E_WS = "cltest-ws-e";
+const E_USER = "71000000-0000-4000-8000-0000000000ce";
+const eMade = { variants: [], tags: Object.values(E_TAGS) };
+const eLogs = [];
+const eLog = (m) => eLogs.push(m);
+const SPRINGFIELD_IL = { country: "US", state: "IL", city: "Springfield" };
+const E_KEYWORD = "quuxcleanword";
+
+/** A made-up Clay company (no real name, domain or address). */
+function fakeCompany(i, over = {}) {
+  return {
+    clay_company_id: 880_000_000 + i,
+    name: `Made-up Co ${i}`,
+    size: "11-50 employees",
+    type: "Privately Held",
+    domain: `co${i}.cltest.example`,
+    country: "United States",
+    industry: "Facilities Services",
+    location: "Springfield, Illinois, United States",
+    description: `A made-up company number ${i}.`,
+    linkedin_url: `https://linkedin.example/company/cltest-co-${i}`,
+    annual_revenue: null,
+    total_funding_amount_range_usd: null,
+    ...over,
+  };
+}
+
+/**
+ * A client on the stand-in whose run pages are scripted: each run call takes
+ * the next page (a list of records); has_more is true while pages are left.
+ * Faults (tx.state.faults) still apply first. `hooks.onRun` runs before a
+ * run call is answered.
+ */
+function scriptedRig({ pages = [], periodLimit = 1_000_000, periodUsed = 0 } = {}) {
+  const clk = clock();
+  const tx = createClayDemoTransport({ key: KEY, periodLimit, periodUsed, matches: 100_000 });
+  const script = { pages: [...pages], asked: [], hooks: { onRun: null }, meWorkspace: "cltest-ws-me" };
+  const transport = async (req) => {
+    const path = new URL(req.url).pathname.replace(/^\/public\/v0/, "");
+    if (req.method === "GET" && path === "/me") {
+      tx.state.calls.push({ method: "GET", path, body: null, keyOk: req.headers?.["clay-api-key"] === KEY });
+      return { status: 200, headers: new Headers({ "content-type": "application/json" }), text: JSON.stringify({ user: { email: "x@cltest.example" }, workspace: { id: script.meWorkspace, name: "Made-up workspace" } }) };
+    }
+    const isRun = req.method === "POST" && /\/run$/.test(path);
+    if (isRun) {
+      script.asked.push(JSON.parse(req.body).limit);
+      if (script.hooks.onRun) await script.hooks.onRun();
+    }
+    const res = await tx(req);
+    if (!isRun || res.status !== 200) return res;
+    const body = JSON.parse(res.text);
+    if (!Array.isArray(body.data)) return res;
+    const page = script.pages.shift() ?? [];
+    body.data = page.slice(0, JSON.parse(req.body).limit);
+    body.has_more = script.pages.length > 0;
+    if (!body.has_more) body.exhaustion_reason = "no_more_results";
+    else delete body.exhaustion_reason;
+    return { ...res, text: JSON.stringify(body) };
+  };
+  const client = createClay({ key: KEY, transport, rps: 5, wait: clk.wait, now: clk.now });
+  return { clk, tx, state: tx.state, client, script, clientFor: () => ({ client }) };
+}
+
+/** The worker as a Start reads it: online, the Clay searches, the key held and the workspace read (each overridable). */
+const eWorker = (over = {}) => async () => ({
+  online: true,
+  capabilities: ["company_runs", "pipeline_v2", "clay_search"],
+  clay: { key: true, demo: false, workspace: { id: E_WS, name: "Made-up workspace" } },
+  ...over,
+});
+
+async function eClient(tag, { places = [SPRINGFIELD_IL], rulesPlaces = places, own = true, clay = true, keywords = [E_KEYWORD] } = {}) {
+  await pool.query(`INSERT INTO client_tags (tag, name, client_type) VALUES ($1, $2, NULL)`, [tag, `Clay test ${tag.slice(CL.length)}`]);
+  await pool.query(
+    `INSERT INTO client_targeting (client_tag, countries, include_locations, exclude_locations, exclude_terms, commercial_cleaning, updated_at)
+     VALUES ($1, '{US}', $2, '[]', '{}', false, now())`,
+    [tag, JSON.stringify(rulesPlaces)]
+  );
+  if (own) {
+    const lists = clay
+      ? { titles: [], title_mode: "SMART", exclude_titles: [], seniority: [], departments: [], employee_bands: [{ start: 1, end: 200 }], employee_size_unknown: false,
+          industries: ["facilities services"], exclude_industries: ["real estate"], people_per_company: null, not_sent: [], renamed: [] }
+      : null;
+    await pool.query(
+      `INSERT INTO client_linkedin_settings (client_tag, kind, include_locations, exclude_locations, exclude_keywords, source, clay_filters)
+       VALUES ($1, 'companies', $2, '[]', $3, 'manual', $4)`,
+      [tag, JSON.stringify(places), keywords, lists ? JSON.stringify(lists) : null]
+    );
+  }
+  eMade.variants.push(await seedFixtureVariant(pool, tag));
+}
+
+/** Company pulls and the Clay searches on, for the made-up clients only (the rows are put back at the end). */
+async function eSwitches({ pulls = true, clay = true, tags = Object.values(E_TAGS), clayTags = tags, extra = {} } = {}) {
+  await pool.query(`UPDATE enrich_settings SET value = value || $2::jsonb WHERE key = $1`, ["company_pipeline", JSON.stringify({ enabled: pulls, tags })]);
+  await pool.query(
+    `INSERT INTO enrich_settings (key, value) VALUES ('clay_search', $1::jsonb) ON CONFLICT (key) DO UPDATE SET value = enrich_settings.value || EXCLUDED.value`,
+    [JSON.stringify({ enabled: clay, tags: clayTags, page_size: 100, reserve_pct: 15, query_chars: 8000, exclude_max: 200, ...extra })]
+  );
+}
+
+const eStart = (tag, opts = {}) =>
+  inTx(pool, (c) => startClayPull(c, { tag, kind: "companies", mode: "live", size: 30, createdBy: null, worker: eWorker(), ...opts }));
+const eRun = (id) => one(`SELECT * FROM clay_runs WHERE id = $1`, [id]);
+/** Works a pull's slices until it ends (or `limit` slices), each due at once. */
+async function eDrive(id, clientFor, { limit = 40, stop = () => false } = {}) {
+  for (let i = 0; i < limit; i++) {
+    const r = await eRun(id);
+    if (!["queued", "running"].includes(r.status)) return r;
+    await pool.query(`UPDATE clay_runs SET next_try_at = now() WHERE id = $1`, [id]);
+    await advanceOneClayRun({ pool, clientFor, log: eLog, shouldStop: stop });
+  }
+  return eRun(id);
+}
+const eSlice = async (id, clientFor, opts = {}) => {
+  await pool.query(`UPDATE clay_runs SET next_try_at = now() WHERE id = $1`, [id]);
+  return advanceOneClayRun({ pool, clientFor, log: eLog, ...opts });
+};
+const eCells = async (rowId) => Object.fromEntries((await all(`SELECT column_key, value #>> '{}' AS v FROM enrich_cells WHERE row_id = $1`, [rowId])).map((c) => [c.column_key, c.v]));
+
+async function partE() {
+  for (const k of ["main", "dupe", "faults", "other", "route"]) await eClient(E_TAGS[k]);
+  await eClient(E_TAGS.noplace, { places: [], rulesPlaces: [SPRINGFIELD_IL] });
+
+  section("E1. A Start's refusals, each in plain words, nothing written");
+  const runsBefore = (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, $1)`, [CL])).n;
+  await eSwitches({ pulls: false });
+  let r = await eStart(E_TAGS.main);
+  check("company pulls off: refused (pulls_off)", r.code === "pulls_off" && r.status === 409, JSON.stringify(r));
+  await eSwitches({ clay: false });
+  r = await eStart(E_TAGS.main);
+  check("the Clay searches off: refused (clay_off)", r.code === "clay_off" && /Clay searches are off/.test(r.error), JSON.stringify(r));
+  await eSwitches({ tags: [E_TAGS.dupe] });
+  r = await eStart(E_TAGS.main);
+  check("the client not on the lists: refused", r.code === "not_listed" || r.code === "clay_not_listed", JSON.stringify(r));
+  await eSwitches();
+  r = await eStart(E_TAGS.main, { worker: eWorker({ online: false }) });
+  check("the worker off: refused (worker_offline)", r.code === "worker_offline", JSON.stringify(r));
+  r = await eStart(E_TAGS.main, { worker: eWorker({ capabilities: ["company_runs", "pipeline_v2"] }) });
+  check("a worker without the Clay searches: refused (worker_clay)", r.code === "worker_clay", JSON.stringify(r));
+  r = await eStart(E_TAGS.main, { worker: eWorker({ clay: { key: false, demo: false, workspace: null } }) });
+  check("no CLAY_API_KEY on the worker: refused (clay_key), the key never named by value", r.code === "clay_key" && /CLAY_API_KEY/.test(r.error), JSON.stringify(r));
+  r = await eStart(E_TAGS.main, { mode: "demo" });
+  check("a demo pull with CLAY_DEMO off on the worker: refused (demo_off)", r.code === "demo_off", JSON.stringify(r));
+  r = await eStart(E_TAGS.main, { size: 0 });
+  const r2 = await eStart(E_TAGS.main, { size: CLAY_SIZE_MAX + 1 });
+  const r3 = await eStart(E_TAGS.main, { kind: "people" });
+  check("a size out of 1 to 50,000 (400); Find People not built yet (409)", r.code === "size" && r2.code === "size" && r3.code === "not_built", JSON.stringify([r, r2, r3]));
+  r = await eStart(E_TAGS.noplace);
+  check("no places Clay can be asked for: blocked (400), with why", r.code === "blocked" && /no places/.test(r.error), JSON.stringify(r));
+  r = await eStart(E_TAGS.main, { version: "an old version" });
+  check("a plan changed since the page loaded it: 409 changed", r.code === "changed" && r.changed === true, JSON.stringify(r));
+  await recordClayPause(pool, { workspaceId: E_WS, message: "Not enough data credits." });
+  r = await eStart(E_TAGS.main);
+  check("Clay paused after a 402: refused with Clay's words (clay_paused)", r.code === "clay_paused" && /Not enough data credits/.test(r.error), JSON.stringify(r));
+  await clearClayPause(pool, { workspaceId: E_WS });
+  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 860, remaining: 140, resets_at: "2027-01-01T00:00:00Z" }) });
+  r = await eStart(E_TAGS.main, { size: 30 });
+  check("a size past the reserve (15% of the period's results): refused with the largest allowed", r.code === "clay_quota" && r.largest === 0 && /No Clay pull can start/.test(r.error), JSON.stringify(r));
+  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 800, remaining: 200, resets_at: "2027-01-01T00:00:00Z" }) });
+  r = await eStart(E_TAGS.main, { size: 60 });
+  check("... and with some room: the largest pull now (50)", r.code === "clay_quota" && r.largest === 50 && /The largest pull now is 50/.test(r.error), JSON.stringify(r));
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+  check("... none of them wrote anything", (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, $1)`, [CL])).n === runsBefore);
+
+  section("E2. A Start: the tables (with the Clay inputs), the delivery and the queued pull");
+  const plan = await inTx(pool, async (c) => clayPlan(c, { tag: E_TAGS.main, kind: "companies", settings: settingsFrom(await all(`SELECT key, value FROM enrich_settings`)) }));
+  const started = await eStart(E_TAGS.main, { version: plan.version });
+  const run = started.run;
+  check("queued with the plan's version, its queries and filters (the keywords' whole union kept)", run?.status === "queued" && run.kind === "companies" && run.mode === "live" &&
+    run.size_requested === 30 && run.workspace_id === E_WS && run.queries.length === 1 && run.queries[0].search_id === null && run.filters.version === plan.version &&
+    run.filters.keywords.union.includes(E_KEYWORD) && run.filters.lists_from === "clay", JSON.stringify(started).slice(0, 500));
+  const table = await one(`SELECT id FROM enrich_tables WHERE client_tag = $1 AND kind = 'companies' AND template = 'companies_v2'`, [E_TAGS.main]);
+  const cols = await all(`SELECT key, kind, inputs FROM enrich_columns WHERE table_id = $1`, [table?.id]);
+  const col = (k) => cols.find((x) => x.key === k);
+  check("the client's Companies table is made with the clay_id and clay_run inputs before the first Clay row",
+    run.table_id === table?.id && col("clay_id")?.kind === "input" && col("clay_run")?.kind === "input" && col("rule_match")?.inputs?.clay_run === "{{clay_run}}" &&
+      col("office")?.inputs?.clay_id === "{{clay_id}}", JSON.stringify(cols.filter((x) => ["clay_id", "clay_run", "rule_match", "office"].includes(x.key))));
+  const src = await one(`SELECT kind, label, meta FROM enrich_sources WHERE id = $1`, [run.source_id]);
+  check("its delivery: kind clay, labelled Find Companies from LinkedIn (Clay)", src?.kind === "clay" && src.label === CLAY_LABELS.companies && src.meta.clay_run_id === run.id, JSON.stringify(src));
+  r = await eStart(E_TAGS.main);
+  check("a second Start while one is open: refused (pull_active)", r.code === "pull_active", JSON.stringify(r));
+  check("clayRunDue sees it", (await clayRunDue(pool)) === true);
+
+  section("E3. Slices: the first page probes 25, then pages of the size left; rows, registry, counters, the allowance");
+  const g = scriptedRig({ pages: [Array.from({ length: 25 }, (_, i) => fakeCompany(i + 1)), Array.from({ length: 5 }, (_, i) => fakeCompany(i + 26)), [fakeCompany(99)]] });
+  await eSlice(run.id, g.clientFor);
+  let row = await eRun(run.id);
+  check("slice 1: the search made (free), one page of 25 asked (the allowance not read yet), 25 rows written",
+    g.script.asked[0] === 25 && row.queries[0].search_id && row.fetched === 25 && row.written === 25 && row.status === "running" && !row.progress.inflight && row.progress.last_page,
+    JSON.stringify({ asked: g.script.asked, f: row.fetched, w: row.written, p: row.progress }));
+  const q1 = await readClayQuota(pool, { workspaceId: E_WS });
+  check("... the allowance Clay said is kept for the workspace", q1?.quota?.limit === 1_000_000 && q1.quota.remaining === 1_000_000 - 25, JSON.stringify(q1?.quota));
+  await eSlice(run.id, g.clientFor);
+  row = await eRun(run.id);
+  check("slice 2: asks only the 5 left of the size, then the pull is done (its size read)", g.script.asked[1] === 5 && row.status === "done" && row.fetched === 30 && row.written === 30 &&
+    row.stop_reason === null && row.finished_at, JSON.stringify({ asked: g.script.asked, row: { s: row.status, f: row.fetched, sr: row.stop_reason } }));
+  const rows = await all(`SELECT id, row_key, run_status, source_id FROM enrich_rows WHERE table_id = $1 ORDER BY id`, [run.table_id]);
+  const c1 = await eCells(rows[0].id);
+  check("each row keyed clay:<id>, queued for the row loop, in the pull's delivery", rows.length === 30 && rows.every((x) => /^clay:88000\d{4}$/.test(x.row_key) && x.run_status === "queued" && x.source_id === run.source_id));
+  check("... its input cells: the company, domain, website, head office, hq_only, clay_id, clay_run, the source and the client's tag",
+    c1.company === "Made-up Co 1" && c1.domain === "co1.cltest.example" && c1.website === "https://co1.cltest.example" && JSON.parse(c1.offices)[0].hq === true &&
+      c1.hq_only === "true" && c1.clay_id === "880000001" && c1.clay_run === run.id && c1.source === CLAY_LABELS.companies && c1.client_tag === E_TAGS.main, JSON.stringify(c1));
+  const reg = await one(`SELECT count(*)::int AS n FROM clay_records WHERE first_run_id = $1 AND kind = 'companies'`, [run.id]);
+  const mine = await one(`SELECT count(*)::int AS n, count(*) FILTER (WHERE outcome = 'written' AND row_id IS NOT NULL)::int AS w FROM clay_client_records WHERE client_tag = $1`, [E_TAGS.main]);
+  check("the registry holds each record once, and which client got it (with its row)", reg.n === 30 && mine.n === 30 && mine.w === 30, JSON.stringify({ reg, mine }));
+  const src2 = await one(`SELECT received, created FROM enrich_sources WHERE id = $1`, [run.source_id]);
+  check("the delivery gets its counts at the finish (results read, rows made)", src2.received === 30 && src2.created === 30, JSON.stringify(src2));
+  check("the stand-in was sent the key in its header, and only Clay's three calls were made", g.state.calls.every((c) => c.keyOk) &&
+    g.state.calls.map((c) => c.path.replace(/search_demo_\d+/, "S")).join(",") === "/search/query-mode,/search/query-mode/S/run,/search/query-mode/S/run");
+
+  section("E4. The dedupe after each page: an earlier Clay pull, the client's table (any source), the same record twice");
+  await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text) VALUES ($1, 'aiark:cltest-held-1', '') RETURNING id`, [run.table_id]).then(async ({ rows: [x] }) => {
+    await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, 'domain', $2, 'done', to_jsonb('held-by-ai-ark.cltest.example'::text))`, [x.id, run.table_id]);
+  });
+  const second = (await eStart(E_TAGS.main, { size: 40 })).run;
+  check("a second pull's query leaves out the client's newest held domains (earlier Clay rows and the AI Ark row)",
+    /clay\.exclude_company_identifiers\(\(.*"held-by-ai-ark\.cltest\.example".*\)\)/s.test(second.queries[0].text) && second.queries[0].text.includes(`"co30.cltest.example"`),
+    second.queries[0].text.slice(-300));
+  const d = scriptedRig({
+    pages: [[
+      fakeCompany(1), fakeCompany(2), // from the first pull: seen before
+      fakeCompany(200, { domain: "held-by-ai-ark.cltest.example" }), // its domain is an AI Ark row's: already in the table
+      fakeCompany(201), fakeCompany(201), // the same record twice: once
+      fakeCompany(202, { clay_company_id: null }), // no Clay id: skipped
+      fakeCompany(203), fakeCompany(204, { domain: "co203.cltest.example" }), // a second company with a domain already on this page
+      fakeCompany(205, { domain: null }), // no domain: written
+    ]],
+  });
+  await eDrive(second.id, d.clientFor);
+  const s2 = await eRun(second.id);
+  check("counted as Clay counted them (9 read), written only once each: 3 new, 2 already in the table, 2 from an earlier Clay pull, 2 skipped",
+    s2.fetched === 9 && s2.written === 3 && s2.already_held === 2 && s2.seen_before === 2 && s2.skipped === 2 && s2.status === "done" &&
+      s2.stop_reason === "All matches pulled: Clay had no more companies for this search." && s2.progress.skipped_why.no_id === 1 && s2.progress.skipped_why.twice === 1,
+    JSON.stringify({ f: s2.fetched, w: s2.written, h: s2.already_held, sb: s2.seen_before, sk: s2.skipped, st: s2.status, sr: s2.stop_reason, why: s2.progress.skipped_why }));
+  const keys = (await all(`SELECT row_key FROM enrich_rows WHERE source_id = $1 ORDER BY row_key`, [second.source_id])).map((x) => x.row_key);
+  check("... the new rows: 201, 203 and 205 (no domain), never the held or seen ones", same(keys, ["clay:880000201", "clay:880000203", "clay:880000205"]), JSON.stringify(keys));
+  const out = await all(`SELECT clay_id, outcome, seen_count FROM clay_client_records WHERE client_tag = $1 AND clay_id IN ('880000001', '880000200', '880000204') ORDER BY clay_id`, [E_TAGS.main]);
+  check("... which client got which record says what each pull did with it", same(out.map((o) => [o.clay_id, o.outcome, o.seen_count]),
+    [["880000001", "written", 2], ["880000200", "already_held", 1], ["880000204", "already_held", 1]]), JSON.stringify(out));
+  const held = await heldDomains(pool, { tag: E_TAGS.main, tableId: run.table_id, demo: false, limit: 5 });
+  check("heldDomains: the table's newest rows first, each once, at most the limit", held.length === 5 && new Set(held).size === 5, JSON.stringify(held));
+
+  section("E5. What Clay answers: lost answers, 3 in a row, an expired search, a 402, a 400, a 401");
+  await eSwitches({ extra: { page_size: 25 } });
+  const t = E_TAGS.faults;
+  const f1 = (await eStart(t, { size: 200 })).run;
+  const f = scriptedRig({ pages: Array.from({ length: 10 }, (_, p) => Array.from({ length: 25 }, (_, i) => fakeCompany(1000 + p * 25 + i))) });
+  f.state.faults.push({ on: "run", status: 500, billed: true });
+  await eSlice(f1.id, f.clientFor);
+  let fr = await eRun(f1.id);
+  check("a 5xx after billing: asked once more (no data came back), the page written, the failed call counted as possibly used",
+    same(f.script.asked, [25, 25]) && fr.fetched === 25 && fr.written === 25 && fr.lost_results === 25 && fr.progress.lost_in_row === 1 && fr.status === "running" && !fr.progress.inflight,
+    JSON.stringify({ asked: f.script.asked, f: fr.fetched, l: fr.lost_results, p: fr.progress.lost_in_row }));
+  const searchId = fr.queries[0].search_id;
+  f.state.searches.get(searchId).expired = true;
+  await eSlice(f1.id, f.clientFor);
+  fr = await eRun(f1.id);
+  check("an expired search (404): made again, this pull's own domains left out first, nothing more counted",
+    fr.queries[0].search_id === null && fr.queries[0].remade === 1 && fr.progress.remade[0] === 1 && /clay\.exclude_company_identifiers\(\("co10\d\d\.cltest\.example"/.test(fr.queries[0].text) &&
+      fr.lost_results === 25 && fr.status === "running" && !fr.progress.inflight, JSON.stringify({ q: fr.queries[0].text.slice(-200), l: fr.lost_results }));
+  await eSlice(f1.id, f.clientFor);
+  fr = await eRun(f1.id);
+  check("... the next slice makes the search again and reads on (a clean page ends the run of failed ones)",
+    fr.queries[0].search_id && fr.queries[0].search_id !== searchId && fr.fetched === 50 && fr.progress.lost_in_row === 0, JSON.stringify({ f: fr.fetched, asked: f.script.asked }));
+  for (let i = 0; i < 3; i++) {
+    f.state.faults.push({ on: "run", lost: true, billed: true }, { on: "run", lost: true, billed: true });
+    await eSlice(f1.id, f.clientFor);
+  }
+  fr = await eRun(f1.id);
+  check("no answer, asked once more, on three pages in a row: the pull stops, every failed call counted as possibly used",
+    fr.status === "stopped" && /lost 3 times in a row/.test(fr.stop_reason ?? "") && fr.lost_results === 25 + 3 * 50 && fr.fetched === 50 && !fr.progress.inflight,
+    JSON.stringify({ st: fr.status, sr: fr.stop_reason, l: fr.lost_results, asked: f.script.asked }));
+
+  const f2 = (await eStart(t, { size: 200 })).run;
+  const p402 = scriptedRig({ pages: Array.from({ length: 4 }, (_, p) => Array.from({ length: 25 }, (_, i) => fakeCompany(2000 + p * 25 + i))) });
+  p402.state.faults.push({ on: "run", status: 402, message: "Your workspace has used its period result limit of 1,000,000 results. The limit resets at 2027-01-01T00:00:00Z." });
+  await eSlice(f2.id, p402.clientFor);
+  let pr = await eRun(f2.id);
+  const pq = await readClayQuota(pool, { workspaceId: E_WS });
+  check("a 402 naming the period's limit: Clay is paused until the reset, Clay's words kept, the free balance read with it (no email)",
+    pq?.pause?.paused === true && pq.paused_kind === "period" && pq.pause.until === "2027-01-01T00:00:00.000Z" && /period result limit/.test(pq.paused_message) &&
+      pq.paused_credits?.balance === 4321 && !JSON.stringify(pq.paused_credits).includes("@"), JSON.stringify(pq?.pause));
+  check("... the pull waits (not ended), saying why, and asks again later", pr.status === "running" && pr.claim_token === null && /402/.test(pr.progress.waiting?.why ?? "") &&
+    Date.parse(pr.next_try_at) > Date.now() + 60_000 && pr.fetched === 0 && !pr.progress.inflight, JSON.stringify({ st: pr.status, w: pr.progress.waiting, n: pr.next_try_at }));
+  r = await eStart(E_TAGS.other);
+  check("... and every new Clay pull of the workspace is refused while it lasts (clay_paused)", r.code === "clay_paused" && /until it resets on 1 January 2027/.test(r.error), JSON.stringify(r));
+  const askedBefore = p402.script.asked.length;
+  await eSlice(f2.id, p402.clientFor);
+  pr = await eRun(f2.id);
+  check("a slice while paused asks Clay nothing and waits again", p402.script.asked.length === askedBefore && pr.status === "running" && /paused until it resets/.test(pr.progress.waiting?.why ?? ""),
+    JSON.stringify(pr.progress.waiting));
+  await clearClayPause(pool, { workspaceId: E_WS, by: E_USER });
+  await eSlice(f2.id, p402.clientFor);
+  pr = await eRun(f2.id);
+  check("cleared: the pull reads on, the wait gone", pr.fetched === 25 && !pr.progress.waiting, JSON.stringify({ f: pr.fetched, w: pr.progress.waiting }));
+  p402.state.faults.push({ on: "run", status: 402, message: "Not enough data credits to run this search." });
+  await eSlice(f2.id, p402.clientFor);
+  const cq = await readClayQuota(pool, { workspaceId: E_WS });
+  check("a 402 naming credits: paused until a person clears it", cq?.pause?.paused === true && cq.pause.needsPerson === true && cq.paused_kind === "credits", JSON.stringify(cq?.pause));
+  await clearClayPause(pool, { workspaceId: E_WS });
+  await cancelClayRun(pool, { id: f2.id });
+
+  const f3 = (await eStart(E_TAGS.other, { size: 50 })).run;
+  const p400 = scriptedRig();
+  p400.state.faults.push({ on: "create", status: 400, message: "Unknown field: madeup_field" });
+  await eSlice(f3.id, p400.clientFor);
+  const r400 = await eRun(f3.id);
+  check("a 400 on the query: the pull ends in error with Clay's words; nothing was asked for a page",
+    r400.status === "error" && /Clay refused the query \(400\)/.test(r400.last_error) && /Unknown field: madeup_field/.test(r400.last_error) && p400.script.asked.length === 0,
+    JSON.stringify({ st: r400.status, e: r400.last_error }));
+  const f4 = (await eStart(E_TAGS.dupe, { size: 50 })).run;
+  const p401 = scriptedRig();
+  p401.state.faults.push({ on: "run", status: 401, message: "Unauthorized" });
+  await eSlice(f4.id, p401.clientFor);
+  const r401 = await eRun(f4.id);
+  check("a 401: the pull ends in error naming the key, never its value", r401.status === "error" && /Clay refused the key \(401\)/.test(r401.last_error) && !r401.last_error.includes(KEY),
+    JSON.stringify({ st: r401.status, e: r401.last_error }));
+
+  const f4b = (await eStart(E_TAGS.dupe, { size: 50 })).run;
+  const p429 = scriptedRig({ pages: [0, 1, 2].map((p) => Array.from({ length: 25 }, (_, i) => fakeCompany(2500 + p * 25 + i))) });
+  p429.state.faults.push({ on: "run", status: 429, retryAfter: "3" });
+  await eSlice(f4b.id, p429.clientFor);
+  let r429 = await eRun(f4b.id);
+  check("a 429: waited out in place for Retry-After, then the page; nothing counted as used",
+    r429.fetched === 25 && r429.lost_results === 0 && p429.clk.waits.reduce((a, b) => a + b, 0) >= 3000 && r429.status === "running", JSON.stringify({ f: r429.fetched, waits: p429.clk.waits }));
+  p429.state.faults.push(...Array.from({ length: 4 }, () => ({ on: "run", status: 429, retryAfter: "1" })));
+  await eSlice(f4b.id, p429.clientFor);
+  r429 = await eRun(f4b.id);
+  check("still limited after the waits: the pull backs off (one try counted), nothing counted as used, nothing in flight",
+    r429.status === "running" && r429.attempts === 1 && /429/.test(r429.last_error ?? "") && r429.lost_results === 0 && Date.parse(r429.next_try_at) > Date.now() + 10_000 && !r429.progress.inflight,
+    JSON.stringify({ st: r429.status, a: r429.attempts, e: r429.last_error, n: r429.next_try_at }));
+  await cancelClayRun(pool, { id: f4b.id });
+
+  section("E6. A worker that stopped between Clay's answer and our write");
+  const f5 = (await eStart(E_TAGS.other, { size: 50 })).run;
+  await pool.query(
+    `UPDATE clay_runs SET status = 'running', claim_token = gen_random_uuid(), claimed_at = now() - make_interval(mins => $2 + 1),
+            progress = jsonb_build_object('inflight', jsonb_build_object('query', 0, 'ask', 25, 'at', now()))
+      WHERE id = $1`,
+    [f5.id, CLAY_LEASE_MIN]
+  );
+  check("a pull whose slice died is taken again once its lease runs out", (await clayRunDue(pool)) === true);
+  const crash = scriptedRig({ pages: [Array.from({ length: 25 }, (_, i) => fakeCompany(3000 + i)), Array.from({ length: 25 }, (_, i) => fakeCompany(3025 + i))] });
+  await eSlice(f5.id, crash.clientFor);
+  const cr = await eRun(f5.id);
+  check("the page in flight is counted as possibly used (never asked again), then the pull reads on",
+    cr.lost_results === 25 && cr.fetched === 25 && cr.progress.lost_pages === 1 && cr.progress.lost_in_row === 0 && eLogs.some((l) => /never written; 25 results counted as possibly used/.test(l)),
+    JSON.stringify({ l: cr.lost_results, f: cr.fetched, p: cr.progress }));
+  await eDrive(f5.id, crash.clientFor);
+  check("... and ends at its size (results read and possibly used count against it)", (await eRun(f5.id)).status === "done");
+
+  section("E7. Cancel: seen before a page is asked; a page Clay already answered is still written");
+  const f6 = (await eStart(E_TAGS.dupe, { size: 100 })).run;
+  const canc = scriptedRig({ pages: [Array.from({ length: 25 }, (_, i) => fakeCompany(4000 + i)), Array.from({ length: 25 }, (_, i) => fakeCompany(4025 + i))] });
+  canc.script.hooks.onRun = async () => {
+    await cancelClayRun(pool, { id: f6.id });
+  };
+  await eSlice(f6.id, canc.clientFor);
+  const cc = await eRun(f6.id);
+  check("cancelled while Clay answered: the page is written, the pull stays cancelled, its claim let go",
+    cc.status === "cancelled" && cc.written === 25 && cc.fetched === 25 && cc.claim_token === null && cc.finished_at && !cc.progress.inflight, JSON.stringify({ st: cc.status, w: cc.written }));
+  const f7 = (await eStart(E_TAGS.dupe, { size: 100 })).run;
+  const gone = await cancelClayRun(pool, { id: f7.id });
+  const n7 = canc.script.asked.length;
+  await advanceOneClayRun({ pool, clientFor: canc.clientFor, log: eLog });
+  check("a queued pull cancelled: never taken, nothing asked; a second cancel finds nothing", gone?.id === f7.id && (await eRun(f7.id)).status === "cancelled" &&
+    canc.script.asked.length === n7 && (await cancelClayRun(pool, { id: f7.id })) === null);
+
+  section("E8. The reserve: a page asks only the room above 15% of the period's results, then the pull stops");
+  const f8 = (await eStart(E_TAGS.dupe, { size: 100 })).run;
+  const res = scriptedRig({ periodLimit: 1000, periodUsed: 840, pages: [Array.from({ length: 25 }, (_, i) => fakeCompany(5000 + i)), Array.from({ length: 25 }, (_, i) => fakeCompany(5025 + i))] });
+  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 840, remaining: 160, resets_at: "2027-01-01T00:00:00Z" }) });
+  await eSlice(f8.id, res.clientFor);
+  let rr = await eRun(f8.id);
+  check("160 left of 1,000, 150 kept back: the page asks 10", res.script.asked[0] === 10 && rr.fetched === 10 && rr.status === "running", JSON.stringify({ asked: res.script.asked, f: rr.fetched }));
+  await eSlice(f8.id, res.clientFor);
+  rr = await eRun(f8.id);
+  check("... then none is left above the reserve: stopped, in plain words, nothing more asked",
+    rr.status === "stopped" && rr.stop_reason === "Stopped: pulling more would leave under 15% of Clay's search results for this period (it resets on 1 January 2027)." && res.script.asked.length === 1,
+    JSON.stringify({ st: rr.status, sr: rr.stop_reason, asked: res.script.asked }));
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+
+  section("E9. The switches off mid-pull, and a stopping worker");
+  const f9 = (await eStart(E_TAGS.other, { size: 100 })).run;
+  await eSwitches({ clayTags: Object.values(E_TAGS).filter((x) => x !== E_TAGS.other), extra: { page_size: 25 } });
+  const sw = scriptedRig({ pages: [[fakeCompany(6000)]] });
+  await eSlice(f9.id, sw.clientFor);
+  const sr = await eRun(f9.id);
+  check("the client taken off the Clay searches' list: the pull stops before asking, saying why",
+    sr.status === "stopped" && sr.stop_reason === `Stopped: ${E_TAGS.other} is not on the Clay searches' client list, so nothing was asked of Clay after that. An admin adds it in the settings.` && sw.script.asked.length === 0,
+    JSON.stringify({ st: sr.status, sr: sr.stop_reason }));
+  await eSwitches({ extra: { page_size: 25 } });
+  const f10 = (await eStart(E_TAGS.other, { size: 100 })).run;
+  const st = scriptedRig({ pages: [[fakeCompany(6001)]] });
+  await eSlice(f10.id, st.clientFor, { shouldStop: () => true });
+  const sr2 = await eRun(f10.id);
+  check("a stopping worker asks Clay nothing: the pull is let go, still open", st.state.calls.length === 0 && sr2.status === "running" && sr2.claim_token === null, JSON.stringify({ st: sr2.status, calls: st.state.calls.length }));
+  await cancelClayRun(pool, { id: f10.id });
+
+  section("E10. A pull a lead run started stamps its rows; the workspace read once when the start had none");
+  const link = { id: randomUUID(), step: "companies_linkedin" };
+  const f11 = (await eStart(E_TAGS.other, { size: 25, clientRun: link, worker: eWorker({ clay: { key: true, demo: false, workspace: null } }) })).run;
+  check("the lead run kept in filters.client_run; no workspace yet", f11.filters.client_run?.id === link.id && f11.workspace_id === null, JSON.stringify(f11.filters.client_run));
+  const lr = scriptedRig({ pages: [Array.from({ length: 25 }, (_, i) => fakeCompany(7000 + i))] });
+  await eSlice(f11.id, lr.clientFor);
+  const l11 = await eRun(f11.id);
+  const stamped = await one(`SELECT count(*)::int AS n, count(*) FILTER (WHERE client_run_id = $2)::int AS s FROM enrich_rows WHERE source_id = $1`, [f11.source_id, link.id]);
+  check("its rows carry the lead run's id", stamped.n === 25 && stamped.s === 25, JSON.stringify(stamped));
+  check("the key's workspace read once (GET /me, free) and kept on the pull", l11.workspace_id === "cltest-ws-me" && lr.state.calls.filter((c) => c.path === "/me").length === 1);
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = 'cltest-ws-me'`);
+
+  section("E11. The row checks on a Clay row: the pull's keywords (clay_run), the head office, the source");
+  resetClientChecks();
+  const ex = (inputs) => CLIENT_ACTIONS.client_exclusions.run({ inputs: { company: "Made-up Co 1", industry: "Facilities Services", description: "", clay_run: run.id, ...inputs }, table: { client_tag: E_TAGS.main }, row: null, db: pool });
+  const hit = await ex({ description: `We are a ${E_KEYWORD} business.` });
+  check("a keyword of the Clay pull in the description is caught after the pull, as a whole word, saying it came from the Clay pull",
+    hit.status === "done" && hit.display === `Excluded keyword "${E_KEYWORD}" in the company description` && /Clay pull's excluded keyword/.test(hit.note), JSON.stringify(hit));
+  const clear = await ex({ description: `Not ${E_KEYWORD}ish at all.` });
+  check("... no whole-word match: clear, naming how many of the Clay pull's keywords were checked", clear.status === "empty" && /Clay pull's \d+ excluded keywords/.test(clear.note), JSON.stringify(clear));
+  const badRun = await ex({ clay_run: "not-a-pull" });
+  check("... a row naming no real pull: an error, never a pass", badRun.status === "error", JSON.stringify(badRun));
+  const office = (offices, over = {}) => COMPANY_ACTIONS.client_office.run({ inputs: { offices: offices ? JSON.stringify(offices) : "", hq_only: "true", clay_id: "880000001", ...over }, table: { client_tag: E_TAGS.main }, row: null, db: pool });
+  const inside = await office([{ street: "", city: "Springfield", state: "Illinois", country: "United States", postal_code: "", hq: true }]);
+  check("the head office Clay gave, inside the client's area: Inside, saying Clay was asked for head offices", inside.display === "Inside" && /The head office \(Clay was asked for head offices only\)/.test(inside.note), JSON.stringify(inside));
+  const outside = await office([{ street: "", city: "Peoria", state: "Arizona", country: "United States", postal_code: "", hq: true }]);
+  check("... outside: Outside (head office)", outside.display === "Outside (head office)" && /Clay was asked for head offices only/.test(outside.note) && !/LinkedIn pull/.test(outside.note), JSON.stringify(outside));
+  const none2 = await office(null);
+  check("... no location: Can't tell, saying Clay gave none (not AI Ark)", none2.display === "Can't tell" && /^Clay gave no location/.test(none2.note), JSON.stringify(none2));
+  check("a Clay row projects as LinkedIn (Clay) on the Companies tab; the others as before",
+    companySummaryV2({ source: CLAY_LABELS.companies, company: "X" }).source === "LinkedIn (Clay)" && companySummaryV2({ source: "LinkedIn companies (AI Ark)" }).source === "LinkedIn (AI Ark)" &&
+      companySummaryV2({ source: "AI Ark pull" }).source === "AI Ark");
+  check("clayRunsFor lists the client's newest pulls, newest first", (await clayRunsFor(pool, { tag: E_TAGS.dupe, kind: "companies" })).length >= 3);
+}
+
+let eSaved = null;
+/** Every row parts E and R made, removed (also before they start, after a run that failed half way). */
+async function eCleanup() {
+  const tags = eMade.tags;
+  const tables = (await all(`SELECT id FROM enrich_tables WHERE client_tag = ANY($1::text[])`, [tags])).map((x) => x.id);
+  const runIds = (await all(`SELECT id FROM clay_runs WHERE client_tag = ANY($1::text[])`, [tags])).map((x) => x.id);
+  await pool.query(`DELETE FROM clay_client_records WHERE client_tag = ANY($1::text[])`, [tags]);
+  await pool.query(`DELETE FROM clay_records WHERE first_run_id = ANY($1::uuid[])`, [runIds]);
+  await pool.query(`DELETE FROM clay_runs WHERE client_tag = ANY($1::text[])`, [tags]);
+  await pool.query(`DELETE FROM enrich_memory WHERE client_tag = ANY($1::text[]) OR table_id = ANY($2::uuid[])`, [tags, tables]);
+  await pool.query(`DELETE FROM enrich_tables WHERE id = ANY($1::uuid[])`, [tables]);
+  await pool.query(`DELETE FROM enrich_counters WHERE table_id = ANY($1::uuid[])`, [tables]).catch(() => {});
+  await pool.query(`DELETE FROM enrich_originals WHERE variant = ANY($1::text[])`, [tags.map((x) => x.toLowerCase())]);
+  await pool.query(`DELETE FROM client_linkedin_settings_log WHERE client_tag = ANY($1::text[])`, [tags]);
+  await pool.query(`DELETE FROM client_linkedin_settings WHERE client_tag = ANY($1::text[])`, [tags]);
+  await pool.query(`DELETE FROM client_targeting WHERE client_tag = ANY($1::text[])`, [tags]);
+  await pool.query(`DELETE FROM client_tags WHERE tag = ANY($1::text[])`, [tags]);
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id LIKE 'cltest-%'`);
+}
+/** The two switches parts E and R change, put back as they were. */
+async function eRestore() {
+  for (const x of eSaved ?? []) await pool.query(`UPDATE enrich_settings SET value = $2::jsonb WHERE key = $1`, [x.key, JSON.stringify(x.value)]);
+}
+
+// ── R. The Clay tab's routes: setup, runs (poll and start), cancel, pause ───
+
+let RL = null;
+/** The routes' loader, registered once for the run. */
+const loader = () => (RL ??= routeLoader("71000000-0000-4000-8000-0000000000cc"));
+
+async function partR() {
+  section("R. The routes: roles, the plan, a Start, the poll, a Cancel, clearing a pause; each with its audit line");
+  const { T, route, call } = loader();
+  const setup = await route("clay/search/setup");
+  const runs = await route("clay/search/runs");
+  const cancel = await route("clay/search/runs/cancel");
+  const pause = await route("clay/search/pause/clear");
+  const tag = E_TAGS.route;
+  await eSwitches({ extra: { page_size: 25, reserve_pct: 15 } });
+  T.worker = {
+    id: "routes-test", online: true, seconds_ago: 2,
+    info: { capabilities: ["company_runs", "pipeline_v2", "clay_search"], clay: { key: true, demo: false, workspace: { id: E_WS, name: "Made-up workspace" } } },
+  };
+  T.role = "viewer";
+  check("a viewer can't read the panel, start, cancel or clear a pause (403)",
+    (await call(setup.GET, { query: { tag, kind: "companies" } })).status === 403 && (await call(runs.POST, { body: { tag } })).status === 403 &&
+      (await call(cancel.POST, { body: { id: randomUUID() } })).status === 403 && (await call(pause.POST, { body: { mode: "live" } })).status === 403);
+  T.role = null;
+  check("no session: 401", (await call(setup.GET, { query: { tag } })).status === 401);
+  T.role = "manager";
+  check("a bad tag or kind: 400", (await call(setup.GET, { query: { tag: "not a tag!" } })).status === 400 && (await call(setup.GET, { query: { tag, kind: "places" } })).status === 400);
+  const s = await call(setup.GET, { query: { tag, kind: "companies" } });
+  const b = s.body;
+  check("a manager reads the panel: switched on, the worker ready, live ready (no key value anywhere), the default size, no pulls yet",
+    s.status === 200 && b.built === true && b.blocked === null && b.worker.capable && b.worker.key && b.modes.live.ready && !b.modes.demo.ready &&
+      b.sizes.default === 500 && same(b.sizes.presets, [25, 100, 500, 1000]) && b.sizes.max === 50000 && b.runs.length === 0 && b.canClearPause === false && !safeJson(b).includes(KEY),
+    JSON.stringify({ st: s.status, err: b?.error, blocked: b?.blocked, modes: b?.modes }));
+  check("... the plan: the client's Clay lists, one query with its text, the keywords, nothing blocking",
+    b.plan?.listsFrom === "clay" && b.plan.queries.length === 1 && b.plan.queries[0].text.startsWith("select from companies") && b.plan.keywords.union > 0 &&
+      b.plan.blockers.length === 0 && b.plan.sent.places.some((x) => /Springfield/.test(x)) && typeof b.plan.version === "string", JSON.stringify(b.plan).slice(0, 400));
+  check("... the allowance: not read yet (the first page asks for 25)", b.quota.live?.known === false && b.quota.live.reservePct === 15 && b.quota.demo === null, JSON.stringify(b.quota));
+  T.role = "admin";
+  check("an admin may clear a pause", (await call(setup.GET, { query: { tag, kind: "companies" } })).body.canClearPause === true);
+  T.role = "manager";
+  const noVersion = await call(runs.POST, { body: { tag, kind: "companies", mode: "live", size: 25 } });
+  check("a Start without the plan's version: 400, nothing queued", noVersion.status === 400 && /version/.test(noVersion.body.error));
+  const badSize = await call(runs.POST, { body: { tag, kind: "companies", mode: "live", size: 50001, version: b.plan.version } });
+  check("a size over 50,000: 400", badSize.status === 400);
+  T.audits = [];
+  const started = await call(runs.POST, { body: { tag, kind: "companies", mode: "live", size: 25, version: b.plan.version } });
+  check("a Start: 201 with the pull, its audit line (no key in it)", started.status === 201 && started.body.run?.status === "queued" && started.body.run.size_requested === 25 &&
+    T.audits.some((a) => a.action === "clay_search_run" && a.details.includes(tag) && a.details.includes(started.body.run.id) && !a.details.includes(KEY)), JSON.stringify(started.body));
+  const again = await call(runs.POST, { body: { tag, kind: "companies", mode: "live", size: 25, version: b.plan.version } });
+  check("a second Start: 409 pull_active, in plain words", again.status === 409 && again.body.code === "pull_active" && /already has a Find Companies from LinkedIn \(Clay\) pull going/.test(again.body.error));
+  const poll = await call(runs.GET, { query: { tag, kind: "companies" } });
+  check("the poll: the pull, newest first, and the allowance", poll.status === 200 && poll.body.runs[0]?.id === started.body.run.id && poll.body.runs[0].queries === 1 && "live" in poll.body.quota);
+  T.audits = [];
+  const cancelled = await call(cancel.POST, { body: { id: started.body.run.id } });
+  check("a Cancel: 200, the pull cancelled, its audit line", cancelled.status === 200 && (await eRun(started.body.run.id)).status === "cancelled" &&
+    T.audits.some((a) => a.action === "clay_search_cancel" && a.details.includes(started.body.run.id)));
+  const twice = await call(cancel.POST, { body: { id: started.body.run.id } });
+  check("... a second Cancel: 409", twice.status === 409 && (await call(cancel.POST, { body: { id: "x" } })).status === 400);
+  await eSwitches({ clay: false });
+  const off = await call(runs.POST, { body: { tag, kind: "companies", mode: "live", size: 25, version: b.plan.version } });
+  check("the Clay searches switched off: a Start is refused (409 clay_off)", off.status === 409 && off.body.code === "clay_off");
+  const offSetup = await call(setup.GET, { query: { tag, kind: "companies" } });
+  check("... and the panel says why", offSetup.body.blocked?.code === "clay_off");
+  await eSwitches({ extra: { page_size: 25 } });
+  T.role = "manager";
+  check("a manager can't clear a pause (403)", (await call(pause.POST, { body: { mode: "live" } })).status === 403);
+  T.role = "admin";
+  const notPaused = await call(pause.POST, { body: { mode: "live" } });
+  check("an admin, nothing paused: 409", notPaused.status === 409 && /not paused/.test(notPaused.body.error));
+  const waiting = (await eStart(tag, { size: 25 })).run;
+  await pool.query(`UPDATE clay_runs SET status = 'running', progress = '{"waiting": {"why": "paused"}}', next_try_at = now() + interval '15 minutes' WHERE id = $1`, [waiting.id]);
+  await recordClayPause(pool, { workspaceId: E_WS, message: "Not enough data credits." });
+  T.audits = [];
+  const cleared = await call(pause.POST, { body: { mode: "live" } });
+  const w2 = await eRun(waiting.id);
+  check("an admin clears it: the pause gone (Clay's words kept), the waiting pull looked at again now, the audit line",
+    cleared.status === 200 && cleared.body.woken === 1 && (await readClayQuota(pool, { workspaceId: E_WS }))?.pause.paused === false &&
+      (await readClayQuota(pool, { workspaceId: E_WS }))?.paused_message === "Not enough data credits." && Date.parse(w2.next_try_at) <= Date.now() + 1000 &&
+      T.audits.some((a) => a.action === "clay_search_pause_clear"), JSON.stringify(cleared.body));
+  await cancelClayRun(pool, { id: waiting.id });
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+  T.role = null;
 }
 
 // ── Run ─────────────────────────────────────────────────────────────────────
@@ -1026,17 +1760,35 @@ try {
   const ready = await one(`SELECT to_regclass('public.client_run_steps') IS NOT NULL AND to_regclass('public.enrich_settings') IS NOT NULL AS ok`);
   if (!ready.ok) throw new Error("this database lacks 124 or 156: apply them before 158");
   partA();
+  partQ();
   await partB();
   await partM();
   await partC();
+  eSaved = await all(`SELECT key, value FROM enrich_settings WHERE key IN ('company_pipeline', 'clay_search')`);
+  await eCleanup();
+  await partE();
+  await partR();
+  await eRestore();
   await partS();
   await partH();
 } catch (e) {
   failed++;
   console.log(`  FAIL the run stopped: ${e?.stack ?? e}`);
 } finally {
+  await eRestore().catch((e) => console.log(`  FAIL putting the switches back: ${e?.message ?? e}`));
+  await eCleanup().catch((e) => console.log(`  FAIL removing what parts E and R made: ${e?.message ?? e}`));
   await restoreSettings().catch((e) => console.log(`  FAIL putting the settings back: ${e?.message ?? e}`));
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id LIKE 'cltest-%'`).catch(() => {});
+  const left = await one(
+    `SELECT (SELECT count(*) FROM clay_runs WHERE starts_with(client_tag, $1))::int + (SELECT count(*) FROM clay_client_records WHERE starts_with(client_tag, $1))::int
+          + (SELECT count(*) FROM clay_records WHERE clay_id LIKE '88000%')::int + (SELECT count(*) FROM enrich_tables WHERE starts_with(client_tag, $1))::int
+          + (SELECT count(*) FROM client_tags WHERE starts_with(tag, $1))::int + (SELECT count(*) FROM enrich_originals WHERE starts_with(variant, lower($1)))::int AS n`,
+    ["CLTEST_"]
+  ).catch(() => ({ n: -1 }));
+  check("Z. no made-up client, table, Clay pull, record or variant is left", left?.n === 0, JSON.stringify(left));
+  check("Z. the switches parts E and R changed are back as they were",
+    eSaved !== null && same(await all(`SELECT key, value FROM enrich_settings WHERE key IN ('company_pipeline', 'clay_search') ORDER BY key`), [...eSaved].sort((a, b) => a.key.localeCompare(b.key))));
+  check("Z. the engine's log lines hold no key", eLogs.length > 0 && !eLogs.some((l) => l.includes(KEY)), String(eLogs.length));
   const back = savedRows ? await all(`SELECT key, value FROM enrich_settings WHERE key = ANY($1::text[])`, [savedRows.map((r) => r.key)]) : [];
   check("Z. every settings row the route reads is back as it was", savedRows !== null && savedRows.every((r) => same(back.find((b) => b.key === r.key)?.value, r.value)));
   check("Z. no made-up clay_quota row is left", (await one(`SELECT count(*)::int AS n FROM clay_quota WHERE workspace_id LIKE 'cltest-%'`).catch(() => ({ n: -1 })))?.n === 0);

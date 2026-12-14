@@ -19,6 +19,7 @@
 
 import { cityKey } from "../aiark/geo.mjs";
 import { isLinkedinSource, LINKEDIN_LABELS } from "../aiark/linkedin-labels.mjs";
+import { CLAY_LABELS, isClaySource } from "../clay/labels.mjs";
 import { COMPANY_TEMPLATE_V2 } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
 import { MAPS_SOURCE } from "./maps-place.mjs";
@@ -52,8 +53,13 @@ export function companySummaryV2(values, { waiting = false, failed = false } = {
   const company = str(v.company);
   return {
     // A LinkedIn pull's row, or a LinkedIn person's company brought in (its source input says which): LinkedIn (AI Ark).
+    // A Clay row (Find Companies from LinkedIn (Clay), migration 158): LinkedIn (Clay).
     // A Google Maps place (maps-place.mjs writes its source input): Google Maps.
-    source: isLinkedinSource(v.source) ? LINKEDIN_LABELS.projection : str(v.source) === MAPS_SOURCE ? MAPS_SOURCE : "AI Ark",
+    source: isLinkedinSource(v.source)
+      ? LINKEDIN_LABELS.projection
+      : isClaySource(v.source)
+        ? CLAY_LABELS.projection
+        : str(v.source) === MAPS_SOURCE ? MAPS_SOURCE : "AI Ark",
     template: COMPANY_TEMPLATE_V2,
     aiark_id: str(v.aiark_id),
     company,

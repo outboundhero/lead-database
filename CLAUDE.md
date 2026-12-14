@@ -315,7 +315,8 @@ PLACES_FEED_KEY               # Bearer key of GET /api/targeting/places, the pla
                               #   web service only (no worker), the same value on gmaps-ui; 32+ chars, unset/short = every call 503
 CLAY_API_KEY                  # enrich-worker ONLY: the Clay searches' Public API key (migration 158), sent only in Clay's
                               #   clay-api-key header; never on the web service, never logged or stored. Set it in the
-                              #   Railway dashboard, not with a CLI flag that ends up in shell history
+                              #   Railway dashboard, not with a CLI flag that ends up in shell history. With it the
+                              #   worker's Clay loop works the Clay tab's pulls, each page spending Clay search results
 CLAY_RPS                      # optional, enrich-worker: Clay calls a second (default 1; Clay allows 300 a minute per
                               #   workspace, shared with every key and the CLI)
 CLAY_DEMO                     # optional: "1" turns on demo Clay searches with made-up records (local work only)
@@ -3387,10 +3388,13 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   URLs (migration 129)"). The no-email rows of a client's uploads go to its People
   (pipeline) table, held (see "Upload no-email rows (migration 130)"), and so, once
   the client is on People runs, do the people its AI Ark tab pulls bought with no
-  email (see "People with no email go to the email finders" below). No pull starts on
-  the Clay tab (2026-12-12): every AI Ark pull starts on the AI Ark tab and its rows land
+  email (see "People with no email go to the email finders" below). No AI Ark pull starts
+  on the Clay tab (2026-12-12): every AI Ark pull starts on the AI Ark tab and its rows land
   here; old `?pull=` links redirect there (see "Pulls on the AI Ark tab" under "LinkedIn
-  sources"). Its "AI Ark runs" tab still lists each people pull's own table.
+  sources"). Its "AI Ark runs" tab still lists each people pull's own table. The one pull
+  that starts here is Clay's own search (migration 158): **Find Companies from LinkedIn
+  (Clay)**, from the "Find companies (Clay)" button on a client's Companies (pipeline)
+  table, its "no tables yet" view, or `?client=TAG&clay=companies` (see "Clay search").
 - **AI Ark tab** (`/leads/ai-ark`): once a client is picked, three sections
   (`?section=`, `src/lib/aiark/sections.ts`, since 2026-12-12): **Pull people** (this
   bullet, the default), **Pull companies** and **Find people** (see "Pulls on the AI Ark
@@ -5268,7 +5272,7 @@ one order (`filtersFor` in `scripts/lib/aiark/standard-filters.mjs`, written onc
   (LinkedIn's new order: a save first, the Clay lists second, the standard lists third;
   keywords and the competitors list with each).
 
-### Clay search: Find Companies and Find People from LinkedIn (Clay) (migration 158; phase 1, 2026-12-14)
+### Clay search: Find Companies and Find People from LinkedIn (Clay) (migration 158; phases 1 and 2 companies, 2026-12-14)
 
 2026-12-14, the user: "lets build the linkedin pull from clay instead of ai ark build
 now". The LinkedIn pull moves from AI Ark ("LinkedIn (AI Ark data)", above) to Clay's
@@ -5276,9 +5280,12 @@ own search, run from the Clay tab as two pulls: **Find Companies from LinkedIn (
 and **Find People from LinkedIn (Clay)**. Five phases: (1) the Clay client and the
 settings, this section; (2) the two pulls on the Clay tab; (3) LinkedIn (AI Ark data)
 off the screens (migration 159); (4) the lead runs' two LinkedIn steps on Clay; (5) the
-docs and the tests. **Phase 1 searches nothing and spends nothing**: no route, no
-worker loop and no screen starts a Clay search yet. AI Ark's own pulls stay on the AI Ark
-tab.
+docs and the tests. **Phase 1 searches nothing and spends nothing.** **Phase 2's first
+half, Find Companies from LinkedIn (Clay), is built** (below, "Find Companies from
+LinkedIn (Clay)"): the query builder, the engine and the worker's Clay loop, the
+Companies rows, the Clay tab's panel and its routes; Find People from LinkedIn (Clay) is
+next. Everything ships off: no client is on the Clay searches switch. AI Ark's own pulls
+stay on the AI Ark tab.
 
 - **Clay's API** (developers.clay.com and its OpenAPI spec, read 2026-12-14; not yet
   called with a live key: the pilot confirms each shape). Base
@@ -5423,17 +5430,165 @@ tab.
   that start an engine (the paid steps and the two Clay steps) where a step's start, the
   run's end and the engine read use it, and adds `src/lib/client-runs/types.ts`'s engine
   union.
-- **Left to the next phases** (the plan's check, issues 1 to 9): the query builder
-  (`fields.mjs` pinning Clay's value lists, `query.mjs`), which must decide what gives
-  way when a query is too long: held records left out only up to the room left, then
-  excluded keywords moved to the check after the pull, and a pull blocked only when the
-  filters alone don't fit (issue 1); Find People rows filling P#1 (the People table's
-  source object) from the matched current job, so the paid Current Employer step is
-  skipped, and the per-company room grouped by company domain, else company name (issue
-  2); the worker's Clay loop with `await` at shutdown, a Clay idle flag and a due check
-  in the drain, and uploads only when no Clay pull is mid-page (issue 3); the input keys
-  `clay_id`, `clay_run`, `person_clay_id` and `clay_run` passed to the keyword check
-  (issue 4); the lanes above (issue 5).
+- **Left to the next phases** (the plan's check): Find People from LinkedIn (Clay): its
+  rows filling P#1 (the People table's source object) from the matched current job, so the
+  paid Current Employer step is skipped, the per-company room grouped by company domain,
+  else company name (issue 2), and `person_clay_id` and `clay_run` in `PEOPLE_INPUTS`
+  (issue 4); a Clay source label on promoted leads (promotion still labels every lead
+  "Companies (AI Ark)"); the lanes above (issue 5, step 4). Issues 1 and 3, and issue 4's
+  company half, are built (below).
+
+#### Find Companies from LinkedIn (Clay) (phase 2, 2026-12-14; no migration)
+
+A manager pulls a client's companies from Clay's search into its Companies (pipeline)
+table on the Clay tab; the pipeline then works each row as it works an AI Ark company
+(the office, the rules, the database checks, the website, the general emails, the AI
+searches under `people_pipeline.ai_searches`, listing and promotion). Ships off: it
+needs company pulls and the Clay searches switched on, and the client on both lists.
+
+- **The lists** (the default decided 2026-12-14, for the user to change): the client's
+  own Clay lists for companies (`client_linkedin_settings.clay_filters`, read with
+  `clayFiltersOf`), else the standard lists (`cleaning-filters.mjs`): **never the AI Ark
+  tab's saved filters** (those are AI Ark's). The places and the excluded keywords come
+  from the one resolver (`linkedinSettingsFor`): the client's own LinkedIn places
+  narrowed to its sending rules (override O2), and the keyword union (the standard
+  keywords, the built-in competitors list, the client's own). `start.mjs clayPlan`.
+- **The query** (`scripts/lib/clay/query.mjs companyQueryPlan`; values from
+  `fields.mjs`, pinned from Clay's reference: 457 industries, the 9 size buckets, the
+  8 company types, the countries). One `select from companies where ...`: the head office
+  in the places (`locations.any(is_headquarters = true and (country_name ... and
+  state_or_province ... and city in (...)))`, cities grouped by state; the state's full
+  name from the geo reference); `not locations.any(...)` for the client's places left
+  out; `industry in (...)` in Clay's spelling (an AI Ark value is Clay's name matched
+  ignoring case and "&", with LinkedIn's other name of the same industry when Clay lists
+  it, `industries.mjs LINKEDIN_RENAMES`, and the client's Clay industries AI Ark could not
+  take); Clay's keywords to find as `description contains (...)`, with the industries (a
+  company must match both: an open question for the client); `company_size in (...)` for
+  bands on bucket edges, else `estimated_employee_count` ranges; `(industry is_null or
+  industry not_in (...))`; `(company_type is_null or company_type not_in ("Government
+  Agency", "Self Employed"))`; `(description is_null or not (description contains
+  (...)))` for the excluded keywords (condensed: a phrase holding a shorter one sent adds
+  nothing to a whole-word match); then `clay.exclude_company_identifiers((...))` with the
+  client's newest held domains. Empty fields are kept (`is_null`). A value Clay doesn't
+  list, or one holding a double quote, a backslash or a control character, is not sent
+  and the plan says why; no stored value holds one today.
+- **The longest query** (`clay_search.query_chars`, 8,000; issue 1). What gives way, in
+  order: the held domains (at most `exclude_max`, 200, and only as many as fit in the room
+  the rest leaves; the others are skipped after each page and count as results), then
+  the excluded keywords (as many as fit, in the union's order; every keyword is checked
+  after the pull anyway), never the filters: when the filters alone are too long with
+  every place, the places are split into queries (each group's filters at most 60% of the
+  limit, so keywords still fit), read one after another until the pull has its size; a
+  pull is blocked only when one place's filters alone don't fit. No places at all is a
+  blocker (the search would reach companies everywhere).
+- **A Start** (`start.mjs startClayPull`, for the route and for step 4's lead runs): the
+  size (1 to 50,000 results; the Clay tab offers 25, 100, 500, 1,000 or its own number,
+  and `run_sizes.companies`, 500, first), the client's Clay lock, the switches, one open
+  pull per client and kind (a Clay pull may run beside an AI Ark pull), the worker
+  (online, `pipeline_v2`, `clay_search`, `CLAY_API_KEY` held for a live pull, `CLAY_DEMO=1`
+  for a demo one), no companies_v1 table, the originals loaded, the client, Clay not
+  paused, the reserve (refused with the largest size allowed), the plan's blockers and
+  the version the page loaded (409 `changed`). Then `createClayRun`: the client's three
+  pipeline tables made or compiled again (`ensurePipelineTables`, under the tables lock),
+  so the Companies table has the `clay_id` and `clay_run` inputs before the first Clay
+  row; the delivery (`enrich_sources` kind `clay`, "Find Companies from LinkedIn
+  (Clay)"); the queued `clay_runs` row with its queries (text, the text without the held
+  domains, places, search id) and filters (where the lists came from, the version, the
+  keywords' whole union, what was sent and not, the notes; `client_run` when a lead run
+  started it).
+- **The engine** (`scripts/lib/clay/runs.mjs advanceOneClayRun`, one slice a call under a
+  10-minute lease, `claim_token`): a page asked for while the last slice died
+  (`progress.inflight`: the worker stopped between Clay's answer and our write) is
+  counted as possibly used and never asked again (a search reads forward only); the
+  switches (off: stopped, saying why); Clay's pause (the pull waits, looking again every
+  15 minutes or at the reset); the size left (results read and possibly used count
+  against it); the query it is on; the page's size (`pageAsk`: `page_size`, 100, never
+  past the room above the reserve, 25 while the allowance is unknown or over an hour
+  old); the search, made when the query has none (free; a 400 ends the pull with Clay's
+  words); then one page, clamped, **written in one statement**: new rows (key
+  `clay:<clay_company_id>`, queued for the row loop) and their input cells
+  (`map.mjs clayCompanyInputs`: company, the bare domain, `https://<domain>`, LinkedIn,
+  industry, size, type, description, the head office read from Clay's one `location`
+  text and its country as the one office, `hq_only` "true" since Clay was asked for the
+  head office, `clay_id`, `clay_run`, the source, the client's tag), `clay_records`
+  (each record once), `clay_client_records` (which client got it, with its row and what
+  the pull did with it), the pull's counters and cursor. A page id
+  (`progress.last_page`) makes a retried write count once; a write whose answer was lost
+  is read back. Then the allowance Clay said is kept (`clay_quota`). The pull ends when it
+  has its size, when every query has no more ("All matches pulled", or "Reached the
+  query's limit"), at the reserve ("Stopped: pulling more would leave under 15% ..."),
+  after 3 lost pages in a row, or when Clay's search expired 3 times.
+- **The dedupe after each page** (whatever the query left out): a record this client got
+  from an earlier Clay pull (`seen_before`), a domain already in its Companies table from
+  any source (AI Ark, Google Maps, Clay; `already_held`), or the same record twice on a
+  page and a record with no Clay id (`skipped`, why in `progress.skipped_why`) is not
+  written. Every one still counts against the allowance, as Clay counted it.
+- **What Clay answers** (client.mjs, above): a 5xx or no answer is asked once more only
+  because no data came back and the failed call counts as possibly used
+  (`lost_results`); 3 such pages in a row stop the pull; a 429 is waited out, and still
+  limited, the pull backs off; a 402 pauses the workspace (`pauseAfter402`) and the pull
+  waits; a 404 makes the search again from the top, this pull's own domains left out
+  first, at most twice a query; a 401 or 403 ends it naming the key. A cancel is seen
+  before each page is asked; a page Clay already answered is still written.
+- **The rows on the template** (issue 4; a template change, no migration): `clay_id` and
+  `clay_run` are Companies inputs (`COMPANY_CLAY_INPUT_KEYS`, in `COMPANY_INPUT_KEYS_V2`);
+  `rule_match` passes `clay_run`, and `client_exclusions` (`client-checks.mjs`) checks the
+  pull's whole keyword union (`clay_runs.filters.keywords.union`, `clayKeywordsOf`) as
+  whole words in the name, industry and description, as Clay matches them; `office`
+  passes `clay_id`, so the office check words a Clay row's notes as Clay's ("Clay gave
+  no location ...", "Clay was asked for head offices only"). A Clay row projects as
+  `LinkedIn (Clay)` on the Companies tab (`project-company.mjs`, `labels.mjs`: every
+  label starts "Find", never "LinkedIn", so a Clay row is never taken for a LinkedIn
+  (AI Ark) row, whose head-office judgement an AI Ark pull clears). Its decision makers
+  come from the template's AI searches: AI Ark's "At its companies" people runs skip it
+  (no AI Ark id).
+- **The worker** (`scripts/enrich-worker.mjs`): `clayLoop` beside the AI Ark loop, never
+  sharing its throttle, on a pool of its own (2 connections); the heartbeat lists the
+  capability `clay_search` and `info.clay.loop` (slices, the pull last worked, idle, the
+  last error). **A stopping worker asks Clay nothing new** (every wait ends,
+  `shouldStop`), writes the page in flight and is waited for (`await clays`) before the
+  pools close; a draining worker (`ENRICH_ONCE`) exits only once the Clay loop is idle
+  and no Clay pull is due (`clayRunDue`; issue 3). **Upload the worker only when no Clay
+  pull is mid-page**: a page Clay answered and the worker never wrote is counted as
+  possibly used, and can't be read again. Before 158 the loop is idle.
+- **The Clay tab's panel** (`src/components/clay/clay-search-sheet.tsx`, read when it
+  opens, polled every 5 s while a pull is going, else 20 s): why a pull can't start; the
+  size; "X of Y Clay search results left this period (it resets on ...), read ... ago",
+  shared with everything in the workspace, the reserve and the largest pull now ("not
+  read yet" until a first page); Clay's pause with Clay's words and, for an admin,
+  "Clear the pause"; Start with a confirm ("It uses up to N of Clay's search results,
+  counted whether or not the client already has them"); the last pull's numbers; the 10
+  newest pulls with their progress (read of size, new, already in the table, from an
+  earlier Clay pull, skipped, possibly used by lost answers, the query it is on, why it
+  waits) and Cancel; and "What Clay will be asked" (the lists in use, the places searched,
+  left out and not searched, the industries, sizes, types, keywords to find, the excluded
+  keywords in the query and those checked after only, the held domains left out, what is
+  not sent and why, the notes, and "Show the query" with each query's exact text). Clay
+  has no count before a pull, so there is none.
+- **The routes** (each checks the caller's role itself; nothing on the web holds a Clay
+  key or asks Clay): `GET /api/clay/search/setup?tag=&kind=companies` (manager; the
+  panel), `GET /api/clay/search/runs` (manager; the poll), `POST /api/clay/search/runs
+  {tag, kind, mode, size, version}` (manager; audit `clay_search_run`), `POST
+  /api/clay/search/runs/cancel {id}` (manager; audit `clay_search_cancel`), `POST
+  /api/clay/search/pause/clear {mode}` (admin; ends the workspace's pause, Clay's words
+  kept, the waiting pulls looked at again now; audit `clay_search_pause_clear`). Kind
+  `people` answers "not built yet".
+- **Deploy order, phase 2 companies** (each with a go): the push (the web: the panel and
+  the routes; they refuse until the worker says `clay_search`); the enrich-worker
+  uploaded from a clean clone, when no Clay pull is mid-page (none can be before this);
+  its heartbeat then lists `clay_search`. Nothing is asked of Clay until an admin puts a
+  client on company pulls and the Clay searches and a manager starts a pull. The pilot:
+  one client, 25 results; read the allowance and its reset, the data credits before and
+  after (the heartbeat), the company location's format (`headOfficeOf` assumes "City,
+  State, Country"), the city spelling and each row's outcome; its go names the spend that
+  follows (the company steps for up to 25 new companies).
+- **Tests:** `scripts/test-clay.mjs` parts Q (the query builder and the mapping, no
+  database), E (the engine on the stand-in with scripted pages: every refusal, the
+  tables, slices, the dedupe, every answer, a worker that stopped mid-page, cancel, the
+  reserve, the switches, a stopping worker, a lead run's stamp, the row checks), R (the
+  routes, roles and audit lines) and H2 (the worker's wiring); `test-pipeline-v2.mjs` C1b
+  (a Clay row worked end to end: its pull's keyword caught, its head office judged);
+  `test-tab-split.mjs` A (the one pull the Clay tab starts is Clay's own search).
 - **Cost after a pull:** Clay returns no emails, so every Clay person goes to the email
   finders: about 2.9 paid finder and checker calls a person, so roughly 8 per new
   approved email (a loose estimate from 11-30 to 12-12). The pilot's go names that

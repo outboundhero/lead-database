@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Checks for the AI Ark and Clay split (2026-12-12), no database and no network:
 // the source of the pages and panels, plus the two small modules they share.
-//   A. the Clay tab starts no pull: no sheet, no Pull companies / Find people
-//      buttons; an old ?pull= link goes to the same section of the AI Ark tab;
-//      its empty states point there; its "AI Ark runs" view stays
+//   A. the Clay tab starts no AI Ark pull: no sheet, no Pull companies / Find
+//      people buttons; an old ?pull= link goes to the same section of the AI Ark
+//      tab; its empty states point there; its "AI Ark runs" view stays. The one
+//      pull it starts is Clay's own search (migration 158): Find Companies from
+//      LinkedIn (Clay), through its own sheet and routes
 //   B. src/components/clay/pull-sheets.tsx is gone, and nothing imports it
 //   C. the AI Ark tab: Pull people, Pull companies and Find people (?section=),
 //      the panels from the client alone, the anchors and the edit links, the
@@ -68,7 +70,7 @@ const RUN_WORDS = "src/lib/client-runs/words.ts";
 
 // ── A. The Clay tab ─────────────────────────────────────────────────────────
 
-section("A. The Clay tab starts no pull");
+section("A. The Clay tab starts no AI Ark pull (only Clay's own search)");
 const clay = source(CLAY);
 check("no pull sheet: no import, no PullSheet, no pull state",
   !clay.includes("pull-sheets") && !clay.includes("PullSheet") && !clay.includes("setPull") && !clay.includes("pullTag"));
@@ -88,6 +90,11 @@ check("no note says rows come from pulls or people runs on the Companies tab",
   !/(pulls?|people runs?|pull or people run) on the Companies tab/.test(clay) && clay.includes("Companies arrive from pulls on the AI Ark tab (Pull companies)") &&
     clay.includes("People arrive from people runs on the AI Ark tab (Find people)"));
 check("the Companies tab buttons stay", countOf(clay, "<Store /> Companies tab") === 2);
+const claySheet = source("src/components/clay/clay-search-sheet.tsx");
+check("the one pull it starts is Clay's own search: Find Companies from LinkedIn (Clay), from the Companies table's bar and the no-tables view, through its sheet and its routes",
+  clay.includes('import { ClaySearchSheet } from "@/components/clay/clay-search-sheet";') && countOf(clay, "<Search /> Find companies (Clay)") === 2 &&
+    clay.includes('table.template === "companies_v2" && (') && !/\/api\/(companies|aiark)\/[a-z/]*runs/.test(clay) &&
+    claySheet.includes('"/api/clay/search/runs"') && claySheet.includes('"/api/clay/search/runs/cancel"') && !/\/api\/(companies|aiark)\//.test(claySheet));
 check("its AI Ark runs view stays as it was: the tab, the run picker and the AI Ark tab button",
   clay.includes('{ kind: "ai_ark", label: "AI Ark runs" },') && clay.includes('aria-label="AI Ark run"') && clay.includes("<UserSearch /> AI Ark tab"));
 check("the grid view and the add bar stay in the page (other tests pin them)",

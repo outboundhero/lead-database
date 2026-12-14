@@ -596,8 +596,8 @@ export function SettingsSheet({
                     label="Clay searches (Find Companies and Find People from LinkedIn)"
                     hint={
                       cs.enabled
-                        ? "On, for the clients listed below: Find Companies from LinkedIn (Clay) and Find People from LinkedIn (Clay) may run for them once the two searches are on the Clay tab and the Clay key is set on the worker. Every result Clay returns counts against the Clay workspace's search results, which everything in that workspace shares."
-                        : "Off: no Clay search starts. The two searches come to the Clay tab in a later step; this switch and its numbers are ready for them."
+                        ? "On, for the clients listed below (they need company pulls on too): Find Companies from LinkedIn (Clay) starts from a client's Companies table on the Clay tab once the Clay key is set on the worker. Find People from LinkedIn (Clay) comes in a later step. Every result Clay returns counts against the Clay workspace's search results, which everything in that workspace shares."
+                        : "Off: no Clay search starts. Find Companies from LinkedIn (Clay) starts from a client's Companies table on the Clay tab when this is on for the client; Find People from LinkedIn (Clay) comes in a later step."
                     }
                     checked={cs.enabled}
                     onChange={(v) => setClaySearch("enabled", v)}

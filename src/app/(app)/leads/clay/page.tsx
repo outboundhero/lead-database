@@ -47,6 +47,8 @@ import { InboundStrip, InboundUrlsSheet } from "@/components/clay/inbound-urls";
 import { ClientSetupSheet, isSetupTab, type SetupTab } from "@/components/clay/client-setup-sheet";
 import { promptFocusOf, type PromptFocus } from "@/components/clay/prompts-tab";
 import { UploadRowsStrip } from "@/components/clay/upload-rows";
+import { ClaySearchSheet } from "@/components/clay/clay-search-sheet";
+import type { ClayKind } from "@/lib/clay/types";
 import { ROW_STATUSES, type EnrichColumn, type EnrichTableSummary, type RowsPage, type RowStatus, type WorkerState } from "@/lib/enrich/types";
 import type { TableDetailView } from "@/app/api/enrich/table/route";
 import type { AddState } from "@/lib/aiark/types";
@@ -57,9 +59,11 @@ import { LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 // Columns are the client's own Clay columns (formulas and run conditions
 // copied verbatim); the enrichment worker (npm run enrich-worker) fills the
 // cells. Everything on screen is read from Postgres — nothing here calls a
-// provider. Pulls are not started here: every AI Ark pull (people, companies,
-// and LinkedIn (AI Ark data)) starts on the AI Ark tab (2026-12-12), and its
-// rows land in these tables.
+// provider. Every AI Ark pull (people, companies, and LinkedIn (AI Ark data))
+// starts on the AI Ark tab (2026-12-12), and its rows land in these tables.
+// Clay's own search starts here (migration 158): "Find Companies from LinkedIn
+// (Clay)" opens from a client's Companies table (and from ?client=TAG&clay=
+// companies), and its rows land in that table; the worker asks Clay.
 
 const KIND_TABS: { kind: EnrichTableSummary["kind"]; label: string }[] = [
   { kind: "companies", label: "Companies" },
@@ -117,7 +121,7 @@ const SKIPPED_KEY_LABELS: Record<string, string> = {
 // A client's pipeline table (enrich_tables.template), by kind: where its rows come from.
 const TEMPLATE_NOTE: Partial<Record<EnrichTableSummary["kind"], string>> = {
   companies:
-    "Companies arrive from pulls on the AI Ark tab (Pull companies), and Google Maps places from the client's inbound URL (Inbound URLs, at the top). The places wait, held, until the client is switched on.",
+    "Companies arrive from pulls on the AI Ark tab (Pull companies), from Clay's search (Find Companies from LinkedIn (Clay), the button above the table), and Google Maps places from the client's inbound URL (Inbound URLs, at the top). The places wait, held, until the client is switched on.",
   people:
     `People arrive from people runs on the AI Ark tab (Find people): people at the client's companies, or in its places with ${LINKEDIN_SHOWN}, bought from AI Ark, or reused free when an earlier run already bought them. With the AI searches switched on, the Companies table writes the people its searches find here too. The no-email rows of the client's uploads arrive here as well, held until the client is on People runs.`,
   inboxes:
@@ -208,6 +212,12 @@ function ClayTab() {
   const [setupTick, setSetupTick] = useState(0);
   const linkClient = params.get("client")?.trim().toUpperCase() || null;
   const linkKind = params.get("kind") === "people" ? "people" : "companies";
+  // The Clay searches sheet (158): opened from a client's Companies table, its "no tables yet" view, or the address
+  // (?client=TAG&clay=companies).
+  const [claySheet, setClaySheet] = useState<{ open: boolean; tag: string | null; kind: ClayKind }>(() => {
+    const kind = params.get("clay");
+    return { open: Boolean(linkClient) && kind === "companies", tag: linkClient, kind: "companies" };
+  });
   // Pulls left this tab for the AI Ark tab (2026-12-12). An old link that opened a pull here
   // (?client=TAG&kind=…&pull=companies|people, the Companies tab's until then) opens the same
   // section there, for the same client; with no ?client=, the AI Ark tab asks for one.
@@ -379,11 +389,14 @@ function ClayTab() {
         <div className="rounded-2xl bg-card p-10 text-center shadow-ios">
           <p className="text-[15px] font-semibold">{bareTag} has no Clay tables yet</p>
           <p className="mt-1 text-[13px] text-muted-foreground">
-            Its first company pull or people run on the AI Ark tab makes its Companies, People and General tables.
+            Its first company pull or people run on the AI Ark tab, or its first Clay search here, makes its Companies, People and General tables.
           </p>
           <div className="mt-4 flex flex-wrap justify-center gap-2">
             <Button size="sm" onClick={() => router.push(aiArkHref(bareTag, "pull-companies"))}>
               <UserSearch /> Open the AI Ark tab
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => setClaySheet({ open: true, tag: bareTag, kind: "companies" })}>
+              <Search /> Find companies (Clay)
             </Button>
             <Button size="sm" variant="outline" onClick={() => router.push(`/leads/companies?client=${encodeURIComponent(bareTag)}`)}>
               <Store /> Companies tab
@@ -502,8 +515,27 @@ function ClayTab() {
             onOpenInbound={() => setInboundOpen(true)}
             setupTick={setupTick}
             onEditPrompt={(focus) => setSetup({ open: true, tag: table.client_tag, tab: "prompts", focus })}
+            onOpenClay={() => setClaySheet({ open: true, tag: table.client_tag, kind: "companies" })}
           />
         </>
+      )}
+      {claySheet.tag && (
+        <ClaySearchSheet
+          kind={claySheet.kind}
+          tag={claySheet.tag}
+          open={claySheet.open}
+          onOpenChange={(o) => {
+            setClaySheet((s) => ({ ...s, open: o }));
+            // Closed: ?clay= leaves the address, so a reload doesn't open it again.
+            if (!o && params.get("clay") !== null) {
+              const sp = new URLSearchParams(params.toString());
+              sp.delete("clay");
+              const qs = sp.toString();
+              router.replace(`/leads/clay${qs ? `?${qs}` : ""}`);
+            }
+          }}
+          onChanged={loadTables}
+        />
       )}
       <InboundUrlsSheet
         open={inboundOpen}
@@ -637,6 +669,7 @@ function TableView({
   onOpenInbound,
   setupTick,
   onEditPrompt,
+  onOpenClay,
 }: {
   table: EnrichTableSummary;
   /** Filters from the page's address (?q=, ?status=, ?f=), applied when the table opens. */
@@ -650,6 +683,8 @@ function TableView({
   setupTick: number;
   /** Opens the Client setup sheet on a personalisation step's prompt. */
   onEditPrompt: (focus: PromptFocus) => void;
+  /** Opens the client's Clay searches sheet (Find Companies from LinkedIn (Clay)). */
+  onOpenClay: () => void;
 }) {
   const canDelete = useHasPermission("admin");
   // An AI Ark run's table: its rows come from AI Ark, never from a CSV.
@@ -901,6 +936,11 @@ function TableView({
           <Button size="sm" variant="outline" onClick={refresh} aria-label="Refresh">
             <RefreshCw />
           </Button>
+          {table.template === "companies_v2" && (
+            <Button size="sm" variant="outline" onClick={onOpenClay} title="Find Companies from LinkedIn (Clay): companies from Clay's search into this table">
+              <Search /> Find companies (Clay)
+            </Button>
+          )}
           {takesCsv && (
             <Button size="sm" variant="outline" onClick={() => setImportOpen(true)}>
               <Upload /> Import CSV
