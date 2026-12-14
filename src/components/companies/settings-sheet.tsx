@@ -450,14 +450,14 @@ export function SettingsSheet({
                   hint={
                     cp.enabled
                       ? "On, for the clients listed below: managers can count and pull their companies, and the Google Maps places their inbound URL holds are worked."
-                      : "Off: nothing can be counted or pulled, and Google Maps places from a client's inbound URL wait, held. A pull already going carries on until it is cancelled."
+                      : "Off: nothing can be counted or pulled, and Google Maps places from a client's inbound URL wait, held. A pull already going finishes the part it is on, and no new part starts."
                   }
                   checked={cp.enabled}
                   onChange={(v) => set("company_pipeline", "enabled", v)}
                 />
                 <Clients label="Company pulls" tags={cp.tags} onChange={(t) => set("company_pipeline", "tags", t)} />
                 <div className="flex flex-wrap gap-3">
-                  <NumberField label="Largest pull" hint="Companies one pull may buy, 1 to 10,000." value={cp.max_pull_size} min={1} max={10000} onChange={(n) => set("company_pipeline", "max_pull_size", n)} />
+                  <NumberField label="Largest pull" hint="Companies one part of a pull buys, 1 to 10,000. A bigger pull runs as parts of this size, one after another." value={cp.max_pull_size} min={1} max={10000} onChange={(n) => set("company_pipeline", "max_pull_size", n)} />
                   <NumberField label="General inboxes per company" hint="Addresses the email searches' finds are written as, 1 to 30. The rest are counted, not checked." value={cp.inboxes_per_company} min={1} max={30} onChange={(n) => set("company_pipeline", "inboxes_per_company", n)} />
                   <NumberField label="Lowest AI Ark balance" hint="A pull stops before going under it (credits)." value={cp.min_balance} min={0} max={1000000} onChange={(n) => set("company_pipeline", "min_balance", n)} />
                 </div>

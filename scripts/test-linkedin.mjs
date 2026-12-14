@@ -72,7 +72,7 @@ import {
 import { AREA_PICK_ORDER, bringCompanyIn, linkedinCompanyFor, pickArea, smallCompanyOwner } from "./lib/aiark/linkedin-people.mjs";
 import { applyClayFilters, buildCityIndex, checkSeedLayout, clayListsLine, convertPick, planSeed, readSeedFile, SeedLayoutError } from "./lib/aiark/linkedin-seed.mjs";
 import { advanceOnePeopleRun, approveBuy, cancelPeopleRun, createPeopleRun, PeopleRunRefused, personRowCells } from "./lib/aiark/people-runs.mjs";
-import { CLIENT_ACTIONS, companyKeywordHit, companyTermHit, geoFor, resetClientChecks } from "./lib/enrich/client-checks.mjs";
+import { CLIENT_ACTIONS, companyKeywordHit, companyTermHit, geoFor, linkedinKeywordsOf, resetClientChecks } from "./lib/enrich/client-checks.mjs";
 import { COMPANY_ACTIONS } from "./lib/enrich/company-actions.mjs";
 import { companyInputs } from "./lib/enrich/company-template.mjs";
 import { ensurePipelineTables } from "./lib/enrich/templates.mjs";
@@ -982,8 +982,8 @@ async function addTestClient(tag, { type = "Cleaning", places = [], terms = [], 
   if (variant) await seedFixtureVariant(pool, tag);
 }
 
-async function newPull(tag, { requests, size, source = "ai_ark", targeting = null, filters = {} }) {
-  const run = await inPoolTx((c) => createCompanyRun(c, { tag, mode: "demo", size, filters, requests, source, targeting }));
+async function newPull(tag, { requests, size, source = "ai_ark", targeting = null, filters = {}, progress = null }) {
+  const run = await inPoolTx((c) => createCompanyRun(c, { tag, mode: "demo", size, filters, requests, source, targeting, progress }));
   created.pulls.push(run.id);
   return run;
 }
@@ -1232,6 +1232,51 @@ async function partC() {
     JSON.stringify({ places: fl.places, not: fl.places_not_searched }));
   check("the keywords: the whole union the rows are checked against, those sent, those checked after the pull; the version",
     fl.keywords.union.includes(nameKeyword) && fl.keywords.checked_after.includes(nameKeyword) && !fl.keywords.sent.includes(nameKeyword) && !("not_applied" in fl.keywords) && fl.version === eff.version);
+
+  section("C4b. A LinkedIn pull in parts: each part keeps its source, its keywords and the head-office copy");
+  {
+    const T_CHAIN = tagOf("CHAIN");
+    await addTestClient(T_CHAIN, { type: "Cleaning", places: [QV, B] });
+    resetClientChecks();
+    // The hand-off from one part to the next needs company pulls and the LinkedIn searches on for the client.
+    const keep = await all(`SELECT key, value FROM enrich_settings WHERE key IN ('company_pipeline', 'linkedin_sources')`);
+    const turnOn = (key) => pool.query(`UPDATE enrich_settings SET value = value || $2::jsonb WHERE key = $1`, [key, JSON.stringify({ enabled: true, tags: [T_CHAIN] })]);
+    await turnOn("company_pipeline");
+    await turnOn("linkedin_sources");
+    try {
+      const chainTx = createDemoTransport({ companiesPerPlace: 40 });
+      const series = { id: randomUUID(), part: 1, total: 10, before: 0, spent: 0, part_size: 5 };
+      await newPull(T_CHAIN, { requests: built.requests, size: 5, source: "linkedin", targeting: built.targeting, filters: { linkedin: linkedinRunFilters(eff) }, progress: { series } });
+      const partsOf = () => all(`SELECT * FROM aiark_company_runs WHERE progress #>> '{series,id}' = $1 ORDER BY (progress #>> '{series,part}')::int`, [series.id]);
+      for (let i = 0; i < 200; i++) {
+        const open = (await partsOf()).find((x) => x.status === "queued" || x.status === "running");
+        if (!open) break;
+        if (!(await advanceOneCompanyRun({ pool, clientFor: demoFor(chainTx), log: quiet }))) await pool.query(`UPDATE aiark_company_runs SET next_run_at = now() WHERE id = $1`, [open.id]);
+      }
+      const parts = await partsOf();
+      for (const x of parts) if (!created.pulls.includes(x.id)) created.pulls.push(x.id);
+      const [c1, c2] = parts;
+      const src2 = c2 ? await all(`SELECT kind, label FROM enrich_sources WHERE meta->>'run_id' = $1 ORDER BY kind`, [c2.id]) : [];
+      check("part 2 of a LinkedIn pull in parts: source linkedin, the same filters.linkedin, the head-office copy, LinkedIn sources of its own saying part 2",
+        parts.length === 2 && parts.every((x) => x.status === "done" && x.pulled === 5) && c1.stop_reason === null && c2.source === "linkedin" &&
+          JSON.stringify(c2.filters.linkedin) === JSON.stringify(c1.filters.linkedin) && c2.filters.copy?.hq === true &&
+          src2.map((x) => x.kind).join() === "linkedin,registry" && src2.every((x) => / · part 2/.test(x.label)) && src2[0].label.startsWith(LINKEDIN_LABELS.companyPull),
+        JSON.stringify({ parts: parts.map((x) => `${x.status}:${x.pulled}:${x.stop_reason}`), src2 }));
+      const rows2 = c2
+        ? await all(
+          `SELECT (SELECT value #>> '{}' FROM enrich_cells c WHERE c.row_id = r.id AND c.column_key = 'linkedin_run') AS run,
+                  (SELECT value #>> '{}' FROM enrich_cells c WHERE c.row_id = r.id AND c.column_key = 'hq_only') AS hq
+             FROM enrich_rows r WHERE r.source_id = ANY($1::uuid[])`,
+          [[c2.source_id, c2.registry_source_id]]
+        )
+        : [];
+      check("... its rows carry part 2's id and head office only, and their exclusion check reads part 2's keywords",
+        rows2.length === 5 && rows2.every((x) => x.run === c2.id && x.hq === "true") && (await linkedinKeywordsOf(pool, c2.id))?.includes(nameKeyword) === true,
+        JSON.stringify(rows2));
+    } finally {
+      for (const r of keep) await pool.query(`UPDATE enrich_settings SET value = $2 WHERE key = $1`, [r.key, JSON.stringify(r.value)]);
+    }
+  }
 
   // ── C5 to C8: a LinkedIn people run ──────────────────────────────────────
   section("C5. A LinkedIn people run: refusals, the Look by area");
@@ -1663,9 +1708,13 @@ async function partR() {
     buy: await route("companies/people/runs/buy"),
   };
   const serverLib = await srcModule("lib/companies/server.ts");
-  const heartbeat = ({ online = true, linkedin = true } = {}) => ({
+  const heartbeat = ({ online = true, linkedin = true, parts = true } = {}) => ({
     id: "litest", last_seen: new Date().toISOString(), started_at: new Date().toISOString(), seconds_ago: online ? 2 : 600, online,
-    info: { capabilities: ["company_runs", "pipeline_v2", "people_runs", "fit_scoring", ...(linkedin ? ["linkedin_sources"] : [])], keys: {}, reoon: null },
+    info: {
+      capabilities: ["company_runs", "pipeline_v2", "people_runs", "fit_scoring", ...(linkedin ? ["linkedin_sources"] : []), ...(parts ? ["company_parts"] : [])],
+      keys: {},
+      reoon: null,
+    },
   });
   const inTx = async (fn) => {
     const c = await pool.connect();
@@ -1886,6 +1935,17 @@ async function partR() {
     const sc0 = (await call(routes.setup.GET, { query: { tag: R } })).body;
     const ai = await call(routes.runs.POST, { body: { tag: R, mode: "demo", size: 5, matchCount: 10, rulesVersion: sc0.targeting.version, filtersVersion: sc0.filters.version } });
     check("a pull with no source is an AI Ark pull, as before 128", ai.status === 201 && ai.body.run.source === "ai_ark", JSON.stringify(ai.body).slice(0, 300));
+    await pool.query(`UPDATE aiark_company_runs SET status = 'cancelled', finished_at = now() WHERE client_tag = $1 AND status IN ('queued', 'running')`, [R]);
+    // Over the largest pull, a LinkedIn pull runs in parts as an AI Ark one does.
+    const big = settingsFrom(await all(`SELECT key, value FROM enrich_settings`)).company_pipeline.max_pull_size + 1;
+    T.worker = heartbeat({ parts: false });
+    r = await pull({ linkedinVersion: li.version, size: big });
+    check("a LinkedIn pull over the largest pull, with a worker that can't pull in parts: 409", r.status === 409 && /can't pull in parts yet/.test(r.body.error ?? ""), JSON.stringify(r.body));
+    T.worker = heartbeat();
+    r = await pull({ linkedinVersion: li.version, size: big });
+    check("... with one that can: 201, source linkedin, part 1 of a pull in parts the size of the largest pull",
+      r.status === 201 && r.body.run.source === "linkedin" && r.body.run.size_requested === big - 1 && r.body.run.series?.part === 1 && r.body.run.series.total === big,
+      JSON.stringify(r.body).slice(0, 300));
     await pool.query(`UPDATE aiark_company_runs SET status = 'cancelled', finished_at = now() WHERE client_tag = $1 AND status IN ('queued', 'running')`, [R]);
 
     section("R4. LinkedIn people runs: POST /api/companies/people/runs with source linkedin (409s, not the 400 of before 128)");

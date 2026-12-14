@@ -157,7 +157,10 @@ function PullBody({ kind, tag, onChanged }: { kind: PullKind; tag: string; onCha
   }, [pulling, working, onChanged, loadPeople]);
 
   const cancel = async (run: CompanyRun) => {
-    if (!window.confirm("Cancel this pull? Nothing new is bought. Every company pulled so far stays in the client's table and is still worked.")) return;
+    const ask = `Cancel this pull? Nothing new is bought. Every company pulled so far stays in the client's table and is still worked.${
+      run.series ? " The parts still to come won't start." : ""
+    }`;
+    if (!window.confirm(ask)) return;
     try {
       const res = await fetch("/api/companies/runs/cancel", {
         method: "POST",
@@ -167,7 +170,9 @@ function PullBody({ kind, tag, onChanged }: { kind: PullKind; tag: string; onCha
       const j = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(j.error ?? "Could not cancel the pull");
       toast.success("Pull cancelled");
-      setRuns((rs) => rs.map((r) => (r.id === run.id ? { ...r, status: "cancelled" } : r)));
+      // A pull in parts is cancelled whole: every part the route stopped.
+      const ids = new Set<string>(Array.isArray(j.ids) ? j.ids : [run.id]);
+      setRuns((rs) => rs.map((r) => (ids.has(r.id) ? { ...r, status: "cancelled" } : r)));
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Could not cancel the pull");
     }

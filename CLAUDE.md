@@ -3234,6 +3234,47 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   searches + 2` credits, checked before each page. 401/403 and 400 end in an error,
   402 stops. Past the lists (over 100,000 ids, or no budget) a company can be paid
   again: written once, marked "Bought before", counted in `bought_before`.
+- **Every match, in parts (2026-12-12, no migration).** A pull may ask for up to
+  100,000 companies (`COMPANY_SERIES_MAX`, company-runs.mjs: AI Ark's lists leave out
+  at most 100,000 a search). One pull row still holds at most 10,000 (the
+  `size_requested` CHECK is unchanged), and `max_pull_size` ("Largest pull") is now the
+  size of one part: a bigger pull starts as part 1 of a chain of ordinary pulls tied by
+  `progress.series` = `{ id, part, total, before, spent, part_size }`, the part size
+  fixed when the pull starts (`seriesStart`), so a settings change never resizes a pull
+  going. When a part has pulled its whole size (done, no stop reason), its finish
+  queues the next part in the same transaction (`finishAndQueue`), under the client's
+  pull lock taken first (`aiark-company-run:<tag>`, the lock the start route and the
+  cancel take), the next part's rows in a savepoint (a failure there keeps the finish
+  and says "The next part could not be queued: …"). The next part has the same table,
+  filters (copy, keywords, `filters.linkedin`) and searches, nothing planned again; it
+  starts from the search and offset reached, with the lists while AI Ark still has them
+  (else from offset 0), and never carries `lists_log` (counted once) or the copy cursor:
+  each part redoes its free registry copy (`copy_after` is the last company looked at,
+  not the last copied; `NOT EXISTS` keeps the redo safe, but every part rescans the
+  registry companies in the places that fail the client's filters, so raise Largest
+  pull to 10,000 before a big pull). Each part's sources say "· part N" and carry the
+  series in `meta`. What ends a chain, its reason on the finished part's
+  `stop_reason`: a cancel, a stop (brake, balance, lost answers, 402), an error, no
+  search left ("No more matches" or the cap text), company pulls off or the client off
+  their list (a LinkedIn pull also needs the LinkedIn switch), AI Ark's balance read at
+  the finish under `min_balance` (a balance it could not read stops nothing: every page
+  reads it again), or another pull of the client. A part that would search from the top
+  (its lists gone, or lists that leave out less) while today's list budget can't leave
+  out what is held stops rather than pay again ("Not enough exclusion lists were left
+  today …"), as export pulls do. The cancel route cancels every queued or running part
+  of the chain, whichever part's id it gets (one that just finished too), under the same
+  lock, so no part starts after a cancel; it answers the ids. The pull route refuses a
+  pull in parts (409) while the worker running lacks `company_parts`, so either deploy
+  order is safe (a worker without it would end the pull after part 1). The panel shows
+  the whole pull's credits, the part count and size, each part's brake and the sum of
+  the brakes, and warns when the balance less `min_balance` is under the estimate;
+  "All matches" (or "First 100,000 of N" over the cap) once a count is on screen; each
+  Pulls row says "Part P of about M" and the totals across the parts. Unchanged by
+  parts: a company with offices in two place groups can be bought once per search, and
+  a Google Maps row and an AI Ark row of the same business are not matched. Deploy: push
+  to main (the web app), then upload the enrich-worker from a clean clone of main, check
+  its heartbeat lists `company_parts`, then raise Largest pull to 10,000 on the settings
+  sheet.
 - **The template** is `companies_v2` since migration 125 (see "Pipeline v2"): phase 1's
   own office, rules and database checks (`client_office`, `client_exclusions`,
   `held_general_email`: 14 role addresses at the domain, then general-inbox leads at
@@ -3277,9 +3318,10 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   pages, each only when what made it wait has cleared (`requeueWaitingTemplateRows()`), and the rows whose finder
   or Enrichley steps were skipped for a key it now holds (`requeueRowsForHeldKeys()`).
   The heartbeat carries `capabilities: ["company_runs", "pipeline_v2", "people_runs",
-  "fit_scoring"]` (each route refuses a worker without the one it needs), the last Reoon
-  balance read, the originals loaded, today's spend, which optional keys are held, and
-  the fit loop's state. Since 129 it also offers `held_release` (it releases held Maps
+  "fit_scoring", "company_parts"]` (each route refuses a worker without the one it
+  needs; `company_parts` since 2026-12-12: it queues each next part of a pull in
+  parts), the last Reoon balance read, the originals loaded, today's spend, which
+  optional keys are held, and the fit loop's state. Since 129 it also offers `held_release` (it releases held Maps
   places) and since 130 `upload_people` (it copies an upload's no-email rows and
   releases held People rows), with `info.upload_people.found_auto` (it asks for found
   emails to be added by itself); the Clay tab and the Uploads page warn while the
@@ -3289,14 +3331,16 @@ approved emails to `leads`, behind its own switch (no fit score needed since
 - **The Companies tab** (`/leads/companies`, manager and up; the settings sheet is
   admin): pick a client, see what AI Ark will be asked, its company filters (read
   only: size and industries are saved on the AI Ark tab), count (one Company Search
-  page per search: 0.5 credit, plus 0.1 for each further search), pull (at most
-  `max_pull_size`), the 10 newest pulls with Cancel, counts by outcome that open the
+  page per search: 0.5 credit, plus 0.1 for each further search), pull (up to 100,000:
+  over `max_pull_size` in parts of that size, see "Every match, in parts"), the 10
+  newest pulls with Cancel (one row a part), counts by outcome that open the
   Clay section filtered (`?q=`, `?status=`, `?f=col:is.<value>`), and the listed
   companies in keyset pages (no OFFSET, no row limit). Routes under
   `src/app/api/companies/` (setup, count, runs, runs/cancel, list, settings), shared
   code in `src/lib/companies/server.ts`. The pull route refuses (409) while pulls are
-  off, the worker is offline or lacks `company_runs`, the client has a pull going,
-  there is no count, or the rules or filters changed since the page loaded them.
+  off, the worker is offline or lacks `company_runs` (or `company_parts`, for a pull in
+  parts), the client has a pull going, there is no count, or the rules or filters
+  changed since the page loaded them.
   The routes read `enrich_settings` fresh, never through the worker's 30-second
   cache, so a saved switch applies at once. In the Clay section a template table
   comes first and takes no CSV (409). Since migration 129 the client's Google Maps
@@ -3326,7 +3370,12 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   (statuses to answer in order, `0` for no answer, `{ status, charge: true }` for a
   charged page whose answer is lost), `searchCap`, `noCreditHeader`,
   `badCreditHeader`, `noContent`, `ignoreLists`; `advanceOneCompanyRun({ searchCap })`
-  lowers the engine's cap to match. `test-aiark.mjs` must still pass (shared code
+  lowers the engine's cap to match. B14 runs pulls in parts end to end on demo pulls
+  (parts of 40 through the route with Largest pull at 40, the hand-off, every reason a
+  chain ends, a next part that can't be made, cancel, a cancel between a part's last
+  page and its finish, lists past 24 h and none left today, the cap at a part
+  boundary); `test-linkedin.mjs` C4b and R3 check a LinkedIn pull in parts.
+  `test-aiark.mjs` must still pass (shared code
   changed).
 - **Before a push:** the two test scripts above, the type check, the linter on the
   changed files and a production build, then a scan of the added lines for client

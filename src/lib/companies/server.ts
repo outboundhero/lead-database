@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import { buildCompanyRequests } from "../../../scripts/lib/aiark/company-filters.mjs";
+import { COMPANY_SERIES_MAX } from "../../../scripts/lib/aiark/company-runs.mjs";
 import { standardFor } from "../../../scripts/lib/aiark/standard-filters.mjs";
 import { bareDomain } from "../../../scripts/lib/enrich/domain.mjs";
 import {
@@ -64,8 +65,9 @@ export {
 } from "@/lib/aiark/server";
 // The pull's engine (the backend half of phase 1): createCompanyRun makes or
 // updates the client's template Companies table, then the aiark_company_runs
-// row the worker buys from.
-export { createCompanyRun } from "../../../scripts/lib/aiark/company-runs.mjs";
+// row the worker buys from. A pull bigger than the settings' largest pull
+// starts as part 1 of a chain (seriesStart), up to COMPANY_SERIES_MAX.
+export { COMPANY_SERIES_MAX, companyPartSize, createCompanyRun, seriesStart } from "../../../scripts/lib/aiark/company-runs.mjs";
 
 // Server side of the Companies tab. The request builder and the run engine are
 // shared with the worker (scripts/lib/aiark/company-*.mjs); the client's rules
@@ -165,7 +167,7 @@ const SETTING_KEYS = [
   "company_pipeline", "people_pipeline", "personalisation", "spend_caps", "models", "linkedin_sources", "promotion",
   "overlap_sharing", "weekly_topup", "never_contact_inboxes", "database_backfill", "question_variables", "new_lead_batches",
 ];
-/** aiark_company_runs.size_requested takes at most 10,000. */
+/** The largest pull in the settings, the size of one part of a pull: aiark_company_runs.size_requested takes at most 10,000. */
 export const PULL_SIZE_LIMIT = 10_000;
 const MAX_SEARCHES = 5;
 const TAGS_MAX = 2_000;
@@ -261,6 +263,8 @@ export function pipelineView(s: PipelineSettings, tag: string | null = null): Pi
     enabled: s.company_pipeline.enabled,
     onList: t ? s.company_pipeline.tags.includes(t) : null,
     maxPullSize: s.company_pipeline.max_pull_size,
+    seriesMax: COMPANY_SERIES_MAX,
+    minBalance: s.company_pipeline.min_balance,
     steps: PRICED_STEPS.map((key) => ({ key, model: s.models[key]?.model ?? null, searches: s.models[key]?.max_searches ?? 1 })),
     inboxesPerCompany: s.company_pipeline.inboxes_per_company,
     prices: s.spend_caps.openai_prices,
@@ -811,6 +815,7 @@ export function workerView(w: WorkerState | null): CompanyWorker | null {
     companyRuns: Array.isArray(info.capabilities) && info.capabilities.includes("company_runs"),
     peopleRuns: Array.isArray(info.capabilities) && info.capabilities.includes("people_runs"),
     linkedin: Array.isArray(info.capabilities) && info.capabilities.includes("linkedin_sources"),
+    companyParts: Array.isArray(info.capabilities) && info.capabilities.includes("company_parts"),
     keys: info.keys ?? {},
     reoon: r && typeof r === "object"
       ? { daily: num(r.daily), instant: num(r.instant), readAt: typeof r.read_at === "string" ? r.read_at : null }
@@ -824,7 +829,7 @@ export const COMPANY_RUN_FIELDS = `r.id, r.client_tag, r.mode, r.source, r.statu
   r.match_count::float8 AS match_count, r.pulled, r.from_registry, r.bought_before,
   r.credits_used::float8 AS credits_used, r.credits_before::float8 AS credits_before, r.credits_after::float8 AS credits_after,
   r.attempts, r.next_run_at, r.last_error, r.stop_reason, r.created_at, r.started_at, r.finished_at, r.updated_at,
-  jsonb_array_length(r.requests) AS searches, up.full_name AS created_by_name`;
+  jsonb_array_length(r.requests) AS searches, up.full_name AS created_by_name, r.progress -> 'series' AS series`;
 
 export async function companyRunsFor(c: PoolClient, tag: string, limit = 10): Promise<CompanyRun[]> {
   const { rows } = await c.query<CompanyRun>(

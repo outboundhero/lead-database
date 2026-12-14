@@ -341,7 +341,12 @@ export interface PipelineView {
   enabled: boolean;
   /** The client on the screen is on company_pipeline.tags (null when no client is picked). */
   onList: boolean | null;
+  /** The largest pull in the settings: the size of one part of a pull. A bigger pull runs in parts of this size. */
   maxPullSize: number;
+  /** The most companies one pull may ask for, in parts (COMPANY_SERIES_MAX). */
+  seriesMax: number;
+  /** company_pipeline.min_balance: pulls stop before AI Ark's balance goes under it (credits). */
+  minBalance: number;
   /** The company row's paid web steps: the website search and the two email searches, at their tool-call caps. */
   steps: PricedStep[];
   inboxesPerCompany: number;
@@ -387,6 +392,21 @@ export interface SettingsInput {
 
 // ── Runs, worker and counts ─────────────────────────────────────────────────
 
+/** A pull bigger than the largest pull runs as a chain of parts, each its own pull row (progress.series). */
+export interface CompanySeries {
+  id: string;
+  /** This part's place in the chain, from 1. */
+  part: number;
+  /** Companies the whole pull asked for. */
+  total: number;
+  /** Pulled by the parts before this one. */
+  before: number;
+  /** Credits the parts before this one used. */
+  spent?: number;
+  /** The size of every part but the last, fixed when the pull started. */
+  part_size?: number;
+}
+
 export interface CompanyRun {
   id: string;
   client_tag: string;
@@ -416,6 +436,8 @@ export interface CompanyRun {
   updated_at: string;
   searches: number;
   created_by_name: string | null;
+  /** Set when this pull is one part of a bigger pull. */
+  series: CompanySeries | null;
 }
 
 export interface CompanyWorker {
@@ -427,6 +449,8 @@ export interface CompanyWorker {
   peopleRuns: boolean;
   /** The worker advertises linkedin_sources: without it nothing works a LinkedIn pull or people run. */
   linkedin: boolean;
+  /** The worker advertises company_parts: without it a pull bigger than the largest pull would stop after its first part. */
+  companyParts: boolean;
   /** Provider keys the worker holds (names only). */
   keys: Record<string, boolean>;
   /** The last Reoon balance the worker read for the pipeline's checks. */

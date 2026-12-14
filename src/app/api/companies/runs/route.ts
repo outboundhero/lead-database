@@ -7,8 +7,10 @@ import {
   cleanTag,
   clientInfo,
   COMPANY_RUN_FIELDS,
+  COMPANY_SERIES_MAX,
   companyFiltersFor,
   companyModes,
+  companyPartSize,
   companyPlan,
   companyRunsFor,
   competitorsFor,
@@ -16,9 +18,9 @@ import {
   createCompanyRun,
   geo,
   pipelineView,
-  PULL_SIZE_LIMIT,
   readPipelineSettings,
   savedPeople,
+  seriesStart,
   TAG_RE,
   targetingOf,
   workerView,
@@ -45,8 +47,13 @@ import { originalsSummary } from "../../../../../scripts/lib/enrich/compile-orig
 //      offline or doesn't run the pipeline's Clay originals (pipeline_v2), while
 //      the client has a pull going, while the Clay originals are not loaded, for
 //      a client that still has a phase 1 (companies_v1) table (D24), without a
-//      count, or when the rules or filters changed. The size is at most the
-//      settings' largest pull. Manager and up: a live pull spends AI Ark credits.
+//      count, or when the rules or filters changed. The size is 1 to 100,000
+//      (COMPANY_SERIES_MAX): a pull bigger than the settings' largest pull is
+//      queued as part 1 of a chain of parts of that size (progress.series), and
+//      the worker queues each next part when the one before has pulled its whole
+//      size (scripts/lib/aiark/company-runs.mjs); refused with a 409 while the
+//      worker running doesn't pull in parts (company_parts). Manager and up: a
+//      live pull spends AI Ark credits.
 //      source "linkedin" {..., source, linkedinVersion} (migration 128; "ai_ark"
 //      when left out) queues the client's LinkedIn company pull instead: the
 //      same refusals, and also while the LinkedIn searches are off or the client
@@ -97,8 +104,8 @@ export async function POST(req: NextRequest) {
   const mode = body.mode === "live" || body.mode === "demo" ? (body.mode as RunMode) : null;
   if (!mode) return NextResponse.json({ error: "mode must be live or demo" }, { status: 400 });
   const size = Number(body.size);
-  if (!Number.isInteger(size) || size < 1 || size > PULL_SIZE_LIMIT) {
-    return NextResponse.json({ error: `size must be a whole number from 1 to ${fmt(PULL_SIZE_LIMIT)}` }, { status: 400 });
+  if (!Number.isInteger(size) || size < 1 || size > COMPANY_SERIES_MAX) {
+    return NextResponse.json({ error: `size must be a whole number from 1 to ${fmt(COMPANY_SERIES_MAX)}` }, { status: 400 });
   }
   const source: PullSource | null = body.source === undefined || body.source === null ? "ai_ark" : body.source === "ai_ark" || body.source === "linkedin" ? body.source : null;
   if (!source) return NextResponse.json({ error: "source must be ai_ark or linkedin" }, { status: 400 });
@@ -133,9 +140,9 @@ export async function POST(req: NextRequest) {
           const why = switchRefusal(all, tag, "companies", "started");
           if (why) return { status: 409, error: why };
         }
-        if (size > settings.max_pull_size) {
-          return { status: 400, error: `A pull takes at most ${fmt(settings.max_pull_size)} companies for now (the largest pull in the settings).` };
-        }
+        // The largest pull is the size of one part: a bigger pull starts as part 1 of a chain.
+        const partSize = companyPartSize(settings.max_pull_size);
+        const start = seriesStart(size, partSize);
         const { rows: active } = await c.query(
           `SELECT id FROM aiark_company_runs WHERE client_tag = $1 AND status IN ('queued', 'running') LIMIT 1`,
           [tag]
@@ -158,6 +165,13 @@ export async function POST(req: NextRequest) {
         }
         if (source === "linkedin" && !worker.linkedin) {
           return { status: 409, error: "The worker that is running doesn't do LinkedIn searches yet, so nothing was started. Deploy the latest worker first." };
+        }
+        // An older worker would end the pull after its first part.
+        if (start.progress && !worker.companyParts) {
+          return {
+            status: 409,
+            error: `The worker that is running can't pull in parts yet, so nothing was started. Pull at most ${fmt(partSize)} companies, or deploy the latest worker first.`,
+          };
         }
         if (await hasRetiredV1(c, tag)) {
           return {
@@ -185,7 +199,8 @@ export async function POST(req: NextRequest) {
           const run = await createLinkedinCompanyRun(c, {
             tag,
             mode,
-            size,
+            size: start.size,
+            progress: start.progress,
             filters: linkedinPullFilters(effective, built),
             requests: built.requests,
             matchCount,
@@ -196,7 +211,7 @@ export async function POST(req: NextRequest) {
             `SELECT ${COMPANY_RUN_FIELDS} FROM aiark_company_runs r LEFT JOIN user_profiles up ON up.id = r.created_by WHERE r.id = $1`,
             [run.id]
           );
-          return { run: rows[0] };
+          return { run: rows[0], partSize };
         }
         const targeting = await targetingOf(c, tag);
         const saved = await savedPeople(c, tag);
@@ -216,7 +231,8 @@ export async function POST(req: NextRequest) {
         const run = await createCompanyRun(c, {
           tag,
           mode,
-          size,
+          size: start.size,
+          progress: start.progress,
           filters: {
             company: filters.value,
             defaults_from: filters.defaultsFrom,
@@ -237,17 +253,20 @@ export async function POST(req: NextRequest) {
           `SELECT ${COMPANY_RUN_FIELDS} FROM aiark_company_runs r LEFT JOIN user_profiles up ON up.id = r.created_by WHERE r.id = $1`,
           [run.id]
         );
-        return { run: rows[0] };
+        return { run: rows[0], partSize };
       },
       { timeoutMs: 20_000 }
     );
     if ("error" in out) {
       return NextResponse.json({ error: out.error, changed: "changed" in out }, { status: out.status });
     }
+    const inParts = size > out.partSize;
     await logAudit({
       action: "companies_run",
       performedBy: auth.user.id,
-      details: `${tag}: ${mode} ${source === "linkedin" ? "LinkedIn " : ""}pull of ${size} companies queued (run ${out.run.id})`,
+      details: inParts
+        ? `${tag}: ${mode} ${source === "linkedin" ? "LinkedIn " : ""}pull of ${size} companies queued in parts of ${out.partSize}, about ${fmt(size / 10)} credits (run ${out.run.id}, part 1)`
+        : `${tag}: ${mode} ${source === "linkedin" ? "LinkedIn " : ""}pull of ${size} companies queued (run ${out.run.id})`,
     });
     return NextResponse.json({ run: out.run }, { status: 201 });
   } catch (err) {

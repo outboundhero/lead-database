@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
 import type { EmployeeBand, RunMode } from "@/lib/aiark/types";
-import type { CompaniesSetup, CompanyCountResult, CompanyRun, CompanyRunStatus, CompanyWorker, ModelPrice, PipelineView } from "@/lib/companies/types";
+import type { CompaniesSetup, CompanyCountResult, CompanyRun, CompanyRunStatus, CompanySeries, CompanyWorker, ModelPrice, PipelineView } from "@/lib/companies/types";
 import type { LinkedinPlanView, PullSource } from "@/lib/linkedin/types";
 
 // The Companies tab's pull side: what AI Ark will be asked for the client, its
@@ -17,7 +17,9 @@ import type { LinkedinPlanView, PullSource } from "@/lib/linkedin/types";
 // the pull, and the client's pulls. Every figure on cost comes from the design's
 // prices (AI Ark 0.1 credit a company; web searches and Reoon checks below).
 // A pull searches either the client's rules (AI Ark) or its LinkedIn search
-// (migration 128: its own places and keywords, edited on the AI Ark tab).
+// (migration 128: its own places and keywords, edited on the AI Ark tab). A
+// pull bigger than the settings' largest pull runs as parts of that size, one
+// after another, each a row of its own in the Pulls list.
 
 export const fmt = (n: number | null | undefined) => (n ?? 0).toLocaleString("en-US");
 export const cr = (n: number | null | undefined) => (n ?? 0).toLocaleString("en-US", { maximumFractionDigits: 1 });
@@ -39,6 +41,21 @@ const CHECK_USD = 0.0012;
 
 /** Where a pull stops itself: ceil(size × 0.125) + searches + 2 credits. */
 export const brake = (size: number, searches: number) => Math.ceil(size * 0.125) + Math.max(1, searches) + 2;
+
+/**
+ * A pull bigger than the largest pull runs as parts of that size, one after
+ * another (scripts/lib/aiark/company-runs.mjs). The brake is each part's own:
+ * the whole pull stops before the parts' brakes added up.
+ */
+export function partsPlan(size: number, partSize: number, searches: number) {
+  const parts = size > partSize ? Math.ceil(size / partSize) : 1;
+  const rest = size % partSize;
+  const whole = parts > 1 ? Math.floor(size / partSize) * brake(partSize, searches) + (rest ? brake(rest, searches) : 0) : brake(size, searches);
+  return { parts, partBrake: brake(Math.min(size, partSize), searches), whole };
+}
+
+/** About how many parts a chain runs as: "about", as a part that pulls fewer than it asked for is the last. */
+export const partsAbout = (s: CompanySeries, size: number) => Math.max(s.part, Math.ceil(s.total / Math.max(1, s.part_size ?? size)));
 
 /** A model's prices, or the dearest held when it has none (as the daily caps count it). */
 function priceOf(prices: PipelineView["prices"], model: string | null): ModelPrice {
@@ -421,7 +438,20 @@ export function PullCard({
   const pullBlockers = (linkedin ? linkedin.pullBlockers : plan?.pullBlockers) ?? [];
   const activeHere = runs.find((r) => isActive(r) && r.client_tag === tag);
   const ceiling = brake(size, searches);
+  // The largest pull is the size of one part: a bigger pull runs in parts, one after another.
+  const partSize = pipeline.maxPullSize;
+  const inParts = Number.isInteger(size) && size > partSize;
+  const chain = partsPlan(size, partSize, searches);
   const worst = worstPerCompany(pipeline) * (Number.isFinite(size) ? Math.max(0, size) : 0);
+  const presets = [100, 500, 1000, 5000, 10000].filter((n) => n <= pipeline.seriesMax);
+  // Every match the count found, up to the most one pull may ask for.
+  const allMatches = countNow && countNow.total > 0 ? Math.min(countNow.total, pipeline.seriesMax) : null;
+  const left = setup.credits[mode];
+  // Pulls stop before AI Ark's balance goes under the pipeline's minimum.
+  const lowBalance =
+    left?.credits != null && Number.isFinite(size) && left.credits - pipeline.minBalance < size * PER_COMPANY
+      ? `The account has ${cr(left.credits)} credits and pulls stop at ${fmt(pipeline.minBalance)}, so this pull may stop early.`
+      : null;
   // 5 example companies on the first search, 1 on each other: 0.1 credit each.
   const countCost = PER_COMPANY * 5 + PER_COMPANY * Math.max(0, searches - 1);
   const canCount = pipeline.enabled && modes[mode].ready && !blockers.length && searches > 0 && !(source === "linkedin" && liWhy);
@@ -436,7 +466,8 @@ export function PullCard({
     blockers.length ? (linkedin ? "Fix what is listed under the LinkedIn company search" : "Fix what is listed under “What AI Ark will be asked”") :
     pullBlockers.length ? pullBlockers[0] :
     activeHere ? "This client already has a pull going" :
-    !Number.isInteger(size) || size < 1 || size > pipeline.maxPullSize ? `Pull between 1 and ${fmt(pipeline.maxPullSize)} companies` :
+    !Number.isInteger(size) || size < 1 || size > pipeline.seriesMax ? `Pull between 1 and ${fmt(pipeline.seriesMax)} companies` :
+    inParts && !worker.companyParts ? `The worker that is running can't pull in parts yet: pull at most ${fmt(partSize)}` :
     !countNow ? "Count the matches first: a pull starts after a count of these rules and filters" :
     null;
 
@@ -469,11 +500,14 @@ export function PullCard({
   const start = async () => {
     if (!countNow) return;
     const which = linkedin ? "LinkedIn " : "";
+    const parts = inParts ? ` It runs as ${fmt(chain.parts)} parts of up to ${fmt(partSize)}, one after another.` : "";
     const what =
       mode === "demo"
-        ? `a DEMO ${which}pull of ${fmt(size)} companies for ${tag}? They are made up, and nothing is bought from AI Ark.`
-        : `a LIVE ${which}pull of ${fmt(size)} companies for ${tag}? About ${cr(size * PER_COMPANY)} AI Ark credits; the pull stops itself before passing ${fmt(ceiling)}. Website and email searches and email checks add at most about ${usd(worst)}.`;
-    if (!window.confirm(`Start ${what}`)) return;
+        ? `a DEMO ${which}pull of ${fmt(size)} companies for ${tag}? They are made up, and nothing is bought from AI Ark.${parts}`
+        : inParts
+          ? `a LIVE ${which}pull of ${fmt(size)} companies for ${tag}? About ${cr(size * PER_COMPANY)} AI Ark credits in all.${parts} Each part stops itself before passing ${fmt(chain.partBrake)} credits, so the whole pull stops before about ${fmt(chain.whole)}. Website and email searches and email checks add at most about ${usd(worst)}.`
+          : `a LIVE ${which}pull of ${fmt(size)} companies for ${tag}? About ${cr(size * PER_COMPANY)} AI Ark credits; the pull stops itself before passing ${fmt(ceiling)}. Website and email searches and email checks add at most about ${usd(worst)}.`;
+    if (!window.confirm(`Start ${what}${lowBalance ? ` ${lowBalance}` : ""}`)) return;
     setStarting(true);
     try {
       const res = await fetch("/api/companies/runs", {
@@ -494,16 +528,18 @@ export function PullCard({
         throw new Error(j.error ?? "Could not start the pull");
       }
       onStarted(j.run);
-      toast.success("Pull queued. The worker picks it up in a few seconds.");
+      const series: CompanySeries | null = j.run?.series ?? null;
+      toast.success(
+        series
+          ? `Pull queued: part 1 of about ${fmt(partsAbout(series, j.run.size_requested))}. The worker picks it up in a few seconds.`
+          : "Pull queued. The worker picks it up in a few seconds."
+      );
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
       setStarting(false);
     }
   };
-
-  const presets = [100, 500, 1000, 5000, 10000].filter((n) => n <= pipeline.maxPullSize);
-  const left = setup.credits[mode];
 
   return (
     <Card
@@ -555,7 +591,7 @@ export function PullCard({
           <Input
             type="number"
             min={1}
-            max={pipeline.maxPullSize}
+            max={pipeline.seriesMax}
             value={Number.isFinite(size) ? size : ""}
             onChange={(e) => setSize(Math.floor(Number(e.target.value)))}
             className="h-9 w-28 rounded-full text-[13px] tabular-nums"
@@ -571,13 +607,33 @@ export function PullCard({
               {fmt(n)}
             </button>
           ))}
-          <span className="text-[12px] text-muted-foreground">at most {fmt(pipeline.maxPullSize)} a pull for now</span>
+          {allMatches != null && countNow && (
+            <button
+              type="button"
+              onClick={() => setSize(allMatches)}
+              title={`${fmt(countNow.total)} at the count. A company in two groups of places is counted twice, so the pull may end sooner, with "No more matches".`}
+              className={cn("rounded-full px-3 py-1.5 text-[12px] font-medium", size === allMatches ? "bg-primary text-primary-foreground" : "bg-muted hover:bg-accent")}
+            >
+              {countNow.total <= pipeline.seriesMax ? "All matches" : `First ${fmt(pipeline.seriesMax)} of ${fmt(countNow.total)}`}
+            </button>
+          )}
+          <span className="text-[12px] text-muted-foreground">
+            Over {fmt(partSize)}, the pull runs in parts of up to {fmt(partSize)}, one after another.
+          </span>
         </div>
 
         <div className="space-y-1 rounded-xl bg-muted/60 px-3 py-2 text-[12.5px] leading-relaxed">
           {mode === "demo" ? (
             <p>
               About <b>{cr(size * PER_COMPANY)}</b> demo credits (made up: nothing is bought).
+              {inParts && ` It runs as ${fmt(chain.parts)} parts of up to ${fmt(partSize)}, one after another.`}
+            </p>
+          ) : inParts ? (
+            <p>
+              <b>AI Ark:</b> about <b>{cr(size * PER_COMPANY)}</b> credits in all (0.1 a company). It runs as {fmt(chain.parts)} parts of up to{" "}
+              {fmt(partSize)}, one after another. Each part stops itself before passing {fmt(chain.partBrake)} credits, so the whole pull stops before
+              about {fmt(chain.whole)}. Companies an earlier pull bought for any client are copied in free when{" "}
+              {linkedin ? "their head office is" : "they are"} in this client&apos;s places.
             </p>
           ) : (
             <p>
@@ -593,6 +649,11 @@ export function PullCard({
           {left?.credits != null && (
             <p className="text-muted-foreground">
               {cr(left.credits)} AI Ark credits left{mode === "demo" ? " on the demo account" : ""}.
+            </p>
+          )}
+          {lowBalance && (
+            <p className="flex gap-2 text-[var(--warning)]">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" /> {lowBalance}
             </p>
           )}
         </div>
@@ -658,7 +719,7 @@ function CountView({ count }: { count: CompanyCountResult }) {
 
 export function PullsCard({ tag, runs, onCancel }: { tag: string; runs: CompanyRun[]; onCancel: (run: CompanyRun) => void }) {
   return (
-    <Card title="Pulls" sub={`${tag}'s 10 newest company pulls`}>
+    <Card title="Pulls" sub={`${tag}'s 10 newest company pulls. A pull in parts has a row for each part.`}>
       {runs.length === 0 ? (
         <p className="text-[13px] text-muted-foreground">No company pulls for {tag} yet.</p>
       ) : (
@@ -676,11 +737,15 @@ function RunRow({ run, onCancel }: { run: CompanyRun; onCancel: () => void }) {
   const st = RUN_STATUS[run.status] ?? { label: run.status, cls: "bg-muted text-muted-foreground" };
   const pct = run.size_requested ? Math.min(100, Math.round((run.pulled / run.size_requested) * 100)) : 0;
   const when = new Date(run.started_at ?? run.created_at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  // One part of a bigger pull: the whole pull's progress so far.
+  const series = run.series ?? null;
   const parts = [
     `${fmt(run.pulled)} of ${fmt(run.size_requested)} pulled`,
+    series ? `${fmt(series.before + run.pulled)} of ${fmt(series.total)} pulled across the parts so far` : "",
     run.from_registry ? `${fmt(run.from_registry)} copied free` : "",
     run.bought_before ? `${fmt(run.bought_before)} bought before and paid again` : "",
     `${cr(run.credits_used)} credits`,
+    series ? `${cr(Number(series.spent ?? 0) + run.credits_used)} credits across the parts` : "",
     run.match_count != null ? `${fmt(run.match_count)} matched at the count` : "",
   ].filter(Boolean);
   return (
@@ -692,6 +757,7 @@ function RunRow({ run, onCancel }: { run: CompanyRun; onCancel: () => void }) {
         </span>
         <span className="text-[13px] font-medium">
           {fmt(run.size_requested)} companies
+          {series && ` · Part ${fmt(series.part)} of about ${fmt(partsAbout(series, run.size_requested))}`}
           {run.source === "linkedin" && <span className="ml-1 rounded-full bg-primary/12 px-1.5 text-[12px] text-primary">LinkedIn</span>}
           {run.mode === "demo" && <span className="ml-1 rounded-full bg-muted px-1.5 text-[12px] text-muted-foreground">demo</span>}
         </span>

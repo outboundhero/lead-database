@@ -29,7 +29,11 @@
 //      size, no company bought twice (within a client, and copied free to
 //      another), a crash and a lost claim, cancel, AI Ark's errors, lost pages,
 //      the spending brake, the 10,000 cap, the shared list budget, demo
-//      companies kept out of live pulls
+//      companies kept out of live pulls; B14 a pull of every match in parts:
+//      the route, the parts to the total, what each next part carries, what
+//      ends a chain (each with its reason), a next part that can't be made,
+//      cancel (the whole chain, and just before a part's finish), lists past a
+//      day and none left today, the 10,000 cap at a part boundary
 //   C. template rows end to end: the office, exclusions, a held inbox, the
 //      website, the general email through its inbox rows, shared memory,
 //      missing keys and Reoon credits, errors, a model swap, and the real worker
@@ -52,7 +56,7 @@ import {
   buildCompanyRequests, companyFiltersFor, companyMatch, companyPlaceKeys, companySpendCeiling, hasWords, matchesCompanyFilters,
   officesOf, placeKeyOf, resolveOffice,
 } from "./lib/aiark/company-filters.mjs";
-import { advanceOneCompanyRun, createCompanyRun, ensureTemplateTable, pageSizeAt } from "./lib/aiark/company-runs.mjs";
+import { advanceOneCompanyRun, COMPANY_SERIES_MAX, createCompanyRun, ensureTemplateTable, pageSizeAt, seriesStart } from "./lib/aiark/company-runs.mjs";
 import { createRun, listsMadeToday } from "./lib/aiark/runs.mjs";
 import { pullsToAdd } from "./lib/aiark/add.mjs";
 import { ACTIONS } from "./lib/enrich/actions.mjs";
@@ -232,14 +236,18 @@ async function call(handler, { body, query, headers } = {}) {
   return { status: res.status, body: res.body };
 }
 
-/** A worker heartbeat as workerState() returns it. */
-const heartbeat = ({ online = true, companyRuns = true } = {}) => ({
+/** A worker heartbeat as workerState() returns it. parts: it pulls in parts (company_parts). */
+const heartbeat = ({ online = true, companyRuns = true, parts = true } = {}) => ({
   id: "companies-test",
   last_seen: new Date().toISOString(),
   started_at: new Date().toISOString(),
   seconds_ago: online ? 2 : 600,
   online,
-  info: { capabilities: companyRuns ? ["company_runs", "pipeline_v2"] : [], keys: { OPENAI_API_KEY: false, ENRICH_REOON_API_KEY: false }, reoon: null },
+  info: {
+    capabilities: companyRuns ? ["company_runs", "pipeline_v2", ...(parts ? ["company_parts"] : [])] : [],
+    keys: { OPENAI_API_KEY: false, ENRICH_REOON_API_KEY: false },
+    reoon: null,
+  },
 });
 
 // ── The database ────────────────────────────────────────────────────────────
@@ -278,8 +286,8 @@ async function addClient(t, { type = null, places, exclude = [], terms = [], cle
   await seedFixtureVariant(pool, t); // the made-up Clay originals, as the client's own variant
 }
 
-/** A pull as the route makes one, inside one transaction (requests from the client's own rules unless given). */
-async function newRun(t, { mode = "demo", size, requests = null } = {}) {
+/** A pull as the route makes one, inside one transaction (requests from the client's own rules unless given; progress: part 1's chain). */
+async function newRun(t, { mode = "demo", size, requests = null, progress = null } = {}) {
   const client = await one(`SELECT client_type FROM client_tags WHERE tag = $1`, [t]);
   const targeting = await one(`SELECT * FROM client_targeting WHERE client_tag = $1`, [t]);
   const saved = await one(`SELECT employee_bands, industries, exclude_industries FROM client_people_filters WHERE client_tag = $1`, [t]);
@@ -288,7 +296,7 @@ async function newRun(t, { mode = "demo", size, requests = null } = {}) {
   const c = await pool.connect();
   try {
     await c.query("BEGIN");
-    const run = await createCompanyRun(c, { tag: t, mode, size, filters: { company: f.value, report: built.report }, requests: requests ?? built.requests, matchCount: 1 });
+    const run = await createCompanyRun(c, { tag: t, mode, size, filters: { company: f.value, report: built.report }, requests: requests ?? built.requests, matchCount: 1, progress });
     await c.query("COMMIT");
     return run;
   } catch (e) {
@@ -318,6 +326,23 @@ const settle = () =>
       WHERE starts_with(client_tag, $1) AND status IN ('queued', 'running')`,
     [PREFIX]
   );
+/** Part 1 of a pull of `total` companies in parts of `partSize`, as the route starts one (seriesStart). */
+async function newSeries(t, total, partSize, opts = {}) {
+  const s = seriesStart(total, partSize);
+  return newRun(t, { ...opts, size: s.size, progress: s.progress });
+}
+/** The parts of a pull in parts, in order (the worker queued all but the first). */
+const seriesParts = (id) =>
+  all(`SELECT * FROM aiark_company_runs WHERE progress #>> '{series,id}' = $1 ORDER BY (progress #>> '{series,part}')::int`, [id]);
+/** Works a pull in parts until none of its parts is queued or running. */
+async function driveSeries(id, clientFor, extra = {}, limit = 600) {
+  for (let i = 0; i < limit; i++) {
+    const open = (await seriesParts(id)).find((r) => !TERMINAL.has(r.status));
+    if (!open) return seriesParts(id);
+    if (!(await step(clientFor, extra))) await due(open.id);
+  }
+  throw new Error(`pull in parts ${id} did not finish`);
+}
 const rowsIn = async (tableId) => (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE table_id = $1`, [tableId])).n;
 const repeatedKeys = async (tableId) =>
   (await one(`SELECT count(*)::int AS n FROM (SELECT row_key FROM enrich_rows WHERE table_id = $1 GROUP BY 1 HAVING count(*) > 1) d`, [tableId])).n;
@@ -629,7 +654,15 @@ async function partB(routes) {
   check("the count: the matches, per search, the credits, 5 example companies", counted.status === 200 && c.total > 0 && c.perSearch.length === 1 && c.total === c.perSearch[0] && c.sample.length === Math.min(5, c.total) && c.credits === Math.round(Math.min(5, c.total) * 10) / 100, JSON.stringify(c).slice(0, 300));
   const pullBody = (over = {}) => ({ tag: A, mode: "demo", size: 40, matchCount: c.total, rulesVersion: v.rulesVersion, filtersVersion: v.filtersVersion, ...over });
   check("no count, no pull (409)", (await call(runs.POST, { body: pullBody({ matchCount: undefined }) })).status === 409);
-  check("a size over the largest pull in the settings: 400", (await call(runs.POST, { body: pullBody({ size: 1001 }) })).status === 400);
+  check("a size over 100,000, the most one pull may ask for (in parts): 400", (await call(runs.POST, { body: pullBody({ size: COMPANY_SERIES_MAX + 1 }) })).status === 400);
+  // Over the largest pull a pull runs in parts (B14), which an older worker would end after part 1.
+  const largestNow = settingsFrom(await all(`SELECT key, value FROM enrich_settings`)).company_pipeline.max_pull_size;
+  T.worker = heartbeat({ parts: false });
+  const noParts = await call(runs.POST, { body: pullBody({ size: largestNow + 1 }) });
+  T.worker = heartbeat();
+  check("a size over the largest pull with a worker that can't pull in parts: 409, and nothing is started",
+    noParts.status === 409 && /can't pull in parts yet/.test(noParts.body?.error ?? "") && (await one(`SELECT count(*)::int AS n FROM aiark_company_runs WHERE client_tag = $1`, [A])).n === 0,
+    JSON.stringify(noParts.body));
   T.worker = heartbeat({ online: false });
   check("worker offline: 409", (await call(runs.POST, { body: pullBody() })).status === 409);
   T.worker = heartbeat({ companyRuns: false });
@@ -901,11 +934,312 @@ async function partB(routes) {
       JSON.stringify({ floor, st, calls: tx.state.companyCalls, why: x.stop_reason }));
     await settle();
   }
+
+  await partsB14(routes);
+}
+
+// ── B14: a pull of every match, in parts ────────────────────────────────────
+
+const P = tag("P"); // a pull in parts through the route, to its total
+const P2 = tag("P2"); // P's places: parts the free copy fills
+const P3 = tag("P3"); // what ends a chain when a part finishes
+const P4 = tag("P4"); // fewer matches than the pull asks for
+const P5 = tag("P5"); // the matches end exactly at a part's end
+const P6 = tag("P6"); // cancel, and a cancel just before a part's finish
+const P7 = tag("P7"); // lists past 24 hours, and none left today
+const P8 = tag("P8"); // the 10,000 cap (lowered) at a part boundary
+
+async function partsB14(routes) {
+  const { setup, count, runs, cancel } = routes;
+  await addClient(P, { places: [IL("Moline"), IL("Quincy")] });
+  await addClient(P2, { places: [IL("Moline"), IL("Quincy")] });
+  await addClient(P3, { places: [IL("Galesburg"), IL("Kankakee")] });
+  await addClient(P4, { places: [IL("Ottawa")] });
+  await addClient(P5, { places: [IL("Macomb")] });
+  await addClient(P6, { places: [IL("Danville"), IL("Belleville")] });
+  await addClient(P7, { places: [IL("Carbondale"), IL("Urbana")] });
+  await addClient(P8, { places: [IL("Dekalb"), IL("Pekin")] });
+  resetClientChecks();
+  await setPipeline(true);
+  T.worker = heartbeat();
+  const stored = settingsFrom(await all(`SELECT key, value FROM enrich_settings`)).company_pipeline;
+  const floor = stored.min_balance;
+  const largest = (n) => pool.query(`UPDATE enrich_settings SET value = value || jsonb_build_object('max_pull_size', $1::int) WHERE key = 'company_pipeline'`, [n]);
+  const show = (rs) => rs.map((r) => `${r.status}:${r.size_requested}:${r.pulled}:${r.stop_reason ?? ""}`).join(" | ");
+
+  section("B14. Every match, in parts");
+  await largest(40);
+  const sv = await call(setup.GET, { query: { tag: P } });
+  const versionsP = { rulesVersion: sv.body?.targeting?.version ?? null, filtersVersion: sv.body?.filters?.version ?? null };
+  check("the setup answers the part size, the most one pull may ask for, the lowest balance, and a worker that pulls in parts",
+    sv.status === 200 && sv.body.pipeline.maxPullSize === 40 && sv.body.pipeline.seriesMax === COMPANY_SERIES_MAX && sv.body.pipeline.minBalance === floor && sv.body.worker?.companyParts === true,
+    JSON.stringify({ maxPullSize: sv.body?.pipeline?.maxPullSize, seriesMax: sv.body?.pipeline?.seriesMax, minBalance: sv.body?.pipeline?.minBalance, worker: sv.body?.worker }));
+  const txP = createDemoTransport({ companiesPerPlace: 80 });
+  const cfP = demoClient(txP);
+  const seed = await newRun(P, { size: 10 }); // something held, so part 1 makes a real exclusion list
+  await drive(seed.id, cfP);
+  const countP = await call(count.POST, { body: { tag: P, mode: "demo", ...versionsP } });
+  const bodyP = { tag: P, mode: "demo", size: 100, matchCount: countP.body?.total, ...versionsP };
+  T.worker = heartbeat({ parts: false });
+  const old = await call(runs.POST, { body: bodyP });
+  T.worker = heartbeat();
+  check("over the largest pull, with a worker that can't pull in parts: 409, nothing started",
+    old.status === 409 && /can't pull in parts yet/.test(old.body?.error ?? "") && /at most 40 companies/.test(old.body?.error ?? "") &&
+      (await one(`SELECT count(*)::int AS n FROM aiark_company_runs WHERE client_tag = $1 AND status = 'queued'`, [P])).n === 0,
+    JSON.stringify(old.body));
+  const audits0 = T.audits.length;
+  const started = await call(runs.POST, { body: bodyP });
+  const p1 = started.body?.run;
+  const s1 = p1?.series ?? null;
+  const src1 = p1 ? await all(`SELECT kind, label, meta FROM enrich_sources WHERE meta->>'run_id' = $1 ORDER BY kind`, [p1.id]) : [];
+  check("a pull of 100 with the largest pull at 40: queued (201) as part 1 of 40, its chain in progress.series, its two sources saying part 1",
+    started.status === 201 && p1.size_requested === 40 && s1?.part === 1 && s1.total === 100 && s1.before === 0 && s1.spent === 0 && s1.part_size === 40 &&
+      src1.length === 2 && src1.every((x) => / · part 1/.test(x.label) && x.meta.series === s1.id && x.meta.part === 1),
+    JSON.stringify({ status: started.status, body: started.body, src1 }).slice(0, 500));
+  check("... and the audit log says it runs in parts", T.audits.slice(audits0).some((x) => x.action === "companies_run" && /queued in parts of 40/.test(x.details)));
+  await largest(7); // the part size is fixed when the pull starts: this changes nothing of it
+  const logs = [];
+  await drive(p1.id, cfP, { log: (m) => logs.push(m) });
+  const [b1, b2] = await seriesParts(s1.id);
+  const q = b2?.progress ?? {};
+  check("part 1's finish queues part 2: 40 more, from where part 1 stopped (the search, its offset, part 1's live lists), with no list log and no copy cursor",
+    b1.status === "done" && b1.stop_reason === null && b2?.status === "queued" && b2.size_requested === 40 && b2.table_id === p1.table_id &&
+      q.series?.part === 2 && q.series.before === 40 && q.series.total === 100 && q.series.part_size === 40 && q.series.spent === Number(b1.credits_used) &&
+      q.search === (b1.progress.search ?? 0) && q.offset === 40 && q.offset === b1.progress.offset && q.lists?.length === 1 &&
+      JSON.stringify(q.lists) === JSON.stringify(b1.progress.lists) && q.lists_at === b1.progress.lists_at && q.excluded === 10 &&
+      !("lists_log" in q) && !("copy_after" in q) && !("copy_done" in q) && !("last_page" in q) && !("bought" in q) &&
+      JSON.stringify(b2.requests) === JSON.stringify(b1.requests) && JSON.stringify(b2.filters) === JSON.stringify(b1.filters) && b2.match_count === b1.match_count,
+    JSON.stringify({ q, b1: { status: b1.status, why: b1.stop_reason, offset: b1.progress.offset, lists: b1.progress.lists } }).slice(0, 600));
+  const src2 = b2 ? await all(`SELECT label FROM enrich_sources WHERE meta->>'run_id' = $1`, [b2.id]) : [];
+  check("... with its own two sources, saying part 2, and the worker's log says it was queued",
+    src2.length === 2 && src2.every((x) => / · part 2/.test(x.label)) && logs.some((m) => m.includes("part 2 queued")), logs.join(" | "));
+  const chainP = await driveSeries(s1.id, cfP);
+  const registered = await one(`SELECT count(*)::int AS n FROM aiark_companies WHERE run_id = ANY($1::uuid[])`, [chainP.map((r) => r.id)]);
+  check("parts of 40, 40 and 20 (the size fixed at the start), each done with no stop reason, before 0, 40 and 80, all in the client's one table",
+    chainP.length === 3 && chainP.map((r) => r.size_requested).join() === "40,40,20" && chainP.map((r) => r.pulled).join() === "40,40,20" &&
+      chainP.every((r) => r.status === "done" && r.stop_reason === null && r.table_id === p1.table_id) && chainP.map((r) => r.progress.series.before).join() === "0,40,80",
+    show(chainP));
+  check("... no company twice: the 10 held before and the 100, none paid for again, each registered to the part that bought it, and part 2 made no list",
+    (await rowsIn(p1.table_id)) === 110 && (await repeatedKeys(p1.table_id)) === 0 && chainP.every((r) => r.bought_before === 0 && r.from_registry === 0) &&
+      registered.n === 100 && !chainP[1].progress.lists_log,
+    JSON.stringify({ rows: await rowsIn(p1.table_id), registered: registered.n, before: chainP.map((r) => r.bought_before), log: chainP[1].progress.lists_log }));
+  const seedRow = await runOf(seed.id);
+  const paid = Math.round((Number(seedRow.credits_used) + chainP.reduce((t, r) => t + Number(r.credits_used), 0)) * 100) / 100;
+  check("... each part paid only for its own companies, and each next part carries what the parts before spent",
+    paid === txP.state.charged && chainP[2].progress.series.spent === Math.round((Number(chainP[0].credits_used) + Number(chainP[1].credits_used)) * 100) / 100,
+    `${paid} vs ${txP.state.charged}; ${JSON.stringify(chainP.map((r) => [r.credits_used, r.progress.series.spent]))}`);
+  const listedP = await call(runs.GET, { query: { tag: P } });
+  check("the pulls list shows each part with its place in the chain",
+    (listedP.body?.runs ?? []).filter((r) => r.series?.id === s1.id).map((r) => r.series.part).sort().join() === "1,2,3", JSON.stringify(listedP.body?.runs?.map((r) => r.series)));
+  await largest(stored.max_pull_size);
+
+  {
+    // P's places: the registry holds what P bought, so P2's parts fill from the free copy.
+    const tx = createDemoTransport({ companiesPerPlace: 80 });
+    const first = await newSeries(P2, 60, 40);
+    const chain = await driveSeries(first.progress.series.id, demoClient(tx));
+    check("a part the free copy fills hands on too, and the next part copies the rest free: nothing bought that the registry held",
+      chain.length === 2 && chain.map((r) => r.pulled).join() === "40,20" && chain.every((r) => r.status === "done" && r.stop_reason === null && r.from_registry === r.pulled && Number(r.credits_used) === 0) &&
+        tx.state.companyCalls === 0 && (await rowsIn(first.table_id)) === 60 && (await repeatedKeys(first.table_id)) === 0,
+      `${show(chain)} calls ${tx.state.companyCalls}`);
+  }
+
+  {
+    const fresh = (opts = {}) => createDemoTransport({ companiesPerPlace: 150, ...opts });
+    const endsAlone = async (prepare) => {
+      const first = await newSeries(P3, 100, 40);
+      const tx = fresh();
+      await prepare?.(first);
+      return driveSeries(first.progress.series.id, demoClient(tx));
+    };
+    const other = await newRun(P3, { size: 5 });
+    await pool.query(`UPDATE aiark_company_runs SET next_run_at = now() + interval '1 hour' WHERE id = $1`, [other.id]); // queued, not yet due
+    let chain = await endsAlone();
+    await pool.query(`UPDATE aiark_company_runs SET status = 'cancelled', finished_at = now() WHERE id = $1`, [other.id]);
+    check("another pull of the client going when a part finishes: no next part, and the part says why",
+      chain.length === 1 && chain[0].status === "done" && chain[0].pulled === 40 && chain[0].stop_reason === "The next part wasn't queued: this client already had another pull going.", show(chain));
+    await setPipeline(false);
+    chain = await endsAlone();
+    await setPipeline(true);
+    check("company pulls switched off: the part going finishes, and no next part starts",
+      chain.length === 1 && chain[0].status === "done" && chain[0].pulled === 40 && chain[0].stop_reason === "The next part wasn't queued: company pulls are switched off.", show(chain));
+    await pool.query(`UPDATE enrich_settings SET value = value || '{"enabled": true, "tags": []}'::jsonb WHERE key = 'company_pipeline'`);
+    chain = await endsAlone();
+    await setPipeline(true);
+    check("the client taken off the company pulls' client list: the same",
+      chain.length === 1 && chain[0].status === "done" && chain[0].stop_reason === `The next part wasn't queued: ${P3} is not on the company pulls' client list.`, show(chain));
+    // Enough before the part's one page (4 credits), under the minimum after it.
+    const low = createDemoTransport({ companiesPerPlace: 150, balance: floor + 3 });
+    let first = await newSeries(P3, 100, 40);
+    chain = await driveSeries(first.progress.series.id, demoClient(low));
+    check("AI Ark's balance under the pipeline's minimum when a part finishes: no next part, and the part gives the balance",
+      floor > 3 && chain.length === 1 && chain[0].status === "done" && chain[0].pulled === 40 &&
+        chain[0].stop_reason === `The next part wasn't queued: AI Ark's balance (${(floor - 1).toLocaleString("en-US")} credits) is under the pipeline's minimum of ${floor.toLocaleString("en-US")}.`,
+      `${show(chain)} (minimum ${floor})`);
+    chain = await endsAlone((f) => pool.query(`UPDATE aiark_company_runs SET credits_used = 1000 WHERE id = $1`, [f.id]));
+    check("a part the spending brake stopped ends the chain", chain.length === 1 && chain[0].status === "stopped" && /spending brake/.test(chain[0].stop_reason ?? ""), show(chain));
+    // A balance the finish can't read (AI Ark answers no total) stops nothing, though a read would have.
+    const under = createDemoTransport({ companiesPerPlace: 150, balance: Math.max(10, floor - 100) });
+    const unread = Object.assign((req) => (req.url.endsWith("/v1/payments/credits") ? { status: 200, headers: new Headers(), text: "{}" } : under(req)), { state: under.state });
+    first = await newSeries(P3, 100, 40);
+    await drive(first.id, demoClient(unread));
+    chain = await seriesParts(first.progress.series.id);
+    check("a balance the finish could not read stops nothing: the next part is queued (it reads the balance before each page it buys)",
+      floor > 10 && chain.length === 2 && chain[0].status === "done" && chain[0].stop_reason === null && chain[0].credits_after === null && chain[1].status === "queued", show(chain));
+    await settle();
+    // The next part can't be made: everything in its savepoint goes, the finish stays.
+    let broke = 0;
+    const breaking = {
+      query: (sql, params) => pool.query(sql, params),
+      connect: async () => {
+        const c = await pool.connect();
+        return {
+          query: async (sql, params) => {
+            if (!broke && sql.includes("INSERT INTO aiark_company_runs")) {
+              broke++;
+              throw new Error("the next part could not be written");
+            }
+            return c.query(sql, params);
+          },
+          release: (e) => c.release(e),
+        };
+      },
+    };
+    first = await newSeries(P3, 100, 40);
+    const cfB = demoClient(fresh());
+    const blogs = [];
+    for (let i = 0; i < 20 && !TERMINAL.has((await runOf(first.id)).status); i++) {
+      await due(first.id);
+      await step(cfB, { pool: breaking, log: (m) => blogs.push(m) });
+    }
+    const b = await runOf(first.id);
+    const parts = await seriesParts(first.progress.series.id);
+    const orphans = await one(`SELECT count(*)::int AS n FROM enrich_sources WHERE meta->>'series' = $1 AND meta->>'part' = '2'`, [first.progress.series.id]);
+    const src = await one(`SELECT received, created FROM enrich_sources WHERE id = $1`, [b.source_id]);
+    check("the next part can't be made: the finish is kept (done, let go, its source counted), nothing of the next part is left, and the stop reason says why",
+      broke === 1 && parts.length === 1 && b.status === "done" && b.finished_at !== null && b.claim_token === null && src?.received === 40 && src.created === 40 && orphans.n === 0 &&
+        b.stop_reason === "The next part could not be queued: the next part could not be written" && blogs.some((m) => m.includes("could not be queued")),
+      `${broke} ${parts.length} ${b.status} ${b.claim_token} ${JSON.stringify(src)} ${orphans.n} ${b.stop_reason} | ${blogs.join(" | ")}`);
+  }
+
+  {
+    const tx = createDemoTransport({ companiesPerPlace: 80 });
+    const first = await newSeries(P4, 1000, 30);
+    const chain = await driveSeries(first.progress.series.id, demoClient(tx));
+    check("fewer matches (80) than the pull asks for: parts of 30 until one comes back short, which ends the chain with \"No more matches\"",
+      chain.length === 3 && chain.map((r) => r.pulled).join() === "30,30,20" && chain.slice(0, 2).every((r) => r.status === "done" && r.stop_reason === null) &&
+        chain[2].status === "done" && chain[2].stop_reason === "No more matches",
+      show(chain));
+  }
+  {
+    const tx = createDemoTransport({ companiesPerPlace: 80 });
+    const first = await newSeries(P5, 1000, 40);
+    const chain = await driveSeries(first.progress.series.id, demoClient(tx));
+    check("the matches running out exactly at a part's end: no empty next part, and that part says there are no more matches",
+      chain.length === 2 && chain.map((r) => r.pulled).join() === "40,40" && chain[0].stop_reason === null && chain[1].status === "done" && chain[1].stop_reason === "No more matches",
+      show(chain));
+  }
+
+  {
+    const tx = createDemoTransport({ companiesPerPlace: 150 });
+    const cf = demoClient(tx);
+    let first = await newSeries(P6, 100, 40);
+    await drive(first.id, cf);
+    let [, queued] = await seriesParts(first.progress.series.id);
+    let res = await call(cancel.POST, { body: { id: first.id } });
+    let parts = await seriesParts(first.progress.series.id);
+    check("a cancel with the id of the part that just finished cancels the part it queued, and nothing more starts",
+      queued?.status === "queued" && res.status === 200 && JSON.stringify(res.body?.ids) === JSON.stringify([queued.id]) && parts.length === 2 &&
+        parts[0].status === "done" && parts[1].status === "cancelled" && parts[1].finished_at !== null && (await step(cf)) === null,
+      `${JSON.stringify(res.body)} ${show(parts)}`);
+    first = await newSeries(P6, 100, 40);
+    await drive(first.id, cf);
+    [, queued] = await seriesParts(first.progress.series.id);
+    res = await call(cancel.POST, { body: { id: queued?.id } });
+    parts = await seriesParts(first.progress.series.id);
+    check("... and so does a cancel with the queued part's own id",
+      res.status === 200 && JSON.stringify(res.body?.ids) === JSON.stringify([queued?.id]) && parts.length === 2 && parts[1].status === "cancelled" && (await step(cf)) === null,
+      `${JSON.stringify(res.body)} ${show(parts)}`);
+    check("... and a chain with nothing going can't be cancelled (409)", (await call(cancel.POST, { body: { id: first.id } })).status === 409);
+    // A cancel that lands after the part's last page is written, before its finish.
+    first = await newSeries(P6, 100, 40);
+    await step(cf); // the free copy
+    await step(cf); // the lists
+    let sneaked = null;
+    const racing = {
+      query: async (sql, params) => {
+        const out = await pool.query(sql, params);
+        if (!sneaked && sql.includes("WITH st AS") && params?.[6] === true) sneaked = await call(cancel.POST, { body: { id: first.id } });
+        return out;
+      },
+      connect: () => pool.connect(),
+    };
+    await due(first.id);
+    await step(cf, { pool: racing });
+    const raced = await runOf(first.id);
+    parts = await seriesParts(first.progress.series.id);
+    check("a cancel between a part's last page and its finish: the part stays cancelled with its companies, and no next part is queued",
+      sneaked?.status === 200 && raced.status === "cancelled" && raced.pulled === 40 && raced.claim_token === null && parts.length === 1 && (await step(cf)) === null,
+      `${JSON.stringify(sneaked?.body)} ${raced.status} ${raced.pulled} ${raced.claim_token} ${show(parts)}`);
+  }
+
+  {
+    const tx = createDemoTransport({ companiesPerPlace: 80 });
+    const cf = demoClient(tx);
+    await drive((await newRun(P7, { size: 10 })).id, cf); // something held, so part 1 makes a real list
+    const first = await newSeries(P7, 140, 40);
+    await step(cf); // the free copy
+    await step(cf); // the lists
+    await pool.query(`UPDATE aiark_company_runs SET progress = jsonb_set(progress, '{lists_at}', to_jsonb($2::text)) WHERE id = $1`, [
+      first.id, new Date(Date.now() - 25 * 3600_000).toISOString(),
+    ]);
+    await drive(first.id, cf);
+    const [a, b] = await seriesParts(first.progress.series.id);
+    const p = b?.progress ?? {};
+    check("lists AI Ark has dropped (past 24 hours) are not handed on: the next part starts its search from the top",
+      a.status === "done" && a.progress.offset === 40 && b?.status === "queued" && p.offset === 0 && p.search === 0 && !("lists" in p) && !("lists_at" in p) && !("excluded" in p),
+      JSON.stringify(p));
+    const made = tx.state.listsMade;
+    await drive(b.id, cf);
+    const b2 = await runOf(b.id);
+    check("... and makes its own lists, which leave out what the parts before bought, so it buys none of it again",
+      b2.status === "done" && b2.pulled === 40 && b2.bought_before === 0 && tx.state.listsMade === made + 1 && Number(b2.progress.excluded) === 50 && (await repeatedKeys(b2.table_id)) === 0,
+      JSON.stringify({ st: b2.status, pulled: b2.pulled, before: b2.bought_before, made: tx.state.listsMade - made, excluded: b2.progress.excluded }));
+    // Part 3 must search from the top (its lists gone) with no exclusion lists left today.
+    const [, , c] = await seriesParts(first.progress.series.id);
+    await pool.query(
+      `UPDATE aiark_company_runs
+          SET progress = (progress - 'lists' - 'lists_at' - 'excluded' - 'lists_note' - 'lists_short')
+                         || jsonb_build_object('offset', 0, 'lists_log', (SELECT jsonb_agg(now()) FROM generate_series(1, 45)))
+        WHERE id = $1`,
+      [c?.id]
+    );
+    const calls = tx.state.companyCalls;
+    await drive(c.id, cf);
+    const c2 = await runOf(c.id);
+    const after = await seriesParts(first.progress.series.id);
+    check("a part that must search from the top with no exclusion lists left today stops rather than pay again for what was bought, and ends the chain",
+      c2.status === "stopped" && /^Not enough exclusion lists were left today/.test(c2.stop_reason ?? "") && c2.pulled === 0 && Number(c2.credits_used) === 0 &&
+        tx.state.companyCalls === calls && after.length === 3,
+      `${c2.status} ${c2.stop_reason} ${c2.pulled} ${tx.state.companyCalls - calls} ${after.length}`);
+    await pool.query(`UPDATE aiark_company_runs SET progress = progress - 'lists_log' WHERE id = $1`, [c.id]);
+  }
+
+  {
+    const tx = createDemoTransport({ companiesPerPlace: 80, faults: { searchCap: 60 } });
+    const first = await newSeries(P8, 140, 40);
+    const chain = await driveSeries(first.progress.series.id, demoClient(tx), { searchCap: 60 });
+    check("AI Ark's 10,000-record cap (lowered to 60) reached within and at the edge of parts: new lists, the search started over, nothing bought twice",
+      chain.length === 4 && chain.every((r) => r.status === "done" && r.bought_before === 0) && chain.reduce((t, r) => t + r.pulled, 0) === 140 &&
+        (await repeatedKeys(first.table_id)) === 0 && Number(chain.at(-1).progress.restarts?.["0"]) === 2,
+      `${show(chain)} restarts ${JSON.stringify(chain.map((r) => r.progress.restarts))}`);
+  }
+  await settle();
 }
 
 /** Company pulls on or off, with every test client on their client list (company_pipeline.tags). */
 async function setPipeline(enabled) {
-  const tags = ["A", "B", "C", "D", "E", "E2", "F", "K", "G", "H", "W", "I", "J"].map(tag);
+  const tags = ["A", "B", "C", "D", "E", "E2", "F", "K", "P", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "G", "H", "W", "I", "J"].map(tag);
   await pool.query(
     `UPDATE enrich_settings SET value = value || jsonb_build_object('enabled', $1::boolean, 'tags', $2::jsonb) WHERE key = 'company_pipeline'`,
     [enabled, JSON.stringify(tags)]
@@ -1198,8 +1532,9 @@ async function realWorker() {
   check("a row with paid steps waits for the keys, and the tab says so", st[inside] === "waiting" && inS?.outcome === "Waiting for a key" && inS.listed === false, JSON.stringify({ st: st[inside], outcome: inS?.outcome }));
   check("a row outside the area finishes free, summarised and not listed", st[outside] === "done" && outS?.outcome === "Outside the client's area" && outS.listed === false);
   const beat = await one(`SELECT info FROM enrich_worker_state WHERE id = $1`, [WORKER_ID]);
-  check("its heartbeat offers company pulls and the pipeline's originals, and says which keys are missing",
-    beat?.info?.capabilities?.includes("company_runs") && beat.info.capabilities.includes("pipeline_v2") && beat.info.keys?.ENRICH_REOON_API_KEY === false && "reoon" in beat.info &&
+  check("its heartbeat offers company pulls, pulls in parts and the pipeline's originals, and says which keys are missing",
+    beat?.info?.capabilities?.includes("company_runs") && beat.info.capabilities.includes("company_parts") && beat.info.capabilities.includes("pipeline_v2") &&
+      beat.info.keys?.ENRICH_REOON_API_KEY === false && "reoon" in beat.info &&
       beat.info.aiark?.company_slices === 0 && beat.info.optional_keys?.FINDYMAIL_API_KEY === false && typeof beat.info.originals?.default?.total === "number" && typeof beat.info.spend_today?.reoon_checks === "number",
     JSON.stringify(beat?.info ?? null).slice(0, 400));
 }

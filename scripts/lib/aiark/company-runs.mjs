@@ -55,6 +55,28 @@
 //     table as it is, while an AI Ark pull that takes a company a LinkedIn
 //     pull wrote (its copy matches it, or AI Ark returns it) clears those two
 //     inputs and queues the row again, so any office in the area counts.
+//
+// Every match, in parts: one pull holds at most 10,000 companies (the
+// size_requested CHECK, COMPANY_PART_MAX), and the settings' largest pull
+// (company_pipeline.max_pull_size) is the size of one part. A pull of more, up
+// to COMPANY_SERIES_MAX, starts as part 1 of a chain of ordinary pulls tied by
+// progress.series = { id, part, total, before, spent, part_size }: the part
+// size is fixed when the pull starts, before and spent are what the earlier
+// parts pulled and spent. When a part has pulled its whole size and the chain
+// wants more, the finish that ends it queues the next part in the same
+// transaction (finishAndQueue), under the client's pull lock, taken first (the
+// start route and the cancel take it too, so a cancel lands wholly before or
+// after a hand-off and is never missed). The next part has the same table,
+// filters and searches, starts from the search and offset the part reached,
+// and keeps its exclusion lists while AI Ark still has them (without them the
+// search starts again from the top). It does its own free registry copy again:
+// copy_after is the last company looked at, not the last one copied. A cancel
+// (of any part: the whole chain), a stop, an error, no search left, company
+// pulls switched off or the client off their list (for a LinkedIn pull, the
+// LinkedIn switch too), AI Ark's balance under the minimum, or another pull of
+// the client ends the chain, with the reason on the finished part. A part that
+// would search from the top while today's lists can't leave out what is held
+// stops rather than pay again for companies already bought.
 
 import { randomUUID } from "node:crypto";
 import { AiArkError, clip, COMPANY_PRICE, LIST_MAX, LISTS_PER_DAY, LISTS_PER_REQUEST, PAGE_MAX, SEARCH_CAP } from "./client.mjs";
@@ -64,11 +86,19 @@ import { aiArkFor, LEASE_MIN, LIST_BUDGET, LIST_LIFE_MS, LIST_REFRESH_MS, listsM
 import { geoFor } from "../enrich/client-checks.mjs";
 import { COMPANY_SEARCH_KEYS, companyInputs, SOURCE_BOUGHT, SOURCE_COPIED } from "../enrich/company-template.mjs";
 import { COMPANY_INPUT_KEYS_V2 } from "../enrich/company-template-v2.mjs";
-import { readSettings } from "../enrich/settings.mjs";
+import { readSettings, settingsFrom } from "../enrich/settings.mjs";
 import { ensurePipelineTables } from "../enrich/templates.mjs";
 
 /** Where a company pull's companies come from: AI Ark's Company Search for the client's rules, or its LinkedIn settings. */
 export const COMPANY_SOURCES = Object.freeze(["ai_ark", "linkedin"]);
+/** The most companies one pull (one part) holds: aiark_company_runs.size_requested takes 1 to 10,000 (migration 124). */
+export const COMPANY_PART_MAX = 10_000;
+/**
+ * The most companies one pull may ask for, in parts. AI Ark's exclusion lists
+ * leave out at most 100,000 companies a search (10 lists of 10,000), so past
+ * that a pull could pay again for companies it bought itself.
+ */
+export const COMPANY_SERIES_MAX = 100_000;
 const MAX_ATTEMPTS = 6;
 const BACKOFF_MAX_MS = 15 * 60_000;
 const COPY_BATCH = 1_000; // registry companies looked at per slice
@@ -127,20 +157,23 @@ export async function ensureTemplateTable(db, tag, { settings = null } = {}) {
  * route) must hold the keywords' whole union, which every row's exclusion
  * check reads after the pull.
  *
+ * `progress` is the pull's starting cursor: part 1 of a pull in parts carries
+ * its chain there (seriesStart's progress), and its sources say "part 1".
+ *
  * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db  a client inside the caller's transaction
  * @param {{ tag: string, mode: "live" | "demo", size: number, filters: object, requests: object[],
- *           matchCount?: number | null, createdBy?: string | null, source?: "ai_ark" | "linkedin", targeting?: object | null }} opts
+ *           matchCount?: number | null, createdBy?: string | null, source?: "ai_ark" | "linkedin", targeting?: object | null,
+ *           progress?: object | null }} opts
  *   filters: what the tab showed (versions, report, notes; for LinkedIn, filters.linkedin); requests: the search bodies
  * @returns {Promise<{ id: string, table_id: string, status: string } & Record<string, unknown>>} the aiark_company_runs row
  */
-export async function createCompanyRun(db, { tag, mode, size, filters, requests, matchCount = null, createdBy = null, source = "ai_ark", targeting = null }) {
+export async function createCompanyRun(db, { tag, mode, size, filters, requests, matchCount = null, createdBy = null, source = "ai_ark", targeting = null, progress = null }) {
   if (!COMPANY_SOURCES.includes(source)) throw new Error(`A company pull's source is ai_ark or linkedin, not "${source}"`);
   const linkedin = source === "linkedin";
   if (linkedin && !targeting) throw new Error("A LinkedIn pull needs the rules its search was built from (linkedinTargeting)");
   if (linkedin && !Array.isArray(filters?.linkedin?.keywords?.union)) {
     throw new Error("A LinkedIn pull needs its settings in filters.linkedin (linkedinRunFilters), with the excluded keywords checked after the pull");
   }
-  const id = randomUUID();
   const table = await ensureTemplateTable(db, tag);
   let rules = targeting;
   if (!linkedin) {
@@ -150,22 +183,78 @@ export async function createCompanyRun(db, { tag, mode, size, filters, requests,
   const { geo } = await geoFor(db);
   const copy = companyMatch({ targeting: rules ?? null, request: requests?.[0], geo });
   if (linkedin) copy.hq = true;
+  return insertPull(db, {
+    tag, mode, size, tableId: table.id, filters: { ...(filters ?? {}), copy }, requests, matchCount, createdBy, source, progress,
+  });
+}
+
+/**
+ * A pull's two sources (what it buys, and what it copies free from the
+ * registry) and its queued aiark_company_runs row, in an existing table. A part
+ * of a pull in parts says which part in its sources' labels and meta.
+ */
+async function insertPull(db, { tag, mode, size, tableId, filters, requests, matchCount, createdBy, source, progress }) {
+  const id = randomUUID();
+  const linkedin = source === "linkedin";
+  const series = seriesOf(progress);
+  const part = series ? ` · part ${series.part}` : "";
+  const chain = series ? { series: series.id, part: series.part } : {};
   const demo = mode === "demo" ? " (made-up companies)" : "";
   const { rows: [bought] } = await db.query(
     `INSERT INTO enrich_sources (table_id, kind, label, meta, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-    [table.id, linkedin ? "linkedin" : "ai_ark", `${linkedin ? LINKEDIN_LABELS.companyPull : "AI Ark company pull"}${demo}`, JSON.stringify({ run_id: id, mode, size }), createdBy]
+    [tableId, linkedin ? "linkedin" : "ai_ark", `${linkedin ? LINKEDIN_LABELS.companyPull : "AI Ark company pull"}${part}${demo}`, JSON.stringify({ run_id: id, mode, size, ...chain }), createdBy]
   );
   const { rows: [copied] } = await db.query(
     `INSERT INTO enrich_sources (table_id, kind, label, meta, created_by) VALUES ($1, 'registry', $2, $3, $4) RETURNING id`,
-    [table.id, "Copied from earlier pulls (no charge)", JSON.stringify({ run_id: id, mode }), createdBy]
+    [tableId, `Copied from earlier pulls (no charge)${part}`, JSON.stringify({ run_id: id, mode, ...chain }), createdBy]
   );
   const { rows: [run] } = await db.query(
     `INSERT INTO aiark_company_runs (id, client_tag, mode, size_requested, table_id, source_id, registry_source_id, filters, requests,
-                                     match_count, created_by, source)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
-    [id, tag, mode, size, table.id, bought.id, copied.id, JSON.stringify({ ...(filters ?? {}), copy }), JSON.stringify(requests), matchCount, createdBy, source]
+                                     match_count, created_by, source, progress)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
+    [id, tag, mode, size, tableId, bought.id, copied.id, JSON.stringify(filters ?? {}), JSON.stringify(requests), matchCount, createdBy, source, JSON.stringify(progress ?? {})]
   );
   return run;
+}
+
+// ── Pulls in parts ──────────────────────────────────────────────────────────
+
+/**
+ * The size of one part of a pull: the settings' largest pull
+ * (company_pipeline.max_pull_size), at most COMPANY_PART_MAX.
+ *
+ * @param {number} maxPullSize
+ * @returns {number}
+ */
+export function companyPartSize(maxPullSize) {
+  const n = Math.floor(Number(maxPullSize));
+  return Number.isFinite(n) && n >= 1 ? Math.min(COMPANY_PART_MAX, n) : 1;
+}
+
+/**
+ * How a pull of `size` companies starts: in one part when `partSize` holds it,
+ * else as part 1 of a chain, with the progress that ties the parts together
+ * (createCompanyRun's `progress`). The part size is kept in the chain, so a
+ * change to the settings' largest pull never changes a pull already going.
+ *
+ * @param {number} size  companies asked for, 1 to COMPANY_SERIES_MAX
+ * @param {number} partSize  companyPartSize() of the settings' largest pull
+ * @returns {{ size: number, progress: { series: { id: string, part: number, total: number, before: number, spent: number, part_size: number } } | null }}
+ */
+export function seriesStart(size, partSize) {
+  if (size <= partSize) return { size, progress: null };
+  return { size: partSize, progress: { series: { id: randomUUID(), part: 1, total: size, before: 0, spent: 0, part_size: partSize } } };
+}
+
+/** The chain a pull is a part of (progress.series), or null for a pull in one part. */
+function seriesOf(progress) {
+  const s = progress?.series;
+  if (!s || typeof s !== "object") return null;
+  const whole = (n, lo, hi) => Number.isInteger(n) && n >= lo && n <= hi;
+  return typeof s.id === "string" && s.id !== "" && whole(s.part, 1, COMPANY_SERIES_MAX) && whole(s.total, 1, COMPANY_SERIES_MAX) &&
+    whole(s.before, 0, COMPANY_SERIES_MAX) && whole(s.part_size, 1, COMPANY_PART_MAX) && Number.isFinite(Number(s.spent ?? 0))
+    ? s
+    : null;
 }
 
 // ── Queue ───────────────────────────────────────────────────────────────────
@@ -223,7 +312,24 @@ async function release(ctx, { inMs = 0, attempts = 0, lastError = null } = {}) {
   );
 }
 
-/** Ends the pull. A cancelled pull stays cancelled. Its sources get their counts. */
+// The write every pull ends with, fenced on the claim. A cancelled pull stays cancelled.
+const FINISH_SQL = `UPDATE aiark_company_runs
+        SET status = CASE WHEN status = 'running' THEN $3 ELSE status END,
+            stop_reason = coalesce($4, stop_reason),
+            last_error = CASE WHEN $3 IN ('done', 'stopped') THEN $5 ELSE coalesce($5, last_error) END,
+            progress = $6, credits_after = coalesce($7, credits_after),
+            finished_at = coalesce(finished_at, now()), claim_token = NULL, claimed_at = NULL
+      WHERE id = $1 AND claim_token = $2
+      RETURNING status, pulled, from_registry, source_id, registry_source_id, stop_reason, credits_used::float8 AS credits_used`;
+
+/**
+ * Ends the pull. A cancelled pull stays cancelled. Its sources get their counts.
+ *
+ * A part of a pull in parts that ends done with no stop reason has pulled its
+ * whole size, so its finish may queue the next part (finishAndQueue). A pool
+ * with no connect() (a test's stand-in) can't open a transaction: the finish
+ * is then written alone, and no next part is queued.
+ */
 async function finish(ctx, { status, stopReason = null, lastError = null }) {
   let creditsAfter = null;
   try {
@@ -232,26 +338,146 @@ async function finish(ctx, { status, stopReason = null, lastError = null }) {
   } catch {
     /* the balance is a nicety; never fail a finish over it */
   }
-  const { rows } = await ctx.pool.query(
-    `UPDATE aiark_company_runs
-        SET status = CASE WHEN status = 'running' THEN $3 ELSE status END,
-            stop_reason = coalesce($4, stop_reason),
-            last_error = CASE WHEN $3 IN ('done', 'stopped') THEN $5 ELSE coalesce($5, last_error) END,
-            progress = $6, credits_after = coalesce($7, credits_after),
-            finished_at = coalesce(finished_at, now()), claim_token = NULL, claimed_at = NULL
-      WHERE id = $1 AND claim_token = $2
-      RETURNING status, pulled, from_registry, source_id, registry_source_id`,
-    [ctx.run.id, ctx.run.claim_token, status, stopReason, lastError, ctx.progress, creditsAfter]
-  );
-  const r = rows[0];
+  const params = [ctx.run.id, ctx.run.claim_token, status, stopReason, lastError, ctx.progress, creditsAfter];
+  const series = status === "done" && !stopReason ? seriesOf(ctx.progress) : null;
+  const { row: r, next, why } = series && typeof ctx.pool.connect === "function"
+    ? await finishAndQueue(ctx, params, series, creditsAfter)
+    : { row: (await ctx.pool.query(FINISH_SQL, params)).rows[0], next: null, why: null };
   if (r?.source_id) {
     await ctx.pool.query(`UPDATE enrich_sources SET received = $2, created = $3 WHERE id = $1`, [r.source_id, Number(ctx.progress.bought ?? 0), r.pulled - r.from_registry]);
   }
   if (r?.registry_source_id) {
     await ctx.pool.query(`UPDATE enrich_sources SET received = $2, created = $2 WHERE id = $1`, [r.registry_source_id, r.from_registry]);
   }
-  ctx.log?.(`${pullName(ctx.run)} ${ctx.run.id.slice(0, 8)}: ${r?.status ?? "?"}${stopReason ? `: ${stopReason}` : ""}${lastError ? ` (${lastError})` : ""}`);
+  const reason = stopReason ?? why;
+  const s = next?.progress?.series;
+  const queued = s
+    ? `; part ${s.part} queued as pull ${next.id.slice(0, 8)} (${fmt(next.size_requested)} companies; ${fmt(s.before)} of ${fmt(s.total)} pulled so far)`
+    : "";
+  ctx.log?.(`${pullName(ctx.run)} ${ctx.run.id.slice(0, 8)}: ${r?.status ?? "?"}${reason ? `: ${reason}` : ""}${lastError ? ` (${lastError})` : ""}${queued}`);
   return r?.status;
+}
+
+/**
+ * The finish of a part of a pull in parts, and the next part, in one
+ * transaction: the next part exists exactly when the finish does, so a crash
+ * between the two can neither end the chain nor queue a part twice. The
+ * client's pull lock comes first, before the finish (the start route and the
+ * cancel take it too): a cancel then lands wholly before this hand-off, and
+ * the finish leaves the part cancelled, or wholly after it, and cancels the
+ * part just queued. The next part is queued only when the finish leaves the
+ * part done with no stop reason (still held, never cancelled) and the chain
+ * short of its total, and only when nextPartRefused() finds nothing against
+ * it. A next part that can't be made never costs the finish: its savepoint is
+ * rolled back, and the finished part's stop_reason says why.
+ */
+async function finishAndQueue(ctx, params, series, balance) {
+  const { run } = ctx;
+  const c = await ctx.pool.connect();
+  try {
+    await c.query("BEGIN");
+    await c.query(`SELECT pg_advisory_xact_lock(hashtext('aiark-company-run:' || $1))`, [run.client_tag]);
+    const { rows: [row] } = await c.query(FINISH_SQL, params);
+    const done = series.before + Number(row?.pulled ?? 0);
+    let next = null;
+    let why = null;
+    if (row?.status === "done" && row.stop_reason == null && done < series.total) {
+      if ((ctx.progress.search ?? 0) >= run.requests.length) {
+        // Every search is used up, so a next part could only find nothing.
+        why = endReason(ctx.progress, run.requests.length);
+      } else {
+        await c.query("SAVEPOINT company_next_part");
+        try {
+          why = await nextPartRefused(c, run, balance);
+          if (!why) {
+            const spent = round2(Number(series.spent ?? 0) + Number(row.credits_used ?? 0));
+            next = await insertPull(c, {
+              tag: run.client_tag,
+              mode: run.mode,
+              size: Math.min(series.total - done, series.part_size),
+              tableId: run.table_id,
+              filters: run.filters,
+              requests: run.requests,
+              matchCount: run.match_count,
+              createdBy: run.created_by,
+              source: run.source ?? "ai_ark",
+              progress: nextPartProgress(ctx.progress, series, done, spent),
+            });
+          }
+          await c.query("RELEASE SAVEPOINT company_next_part");
+        } catch (e) {
+          await c.query("ROLLBACK TO SAVEPOINT company_next_part");
+          next = null;
+          why = `The next part could not be queued: ${String(e?.message ?? e).slice(0, 300)}`;
+        }
+      }
+      if (why) await c.query(`UPDATE aiark_company_runs SET stop_reason = $2 WHERE id = $1`, [run.id, why]);
+    }
+    await c.query("COMMIT");
+    return { row: row && why ? { ...row, stop_reason: why } : row, next, why };
+  } catch (e) {
+    await c.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    c.release();
+  }
+}
+
+/**
+ * Why the next part of a pull in parts may not be queued now, or null, read
+ * inside the hand-off's transaction: company pulls switched off or the client
+ * off their list (a LinkedIn pull also needs the LinkedIn switch and its
+ * list), AI Ark's balance under the pipeline's minimum, or another pull of the
+ * client going. A balance the finish could not read (or did not, as the
+ * worker stops) stops nothing here: the next part reads it again, free,
+ * before each page it buys.
+ */
+async function nextPartRefused(c, run, balance) {
+  const tag = run.client_tag;
+  const { rows } = await c.query(`SELECT key, value FROM enrich_settings`);
+  const s = settingsFrom(rows);
+  if (!s.company_pipeline.enabled) return "The next part wasn't queued: company pulls are switched off.";
+  if (!s.flagOn("company_pipeline", tag)) return `The next part wasn't queued: ${tag} is not on the company pulls' client list.`;
+  if (run.source === "linkedin") {
+    if (!s.linkedin_sources?.enabled) return "The next part wasn't queued: LinkedIn searches are switched off.";
+    if (!s.flagOn("linkedin_sources", tag)) return `The next part wasn't queued: ${tag} is not on the LinkedIn searches' client list.`;
+  }
+  const floor = s.company_pipeline.min_balance;
+  if (floor > 0 && balance != null && Number(balance) < floor) {
+    return `The next part wasn't queued: AI Ark's balance (${fmt(balance)} credits) is under the pipeline's minimum of ${fmt(floor)}.`;
+  }
+  const { rows: active } = await c.query(
+    `SELECT 1 FROM aiark_company_runs WHERE client_tag = $1 AND id <> $2 AND status IN ('queued', 'running') LIMIT 1`,
+    [tag, run.id]
+  );
+  if (active.length) return "The next part wasn't queued: this client already had another pull going.";
+  return null;
+}
+
+/**
+ * The next part's starting cursor: its place in the chain, where the search
+ * got to (the search, its offset, the matches, the searches capped and
+ * started over), and the exclusion lists while AI Ark still has them. Lists
+ * AI Ark has dropped are not handed on, and the search then starts again from
+ * the top: new lists change what it returns. Never the list log
+ * (listsMadeToday() would count it twice), the free copy's cursor (the next
+ * part copies again: copy_after is the last company looked at, not the last
+ * one copied, so carrying it could skip companies the lists also leave out),
+ * the page counters, lost pages or the last page's id.
+ */
+function nextPartProgress(p, series, done, spent) {
+  const alive = listsAlive(p);
+  return {
+    series: { id: series.id, part: series.part + 1, total: series.total, before: done, spent, part_size: series.part_size },
+    search: p.search ?? 0,
+    offset: alive ? (p.offset ?? 0) : 0,
+    ...(p.matches ? { matches: p.matches } : {}),
+    ...(p.capped ? { capped: p.capped } : {}),
+    ...(p.restarts ? { restarts: p.restarts } : {}),
+    ...(alive
+      ? { lists: p.lists ?? [], lists_at: p.lists_at, excluded: Number(p.excluded ?? 0), lists_note: p.lists_note ?? null, lists_short: Boolean(p.lists_short) }
+      : {}),
+  };
 }
 
 // ── Writing companies ───────────────────────────────────────────────────────
@@ -640,6 +866,15 @@ async function sliceLists(ctx) {
   }
   ctx.progress = next;
   await savePosition(ctx);
+  // A part of a pull in parts searches from the top here, without the lists it
+  // had (they are gone, or leave out less): with too few lists today to leave
+  // out what is held, it stops rather than pay again for what was bought, as
+  // the AI Ark tab's export pulls do (runs.mjs).
+  if (next.lists_short && !keepOld && seriesOf(next)) {
+    return {
+      stop: `Not enough exclusion lists were left today to leave out the companies already bought (${fmt(excluded)} of ${fmt(plan.want)} left out), so this part stopped rather than pay for them again. A new pull can carry on tomorrow.`,
+    };
+  }
   return { more: true };
 }
 
