@@ -21,17 +21,31 @@
 // budget (CLAY_STEPS, not STEP_BUDGET_GROUP); their size is the Clay setting's
 // run_sizes, under Clay's own reserve.
 //
-// Ships off (156): enabled false, every trigger and step false, waves not set,
-// vendor prices empty. Plain JavaScript with no database access but
-// readClientRunSettings(): the worker, the routes and the tests share it.
+// A manager's pull (trigger 'pull', migration 161) is the AI Ark page's one
+// button: one click makes one client run on the same engine, with its own
+// steps (the company searches, then Clay's run 1, then run 2). It is not a lead
+// run: it never reads the master switch (enabled) or A4's money, only its own
+// trigger, which reads on unless set false (check issue 3: 156's row has no
+// such key), and each stage still obeys the client's own engine switches. Its
+// numbers are the pull block: the default size and the sizes offered, the
+// split of the one size over its four stages (pullSizes), and how long run 2
+// waits for the company rows' first pass.
+//
+// Ships off (156): enabled false, the lead runs' three triggers and every step
+// false, waves not set, vendor prices empty. 161 seeds nothing: the pull
+// trigger and the pull block read as their defaults while the row lacks them.
+// Plain JavaScript with no database access but readClientRunSettings(): the
+// worker, the routes and the tests share it.
 
 import { NEW_LEAD_SETTING_KEY, newLeadBatchesFrom, newLeadBudget, newLeadTag } from "../new-leads/settings.mjs";
 
 /** The enrich_settings key. */
 export const CLIENT_RUNS_SETTING_KEY = "client_runs";
 
-/** What starts a run: a manager's Run now, a batch day (the 1st and 15th), a client's first day able to receive leads. */
-export const CLIENT_RUN_TRIGGERS = Object.freeze(["run_now", "scheduled", "onboarding"]);
+/** What starts a lead run: a manager's Run now, a batch day (the 1st and 15th), a client's first day able to receive leads. */
+export const LEAD_RUN_TRIGGERS = Object.freeze(["run_now", "scheduled", "onboarding"]);
+/** What starts a client run: the lead runs' three, and a manager's pull from the AI Ark page (161). */
+export const CLIENT_RUN_TRIGGERS = Object.freeze([...LEAD_RUN_TRIGGERS, "pull"]);
 
 /**
  * A run's steps, in the client's order (client_run_steps.step, 156). The first
@@ -72,12 +86,31 @@ export const CLAY_STEPS = Object.freeze({
 /** The vendors whose dollars per paid unit the run page multiplies (null: not set). */
 export const VENDOR_PRICE_KEYS = Object.freeze(["findymail", "prospeo", "anymail_finder", "enrichley", "anyapi"]);
 
+/**
+ * A pull's stages, in the order they run, each with its share of the pull's one size (client_runs.pull.split):
+ *   aiark_companies  the AI Ark company search (its companies_aiark step)
+ *   clay_companies   Clay's Find Companies (its companies_linkedin step)
+ *   run1             Clay's Find People by the client's titles in its places (its people_linkedin step's first pull)
+ *   run2             Clay's Find People at the client's qualified companies with no good lead yet (the same step's second pull)
+ */
+export const PULL_STAGES = Object.freeze(["aiark_companies", "clay_companies", "run1", "run2"]);
+/**
+ * The Clay stages, in order: they spend Clay search results, one currency, so results one leaves unused pass on to
+ * the next. AI Ark's companies are not Clay results: its share never passes on, and takes no rounding left over.
+ */
+export const PULL_CLAY_STAGES = Object.freeze(["clay_companies", "run1", "run2"]);
+/** The most sizes the Pull card offers as presets (the manager may still type any size in range). */
+export const PULL_PRESETS_MAX = 8;
+
 const allOff = (keys) => Object.freeze(Object.fromEntries(keys.map((k) => [k, false])));
 
-/** The setting as 156 seeds it. */
+/**
+ * The setting as 156 seeds it, plus what 161's pull reads when the row lacks it: the pull trigger on (a manager's
+ * click is what starts a pull, and it ignores the master switch), and the pull block.
+ */
 export const CLIENT_RUNS_DEFAULTS = Object.freeze({
   enabled: false,
-  triggers: allOff(CLIENT_RUN_TRIGGERS),
+  triggers: Object.freeze({ ...allOff(LEAD_RUN_TRIGGERS), pull: true }),
   steps: allOff(SWITCHED_STEPS),
   budget_split: Object.freeze({ people: 40, companies: 30, decision_makers: 30 }),
   pass_unused: true,
@@ -85,6 +118,12 @@ export const CLIENT_RUNS_DEFAULTS = Object.freeze({
   time_limits: Object.freeze({ finishing_days: 5, maps_days: 3, onboarding_campaign_days: 7, placement_wait_hours: 3 }),
   second_chance: Object.freeze({ delays_minutes: Object.freeze([60, 360]), recheck_minutes: 15 }),
   vendor_prices: Object.freeze(Object.fromEntries(VENDOR_PRICE_KEYS.map((k) => [k, null]))),
+  pull: Object.freeze({
+    size: 500,
+    presets: Object.freeze([100, 250, 500, 1_000, 2_500]),
+    split: Object.freeze({ aiark_companies: 20, clay_companies: 20, run1: 30, run2: 30 }),
+    first_pass_hours: 6,
+  }),
 });
 
 /** Each whole number's range (a value out of it reads as its default, and a save refuses it). */
@@ -96,6 +135,10 @@ export const CLIENT_RUNS_RANGES = Object.freeze({
   placement_wait_hours: Object.freeze({ min: 1, max: 48 }),
   delay_minutes: Object.freeze({ min: 5, max: 10_080 }),
   recheck_minutes: Object.freeze({ min: 5, max: 1_440 }),
+  // A pull's one size (Clay results plus AI Ark companies), its default and each preset.
+  pull_size: Object.freeze({ min: 1, max: 50_000 }),
+  // The most hours run 2 waits, after run 1 ends, for the company rows' first pass.
+  first_pass_hours: Object.freeze({ min: 1, max: 48 }),
 });
 /** The most second chances, and a vendor's most dollars per paid unit (6 decimals). */
 export const SECOND_CHANCES_MAX = 5;
@@ -109,12 +152,15 @@ const LABELS = {
   onboarding_campaign_days: "Lead runs: days an onboarding run waits for campaigns",
   placement_wait_hours: "Lead runs: hours new leads wait for their place before the push",
   recheck_minutes: "Lead runs: minutes between checks that a problem was fixed",
+  pull_size: "Pulls: the default size",
+  first_pass_hours: "Pulls: the most hours run 2 waits for the companies' first pass",
 };
 /** Why a trigger that is off started nothing. */
 const TRIGGER_OFF = {
   run_now: "Run now is off, so nothing was started. An admin can switch it on in the settings.",
   scheduled: "The 1st and 15th runs are off, so nothing was started. An admin can switch them on in the settings.",
   onboarding: "Onboarding runs are off, so nothing was started. An admin can switch them on in the settings.",
+  pull: "Pulls are off, so nothing was started. An admin can switch them on in the settings.",
 };
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -150,19 +196,48 @@ function delaysOf(v) {
 }
 
 /**
+ * A pull's split as stored: a whole per cent for each stage (PULL_STAGES), summing to 100; else null. A share of 0
+ * skips its stage.
+ *
+ * @returns {{ aiark_companies: number, clay_companies: number, run1: number, run2: number } | null}
+ */
+function pullSplitOf(v) {
+  if (!isObject(v)) return null;
+  const out = {};
+  for (const k of PULL_STAGES) {
+    const n = wholeIn(v[k], { min: 0, max: 100 });
+    if (n === null) return null;
+    out[k] = n;
+  }
+  return Object.values(out).reduce((a, b) => a + b, 0) === 100 ? /** @type {any} */ (out) : null;
+}
+
+/** The sizes the Pull card offers: 1 to PULL_PRESETS_MAX whole sizes in range, each larger than the one before; else null. */
+function presetsOf(v) {
+  if (!Array.isArray(v) || v.length < 1 || v.length > PULL_PRESETS_MAX) return null;
+  for (let i = 0; i < v.length; i++) {
+    if (wholeIn(v[i], CLIENT_RUNS_RANGES.pull_size) === null || (i > 0 && v[i] <= v[i - 1])) return null;
+  }
+  return [...v];
+}
+
+/**
+ * @typedef {{ aiark_companies: number, clay_companies: number, run1: number, run2: number }} PullSplit
+ * @typedef {{ size: number, presets: number[], split: PullSplit, first_pass_hours: number }} PullSettings
  * @typedef {{ enabled: boolean, triggers: Record<string, boolean>, steps: Record<string, boolean>,
  *             budget_split: { people: number, companies: number, decision_makers: number }, pass_unused: boolean,
  *             waves: { runs_per_hour: number | null },
  *             time_limits: { finishing_days: number, maps_days: number, onboarding_campaign_days: number, placement_wait_hours: number },
  *             second_chance: { delays_minutes: number[], recheck_minutes: number },
- *             vendor_prices: Record<string, number | null> }} ClientRunSettings
+ *             vendor_prices: Record<string, number | null>, pull: PullSettings }} ClientRunSettings
  */
 
 /**
  * The client_runs setting as stored, read field by field: a field missing, of
- * the wrong type or out of its range takes its default (a switch: off; the
- * split: 40/30/30 as a whole, since one bad share would break the sum; waves
- * and prices: not set).
+ * the wrong type or out of its range takes its default (a switch: off, but the
+ * pull trigger, which reads on unless stored false; a split: its default as a
+ * whole, since one bad share would break the sum; waves and prices: not set;
+ * the pull's sizes offered: the default list as a whole).
  *
  * @param {Array<{ key: string, value: unknown }> | unknown} rows  enrich_settings rows (or the value itself)
  * @returns {ClientRunSettings}
@@ -176,9 +251,12 @@ export function clientRunsFrom(rows) {
   const tl = isObject(v.time_limits) ? v.time_limits : {};
   const sc = isObject(v.second_chance) ? v.second_chance : {};
   const vp = isObject(v.vendor_prices) ? v.vendor_prices : {};
+  const pl = isObject(v.pull) ? v.pull : {};
   return {
     enabled: v.enabled === true,
-    triggers: flags(v.triggers, CLIENT_RUN_TRIGGERS),
+    // The lead runs' triggers read on only as true. A manager's pull reads on unless stored false (check issue 3):
+    // 156's row has no such key, and a sheet save that leaves the triggers out keeps it as it was.
+    triggers: { ...flags(v.triggers, LEAD_RUN_TRIGGERS), pull: !(isObject(v.triggers) && v.triggers.pull === false) },
     steps: flags(v.steps, SWITCHED_STEPS),
     budget_split: splitOf(v.budget_split) ?? { ...D.budget_split },
     pass_unused: typeof v.pass_unused === "boolean" ? v.pass_unused : D.pass_unused,
@@ -194,6 +272,12 @@ export function clientRunsFrom(rows) {
       recheck_minutes: wholeIn(sc.recheck_minutes, R.recheck_minutes) ?? D.second_chance.recheck_minutes,
     },
     vendor_prices: Object.fromEntries(VENDOR_PRICE_KEYS.map((k) => [k, priceOf(vp[k])])),
+    pull: {
+      size: wholeIn(pl.size, R.pull_size) ?? D.pull.size,
+      presets: presetsOf(pl.presets) ?? [...D.pull.presets],
+      split: pullSplitOf(pl.split) ?? { ...D.pull.split },
+      first_pass_hours: wholeIn(pl.first_pass_hours, R.first_pass_hours) ?? D.pull.first_pass_hours,
+    },
   };
 }
 
@@ -201,8 +285,9 @@ export function clientRunsFrom(rows) {
  * The settings sheet's save of client_runs checked: anything of the wrong type
  * or out of range is refused with its reason, never quietly replaced. A field
  * the input leaves out keeps its value in `previous` (the row as read before
- * this save), else its default; triggers, steps, time limits, second chances
- * and prices merge key by key. Scheduled runs can't be switched on without
+ * this save), else its default; triggers, steps, time limits, second chances,
+ * prices and the pull block merge key by key (a split, and the pull's sizes
+ * offered, are each saved whole). Scheduled runs can't be switched on without
  * the number of runs to start each hour.
  *
  * @param {unknown} input
@@ -251,9 +336,12 @@ export function cleanClientRuns(input, { previous = null } = {}) {
   const pass_unused = v.pass_unused === undefined ? before.pass_unused : v.pass_unused;
   if (typeof pass_unused !== "boolean") errors.push("Lead runs: passing unused credits on must be on or off.");
 
-  /** A whole number in its range, from an object field merged onto what was stored; null allowed when `nullable`. */
-  const whole = (obj, prev, k, { nullable = false } = {}) => {
-    const raw = obj?.[k] === undefined ? prev[k] : obj[k];
+  /**
+   * A whole number in its range (R[k], LABELS[k]), from an object field (`key`, k unless named) merged onto what was
+   * stored; null allowed when `nullable`.
+   */
+  const whole = (obj, prev, k, { nullable = false, key = k } = {}) => {
+    const raw = obj?.[key] === undefined ? prev[key] : obj[key];
     if (nullable && raw === null) return null;
     const n = wholeIn(raw, R[k]);
     if (n === null) errors.push(`${LABELS[k]} must be a whole number from ${fmt(R[k].min)} to ${fmt(R[k].max)}${nullable ? ", or empty" : ""}.`);
@@ -306,6 +394,31 @@ export function cleanClientRuns(input, { previous = null } = {}) {
     }
   }
 
+  // A manager's pull (161): its default size, the sizes offered, the split over its stages and run 2's wait.
+  const pull = { ...before.pull, presets: [...before.pull.presets], split: { ...before.pull.split } };
+  if (v.pull !== undefined) {
+    if (!isObject(v.pull)) {
+      errors.push("Pulls: must be the default size, the sizes offered, the split and the hours run 2 waits.");
+    } else {
+      const p = /** @type {Record<string, any>} */ (v.pull);
+      pull.size = whole(p, before.pull, "pull_size", { key: "size" }) ?? before.pull.size;
+      pull.first_pass_hours = whole(p, before.pull, "first_pass_hours") ?? before.pull.first_pass_hours;
+      if (p.presets !== undefined) {
+        const ps = presetsOf(p.presets);
+        if (!ps) {
+          errors.push(
+            `Pulls: the sizes offered must be 1 to ${PULL_PRESETS_MAX} whole numbers from ${fmt(R.pull_size.min)} to ${fmt(R.pull_size.max)}, each larger than the one before.`
+          );
+        } else pull.presets = ps;
+      }
+      if (p.split !== undefined) {
+        const s = pullSplitOf(p.split);
+        if (!s) errors.push("Pulls: the split must be whole per cents for AI Ark companies, Clay companies, run 1 and run 2, adding up to 100.");
+        else pull.split = s;
+      }
+    }
+  }
+
   if (triggers.scheduled === true && waves.runs_per_hour === null && !errors.some((e) => e.startsWith(LABELS.runs_per_hour))) {
     errors.push(
       "Lead runs: the 1st and 15th runs can't be switched on without the number of runs to start each hour, so a batch day never starts every client at once."
@@ -323,6 +436,7 @@ export function cleanClientRuns(input, { previous = null } = {}) {
       time_limits: /** @type {ClientRunSettings["time_limits"]} */ (time_limits),
       second_chance: /** @type {ClientRunSettings["second_chance"]} */ (second_chance),
       vendor_prices,
+      pull,
     },
     error: null,
     errors,
@@ -343,7 +457,9 @@ export async function readClientRunSettings(db) {
 
 /**
  * Why a trigger can't start a run now, or null: lead runs off, or this
- * trigger off. Plain words for the page and the run's note.
+ * trigger off. A manager's pull reads only its own trigger, on unless set
+ * false, never the lead runs' master switch (check issue 3). Plain words for
+ * the page and the run's note.
  *
  * @param {ClientRunSettings} runs
  * @param {string} trigger
@@ -351,9 +467,38 @@ export async function readClientRunSettings(db) {
  */
 export function triggerRefusal(runs, trigger) {
   if (!CLIENT_RUN_TRIGGERS.includes(trigger)) throw new Error(`Unknown client run trigger "${trigger}"`);
+  if (trigger === "pull") return runs.triggers?.pull === false ? { code: "trigger_off", reason: TRIGGER_OFF.pull } : null;
   if (!runs.enabled) return { code: "runs_off", reason: "Lead runs are off, so nothing was started. An admin can switch them on in the settings." };
   if (!runs.triggers[trigger]) return { code: "trigger_off", reason: TRIGGER_OFF[trigger] };
   return null;
+}
+
+/**
+ * A pull's one size over its stages (pure: the Pull card and the engine share
+ * it). Each stage gets its per cent of the size, rounded down. What the
+ * rounding leaves goes to the Clay stage with the largest share (run 2, then
+ * run 1, then Clay's companies on a tie), never to a stage whose share is 0,
+ * which is skipped, and never to AI Ark, whose companies are not Clay results
+ * (check issue 10). With every Clay share 0, AI Ark's is 100 and nothing is
+ * left over. A size that isn't a whole number from 1 to 50,000 splits into
+ * nothing; a split that isn't valid reads as the default one.
+ *
+ * @param {number} size  the pull's one size: Clay results plus AI Ark companies
+ * @param {PullSplit} split  whole per cents for each stage, adding up to 100
+ * @returns {PullSplit}
+ */
+export function pullSizes(size, split) {
+  const n = wholeIn(size, CLIENT_RUNS_RANGES.pull_size) ?? 0;
+  const s = pullSplitOf(split) ?? { ...CLIENT_RUNS_DEFAULTS.pull.split };
+  const out = /** @type {PullSplit} */ (Object.fromEntries(PULL_STAGES.map((k) => [k, Math.floor((n * s[k]) / 100)])));
+  const left = n - PULL_STAGES.reduce((a, k) => a + out[k], 0);
+  if (left > 0) {
+    // The last Clay stage with the largest share that isn't 0.
+    let top = null;
+    for (const k of [...PULL_CLAY_STAGES].reverse()) if (s[k] > 0 && (top === null || s[k] > s[top])) top = k;
+    if (top) out[top] += left;
+  }
+  return out;
 }
 
 /**

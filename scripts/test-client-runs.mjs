@@ -19,8 +19,9 @@
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-client-runs.mjs
 //
-// Migrations 156, 157 and 158 must be in the local database. Stop the
-// enrichment worker first: it would race this script for the pulls.
+// Migrations 156, 157 and 158 must be in the local database. It applies 161
+// (twice: idempotent) and leaves it applied. Stop the enrichment worker
+// first: it would race this script for the pulls.
 //
 // Nothing here reaches a network. AI Ark answers through the demo transport,
 // Clay through its stand-in (createClayDemoTransport);
@@ -34,12 +35,22 @@
 //   A. no database: the client_runs setting as read and as a save checks it,
 //      the money read from the new-lead batches (A4) through its own module,
 //      the split, the client list, the triggers, the link an engine run keeps,
-//      the LinkedIn refusal words exactly as the routes always answered them
+//      the LinkedIn refusal words exactly as the routes always answered them;
+//      a manager's pull (161): its trigger, read on unless set false and never
+//      the master switch (156's row has no such key), kept on by a save that
+//      leaves the triggers out; the pull block (the default size, the sizes
+//      offered, the split, run 2's wait) read, saved and refused; pullSizes
+//      (rounded down, the rest on the largest Clay share, never a 0 share)
 //   B. migrations 156 and 157: server-only tables (RLS on, nothing for anon or
 //      authenticated), one open run per client, one scheduled run per client
 //      per batch day and mode, one onboarding run per client and mode, steps
 //      and issues, the column and its index, the settings row seeded off and
-//      equal to settings.mjs's defaults
+//      equal to settings.mjs's defaults but for 161's keys; migration 161
+//      applied twice: the trigger check takes 'pull' (rebuilt from the live
+//      list: a trigger added since is kept, a check of another shape stops
+//      it), still refuses 'other', one open run per client whatever its
+//      trigger; maps_runs and clay_company_asks server-only, maps_runs' checks
+//      and its key
 //   C. a company pull started the worker's way (startCompanyPull with no
 //      versions and no count): each refusal with its code and nothing written;
 //      a pull a client run starts keeps the run and every row it writes
@@ -155,8 +166,9 @@ import { linkedinChangedText, linkedinSwitchRefusal } from "./lib/aiark/linkedin
 import { companyPullFilters, companyPullPlan, enrichWorkerNow, startCompanyPull } from "./lib/aiark/start-company-pull.mjs";
 import { CLIENT_RUN_FILTER_KEY, clientRunIdOf, clientRunLink, isClientRunId } from "./lib/client-runs/link.mjs";
 import {
-  BUDGET_GROUPS, CLAY_STEPS, CLIENT_RUN_STEPS, CLIENT_RUNS_DEFAULTS, CLIENT_RUNS_SETTING_KEY, cleanClientRuns, clientRunBudget, clientRunsFrom,
-  onBatchList, readClientRunSettings, splitCredits, STEP_BUDGET_GROUP, SWITCHED_STEPS, triggerRefusal,
+  BUDGET_GROUPS, CLAY_STEPS, CLIENT_RUN_STEPS, CLIENT_RUN_TRIGGERS, CLIENT_RUNS_DEFAULTS, CLIENT_RUNS_RANGES, CLIENT_RUNS_SETTING_KEY, cleanClientRuns,
+  clientRunBudget, clientRunsFrom, LEAD_RUN_TRIGGERS, onBatchList, PULL_CLAY_STAGES, PULL_PRESETS_MAX, PULL_STAGES, pullSizes, readClientRunSettings,
+  splitCredits, STEP_BUDGET_GROUP, SWITCHED_STEPS, triggerRefusal,
 } from "./lib/client-runs/settings.mjs";
 import { newLeadBatchesFrom } from "./lib/new-leads/settings.mjs";
 import { resetClientChecks } from "./lib/enrich/client-checks.mjs";
@@ -347,13 +359,13 @@ function partA() {
   section("A1. The client_runs setting as read (defaults: everything off)");
   const D = JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS));
   check("nothing stored, or something not a setting: the defaults", [undefined, null, [], "on", 5, [{ key: "other", value: { enabled: true } }]].every((x) => same(clientRunsFrom(x), D)));
-  check("the defaults: off, every trigger and step off, 40/30/30 with unused credits passed on, waves and prices not set",
-    D.enabled === false && Object.values(D.triggers).every((v) => v === false) && Object.values(D.steps).every((v) => v === false) &&
+  check("the defaults: off, the lead runs' three triggers and every step off (a manager's pull on: 161), 40/30/30 with unused credits passed on, waves and prices not set",
+    D.enabled === false && same(D.triggers, { run_now: false, scheduled: false, onboarding: false, pull: true }) && Object.values(D.steps).every((v) => v === false) &&
       same(D.budget_split, { people: 40, companies: 30, decision_makers: 30 }) && D.pass_unused === true && D.waves.runs_per_hour === null &&
       Object.values(D.vendor_prices).every((v) => v === null) && same(D.second_chance, { delays_minutes: [60, 360], recheck_minutes: 15 }) &&
       same(D.time_limits, { finishing_days: 5, maps_days: 3, onboarding_campaign_days: 7, placement_wait_hours: 3 }));
   check("a switch reads on only as true", clientRunsFrom({ enabled: "yes", triggers: { run_now: 1, scheduled: true }, steps: { push: "true", people_aiark: true } }).enabled === false &&
-    same(clientRunsFrom({ triggers: { run_now: 1, scheduled: true } }).triggers, { run_now: false, scheduled: true, onboarding: false }) &&
+    same(clientRunsFrom({ triggers: { run_now: 1, scheduled: true } }).triggers, { run_now: false, scheduled: true, onboarding: false, pull: true }) &&
     same(clientRunsFrom({ steps: { push: "true", people_aiark: true } }).steps, { ...D.steps, people_aiark: true }));
   const odd = clientRunsFrom({
     budget_split: { people: 50, companies: 30, decision_makers: 30 }, pass_unused: "no", waves: { runs_per_hour: 0 },
@@ -466,6 +478,120 @@ async function partA6() {
     fresh.online === true && same(fresh.capabilities, caps) && stale.online === false && stopping.online === false && (await enrichWorkerNow(db([]))) === null);
 }
 
+/** 156's client_runs row exactly as the migration seeds it (production's row: no pull trigger, no pull block). */
+const seed156 = () => JSON.parse(/\('client_runs', '([\s\S]*?)'::jsonb\)/.exec(source("supabase/migrations/156_client_runs.sql"))?.[1] ?? "null");
+
+/** A manager's pull (161), no database: its trigger, its settings and the one size over its stages. */
+function partPull() {
+  section("A7. A manager's pull (161): its trigger reads on unless set false, and never reads the master switch (check issue 3)");
+  const s156 = seed156();
+  check("'pull' is a client-run trigger beside the lead runs' three",
+    same([...CLIENT_RUN_TRIGGERS], ["run_now", "scheduled", "onboarding", "pull"]) && same([...LEAD_RUN_TRIGGERS], ["run_now", "scheduled", "onboarding"]));
+  const r156 = clientRunsFrom(s156);
+  check("156's row as seeded (no pull key, lead runs off, every step off): the pull trigger reads on, the lead runs' three off",
+    Boolean(s156) && !("pull" in s156.triggers) && s156.enabled === false && Object.values(s156.steps).every((x) => x === false) &&
+      same(r156.triggers, { run_now: false, scheduled: false, onboarding: false, pull: true }), JSON.stringify(r156.triggers));
+  check("... so its trigger refuses no pull, while every lead-run trigger is refused (lead runs off)",
+    triggerRefusal(r156, "pull") === null && LEAD_RUN_TRIGGERS.every((t) => triggerRefusal(r156, t)?.code === "runs_off"));
+  const pullOf = (triggers) => clientRunsFrom({ enabled: false, triggers }).triggers.pull;
+  check("only false switches it off: missing, true, or a value that is not a switch reads on",
+    [undefined, null, "x", [], {}, { pull: true }, { pull: "false" }, { pull: 0 }, { pull: null }].every((t) => pullOf(t) === true) && pullOf({ pull: false }) === false);
+  const off = clientRunsFrom({ enabled: true, triggers: { run_now: true, pull: false } });
+  check("triggers.pull false refuses a pull in words, with the master switch on or off; Run now is untouched by it",
+    same(triggerRefusal(off, "pull"), { code: "trigger_off", reason: "Pulls are off, so nothing was started. An admin can switch them on in the settings." }) &&
+      triggerRefusal(clientRunsFrom({ enabled: false, triggers: { pull: false } }), "pull")?.code === "trigger_off" && triggerRefusal(off, "run_now") === null);
+  check("the master switch on with Run now off refuses Run now and no pull",
+    triggerRefusal(clientRunsFrom({ enabled: true }), "pull") === null && triggerRefusal(clientRunsFrom({ enabled: true }), "run_now")?.code === "trigger_off");
+  check("a settings object made before 161 (no pull trigger in it) refuses no pull; an unknown trigger still throws",
+    triggerRefusal({ ...r156, triggers: { run_now: false, scheduled: false, onboarding: false } }, "pull") === null && threw(() => triggerRefusal(r156, "other")) instanceof Error);
+  const keep = cleanClientRuns({ enabled: true, steps: { companies_aiark: true } }, { previous: s156 });
+  check("a sheet save that leaves the triggers out keeps pull on (156's row has no pull key)",
+    keep.error === null && same(keep.value.triggers, { run_now: false, scheduled: false, onboarding: false, pull: true }), JSON.stringify(keep));
+  const was = { ...s156, triggers: { ...s156.triggers, pull: false } };
+  check("... and off when it was switched off; a save of another trigger merges key by key",
+    cleanClientRuns({ enabled: true }, { previous: was }).value?.triggers.pull === false &&
+      same(cleanClientRuns({ triggers: { run_now: true } }, { previous: s156 }).value?.triggers, { run_now: true, scheduled: false, onboarding: false, pull: true }) &&
+      same(cleanClientRuns({ triggers: { run_now: true } }, { previous: was }).value?.triggers, { run_now: true, scheduled: false, onboarding: false, pull: false }));
+  check("a pull switched off and on again by a save; refused when not on or off",
+    cleanClientRuns({ triggers: { pull: false } }, { previous: s156 }).value?.triggers.pull === false &&
+      cleanClientRuns({ triggers: { pull: true } }, { previous: was }).value?.triggers.pull === true &&
+      /Lead runs: triggers must each be on or off \(pull\)/.test(cleanClientRuns({ triggers: { pull: "off" } }).error ?? ""));
+
+  section("A8. The pull block (161): the default size, the sizes offered, the split over its stages, run 2's wait; read, saved, refused");
+  const P = JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS.pull));
+  check("the defaults: 500; 100, 250, 500, 1,000 and 2,500 offered; 20/20/30/30 for AI Ark companies, Clay companies, run 1 and run 2; 6 hours",
+    same(P, { size: 500, presets: [100, 250, 500, 1000, 2500], split: { aiark_companies: 20, clay_companies: 20, run1: 30, run2: 30 }, first_pass_hours: 6 }) &&
+      same([...PULL_STAGES], ["aiark_companies", "clay_companies", "run1", "run2"]) && same([...PULL_CLAY_STAGES], ["clay_companies", "run1", "run2"]) &&
+      same(CLIENT_RUNS_RANGES.pull_size, { min: 1, max: 50_000 }) && same(CLIENT_RUNS_RANGES.first_pass_hours, { min: 1, max: 48 }) && PULL_PRESETS_MAX === 8);
+  check("nothing stored, or the row as 156 seeds it: the defaults", same(clientRunsFrom(null).pull, P) && same(r156.pull, P) && same(clientRunsFrom({ pull: "on" }).pull, P));
+  const split4 = (a, b, c, d) => ({ aiark_companies: a, clay_companies: b, run1: c, run2: d });
+  const bads = [
+    { size: 0 }, { size: 50_001 }, { size: 2.5 }, { size: "500" }, { size: null },
+    { presets: [] }, { presets: [250, 100] }, { presets: [100, 100] }, { presets: [0, 100] }, { presets: [100, 50_001] }, { presets: [1, 2, 3, 4, 5, 6, 7, 8, 9] },
+    { presets: [100, 250.5] }, { presets: "100" },
+    { split: split4(20, 20, 30, 31) }, { split: { aiark_companies: 20, clay_companies: 20, run1: 60 } }, { split: split4(-10, 40, 40, 30) }, { split: split4(20.5, 19.5, 30, 30) },
+    { split: [20, 20, 30, 30] }, { split: split4(0, 0, 0, 0) },
+    { first_pass_hours: 0 }, { first_pass_hours: 49 }, { first_pass_hours: 1.5 },
+  ];
+  const misread = bads.filter((b) => !same(clientRunsFrom({ pull: b }).pull, P));
+  check("a value out of range, of the wrong type or not adding up reads as its default", misread.length === 0, JSON.stringify(misread));
+  check("... field by field: one bad field leaves the others as stored",
+    same(clientRunsFrom({ pull: { size: 0, first_pass_hours: 12, split: split4(10, 30, 30, 30) } }).pull, { ...P, first_pass_hours: 12, split: split4(10, 30, 30, 30) }));
+  const top = clientRunsFrom({ pull: { size: 50_000, presets: [1, 2, 3, 4, 5, 6, 7, 50_000], split: split4(100, 0, 0, 0), first_pass_hours: 48 } }).pull;
+  const low = clientRunsFrom({ pull: { size: 1, presets: [1], split: split4(0, 0, 0, 100), first_pass_hours: 1 } }).pull;
+  check("the bounds themselves are kept, and a share of 0",
+    top.size === 50_000 && top.presets.length === 8 && same(top.split, split4(100, 0, 0, 0)) && top.first_pass_hours === 48 &&
+      low.size === 1 && same(low.presets, [1]) && same(low.split, split4(0, 0, 0, 100)) && low.first_pass_hours === 1);
+  const stored = cleanClientRuns({ pull: { size: 1_000, presets: [100, 1_000], split: split4(10, 30, 30, 30), first_pass_hours: 12 } }).value;
+  const onlySize = cleanClientRuns({ pull: { size: 750 } }, { previous: stored });
+  check("a save changes only what it names in the pull block; the rest is kept as stored",
+    onlySize.error === null && same(onlySize.value.pull, { size: 750, presets: [100, 1_000], split: split4(10, 30, 30, 30), first_pass_hours: 12 }), JSON.stringify(onlySize));
+  check("a save that leaves the pull block out keeps it; an empty save keeps the defaults",
+    same(cleanClientRuns({ enabled: true }, { previous: stored }).value?.pull, stored.pull) && same(cleanClientRuns({}).value?.pull, P));
+  const badSave = cleanClientRuns({ pull: { size: 0, presets: [500, 100], split: split4(50, 50, 50, 0), first_pass_hours: 72 } }, { previous: stored });
+  check("a bad save is refused, each field with its words, nothing replaced",
+    badSave.value === null && badSave.errors.length === 4 &&
+      [
+        "Pulls: the default size must be a whole number from 1 to 50,000.",
+        "Pulls: the sizes offered must be 1 to 8 whole numbers from 1 to 50,000, each larger than the one before.",
+        "Pulls: the split must be whole per cents for AI Ark companies, Clay companies, run 1 and run 2, adding up to 100.",
+        "Pulls: the most hours run 2 waits for the companies' first pass must be a whole number from 1 to 48.",
+      ].every((w) => badSave.errors.includes(w)), JSON.stringify(badSave.errors));
+  check("... and a pull block that is not a set of values",
+    /^Pulls: must be the default size, the sizes offered, the split and the hours run 2 waits\./.test(cleanClientRuns({ pull: 500 }).error ?? "") && cleanClientRuns({ pull: [500] }).value === null);
+
+  section("A9. pullSizes: the one size over the stages (pure; the Pull card and the engine share it)");
+  const D4 = split4(20, 20, 30, 30);
+  const sz = (n, s = D4) => pullSizes(n, s);
+  check("500 with the default split: 100 / 100 / 150 / 150; 670: 134 / 134 / 201 / 201",
+    same(sz(500), split4(100, 100, 150, 150)) && same(sz(670), split4(134, 134, 201, 201)) && same(pullSizes(500, CLIENT_RUNS_DEFAULTS.pull.split), sz(500)));
+  check("each share rounded down, the rest on the largest Clay share, run 2 on a tie: 7 gives 1 / 1 / 2 / 3, 1 gives 0 / 0 / 0 / 1",
+    same(sz(7), split4(1, 1, 2, 3)) && same(sz(1), split4(0, 0, 0, 1)));
+  check("never on a share of 0 (check issue 10): run 2 at 0% stays 0, the rest goes to run 1",
+    same(sz(7, split4(20, 20, 60, 0)), split4(1, 1, 5, 0)) && same(sz(3, split4(25, 25, 50, 0)), split4(0, 0, 3, 0)) && same(sz(1, split4(20, 20, 60, 0)), split4(0, 0, 1, 0)));
+  check("... on Clay's companies when theirs is the largest Clay share, and never on AI Ark, however large its share",
+    same(sz(7, split4(30, 30, 20, 20)), split4(2, 3, 1, 1)) && same(sz(9, split4(70, 10, 10, 10)), split4(6, 0, 0, 3)));
+  check("only AI Ark, or only run 2: the whole size there",
+    same(sz(7, split4(100, 0, 0, 0)), split4(7, 0, 0, 0)) && same(sz(7, split4(0, 0, 0, 100)), split4(0, 0, 0, 7)));
+  const splits = [D4, split4(20, 20, 60, 0), split4(33, 33, 34, 0), split4(0, 33, 33, 34), split4(1, 0, 99, 0), split4(13, 29, 0, 58), split4(97, 1, 1, 1), split4(100, 0, 0, 0)];
+  const sizes = [...Array.from({ length: 300 }, (_, i) => i + 1), ...Array.from({ length: 200 }, (_, i) => i * 249 + 7), 49_999, 50_000];
+  const wrong = [];
+  for (const s of splits) {
+    for (const n of sizes) {
+      const o = sz(n, s);
+      const sum = PULL_STAGES.reduce((a, k) => a + o[k], 0);
+      const ok = sum === n && PULL_STAGES.every((k) => Number.isInteger(o[k]) && o[k] >= 0 && (s[k] > 0 || o[k] === 0)) &&
+        o.aiark_companies === Math.floor((n * s.aiark_companies) / 100);
+      if (!ok && wrong.length < 3) wrong.push({ n, s, o });
+    }
+  }
+  check("every size tried from 1 to 50,000 over eight splits: the stages add up to the size, a 0 share gets nothing, AI Ark exactly its share rounded down",
+    wrong.length === 0, JSON.stringify(wrong));
+  check("a size that isn't a whole number from 1 to 50,000 splits into nothing; a split that isn't valid reads as the default",
+    [0, -5, 2.5, 50_001, "500", null, undefined, NaN].every((n) => same(pullSizes(n, D4), split4(0, 0, 0, 0))) &&
+      same(pullSizes(500, split4(50, 50, 50, 50)), sz(500)) && same(pullSizes(500, null), sz(500)));
+}
+
 // ── B. Migrations 156 and 157 ───────────────────────────────────────────────
 
 async function partB() {
@@ -499,11 +625,16 @@ async function partB() {
   check("157: the index on (client_run_id, run_status), only the rows a client run wrote, valid",
     idx?.indisvalid === true && idx.indisready === true && /\(client_run_id, run_status\) WHERE \(client_run_id IS NOT NULL\)/.test(idx.def), JSON.stringify(idx));
 
-  section("B2. The settings row: seeded off, as settings.mjs's defaults");
+  section("B2. The settings row: seeded off, as settings.mjs's defaults (but for 161's keys, which 161 doesn't seed)");
   const stored = await one(`SELECT value FROM enrich_settings WHERE key = $1`, [CLIENT_RUNS_SETTING_KEY]);
   const seed = /\('client_runs', '([\s\S]*?)'::jsonb\)/.exec(source("supabase/migrations/156_client_runs.sql"))?.[1];
-  check("156's seed is exactly CLIENT_RUNS_DEFAULTS", Boolean(seed) && same(JSON.parse(seed), JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS))));
-  check("the stored row reads as the defaults", Boolean(stored) && same(clientRunsFrom(stored.value), JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS))), JSON.stringify(stored?.value));
+  // 161's keys (check issue 3): the pull trigger and the pull block, read as their defaults while the row lacks them.
+  const lead = JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS));
+  delete lead.pull;
+  delete lead.triggers.pull;
+  check("156's seed is exactly CLIENT_RUNS_DEFAULTS less 161's keys (the pull trigger and the pull block)", Boolean(seed) && same(JSON.parse(seed), lead), seed);
+  check("the stored row reads as the defaults (161's keys as theirs)", Boolean(stored) && same(clientRunsFrom(stored.value), JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS))),
+    JSON.stringify(stored?.value));
   const steps156 = /step\s+text NOT NULL CHECK \(step IN \(([^)]*)\)\)/.exec(source("supabase/migrations/156_client_runs.sql"))?.[1];
   check("156's steps are settings.mjs's, in the same order", (steps156 ?? "").replace(/[\s']/g, "") === CLIENT_RUN_STEPS.join(","), steps156);
   const read = await readClientRunSettings(pool);
@@ -577,6 +708,151 @@ async function partB() {
     check("deleting a run takes its steps and issues with it", left.n === 0);
   });
   check("... and every one of these rows was rolled back", (await one(`SELECT count(*)::int AS n FROM client_runs WHERE starts_with(client_tag, $1)`, [PREFIX])).n === 0);
+}
+
+// ── B5. Migration 161 ───────────────────────────────────────────────────────
+
+const M161 = "supabase/migrations/161_pull_trigger_clay_company_asks.sql";
+
+async function partB161() {
+  section("B5. 161 applied twice: client_runs takes the trigger 'pull'; two new server-only tables");
+  const file = source(M161);
+  const TRIGGER_CHECK = String.raw`\(trigger = ANY \(ARRAY\[`;
+  const trig = async (db = pool) =>
+    (await db.query(
+      `SELECT c.oid::text AS oid, c.conname, pg_get_constraintdef(c.oid) AS d FROM pg_constraint c
+        WHERE c.conrelid = 'public.client_runs'::regclass AND c.contype = 'c' AND pg_get_constraintdef(c.oid) ~ $1`,
+      [TRIGGER_CHECK]
+    )).rows;
+  const valuesOf = (def) => [...def.matchAll(/'([^']*)'/g)].map((m) => m[1]);
+  const [before] = await trig();
+  await pool.query(file);
+  const first = await trig();
+  await pool.query(file);
+  const second = await trig();
+  check("applied: one trigger check, taking every trigger it took before and 'pull'",
+    first.length === 1 && valuesOf(first[0].d).includes("pull") && valuesOf(before?.d ?? "").every((t) => valuesOf(first[0].d).includes(t)) &&
+      ["run_now", "scheduled", "onboarding"].every((t) => valuesOf(first[0].d).includes(t)), JSON.stringify({ before, first }));
+  check("... applied again it changes nothing: the check is not rebuilt (same constraint, same definition)",
+    second.length === 1 && second[0].oid === first[0].oid && second[0].d === first[0].d, JSON.stringify(second));
+  const tables = ["clay_company_asks", "maps_runs"];
+  const open = await one(
+    `SELECT bool_and(c.relrowsecurity) AS rls,
+            (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid IN (SELECT to_regclass('public.' || x) FROM unnest($1::text[]) x)) AS policies,
+            bool_or(has_table_privilege(r, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')) AS t,
+            bool_or(has_any_column_privilege(r, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')) AS col,
+            count(DISTINCT c.oid)::int AS n
+       FROM pg_class c, unnest(ARRAY['anon', 'authenticated']) r
+      WHERE c.oid IN (SELECT to_regclass('public.' || x) FROM unnest($1::text[]) x)`,
+    [tables]
+  );
+  check("clay_company_asks and maps_runs: RLS on, no policy, nothing for anon or authenticated",
+    open?.n === 2 && open.rls === true && open.policies === 0 && open.t === false && open.col === false, JSON.stringify(open));
+  const seqs = await one(
+    `SELECT count(*)::int AS n FROM pg_class c JOIN pg_depend d ON d.objid = c.oid AND d.deptype IN ('a', 'i')
+      WHERE c.relkind = 'S' AND d.refobjid IN (SELECT to_regclass('public.' || x) FROM unnest($1::text[]) x)`,
+    [tables]
+  );
+  check("... no sequence to open (natural keys and a uuid); 161 revokes any they ever own", seqs?.n === 0 && /REVOKE ALL ON SEQUENCE %s FROM anon, authenticated/.test(file));
+  check("161 is one transaction with its timeouts, ending in a check of the end state, and seeds no setting",
+    /\nBEGIN;\n(?:--[^\n]*\n)*SET LOCAL lock_timeout = '5s';\nSET LOCAL statement_timeout = '60s';/.test(file) && /-- ── The end state, or nothing/.test(file) &&
+      /\nCOMMIT;\n/.test(file) && !/INSERT INTO enrich_settings/i.test(file) && !/UPDATE enrich_settings/i.test(file));
+
+  section("B6. The trigger 'pull' in use, and maps_runs' rules (rolled back)");
+  const P1 = tag("P161");
+  await rolledBack(async (c) => {
+    const r = {};
+    const run = (trigger, status = "done") =>
+      codeOf(c, `INSERT INTO client_runs (client_tag, trigger, mode, status, finished_at) VALUES ($1, $2, 'live', $3, CASE WHEN $3 IN ('queued', 'running', 'waiting', 'finishing') THEN NULL ELSE now() END)`,
+        [P1, trigger, status]);
+    r.pull = await run("pull");
+    r.other = await run("other");
+    r.pullOpen = await run("pull", "queued");
+    r.runNowOpen = await run("run_now", "running");
+    r.secondPull = await run("pull", "waiting");
+    check("a client run with the trigger 'pull' is taken, 'other' still refused; one open run per client, whatever its trigger",
+      r.pull === null && r.other === "23514" && r.pullOpen === null && r.runNowOpen === "23505" && r.secondPull === "23505", JSON.stringify(r));
+
+    const m = {};
+    const ins = (cols, vals, params = []) => codeOf(c, `INSERT INTO maps_runs (${cols}) VALUES (${vals})`, params);
+    const rid = randomUUID();
+    m.start = await ins("request_id, client_tag, source, requested_by", "$1, $2, 'aiark_tab', $3", [rid, P1, randomUUID()]);
+    const row = (await c.query(`SELECT status, run_id, counts, last_answer FROM maps_runs WHERE request_id = $1`, [rid])).rows[0];
+    m.sameRequest = await ins("request_id, client_tag, source", "$1, $2, 'aiark_tab'", [rid, P1]);
+    m.noKey = await ins("client_tag, source", "$1, 'lead_run'", [P1]);
+    m.preparing = await ins("client_tag, source, status, run_id, counts, last_answer",
+      `$1, 'lead_run', 'preparing', 'cr161-run-1', '{"searches": 12}', '{"status": "preparing"}'`, [P1]);
+    m.sameRun = await ins("client_tag, source, status, run_id", "$1, 'aiark_tab', 'done', 'cr161-run-1'", [P1]);
+    m.refused = await ins("client_tag, source, status, last_answer", `$1, 'aiark_tab', 'refused', '{"code": "run_open"}'`, [P1]);
+    m.statusNoRun = await ins("client_tag, source, status", "$1, 'aiark_tab', 'scraping'", [P1]);
+    m.badStatus = await ins("client_tag, source, status, run_id", "$1, 'aiark_tab', 'paused', 'cr161-run-2'", [P1]);
+    m.badSource = await ins("client_tag, source", "$1, 'sheet'", [P1]);
+    m.badRunId = await ins("client_tag, source, status, run_id", "$1, 'aiark_tab', 'scraping', 'a/b'", [P1]);
+    m.lowerTag = await ins("client_tag, source", "lower($1), 'aiark_tab'", [P1]);
+    m.longTag = await ins("client_tag, source", "$1, 'aiark_tab'", [`${PREFIX}${"X".repeat(41 - PREFIX.length)}`]);
+    m.tag40 = await ins("client_tag, source", "$1, 'aiark_tab'", [`${PREFIX}${"X".repeat(40 - PREFIX.length)}`]);
+    m.badAnswer = await ins("client_tag, source, last_answer", `$1, 'aiark_tab', '["x"]'`, [P1]);
+    m.badCounts = await ins("client_tag, source, counts", `$1, 'aiark_tab', '"x"'`, [P1]);
+    check("maps_runs: keyed by the request id it makes (one per click: sent again, refused), starting with no run, counts {} and no answer yet",
+      m.start === null && m.sameRequest === "23505" && m.noKey === null && row?.status === "starting" && row.run_id === null && same(row.counts, {}) && row.last_answer === null,
+      JSON.stringify({ m, row }));
+    check("... the scraper's run once it answers, never two rows for one run; refused with no run; the scraper's statuses need its run",
+      m.preparing === null && m.sameRun === "23505" && m.refused === null && m.statusNoRun === "23514", JSON.stringify(m));
+    check("... refused: a status or a source out of the lists, a run id that could break a path, a tag not as client_tags holds it or over 40, an answer or counts that aren't objects",
+      m.badStatus === "23514" && m.badSource === "23514" && m.badRunId === "23514" && m.lowerTag === "23514" && m.longTag === "23514" && m.tag40 === null &&
+        m.badAnswer === "23514" && m.badCounts === "23514", JSON.stringify(m));
+    const key = (await c.query(`SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conrelid = 'public.maps_runs'::regclass AND contype = 'p'`)).rows[0]?.d;
+    const trg = (await c.query(`SELECT count(*)::int AS n FROM pg_trigger WHERE tgrelid IN ('public.maps_runs'::regclass, 'public.clay_company_asks'::regclass) AND tgname LIKE 'trg_%_updated_at'`)).rows[0].n;
+    check("... its key is request_id; both tables keep updated_at", key === "PRIMARY KEY (request_id)" && trg === 2, JSON.stringify({ key, trg }));
+  });
+  check("... every one of these rows rolled back",
+    (await one(`SELECT (SELECT count(*)::int FROM maps_runs WHERE starts_with(client_tag, $1)) + (SELECT count(*)::int FROM client_runs WHERE starts_with(client_tag, $1)) AS n`, [PREFIX])).n === 0);
+
+  section("B7. The trigger check is rebuilt from the live list (rolled back)");
+  const i = file.indexOf("-- ── client_runs trigger 'pull'");
+  const j = file.indexOf("-- ── The companies run 2 has asked Clay about", i + 1);
+  const block = i >= 0 && j > i ? file.slice(i, j) : "";
+  check("161's trigger block found", block.includes("DO $$") && block.includes("END $$;"));
+  const failure = async (p) => {
+    try {
+      await p;
+      return null;
+    } catch (e) {
+      return e;
+    }
+  };
+  const con = second[0]?.conname;
+  const d = await pool.connect();
+  try {
+    await d.query("BEGIN");
+    await d.query("SET LOCAL lock_timeout = '5s'");
+    // A trigger production gained since 156, and no 'pull' yet (a check left NOT VALID too): the block keeps the one and adds the other.
+    const now = valuesOf(second[0].d).filter((t) => t !== "pull");
+    await d.query(`ALTER TABLE client_runs DROP CONSTRAINT ${con}`);
+    await d.query(`ALTER TABLE client_runs ADD CONSTRAINT ${con} CHECK (trigger IN (${[...now, "zz_crtest_trigger"].map((t) => `'${t}'`).join(", ")})) NOT VALID`);
+    await d.query(block);
+    const [after] = await trig(d);
+    check("a trigger added to the live check since 156 is kept, and 'pull' added",
+      Boolean(after) && valuesOf(after.d).includes("zz_crtest_trigger") && valuesOf(after.d).includes("pull") && now.every((t) => valuesOf(after.d).includes(t)) && !/NOT VALID/.test(after.d),
+      after?.d);
+    await d.query("SAVEPOINT shape");
+    await d.query(`ALTER TABLE client_runs DROP CONSTRAINT ${con}`);
+    await d.query(`ALTER TABLE client_runs ADD CONSTRAINT ${con} CHECK (trigger IN ('run_now', 'scheduled', 'onboarding') AND trigger <> 'zz_crtest') NOT VALID`);
+    const odd = await failure(d.query(block));
+    check("... a trigger check of another shape (more than a list) stops 161", /is not "one of a list", so it is left alone/.test(odd?.message ?? ""), odd?.message);
+    await d.query("ROLLBACK TO SAVEPOINT shape");
+    await d.query("SAVEPOINT shape2");
+    await d.query(`ALTER TABLE client_runs DROP CONSTRAINT ${con}`);
+    await d.query(`ALTER TABLE client_runs ADD CONSTRAINT ${con} CHECK (trigger <> '') NOT VALID`);
+    const none = await failure(d.query(block));
+    check("... and so does one it can't find as a list", /should have one trigger check, it has 0/.test(none?.message ?? ""), none?.message);
+    await d.query("ROLLBACK TO SAVEPOINT shape2");
+  } finally {
+    await d.query("ROLLBACK").catch(() => {});
+    d.release();
+  }
+  const back = await trig();
+  check("... all of it rolled back: the check as 161 left it", back.length === 1 && back[0].oid === second[0].oid && back[0].d === second[0].d, JSON.stringify(back));
 }
 
 // ── C. A company pull started the worker's way ──────────────────────────────
@@ -2765,7 +3041,9 @@ try {
   GEO = await loadGeo(pool);
   partA();
   await partA6();
+  partPull();
   await partB();
+  await partB161();
   await partC();
   await partD();
   partE();

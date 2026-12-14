@@ -46,7 +46,12 @@
 // company is fetched from Clay. claySearchFrom() reads it, cleanClaySearch()
 // checks the settings sheet's edits. clay_companies needs company pulls on for
 // the client; clay_people needs people runs and company pulls (each person's
-// company row is worked by the company pipeline).
+// company row is worked by the company pipeline). clay_search.at_companies
+// (161, no seed: a missing key reads as its defaults) holds run 2's numbers,
+// "Find People from LinkedIn (Clay): at its companies": its size in a lead
+// run, the days before a company is asked about again, the companies in one
+// query and whether its query keeps to the client's own states. Nothing reads
+// them yet.
 
 import { createHash } from "node:crypto";
 
@@ -126,6 +131,10 @@ export const PEOPLE_PER_COMPANY = 13;
  *   run_size            a lead run's Clay step (run_sizes.people and run_sizes.companies); a pull's size has the same bounds
  *   query_chars         the longest query sent to Clay (8,000 until the pilot shows longer is safe)
  *   exclude_max         held records left out inside a query (Clay documents 1,000 identifiers a list)
+ *   at_companies        run 2, "Find People from LinkedIn (Clay): at its companies" (161):
+ *     run_size          its size in a lead run (0: lead runs make no run 2)
+ *     recheck_days      the days, from when a company settles, before run 2 asks about it again
+ *     batch_ids         the most company domains in one run-2 query (clay.filter_to_companies)
  */
 export const CLAY_SEARCH_RANGES = Object.freeze({
   page_size: Object.freeze({ min: 1, max: 500 }),
@@ -134,6 +143,11 @@ export const CLAY_SEARCH_RANGES = Object.freeze({
   run_size: Object.freeze({ min: 1, max: 50_000 }),
   query_chars: Object.freeze({ min: 1_000, max: 100_000 }),
   exclude_max: Object.freeze({ min: 0, max: 1_000 }),
+  at_companies: Object.freeze({
+    run_size: Object.freeze({ min: 0, max: 50_000 }),
+    recheck_days: Object.freeze({ min: 0, max: 365 }),
+    batch_ids: Object.freeze({ min: 1, max: 1_000 }),
+  }),
 });
 
 /**
@@ -259,6 +273,9 @@ export const SETTINGS_DEFAULTS = frozen({
    * The Clay searches (158): off, no client. Small sizes for lead runs (200 people, 500 companies), 100
    * results a page, 15% of the period's results kept back, queries of at most 8,000 characters holding at
    * most 200 held records (only as many as fit), each person's company built from their job (free).
+   * at_companies (161, not seeded): run 2's size in a lead run 200, a company asked about again 90 days
+   * after it settles, at most 200 company domains a query (until the probe shows more is safe), and its
+   * query kept to the client's own states.
    */
   clay_search: {
     enabled: false,
@@ -270,6 +287,7 @@ export const SETTINGS_DEFAULTS = frozen({
     query_chars: 8000,
     exclude_max: 200,
     people_company_lookup: false,
+    at_companies: { run_size: 200, recheck_days: 90, batch_ids: 200, state_guard: true },
   },
   /** The excluded keywords of a client with no LinkedIn row (D-P4-5): empty until the seed writes them. */
   linkedin_starter_keywords: { items: [], version: null, source: null, sha256: null, seeded_at: null },
@@ -675,15 +693,17 @@ export function scraperCardsFrom(v) {
 }
 
 /**
+ * @typedef {{ run_size: number, recheck_days: number, batch_ids: number, state_guard: boolean }} ClayAtCompanies
  * @typedef {{ enabled: boolean, tags: string[], page_size: number, people_per_company: number, reserve_pct: number,
  *             run_sizes: { people: number, companies: number }, query_chars: number, exclude_max: number,
- *             people_company_lookup: boolean }} ClaySearch
+ *             people_company_lookup: boolean, at_companies: ClayAtCompanies }} ClaySearch
  */
 
 /**
  * The Clay searches' setting as stored (migration 158), laid over the
  * defaults field by field: a value of the wrong type or out of range reads as
- * its default, and a missing row reads as off with no client.
+ * its default, and a missing row reads as off with no client. Run 2's numbers
+ * (at_companies, 161) read the same way, each on its own.
  *
  * @param {unknown} v
  * @returns {ClaySearch}
@@ -693,6 +713,8 @@ export function claySearchFrom(v) {
   const d = SETTINGS_DEFAULTS.clay_search;
   const R = CLAY_SEARCH_RANGES;
   const sizes = objectOr(s.run_sizes);
+  const at = objectOr(s.at_companies);
+  const A = R.at_companies;
   return {
     enabled: bool(s.enabled, d.enabled),
     tags: tagsOf(s.tags),
@@ -706,6 +728,12 @@ export function claySearchFrom(v) {
     query_chars: whole(s.query_chars, R.query_chars.min, R.query_chars.max, d.query_chars),
     exclude_max: whole(s.exclude_max, R.exclude_max.min, R.exclude_max.max, d.exclude_max),
     people_company_lookup: bool(s.people_company_lookup, d.people_company_lookup),
+    at_companies: {
+      run_size: whole(at.run_size, A.run_size.min, A.run_size.max, d.at_companies.run_size),
+      recheck_days: whole(at.recheck_days, A.recheck_days.min, A.recheck_days.max, d.at_companies.recheck_days),
+      batch_ids: whole(at.batch_ids, A.batch_ids.min, A.batch_ids.max, d.at_companies.batch_ids),
+      state_guard: bool(at.state_guard, d.at_companies.state_guard),
+    },
   };
 }
 
@@ -739,6 +767,25 @@ export function cleanClaySearch(input, stored) {
       };
     }
   }
+  // Run 2's numbers (161): each field left out keeps its stored value.
+  let at = before.at_companies;
+  if (v.at_companies !== undefined) {
+    if (!isObject(v.at_companies)) {
+      errors.push("Clay searches: run 2's settings must be its size in a lead run, the days before a company is asked again, the companies a query and the state guard.");
+    } else {
+      const a = /** @type {Record<string, unknown>} */ (v.at_companies);
+      const A = R.at_companies;
+      const was = before.at_companies;
+      at = {
+        run_size: a.run_size === undefined ? was.run_size : c.num(a.run_size, A.run_size.min, A.run_size.max, "Clay searches: run 2's size in a lead run (0: no run 2)"),
+        recheck_days: a.recheck_days === undefined
+          ? was.recheck_days
+          : c.num(a.recheck_days, A.recheck_days.min, A.recheck_days.max, "Clay searches: the days before run 2 asks about a company again"),
+        batch_ids: a.batch_ids === undefined ? was.batch_ids : c.num(a.batch_ids, A.batch_ids.min, A.batch_ids.max, "Clay searches: the companies in one run-2 query"),
+        state_guard: a.state_guard === undefined ? was.state_guard : c.flag(a.state_guard, "Clay searches: keeping run 2 to the client's own states"),
+      };
+    }
+  }
   /** @type {ClaySearch} */
   const value = {
     enabled: pick("enabled", (x) => c.flag(x, "Clay searches")),
@@ -750,6 +797,7 @@ export function cleanClaySearch(input, stored) {
     query_chars: pick("query_chars", (x) => c.num(x, R.query_chars.min, R.query_chars.max, "Clay searches: the longest query (characters)")),
     exclude_max: pick("exclude_max", (x) => c.num(x, R.exclude_max.min, R.exclude_max.max, "Clay searches: held records left out in a query")),
     people_company_lookup: pick("people_company_lookup", (x) => c.flag(x, "Clay searches: fetching each person's company from Clay")),
+    at_companies: at,
   };
   return errors.length ? { value: null, errors } : { value, errors };
 }

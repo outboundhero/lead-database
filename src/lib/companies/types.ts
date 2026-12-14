@@ -207,7 +207,9 @@ export interface PipelineSettings {
  * results a pull never goes under (15%: the one limit, no other cap), the lead
  * runs' Clay step sizes, the longest query and the most held records left out
  * inside one, and whether each person's company is fetched from Clay (1 result
- * each) or built from their job (free). Ships off.
+ * each) or built from their job (free). Ships off. at_companies (161, not
+ * seeded) holds run 2's numbers, "Find People from LinkedIn (Clay): at its
+ * companies".
  */
 export interface ClaySearchSettings {
   enabled: boolean;
@@ -219,6 +221,21 @@ export interface ClaySearchSettings {
   query_chars: number;
   exclude_max: number;
   people_company_lookup: boolean;
+  at_companies: ClayAtCompaniesSettings;
+}
+
+/**
+ * Run 2's numbers (clay_search.at_companies, 161; a missing key reads as these
+ * defaults): its size in a lead run (200; 0: lead runs make no run 2), the days
+ * from when a company settles before it is asked about again (90), the most
+ * company domains in one query (200) and whether the query keeps to the
+ * client's own states (on).
+ */
+export interface ClayAtCompaniesSettings {
+  run_size: number;
+  recheck_days: number;
+  batch_ids: number;
+  state_guard: boolean;
 }
 
 /**

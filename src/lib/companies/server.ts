@@ -232,8 +232,13 @@ export function normalizeSettings(rows: { key: string; value: unknown }[]): Pipe
     linkedin_sources: { enabled: s.linkedin_sources.enabled, tags: [...s.linkedin_sources.tags], people_per_company: s.linkedin_sources.people_per_company },
     // A missing row (before its first save) reads as switched off.
     aiark_clay_lists: { enabled: s.aiark_clay_lists.enabled, tags: [...s.aiark_clay_lists.tags] },
-    // The Clay searches (158): a missing row (before 158) reads as off with no client.
-    clay_search: { ...s.clay_search, tags: [...s.clay_search.tags], run_sizes: { ...s.clay_search.run_sizes } },
+    // The Clay searches (158): a missing row (before 158) reads as off with no client; run 2's numbers (161) as their defaults.
+    clay_search: {
+      ...s.clay_search,
+      tags: [...s.clay_search.tags],
+      run_sizes: { ...s.clay_search.run_sizes },
+      at_companies: { ...s.clay_search.at_companies },
+    },
     // Promotion's switch and client list, the push into campaigns (140), and what the sheet says of it; min_fit_score
     // and batch_max stay server side.
     promotion: {
@@ -661,6 +666,13 @@ export function cleanSettingsInput(
     diff("longest Clay query (characters)", cs0.query_chars, claySearch.query_chars, fmt);
     diff("held records left out in a Clay query", cs0.exclude_max, claySearch.exclude_max, fmt);
     diff("fetching each person's company from Clay", cs0.people_company_lookup, claySearch.people_company_lookup, said);
+    // Run 2's numbers (161).
+    const at0 = cs0.at_companies;
+    const at1 = claySearch.at_companies;
+    diff("a lead run's Clay run 2 (people at its companies)", at0.run_size, at1.run_size, fmt);
+    diff("days before Clay's run 2 asks about a company again", at0.recheck_days, at1.recheck_days, fmt);
+    diff("companies in one run-2 Clay query", at0.batch_ids, at1.batch_ids, fmt);
+    diff("run 2 kept to the client's own states", at0.state_guard, at1.state_guard, said);
     claySearchChanged = changes.length > beforeClaySearch;
   }
   // The four rows below are written only when they change (a save of the
@@ -854,7 +866,12 @@ export function settingsInputOf(v: PipelineSettings): SettingsInput {
     models,
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
     aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] },
-    clay_search: { ...v.clay_search, tags: [...v.clay_search.tags], run_sizes: { ...v.clay_search.run_sizes } },
+    clay_search: {
+      ...v.clay_search,
+      tags: [...v.clay_search.tags],
+      run_sizes: { ...v.clay_search.run_sizes },
+      at_companies: { ...v.clay_search.at_companies },
+    },
     promotion: { promote_to_leads: v.promotion.promote_to_leads, tags: [...v.promotion.tags], auto_push: v.promotion.auto_push },
     overlap_sharing: {
       ...v.overlap_sharing,

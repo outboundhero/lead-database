@@ -9,9 +9,10 @@
 // routes and the worker's Clay loop.
 //
 // LOCAL DATABASE ONLY, under the shared local-database lock. It applies 158
-// (idempotent) and leaves it applied; it writes made-up clay_quota rows
-// (workspace ids starting cltest-) and removes them; it saves every
-// enrich_settings row the settings route reads and puts them back as they were.
+// and 161 (each idempotent) and leaves them applied; it writes made-up
+// clay_quota rows (workspace ids starting cltest-) and removes them; it saves
+// every enrich_settings row the settings route reads and puts them back as
+// they were.
 // Parts E and R make made-up clients (tags starting CLTEST_), their tables,
 // Clay pulls, rows and records, switch company pulls and the Clay searches on
 // for those clients only, and remove all of it and put the switches back.
@@ -25,7 +26,8 @@
 // key the checks use is made up at run time, and every console line is kept
 // and searched for it at the end.
 //
-//   A. no database: the setting (defaults = 158's seed, reading, the save's
+//   A. no database: the setting (defaults = 158's seed, but for run 2's
+//      numbers, at_companies, which 161 adds unseeded; reading, the save's
 //      checks, the three switches), the allowance (period and search quotas,
 //      the reserve, a page's size, a Start's room, the run of failed pages,
 //      a 402's limit and reset, the pause), the refusals, the key's checks,
@@ -47,10 +49,12 @@
 //      of another shape stops it), the lane check unchanged, the setting row
 //      seeded off, the new column, applied twice; migration 159 (LinkedIn (AI
 //      Ark data) switched off with its clients kept, nothing else touched, run
-//      twice, a missing or odd row left as it is; rolled back)
+//      twice, a missing or odd row left as it is; rolled back); migration 161's
+//      clay_company_asks (server-only, its checks and its key; rolled back)
 //   S. the settings route: clay_search read off, saved for a made-up client
 //      with its audit line, refused when wrong, a field left out kept, a key
-//      the sheet doesn't know kept
+//      the sheet doesn't know kept; run 2's numbers (at_companies) read as
+//      their defaults, saved with their audit line, refused out of range
 //   H. the worker's free reads: /me once, the balance every 15 minutes, a
 //      failure in plain words, no email; the worker's wiring (the Clay loop,
 //      waited for at shutdown, counted in the drain, the clay_search capability)
@@ -209,24 +213,34 @@ const q = (s) => `select from companies where industry in ("Facilities Services"
 function partA() {
   section("A1. The clay_search setting as read (shipped off) and as 158 seeds it");
   const D = SETTINGS_DEFAULTS.clay_search;
-  check("the defaults: off, no client, 100 a page, 13 a company, 15% kept back, lead runs 200 people and 500 companies, 8,000 characters, 200 held records, no company lookup",
+  const AT = { run_size: 200, recheck_days: 90, batch_ids: 200, state_guard: true };
+  check("the defaults: off, no client, 100 a page, 13 a company, 15% kept back, lead runs 200 people and 500 companies, 8,000 characters, 200 held records, no company lookup; " +
+    "run 2 (161): 200 in a lead run, 90 days before a company is asked again, 200 companies a query, kept to the client's states",
     same(D, { enabled: false, tags: [], page_size: 100, people_per_company: 13, reserve_pct: 15, run_sizes: { people: 200, companies: 500 },
-      query_chars: 8000, exclude_max: 200, people_company_lookup: false }), JSON.stringify(D));
-  check("... 158 seeds exactly these", same(seeded(), D), JSON.stringify(seeded()));
+      query_chars: 8000, exclude_max: 200, people_company_lookup: false, at_companies: AT }), JSON.stringify(D));
+  const lead = { ...D };
+  delete lead.at_companies;
+  check("... 158 seeds exactly these but run 2's numbers (161 seeds nothing), which its row reads as their defaults",
+    same(seeded(), lead) && same(claySearchFrom(seeded()), D), JSON.stringify(seeded()));
   check("nothing stored, or something not a setting: the defaults", [undefined, null, [], "on", 5].every((x) => same(claySearchFrom(x), D)));
   check("... and settingsFrom with no row reads it off: no client is on", same(settingsFrom([]).clay_search, D) && !settingsFrom([]).flagOn("clay_search", "CLTEST_A"));
   const odd = claySearchFrom({
     enabled: "true", tags: [" cltest_a ", "CLTEST_A", "*", 7, ""], page_size: 501, people_per_company: 0, reserve_pct: 91, run_sizes: { people: 0, companies: 50_001 },
-    query_chars: 999, exclude_max: 1001, people_company_lookup: "yes",
+    query_chars: 999, exclude_max: 1001, people_company_lookup: "yes", at_companies: { run_size: -1, recheck_days: 366, batch_ids: 0, state_guard: "yes" },
   });
   check("a value of the wrong type or out of range reads as its default; tags trimmed, upper case, once each",
     same(odd, { ...D, tags: ["CLTEST_A"] }), JSON.stringify(odd));
+  check("... run 2's numbers each on their own: one bad field leaves the others as stored, and a block that isn't one reads as the defaults",
+    same(claySearchFrom({ at_companies: { run_size: 50_001, recheck_days: 30, batch_ids: 2.5, state_guard: false } }).at_companies, { ...AT, recheck_days: 30, state_guard: false }) &&
+      same(claySearchFrom({ at_companies: "on" }).at_companies, AT) && same(claySearchFrom({ at_companies: [1] }).at_companies, AT));
   const good = claySearchFrom({
     enabled: true, tags: ["cltest_a"], page_size: 500, people_per_company: 1, reserve_pct: 0, run_sizes: { people: 1, companies: 50_000 },
-    query_chars: 100_000, exclude_max: 0, people_company_lookup: true,
+    query_chars: 100_000, exclude_max: 0, people_company_lookup: true, at_companies: { run_size: 0, recheck_days: 0, batch_ids: 1, state_guard: false },
   });
+  const good2 = claySearchFrom({ at_companies: { run_size: 50_000, recheck_days: 365, batch_ids: 1_000, state_guard: true } }).at_companies;
   check("the bounds themselves are kept", good.page_size === 500 && good.people_per_company === 1 && good.reserve_pct === 0 &&
-    same(good.run_sizes, { people: 1, companies: 50_000 }) && good.query_chars === 100_000 && good.exclude_max === 0 && good.people_company_lookup === true);
+    same(good.run_sizes, { people: 1, companies: 50_000 }) && good.query_chars === 100_000 && good.exclude_max === 0 && good.people_company_lookup === true &&
+    same(good.at_companies, { run_size: 0, recheck_days: 0, batch_ids: 1, state_guard: false }) && same(good2, { run_size: 50_000, recheck_days: 365, batch_ids: 1_000, state_guard: true }));
 
   section("A2. The three switches");
   check("clay_search, clay_companies and clay_people are known switches", ["clay_search", "clay_companies", "clay_people"].every((f) => FLAGS.includes(f)));
@@ -267,7 +281,28 @@ function partA() {
   check("not an object: refused", cleanClaySearch(null, undefined).value === null && cleanClaySearch([], undefined).errors.length === 1);
   check("run sizes that aren't an object: refused", cleanClaySearch({ run_sizes: 5 }, undefined).value === null);
   check("the ranges are the sheet's", same(CLAY_SEARCH_RANGES.page_size, { min: 1, max: 500 }) && same(CLAY_SEARCH_RANGES.reserve_pct, { min: 0, max: 90 }) &&
-    same(CLAY_SEARCH_RANGES.run_size, { min: 1, max: 50_000 }));
+    same(CLAY_SEARCH_RANGES.run_size, { min: 1, max: 50_000 }) &&
+    same(CLAY_SEARCH_RANGES.at_companies, { run_size: { min: 0, max: 50_000 }, recheck_days: { min: 0, max: 365 }, batch_ids: { min: 1, max: 1_000 } }));
+  // Run 2's numbers (161).
+  const storedAt = { ...D, at_companies: { run_size: 0, recheck_days: 30, batch_ids: 150, state_guard: false } };
+  const atSaved = cleanClaySearch({ at_companies: { run_size: 300, recheck_days: 120, batch_ids: 1_000, state_guard: true } }, D);
+  check("run 2's numbers saved, the bounds included", same(atSaved.value?.at_companies, { run_size: 300, recheck_days: 120, batch_ids: 1_000, state_guard: true }) &&
+    same(cleanClaySearch({ at_companies: { run_size: 0, recheck_days: 0, batch_ids: 1, state_guard: false } }, D).value?.at_companies, { run_size: 0, recheck_days: 0, batch_ids: 1, state_guard: false }),
+    JSON.stringify(atSaved));
+  check("... a field of them left out keeps its stored value, and so does the block left out (before 161: the defaults)",
+    same(cleanClaySearch({ at_companies: { batch_ids: 175 } }, storedAt).value?.at_companies, { run_size: 0, recheck_days: 30, batch_ids: 175, state_guard: false }) &&
+      same(cleanClaySearch({ reserve_pct: 20 }, storedAt).value?.at_companies, storedAt.at_companies) && same(cleanClaySearch({ reserve_pct: 20 }, lead).value?.at_companies, AT));
+  const atBad = cleanClaySearch({ at_companies: { run_size: 50_001, recheck_days: 366, batch_ids: 0, state_guard: "on" } }, storedAt);
+  check("... out of range or not on or off: refused, each with its reason, nothing replaced",
+    atBad.value === null && atBad.errors.length === 4 && [
+      "Clay searches: run 2's size in a lead run (0: no run 2) must be a whole number from 0 to 50,000.",
+      "Clay searches: the days before run 2 asks about a company again must be a whole number from 0 to 365.",
+      "Clay searches: the companies in one run-2 query must be a whole number from 1 to 1,000.",
+      "Clay searches: keeping run 2 to the client's own states must be on or off.",
+    ].every((w) => atBad.errors.includes(w)), JSON.stringify(atBad.errors));
+  check("... and a run 2 block that isn't one: refused", cleanClaySearch({ at_companies: 5 }, storedAt).value === null &&
+    /^Clay searches: run 2's settings must be/.test(cleanClaySearch({ at_companies: [] }, storedAt).errors[0] ?? "") &&
+    cleanClaySearch({ at_companies: { run_size: -1 } }, storedAt).errors.length === 1);
 
   section("A4. The allowance: what an answer says, the reserve, a page's size");
   const pq = periodQuotaOf({ limit: 1_000_000, used: 400_000, remaining: 600_000, resets_at: "2027-01-01T00:00:00Z", display_message: "1M a year" });
@@ -992,6 +1027,90 @@ async function partM() {
     e.release();
   }
   check("... all of it rolled back: linkedin_sources as it was", same((await one(`SELECT value FROM enrich_settings WHERE key = 'linkedin_sources'`))?.value ?? null, stored?.value ?? null));
+
+  section("M5. 161: clay_company_asks, the companies run 2 has asked Clay about (server-only; its checks and its key, rolled back)");
+  // Idempotent, and left applied (test-client-runs.mjs part B5 applies it twice and checks the trigger it adds).
+  await pool.query(source("supabase/migrations/161_pull_trigger_clay_company_asks.sql"));
+  const asks = await one(
+    `SELECT c.relrowsecurity AS rls, (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid = c.oid) AS policies,
+            bool_or(has_table_privilege(r, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')) AS t,
+            bool_or(has_any_column_privilege(r, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')) AS col
+       FROM pg_class c, unnest(ARRAY['anon', 'authenticated']) r
+      WHERE c.oid = to_regclass('public.clay_company_asks')
+      GROUP BY c.oid, c.relrowsecurity`
+  );
+  check("clay_company_asks: RLS on, no policy, nothing granted to anon or authenticated", asks?.rls === true && asks.policies === 0 && asks.t === false && asks.col === false,
+    JSON.stringify(asks));
+  const askKey = await one(`SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conrelid = 'public.clay_company_asks'::regclass AND contype = 'p'`);
+  const askIdx = await one(`SELECT pg_get_indexdef(to_regclass('public.clay_company_asks_client_idx')) AS d`);
+  const askFks = await one(`SELECT count(*)::int AS n FROM pg_constraint WHERE conrelid = 'public.clay_company_asks'::regclass AND contype = 'f'`);
+  check("... keyed by the company row and demo, with no foreign key; read by client, demo, state and when settled",
+    askKey?.d === "PRIMARY KEY (company_row_id, demo)" && askFks?.n === 0 && /\(client_tag, demo, state, settled_at\)$/.test(askIdx?.d ?? ""), JSON.stringify({ askKey, askIdx, askFks }));
+  const k = await pool.connect();
+  try {
+    await k.query("BEGIN");
+    const codeOf = async (sql, params = []) => {
+      await k.query("SAVEPOINT x");
+      try {
+        await k.query(sql, params);
+        await k.query("RELEASE SAVEPOINT x");
+        return null;
+      } catch (e) {
+        await k.query("ROLLBACK TO SAVEPOINT x");
+        return e.code ?? "?";
+      }
+    };
+    // A made-up company row id and domain (no row behind them: the table has no foreign key).
+    const ask = (over = {}) => {
+      const row = { company_row_id: 990_000_001, client_tag: "CLTEST_ASK", domain: "asked-1.cltest.example", roles_total: 3, ...over };
+      const cols = Object.keys(row);
+      return codeOf(`INSERT INTO clay_company_asks (${cols.join(", ")}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(", ")})`, Object.values(row));
+    };
+    const settled = (why, over = {}) => ask({ state: "settled", settled_why: why, settled_at: new Date().toISOString(), ...over });
+    const a = {};
+    a.asking = await ask();
+    const row = (await k.query(`SELECT state, settled_why, settled_at, roles_done, demo FROM clay_company_asks WHERE company_row_id = 990000001 AND NOT demo`)).rows[0];
+    a.again = await ask({ domain: "asked-1b.cltest.example" });
+    a.demo = await ask({ demo: true });
+    a.found = await settled("found", { company_row_id: 990_000_002, found_row_id: 990_000_102, roles_done: ["facility_office"], last_run_id: randomUUID() });
+    a.allRoles = await settled("all_roles", { company_row_id: 990_000_003, roles_done: ["facility_office", "operations", "ceo"] });
+    a.refused = await settled("refused", { company_row_id: 990_000_004, refused: "x".repeat(500) });
+    check("a company asked: one row per company row, a demo ask beside a live one; asking by default with nothing settled; settled found, all_roles or refused",
+      a.asking === null && a.again === "23505" && a.demo === null && row?.state === "asking" && row.settled_why === null && row.settled_at === null && same(row.roles_done, []) &&
+        a.found === null && a.allRoles === null && a.refused === null, JSON.stringify({ a, row }));
+    const n = (i) => 990_000_010 + i;
+    a.badState = await ask({ company_row_id: n(1), state: "done" });
+    a.badWhy = await settled("gone", { company_row_id: n(2) });
+    a.settledNoWhy = await ask({ company_row_id: n(3), state: "settled", settled_at: new Date().toISOString() });
+    a.settledNoAt = await ask({ company_row_id: n(4), state: "settled", settled_why: "found" });
+    a.askingWithWhy = await ask({ company_row_id: n(5), settled_why: "all_roles", settled_at: new Date().toISOString() });
+    a.askingWithAt = await ask({ company_row_id: n(6), settled_at: new Date().toISOString() });
+    check("its checks: the state and why it settled in their lists, and why and when set exactly when settled",
+      a.badState === "23514" && a.badWhy === "23514" && a.settledNoWhy === "23514" && a.settledNoAt === "23514" && a.askingWithWhy === "23514" && a.askingWithAt === "23514",
+      JSON.stringify(a));
+    a.lowerTag = await ask({ company_row_id: n(7), client_tag: "cltest_ask" });
+    a.spacedTag = await ask({ company_row_id: n(8), client_tag: " CLTEST_ASK" });
+    a.emptyTag = await ask({ company_row_id: n(9), client_tag: "" });
+    a.upperDomain = await ask({ company_row_id: n(10), domain: "Asked.CLTEST.example" });
+    a.noDomain = await ask({ company_row_id: n(11), domain: null });
+    a.badRole = await ask({ company_row_id: n(12), roles_done: ["Facility Office"] });
+    a.nullRole = await ask({ company_row_id: n(13), roles_done: ["operations", null] });
+    a.manyRoles = await ask({ company_row_id: n(14), roles_done: Array.from({ length: 21 }, () => "ceo") });
+    a.noRoles = await ask({ company_row_id: n(15), roles_total: 0 });
+    a.tooManyTotal = await ask({ company_row_id: n(16), roles_total: 21 });
+    a.longRefused = await settled("refused", { company_row_id: n(17), refused: "x".repeat(501) });
+    check("... the tag as client_tags holds it, a lower-case domain, role keys (at most 20, none empty), 1 to 20 roles a round, Clay's words at most 500 characters",
+      a.lowerTag === "23514" && a.spacedTag === "23514" && a.emptyTag === "23514" && a.upperDomain === "23514" && a.noDomain === "23502" && a.badRole === "23514" &&
+        a.nullRole === "23514" && a.manyRoles === "23514" && a.noRoles === "23514" && a.tooManyTotal === "23514" && a.longRefused === "23514", JSON.stringify(a));
+    await k.query(`UPDATE clay_company_asks SET state = 'asking', settled_why = NULL, settled_at = NULL, roles_done = '{}', round_started_at = now()
+                    WHERE company_row_id = 990000003 AND NOT demo`);
+    check("... and a settled company starts a new round (asking again, nothing settled)",
+      (await k.query(`SELECT state FROM clay_company_asks WHERE company_row_id = 990000003 AND NOT demo`)).rows[0]?.state === "asking");
+  } finally {
+    await k.query("ROLLBACK").catch(() => {});
+    k.release();
+  }
+  check("... all of it rolled back", (await one(`SELECT count(*)::int AS n FROM clay_company_asks WHERE client_tag = 'CLTEST_ASK'`))?.n === 0);
 }
 
 // ── S. The settings route ───────────────────────────────────────────────────
@@ -1053,6 +1172,39 @@ async function partS() {
   const part = await call(settings.PUT, { body: edit((x) => { x.clay_search = { enabled: false }; }) });
   const r2 = await row();
   check("a field left out of clay_search keeps its stored value", part.status === 200 && r2.enabled === false && same(r2.tags, ["CLTEST_A"]) && r2.reserve_pct === want.reserve, JSON.stringify(r2));
+
+  // Run 2's numbers (clay_search.at_companies, 161): read as their defaults while the row lacks them, saved on their own with
+  // each change in the audit line, refused out of range.
+  now = await call(settings.GET);
+  const at0 = now.body.value.clay_search.at_companies;
+  check("run 2's numbers are read, as their defaults while the row lacks them", same(at0, claySearchFrom(await row()).at_companies) &&
+    ((await row()).at_companies !== undefined || same(at0, SETTINGS_DEFAULTS.clay_search.at_companies)), JSON.stringify(at0));
+  const atWant = {
+    run_size: at0.run_size === 0 ? 10 : 0,
+    recheck_days: at0.recheck_days === 30 ? 31 : 30,
+    batch_ids: at0.batch_ids === 150 ? 151 : 150,
+    state_guard: !at0.state_guard,
+  };
+  T.audits = [];
+  const atSave = await call(settings.PUT, { body: edit((x) => { x.clay_search.at_companies = { ...atWant }; }) });
+  const r3 = await row();
+  const onOff = (b) => (b ? "on" : "off");
+  check("run 2's numbers saved on their own, the rest of clay_search (and a key the sheet doesn't know) kept",
+    atSave.status === 200 && same(r3.at_companies, atWant) && r3.enabled === r2.enabled && same(r3.tags, r2.tags) && r3.reserve_pct === r2.reserve_pct && r3.note === "kept by the save",
+    JSON.stringify({ status: atSave.status, r3, errors: atSave.body?.errors }));
+  check("... each change in the audit line",
+    [`a lead run's Clay run 2 (people at its companies) ${fmt(at0.run_size)} to ${fmt(atWant.run_size)}`,
+      `days before Clay's run 2 asks about a company again ${fmt(at0.recheck_days)} to ${fmt(atWant.recheck_days)}`,
+      `companies in one run-2 Clay query ${fmt(at0.batch_ids)} to ${fmt(atWant.batch_ids)}`,
+      `run 2 kept to the client's own states ${onOff(at0.state_guard)} to ${onOff(atWant.state_guard)}`]
+      .every((w) => (atSave.body.changes ?? []).includes(w)) && T.audits.some((a) => a.action === "enrich_settings" && /Clay's run 2 asks about a company again/.test(a.details)),
+    JSON.stringify(atSave.body?.changes));
+  now = await call(settings.GET);
+  const atBad = await call(settings.PUT, {
+    body: edit((x) => { x.clay_search.at_companies = { run_size: 50_001, recheck_days: -1, batch_ids: 1_001, state_guard: "yes" }; }),
+  });
+  check("run 2's numbers out of range, or not on or off: refused (400) with every reason, nothing written",
+    atBad.status === 400 && (atBad.body.errors ?? []).length === 4 && same(await row(), r3), JSON.stringify(atBad.body?.errors));
   T.role = null;
 }
 
