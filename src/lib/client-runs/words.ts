@@ -3,9 +3,13 @@
 // (scripts/lib/client-runs/advance.mjs previewRun) as sentences, grouped the
 // way the run page shows them: what it found, what was skipped because we
 // already had it, what the client's rules left out, what went into campaigns,
-// what is still waiting, and what failed or was held back. No imports but
-// types: client components and the tests read it.
+// what is still waiting, and what failed or was held back. It also names each
+// step (STEP_LABELS): the worker writes no step label, so a text it keeps
+// names a step by its key in braces and stepWords puts the label in its place.
+// No imports but types and LINKEDIN_SHOWN (a constant): client components and
+// the tests read it.
 
+import { LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 import type {
   ClientRunMode,
   ClientRunStatus,
@@ -84,6 +88,38 @@ export const RUN_STATUS_HINT: Record<ClientRunStatus, string> = {
   cancelled: "Cancelled by a person. Nothing more was bought after that.",
   skipped: "Never started.",
 };
+
+/**
+ * What the run pages call each step (client_run_steps.step). The labels live here, on the screens' side: the
+ * worker names a step by its key in braces ("{people_linkedin}", stepRef in scripts/lib/client-runs/advance.mjs)
+ * in the texts it keeps, so what the screens call the LinkedIn sources (LINKEDIN_SHOWN) is never written (D2).
+ */
+export const STEP_LABELS: Record<ClientRunStepKey, string> = {
+  people_aiark: "AI Ark people search",
+  people_linkedin: `${LINKEDIN_SHOWN} people search`,
+  companies_aiark: "AI Ark company search",
+  companies_linkedin: `${LINKEDIN_SHOWN} company search`,
+  companies_maps: "Google Maps places",
+  decision_makers: "Decision makers at the run's companies",
+  general_emails: "General emails",
+  push: "Into the client's campaigns",
+};
+
+/** A step's label; anything that is not a step as it is. */
+export function stepLabel(step: string): string {
+  return Object.hasOwn(STEP_LABELS, step) ? STEP_LABELS[step as ClientRunStepKey] : step;
+}
+
+/**
+ * A text the worker kept (a run's note, a step's reason or log line, a needs-attention line) with each step it
+ * names by key ("Running: {people_aiark}, {companies_linkedin}.") in its label. Braces around anything that is
+ * not a step stay as they are.
+ */
+export function stepWords(text: string): string;
+export function stepWords(text: string | null): string | null;
+export function stepWords(text: string | null): string | null {
+  return text === null ? null : text.replace(/\{([a-z_]+)\}/g, (whole, key: string) => (Object.hasOwn(STEP_LABELS, key) ? STEP_LABELS[key as ClientRunStepKey] : whole));
+}
 
 export const STEP_STATUS_LABEL: Record<ClientRunStepStatus, string> = {
   pending: "Not started",

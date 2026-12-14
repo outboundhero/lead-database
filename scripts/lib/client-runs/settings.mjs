@@ -33,9 +33,9 @@ export const CLIENT_RUN_TRIGGERS = Object.freeze(["run_now", "scheduled", "onboa
  */
 export const CLIENT_RUN_STEPS = Object.freeze([
   "people_aiark", // raw people from AI Ark, one at a time with the database check (the AI Ark tab's pull)
-  "people_linkedin", // LinkedIn (AI Ark data) people by area
+  "people_linkedin", // the LinkedIn people search by area (on AI Ark)
   "companies_aiark", // AI Ark companies (a company pull)
-  "companies_linkedin", // LinkedIn (AI Ark data) companies (a company pull)
+  "companies_linkedin", // the LinkedIn company search (a company pull, on AI Ark)
   "companies_maps", // Google Maps places (watched until the run can start a scrape)
   "decision_makers", // the people at the run's companies (a people run)
   "general_emails", // each company row's general inboxes (watched)

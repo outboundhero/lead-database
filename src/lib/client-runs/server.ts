@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { workerState } from "@/lib/enrich/queries";
-import { CLIENT_RUNS_CAPABILITY, OPEN_STATUSES, STEP_LABELS } from "../../../scripts/lib/client-runs/advance.mjs";
+import { CLIENT_RUNS_CAPABILITY, OPEN_STATUSES } from "../../../scripts/lib/client-runs/advance.mjs";
 import { clientRunBudget, readClientRunSettings, SWITCHED_STEPS, triggerRefusal } from "../../../scripts/lib/client-runs/settings.mjs";
 import type {
   ClientRunBudget,
@@ -15,18 +15,20 @@ import type {
   RunsAnswer,
   StepPlan,
 } from "./types";
+import { stepLabel, stepWords } from "./words";
 
 // What the lead run routes read (/api/client-runs: the list, one run). The
 // tables are server-only (migration 155), so every read goes through the web
 // app's own pg pool, inside the caller's transaction. Nothing here writes:
 // Run now is createClientRun (scripts/lib/client-runs/advance.mjs), cancel is
-// cancelClientRun (scripts/lib/client-runs/cancel.mjs).
+// cancelClientRun (scripts/lib/client-runs/cancel.mjs). The worker names steps
+// by key in the texts it keeps ("{people_linkedin}"); every such text goes out
+// with the steps' labels in their place (stepWords in ./words.ts).
 
 const n = (v: unknown) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? 0 : Number(v));
 const nOrNull = (v: unknown) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 const strings = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
-const labelOf = (step: string) => (STEP_LABELS as Record<string, string>)[step] ?? step;
 
 /** ISO text of a timestamp column (pg gives a Date), or null. */
 function iso(v: unknown): string | null {
@@ -103,7 +105,7 @@ function summaryOf(r: RunRow, steps: StepRow[]): ClientRunSummary {
     mode: r.mode as ClientRunSummary["mode"],
     status,
     open: (OPEN_STATUSES as readonly string[]).includes(status),
-    note: (r.note as string | null) ?? null,
+    note: stepWords((r.note as string | null) ?? null),
     cycle_date: (r.cycle_date as string | null) ?? null,
     requested_by_name: (r.requested_by_name as string | null) ?? null,
     created_at: iso(r.created_at) ?? "",
@@ -116,9 +118,9 @@ function summaryOf(r: RunRow, steps: StepRow[]): ClientRunSummary {
     totals: totalsOf(r.totals),
     steps: steps.map((s) => ({
       step: s.step as ClientRunStepKey,
-      label: labelOf(String(s.step)),
+      label: stepLabel(String(s.step)),
       status: s.status as ClientRunStepView["status"],
-      reason: (s.reason as string | null) ?? null,
+      reason: stepWords((s.reason as string | null) ?? null),
       next_try_at: iso(s.next_try_at),
     })),
   };
@@ -211,18 +213,21 @@ function checksOf(totals: unknown): Record<string, RunCheck> | null {
   );
 }
 
+/** A step's preview plan, its reason (a step's own reason, or a check's) with the steps it names labelled. */
+const planOf = (p: StepPlan): StepPlan => (typeof p.reason === "string" ? { ...p, reason: stepWords(p.reason) } : p);
+
 function stepView(s: StepRow): ClientRunStepView {
   const log = Array.isArray(s.log) ? (s.log as Array<Record<string, unknown>>) : [];
   return {
     id: n(s.id),
     step: s.step as ClientRunStepKey,
-    label: labelOf(String(s.step)),
+    label: stepLabel(String(s.step)),
     position: n(s.position),
     lane: nOrNull(s.lane),
     status: s.status as ClientRunStepView["status"],
     engine: (s.engine as string | null) ?? null,
     engine_ids: strings(s.engine_ids),
-    plan: s.plan && typeof s.plan === "object" ? (s.plan as StepPlan) : null,
+    plan: s.plan && typeof s.plan === "object" ? planOf(s.plan as StepPlan) : null,
     size_requested: nOrNull(s.size_requested),
     budget_credits: nOrNull(s.budget_credits),
     credits_held: n(s.credits_held),
@@ -231,9 +236,9 @@ function stepView(s: StepRow): ClientRunStepView {
     attempts: n(s.attempts),
     next_try_at: iso(s.next_try_at),
     reason_code: (s.reason_code as string | null) ?? null,
-    reason: (s.reason as string | null) ?? null,
+    reason: stepWords((s.reason as string | null) ?? null),
     last_error: (s.last_error as string | null) ?? null,
-    log: log.map((l) => ({ at: String(l.at ?? ""), text: String(l.text ?? "") })),
+    log: log.map((l) => ({ at: String(l.at ?? ""), text: stepWords(String(l.text ?? "")) })),
     started_at: iso(s.started_at),
     finished_at: iso(s.finished_at),
   };
@@ -346,7 +351,7 @@ export async function runView(c: PoolClient, id: string): Promise<ClientRunView 
         severity: i.severity,
         count: n(i.count),
         samples: strings(i.samples).slice(0, 5),
-        message: String(i.message),
+        message: stepWords(String(i.message)),
         fix: i.fix ?? null,
         fix_link: i.fix_link ?? null,
         auto_retry: i.auto_retry === true,

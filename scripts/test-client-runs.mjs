@@ -124,7 +124,7 @@ import { ensureTable } from "./lib/enrich/templates.mjs";
 import { projectContact } from "./lib/enrich/project-contacts.mjs";
 import {
   advanceClientRun, advanceClientRuns, aiarkPullSize, CLIENT_RUNS_CAPABILITY, clientRunsWebConfig, companyChainBrake, companyPullSize, createClientRun,
-  cycleDay, LEASE_KEY, lookContext, OPEN_STATUSES, PAID_STEPS, releaseLease, STEP_LABELS, STEP_LANES, stepBudgets, takeLease,
+  cycleDay, LEASE_KEY, lookContext, OPEN_STATUSES, PAID_STEPS, releaseLease, STEP_LANES, stepBudgets, stepRef, takeLease,
 } from "./lib/client-runs/advance.mjs";
 import { runTotals, tallyRun, tallyStep } from "./lib/client-runs/tally.mjs";
 import { COMPANY_OUTCOMES, LISTED_OUTCOMES_V2 } from "./lib/enrich/company-template-v2.mjs";
@@ -1060,7 +1060,7 @@ async function partH() {
       Number(st.companies_aiark.credits_held) === companyChainBrake(cpull.size_requested, cpull.requests.length, 1000) && Number(st.companies_aiark.credits_held) <= 50);
   check("lane 3: LinkedIn off, so its people search is skipped, and its 67 credits pass to the next paid step still to start",
     st.people_linkedin.status === "skipped" && /LinkedIn searches are off/.test(st.people_linkedin.reason) && Number(st.companies_linkedin.budget_credits) === 49 + 67 &&
-      st.companies_linkedin.log.some((l) => /Took 67 credits the LinkedIn \(AI Ark data\) people search left unused/.test(l.text)));
+      st.companies_linkedin.log.some((l) => l.text === "Took 67 credits the {people_linkedin} left unused."));
   check("lane 4: Maps can't be started yet, so it watches and asks a person to start the scrape (a needs-attention line, for information)",
     st.companies_maps.status === "running" && /start the scrape in the scraper app/.test(st.companies_maps.reason) &&
       (await issuesOf(run.id)).some((i) => i.code === "maps_not_connected" && i.owner === "you" && i.severity === "info" && i.step === "companies_maps"));
@@ -1442,7 +1442,7 @@ async function partW() {
       ic.some((i) => i.code === "worker_old" && i.step === "companies_aiark" && i.owner === "our_team" && i.severity === "blocking" && i.fix === "Deploy the latest enrichment worker.") &&
       (await enginesOf(WC)).companies === 0, JSON.stringify([sc.companies_aiark.status, sc.companies_aiark.reason]));
   check("... its 50 credits passed to the next paid step still to start; the people search started",
-    logged(sc, "Took 50 credits the AI Ark company search left unused.") && sc.people_aiark.status === "running" && (await enginesOf(WC)).pulls === 1);
+    logged(sc, "Took 50 credits the {companies_aiark} left unused.") && sc.people_aiark.status === "running" && (await enginesOf(WC)).pulls === 1);
   await cancelEngines(WC);
 
   section("W3. The client's own switches: off company pulls (Maps), off the people runs' list (decision makers), the push off; the run still ends with what it found");
@@ -1525,8 +1525,8 @@ async function partS() {
     st.people_aiark.status === "stopped" && st.people_aiark.reason === `It stopped: ${floorStop}` && Number(st.people_aiark.credits_used) === 2 && Number(st.people_aiark.credits_held) === 0 &&
       iss.some((i) => i.code === "engine_stopped" && i.step === "people_aiark" && i.owner === "you" && i.severity === "partial"), JSON.stringify([st.people_aiark.status, st.people_aiark.reason]));
   check("the run: their 5 credits used, nothing held; the credits each left unused passed on",
-    Number(r1.used_credits) === 5 && Number(r1.held_credits) === 0 && logged(st, "Took 66 credits the AI Ark people search left unused.") &&
-      logged(st, "Took 47 credits the AI Ark company search left unused."), JSON.stringify({ used: r1.used_credits, held: r1.held_credits }));
+    Number(r1.used_credits) === 5 && Number(r1.held_credits) === 0 && logged(st, "Took 66 credits the {people_aiark} left unused.") &&
+      logged(st, "Took 47 credits the {companies_aiark} left unused."), JSON.stringify({ used: r1.used_credits, held: r1.held_credits }));
 
   section("S2. Every paid step ended but a row is still in work: finishing; past its days to finish it closes, saying what carries on");
   check("finishing, naming what is still going; not closed", r1.status === "finishing" && /^Finishing: the paid steps are done; still going: /.test(r1.note) && r1.paid_done_at && !r1.finished_at,
@@ -2002,7 +2002,7 @@ async function partR() {
     noPrice.status === 409 && noPrice.body.code === "no_price" && /price per credit isn't set/.test(noPrice.body.error) && pv.status === 201 && pv.body.created === true &&
       pv.body.run.mode === "preview" && pv.body.run.status === "queued" && pv.body.run.open === true, JSON.stringify([noPrice.body, pv.status]));
   check("... the run in the list's shape: its steps in the client's order, each named as the engine names it",
-    same(pv.body.run.steps.map((x) => x.step), [...CLIENT_RUN_STEPS]) && pv.body.run.steps.every((x) => x.label === STEP_LABELS[x.step]) && pv.body.run.tag === RN,
+    same(pv.body.run.steps.map((x) => x.step), [...CLIENT_RUN_STEPS]) && pv.body.run.steps.every((x) => x.label === words.STEP_LABELS[x.step]) && pv.body.run.tag === RN,
     JSON.stringify(pv.body.run.steps.map((x) => x.label)));
   check("a live click while the preview is still being planned: 409 already_open with the preview, saying so, nothing made",
     pvAgain.status === 409 && pvAgain.body.code === "already_open" && pvAgain.body.run.id === pv.body.run.id && /preview .* is being planned/.test(pvAgain.body.error) && (await runsOf(RN)) === 1,
@@ -2059,7 +2059,7 @@ async function partR() {
   const pr = pvView.body.run;
   check("a preview: its checks, each step with its plan in the client's order, the money it would get",
     pvView.status === 200 && pr.mode === "preview" && pr.status === "done" && same(Object.keys(pr.checks ?? {}).sort(), ["balance", "campaigns", "price", "receive"]) &&
-      pr.stepViews.map((x) => x.step).join() === CLIENT_RUN_STEPS.join() && pr.stepViews.every((x) => x.plan && x.label === STEP_LABELS[x.step]) &&
+      pr.stepViews.map((x) => x.step).join() === CLIENT_RUN_STEPS.join() && pr.stepViews.every((x) => x.plan && x.label === words.STEP_LABELS[x.step]) &&
       pr.stepViews.find((x) => x.step === "people_aiark").plan.would === "start" && pr.budget?.ok === false && pr.engines.length === 0,
     JSON.stringify({ checks: pr.checks, budget: pr.budget, would: pr.stepViews?.map((x) => x.plan?.would) }));
   await advanceClientRun(pool, live.body.run.id, await ctxFor(tx));
@@ -2069,6 +2069,14 @@ async function partR() {
     liveView.status === "running" && pa.status === "running" && pa.engine === "aiark_runs" && pa.engine_ids.length === 1 && liveView.held_credits > 0 &&
       liveView.budget?.ok === true && liveView.budget.credits === 333 && liveView.budget.steps?.people_aiark === 68 && liveView.checks === null &&
       liveView.issues.some((i) => i.code === "maps_not_connected" && i.owner === "you" && i.severity === "info" && i.state === "open"), JSON.stringify({ s: liveView.status, pa: pa?.status, held: liveView.held_credits }));
+  // The worker keeps step keys in its texts; the page's answer names the steps by their labels.
+  const storedNote = (await runRow(live.body.run.id)).note;
+  const shown = [liveView.note, ...liveView.stepViews.flatMap((x) => [x.reason, x.plan?.reason, ...x.log.map((l) => l.text)]), ...liveView.issues.map((i) => i.message)];
+  const ca = liveView.stepViews.find((x) => x.step === "companies_aiark");
+  check("... its note and reasons as the worker keeps them, steps by key (\"Running: {people_aiark}, …\"), and on the page by their labels, no key left",
+    storedNote.includes(stepRef("people_aiark")) && liveView.note === words.stepWords(storedNote) && liveView.note.includes(words.STEP_LABELS.people_aiark) &&
+      shown.filter(Boolean).every((x) => !/\{[a-z_]+\}/.test(x)) && ca?.reason?.startsWith("Started the AI Ark company search: a company pull of up to "),
+    JSON.stringify({ stored: storedNote, shown: liveView.note, ca: ca?.reason }));
   const eng = Object.fromEntries(liveView.engines.map((e) => [e.kind, e]));
   check("... the engine runs it started, each with its step: the AI Ark tab pull (with its table) and the company pull",
     eng.aiark_runs?.step === "people_aiark" && eng.aiark_runs.id === pa.engine_ids[0] && Boolean(eng.aiark_runs.table_id) && eng.aiark_runs.size > 0 &&
@@ -2203,6 +2211,16 @@ async function partR() {
   check("a preview's plan in words", same(plan, [
     "Up to 50 people from 2 searches, bought one at a time after the database check.", "Uses the standard filters for cleaning clients.", "At most 66 credits of its 68 credits.", "A made-up note.",
   ]) && words.planLines("companies_aiark", { searches: 3, size: 2500, part_size: 1000, ledger_skips: null, most_credits: 320 })[0] === "Up to 2,500 companies from 3 searches in parts of 1,000.", JSON.stringify(plan));
+  const { LINKEDIN_SHOWN } = await LOADER.srcModule("lib/linkedin/types.ts");
+  check("every step's label is the screens' own (words.ts), the LinkedIn steps' from LINKEDIN_SHOWN; the worker names a step by its key",
+    same(Object.keys(words.STEP_LABELS).sort(), [...CLIENT_RUN_STEPS].sort()) && words.STEP_LABELS.people_linkedin === `${LINKEDIN_SHOWN} people search` &&
+      words.STEP_LABELS.companies_linkedin === `${LINKEDIN_SHOWN} company search` && stepRef("people_linkedin") === "{people_linkedin}" &&
+      words.stepLabel("companies_maps") === "Google Maps places" && words.stepLabel("not_a_step") === "not_a_step");
+  check("stepWords: each step key the worker wrote in its label; anything else in braces as it is; nothing stays nothing",
+    words.stepWords(`Took 67 credits the ${stepRef("people_linkedin")} left unused.`) === `Took 67 credits the ${LINKEDIN_SHOWN} people search left unused.` &&
+      words.stepWords("Running: {people_aiark}, {companies_linkedin}; waiting: {push}.") ===
+        `Running: AI Ark people search, ${LINKEDIN_SHOWN} company search; waiting: Into the client's campaigns.` &&
+      words.stepWords("{not_a_step} {constructor} {} {Push}") === "{not_a_step} {constructor} {} {Push}" && words.stepWords(null) === null);
   const [runStatuses, stepStatuses] = statuses155();
   check("every status 155 allows for a run and for a step has its words and its badge",
     runStatuses?.length === 9 && stepStatuses?.length === 9 && same(Object.keys(words.RUN_STATUS_LABEL).sort(), runStatuses) && same(Object.keys(words.STEP_STATUS_LABEL).sort(), stepStatuses) &&
@@ -2237,12 +2255,12 @@ async function partR() {
   const esc = (x) => String(x).replace(/&/g, "&amp;").replace(/'/g, "&#x27;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const planned = html(parts.PreviewPlan, { run: pr });
   check("a preview: its checks, every step by name with what it would do",
-    planned.includes("Before buying") && CLIENT_RUN_STEPS.every((x) => planned.includes(esc(STEP_LABELS[x]))) && planned.includes("Would start") && planned.includes(esc("AI Ark's price per credit")),
+    planned.includes("Before buying") && CLIENT_RUN_STEPS.every((x) => planned.includes(esc(words.STEP_LABELS[x]))) && planned.includes("Would start") && planned.includes(esc("AI Ark's price per credit")),
     planned.slice(0, 300));
   const cancelled = (await LOADER.call(one1, { params: { id: runId } })).body.run;
   const cards = cancelled.stepViews.map((x) => html(sections.StepCard, { run: cancelled, step: x, engines: cancelled.engines.filter((e) => e.step === x.step) })).join("");
   check("a cancelled run: each step's card, its reason, what its engine spent, and a link to the engine's own page",
-    CLIENT_RUN_STEPS.every((x) => cards.includes(esc(STEP_LABELS[x]))) && cards.includes(esc(after.people_aiark.reason)) && cards.includes("4.5 credits spent of 68 credits") &&
+    CLIENT_RUN_STEPS.every((x) => cards.includes(esc(words.STEP_LABELS[x]))) && cards.includes(esc(after.people_aiark.reason)) && cards.includes("4.5 credits spent of 68 credits") &&
       cards.includes(`AI Ark pull ${pull.id.slice(0, 8)}: cancelled`) && cards.includes(`href="/leads/clay?t=${pull.table_id}"`) && cards.includes(`href="/leads/ai-ark?client=${RC}&amp;section=pull-companies"`) &&
       cards.includes("What happened"), cards.slice(0, 300));
   const money = html(parts.MoneyLine, { run: cancelled });

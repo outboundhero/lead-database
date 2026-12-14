@@ -1,4 +1,4 @@
-// Why a LinkedIn (AI Ark data) search can't be counted, pulled or run, in the
+// Why a LinkedIn search (on AI Ark) can't be counted, pulled or run, in the
 // words the routes answer (409): written once here, so the Companies tab's
 // routes (through src/lib/linkedin/server.ts) and the company pull's start
 // (start-company-pull.mjs, shared with the enrichment worker) never disagree.

@@ -13,6 +13,7 @@
 //   E. the Companies tab links to the AI Ark tab; no link opens a pull on the Clay tab
 //   F. sectionOf and aiArkHref (src/lib/aiark/sections.ts), run for real
 //   G. "LinkedIn (AI Ark data)" on screen, its hint, and every stored label as it was
+//      (the lead runs' step names included: on screen only, the worker keeps step keys)
 //
 // Placeholder tags only: the repo is public.
 //
@@ -62,6 +63,8 @@ const CANDIDATES = "src/components/companies/candidates-list.tsx";
 const PLAIN = "src/lib/companies/plain-words.ts";
 const LINKEDIN_LISTS = "src/components/aiark/linkedin-lists.tsx";
 const LISTS = "src/app/(app)/lists/page.tsx";
+// The lead runs' step names (client runs, P4): the worker writes step keys, and these words name the steps on screen.
+const RUN_WORDS = "src/lib/client-runs/words.ts";
 
 // ── A. The Clay tab ─────────────────────────────────────────────────────────
 
@@ -193,7 +196,7 @@ check("LINKEDIN_SHOWN is LinkedIn (AI Ark data)", linkedinTypes.LINKEDIN_SHOWN =
 const about = linkedinTypes.LINKEDIN_ABOUT;
 check("its hint: an AI Ark search with the client's places and keywords from its Clay LinkedIn search, AI Ark credits, no Clay",
   about === "An AI Ark search that uses the client's places and keywords from its Clay LinkedIn search. It runs on AI Ark and uses AI Ark credits. Clay is not used.");
-const ui = [PULL, PEOPLE, CARD, SHEET, CANDIDATES, PLAIN, LINKEDIN_LISTS, LISTS, AIARK, COMPANIES, CLAY, PANELS].map((p) => [p, source(p)]);
+const ui = [PULL, PEOPLE, CARD, SHEET, CANDIDATES, PLAIN, LINKEDIN_LISTS, LISTS, AIARK, COMPANIES, CLAY, PANELS, RUN_WORDS].map((p) => [p, source(p)]);
 const claims = ui.filter(([, text]) => /copy of LinkedIn|LinkedIn's data|LinkedIn data\b/i.test(text)).map(([p]) => p);
 check("no screen says where AI Ark's own data comes from (no 'copy of LinkedIn', no 'LinkedIn data')", claims.length === 0, claims.join(", "));
 // "LinkedIn profile reads" is another switch (AI steps reading LinkedIn pages), not this source.
@@ -203,7 +206,7 @@ const bare = ui
     /label="LinkedIn searches"/.test(text) || /LinkedIn: \{/.test(text))
   .map(([p]) => p);
 check("no bare 'LinkedIn' label left: no >LinkedIn<, \"LinkedIn\", (LinkedIn), \"LinkedIn …\", `LinkedIn …`", bare.length === 0, bare.join(", "));
-const importsShown = [PULL, PEOPLE, CARD, SHEET, PLAIN, LISTS, AIARK, COMPANIES, CLAY].filter((p) => !/import \{[^}]*\bLINKEDIN_SHOWN\b[^}]*\} from "@\/lib\/linkedin\/types";/.test(source(p)));
+const importsShown = [PULL, PEOPLE, CARD, SHEET, PLAIN, LISTS, AIARK, COMPANIES, CLAY, RUN_WORDS].filter((p) => !/import \{[^}]*\bLINKEDIN_SHOWN\b[^}]*\} from "@\/lib\/linkedin\/types";/.test(source(p)));
 check("each screen that names the source reads LINKEDIN_SHOWN", importsShown.length === 0, importsShown.join(", "));
 check("the source picker: AI Ark search or the panel's own name, and LinkedIn (AI Ark data), its hint or why it can't be used, wide enough",
   pull.includes('label: "AI Ark search",') && pull.includes('option("ai_ark", aiArk.label, false, aiArk.title)') &&
@@ -241,6 +244,11 @@ check("LINKEDIN_LABELS as it was, every value",
     }) && Object.isFrozen(LINKEDIN_LABELS));
 check("isLinkedinSource still matches the stored labels, and only them",
   Object.values(LINKEDIN_LABELS).every((l) => isLinkedinSource(l)) && !isLinkedinSource("Companies (AI Ark)") && !isLinkedinSource(null));
+const runWords = source(RUN_WORDS);
+check("the lead runs' LinkedIn steps are named on screen by LINKEDIN_SHOWN, and the worker names its steps by key (stepRef), never by label",
+  runWords.includes("people_linkedin: `${LINKEDIN_SHOWN} people search`,") && runWords.includes("companies_linkedin: `${LINKEDIN_SHOWN} company search`,") &&
+    /export const stepRef = \(step\) => `\{\$\{step\}\}`;/.test(source("scripts/lib/client-runs/advance.mjs")) &&
+    !/\bSTEP_LABELS\s*=/.test(source("scripts/lib/client-runs/advance.mjs")));
 const libNew = filesUnder("scripts/lib").filter(([, text]) => text.includes("AI Ark data")).map(([p]) => p);
 check("no stored label or worker message changed: nothing in scripts/lib says AI Ark data", libNew.length === 0, libNew.join(", "));
 

@@ -15,7 +15,7 @@
 //           once each add has finished and its leads are placed.
 //   lane 2  companies_aiark, then companies_linkedin: company pulls in parts
 //           (startCompanyPull, the shared start the Companies tab uses).
-//   lane 3  people_linkedin: LinkedIn (AI Ark data) people by area; then
+//   lane 3  people_linkedin: the LinkedIn people search by area (on AI Ark); then
 //           decision_makers: a people run over the run's own companies, once
 //           lane 2 is done and every company it brought has had its first
 //           pass, one person a company in the client's order (facility or
@@ -101,17 +101,13 @@ export const PAID_STEPS = Object.freeze(Object.keys(STEP_BUDGET_GROUP));
 export const STEP_LANES = Object.freeze({
   people_aiark: 1, push: 1, companies_aiark: 2, companies_linkedin: 2, people_linkedin: 3, decision_makers: 3, companies_maps: 4, general_emails: null,
 });
-/** What the run page calls each step. */
-export const STEP_LABELS = Object.freeze({
-  people_aiark: "AI Ark people search",
-  people_linkedin: "LinkedIn (AI Ark data) people search",
-  companies_aiark: "AI Ark company search",
-  companies_linkedin: "LinkedIn (AI Ark data) company search",
-  companies_maps: "Google Maps places",
-  decision_makers: "Decision makers at the run's companies",
-  general_emails: "General emails",
-  push: "Into the client's campaigns",
-});
+/**
+ * A step named in a text the run keeps (its note, a step's reason or a log line): the step's key in braces,
+ * "{people_linkedin}". The worker writes no step label: the run pages put each step's label in its place
+ * (STEP_LABELS and stepWords in src/lib/client-runs/words.ts), so what the screens call the LinkedIn
+ * sources is never written, as for every other stored label and worker message (D2).
+ */
+export const stepRef = (step) => `{${step}}`;
 /** A step that has ended, for its lane: the next step of the lane may start. */
 export const STEP_ENDED = Object.freeze(["done", "skipped", "stopped", "error", "needs_person", "cancelled"]);
 const ENDED = new Set(STEP_ENDED);
@@ -755,7 +751,7 @@ async function passOn(c, run, step, unused) {
   await c.query(`UPDATE client_run_steps SET budget_credits = coalesce(budget_credits, 0) + $2, log = $3::jsonb WHERE id = $1`, [
     next.id,
     left,
-    logWith(next.log, `Took ${plural(left, "credit")} the ${STEP_LABELS[step.step]} left unused.`),
+    logWith(next.log, `Took ${plural(left, "credit")} the ${stepRef(step.step)} left unused.`),
   ]);
 }
 
@@ -925,7 +921,7 @@ async function startEngine(pool, run, step, ctx, budget) {
   } catch (e) {
     const tries = Number(step.attempts ?? 0) + 1;
     const msg = String(e?.message ?? e).slice(0, 300);
-    ctx.log(`lead run ${String(run.id).slice(0, 8)}: ${STEP_LABELS[step.step]} could not be started (try ${tries} of ${START_TRIES}): ${msg}`);
+    ctx.log(`lead run ${String(run.id).slice(0, 8)}: step ${step.step} could not be started (try ${tries} of ${START_TRIES}): ${msg}`);
     if (tries >= START_TRIES) {
       return endUnstarted(pool, run, step, {
         status: "needs_person",
@@ -992,7 +988,7 @@ async function engineStart(c, run, step, ctx, budget, link) {
       const hold = companyChainBrake(total, res.run.requests.length, res.partSize);
       return {
         engine: "aiark_company_runs", id: res.run.id, size: total, hold, plan: p.plan,
-        text: `Started a ${source === "linkedin" ? "LinkedIn (AI Ark data)" : "AI Ark"} company pull of up to ${plural(total, "company", "companies")}${total > res.partSize ? ` in parts of ${fmt(res.partSize)}` : ""} (pull ${String(res.run.id).slice(0, 8)}; at most ${fmt(hold)} credits).`,
+        text: `Started the ${stepRef(step.step)}: a company pull of up to ${plural(total, "company", "companies")}${total > res.partSize ? ` in parts of ${fmt(res.partSize)}` : ""} (pull ${String(res.run.id).slice(0, 8)}; at most ${fmt(hold)} credits).`,
       };
     }
     case "people_linkedin":
@@ -1007,7 +1003,7 @@ async function engineStart(c, run, step, ctx, budget, link) {
         engine: "aiark_people_runs", id: res.id, size: Number(res.max_people), hold, plan: { ...p.plan, companies: Number(res.companies), searches: Number(res.batches) },
         text: dm
           ? `Started looking for decision makers at ${plural(Number(res.companies), "company", "companies")} of this run, one person a company (facility or office manager, then operations, then CEO or owner), at most ${plural(Number(res.max_people), "person", "people")} (people run ${String(res.id).slice(0, 8)}; at most ${fmt(hold)} credits).`
-          : `Started a LinkedIn (AI Ark data) people search of ${plural(Number(res.batches), "search", "searches")}, at most ${plural(Number(res.max_people), "person", "people")} (people run ${String(res.id).slice(0, 8)}; at most ${fmt(hold)} credits).`,
+          : `Started the ${stepRef(step.step)}: ${plural(Number(res.batches), "search", "searches")}, at most ${plural(Number(res.max_people), "person", "people")} (people run ${String(res.id).slice(0, 8)}; at most ${fmt(hold)} credits).`,
       };
     }
     default:
@@ -1318,13 +1314,13 @@ async function endRunning(pool, step, { status, code, reason }) {
 
 // ── The run's status, numbers and close ─────────────────────────────────────
 
-/** Plain words for an open run. */
+/** Plain words for an open run, its steps named by key (stepRef: the run pages show their labels). */
 function openNote(status, steps) {
-  const going = steps.filter((s) => s.status === "running").map((s) => STEP_LABELS[s.step]);
+  const going = steps.filter((s) => s.status === "running").map((s) => stepRef(s.step));
   const waiting = steps.filter((s) => s.status === "waiting");
   if (status === "finishing") return `Finishing: the paid steps are done${going.length ? `; still going: ${going.join(", ")}` : ""}.`;
-  if (status === "waiting" && waiting.length) return `Waiting: ${STEP_LABELS[waiting[0].step]}: ${waiting[0].reason ?? "waiting"}`;
-  return `Running: ${going.length ? going.join(", ") : "starting its steps"}${waiting.length ? `; waiting: ${waiting.map((s) => STEP_LABELS[s.step]).join(", ")}` : ""}.`;
+  if (status === "waiting" && waiting.length) return `Waiting: ${stepRef(waiting[0].step)}: ${waiting[0].reason ?? "waiting"}`;
+  return `Running: ${going.length ? going.join(", ") : "starting its steps"}${waiting.length ? `; waiting: ${waiting.map((s) => stepRef(s.step)).join(", ")}` : ""}.`;
 }
 
 /**

@@ -1253,12 +1253,23 @@ can switch them on in the settings." (that switch is not on the sheet yet).
   createClientRun's 409/404 with its words and code, writing nothing. Audit
   line `client_run`.
 - **`GET /api/client-runs/<id>`**: the run page's answer: the run, every step
-  (named by advance.mjs's `STEP_LABELS`, with its plan, counts, credits,
-  reasons and log), its needs-attention lines (open first), and the engine
-  runs it started (its AI Ark tab pulls with their tables, every part of its
-  company pulls through `filters.client_run`, its people runs, its push
-  batches). Counts only, as the worker tallied them: nothing is counted when
-  the page loads (`src/lib/client-runs/server.ts`).
+  (named by `STEP_LABELS` in `src/lib/client-runs/words.ts`, with its plan,
+  counts, credits, reasons and log), its needs-attention lines (open first),
+  and the engine runs it started (its AI Ark tab pulls with their tables,
+  every part of its company pulls through `filters.client_run`, its people
+  runs, its push batches). Counts only, as the worker tallied them: nothing is
+  counted when the page loads (`src/lib/client-runs/server.ts`).
+- **Step names are the screens' own:** the worker writes no step label. A text
+  it keeps (a run's note, a step's reason, plan reason or log line, a
+  needs-attention line) names a step by its key in braces (`stepRef` in
+  advance.mjs: "Running: {people_aiark}, {companies_linkedin}."), and
+  `server.ts` hands every such text out with the labels in their place
+  (`stepWords` in words.ts; braces around anything that is not a step stay).
+  So "LinkedIn (AI Ark data)" (`LINKEDIN_SHOWN`, which the LinkedIn steps'
+  labels read) is never written, as D2 decided for every stored label and
+  worker message; `scripts/test-tab-split.mjs` checks that nothing in
+  `scripts/lib` says "AI Ark data" and that the run words read
+  `LINKEDIN_SHOWN`.
 - **`POST /api/client-runs/cancel {id}`** (`cancelClientRun`,
   `scripts/lib/client-runs/cancel.mjs`): the run's steps locked, then the run
   (the worker's order). The engines it started are stopped with their own
