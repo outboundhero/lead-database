@@ -2,14 +2,15 @@
 // Checks for client runs (P4, migrations 155 and 156): step 1, the record and
 // the plumbing; step 2, the run engine; step 3, the routes and the pages; and
 // step 4's checks of what was not yet covered. LOCAL DATABASE ONLY: it makes
-// made-up clients (tags starting CRTEST_) with their rules and the made-up
-// Clay originals as their own variant, demo AI Ark pulls, company pulls and
+// made-up clients (tags starting CRTEST_) with their rules, the made-up
+// Clay originals as their own variant and made-up Clay lists (migration 147's
+// client_linkedin_settings rows), demo AI Ark pulls, company pulls and
 // people runs with their tables and rows, client runs, made-up leads under
 // crtest.example with an upload batch and push batches, and removes all of it
 // at the end. The company_pipeline, linkedin_sources, people_pipeline,
-// people_tracks (made-up phrases), promotion, client_runs and
-// new_lead_batches settings are changed for the checks and put back as they
-// were. Run it under the shared local-database lock.
+// people_tracks (made-up phrases), promotion, client_runs, new_lead_batches
+// and aiark_clay_lists settings are changed for the checks and put back as
+// they were. Run it under the shared local-database lock.
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-client-runs.mjs
 //
@@ -39,14 +40,18 @@
 //      carries it, its next part too; a pull no client run started stamps
 //      nothing; a bad link starts nothing; people runs refuse a bad link
 //   D. the wiring: the route starts its pulls through the shared start, the
-//      tab's company filters are the start's, no new module writes leads
+//      tab's company filters are the start's (with the client's Clay lists
+//      too, P3), no new module writes leads
 //   E. no database: the batch day a run counts toward, the budget over the
 //      paid steps (40/30/30, a share with no step passed on), each engine's
 //      size inside its credits, the web app's address
 //   F. Run now (createClientRun): every refusal with its words and nothing
 //      written, the run and its steps in the client's order with their
 //      budgets, a second click getting the open run
-//   G. a preview plans every step and starts nothing
+//   G. a preview plans every step and starts nothing; a client on "Clay
+//      lists in AI Ark searches" (P3) is planned and its steps' pulls start on
+//      its own Clay lists, as a manual pull's do, and a page that loaded the
+//      lists before the switch starts nothing
 //   H. a live run through its lanes on the demo AI Ark: each engine started
 //      in one transaction with its step and held inside its budget, never a
 //      second time, its end recorded with the credits it spent, unused
@@ -112,7 +117,8 @@ import {
   advanceOnePeopleRun, cancelPeopleRun, CLIENT_RUN_ROLE_ORDER, createPeopleRun, eligibleCompanies, peopleForBudget, peopleSpendCeiling,
 } from "./lib/aiark/people-runs.mjs";
 import { advanceOneRun, brakeFor, createRun, PART_MAX } from "./lib/aiark/runs.mjs";
-import { startRun } from "./lib/aiark/start-run.mjs";
+import { peopleFor, planFor, startRun, targetingOf } from "./lib/aiark/start-run.mjs";
+import { clayFiltersOf } from "./lib/aiark/clay-lists.mjs";
 import { ADD_COLUMN } from "./lib/aiark/add.mjs";
 import { ensureTable } from "./lib/enrich/templates.mjs";
 import { projectContact } from "./lib/enrich/project-contacts.mjs";
@@ -123,7 +129,7 @@ import {
 import { runTotals, tallyRun, tallyStep } from "./lib/client-runs/tally.mjs";
 import { COMPANY_OUTCOMES, LISTED_OUTCOMES_V2 } from "./lib/enrich/company-template-v2.mjs";
 import { linkedinChangedText, linkedinSwitchRefusal } from "./lib/aiark/linkedin-refusals.mjs";
-import { companyPullFilters, enrichWorkerNow, startCompanyPull } from "./lib/aiark/start-company-pull.mjs";
+import { companyPullFilters, companyPullPlan, enrichWorkerNow, startCompanyPull } from "./lib/aiark/start-company-pull.mjs";
 import { CLIENT_RUN_FILTER_KEY, clientRunIdOf, clientRunLink, isClientRunId } from "./lib/client-runs/link.mjs";
 import {
   BUDGET_GROUPS, CLIENT_RUN_STEPS, CLIENT_RUNS_DEFAULTS, CLIENT_RUNS_SETTING_KEY, cleanClientRuns, clientRunBudget, clientRunsFrom,
@@ -220,6 +226,16 @@ const A = tag("A"); // a client run's pull: refusals, then one pull to its size
 const B = tag("B"); // a client run's pull in parts
 const C = tag("C"); // a manager's pull: no client run
 const IL = (city) => ({ city, state: "IL", country: "US" });
+/** Made-up Clay lists in the stored shape (client_linkedin_settings.clay_filters, migration 147): people, then companies. */
+const CLAY_PEOPLE_FIX = Object.freeze({
+  titles: ["Widget Wrangler"], title_mode: "WORD", exclude_titles: [], seniority: [], departments: [], employee_bands: [{ start: 11, end: 50 }],
+  employee_size_unknown: false, industries: [], exclude_industries: [], people_per_company: 3,
+  not_sent: [{ field: "job_functions", value: "Widget Function", why: "Clay's job functions are not carried over" }], renamed: [],
+});
+const CLAY_COMPANIES_FIX = Object.freeze({
+  titles: [], title_mode: "SMART", exclude_titles: [], seniority: [], departments: [], employee_bands: [{ start: 51, end: 500 }], employee_size_unknown: false,
+  industries: ["widget services"], exclude_industries: ["legal services"], people_per_company: null, not_sent: [], renamed: [],
+});
 const ON_LIST = [A, B, C];
 const WORKER_ALL = { online: true, capabilities: ["company_runs", "pipeline_v2", "company_parts", "linkedin_sources"] };
 const workerIs = (w) => async () => w;
@@ -661,6 +677,14 @@ async function partD() {
   check("companyFiltersFor (the setup and count routes) answers what companyPullFilters (the pull) does",
     cases.every(([s, t]) => same(server.companyFiltersFor(s, t), companyPullFilters(s, t))) && companyPullFilters(null, "Cleaning").defaultsFrom === "cleaning" &&
       companyPullFilters(null, null).defaultsFrom === null && companyPullFilters(saved, null).saved === true && !("titles" in companyPullFilters(saved, null).value));
+  // The one list order (P3): the company Clay lists of a client on "Clay lists in AI Ark searches" come after a save.
+  const clay = clayFiltersOf(CLAY_COMPANIES_FIX);
+  const onClay = companyPullFilters(null, null, { clay });
+  check("with the client's company Clay lists (P3): the same answer for the tab and the pull, their version as clay:<version>, a save still first",
+    cases.every(([s, t]) => same(server.companyFiltersFor(s, t, clay), companyPullFilters(s, t, { clay }))) && onClay.defaultsFrom === "clay" && onClay.saved === false &&
+      onClay.version === `clay:${clay.version}` && same(onClay.value, { employee_bands: [{ start: 51, end: 500 }], industries: ["widget services"], exclude_industries: ["legal services"] }) &&
+      companyPullFilters(saved, null, { clay }).saved === true && companyPullFilters(saved, null, { clay }).version === "v1" && !companyPullFilters(saved, null, { clay }).clay,
+    JSON.stringify(onClay));
   const view = await srcModule("lib/linkedin/server.ts");
   const S = settingsFrom([{ key: "company_pipeline", value: { enabled: true, tags: [] } }]);
   check("the routes' switchRefusal and changedText are the shared words",
@@ -824,6 +848,7 @@ const K2 = tag("K2"); // the floor, the batch's credits, another pull going
 const F = tag("F"); // Run now's refusals
 const NOGROUP = tag("NG"); // can't receive: no group
 const PV = tag("PV"); // a preview
+const PC = tag("PC"); // a preview and the starts on the client's own Clay lists (P3)
 const P = tag("P"); // one person a company
 const L = tag("L"); // the floor on a pull a client run started
 const L2 = tag("L2"); // no floor on a pull started by hand
@@ -953,6 +978,61 @@ async function partG() {
   check("with no price per credit a preview still plans, says the sizes need it, and says what would wait", out2.status === "done" && run2.budget?.ok === false &&
     st2.people_aiark.plan.size === null && /price per credit/.test(st2.people_aiark.plan.sizes) && st2.people_aiark.plan.would === "wait" && out2.totals.preview.checks.price.ok === false, JSON.stringify(st2.people_aiark.plan));
   await setSetting("new_lead_batches", { usd_per_credit: 0.03 });
+
+  section("G2. The one list order (P3): a client on \"Clay lists in AI Ark searches\" is planned and started on its own Clay lists, as a manual pull is");
+  // Not a cleaning client and nothing saved: off the switch it has no people lists at all.
+  await addReceiver(PC, [IL("Peoria"), IL("Pekin")], { type: null });
+  await addToList("company_pipeline", [PC]);
+  for (const [kind, value] of [["people", CLAY_PEOPLE_FIX], ["companies", CLAY_COMPANIES_FIX]]) {
+    await pool.query(`INSERT INTO client_linkedin_settings (client_tag, kind, source, seeded_at, clay_filters) VALUES ($1, $2, 'clay', now(), $3)`, [PC, kind, JSON.stringify(value)]);
+  }
+  const clay = { people: clayFiltersOf(CLAY_PEOPLE_FIX), companies: clayFiltersOf(CLAY_COMPANIES_FIX) };
+  const preview = async () => {
+    const { run: pr } = await runNow(PC, "preview");
+    await advanceClientRun(pool, pr.id, await ctxFor(tx));
+    return stepsOf(pr.id);
+  };
+  const off = await preview();
+  check("off the switch (as shipped): no people lists, so the AI Ark people search would need a person, as before P3",
+    off.people_aiark.plan.would === "needs_person" && off.people_aiark.plan.code === "no_people_filters", JSON.stringify(off.people_aiark.plan));
+  await putSetting("aiark_clay_lists", { enabled: true, tags: [PC] });
+  const on = await preview();
+  const targeting = await targetingOf(pool, PC);
+  const manualPeople = planFor(targeting, peopleFor(null, null, { clay: clay.people }).value, GEO, null, undefined);
+  const coFilters = companyPullFilters(null, null, { clay: clay.companies });
+  const manualCompanies = companyPullPlan(targeting, coFilters.value, GEO, null, undefined);
+  const words = await LOADER.srcModule("lib/client-runs/words.ts");
+  check("on the switch: the AI Ark people search would start on its Clay people lists, with the searches a manual pull on them asks, and says so",
+    on.people_aiark.plan.would === "start" && on.people_aiark.plan.filters_from === "clay" && manualPeople.requests.length > 0 &&
+      on.people_aiark.plan.searches === manualPeople.requests.length &&
+      words.planLines("people_aiark", on.people_aiark.plan).includes("Uses the client's own Clay people lists (it is on “Clay lists in AI Ark searches”)."),
+    JSON.stringify(on.people_aiark.plan));
+  check("... and the AI Ark company search on its company Clay lists, with the searches a manual pull asks",
+    on.companies_aiark.plan.would === "start" && manualCompanies.blockers.length === 0 && on.companies_aiark.plan.searches === Math.max(1, manualCompanies.requests.length),
+    JSON.stringify(on.companies_aiark.plan));
+  // The starts a run's steps make (engineStart: no versions, no count).
+  const stale = await inTx((c) =>
+    startCompanyPull(c, { tag: PC, mode: "demo", size: 30, geo: GEO, worker: workerIs(WORKER_ALL), versions: { rules: targeting.version, filters: null } }));
+  check("a page that loaded the lists before the switch: 409 changed, in the words of P3's route",
+    stale.status === 409 && stale.code === "changed" && stale.changed === true &&
+      stale.error === `${PC}'s company filters (size and industries: saved on the AI Ark tab, or its Clay lists) changed since this page loaded them, so nothing was started.`,
+    JSON.stringify(stale));
+  const coLink = { id: randomUUID(), step: "companies_aiark" };
+  const co = await inTx((c) => startCompanyPull(c, { tag: PC, mode: "demo", size: 30, geo: GEO, worker: workerIs(WORKER_ALL), clientRun: coLink }));
+  const range = co.run?.requests?.[0]?.account?.employeeSize;
+  check("the company pull a run's step starts: on the company Clay lists, keeping where they came from and their version, with the run",
+    co.run?.filters?.defaults_from === "clay" && same(co.run.filters.company, coFilters.value) && co.run.filters.filters_version === `clay:${clay.companies.version}` &&
+      same(range, { type: "RANGE", range: [{ start: 51, end: 500 }] }) && same(co.run.filters[CLIENT_RUN_FILTER_KEY], coLink),
+    JSON.stringify({ filters: co.run?.filters?.company, from: co.run?.filters?.defaults_from, v: co.run?.filters?.filters_version, range, err: co.error }));
+  const paLink = { id: randomUUID(), step: "people_aiark" };
+  const pull = await inTx((c) =>
+    startRun(c, { tag: PC, mode: "demo", strategy: "single", size: 10, versions: null, geo: GEO, workerOnline: async () => true, workerChecksSize: async () => true, clientRun: paLink }));
+  check("the AI Ark pull a run's step starts: on the people Clay lists (lists_from clay, their version), with the run",
+    pull.run?.filters?.lists_from === "clay" && pull.run.filters.lists_version === `clay:${clay.people.version}` && same(pull.run.filters.people?.titles, ["Widget Wrangler"]) &&
+      same(pull.run.filters[CLIENT_RUN_FILTER_KEY], paLink),
+    JSON.stringify({ from: pull.run?.filters?.lists_from, v: pull.run?.filters?.lists_version, titles: pull.run?.filters?.people?.titles, err: pull.error }));
+  await cancelEngines(PC);
+  await putSetting("aiark_clay_lists", { enabled: false, tags: [] });
 }
 
 // ── H. A live run through its lanes ─────────────────────────────────────────
@@ -2234,6 +2314,7 @@ async function cleanup() {
   await pool.query(`DELETE FROM enrich_tables WHERE id = ANY($1::uuid[])`, [tables]);
   await pool.query(`DELETE FROM enrich_counters WHERE table_id = ANY($1::uuid[])`, [tables]).catch(() => {});
   await pool.query(`DELETE FROM client_people_filters WHERE starts_with(client_tag, $1)`, [PREFIX]);
+  await pool.query(`DELETE FROM client_linkedin_settings WHERE starts_with(client_tag, $1)`, [PREFIX]);
   await pool.query(`DELETE FROM client_targeting WHERE starts_with(client_tag, $1)`, [PREFIX]);
   await pool.query(`DELETE FROM client_tags WHERE starts_with(tag, $1)`, [PREFIX]);
   await pool.query(`DELETE FROM enrich_originals WHERE starts_with(variant, 'crtest')`);
@@ -2266,7 +2347,9 @@ if (busy.n) {
   process.exit(1);
 }
 const t0 = Date.now();
-const SETTING_KEYS = ["company_pipeline", "linkedin_sources", "people_pipeline", "people_tracks", "promotion", CLIENT_RUNS_SETTING_KEY, "new_lead_batches", "campaign_cap"];
+const SETTING_KEYS = [
+  "company_pipeline", "linkedin_sources", "people_pipeline", "people_tracks", "promotion", CLIENT_RUNS_SETTING_KEY, "new_lead_batches", "campaign_cap", "aiark_clay_lists",
+];
 try {
   await cleanup(); // anything an interrupted run left behind
   originalSettings = SETTING_KEYS.map((key) => ({ key, value: null }));
@@ -2302,6 +2385,7 @@ try {
   const leftover = await one(
     `SELECT (SELECT count(*)::int FROM client_tags WHERE starts_with(tag, $1)) AS clients,
             (SELECT count(*)::int FROM client_targeting WHERE starts_with(client_tag, $1)) AS rules,
+            (SELECT count(*)::int FROM client_linkedin_settings WHERE starts_with(client_tag, $1)) AS clay_lists,
             (SELECT count(*)::int FROM enrich_tables WHERE starts_with(client_tag, $1)) AS tables,
             (SELECT count(*)::int FROM aiark_company_runs WHERE starts_with(client_tag, $1)) AS pulls,
             (SELECT count(*)::int FROM client_runs WHERE starts_with(client_tag, $1)) AS client_runs,

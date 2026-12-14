@@ -73,7 +73,7 @@
 // createClientRun.
 
 import { aiArkFor, brakeFor, PART_MAX } from "../aiark/runs.mjs";
-import { clientInfo, competitorsOf, peopleFor, planFor, savedPeople, startRun, targetingOf } from "../aiark/start-run.mjs";
+import { aiArkClayLists, clientInfo, competitorsOf, peopleFor, planFor, savedPeople, startRun, targetingOf } from "../aiark/start-run.mjs";
 import { companyPullFilters, companyPullPlan, enrichWorkerNow, startCompanyPull } from "../aiark/start-company-pull.mjs";
 import { COMPANY_SERIES_MAX, companyPartSize } from "../aiark/company-runs.mjs";
 import { companySpendCeiling } from "../aiark/company-filters.mjs";
@@ -823,7 +823,7 @@ async function decisionMakersGate(pool, run, steps, ctx) {
     return {
       status: "skipped",
       code: "no_companies",
-      reason: `Skipped: none of the run's ${plural(r.total, "company", "companies")} is ready for decision makers (passing the client's rules, with an AI Ark id and nobody usable held, outside those looked at in the last ${pp.recheck_days} days).`,
+      reason: `Skipped: none of the run's ${plural(r.total, "company", "companies")} is ready for decision makers (passing the client's rules, with an AI Ark id and no usable contact already, apart from those searched in the last ${pp.recheck_days} days).`,
     };
   }
   return null;
@@ -1029,7 +1029,9 @@ async function engineInputs(c, run, step, ctx, budget) {
   const known = Number.isFinite(budget) && budget > 0;
   switch (step.step) {
     case "people_aiark": {
-      const people = peopleFor(await savedPeople(c, tag), type);
+      // The one list order (P3), read as startRun reads it: a save, else its Clay people lists while it is on the
+      // "Clay lists in AI Ark searches" switch, else the standard lists. So the plan is sized on the pull's own lists.
+      const people = peopleFor(await savedPeople(c, tag), type, { clay: await aiArkClayLists(c, tag, "people") });
       const p = planFor(await targetingOf(c, tag), people.value, geo, type, await competitorsOf(c, type));
       const blocked = [...p.blockers, ...p.pullBlockers];
       if (blocked.length) return { refusal: { code: people.from === "none" && p.pullBlockers.length ? "no_people_filters" : "blocked", reason: blocked.join(" ") } };
@@ -1050,7 +1052,9 @@ async function engineInputs(c, run, step, ctx, budget) {
         blocked = [...built.blockers, ...built.pullBlockers];
         notes = built.notes;
       } else {
-        const filters = companyPullFilters(await savedPeople(c, tag), type);
+        // The one list order (P3), read as startCompanyPull reads it: a save, else its company Clay lists while it is on
+        // the switch, else the standard lists.
+        const filters = companyPullFilters(await savedPeople(c, tag), type, { clay: await aiArkClayLists(c, tag, "companies") });
         const p = companyPullPlan(await targetingOf(c, tag), filters.value, geo, type, await competitorsOf(c, type));
         requests = p.requests;
         blocked = [...p.blockers, ...p.pullBlockers];

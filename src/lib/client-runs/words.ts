@@ -285,6 +285,8 @@ export function stepLines(step: ClientRunStepKey, counts: Record<string, unknown
 
 const FILTERS_FROM: Record<string, string> = {
   saved: "the people filters saved on the AI Ark tab",
+  // The one list order (P3): with nothing saved, a client on the switch uses its own Clay people lists.
+  clay: "the client's own Clay people lists (it is on “Clay lists in AI Ark searches”)",
   cleaning: "the standard filters for cleaning clients",
   none: "no people filters",
 };

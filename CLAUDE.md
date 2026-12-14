@@ -993,8 +993,9 @@ say how each part was built, in detail.
   5. Only then: AI Ark's price per credit under New-lead batches, the
      `client_runs` row switched on, previews on 3 clients, then one supervised
      live pilot. By the plan, a client's first live run also waits for P2
-     (don't pay twice) to apply for it and for P3 (one list order) to be on;
-     the code checks neither.
+     (don't pay twice) to apply for it and for P3 (one list order: the client
+     on "Clay lists in AI Ark searches", `aiark_clay_lists`, shipped off) to be
+     on for it; the code checks neither.
 
   155 and 156 are placeholder numbers: renumber the two files, their headers,
   the "155/156" wording in this file and `scripts/test-client-runs.mjs` (which
@@ -1167,7 +1168,12 @@ someone clicks Run now.
   credits pay for, the most it could spend, or why it would not start; the
   companies the don't-pay-twice ledger would skip are not known until P2),
   records the run-level checks, starts nothing and closes at once. Without a
-  price per credit it still plans and says the sizes need it.
+  price per credit it still plans and says the sizes need it. The AI Ark
+  steps are planned on the lists their pulls use, in the one list order (P3:
+  `engineInputs()` reads `aiArkClayLists()` as `startRun()` and
+  `startCompanyPull()` do), so a client on "Clay lists in AI Ark searches"
+  with nothing saved is planned and started on its own Clay lists, as a
+  manual pull is; the people plan says which lists (`filters_from`).
 - **The numbers** (`scripts/lib/client-runs/tally.mjs`): counts only, from the
   records that hold them (the pulls, the company pulls' parts and their rows,
   the people runs and their People rows, the Maps deliveries since the run
@@ -3775,7 +3781,11 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   `companyPullFilters()`, and the LinkedIn refusal words are
   `scripts/lib/aiark/linkedin-refusals.mjs`'s, which `switchRefusal()` and
   `changedText()` in `src/lib/linkedin/server.ts` return, so the tab, its count and
-  the pull never differ.
+  the pull never differ. The start keeps P3's one list order: an AI Ark pull's
+  company filters are `companyPullFilters(saved, type, { clay })` with the client's
+  company Clay lists while it is on "Clay lists in AI Ark searches"
+  (`aiArkClayLists()`), the filters' version it checks is that of the lists in use
+  (`clay:<version>` on the Clay lists), and the pull keeps `defaults_from: "clay"`.
 - **The template** is `companies_v2` since migration 125 (see "Pipeline v2"): phase 1's
   own office, rules and database checks (`client_office`, `client_exclusions`,
   `held_general_email`: 14 role addresses at the domain, then general-inbox leads at
@@ -5111,7 +5121,9 @@ one order (`filtersFor` in `scripts/lib/aiark/standard-filters.mjs`, written onc
   client (`aiArkClayLists` in `scripts/lib/aiark/start-run.mjs`: off, the lists are not even
   read, and every answer is exactly as before P3). It covers the AI Ark tab's Pull people
   (setup, count, `startRun`), the weekly top-up's pulls (`preparePull`, and `startRun` for
-  their start) and Pull companies (the companies setup, count and runs routes). Not covered:
+  their start), Pull companies (the companies setup, count and runs routes, the runs route
+  through the shared `startCompanyPull`) and a lead run's AI Ark steps (P4: their plan,
+  `engineInputs`, and their start, `startRun` and `startCompanyPull`). Not covered:
   the Companies people runs "At its companies (AI Ark)" (`excludedTitlesFor`: the tracks'
   titles, and a save's or the standard titles left out, as before). The plan's go: switch it
   on per client after comparing counts on 3 to 5 clients (count with the switch off, add the
