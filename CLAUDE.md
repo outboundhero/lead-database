@@ -311,6 +311,8 @@ SHARE_PUSH_KEY                # overlap sharing: Bearer key of POST /api/sharing
 SHARE_PUSH_URL                # optional, enrich-worker only: the push route's address when the web origin is not
                               #   the origin of AIARK_AUTO_ADD_URL
 TOPUP_RUN_MODE                # optional, topup-worker: "demo" makes the pulls it starts demo runs (local work only)
+PLACES_FEED_KEY               # Bearer key of GET /api/targeting/places, the places feed the GMaps scraper (gmaps-ui) reads:
+                              #   web service only (no worker), the same value on gmaps-ui; 32+ chars, unset/short = every call 503
 ```
 
 ⚠ **Env vars are per-service on Railway.** A var the crons have is not
@@ -519,6 +521,11 @@ src/lib/client-runs/server.ts              - Step 3: the routes' reads (the list
 src/lib/client-runs/words.ts               - Step 3: the pages' plain words for every status, count and plan
 src/app/(app)/leads/runs/                  - Step 3: the Lead runs page and a page per run
 src/components/client-runs/                - Step 3: Run now and its confirm, the Companies tab's card, the run page's parts
+
+── The places feed for the GMaps scraper (no migration, 2026-12-14) ──
+src/app/api/targeting/places/route.ts      - GET: every client's places for gmaps-ui (Bearer PLACES_FEED_KEY, outside the session middleware, read only)
+src/lib/targeting/places-feed.ts           - The feed: one read of client_targeting, one geo lookup for every ref_id, each client's version
+scripts/test-places-feed.mjs               - Local checks for the feed (the key, the shape, ref_id, the version, read only, the middleware)
 ```
 
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
@@ -2414,6 +2421,64 @@ before.
   (roles, 409, every validation reason, the lock and its log), and the sync's write
   with a locked client, a client locked while it runs, the dry run, Follow the
   sheet again and the next sync.
+
+## Places feed for the GMaps scraper (12-14)
+
+`GET /api/targeting/places` gives the GMaps scraper app (gmaps-ui) every client's
+places, agreed with the gmaps-ui session on 2026-12-14. Why: one parse of the
+onboarding sheet for both apps. The sheet sync (or a hand edit) writes
+`client_targeting`, and gmaps-ui matches those places to its own search towns
+instead of parsing the sheet again. No migration. The route is
+`src/app/api/targeting/places/route.ts`; the work is in
+`src/lib/targeting/places-feed.ts`.
+
+- **Auth:** `Authorization: Bearer <PLACES_FEED_KEY>`. The route is outside the
+  session middleware (`api/targeting/places` in the matcher's exclusions), so the
+  key is the only auth, checked by `intakeKeyStatus` (sha256 + timingSafeEqual, the
+  value trimmed). No key set, or one under 32 characters: 503 `{error: "The places
+  feed is not set up (PLACES_FEED_KEY)."}`. A wrong or missing key: 401. A failed
+  read: 500 with no detail (the log has it). Every answer is `Cache-Control:
+  no-store`.
+- **Read only:** one READ ONLY transaction with `SET LOCAL statement_timeout =
+  '15s'`, holding two SELECTs: client_targeting, then one geo lookup for every
+  city at once. Nothing writes.
+- **Payload:** `{generated_at, clients: [{tag, updated_at, sheet_synced_at, locked,
+  version, countries, places, exclude_places}]}`. It lists every client_targeting
+  row in tag order (byte order), including a client with `places: []`. `locked` is
+  `locations_locked` (places edited by hand, which the sheet sync leaves alone).
+  `countries` are trimmed, upper case, once each, sorted. A place is `{country,
+  state, city, ref_id, lat, lng}` with its codes trimmed and upper case. `city:
+  null` is a whole state, and `state: null` a whole country. Places are sorted by
+  country, state and city. An entry with no country is left out (the send gate
+  ignores it too).
+- **ref_id** is our own geo id (`geo_locations.geoname_id`, from GeoNames), NOT a
+  Google Ads geo id. The city is matched in its state (the state code through
+  `geo_admin1` to GeoNames' admin1) by the resolver's name key: `cityKey` in
+  scripts/lib/aiark/geo.mjs, accents folded and only a-z kept, so "St. Paul" and
+  "Saint Paul" stay different names. When several reference cities there share the
+  key, the most populous wins, then the lowest id. ref_id is null when nothing
+  matches or the place is no city. **lat and lng are always null for now:**
+  geo_locations has no coordinates (064 and scripts/load-geo-reference.mjs load
+  none). They are in the shape so coordinates can come later with no change of
+  contract.
+- **version:** the first 16 hex of the sha256 of `JSON.stringify({countries,
+  places, exclude_places})`, exactly as sent. It changes with a place, an
+  exclusion, a country or a place's ref_id. It stays the same through a write that
+  leaves those alone (terms, notes, a sync time, the lock, another stored order),
+  so a reader can tell a changed list from a re-sync of the same one.
+- **Env:** `PLACES_FEED_KEY`, set by the owner on lead-database's web service (no
+  worker reads it) and the same value on gmaps-ui. Without it the feed answers 503.
+- **Size:** production on 2026-12-14 had 240 client rows, 227 with places, and
+  12,836 places (12,654 US, 182 CA), at most 363 for one client, none state-only.
+  On the local database (228 rows, 11,596 places) every place got a ref_id, and
+  the whole read took about 60 ms.
+- **Test:** `DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres
+  node scripts/test-places-feed.mjs`, under the shared local-database lock (local
+  database only, geo reference loaded; made-up `PFTEST_` clients, removed at the
+  end; no network; 56 checks, about a second). It covers the key (503, 401, 200),
+  the shape, ref_id (US, Canada, accents, St./Saint, shared names, unknown, state,
+  country), the locked flag, the version, exclude_places, a client with no places,
+  read only (exactly two SELECTs), a failed read, and the middleware exclusion.
 
 ## Client locations apply as city+state PAIRS (2026-08-19)
 

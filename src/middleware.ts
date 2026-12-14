@@ -31,7 +31,9 @@ export const config = {
      *   campaign room check and the push of a run's AI Ark leads, at
      *   api/client-runs/auto/campaigns and api/client-runs/auto/push:
      *   Bearer AIARK_AUTO_ADD_KEY only)
+     * - api/targeting/places (the GMaps Scraper app's read of every client's
+     *   places, read only: Bearer PLACES_FEED_KEY only)
      */
-    "/((?!_next/static|_next/image|favicon.ico|api/uploads/process|api/enrich_email|api/leads/first5|api/leads/search|api/leads/update|api/costing|api/enrich/intake|api/aiark/webhook|api/aiark/add/auto|api/companies/promote/auto|api/uploads/found/auto|api/sharing/push/auto|api/client-runs/auto|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|api/uploads/process|api/enrich_email|api/leads/first5|api/leads/search|api/leads/update|api/costing|api/enrich/intake|api/aiark/webhook|api/aiark/add/auto|api/companies/promote/auto|api/uploads/found/auto|api/sharing/push/auto|api/client-runs/auto|api/targeting/places|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
 };

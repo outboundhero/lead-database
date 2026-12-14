@@ -1,0 +1,475 @@
+#!/usr/bin/env node
+// Checks for the places feed for the GMaps scraper (GET /api/targeting/places,
+// src/lib/targeting/places-feed.ts). LOCAL DATABASE ONLY: it makes made-up
+// clients (tags starting PFTEST_) whose rules name real places from the geo
+// reference, and removes them at the end (and any an earlier run left, at the
+// start). It writes nothing else. Run it under the shared local-database lock:
+//
+//   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-places-feed.mjs
+//
+// The geo reference (scripts/load-geo-reference.mjs) must be loaded in the
+// local database. Nothing here reaches a network: fetch is replaced and
+// refuses every address. The route runs for real through the TypeScript loader
+// (scripts/fixtures/test-support.mjs), with the real Bearer key check and a
+// pool on the local database that records every statement. Other clients'
+// rows in the local database are read (the feed lists every client) but never
+// printed: only counts.
+//
+//   K. the key: 503 with none set (or one under 32 characters); 401 for no
+//      key, a wrong one, another scheme; 200 with it; no-store on each answer
+//   S. the payload's shape: generated_at, every client_targeting row once in
+//      tag order, the fields of a client and of a place, JSON as sent
+//   R. ref_id: known cities in the US and Canada (accents folded) resolve to
+//      the reference city the place checks pick, the most populous of a shared
+//      name, the lowest id on a tie; an unknown city, a state and a country
+//      give null; "St. Paul" and "Saint Paul" stay different names; entries
+//      trimmed and sorted, one with no country left out; lat and lng null
+//   L. the locked flag
+//   V. the version: the sha256 of what is sent; stable across reads, through a
+//      write that leaves the places alone, a new stored order, the lock; it
+//      changes with a place added or removed, an exclusion, the countries
+//   E. exclude_places, resolved the same way
+//   N. a client with no places
+//   Q. read only: two SELECTs in one READ ONLY transaction, whatever the
+//      number of places
+//   F. a failed read: 500 with no detail, the connection back in the pool (or
+//      thrown away when even the rollback fails); no connection at all: 500
+//   M. the middleware leaves the route to its key (source check)
+
+import pg from "pg";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader } from "./fixtures/test-support.mjs";
+import { cityKey } from "./lib/aiark/geo.mjs";
+
+const url = localDatabaseUrl();
+dropPaidKeys();
+delete process.env.PLACES_FEED_KEY;
+const count = checker();
+const { check, section } = count;
+
+// No network at all.
+let refused = 0;
+globalThis.fetch = async () => {
+  refused++;
+  throw Object.assign(new TypeError("fetch failed: test-places-feed allows no network"), { cause: { code: "ECONNREFUSED" } });
+};
+
+// ── The route, loaded through the TypeScript loader ─────────────────────────
+// The real Bearer key check (auth.ts; its Supabase clients are stand-ins that
+// refuse), and a pool on the local database (the web app's own insists on TLS)
+// that records each statement and can be made to fail.
+const require = createRequire(import.meta.url);
+const T = (globalThis.__placesTest = { sql: [], failOn: null, noConnection: false, pool: null });
+ROUTE_STUBS["@/lib/enrich/auth"] = `export { intakeKeyStatus } from "${new URL("../src/lib/enrich/auth.ts", import.meta.url).href}";`;
+ROUTE_STUBS["@/lib/supabase/server"] = `export async function createClient() { throw new Error("no session client in this test"); }`;
+ROUTE_STUBS["@/lib/supabase/admin"] = `export function createAdminClient() { throw new Error("no service client in this test"); }`;
+ROUTE_STUBS["@/lib/db/pool"] = `import pg from "${pathToFileURL(require.resolve("pg")).href}";
+let p = null;
+export function getPool() {
+  const t = globalThis.__placesTest;
+  if (t.noConnection) return { connect: async () => { throw new Error("made-up: no connection"); } };
+  if (!p) {
+    p = t.pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 2 });
+    const connect = p.connect.bind(p);
+    p.connect = async () => {
+      const c = await connect();
+      if (!c.__recorded) {
+        const query = c.query.bind(c);
+        c.query = (sql, ...rest) => {
+          const text = typeof sql === "string" ? sql : sql && sql.text;
+          t.sql.push(text);
+          if (t.failOn && t.failOn.test(text)) return Promise.reject(new Error("made-up failure: " + text.slice(0, 20)));
+          return query(sql, ...rest);
+        };
+        c.__recorded = true;
+      }
+      return c;
+    };
+  }
+  return p;
+}`;
+const { route } = routeLoader(randomUUID());
+const { GET } = await route("targeting/places");
+
+/** The handler with a request stand-in; status, body (through JSON, as sent) and headers. */
+async function ask(authorization) {
+  const headers = new Headers();
+  if (authorization !== undefined) headers.set("authorization", authorization);
+  const res = await GET({ headers, nextUrl: new URL("http://routes.test/api/targeting/places"), json: async () => ({}), text: async () => "" });
+  return { status: res.status, raw: res.body, body: JSON.parse(JSON.stringify(res.body)), headers: res.headers ?? {} };
+}
+
+const KEY = "pftest-made-up-key-0123456789-abcdefghij"; // a placeholder, 40 characters
+const asKey = () => ask(`Bearer ${KEY}`);
+
+const pool = new pg.Pool({ connectionString: url, max: 2 });
+const one = async (sql, params) => (await pool.query(sql, params)).rows[0];
+const all = async (sql, params) => (await pool.query(sql, params)).rows;
+const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const sha16 = (v) => createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0, 16);
+/** Only what JSON carries as it is: null, strings, finite numbers, booleans, arrays and plain objects (no Date, undefined or BigInt). */
+const plainJson = (v) =>
+  v === null || typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v)) ||
+  (Array.isArray(v) && v.every(plainJson)) ||
+  (typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype && Object.values(v).every(plainJson));
+// Field by field, in code-unit order, a missing part first: the feed's own order.
+const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+const byPlace = (x, y) => cmp(x.country, y.country) || cmp(x.state ?? "", y.state ?? "") || cmp(x.city ?? "", y.city ?? "");
+
+/** What console.error printed while fn ran. */
+async function quietErrors(fn) {
+  const lines = [];
+  const was = console.error;
+  console.error = (...a) => lines.push(a.map(String).join(" "));
+  try {
+    return { out: await fn(), logged: lines.join("\n") };
+  } finally {
+    console.error = was;
+  }
+}
+
+// ── The made-up clients ─────────────────────────────────────────────────────
+
+const PREFIX = "PFTEST_";
+const [A, B, C, D] = ["A", "B", "C", "D"].map((s) => `${PREFIX}${s}`);
+const city = (country, state, name) => ({ country, state, city: name });
+
+async function cleanup() {
+  await pool.query(`DELETE FROM client_targeting WHERE starts_with(client_tag, $1)`, [PREFIX]);
+}
+
+/** The reference city the place checks pick (targeting-validate.ts), with the lowest id on a tie: what ref_id must be. */
+const foldAccents = (s) => s.normalize("NFD").replace(/[̀-ͯ]/g, "");
+async function placeCheckPick(country, state, name) {
+  const r = await one(
+    `SELECT g.geoname_id::text AS id FROM geo_locations g
+       JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
+      WHERE g.country_code = $1 AND a.state_code = $2 AND g.city_key = regexp_replace(lower($3), '[^a-z]', '', 'g')
+      ORDER BY g.population DESC NULLS LAST, g.geoname_id LIMIT 1`,
+    [country, state, foldAccents(name)]
+  );
+  return r ? Number(r.id) : null;
+}
+
+async function setClient(tag, { countries = ["US"], include = [], exclude = [], locked = false, synced = null } = {}) {
+  await pool.query(
+    `INSERT INTO client_targeting (client_tag, countries, include_locations, exclude_locations, locations_locked, sheet_synced_at)
+     VALUES ($1, $2::text[], $3::jsonb, $4::jsonb, $5, $6)
+     ON CONFLICT (client_tag) DO UPDATE SET countries = EXCLUDED.countries, include_locations = EXCLUDED.include_locations,
+       exclude_locations = EXCLUDED.exclude_locations, locations_locked = EXCLUDED.locations_locked,
+       sheet_synced_at = EXCLUDED.sheet_synced_at, updated_at = now()`,
+    [tag, countries, JSON.stringify(include), JSON.stringify(exclude), locked, synced]
+  );
+}
+
+const clientIn = (feed, tag) => feed.clients.find((c) => c.tag === tag);
+const placeIn = (list, name, state) => list.find((p) => p.city === name && (state === undefined || p.state === state));
+
+async function main() {
+  await cleanup();
+
+  const loaded = await one(`SELECT (SELECT count(*) FROM geo_locations)::int AS places, (SELECT count(*) FROM geo_admin1)::int AS states`);
+  if (!loaded.places || !loaded.states) {
+    check("the geo reference is loaded in the local database (scripts/load-geo-reference.mjs)", false, JSON.stringify(loaded));
+    return;
+  }
+
+  // Real names from the reference, found here rather than assumed: one name
+  // several US cities in a state share with different populations, and one
+  // they share with no population at all (a tie).
+  const shared = await one(
+    `SELECT g.country_code AS country, a.state_code AS state, g.city_key AS key,
+            (array_agg(g.city ORDER BY g.population DESC, g.geoname_id))[1] AS city,
+            (array_agg(g.geoname_id::text ORDER BY g.population DESC, g.geoname_id))[1] AS top_id,
+            (array_agg(g.geoname_id::text ORDER BY g.population ASC, g.geoname_id DESC))[1] AS low_pop_id
+       FROM geo_locations g JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
+      WHERE g.country_code = 'US'
+      GROUP BY 1, 2, 3 HAVING count(*) >= 2 AND count(DISTINCT g.population) >= 2
+      ORDER BY 3, 2 LIMIT 1`
+  );
+  const tie = await one(
+    `SELECT g.country_code AS country, a.state_code AS state, g.city_key AS key, min(g.city) AS city,
+            min(g.geoname_id)::text AS low_id, max(g.geoname_id)::text AS high_id
+       FROM geo_locations g JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
+      WHERE g.country_code = 'US'
+      GROUP BY 1, 2, 3 HAVING count(*) >= 2 AND max(g.population) = 0 AND count(DISTINCT g.city) = 1
+      ORDER BY 3, 2 LIMIT 1`
+  );
+
+  const A_INCLUDE = [
+    city("US", "WA", "Spokane"),
+    city("CA", "ON", "Toronto"),
+    city("CA", "QC", "Montréal"),
+    city("US", "MN", "Saint Paul"),
+    city("US", "MN", "St. Paul"),
+    city("US", "WA", "Pftestville"),
+    { country: " us ", state: " wa ", city: "  Tacoma " },
+    { country: "US", state: "OR" },
+    { country: "CA" },
+    { state: "WA", city: "Seattle" },
+    "Spokane, WA",
+    ...(shared ? [city("US", shared.state, shared.city)] : []),
+    ...(tie ? [city("US", tie.state, tie.city)] : []),
+  ];
+  await setClient(A, { countries: ["US", "CA"], include: A_INCLUDE, synced: new Date("2026-12-01T04:30:00Z") });
+  await setClient(B, { include: [city("US", "WA", "Spokane")], locked: true });
+  await setClient(C, {
+    include: [city("US", "WA", "Spokane")],
+    exclude: [city("US", "WA", "Spokane Valley"), city("US", "WA", "Pftest Nowhere"), { country: "US", state: "ID" }],
+  });
+  await setClient(D, { include: [], exclude: [] });
+
+  // ── K ──
+  section("K. The key");
+  const none = await asKey();
+  check("no PLACES_FEED_KEY: 503 with the set-up words, no-store", none.status === 503 && none.body.error === "The places feed is not set up (PLACES_FEED_KEY)." &&
+    none.headers["Cache-Control"] === "no-store" && !("clients" in none.body), JSON.stringify(none));
+  process.env.PLACES_FEED_KEY = "pftest-short-made-up-key";
+  const short = await ask("Bearer pftest-short-made-up-key");
+  check("a key under 32 characters is no key: 503", short.status === 503 && short.body.error === none.body.error, JSON.stringify(short));
+  process.env.PLACES_FEED_KEY = KEY;
+  const refusals = {
+    missing: await ask(undefined),
+    empty: await ask(""),
+    wrong: await ask("Bearer pftest-wrong-made-up-key-0123456789-abcdef"),
+    longer: await ask(`Bearer ${KEY}x`),
+    shorter: await ask(`Bearer ${KEY.slice(0, -1)}`),
+    "another scheme": await ask(`Basic ${KEY}`),
+    "the bare key": await ask(KEY),
+    "no token": await ask("Bearer "),
+  };
+  const bad = Object.entries(refusals).filter(([, r]) =>
+    !(r.status === 401 && r.body.error === "Unauthorized" && r.headers["WWW-Authenticate"] === "Bearer" && r.headers["Cache-Control"] === "no-store" && !("clients" in r.body)));
+  check("no key, a wrong key, a longer or shorter one, another scheme, the bare key: 401 Unauthorized, WWW-Authenticate Bearer, no-store, no places",
+    bad.length === 0, bad.map(([k, r]) => `${k}:${r.status}`).join(" "));
+  const good = await asKey();
+  check("the right key: 200, no-store", good.status === 200 && good.headers["Cache-Control"] === "no-store" && Array.isArray(good.body.clients), `${good.status}`);
+  process.env.PLACES_FEED_KEY = `  ${KEY}\n`;
+  const padded = await ask(`bearer ${KEY}`);
+  process.env.PLACES_FEED_KEY = KEY;
+  check("the key as pasted (spaces, a newline) and the scheme in lower case: 200", padded.status === 200, `${padded.status}`);
+
+  // ── S ──
+  section("S. The payload's shape");
+  const t0 = Date.now();
+  const first = await asKey();
+  const ms = Date.now() - t0;
+  const feed = first.body;
+  check("the answer is plain JSON as it is: no Date, no BigInt, nothing undefined", plainJson(first.raw));
+  check("top level: generated_at (now, ISO) and clients, nothing else",
+    same(Object.keys(feed), ["generated_at", "clients"]) && new Date(feed.generated_at).toISOString() === feed.generated_at &&
+      Math.abs(Date.parse(feed.generated_at) - Date.now()) < 60_000, Object.keys(feed).join(","));
+  const rows = await one(`SELECT count(*)::int AS n, count(*) FILTER (WHERE starts_with(client_tag, $1))::int AS ours FROM client_targeting`, [PREFIX]);
+  const tags = feed.clients.map((c) => c.tag);
+  const byteOrder = [...tags].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  check("every client_targeting row once, in tag order (byte order), our four among them",
+    tags.length === rows.n && new Set(tags).size === tags.length && same(tags, byteOrder) && [A, B, C, D].every((t) => tags.includes(t)) && rows.ours === 4,
+    `${tags.length} listed, ${rows.n} rows`);
+  const CLIENT_KEYS = ["tag", "updated_at", "sheet_synced_at", "locked", "version", "countries", "places", "exclude_places"];
+  const PLACE_KEYS = ["country", "state", "city", "ref_id", "lat", "lng"];
+  const isoOrNull = (v) => v === null || (typeof v === "string" && new Date(v).toISOString() === v);
+  const placeOk = (p) =>
+    same(Object.keys(p), PLACE_KEYS) && typeof p.country === "string" && /^[A-Z]{2}$/.test(p.country) &&
+    (p.state === null || (typeof p.state === "string" && p.state.length > 0)) && (p.city === null || (typeof p.city === "string" && p.city.length > 0)) &&
+    (p.ref_id === null || (Number.isSafeInteger(p.ref_id) && p.ref_id > 0)) && p.lat === null && p.lng === null;
+  const clientOk = (c) =>
+    same(Object.keys(c), CLIENT_KEYS) && typeof c.tag === "string" && c.tag.length > 0 && isoOrNull(c.updated_at) && isoOrNull(c.sheet_synced_at) &&
+    typeof c.locked === "boolean" && /^[0-9a-f]{16}$/.test(c.version) && Array.isArray(c.countries) && c.countries.every((x) => typeof x === "string") &&
+    Array.isArray(c.places) && c.places.every(placeOk) && Array.isArray(c.exclude_places) && c.exclude_places.every(placeOk);
+  const badClients = feed.clients.filter((c) => !clientOk(c));
+  // Other clients' tags are never printed: only how many fail, and our own tags.
+  check("every client: tag, updated_at, sheet_synced_at, locked, version, countries, places, exclude_places in that order; every place: country, state, city, ref_id, lat, lng",
+    badClients.length === 0, `${badClients.length} clients off shape${badClients.some((c) => String(c.tag).startsWith(PREFIX)) ? ` (ours: ${badClients.filter((c) => String(c.tag).startsWith(PREFIX)).map((c) => c.tag).join(",")})` : ""}`);
+  const sums = await one(
+    `SELECT count(*)::int AS places
+       FROM client_targeting t
+      CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.include_locations) = 'array' THEN t.include_locations ELSE '[]'::jsonb END) e
+      WHERE jsonb_typeof(e) = 'object' AND jsonb_typeof(e->'country') = 'string' AND btrim(e->>'country') <> ''`
+  );
+  const sent = feed.clients.reduce((n, c) => n + c.places.length, 0);
+  const resolved = feed.clients.reduce((n, c) => n + c.places.filter((p) => p.ref_id !== null).length, 0);
+  check("every stored place with a country is sent, once", sent === sums.places, `${sent} sent, ${sums.places} stored`);
+  console.log(`  info  the whole local table: ${feed.clients.length} clients, ${sent} places, ${resolved} with a ref_id; read in ${ms} ms`);
+
+  // ── R ──
+  section("R. ref_id, lat and lng");
+  const a = clientIn(feed, A);
+  const expect = {
+    spokane: await placeCheckPick("US", "WA", "Spokane"),
+    toronto: await placeCheckPick("CA", "ON", "Toronto"),
+    montreal: await placeCheckPick("CA", "QC", "Montréal"),
+    saintPaul: await placeCheckPick("US", "MN", "Saint Paul"),
+    stPaul: await placeCheckPick("US", "MN", "St. Paul"),
+    tacoma: await placeCheckPick("US", "WA", "Tacoma"),
+  };
+  check("the test's known cities are in the reference (Spokane, Toronto, Montréal, Saint Paul, Tacoma)",
+    [expect.spokane, expect.toronto, expect.montreal, expect.saintPaul, expect.tacoma].every((v) => Number.isSafeInteger(v)), JSON.stringify(expect));
+  check("a US city resolves to the reference city the place checks pick", placeIn(a.places, "Spokane")?.ref_id === expect.spokane, JSON.stringify(placeIn(a.places, "Spokane")));
+  check("a Canadian city too: the province code (ON) reaches GeoNames' admin1 code (08)", placeIn(a.places, "Toronto")?.ref_id === expect.toronto, JSON.stringify(placeIn(a.places, "Toronto")));
+  check("accents are folded, as the resolver does (Montréal)", placeIn(a.places, "Montréal")?.ref_id === expect.montreal && cityKey("Montréal") === "montreal",
+    JSON.stringify(placeIn(a.places, "Montréal")));
+  check('"St. Paul" and "Saint Paul" stay different names: each gets its own key\'s city',
+    cityKey("St. Paul") !== cityKey("Saint Paul") && placeIn(a.places, "Saint Paul")?.ref_id === expect.saintPaul &&
+      (placeIn(a.places, "St. Paul")?.ref_id ?? null) === expect.stPaul && expect.stPaul !== expect.saintPaul,
+    JSON.stringify([placeIn(a.places, "Saint Paul"), placeIn(a.places, "St. Paul"), expect.stPaul]));
+  check("an unknown city: ref_id null", placeIn(a.places, "Pftestville")?.ref_id === null, JSON.stringify(placeIn(a.places, "Pftestville")));
+  const stateOnly = a.places.find((p) => p.country === "US" && p.state === "OR");
+  const countryOnly = a.places.find((p) => p.country === "CA" && p.state === null);
+  check("a whole state: city null, ref_id null", same(stateOnly, { country: "US", state: "OR", city: null, ref_id: null, lat: null, lng: null }), JSON.stringify(stateOnly));
+  check("a whole country: state and city null, ref_id null", same(countryOnly, { country: "CA", state: null, city: null, ref_id: null, lat: null, lng: null }), JSON.stringify(countryOnly));
+  check("an entry trimmed and its codes upper-cased before it is matched", same(placeIn(a.places, "Tacoma"), { country: "US", state: "WA", city: "Tacoma", ref_id: expect.tacoma, lat: null, lng: null }),
+    JSON.stringify(placeIn(a.places, "Tacoma")));
+  check("an entry with no country and an entry that is no object are left out; the rest are sent, sorted by country, state, city",
+    !a.places.some((p) => p.city === "Seattle") && a.places.length === A_INCLUDE.length - 2 && same(a.places, [...a.places].sort(byPlace)) &&
+      a.places[0].country === "CA" && a.places[0].state === null,
+    `${a.places.length} of ${A_INCLUDE.length}`);
+  if (shared) {
+    check(`a name several cities in one state share (${shared.city}, ${shared.state}): the most populous`,
+      placeIn(a.places, shared.city, shared.state)?.ref_id === Number(shared.top_id) && shared.top_id !== shared.low_pop_id, JSON.stringify([placeIn(a.places, shared.city, shared.state), shared]));
+  } else check("the reference has a name several cities in one state share", false);
+  if (tie) {
+    check(`a shared name with no population on either (${tie.city}, ${tie.state}): the lowest id, the same every read`,
+      placeIn(a.places, tie.city, tie.state)?.ref_id === Number(tie.low_id) && tie.low_id !== tie.high_id, JSON.stringify([placeIn(a.places, tie.city, tie.state), tie]));
+  } else check("the reference has a shared name with no population", false);
+  const coords = await all(
+    `SELECT column_name FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'geo_locations' AND column_name ~* '^(lat|lng|lon|latitude|longitude)$'`
+  );
+  check("lat and lng are null everywhere: the geo reference holds no coordinates (when it does, send them)",
+    coords.length === 0 && feed.clients.every((c) => [...c.places, ...c.exclude_places].every((p) => p.lat === null && p.lng === null)), JSON.stringify(coords));
+
+  // ── L ──
+  section("L. The locked flag");
+  check("locked true for places edited by hand (locations_locked), false otherwise", clientIn(feed, B).locked === true && a.locked === false && clientIn(feed, C).locked === false);
+  check("sheet_synced_at and updated_at as stored", a.sheet_synced_at === "2026-12-01T04:30:00.000Z" && clientIn(feed, B).sheet_synced_at === null &&
+    a.updated_at === (await one(`SELECT updated_at FROM client_targeting WHERE client_tag = $1`, [A])).updated_at.toISOString(), JSON.stringify([a.sheet_synced_at, a.updated_at]));
+
+  // ── V ──
+  section("V. The version");
+  const vOf = async (tag) => clientIn((await asKey()).body, tag);
+  const recomputed = feed.clients.filter((c) => c.version !== sha16({ countries: c.countries, places: c.places, exclude_places: c.exclude_places }));
+  check("every client's version is the first 16 hex of the sha256 of JSON {countries, places, exclude_places} as sent", recomputed.length === 0, `${recomputed.length} differ`);
+  const v1 = a.version;
+  check("the same on a second read", (await vOf(A)).version === v1);
+  await pool.query(`UPDATE client_targeting SET notes = 'pftest note', exclude_terms = '{pftest-term}', sheet_synced_at = now(), updated_at = now() + interval '1 second' WHERE client_tag = $1`, [A]);
+  const touched = await vOf(A);
+  check("a write that leaves the places alone (terms, notes, a sync time): the same version, the new times", touched.version === v1 && touched.updated_at !== a.updated_at && touched.sheet_synced_at !== a.sheet_synced_at);
+  await pool.query(
+    `UPDATE client_targeting SET include_locations = (SELECT jsonb_agg(e ORDER BY i DESC) FROM jsonb_array_elements(include_locations) WITH ORDINALITY x(e, i)),
+            countries = ARRAY['CA', 'US', 'us '] WHERE client_tag = $1`, [A]);
+  const reordered = await vOf(A);
+  check("the places stored in another order, the countries too (and a duplicate): the same version and the same places", reordered.version === v1 && same(reordered.places, a.places) && same(reordered.countries, ["CA", "US"]));
+  await pool.query(`UPDATE client_targeting SET locations_locked = true WHERE client_tag = $1`, [A]);
+  const lockedA = await vOf(A);
+  check("locking the places: locked true, the same version", lockedA.locked === true && lockedA.version === v1);
+  await pool.query(`UPDATE client_targeting SET include_locations = include_locations || $2::jsonb WHERE client_tag = $1`, [A, JSON.stringify([city("US", "WA", "Olympia")])]);
+  const added = await vOf(A);
+  check("a place added: a new version, and the place in the list", added.version !== v1 && Boolean(placeIn(added.places, "Olympia")));
+  await pool.query(`UPDATE client_targeting SET include_locations = (SELECT jsonb_agg(e) FROM jsonb_array_elements(include_locations) e WHERE e->>'city' IS DISTINCT FROM 'Olympia') WHERE client_tag = $1`, [A]);
+  const removed = await vOf(A);
+  check("the place removed again: the first version back (it hangs on the places alone)", removed.version === v1);
+  await pool.query(`UPDATE client_targeting SET include_locations = (SELECT jsonb_agg(e) FROM jsonb_array_elements(include_locations) e WHERE e->>'city' IS DISTINCT FROM 'Pftestville') WHERE client_tag = $1`, [A]);
+  const fewer = await vOf(A);
+  check("a place taken away: a new version", fewer.version !== v1 && !placeIn(fewer.places, "Pftestville"));
+  await pool.query(`UPDATE client_targeting SET exclude_locations = $2::jsonb WHERE client_tag = $1`, [A, JSON.stringify([city("US", "WA", "Pftestville")])]);
+  const excluded = await vOf(A);
+  check("an exclusion added: a new version", excluded.version !== fewer.version && excluded.exclude_places.length === 1);
+  await pool.query(`UPDATE client_targeting SET countries = ARRAY['US'] WHERE client_tag = $1`, [A]);
+  const countries = await vOf(A);
+  check("the countries changed: a new version", countries.version !== excluded.version && same(countries.countries, ["US"]));
+  check("the other clients' versions did not move", (await vOf(B)).version === clientIn(feed, B).version && (await vOf(C)).version === clientIn(feed, C).version);
+
+  // ── E ──
+  section("E. exclude_places");
+  const c = clientIn(feed, C);
+  const valley = await placeCheckPick("US", "WA", "Spokane Valley");
+  check("the reference has Spokane Valley", Number.isSafeInteger(valley), String(valley));
+  check("exclusions resolved as places are: a city, an unknown city (null), a whole state; sorted",
+    same(c.exclude_places, [
+      { country: "US", state: "ID", city: null, ref_id: null, lat: null, lng: null },
+      { country: "US", state: "WA", city: "Pftest Nowhere", ref_id: null, lat: null, lng: null },
+      { country: "US", state: "WA", city: "Spokane Valley", ref_id: valley, lat: null, lng: null },
+    ]), JSON.stringify(c.exclude_places));
+  check("and kept apart from the places", same(c.places, [{ country: "US", state: "WA", city: "Spokane", ref_id: expect.spokane, lat: null, lng: null }]), JSON.stringify(c.places));
+
+  // ── N ──
+  section("N. A client with no places");
+  const d = clientIn(feed, D);
+  check("listed, with places [] and exclude_places [], its version that of empty lists",
+    Boolean(d) && same(d.places, []) && same(d.exclude_places, []) && same(d.countries, ["US"]) && d.version === sha16({ countries: ["US"], places: [], exclude_places: [] }),
+    JSON.stringify(d));
+
+  // ── Q ──
+  section("Q. Read only");
+  T.sql = [];
+  const q = await asKey();
+  const statements = T.sql.map((s) => String(s).trim().replace(/\s+/g, " "));
+  const selects = statements.filter((s) => /^SELECT\b/i.test(s));
+  check("one read: BEGIN READ ONLY, SET LOCAL statement_timeout, two SELECTs (client_targeting, then the geo lookup), COMMIT",
+    q.status === 200 && statements.length === 5 && /^BEGIN READ ONLY\b/i.test(statements[0]) && /^SET LOCAL statement_timeout\b/i.test(statements[1]) &&
+      selects.length === 2 && /FROM client_targeting\b/.test(selects[0]) && /geo_locations/.test(selects[1]) && statements[4] === "COMMIT",
+    statements.map((s) => s.slice(0, 40)).join(" | "));
+  check("the same two SELECTs for every client and place in the table, not one a place", selects.length === 2 && sent > 100, `${sent} places`);
+  check("no statement writes, and no session-level SET",
+    !statements.some((s) => /\b(INSERT|UPDATE|DELETE|MERGE|UPSERT|TRUNCATE|CREATE|ALTER|DROP|GRANT|COPY|CALL)\b/i.test(s)) && statements.filter((s) => /^SET\b/i.test(s)).every((s) => /^SET LOCAL\b/i.test(s)));
+  const feedSource = source("src/lib/targeting/places-feed.ts");
+  const routeSource = source("src/app/api/targeting/places/route.ts");
+  check("the feed's and the route's source hold no write statement",
+    ![feedSource, routeSource].some((s) => /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|TRUNCATE)\b/i.test(s)));
+  check("the route checks the key with intakeKeyStatus and PLACES_FEED_KEY before anything else",
+    /export async function GET\(req: NextRequest\) \{\s*const key = intakeKeyStatus\(req\.headers\.get\("authorization"\), process\.env\.PLACES_FEED_KEY\);/.test(routeSource));
+
+  // ── F ──
+  section("F. A failed read");
+  const p0 = T.pool;
+  T.failOn = /geo_locations/;
+  T.sql = [];
+  const failed = await quietErrors(() => asKey());
+  T.failOn = null;
+  check("the lookup fails: 500, no-store, no detail; logged; rolled back",
+    failed.out.status === 500 && same(failed.out.body, { error: "The places feed could not be read." }) && failed.out.headers["Cache-Control"] === "no-store" &&
+      /targeting\/places/.test(failed.logged) && T.sql.includes("ROLLBACK"), JSON.stringify(failed.out));
+  check("the connection is back in the pool, and the next read answers", p0.waitingCount === 0 && p0.idleCount === p0.totalCount && (await asKey()).status === 200,
+    JSON.stringify([p0.totalCount, p0.idleCount, p0.waitingCount]));
+  const before = p0.totalCount;
+  T.failOn = /geo_locations|^ROLLBACK/;
+  const lost = await quietErrors(() => asKey());
+  T.failOn = null;
+  check("the rollback fails too: 500, and that connection is thrown away, not handed back", lost.out.status === 500 && p0.totalCount === before - 1,
+    JSON.stringify([lost.out.status, before, p0.totalCount]));
+  T.noConnection = true;
+  const noConn = await quietErrors(() => asKey());
+  T.noConnection = false;
+  check("no connection at all: 500, no-store", noConn.out.status === 500 && noConn.out.headers["Cache-Control"] === "no-store" && same(noConn.out.body, failed.out.body));
+  check("and the feed answers again after", (await asKey()).status === 200);
+
+  // ── M ──
+  section("M. The middleware");
+  const mw = source("src/middleware.ts");
+  const matcher = /"(\/\(\(\?![^"]+)"/.exec(mw)?.[1]?.replace(/\\\\/g, "\\");
+  const re = new RegExp(`^${matcher}$`);
+  check("the feed is outside the session middleware, its Bearer key its only auth", !re.test("/api/targeting/places") && /\|api\/targeting\/places\|/.test(mw), matcher);
+  check("... with its comment line", /- api\/targeting\/places \(the GMaps Scraper app's read of every client's\s+\*\s+places, read only: Bearer PLACES_FEED_KEY only\)/.test(mw));
+  check("... and nothing else came out: the pages and the other targeting routes stay under it",
+    ["/api/clients/targeting", "/api/clients/location", "/api/targeting", "/clients", "/leads"].every((p) => re.test(p)));
+  check("... and the other key routes are still outside", ["/api/costing", "/api/aiark/add/auto", "/api/sharing/push/auto", "/api/client-runs/auto/push"].every((p) => !re.test(p)));
+  check("nothing reached the network", refused === 0, String(refused));
+}
+
+try {
+  await main();
+} catch (err) {
+  check("the run finished", false, err?.stack ?? String(err));
+} finally {
+  await cleanup().catch((e) => check("cleanup", false, e.message));
+  const left = await one(`SELECT count(*)::int AS n FROM client_targeting WHERE starts_with(client_tag, $1)`, [PREFIX]).catch(() => ({ n: -1 }));
+  check("nothing of the test's own is left (PFTEST_ rows)", left.n === 0, String(left.n));
+  await T.pool?.end().catch(() => {});
+  await pool.end().catch(() => {});
+}
+console.log(`\n${count.passed} passed, ${count.failed} failed`);
+process.exit(count.failed ? 1 : 0);
