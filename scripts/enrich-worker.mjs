@@ -222,7 +222,8 @@ const SEARCH_KEYS = [
 // company_parts: a company pull bigger than the largest pull runs in parts, and the finish of each part queues the
 // next (company-runs.mjs); the pull route refuses such a pull while the worker running lacks it, as an older worker
 // would end the pull after its first part.
-const CAPABILITIES = ["company_runs", "pipeline_v2", "people_runs", "linkedin_sources", "held_release", UPLOAD_CAPABILITY, "company_parts"];
+const CAPABILITIES = ["company_runs", "pipeline_v2", "people_runs", "linkedin_sources", "held_release", UPLOAD_CAPABILITY];
+CAPABILITIES.push("company_parts");
 // Waiting template rows are looked at again every 5 minutes (it was hourly), so a row waiting on a key or a day's cap
 // runs within minutes of it clearing.
 const SWEEP_WAITING_MS = 5 * 60_000;
