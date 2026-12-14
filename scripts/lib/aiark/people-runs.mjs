@@ -61,7 +61,20 @@
 // filters.client_run (createPeopleRun's clientRun), and every People row it
 // writes (and, for a LinkedIn run, every company row it brings in) carries the
 // run's id in enrich_rows.client_run_id. A run with no client run writes its
-// rows exactly as before.
+// rows exactly as before. Only a run a client run starts may also be:
+//   - sized by its step's budget (budgetCredits): the most people is what
+//     keeps the run's brake inside those credits, up to 10,000, instead of
+//     people_pipeline.max_people_per_run;
+//   - limited to the client run's own companies (onlyRunCompanies: rows whose
+//     client_run_id is the run's);
+//   - one person a company (onePerCompany, filters.one_per_company): the
+//     candidates of a company are tried in the client's order (facility or
+//     office manager, then operations, then CEO or owner:
+//     CLIENT_RUN_ROLE_ORDER), best rank first, at most tries_per_track a
+//     role, and the company settles at the first person found with a good
+//     email (usable, or waiting for Enrichley);
+//   - bought without a Buy click (buyWithoutClick, filters.buy_without_click),
+//     whatever auto_buy says: the client run's Run now was the click.
 
 import { randomUUID } from "node:crypto";
 import { AiArkError, clip, PAGE_MAX, personInputs, SEARCH_CAP } from "./client.mjs";
@@ -94,6 +107,29 @@ export const COMPANIES_MAX = 10_000;
  * 8c5b1d18: 30 buys, 7 with no email, 35 credits = 12 Preview pages + 23 emails). */
 export const MISS_ESTIMATE = 0;
 const ACTIVE = ["queued", "running", "looked"];
+/** The most people any run may buy (aiark_people_runs.max_people, migration 125). */
+export const PEOPLE_MAX = 10_000;
+/** A client run's decision makers, in the client's order: facility or office manager, then operations, then CEO or owner. */
+export const CLIENT_RUN_ROLE_ORDER = Object.freeze(["facility_office", "operations", "ceo"]);
+
+/**
+ * The most people a run may buy inside `budget` credits: what keeps its brake
+ * (peopleSpendCeiling: searches x pages a search + ceil(people x 1.25) + 10)
+ * at or under the budget, at most PEOPLE_MAX. 0 when the searches alone take
+ * the budget. Pure.
+ *
+ * @param {number} budget  credits
+ * @param {number} searches  request bodies the run makes at most
+ * @param {number} pagesPerSearch
+ * @returns {number}
+ */
+export function peopleForBudget(budget, searches, pagesPerSearch) {
+  const left = Math.floor(Number(budget) || 0) - 10 - Math.max(1, Number(searches) || 1) * Math.max(1, Number(pagesPerSearch) || 1);
+  if (!(left > 0)) return 0;
+  let n = Math.min(PEOPLE_MAX, Math.floor(left / 1.25));
+  while (n > 0 && Math.ceil(n * 1.25) > left) n--;
+  return n;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fmt = (n) => Number(n).toLocaleString("en-US");
@@ -101,13 +137,18 @@ const round2 = (n) => Math.round(Number(n) * 100) / 100;
 const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 const backoffMs = (attempts) => Math.min(30_000 * 2 ** (attempts - 1), BACKOFF_MAX_MS);
 
-/** A refusal to start a run, with its reason: the route answers 409 (changed: the settings changed since the page loaded them). */
+/**
+ * A refusal to start a run, with its reason: the route answers 409 (changed: the settings changed since the page loaded them).
+ * `code`, when given, names the refusal for a client run's worker step (scripts/lib/client-runs/advance.mjs); the route reads
+ * only the message.
+ */
 export class PeopleRunRefused extends Error {
-  constructor(message, { changed = false } = {}) {
+  constructor(message, { changed = false, code = null } = {}) {
     super(message);
     this.name = "PeopleRunRefused";
     this.status = 409;
     this.changed = changed;
+    this.code = code;
   }
 }
 class LostClaim extends Error {}
@@ -153,13 +194,18 @@ const LOOKED_AT = `EXISTS (SELECT 1 FROM aiark_people_run_companies rc JOIN aiar
  * Companies table, passing the client's rules, not on the never-contact list,
  * not in error, with an AI Ark id, nobody usable already held there (held_people
  * counted 0; skipHeld false takes them too), and not settled for this source
- * within recheckDays nor in a run still going.
+ * within recheckDays nor in a run still going. `runId` (a client run's
+ * decision makers only) keeps just the rows that client run wrote
+ * (enrich_rows.client_run_id); left out, the statement is the one every run
+ * has always made.
  *
  * @param {Db} db
- * @param {{ tag: string, source?: string, recheckDays?: number, tableId?: string | null, skipHeld?: boolean, limit?: number | null }} opts
+ * @param {{ tag: string, source?: string, recheckDays?: number, tableId?: string | null, skipHeld?: boolean, limit?: number | null,
+ *           runId?: string | null }} opts
  * @returns {Promise<Array<{ company_row_id: number, company_id: string }>>}
  */
-export async function eligibleCompanies(db, { tag, source = "ai_ark", recheckDays = 90, tableId = null, skipHeld = true, limit = null }) {
+export async function eligibleCompanies(db, { tag, source = "ai_ark", recheckDays = 90, tableId = null, skipHeld = true, limit = null, runId = null }) {
+  const params = [normTag(tag), tableId, source, recheckDays, ACTIVE, skipHeld, limit ?? 1_000_000];
   const { rows } = await db.query(
     `SELECT e.row_id::bigint AS company_row_id, x.company_id
        FROM enrich_companies e
@@ -169,10 +215,11 @@ export async function eligibleCompanies(db, { tag, source = "ai_ark", recheckDay
         AND coalesce(e.passes, false) AND NOT e.never_contact AND e.outcome <> 'Error'
         AND x.company_id IS NOT NULL
         AND (NOT $6::boolean OR x.held = 0)
-        AND NOT ${LOOKED_AT}
+        AND NOT ${LOOKED_AT}${runId ? `
+        AND r.client_run_id = $8::uuid` : ""}
       ORDER BY e.row_id
       LIMIT $7`,
-    [normTag(tag), tableId, source, recheckDays, ACTIVE, skipHeld, limit ?? 1_000_000]
+    runId ? [...params, runId] : params
   );
   return rows.map((r) => ({ company_row_id: Number(r.company_row_id), company_id: String(r.company_id) }));
 }
@@ -233,15 +280,24 @@ export async function activePeopleRun(db, tag) {
  * filters.client_run: the rows the run writes carry its id. Left out (a
  * manager's run), nothing about the run changes.
  *
+ * A run a client run starts may also take `budgetCredits` (sized by its
+ * step's budget: peopleForBudget, refused with code "budget" when the
+ * searches alone take it), `onlyRunCompanies` (only the client run's own
+ * companies), `onePerCompany` (one person a company, in
+ * CLIENT_RUN_ROLE_ORDER) and `buyWithoutClick` (no pause for a Buy click).
+ * Any of them without a clientRun throws.
+ *
  * @param {Db} db  a client inside the caller's transaction
  * @param {{ tag: string, mode: "live" | "demo", source?: string, maxPeople?: number | null, createdBy?: string | null,
  *           settings?: import("../enrich/settings.mjs").PipelineSettings | null, version?: string | null,
- *           ensureTables?: typeof ensurePipelineTables, clientRun?: { id: string, step: string } | null }} opts
+ *           ensureTables?: typeof ensurePipelineTables, clientRun?: { id: string, step: string } | null,
+ *           budgetCredits?: number | null, onlyRunCompanies?: boolean, onePerCompany?: boolean, buyWithoutClick?: boolean }} opts
  *   ensureTables: tests only, a stand-in for ensurePipelineTables
  * @returns {Promise<Record<string, any>>} the aiark_people_runs row
  */
 export async function createPeopleRun(db, {
   tag, mode, source = "ai_ark", maxPeople = null, createdBy = null, settings = null, version = null, ensureTables = ensurePipelineTables, clientRun = null,
+  budgetCredits = null, onlyRunCompanies = false, onePerCompany = false, buyWithoutClick = false,
 }) {
   const t = normTag(tag);
   if (!t) throw new PeopleRunRefused("No client tag");
@@ -249,9 +305,14 @@ export async function createPeopleRun(db, {
   const sourceInfo = peopleSourceInfo(source);
   if (!sourceInfo) throw new PeopleRunRefused(`No people source "${source}"`);
   const link = clientRunLink(clientRun);
+  if (!link && (budgetCredits != null || onlyRunCompanies || onePerCompany || buyWithoutClick)) {
+    throw new Error("A budget, the run's own companies, one person a company and buying with no click are for runs a client run starts only");
+  }
+  if (budgetCredits != null && !(Number.isFinite(Number(budgetCredits)) && Number(budgetCredits) >= 0)) throw new Error("budgetCredits must be credits");
+  if (sourceInfo.look === "by_area" && (onlyRunCompanies || onePerCompany)) throw new Error("A people run by area has no companies of its own to look at");
   const s = settings ?? settingsFrom((await db.query(`SELECT key, value FROM enrich_settings`)).rows);
   if (sourceInfo.look === "by_area") {
-    return createLinkedinPeopleRun(db, { tag: t, mode, source, maxPeople, createdBy, settings: s, version, ensureTables, clientRun: link }, KIT);
+    return createLinkedinPeopleRun(db, { tag: t, mode, source, maxPeople, createdBy, settings: s, version, ensureTables, clientRun: link, budgetCredits, buyWithoutClick }, KIT);
   }
   const pp = s.people_pipeline;
   if (!pp.enabled) throw new PeopleRunRefused("People runs are off, so nothing was started.");
@@ -266,6 +327,7 @@ export async function createPeopleRun(db, {
 
   const found = await eligibleCompanies(db, {
     tag: t, source, recheckDays: pp.recheck_days, tableId: tables.companies, skipHeld: pp.skip_company_when_held, limit: COMPANIES_MAX + 1,
+    runId: onlyRunCompanies ? link.id : null,
   });
   if (!found.length) {
     throw new PeopleRunRefused(`No company of ${t} is ready for a people run: none passes the client's rules with an AI Ark id and no usable contact already, apart from those searched in the last ${pp.recheck_days} days.`);
@@ -281,8 +343,18 @@ export async function createPeopleRun(db, {
     companyIds: companies.slice(0, ids).map((c) => c.company_id), tracks: s.people_tracks, excludeTitles: excluded.titles, cleaning, idsPerSearch: ids,
   });
   if (probe.blockers.length) throw new PeopleRunRefused(probe.blockers.join(" "));
-  const size = Math.max(1, Math.min(pp.max_people_per_run, Number.isInteger(maxPeople) && maxPeople > 0 ? maxPeople : pp.max_people_per_run));
   const batches = Math.ceil(companies.length / ids);
+  const bodiesPerBatch = Math.max(1, probe.batches[0]?.bodies.length ?? 1);
+  // A client run's step buys what its budget pays for (its brake inside the credits), not the settings' most a run.
+  const size = budgetCredits != null
+    ? peopleForBudget(budgetCredits, batches * bodiesPerBatch, pp.pages_per_search)
+    : Math.max(1, Math.min(pp.max_people_per_run, Number.isInteger(maxPeople) && maxPeople > 0 ? maxPeople : pp.max_people_per_run));
+  if (size < 1) {
+    throw new PeopleRunRefused(
+      `The step's budget (${fmt(Math.floor(Number(budgetCredits)))} credits) doesn't cover the searches of ${fmt(companies.length)} ${companies.length === 1 ? "company" : "companies"}, so nothing was started.`,
+      { code: "budget" }
+    );
+  }
 
   const id = randomUUID();
   const { rows: [bought] } = await db.query(
@@ -304,11 +376,15 @@ export async function createPeopleRun(db, {
     tries_per_track: pp.tries_per_track,
     skip_company_when_held: pp.skip_company_when_held,
     recheck_days: pp.recheck_days,
-    bodies_per_batch: Math.max(1, probe.batches[0]?.bodies.length ?? 1),
+    bodies_per_batch: bodiesPerBatch,
     notes: probe.notes,
     variant: tables.variant ?? "default",
     more_companies: found.length > COMPANIES_MAX,
     ...(link ? { [CLIENT_RUN_FILTER_KEY]: link } : {}),
+    ...(budgetCredits != null ? { budget_credits: Math.floor(Number(budgetCredits)) } : {}),
+    ...(onlyRunCompanies ? { run_companies: true } : {}),
+    ...(onePerCompany ? { one_per_company: true, role_order: [...CLIENT_RUN_ROLE_ORDER] } : {}),
+    ...(buyWithoutClick ? { buy_without_click: true } : {}),
   };
   const { rows: [run] } = await db.query(
     `INSERT INTO aiark_people_runs (id, client_tag, mode, source, companies_table_id, people_table_id, source_id, registry_source_id,
@@ -985,13 +1061,41 @@ async function sliceLook(ctx) {
 const OPEN_TRACKS = JSON.stringify(Object.fromEntries(TRACKS.map((t) => [t, { tried: 0, found: false, settled: false }])));
 const HELD_TRACKS = JSON.stringify(Object.fromEntries(TRACKS.map((t) => [t, { tried: 0, found: true, settled: true }])));
 
+/** A one-person-a-company run's role order (filters.role_order, else CLIENT_RUN_ROLE_ORDER), every track once. */
+function roleOrderOf(run) {
+  const kept = Array.isArray(run.filters?.role_order) ? run.filters.role_order.filter((t) => TRACKS.includes(t)) : [];
+  const order = kept.length ? kept : [...CLIENT_RUN_ROLE_ORDER];
+  return [...new Set([...order, ...TRACKS])];
+}
+
+// One person a company (a client run's decision makers, filters.one_per_company): a company's candidates in the
+// role order ($4), best rank first, at most tries_per_track ($3) a role. The first is picked, the rest kept in
+// reserve and bought one at a time, in that order, while nobody found there has a good email (settle). A person
+// the Look copied free from the registry is found first: while its row is worked nothing is bought, and its good
+// email settles the company with nothing bought.
+const PICK_ONE_SQL = `
+  WITH ranked AS (
+    SELECT c.person_id,
+           row_number() OVER (PARTITION BY c.company_row_id, c.track ORDER BY c.rank, c.person_id) AS n_role,
+           row_number() OVER (PARTITION BY c.company_row_id
+                              ORDER BY coalesce(array_position($4::text[], c.track), 1000), c.rank, c.person_id) AS n
+      FROM aiark_people_candidates c
+      JOIN aiark_people_run_companies rc ON rc.run_id = c.run_id AND rc.company_row_id = c.company_row_id
+     WHERE c.run_id = $1 AND rc.batch = $2 AND rc.state = 'waiting' AND c.verdict = 'candidate' AND c.pick = 'none'
+  )
+  UPDATE aiark_people_candidates x SET pick = CASE WHEN r.n = 1 THEN 'picked' ELSE 'reserve' END
+    FROM ranked r
+   WHERE x.run_id = $1 AND x.person_id = r.person_id AND r.n_role <= $3
+  RETURNING x.company_row_id, x.pick`;
+
 /**
  * One batch's picks, in one transaction fenced on the claim: the companies
  * where anyone was screened "held" are skipped whole (D11, while
  * skip_company_when_held); per company and track, the best-ranked candidate
  * not covered by a registry copy is picked and the next ones kept in reserve,
  * up to tries_per_track (the agreed order is the tracks' own: each track is
- * picked for itself).
+ * picked for itself). A client run's decision makers (filters.one_per_company)
+ * pick one person a company instead (PICK_ONE_SQL).
  */
 async function pickBatch(ctx, batch) {
   const { run } = ctx;
@@ -1012,7 +1116,10 @@ async function pickBatch(ctx, batch) {
       [run.id, batch, HELD_TRACKS, f.skip_company_when_held !== false]
     ));
     const skipped = skippedRows.length;
-    const { rows: picks } = await c.query(
+    const tries = Math.max(1, Number(f.tries_per_track) || 1);
+    const { rows: picks } = f.one_per_company
+      ? await c.query(PICK_ONE_SQL, [run.id, batch, tries, roleOrderOf(run)])
+      : await c.query(
       `WITH ranked AS (
          SELECT c.person_id,
                 row_number() OVER (PARTITION BY c.company_row_id, c.track ORDER BY c.rank, c.person_id) AS n
@@ -1027,7 +1134,7 @@ async function pickBatch(ctx, batch) {
          FROM ranked r
         WHERE x.run_id = $1 AND x.person_id = r.person_id AND r.n <= $3
        RETURNING x.company_row_id, x.pick`,
-      [run.id, batch, Math.max(1, Number(f.tries_per_track) || 1)]
+      [run.id, batch, tries]
     );
     await c.query(
       `UPDATE aiark_people_run_companies rc
@@ -1067,6 +1174,11 @@ async function pickBatch(ctx, batch) {
  * Enrichley), a row waiting on a key (no more is bought for it), used its
  * tries, or no candidate left. A track that could still buy but the run may
  * not (its most people bought) stays open.
+ *
+ * One person a company (filters.one_per_company): the company is settled as
+ * a whole when none of its People rows is queued or running and someone there
+ * is found in any role (or a row waits on a key), or no candidate is left; an
+ * open company buys its next candidate in the role order (nextBuys).
  */
 async function settle(ctx, { canBuy }) {
   const { run, pool } = ctx;
@@ -1103,11 +1215,23 @@ async function settle(ctx, { canBuy }) {
   const foundSet = new Set(found.map((x) => key(x.company_row_id, x.track)));
   const settledNow = [];
   const changed = [];
+  const onePerCompany = run.filters.one_per_company === true;
   for (const e of entries) {
     const row = Number(e.company_row_id);
     const tracks = {};
     let all = true;
-    for (const t of TRACKS) {
+    if (onePerCompany) {
+      const per = TRACKS.map((t) => ({ t, s: stats.get(key(row, t)) ?? { tried: 0, remaining: 0, busy: false, waiting: false }, found: foundSet.has(key(row, t)) }));
+      const anyBusy = per.some((x) => x.s.busy);
+      const done = !anyBusy && (per.some((x) => x.found || x.s.waiting) || per.every((x) => x.s.remaining === 0));
+      for (const x of per) tracks[x.t] = { tried: x.s.tried, found: x.found, settled: done };
+      if (!done) {
+        all = false;
+        if (anyBusy) busy++;
+        else if (canBuy) open.push({ company_row_id: row, track: null });
+      }
+    }
+    for (const t of onePerCompany ? [] : TRACKS) {
       const s = stats.get(key(row, t)) ?? { tried: 0, remaining: 0, busy: false, waiting: false };
       const isFound = foundSet.has(key(row, t));
       const done = !s.busy && (isFound || s.waiting || s.tried >= tries || s.remaining === 0);
@@ -1368,9 +1492,23 @@ async function copyBeforeBuy(ctx, c, company, reg) {
   }
 }
 
-/** The next people to buy: per open track, the picked one first, then its reserves, best rank first. */
+/**
+ * The next people to buy: per open track, the picked one first, then its reserves, best rank first. One person a
+ * company: per open company, its next candidate in the role order (the picked one first).
+ */
 async function nextBuys(ctx, open, n) {
   if (!open.length || n <= 0) return [];
+  if (ctx.run.filters?.one_per_company === true) {
+    const { rows } = await ctx.pool.query(
+      `SELECT DISTINCT ON (c.company_row_id) c.person_id, c.company_row_id::bigint AS company_row_id, c.company_id, c.track, c.rank,
+              c.first_name, c.last_name, c.title, c.city, c.region, c.country, c.seniority, c.department
+         FROM aiark_people_candidates c
+        WHERE c.run_id = $1 AND c.company_row_id = ANY($2::bigint[]) AND c.pick IN ('picked', 'reserve')
+        ORDER BY c.company_row_id, (c.pick = 'picked') DESC, coalesce(array_position($3::text[], c.track), 1000), c.rank, c.person_id`,
+      [ctx.run.id, open.map((o) => o.company_row_id), roleOrderOf(ctx.run)]
+    );
+    return rows.slice(0, n).map((r) => ({ ...r, company_row_id: Number(r.company_row_id) }));
+  }
   const { rows } = await ctx.pool.query(
     `SELECT DISTINCT ON (c.company_row_id, c.track) c.person_id, c.company_row_id::bigint AS company_row_id, c.company_id, c.track, c.rank,
             c.first_name, c.last_name, c.title, c.city, c.region, c.country, c.seniority, c.department
@@ -1508,8 +1646,10 @@ export async function advanceOnePeopleRun({
         await pool.query(`UPDATE aiark_people_runs SET credits_before = $3 WHERE id = $1 AND claim_token = $2`, [run.id, run.claim_token, before]);
       }
     }
+    // A run a client run started to buy with no click (filters.buy_without_click) never waits for Buy: its Run now was the click.
     const waitingForBuy =
-      ctx.progress.look_done && Number(run.picked) > 0 && !run.buy_approved_at && !ctx.settings.flagOn("auto_buy", run.client_tag);
+      ctx.progress.look_done && Number(run.picked) > 0 && !run.buy_approved_at && !ctx.settings.flagOn("auto_buy", run.client_tag) &&
+      !(run.filters?.buy_without_click === true && clientRunIdOf(run));
     const out = !ctx.progress.look_done
       ? area ? await lookByArea(ctx, KIT) : await sliceLook(ctx)
       : waitingForBuy
@@ -1563,6 +1703,6 @@ export { IDS_PER_SEARCH };
 /** This file's helpers the LinkedIn path (linkedin-people.mjs) works with, handed over so the two never import each other. */
 const KIT = Object.freeze({
   savePosition, beforePaidCall, markLost, readBack, sane, plainOf, screenOne, factsOf, registryOf, tabCellsOf, tabRowsOf, recordOf,
-  personRowCells, mapLimit, sleep, activePeopleRun, PeopleRunRefused, LostClaim, Cancelled,
+  personRowCells, mapLimit, sleep, activePeopleRun, PeopleRunRefused, LostClaim, Cancelled, peopleForBudget,
   consts: { SCREEN_THREADS, LOST_PAGES_MAX, LOST_ANSWERS_MAX, WRITE_RETRIES, WRITE_RETRY_MS },
 });

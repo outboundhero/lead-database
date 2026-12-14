@@ -1,11 +1,14 @@
 #!/usr/bin/env node
-// Checks for client runs, step 1: the record and the plumbing (P4, migrations
-// 155 and 156). LOCAL DATABASE ONLY: it makes made-up clients (tags starting
-// CRTEST_) with their rules and the made-up Clay originals as their own
-// variant, demo company pulls with their tables and rows, and client run rows
-// inside transactions it rolls back, and removes all of it at the end. The
-// company_pipeline and linkedin_sources settings are changed for the checks
-// and put back as they were.
+// Checks for client runs (P4, migrations 155 and 156): step 1, the record and
+// the plumbing, and step 2, the run engine. LOCAL DATABASE ONLY: it makes
+// made-up clients (tags starting CRTEST_) with their rules and the made-up
+// Clay originals as their own variant, demo AI Ark pulls, company pulls and
+// people runs with their tables and rows, client runs, made-up leads under
+// crtest.example with an upload batch and push batches, and removes all of it
+// at the end. The company_pipeline, linkedin_sources, people_pipeline,
+// people_tracks (made-up phrases), promotion, client_runs and
+// new_lead_batches settings are changed for the checks and put back as they
+// were. Run it under the shared local-database lock.
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-client-runs.mjs
 //
@@ -13,8 +16,11 @@
 // worker first: it would race this script for the pulls.
 //
 // Nothing here reaches a network. AI Ark answers through the demo transport;
-// fetch is replaced for the whole run and refuses every address. No paid key
-// is read from the environment.
+// fetch is replaced for the whole run: it answers a made-up Email Bison
+// install (b2b.crtest.example) with made-up campaigns and refuses every other
+// address. No paid key is read from the environment. The web app's two asks
+// (the campaign check and the push) are stand-ins in the engine's checks, and
+// the push's own TypeScript runs against the local database.
 //
 // What it checks:
 //   A. no database: the client_runs setting as read and as a save checks it,
@@ -33,6 +39,35 @@
 //      nothing; a bad link starts nothing; people runs refuse a bad link
 //   D. the wiring: the route starts its pulls through the shared start, the
 //      tab's company filters are the start's, no new module writes leads
+//   E. no database: the batch day a run counts toward, the budget over the
+//      paid steps (40/30/30, a share with no step passed on), each engine's
+//      size inside its credits, the web app's address
+//   F. Run now (createClientRun): every refusal with its words and nothing
+//      written, the run and its steps in the client's order with their
+//      budgets, a second click getting the open run
+//   G. a preview plans every step and starts nothing
+//   H. a live run through its lanes on the demo AI Ark: each engine started
+//      in one transaction with its step and held inside its budget, never a
+//      second time, its end recorded with the credits it spent, unused
+//      credits passed on, decision makers only after the company searches and
+//      their first pass and only at the run's own companies, the push of a
+//      demo pull skipped, the run closed with its numbers; two looks at once
+//      start one engine each; a step write that fails after its engine
+//      started takes the engine with it, and 3 such failures need our team
+//   J. full campaigns: nothing bought, a needs-attention line, then room and
+//      the steps start
+//   K. refusals through the run: no people filters (needs a person),
+//      switched off for the client (skipped, credits passed on), AI Ark under
+//      the floor, the batch's credits, another pull of the client going
+//   L. the floor on a pull a client run started (runs.mjs), and none on a
+//      pull started by hand
+//   P. one person a company in the client's order, stopping at the first
+//      good email, sized by the budget, buying with no Buy click
+//   M. the push of a run's AI Ark leads (src/lib/client-runs/push.ts) through
+//      its stand-in campaigns: one forced batch of the new leads, held and
+//      dropped ones, never twice; the campaign room check; the two routes'
+//      key; the worker's push step to done
+//   N. the worker: the lease, the Lead runs step and its capability
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -41,7 +76,23 @@ import { createAiArk } from "./lib/aiark/client.mjs";
 import { createDemoTransport, DEMO_TOKEN } from "./lib/aiark/demo.mjs";
 import { loadGeo } from "./lib/aiark/filters.mjs";
 import { advanceOneCompanyRun } from "./lib/aiark/company-runs.mjs";
-import { createPeopleRun } from "./lib/aiark/people-runs.mjs";
+import { companySpendCeiling } from "./lib/aiark/company-filters.mjs";
+import { makeCompanyPerson, peopleCountAt } from "./lib/aiark/demo-people.mjs";
+import { condensePhrases } from "./lib/aiark/filters.mjs";
+import { trackOf, trackPhrases } from "./lib/aiark/people-requests.mjs";
+import {
+  advanceOnePeopleRun, cancelPeopleRun, CLIENT_RUN_ROLE_ORDER, createPeopleRun, eligibleCompanies, peopleForBudget, peopleSpendCeiling,
+} from "./lib/aiark/people-runs.mjs";
+import { advanceOneRun, brakeFor, createRun, PART_MAX } from "./lib/aiark/runs.mjs";
+import { startRun } from "./lib/aiark/start-run.mjs";
+import { ADD_COLUMN } from "./lib/aiark/add.mjs";
+import { ensureTable } from "./lib/enrich/templates.mjs";
+import { projectContact } from "./lib/enrich/project-contacts.mjs";
+import {
+  advanceClientRun, advanceClientRuns, aiarkPullSize, CLIENT_RUNS_CAPABILITY, clientRunsWebConfig, companyChainBrake, companyPullSize, createClientRun,
+  cycleDay, LEASE_KEY, lookContext, PAID_STEPS, releaseLease, STEP_LANES, stepBudgets, takeLease,
+} from "./lib/client-runs/advance.mjs";
+import { runTotals } from "./lib/client-runs/tally.mjs";
 import { linkedinChangedText, linkedinSwitchRefusal } from "./lib/aiark/linkedin-refusals.mjs";
 import { companyPullFilters, enrichWorkerNow, startCompanyPull } from "./lib/aiark/start-company-pull.mjs";
 import { CLIENT_RUN_FILTER_KEY, clientRunIdOf, clientRunLink, isClientRunId } from "./lib/client-runs/link.mjs";
@@ -52,7 +103,9 @@ import {
 import { newLeadBatchesFrom } from "./lib/new-leads/settings.mjs";
 import { resetClientChecks } from "./lib/enrich/client-checks.mjs";
 import { settingsFrom } from "./lib/enrich/settings.mjs";
-import { dropPaidKeys, localDatabaseUrl, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import { dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -83,12 +136,45 @@ const threw = (fn) => {
   }
 };
 
-// No network: nothing here should fetch at all.
+// No network: a made-up Email Bison install answers its campaign search from `net.plan`; every other address is refused.
 let refused = 0;
-globalThis.fetch = async () => {
+const BISON_HOST = "b2b.crtest.example";
+const net = { plan: {}, searches: 0 };
+for (const k of ["EMAILBISON_API_KEY", "EMAILBISON_BASE_URL", "EMAILBISON_KEYS", "PUSH_INSTANCE", "PUSH_SPAN_ONLY"]) delete process.env[k];
+globalThis.fetch = async (input) => {
+  const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+  if (u.hostname === BISON_HOST && u.pathname === "/api/campaigns") {
+    net.searches++;
+    const term = (u.searchParams.get("search") ?? "").toLowerCase();
+    const rows = Object.values(net.plan).flat().filter((c) => String(c.name).toLowerCase().includes(term));
+    return new Response(JSON.stringify({ data: rows, links: { next: null } }), { status: 200, headers: { "content-type": "application/json" } });
+  }
   refused++;
   throw Object.assign(new TypeError("fetch failed: test-client-runs allows no network"), { cause: { code: "ECONNREFUSED" } });
 };
+
+// The routes' and the push's TypeScript, loaded once: the stand-ins test-support gives, plus the real Bearer key check
+// and a pool on the local database (the web app's own pool insists on TLS).
+const require = createRequire(import.meta.url);
+const authTsUrl = new URL("../src/lib/enrich/auth.ts", import.meta.url).href;
+ROUTE_STUBS["@/lib/enrich/auth"] = `import { NextResponse } from "next/server";
+import { hasPermission } from "@/types/auth";
+export { intakeKeyStatus } from "${authTsUrl}";
+export async function requireRole(min) {
+  const t = globalThis.__routeTest;
+  if (!t.role) return { error: NextResponse.json({ error: "Unauthorized" }, { status: 401 }) };
+  if (!hasPermission(t.role, min)) return { error: NextResponse.json({ error: "Forbidden" }, { status: 403 }) };
+  return { user: { id: t.userId }, role: t.role };
+}`;
+ROUTE_STUBS["@/lib/supabase/server"] = `export async function createClient() { return { auth: { getUser: async () => ({ data: { user: null } }) } }; }`;
+ROUTE_STUBS["@/lib/supabase/admin"] = `export function createAdminClient() { throw new Error("test-client-runs has no admin client"); }`;
+ROUTE_STUBS["@/lib/db/pool"] = `import pg from "${pathToFileURL(require.resolve("pg")).href}";
+let p = null;
+export function getPool() {
+  if (!p) { p = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 4 }); (globalThis.__crPools ??= []).push(p); }
+  return p;
+}`;
+const LOADER = routeLoader(randomUUID());
 
 const pool = new pg.Pool({ connectionString: url, max: 6 });
 const one = async (sql, params) => (await pool.query(sql, params)).rows[0];
@@ -536,7 +622,7 @@ async function partD() {
     /linkedinSwitchRefusal\(s, tag, kind, what\)/.test(li) && /linkedinChangedText\(tag, kind, what\)/.test(li));
 
   section("D2. The tab's company filters are the start's");
-  const { srcModule } = routeLoader(randomUUID());
+  const { srcModule } = LOADER;
   const server = await srcModule("lib/companies/server.ts");
   const saved = { employee_bands: [{ start: 11, end: 50 }], industries: ["Dental"], exclude_industries: [], titles: ["Owner"], updated_at: new Date(0), version: "v1" };
   const cases = [[null, "Cleaning"], [null, null], [saved, "Cleaning"], [saved, null]];
@@ -552,9 +638,864 @@ async function partD() {
   section("D3. Nothing new writes leads");
   const files = [
     "scripts/lib/aiark/start-company-pull.mjs", "scripts/lib/aiark/linkedin-refusals.mjs", "scripts/lib/client-runs/settings.mjs", "scripts/lib/client-runs/link.mjs",
+    "scripts/lib/client-runs/advance.mjs", "scripts/lib/client-runs/tally.mjs", "src/lib/client-runs/push.ts",
   ];
   const writers = files.filter((f) => /\b(INSERT INTO|UPDATE|DELETE FROM)\s+leads\b|from\(["']leads["']\)/i.test(source(f)));
   check("no new module writes leads", writers.length === 0, writers.join(", "));
+}
+
+// ── E. No database: the engine's sums ───────────────────────────────────────
+
+function partE() {
+  section("E1. The batch day a run counts toward (A4's days and start hour)");
+  check("after a batch day's start hour: that day; before it: the batch before; across a month and a year",
+    cycleDay("2027-01-15T14:00:00Z") === "2027-01-15" && cycleDay("2027-01-15T13:59:59Z") === "2027-01-01" && cycleDay("2027-01-01T10:00:00Z") === "2026-12-15" &&
+      cycleDay("2027-03-05T00:00:00Z") === "2027-03-01" && cycleDay("2027-02-20T09:00:00Z", [10], 8) === "2027-02-10" && cycleDay("2027-02-09T09:00:00Z", [10], 8) === "2027-01-10");
+
+  section("E2. The run's credits over its paid steps (40/30/30, unused passed on)");
+  const split = { people: 40, companies: 30, decision_makers: 30 };
+  const all = Object.fromEntries(PAID_STEPS.map((s) => [s, true]));
+  const sum = (b) => Object.values(b).reduce((x, y) => x + y, 0);
+  const b = stepBudgets(3333, split, all);
+  check("each share split evenly among its steps that are on, the first taking what the division leaves; every credit placed",
+    same(b, { people_aiark: 668, people_linkedin: 667, companies_aiark: 500, companies_linkedin: 499, decision_makers: 999 }) && sum(b) === 3333, JSON.stringify(b));
+  check("a step off: its share goes to the other step of the share",
+    same(stepBudgets(3333, split, { ...all, people_linkedin: false }), { people_aiark: 1335, people_linkedin: 0, companies_aiark: 500, companies_linkedin: 499, decision_makers: 999 }));
+  check("a share with no step on passes to the next share; with unused credits kept, it is left unused",
+    same(stepBudgets(3333, split, { ...all, people_aiark: false, people_linkedin: false }), { people_aiark: 0, people_linkedin: 0, companies_aiark: 1167, companies_linkedin: 1167, decision_makers: 999 }) &&
+      same(stepBudgets(3333, split, { ...all, people_aiark: false, people_linkedin: false }, false), { people_aiark: 0, people_linkedin: 0, companies_aiark: 500, companies_linkedin: 499, decision_makers: 999 }) &&
+      sum(stepBudgets(3333, split, { ...all, decision_makers: false })) === 3333 - 999);
+  check("the steps a budget covers are the paid ones, in the client's order", PAID_STEPS.join() === "people_aiark,people_linkedin,companies_aiark,companies_linkedin,decision_makers");
+
+  section("E3. Each engine's size inside its credits: its own brake held, never more");
+  const aiarkOk = [[68, 1], [500, 3], [12_345, 7], [17, 1], [16, 1], [40_000, 2]].every(([bud, s]) => {
+    const n = aiarkPullSize(bud, s);
+    return n === 0 ? brakeFor(1, s) > bud : brakeFor(n, s) <= bud && (n === PART_MAX || brakeFor(n + 1, s) > bud);
+  });
+  check("the AI Ark pull: the largest size whose brake (people x 1.25 + 5 a search + 10) fits, at most 10,000", aiarkOk && aiarkPullSize(68, 1) === 42 && brakeFor(42, 1) === 68 && aiarkPullSize(40_000, 2) === PART_MAX);
+  check("a company pull's brake over its parts: each part's ceiling", companyChainBrake(2500, 2, 1000) === 2 * companySpendCeiling(1000, 2) + companySpendCeiling(500, 2) &&
+    companyChainBrake(0, 1, 1000) === 0 && companyChainBrake(999, 1, 1000) === companySpendCeiling(999, 1));
+  const coOk = [[50, 1, 1000], [1000, 4, 1000], [3, 1, 1000], [9_999, 2, 250]].every(([bud, s, p]) => {
+    const n = companyPullSize(bud, s, p);
+    return companyChainBrake(n, s, p) <= bud && companyChainBrake(n + 1, s, p) > bud;
+  });
+  check("the company pull: the largest size whose brake over its parts fits", coOk && companyPullSize(50, 1, 1000) === 376);
+  check("a people run: the most people whose brake (searches x pages + people x 1.25 + 10) fits; none when the searches alone take it",
+    peopleForBudget(100, 1, 5) === 68 && peopleSpendCeiling({ batches: 1, max_people: 68, filters: { pages_per_search: 5, bodies_per_batch: 1 } }) === 100 &&
+      peopleForBudget(15, 1, 5) === 0 && peopleForBudget(1e9, 1, 5) === 10_000);
+
+  section("E4. Where the worker asks the web app");
+  const key = "k".repeat(32);
+  const cfg = clientRunsWebConfig({ AIARK_AUTO_ADD_URL: "https://app.example.test/api/aiark/add/auto", AIARK_AUTO_ADD_KEY: key });
+  check("the auto-add address's origin and its key; nothing without either, or with a key under 32 characters",
+    cfg?.campaigns === "https://app.example.test/api/client-runs/auto/campaigns" && cfg.push === "https://app.example.test/api/client-runs/auto/push" && cfg.key === key &&
+      clientRunsWebConfig({ AIARK_AUTO_ADD_KEY: key }) === null && clientRunsWebConfig({ AIARK_AUTO_ADD_URL: "https://app.example.test", AIARK_AUTO_ADD_KEY: "short" }) === null);
+}
+
+// ── The run engine's fixtures ───────────────────────────────────────────────
+
+const USER = randomUUID();
+const WORKER_RUNS = { online: true, capabilities: ["company_runs", "pipeline_v2", "company_parts", "people_runs", CLIENT_RUNS_CAPABILITY] };
+const WORKER_CAPS = WORKER_RUNS.capabilities;
+/** What the stand-in web app answers the campaign check (a function of the tag), and the pushes it was asked for. */
+const webState = { campaigns: () => ({ ok: true, code: "ok", reason: null, room: 40_000 }), pushes: [], push: null };
+const web = {
+  campaigns: async (t) => ({ ok: true, status: 200, body: { tag: t, ...webState.campaigns(t) }, why: null }),
+  push: async (id) => {
+    webState.pushes.push(id);
+    return webState.push ? webState.push(id) : { ok: true, status: 200, body: { pushed: 0 }, why: null };
+  },
+};
+const ctxFor = (tx, over = {}) => lookContext(pool, { engineMode: "demo", clientFor: demoClient(tx), web, geo: async () => GEO, capabilities: WORKER_CAPS, recheckS: 60, ...over });
+const runRow = (id) => one(`SELECT * FROM client_runs WHERE id = $1`, [id]);
+const stepsOf = async (id) => Object.fromEntries((await all(`SELECT * FROM client_run_steps WHERE run_id = $1 ORDER BY position`, [id])).map((s) => [s.step, s]));
+const issuesOf = (id) => all(`SELECT * FROM client_run_issues WHERE run_id = $1 ORDER BY id`, [id]);
+/** Every waiting step of a run due now, and the run looked at now. */
+const dueNow = async (id) => {
+  await pool.query(`UPDATE client_run_steps SET next_try_at = now() WHERE run_id = $1 AND next_try_at IS NOT NULL`, [id]);
+  await pool.query(`UPDATE client_runs SET next_check_at = now() WHERE id = $1`, [id]);
+};
+const enginesOf = async (t) => ({
+  pulls: (await one(`SELECT count(*)::int AS n FROM aiark_runs WHERE client_tag = $1`, [t])).n,
+  companies: (await one(`SELECT count(*)::int AS n FROM aiark_company_runs WHERE client_tag = $1`, [t])).n,
+  people: (await one(`SELECT count(*)::int AS n FROM aiark_people_runs WHERE client_tag = $1`, [t])).n,
+});
+/** Ends every engine run of a client still going, so the next checks' slices never pick it up. */
+async function cancelEngines(t) {
+  await pool.query(`UPDATE aiark_runs SET status = 'cancelled', finished_at = coalesce(finished_at, now()), claim_token = NULL WHERE client_tag = $1 AND status IN ('queued', 'running')`, [t]);
+  await pool.query(`UPDATE aiark_company_runs SET status = 'cancelled', finished_at = coalesce(finished_at, now()), claim_token = NULL WHERE client_tag = $1 AND status IN ('queued', 'running')`, [t]);
+  await pool.query(`UPDATE aiark_people_runs SET status = 'cancelled', finished_at = coalesce(finished_at, now()), claim_token = NULL WHERE client_tag = $1 AND status IN ('queued', 'running', 'looked')`, [t]);
+}
+/** A client that can receive leads (fn_client_receive_block clears): Active, a group, on the Groups tab, a readable churn cell, places. */
+async function addReceiver(t, places, { type = "Cleaning", group = 1, b2b = null, originals = true } = {}) {
+  await pool.query(
+    `INSERT INTO client_tags (tag, name, client_type, status, group_no, on_groups_tab, churn_cell_state, groups_tab_read_at, b2b_instance)
+     VALUES ($1, $2, $3, 'Active', $4, true, 'empty', now(), $5)`,
+    [t, `Client runs test ${t.slice(PREFIX.length)}`, type, group, b2b]
+  );
+  await pool.query(
+    `INSERT INTO client_targeting (client_tag, countries, include_locations, exclude_locations, exclude_terms, commercial_cleaning, updated_at)
+     VALUES ($1, '{US}', $2, '[]', '{}', false, now())`,
+    [t, JSON.stringify(places)]
+  );
+  if (originals) await seedFixtureVariant(pool, t);
+}
+async function setSetting(key, patch) {
+  await pool.query(
+    `INSERT INTO enrich_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = enrich_settings.value || EXCLUDED.value`,
+    [key, JSON.stringify(patch)]
+  );
+}
+async function putSetting(key, value) {
+  await pool.query(`INSERT INTO enrich_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [key, JSON.stringify(value)]);
+}
+/** Run now, the route's way: inside a transaction, committed. */
+const runNow = (t, mode = "live", over = {}) => inTx((c) => createClientRun(c, { tag: t, mode, requestedBy: USER, worker: workerIs(WORKER_RUNS), ...over }));
+/** Works a client's AI Ark tab pulls until none is going. */
+async function driveAiark(t, clientFor, limit = 400) {
+  for (let i = 0; i < limit; i++) {
+    const open = await one(
+      `SELECT id FROM aiark_runs WHERE client_tag = $1 AND (status IN ('queued', 'running') OR (status = 'cancelled' AND finished_at IS NULL)) ORDER BY created_at LIMIT 1`,
+      [t]
+    );
+    if (!open) return;
+    if (!(await advanceOneRun({ pool, env: { AIARK_DEMO: "1" }, clientFor, log: quiet }))) await pool.query(`UPDATE aiark_runs SET next_run_at = now() WHERE id = $1`, [open.id]);
+  }
+  throw new Error(`${t}'s AI Ark pull did not finish`);
+}
+
+// The tracks, made up: real phrases come from the originals through the database.
+const TRACKS_FIX = {
+  order: ["operations", "facility_office", "ceo"],
+  operations: { phrases: ["Chief Widget Officer", "Head of Widget Operations"], from: ["C#37", "C#41"] },
+  facility_office: { phrases: ["Widget Room Manager", "Widget Desk Coordinator"], from: ["C#44", "C#48"] },
+  ceo: { phrases: ["Widget Founder", "Widget Owner"], from: ["C#52", "C#56"] },
+};
+const TITLES = condensePhrases(trackPhrases(TRACKS_FIX));
+const H = tag("H"); // a live run through its lanes
+const H2 = tag("H2"); // two looks at once
+const T1 = tag("T1"); // a step write that fails after its engine started
+const J = tag("J"); // full campaigns, then room
+const K = tag("K"); // no people filters, off the company pulls' list
+const K2 = tag("K2"); // the floor, the batch's credits, another pull going
+const F = tag("F"); // Run now's refusals
+const NOGROUP = tag("NG"); // can't receive: no group
+const PV = tag("PV"); // a preview
+const P = tag("P"); // one person a company
+const L = tag("L"); // the floor on a pull a client run started
+const L2 = tag("L2"); // no floor on a pull started by hand
+const M = tag("M"); // the push of a run's AI Ark leads
+/** What the parts below made that the tags alone don't find, removed at the end. */
+const createdPersons = new Set();
+const createdLeads = [];
+const createdBatches = [];
+
+/** The switches the run engine's checks work with: everything on for the made-up clients, LinkedIn off, $10 a run at $0.03 a credit. */
+async function engineSettings() {
+  await setCompanyPipeline({ enabled: true, tags: [...ON_LIST, H, H2, T1, J, K2, F, PV], max_pull_size: 1000, min_balance: 500 });
+  await setLinkedin({ enabled: false, tags: [] });
+  await putSetting("people_pipeline", {
+    enabled: true, tags: [H, H2, T1, J, K, K2, F, PV, P], auto_buy: false, ai_searches: false, ids_per_search: 50, pages_per_search: 5, tries_per_track: 1,
+    max_people_per_run: 300, recheck_days: 90, skip_company_when_held: true, min_balance: 500,
+  });
+  await putSetting("people_tracks", TRACKS_FIX);
+  await setSetting("promotion", { promote_to_leads: true, tags: [H, M, PV], auto_push: true });
+  await putSetting(CLIENT_RUNS_SETTING_KEY, {
+    ...JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS)), enabled: true, triggers: { run_now: true, scheduled: false, onboarding: false },
+    steps: Object.fromEntries(SWITCHED_STEPS.map((s) => [s, true])),
+  });
+  await setSetting("new_lead_batches", { usd_per_credit: 0.03, usd_per_client: 10, usd_batch_cap: 9000, min_balance: 10_000, exclude_tags: [], clients: "receivers" });
+}
+
+// ── F. Run now ──────────────────────────────────────────────────────────────
+
+async function partF() {
+  await addReceiver(F, [IL("Galesburg")]);
+  await addReceiver(NOGROUP, [IL("Macomb")], { group: null, originals: false });
+  section("F1. Run now refused, each with its words and its code, and nothing written");
+  const r = {};
+  await setSetting(CLIENT_RUNS_SETTING_KEY, { enabled: false });
+  r.off = await runNow(F);
+  await setSetting(CLIENT_RUNS_SETTING_KEY, { enabled: true, triggers: { run_now: false, scheduled: false, onboarding: false } });
+  r.trigger = await runNow(F);
+  await setSetting(CLIENT_RUNS_SETTING_KEY, { triggers: { run_now: true, scheduled: false, onboarding: false }, steps: Object.fromEntries(SWITCHED_STEPS.map((s) => [s, false])) });
+  r.noSteps = await runNow(F);
+  await setSetting(CLIENT_RUNS_SETTING_KEY, { steps: Object.fromEntries(SWITCHED_STEPS.map((s) => [s, true])) });
+  r.notClient = await runNow(tag("NOPE"));
+  await setSetting("new_lead_batches", { exclude_tags: [F] });
+  r.leftOut = await runNow(F);
+  await setSetting("new_lead_batches", { exclude_tags: [] });
+  r.noGroup = await runNow(NOGROUP);
+  await setSetting("new_lead_batches", { usd_per_credit: null });
+  r.noPrice = await runNow(F);
+  await setSetting("new_lead_batches", { usd_per_credit: 0.03 });
+  r.offline = await runNow(F, "live", { worker: workerIs({ online: false, capabilities: WORKER_CAPS }) });
+  r.old = await runNow(F, "live", { worker: workerIs({ online: true, capabilities: ["company_runs"] }) });
+  r.badMode = await runNow(F, "demo");
+  const codes = Object.fromEntries(Object.entries(r).map(([k, v]) => [k, `${v.status}:${v.code}`]));
+  check("lead runs off, Run now off, no step on, not a client, left out of the new-lead batches, can't receive, no price for a live run, the worker offline or too old, a bad mode",
+    same(codes, {
+      off: "409:runs_off", trigger: "409:trigger_off", noSteps: "409:no_steps", notClient: "404:not_client", leftOut: "409:not_on_list", noGroup: "409:cannot_receive",
+      noPrice: "409:no_price", offline: "409:worker_offline", old: "409:worker_old", badMode: "400:mode",
+    }), JSON.stringify(codes));
+  check("... in plain words", r.off.error === "Lead runs are off, so nothing was started. An admin can switch them on in the settings." &&
+    r.noGroup.error === `${NOGROUP} can't receive leads (no group), so nothing was started.` && /price per credit isn't set/.test(r.noPrice.error) && /A preview still works/.test(r.noPrice.error) &&
+    r.old.error === "The worker that is running doesn't do lead runs yet, so nothing was started. Deploy the latest worker first.");
+  check("... and nothing was written", (await one(`SELECT count(*)::int AS n FROM client_runs WHERE client_tag = ANY($1::text[])`, [[F, NOGROUP]])).n === 0);
+
+  section("F2. A live run: the record, its steps in the client's order, its budget");
+  await setSetting(CLIENT_RUNS_SETTING_KEY, { steps: { ...Object.fromEntries(SWITCHED_STEPS.map((s) => [s, true])), companies_maps: false } });
+  const made = await runNow(F);
+  const run = made.run;
+  const steps = await all(`SELECT * FROM client_run_steps WHERE run_id = $1 ORDER BY position`, [run.id]);
+  const day = (await one(`SELECT cycle_date::text AS d FROM client_runs WHERE id = $1`, [run.id])).d;
+  check("queued, live, Run now, who clicked, the batch day it counts toward, $10 at $0.03 = 333 credits",
+    made.created === true && run.status === "queued" && run.mode === "live" && run.trigger === "run_now" && run.requested_by === USER && Number(run.budget_credits) === 333 &&
+      run.budget.ok === true && run.budget.usdPerCredit === 0.03 && run.settings.client_runs.enabled === true && day === cycleDay(new Date(), [1, 15], 14),
+    JSON.stringify({ created: made.created, status: run.status, credits: run.budget_credits, day }));
+  check("one line per step in the client's order, each in its lane", steps.map((s) => s.step).join() === CLIENT_RUN_STEPS.join() &&
+    steps.every((s, i) => s.position === i + 1 && (s.lane ?? null) === (STEP_LANES[s.step] ?? null)));
+  const bud = Object.fromEntries(steps.map((s) => [s.step, s.budget_credits == null ? null : Number(s.budget_credits)]));
+  check("the paid steps' credits: 40/30/30 of 333, each share over its steps; none for the rest",
+    same(bud, { people_aiark: 68, people_linkedin: 67, companies_aiark: 50, companies_linkedin: 49, companies_maps: null, decision_makers: 99, general_emails: null, push: null }), JSON.stringify(bud));
+  const maps = steps.find((s) => s.step === "companies_maps");
+  check("a step switched off in the lead run settings is skipped at once, with the reason", maps.status === "skipped" && maps.reason === "Skipped: this step is switched off in the lead run settings." && maps.finished_at);
+  const again = await runNow(F, "preview");
+  check("a second click (even for a preview) gets the run already open, and makes nothing", again.created === false && again.run.id === run.id &&
+    (await one(`SELECT count(*)::int AS n FROM client_runs WHERE client_tag = $1`, [F])).n === 1);
+  const both = await Promise.all([runNow(F), runNow(F)]);
+  check("two clicks at once: both get the open run", both.every((x) => x.created === false && x.run.id === run.id));
+  await pool.query(`UPDATE client_runs SET status = 'cancelled', finished_at = now() WHERE id = $1`, [run.id]);
+  const next = await runNow(F, "preview");
+  check("once it has closed, a new run can be made", next.created === true && next.run.id !== run.id && next.run.mode === "preview");
+  await pool.query(`UPDATE client_runs SET status = 'cancelled', finished_at = now() WHERE id = $1`, [next.run.id]);
+  await setSetting(CLIENT_RUNS_SETTING_KEY, { steps: Object.fromEntries(SWITCHED_STEPS.map((s) => [s, true])) });
+}
+
+// ── G. A preview ────────────────────────────────────────────────────────────
+
+async function partG() {
+  await addReceiver(PV, [IL("Peoria"), IL("Pekin")]);
+  section("G1. A preview plans every step and starts nothing");
+  const tx = createDemoTransport({ companiesPerPlace: 40 });
+  const { run } = await runNow(PV, "preview");
+  const out = await advanceClientRun(pool, run.id, await ctxFor(tx));
+  const st = await stepsOf(run.id);
+  check("closed at once, done, saying nothing was started", out.status === "done" && /^Preview: nothing was started\. \d+ steps? would start\.$/.test(out.note) && out.finished_at, out.note);
+  check("no AI Ark pull, company pull or people run was made, and AI Ark was asked nothing but its balance",
+    same(await enginesOf(PV), { pulls: 0, companies: 0, people: 0 }) && tx.state.previewCalls === 0 && tx.state.companyCalls === 0 && tx.state.charged === 0, JSON.stringify(await enginesOf(PV)));
+  const pa = st.people_aiark.plan;
+  check("the AI Ark people search: its searches, the size its credits pay for, the most it could spend (inside its 68 credits)",
+    pa.would === "start" && pa.budget === 68 && pa.size === aiarkPullSize(68, pa.searches) && pa.most_credits === brakeFor(pa.size, pa.searches) && pa.most_credits <= 68, JSON.stringify(pa));
+  const ca = st.companies_aiark.plan;
+  check("the AI Ark company search: its size in parts, the most it could spend; the don't-pay-twice skips not known yet",
+    ca.would === "start" && ca.size === companyPullSize(50, ca.searches, 1000) && ca.most_credits === companyChainBrake(ca.size, ca.searches, 1000) && ca.ledger_skips === null, JSON.stringify(ca));
+  check("LinkedIn off: its two steps would be skipped, with the reason", st.people_linkedin.plan.would === "skip" && /LinkedIn searches are off/.test(st.people_linkedin.plan.reason) && st.companies_linkedin.plan.would === "skip");
+  check("decision makers after the company searches, in the client's order; Maps watched; the push after the people search",
+    st.decision_makers.plan.would === "start" && /facility or office manager, then operations/.test(st.decision_makers.plan.order) && st.companies_maps.plan.would === "watch" && st.push.plan.would === "start");
+  check("every step marked preview only; the checks recorded on the run", Object.values(st).every((s) => s.status === "skipped" && s.reason) &&
+    Object.values(out.totals.preview.checks).every((c) => c.ok === true), JSON.stringify(out.totals.preview?.checks));
+  await setSetting("new_lead_batches", { usd_per_credit: null });
+  const { run: run2 } = await runNow(PV, "preview");
+  const out2 = await advanceClientRun(pool, run2.id, await ctxFor(tx));
+  const st2 = await stepsOf(run2.id);
+  check("with no price per credit a preview still plans, says the sizes need it, and says what would wait", out2.status === "done" && run2.budget?.ok === false &&
+    st2.people_aiark.plan.size === null && /price per credit/.test(st2.people_aiark.plan.sizes) && st2.people_aiark.plan.would === "wait" && out2.totals.preview.checks.price.ok === false, JSON.stringify(st2.people_aiark.plan));
+  await setSetting("new_lead_batches", { usd_per_credit: 0.03 });
+}
+
+// ── H. A live run through its lanes ─────────────────────────────────────────
+
+async function partH() {
+  await addReceiver(H, [IL("Freeport"), IL("Sterling")]);
+  resetClientChecks();
+  const tx = createDemoTransport({ companiesPerPlace: 40 });
+  const cf = demoClient(tx);
+  const { run } = await runNow(H);
+  section("H1. The first look: each lane's first step, its engine started with the step and held inside its credits");
+  await advanceClientRun(pool, run.id, await ctxFor(tx));
+  let st = await stepsOf(run.id);
+  let r = await runRow(run.id);
+  const pull = await one(`SELECT * FROM aiark_runs WHERE client_tag = $1`, [H]);
+  const cpull = await one(`SELECT * FROM aiark_company_runs WHERE client_tag = $1`, [H]);
+  check("lane 1: an AI Ark tab pull, one at a time, the run and step in its filters, who clicked as its maker",
+    st.people_aiark.status === "running" && st.people_aiark.engine === "aiark_runs" && same(st.people_aiark.engine_ids, [pull?.id]) && pull.strategy === "single" &&
+      same(pull.filters.client_run, { id: run.id, step: "people_aiark" }) && pull.created_by === USER, JSON.stringify({ s: st.people_aiark.status, r: st.people_aiark.reason }));
+  check("... sized so its brake is what is held, inside the step's 68 credits",
+    Number(st.people_aiark.credits_held) === brakeFor(pull.size_requested, pull.requests.length) && Number(st.people_aiark.credits_held) <= 68 &&
+      pull.size_requested === aiarkPullSize(68, pull.requests.length) && st.people_aiark.size_requested === pull.size_requested);
+  check("lane 2: a company pull with the run and step in its filters, held inside the step's 50 credits",
+    st.companies_aiark.status === "running" && same(st.companies_aiark.engine_ids, [cpull?.id]) && same(cpull.filters.client_run, { id: run.id, step: "companies_aiark" }) &&
+      Number(st.companies_aiark.credits_held) === companyChainBrake(cpull.size_requested, cpull.requests.length, 1000) && Number(st.companies_aiark.credits_held) <= 50);
+  check("lane 3: LinkedIn off, so its people search is skipped, and its 67 credits pass to the next paid step still to start",
+    st.people_linkedin.status === "skipped" && /LinkedIn searches are off/.test(st.people_linkedin.reason) && Number(st.companies_linkedin.budget_credits) === 49 + 67 &&
+      st.companies_linkedin.log.some((l) => /Took 67 credits the LinkedIn \(AI Ark data\) people search left unused/.test(l.text)));
+  check("lane 4: Maps can't be started yet, so it watches and asks a person to start the scrape (a needs-attention line, for information)",
+    st.companies_maps.status === "running" && /start the scrape in the scraper app/.test(st.companies_maps.reason) &&
+      (await issuesOf(run.id)).some((i) => i.code === "maps_not_connected" && i.owner === "you" && i.severity === "info" && i.step === "companies_maps"));
+  check("the run holds both engines' brakes, and says it is running", r.status === "running" && Number(r.held_credits) === Number(st.people_aiark.credits_held) + Number(st.companies_aiark.credits_held) &&
+    Number(r.used_credits) === 0 && /^Running: /.test(r.note), r.note);
+
+  section("H2. A second look starts nothing twice; decision makers wait for the company searches");
+  await advanceClientRun(pool, run.id, await ctxFor(tx));
+  st = await stepsOf(run.id);
+  check("still one pull and one company pull, each step with one engine", same(await enginesOf(H), { pulls: 1, companies: 1, people: 0 }) &&
+    st.people_aiark.engine_ids.length === 1 && st.companies_aiark.engine_ids.length === 1 && Number((await runRow(run.id)).held_credits) === Number(r.held_credits));
+  check("decision makers wait, saying why", st.decision_makers.status === "waiting" && st.decision_makers.reason_code === "after_companies" && st.push.status === "pending");
+
+  section("H3. The engines end: their credits recorded, the holds let go, unused credits passed on");
+  await driveAiark(H, cf);
+  await driveClient(H, cf);
+  const pullDone = await one(`SELECT * FROM aiark_runs WHERE id = $1`, [pull.id]);
+  const cDone = await one(`SELECT * FROM aiark_company_runs WHERE id = $1`, [cpull.id]);
+  await dueNow(run.id);
+  await advanceClientRun(pool, run.id, await ctxFor(tx));
+  st = await stepsOf(run.id);
+  r = await runRow(run.id);
+  const paUsed = Number(pullDone.credits_used);
+  const caUsed = Number(cDone.credits_used);
+  check("the pull ran under the floor check (the demo balance is above 10,000) and ended done", pullDone.status === "done" && pullDone.pulled > 0 && paUsed > 0, `${pullDone.status} ${pullDone.stop_reason ?? ""} ${pullDone.last_error ?? ""}`);
+  check("each step ended with its engine: done, the credits it spent, nothing held",
+    st.people_aiark.status === "done" && Number(st.people_aiark.credits_used) === paUsed && Number(st.people_aiark.credits_held) === 0 &&
+      st.companies_aiark.status === "done" && Number(st.companies_aiark.credits_used) === caUsed && Number(st.companies_aiark.credits_held) === 0 && /No more matches/.test(st.companies_aiark.reason),
+    JSON.stringify({ pa: [st.people_aiark.status, st.people_aiark.credits_used], ca: [st.companies_aiark.status, st.companies_aiark.reason] }));
+  check("the run: what they spent is used, nothing held", Math.abs(Number(r.used_credits) - (paUsed + caUsed)) < 0.001 && Number(r.held_credits) === 0, JSON.stringify({ used: r.used_credits, held: r.held_credits }));
+  check("the LinkedIn company search (off) skipped, and every credit left unused passed on to decision makers",
+    st.companies_linkedin.status === "skipped" &&
+      Number(st.decision_makers.budget_credits) === 99 + 49 + 67 + Math.floor(50 - caUsed) + Math.floor(68 - paUsed), JSON.stringify({ dm: st.decision_makers.budget_credits, paUsed, caUsed }));
+  check("the push of the people search's leads starts once the search has ended", st.push.status === "running" && st.push.engine === "push_batches");
+  check("decision makers wait for the run's companies' first pass, counting them", st.decision_makers.status === "waiting" && st.decision_makers.reason_code === "first_pass" &&
+    new RegExp(`${cDone.pulled} of ${cDone.pulled} still in work`).test(st.decision_makers.reason), st.decision_makers.reason);
+
+  section("H4. Decision makers: after the first pass, at the run's own companies only, one person a company, sized by the budget");
+  const rows = await all(
+    `SELECT r.id, r.table_id, r.row_key FROM enrich_rows r JOIN enrich_tables t ON t.id = r.table_id WHERE r.client_run_id = $1 AND t.template = 'companies_v2' ORDER BY r.id`,
+    [run.id]
+  );
+  // The first pass, as the worker leaves it: five companies pass the rules with nobody held; the rest are outside the area.
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = ANY($1::bigint[])`, [rows.map((x) => x.id)]);
+  for (const [i, x] of rows.entries()) {
+    await pool.query(
+      `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, outcome, template, passes, never_contact)
+       VALUES ($1, $2, $3, 'AI Ark', $4, $5, 'companies_v2', $6, false)
+       ON CONFLICT (row_id) DO UPDATE SET passes = EXCLUDED.passes, outcome = EXCLUDED.outcome`,
+      [x.id, x.table_id, H, `Company ${i}`, i < 5 ? "No general email found" : "Outside the client's area", i < 5]
+    );
+    await pool.query(
+      `INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display) VALUES ($1, 'held_people', $2, 'done', '{"count": 0, "titles": []}', 'None held')
+       ON CONFLICT (row_id, column_key) DO UPDATE SET status = 'done', value = EXCLUDED.value`,
+      [x.id, x.table_id]
+    );
+  }
+  // An eligible company of the client that this run did not bring.
+  const { rows: [other] } = await pool.query(
+    `INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, 'aiark:crtest-not-this-run', 'done') RETURNING id`,
+    [rows[0].table_id]
+  );
+  await pool.query(
+    `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, outcome, template, passes, never_contact)
+     VALUES ($1, $2, $3, 'AI Ark', 'Not this run', 'No general email found', 'companies_v2', true, false)`,
+    [other.id, rows[0].table_id, H]
+  );
+  await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display) VALUES ($1, 'held_people', $2, 'done', '{"count": 0}', 'None held')`, [other.id, rows[0].table_id]);
+  check("the client has an eligible company the run did not bring", (await eligibleCompanies(pool, { tag: H })).some((x) => x.company_row_id === Number(other.id)) &&
+    (await eligibleCompanies(pool, { tag: H, runId: run.id })).length === 5);
+  await dueNow(run.id);
+  await advanceClientRun(pool, run.id, await ctxFor(tx));
+  st = await stepsOf(run.id);
+  const pr = await one(`SELECT * FROM aiark_people_runs WHERE client_tag = $1`, [H]);
+  const prCompanies = (await all(`SELECT company_row_id::bigint AS id FROM aiark_people_run_companies WHERE run_id = $1`, [pr?.id ?? randomUUID()])).map((x) => Number(x.id)).sort((a, b) => a - b);
+  const dmBudget = Number(st.decision_makers.budget_credits);
+  check("a people run over exactly the run's five passing companies, not the one the run didn't bring",
+    st.decision_makers.status === "running" && pr && same(prCompanies, rows.slice(0, 5).map((x) => Number(x.id)).sort((a, b) => a - b)),
+    JSON.stringify({ s: st.decision_makers.status, r: st.decision_makers.reason, n: prCompanies.length }));
+  check("one person a company, in the client's order, the run and step kept, the step's credits as its budget, bought with no click",
+    pr.filters.one_per_company === true && same(pr.filters.role_order, [...CLIENT_RUN_ROLE_ORDER]) && pr.filters.run_companies === true &&
+      same(pr.filters.client_run, { id: run.id, step: "decision_makers" }) && pr.filters.budget_credits === dmBudget && pr.filters.buy_without_click === true);
+  check("sized by its budget, not the 300 a manager's run may buy, and its brake held inside the budget",
+    pr.max_people === peopleForBudget(dmBudget, pr.batches * pr.filters.bodies_per_batch, pr.filters.pages_per_search) && pr.max_people !== 300 &&
+      Number(st.decision_makers.credits_held) === peopleSpendCeiling(pr) && peopleSpendCeiling(pr) <= dmBudget, JSON.stringify({ max: pr.max_people, dmBudget }));
+
+  section("H5. The push of a demo pull, the end, the numbers");
+  await cancelPeopleRun(pool, { runId: pr.id });
+  await dueNow(run.id);
+  const closed = await advanceClientRun(pool, run.id, await ctxFor(tx));
+  st = await stepsOf(run.id);
+  check("a demo pull's people are never added, so its push is skipped with the reason", st.push.status === "skipped" && /demo pulls/.test(st.push.reason) && webState.pushes.length === 0);
+  check("a people run cancelled on its own tab ends its step as cancelled", st.decision_makers.status === "cancelled" && /cancelled on its own tab/.test(st.decision_makers.reason));
+  check("every paid step ended and nothing in work: the run closes done, its holds at 0, the watched steps ended",
+    closed.status === "done" && closed.finished_at && Number(closed.held_credits) === 0 && st.companies_maps.status === "done" && st.general_emails.status === "done" &&
+      /^Done\b/.test(closed.note) && /AI Ark credits spent\.$/.test(closed.note), `${closed.status}: ${closed.note}`);
+  const t = closed.totals;
+  check("its numbers: the people pulled, the companies, the credits", t.people_pulled === pullDone.pulled && t.companies === cDone.pulled &&
+    Math.abs(t.credits - (paUsed + caUsed)) < 0.01 && st.companies_aiark.counts.pulled === cDone.pulled && st.companies_aiark.counts.rows === cDone.pulled &&
+    st.people_aiark.counts.pulled === pullDone.pulled && st.companies_maps.counts.deliveries === 0, JSON.stringify(t));
+  check("the run's totals are its steps' counts added up (runTotals), frozen as it closed", same(t, runTotals(Object.values(st).map((s) => ({ step: s.step, counts: s.counts })))) && t.pushed === 0,
+    JSON.stringify(t));
+  check("a closed run is never moved on again", (await advanceClientRun(pool, run.id, await ctxFor(tx))) === null);
+
+  section("H6. Two looks at once start each engine once");
+  await addReceiver(H2, [IL("Dixon")]);
+  const { run: run2 } = await runNow(H2);
+  const ctx2 = await ctxFor(tx);
+  await Promise.all([advanceClientRun(pool, run2.id, ctx2), advanceClientRun(pool, run2.id, ctx2), advanceClientRun(pool, run2.id, ctx2)]);
+  const st2 = await stepsOf(run2.id);
+  const r2 = await runRow(run2.id);
+  check("one pull and one company pull, each step with one engine, the holds counted once",
+    same(await enginesOf(H2), { pulls: 1, companies: 1, people: 0 }) && st2.people_aiark.engine_ids.length === 1 && st2.companies_aiark.engine_ids.length === 1 &&
+      Number(r2.held_credits) === Number(st2.people_aiark.credits_held) + Number(st2.companies_aiark.credits_held), JSON.stringify(await enginesOf(H2)));
+  await cancelEngines(H2);
+
+  section("H7. An engine start and its step's write commit together, or not at all");
+  await addReceiver(T1, [IL("Ottawa")]);
+  const { run: run3 } = await runNow(T1);
+  // A made-up failure of the step's own write, after the engine's start in the same transaction (dropped again below).
+  await pool.query(`CREATE OR REPLACE FUNCTION crtest_fail_step_start() RETURNS trigger LANGUAGE plpgsql AS $f$
+    BEGIN
+      IF NEW.status = 'running' AND OLD.status <> 'running' AND NEW.step = 'people_aiark'
+         AND EXISTS (SELECT 1 FROM client_runs r WHERE r.id = NEW.run_id AND r.client_tag = '${T1}') THEN
+        RAISE EXCEPTION 'crtest: the step write failed';
+      END IF;
+      RETURN NEW;
+    END $f$`);
+  await pool.query(`DROP TRIGGER IF EXISTS crtest_fail_step_start ON client_run_steps`);
+  await pool.query(`CREATE TRIGGER crtest_fail_step_start BEFORE UPDATE ON client_run_steps FOR EACH ROW EXECUTE FUNCTION crtest_fail_step_start()`);
+  const tries = [];
+  try {
+    for (let i = 0; i < 3; i++) {
+      await dueNow(run3.id);
+      await advanceClientRun(pool, run3.id, await ctxFor(tx));
+      const s3 = (await stepsOf(run3.id)).people_aiark;
+      tries.push({ status: s3.status, code: s3.reason_code, attempts: s3.attempts, err: s3.last_error, pulls: (await enginesOf(T1)).pulls });
+    }
+  } finally {
+    await pool.query(`DROP TRIGGER IF EXISTS crtest_fail_step_start ON client_run_steps`);
+    await pool.query(`DROP FUNCTION IF EXISTS crtest_fail_step_start()`);
+  }
+  check("the pull it started is rolled back with the step's write: no pull, no table, the step waits to try again",
+    tries[0]?.status === "waiting" && tries[0].code === "start_error" && tries[0].attempts === 1 && /the step write failed/.test(tries[0].err ?? "") && tries.every((x) => x.pulls === 0) &&
+      (await one(`SELECT count(*)::int AS n FROM enrich_tables WHERE client_tag = $1 AND kind = 'ai_ark'`, [T1])).n === 0, JSON.stringify(tries));
+  check("after 3 failed starts it needs our team, with the error, and still nothing was bought",
+    tries[2]?.status === "needs_person" && tries[2].code === "start_failed" && (await issuesOf(run3.id)).some((i) => i.code === "start_failed" && i.owner === "our_team") &&
+      Number((await runRow(run3.id)).held_credits) === Number((await stepsOf(run3.id)).companies_aiark.credits_held), JSON.stringify(tries[2]));
+  await cancelEngines(T1);
+}
+
+// ── J. Full campaigns ───────────────────────────────────────────────────────
+
+async function partJ() {
+  await addReceiver(J, [IL("Rockford")]);
+  const tx = createDemoTransport({ companiesPerPlace: 40 });
+  section("J1. Full campaigns: nothing is bought, and the run says why");
+  webState.campaigns = () => ({ ok: false, code: "full", reason: `${J}: Google + Custom holds 50,000 leads or more (the campaign cap), so nothing is bought.` });
+  const { run } = await runNow(J);
+  await advanceClientRun(pool, run.id, await ctxFor(tx));
+  let st = await stepsOf(run.id);
+  let iss = await issuesOf(run.id);
+  check("the paid steps wait with the campaigns' reason, and no engine was started", st.people_aiark.status === "waiting" && st.people_aiark.reason_code === "campaigns_full" &&
+    st.companies_aiark.status === "waiting" && same(await enginesOf(J), { pulls: 0, companies: 0, people: 0 }) && tx.state.charged === 0, JSON.stringify(st.people_aiark.reason));
+  check("a needs-attention line for you, saying what to do", iss.some((i) => i.code === "campaigns_full" && i.owner === "you" && i.state === "open" && i.step === null && /Add a campaign/.test(i.fix)));
+  const r = await runRow(run.id);
+  check("the run waits, nothing held, and its note says so", r.status === "waiting" && Number(r.held_credits) === 0 && /^Waiting: /.test(r.note) && r.open_issues >= 1, r.note);
+  section("J2. Room again: the steps start, the line is marked fixed");
+  webState.campaigns = () => ({ ok: true, code: "ok", reason: null, room: 12_000 });
+  await dueNow(run.id);
+  await advanceClientRun(pool, run.id, await ctxFor(tx));
+  st = await stepsOf(run.id);
+  iss = await issuesOf(run.id);
+  check("both engines start", st.people_aiark.status === "running" && st.companies_aiark.status === "running" && same(await enginesOf(J), { pulls: 1, companies: 1, people: 0 }));
+  check("the line is marked fixed", iss.find((i) => i.code === "campaigns_full")?.state === "fixed");
+  await cancelEngines(J);
+  webState.campaigns = () => ({ ok: true, code: "ok", reason: null, room: 40_000 });
+}
+
+// ── K. Refusals through the run ─────────────────────────────────────────────
+
+async function partK() {
+  await addReceiver(K, [IL("Quincy")], { type: null });
+  await addReceiver(K2, [IL("Normal")]);
+  const tx = createDemoTransport({ companiesPerPlace: 40 });
+  section("K1. No people filters saved: needs a person; off the company pulls' list: skipped");
+  const { run } = await runNow(K);
+  let r = await advanceClientRun(pool, run.id, await ctxFor(tx));
+  for (let i = 0; i < 3 && r.status !== "done"; i++) {
+    await dueNow(run.id);
+    r = await advanceClientRun(pool, run.id, await ctxFor(tx));
+  }
+  const st = await stepsOf(run.id);
+  const iss = await issuesOf(run.id);
+  check("the AI Ark people search needs a person: no people filters are saved for a client that isn't a cleaning one",
+    st.people_aiark.status === "needs_person" && st.people_aiark.reason_code === "no_people_filters" &&
+      iss.some((i) => i.code === "no_people_filters" && i.step === "people_aiark" && i.owner === "you" && i.fix_link === "/leads/ai-ark"), JSON.stringify([st.people_aiark.status, st.people_aiark.reason]));
+  check("not on the company pulls' list: the company search is skipped with the reason", st.companies_aiark.status === "skipped" && new RegExp(`${K} is not on the company pulls' client list`).test(st.companies_aiark.reason));
+  check("no companies came, so decision makers are skipped; nothing pulled, so nothing to push",
+    st.decision_makers.status === "skipped" && st.decision_makers.reason_code === "no_companies" && st.push.status === "skipped" && /didn't run/.test(st.push.reason));
+  check("every paid step ended: the run closes, the line that needs you named in its note", r.status === "done" && /1 thing needs you/.test(r.note) && same(await enginesOf(K), { pulls: 0, companies: 0, people: 0 }), r.note);
+
+  section("K2. AI Ark under the floor, the batch's credits, another pull of the client going: each waits");
+  const low = createDemoTransport({ companiesPerPlace: 40, balance: 5_000 });
+  const { run: k2 } = await runNow(K2);
+  await advanceClientRun(pool, k2.id, await ctxFor(low));
+  let s2 = await stepsOf(k2.id);
+  check("under the new-lead batches' floor (10,000): the paid steps wait, a line for you, nothing bought",
+    s2.people_aiark.status === "waiting" && s2.people_aiark.reason_code === "balance_low" && /5,000 credits\) is under the lead runs' minimum of 10,000/.test(s2.people_aiark.reason) &&
+      (await issuesOf(k2.id)).some((i) => i.code === "balance_low" && i.owner === "you") && same(await enginesOf(K2), { pulls: 0, companies: 0, people: 0 }), s2.people_aiark.reason);
+  await setSetting("new_lead_batches", { usd_batch_cap: 1 });
+  await dueNow(k2.id);
+  await advanceClientRun(pool, k2.id, await ctxFor(tx));
+  s2 = await stepsOf(k2.id);
+  check("the batch's credits ($1: 33 credits) can't hold the step's worst case: it waits, nothing started",
+    s2.people_aiark.status === "waiting" && s2.people_aiark.reason_code === "batch_budget" && /the new-lead batches' most a batch/.test(s2.people_aiark.reason) &&
+      same(await enginesOf(K2), { pulls: 0, companies: 0, people: 0 }) && (await issuesOf(k2.id)).find((i) => i.code === "balance_low")?.state === "fixed", s2.people_aiark.reason);
+  await setSetting("new_lead_batches", { usd_batch_cap: 9000 });
+  const manual = await inTx((c) => startCompanyPull(c, { tag: K2, mode: "demo", size: 20, geo: GEO, worker: workerIs(WORKER_ALL) }));
+  await dueNow(k2.id);
+  await advanceClientRun(pool, k2.id, await ctxFor(tx));
+  s2 = await stepsOf(k2.id);
+  check("another company pull of the client going: the company search waits, saying so; the people search starts",
+    s2.companies_aiark.status === "waiting" && s2.companies_aiark.reason_code === "pull_active" && /already has a company pull going/.test(s2.companies_aiark.reason) &&
+      s2.people_aiark.status === "running" && Boolean(manual.run), JSON.stringify([s2.companies_aiark.status, s2.companies_aiark.reason]));
+  await cancelEngines(K2);
+}
+
+// ── L. The floor on a pull a client run started (runs.mjs) ──────────────────
+
+async function partL() {
+  await addReceiver(L, [IL("Kewanee")], { originals: false });
+  await addReceiver(L2, [IL("Princeton")], { originals: false });
+  section("L1. A pull a client run started stops under the new-lead batches' floor; one started by hand has none");
+  const low = createDemoTransport({ balance: 5_000 });
+  const link = { id: randomUUID(), step: "people_aiark" };
+  const start = (t, clientRun) => inTx((c) => startRun(c, { tag: t, mode: "demo", strategy: "single", size: 5, versions: null, geo: GEO, workerOnline: async () => true, workerChecksSize: async () => true, clientRun }));
+  const a = await start(L, link);
+  check("startRun keeps the client run in the pull's filters", same(a.run?.filters?.client_run, link), JSON.stringify(a.run?.filters?.client_run ?? a));
+  const refusedExport = await inTx((c) => startRun(c, { tag: L, mode: "demo", strategy: "export", size: 5, geo: GEO, workerOnline: async () => true, clientRun: link })).catch((e) => e);
+  check("... a one-at-a-time pull only: an export pull with a client run throws", refusedExport instanceof Error && /one-at-a-time pulls only/.test(refusedExport.message));
+  await advanceOneRun({ pool, env: { AIARK_DEMO: "1" }, clientFor: demoClient(low), log: quiet });
+  const ra = await one(`SELECT * FROM aiark_runs WHERE id = $1`, [a.run.id]);
+  check("under 10,000: stopped before any paid call, with the reason", ra.status === "stopped" && /AI Ark's balance \(5,000 credits\) is under the lead runs' minimum of 10,000/.test(ra.stop_reason ?? "") &&
+    Number(ra.credits_used) === 0 && low.state.previewCalls === 0, `${ra.status} ${ra.stop_reason}`);
+  const b = await start(L2, null);
+  check("a pull started by hand keeps no client run", !("client_run" in b.run.filters));
+  await advanceOneRun({ pool, env: { AIARK_DEMO: "1" }, clientFor: demoClient(low), log: quiet });
+  const rb = await one(`SELECT * FROM aiark_runs WHERE id = $1`, [b.run.id]);
+  check("... and pays for its page whatever the balance (no floor of its own, as before)", low.state.previewCalls === 1 && Number(rb.credits_used) >= 1 && rb.status !== "stopped", `${rb.status} ${rb.credits_used}`);
+  await cancelEngines(L2);
+}
+
+// ── P. One person a company ─────────────────────────────────────────────────
+
+const TEST_HOST = "crtest.example";
+const companyRecord = (id, name) => ({
+  id,
+  summary: { name, industry: "widget services", description: `${name} is a made-up business for the client run tests.` },
+  location: { headquarter: { city: "Springfield", state: "Illinois", country: "United States" } },
+  link: { domain: `${id.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.${TEST_HOST}` },
+});
+const peopleAt = (record) => {
+  const f = createDemoTransport({ companies: [record] }).companyFacts(record.id);
+  return Array.from({ length: peopleCountAt(record.id) }, (_, i) => makeCompanyPerson(f, i, { titles: TITLES }));
+};
+const inside = (p) => p.city === "Springfield" && p.state === "Illinois";
+const bestOf = (ps, track) =>
+  ps.map((p) => ({ p, t: trackOf(p.title, TRACKS_FIX) })).filter((x) => x.t?.track === track).sort((a, b) => a.t.rank - b.t.rank || (a.p.id < b.p.id ? -1 : 1))[0]?.p ?? null;
+function findCompany(label, name, ok) {
+  const run = randomUUID().slice(0, 6);
+  for (let k = 0; k < 20_000; k++) {
+    const rec = companyRecord(`crtest-${run}-${label}-${k}`, name);
+    const people = peopleAt(rec);
+    if (ok(people)) return { record: rec, people };
+  }
+  throw new Error(`No made-up company fits "${label}"`);
+}
+/** Everyone inside the client's area, in a role, and every role there. */
+const threeRoles = (ps) => ps.length >= 3 && ps.every(inside) && ps.every((p) => trackOf(p.title, TRACKS_FIX)) &&
+  new Set(ps.map((p) => trackOf(p.title, TRACKS_FIX).track)).size === 3;
+const testTables = async (db, t) => ({
+  companies: (await ensureTable(db, t, "companies")).id,
+  inboxes: (await ensureTable(db, t, "inboxes")).id,
+  people: (await ensureTable(db, t, "people")).id,
+  variant: "default",
+});
+async function addCompanyRow(t, tableId, record, stamp) {
+  const { rows: [r] } = await pool.query(
+    `INSERT INTO enrich_rows (table_id, row_key, search_text, run_status, client_run_id) VALUES ($1, $2, $3, 'done', $4) RETURNING id`,
+    [tableId, `aiark:${record.id}`, record.summary.name.toLowerCase(), stamp]
+  );
+  const rowId = Number(r.id);
+  await pool.query(
+    `INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display)
+     SELECT $1, kv.key, $2, 'done', to_jsonb(kv.value), left(kv.value, 300) FROM jsonb_each_text($3::jsonb) AS kv`,
+    [rowId, tableId, JSON.stringify({ company: record.summary.name, use_domain: record.link.domain, use_website: `https://${record.link.domain}`, aiark_id: record.id })]
+  );
+  await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display) VALUES ($1, 'held_people', $2, 'done', '{"count": 0, "titles": []}', 'None held')`, [rowId, tableId]);
+  await pool.query(
+    `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, aiark_id, company, domain, website, city, state, country, outcome, template, passes, never_contact)
+     VALUES ($1, $2, $3, 'AI Ark', $4, $5, $6, $7, 'Springfield', 'IL', 'US', 'No general email found', 'companies_v2', true, false)`,
+    [rowId, tableId, t, record.id, record.summary.name, record.link.domain, `https://${record.link.domain}`]
+  );
+  return rowId;
+}
+/** A People row worked as the template would: its outcome into enrich_contacts, the row done. */
+async function finishPersonRow(rowId, t, outcome) {
+  const { rows: [r] } = await pool.query(
+    `UPDATE enrich_rows SET run_status = 'running', claim_token = gen_random_uuid(), claimed_at = now() WHERE id = $1 RETURNING claim_token, table_id`,
+    [rowId]
+  );
+  const v = Object.fromEntries((await all(`SELECT column_key, value FROM enrich_cells WHERE row_id = $1`, [rowId])).map((c) => [c.column_key, c.value]));
+  const values = {
+    ...v, person_outcome: outcome, use_work_email: outcome === "Approved email" ? v.email : "",
+    full_name: v.find_people_from_linkedin_company_url?.name ?? "", title: v.find_people_from_linkedin_company_url?.latest_experience_title ?? "",
+    city: v.written_city ?? "", state: v.written_state ?? "",
+  };
+  await projectContact(pool, { rowId, claimToken: r.claim_token, tableId: r.table_id, clientTag: t, kind: "person", values });
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done', claim_token = NULL, claimed_at = NULL, finished_at = now() WHERE id = $1`, [rowId]);
+  return v;
+}
+
+async function partP() {
+  await addReceiver(P, [{ city: "Springfield", state: "IL", country: "US" }], { type: null, originals: false });
+  resetClientChecks();
+  section("P1. A client run's decision makers: one person a company, sized by its budget, only the run's companies");
+  const tP = await testTables(pool, P);
+  const link = { id: randomUUID(), step: "decision_makers" };
+  const coA = findCompany("a", "Alphawidget Co", (ps) => threeRoles(ps) && bestOf(ps, "facility_office")?.email?.found === true);
+  const coB = findCompany("b", "Betawidget Co", (ps) => threeRoles(ps) && bestOf(ps, "facility_office")?.email?.found === true && bestOf(ps, "operations")?.email?.found === true);
+  const coC = findCompany("c", "Gammawidget Co", threeRoles);
+  const coX = findCompany("x", "Otherwidget Co", threeRoles);
+  const rowA = await addCompanyRow(P, tP.companies, coA.record, link.id);
+  const rowB = await addCompanyRow(P, tP.companies, coB.record, link.id);
+  const rowC = await addCompanyRow(P, tP.companies, coC.record, link.id);
+  const rowX = await addCompanyRow(P, tP.companies, coX.record, null);
+  const S = settingsFrom([
+    { key: "people_pipeline", value: { enabled: true, tags: [P], auto_buy: false, ids_per_search: 50, pages_per_search: 5, tries_per_track: 1, max_people_per_run: 300, recheck_days: 90, skip_company_when_held: true, min_balance: 500 } },
+    { key: "people_tracks", value: TRACKS_FIX },
+  ]);
+  const badLink = await rolledBack((c) => createPeopleRun(c, { tag: P, mode: "demo", settings: S, ensureTables: testTables, budgetCredits: 100 })).catch((e) => e);
+  check("a budget, the run's own companies or one person a company without a client run: refused before anything is read", badLink instanceof Error && /client run starts only/.test(badLink.message));
+  const tiny = await rolledBack((c) => createPeopleRun(c, { tag: P, mode: "demo", settings: S, ensureTables: testTables, clientRun: { id: randomUUID(), step: "decision_makers" }, budgetCredits: 12, onlyRunCompanies: false, onePerCompany: true }).catch((e) => e));
+  check("a budget the searches alone take: refused with code budget, nothing started", tiny?.name === "PeopleRunRefused" && tiny.code === "budget" && /doesn't cover the searches/.test(tiny.message), String(tiny?.message ?? tiny));
+  const run = await inTx((c) => createPeopleRun(c, {
+    tag: P, mode: "demo", settings: S, ensureTables: testTables, clientRun: link, budgetCredits: 120, onlyRunCompanies: true, onePerCompany: true, buyWithoutClick: true,
+  }));
+  const companies = (await all(`SELECT company_row_id::bigint AS id FROM aiark_people_run_companies WHERE run_id = $1`, [run.id])).map((x) => Number(x.id)).sort((a, b) => a - b);
+  check("only the three companies the client run brought, not the fourth", same(companies, [rowA, rowB, rowC].sort((a, b) => a - b)), JSON.stringify({ companies, rowX }));
+  check("its most people what 120 credits pay for (84), not the 300 a manager's run may buy; the order, the run and buying with no click kept",
+    run.max_people === peopleForBudget(120, 1, 5) && run.max_people === 84 && run.filters.one_per_company === true && same(run.filters.role_order, ["facility_office", "operations", "ceo"]) &&
+      run.filters.budget_credits === 120 && same(run.filters.client_run, link) && run.filters.buy_without_click === true);
+
+  section("P2. Bought in the client's order, stopping at the first good email, with no Buy click");
+  const tx = createDemoTransport({ companies: [coA.record, coB.record, coC.record, coX.record], balance: 5_000 });
+  const cf = demoClient(tx);
+  // A: a good email at once. B: none from the facility manager, then a good one. C: none anywhere.
+  const outcomeFor = (v) => {
+    const row = Number(v.company_row);
+    if (!v.email) return "No email (AI Ark found none)";
+    if (row === rowA) return "Approved email";
+    if (row === rowB) return v.track === "facility_office" ? "No email yet" : "Approved email";
+    return "No email yet";
+  };
+  let status = null;
+  for (let i = 0; i < 200; i++) {
+    const r = await one(`SELECT status FROM aiark_people_runs WHERE id = $1`, [run.id]);
+    status = r.status;
+    if (["done", "stopped", "error", "cancelled", "looked"].includes(status)) break;
+    const worked = await advanceOnePeopleRun({ pool, env: { AIARK_DEMO: "1" }, clientFor: cf, log: quiet, settings: S });
+    if (!worked) {
+      for (const q of await all(`SELECT id FROM enrich_rows WHERE table_id = $1 AND run_status = 'queued' ORDER BY id`, [tP.people])) {
+        const cells = Object.fromEntries((await all(`SELECT column_key, value FROM enrich_cells WHERE row_id = $1`, [q.id])).map((c) => [c.column_key, c.value]));
+        await finishPersonRow(Number(q.id), P, outcomeFor(cells));
+      }
+      await pool.query(`UPDATE aiark_people_runs SET next_run_at = now() WHERE id = $1 AND status IN ('queued', 'running')`, [run.id]);
+    }
+  }
+  const after = await one(`SELECT * FROM aiark_people_runs WHERE id = $1`, [run.id]);
+  check("auto_buy off, and still no pause for a Buy click: the run bought and finished", status === "done" && !after.buy_approved_at, `${status} ${after.last_error ?? ""} ${after.stop_reason ?? ""}`);
+  const cands = await all(`SELECT * FROM aiark_people_candidates WHERE run_id = $1`, [run.id]);
+  const boughtAt = (row) => cands.filter((c) => Number(c.company_row_id) === row && ["bought", "no_email", "lost"].includes(c.pick));
+  // In the order they were bought: each buy writes its People row, so the rows' ids follow the buys.
+  const tracksAt = (row) => boughtAt(row).sort((x, y) => Number(x.row_id) - Number(y.row_id)).map((c) => c.track);
+  check("a company whose facility or office manager has a good email: just that one person, the best-ranked of the role",
+    same(tracksAt(rowA), ["facility_office"]) && boughtAt(rowA)[0].person_id === bestOf(coA.people, "facility_office").id, JSON.stringify(tracksAt(rowA)));
+  check("no good email from the facility manager: operations next, and that good email ends it (no CEO bought)", same(tracksAt(rowB), ["facility_office", "operations"]), JSON.stringify(tracksAt(rowB)));
+  check("no good email anywhere: each role tried once, in the client's order", same(tracksAt(rowC), ["facility_office", "operations", "ceo"]), JSON.stringify(tracksAt(rowC)));
+  check("one person at a time: no company ever had two picks waiting", cands.every((c) => c.pick !== "picked") && Number(after.picked) === 3);
+  const settled = await all(`SELECT company_row_id::bigint AS id, state FROM aiark_people_run_companies WHERE run_id = $1`, [run.id]);
+  check("every company settled", settled.length === 3 && settled.every((x) => x.state === "settled"));
+  const stamps = await all(`SELECT DISTINCT client_run_id::text AS id FROM enrich_rows WHERE table_id = $1`, [tP.people]);
+  check("every People row carries the client run", stamps.length === 1 && stamps[0].id === link.id, JSON.stringify(stamps));
+  for (const x of await all(`SELECT person_id FROM aiark_people WHERE people_run_id = $1`, [run.id])) createdPersons.add(x.person_id);
+}
+
+// ── M. The push of a run's AI Ark leads ─────────────────────────────────────
+
+async function partM() {
+  section("M1. The campaign room check (campaignRoom)");
+  process.env.EMAILBISON_KEYS = JSON.stringify({ [BISON_HOST]: "crtest-made-up-key" });
+  await putSetting("campaign_cap", { enabled: true, limit: 50_000 });
+  await addReceiver(M, [IL("Joliet")], { b2b: BISON_HOST, originals: false });
+  const camp = (id, name, total) => ({ id, name, status: "active", created_at: "2026-11-01T00:00:00Z", ...(total === undefined ? {} : { total_leads: total }) });
+  net.plan = { [M]: [camp(951, `${M}: Google + Custom`, 12_000), camp(952, `${M}: Outlook`, 49_000)] };
+  const push = await LOADER.srcModule("lib/client-runs/push.ts");
+  const room = await push.campaignRoom(pool, { tag: M });
+  check("the client's campaigns as the export popup picks them, each with its room under the 50,000 cap",
+    room.ok === true && room.code === "ok" && room.campaigns.length === 2 && room.room === 1_000 && room.limit === 50_000, JSON.stringify(room));
+  net.plan = { [M]: [camp(951, `${M}: Google + Custom`, 50_000), camp(952, `${M}: Outlook`, 3)] };
+  const full = await push.campaignRoom(pool, { tag: M });
+  check("a campaign at the cap: full, naming it, saying what to do", full.ok === false && full.code === "full" && new RegExp(`${M}: Google \\+ Custom holds 50,000 leads`).test(full.reason) && /Add a campaign named/.test(full.reason));
+  net.plan = { [M]: [camp(953, `${M}X: Main`, 10)] };
+  const none = await push.campaignRoom(pool, { tag: M });
+  check("no campaign named for the client: no_campaign", none.ok === false && none.code === "no_campaign" && new RegExp(`Name one "${M}: …"`).test(none.reason));
+  net.plan = { [M]: [camp(954, `${M}: Main`)] };
+  const noSize = await push.campaignRoom(pool, { tag: M });
+  const broken = await push.campaignRoom(pool, { tag: M, readCampaigns: async () => ({ data: [], errors: ["made-up outage"] }) });
+  check("no lead count, or a search error: checked again later", noSize.code === "no_size" && broken.code === "search_error" && /made-up outage/.test(broken.reason));
+
+  section("M2. A run's new AI Ark leads into the client's campaigns: one forced batch, never twice");
+  net.plan = { [M]: [camp(951, `${M}: Google + Custom`, 12_000)] };
+  const id = randomUUID().slice(0, 6);
+  const leadIds = {};
+  for (const [k, email, esp] of [["a", `a-${id}@acme-${id}.${TEST_HOST}`, "Google"], ["b", `b-${id}@acme-${id}.${TEST_HOST}`, "Google"], ["mime", `m-${id}@mimecast-${id}.${TEST_HOST}`, "Mimecast"],
+    ["free", `crtest-free-${id}@gmail.com`, "Google"], ["taken", `t-${id}@acme-${id}.${TEST_HOST}`, "Google"]]) {
+    leadIds[k] = (await one(`INSERT INTO leads (email, first_name, last_name, company, esp, source) VALUES ($1, 'Made', 'Up', 'Acme', $2, 'AI Ark') RETURNING id::text AS id`, [email, esp])).id;
+  }
+  createdLeads.push(...Object.values(leadIds));
+  const crun = await one(
+    `INSERT INTO client_runs (client_tag, trigger, mode, status, requested_by, started_at) VALUES ($1, 'run_now', 'live', 'running', $2, now()) RETURNING *`,
+    [M, USER]
+  );
+  const pull = await inTx((c) => createRun(c, { tag: M, mode: "live", strategy: "single", size: 5, filters: { client_run: { id: crun.id, step: "people_aiark" } }, requests: [{}] }));
+  await pool.query(`UPDATE aiark_runs SET status = 'done', pulled = 5, finished_at = now() WHERE id = $1`, [pull.id]);
+  const batch = (await one(
+    `INSERT INTO upload_batches (filename, total_rows, status, duplicate_strategy, batch_type, source_label, add_tags, aiark_run_id, completed_at)
+     VALUES ('crtest add', 5, 'complete', 'skip', 'leads', 'AI Ark', $1, $2, now()) RETURNING id::text AS id`,
+    [[M], pull.id]
+  )).id;
+  createdBatches.push(batch);
+  for (const [k, leadId] of Object.entries(leadIds)) {
+    const { rows: [row] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, $2, 'done') RETURNING id`, [pull.table_id, `crtest:${k}:${id}`]);
+    await pool.query(
+      `INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display)
+       VALUES ($1, 'outcome', $2, 'done', '"Ready to add"', 'Ready to add'),
+              ($1, $3, $2, 'done', jsonb_build_object('added', true, 'lead_id', $4::text, 'batch_id', $5::text), 'Added')`,
+      [row.id, pull.table_id, ADD_COLUMN, leadId, batch]
+    );
+  }
+  // The lead already in one of the client's pushes.
+  const { rows: [prior] } = await pool.query(
+    `INSERT INTO push_batches (campaigns, selected_ids, client_tag, push_options, status) VALUES ('[]', ARRAY[$1::uuid], $2, '{"source": "crtest"}', 'pending') RETURNING id::text AS id`,
+    [leadIds.taken, M]
+  );
+  await pool.query(
+    `INSERT INTO client_run_steps (run_id, step, position, lane, status, engine, engine_ids, started_at, finished_at)
+     VALUES ($1, 'people_aiark', 1, 1, 'done', 'aiark_runs', $2::jsonb, now(), now()), ($1, 'push', 8, 1, 'running', 'push_batches', '[]', now(), NULL)`,
+    [crun.id, JSON.stringify([pull.id])]
+  );
+  const out = await push.pushRunLeads(pool, { runId: crun.id });
+  const pb = out.body.batch ? await one(`SELECT * FROM push_batches WHERE id = $1`, [out.body.batch]) : null;
+  check("one push batch of exactly the two business leads, forced, leaving out leads already sent, naming the run",
+    out.status === 200 && pb && same([...pb.selected_ids].map(String).sort(), [leadIds.a, leadIds.b].sort()) && pb.client_tag === M && pb.push_options.force === true &&
+      pb.push_options.skipAlreadySent === true && pb.push_options.source === "promote" && same(pb.push_options.client_run, { id: crun.id, step: "push" }) && pb.status === "pending" &&
+      out.body.pushed === 2 && out.body.campaigns === 1, JSON.stringify(out.body));
+  check("the Mimecast address and the free-mail lead (no B2C campaign) held, the lead already in a push dropped", out.body.held === 2 && out.body.dropped === 1 &&
+    /Mimecast/.test(out.body.held_why) && /no B2C campaign/.test(out.body.held_why), JSON.stringify(out.body));
+  const step = (await one(`SELECT links FROM client_run_steps WHERE run_id = $1 AND step = 'push'`, [crun.id])).links.push;
+  check("the push step keeps the add handled, the batch, what was pushed, held (with examples) and dropped", same(step.rounds, [batch]) && same(step.batches, [out.body.batch]) &&
+    step.pushed === 2 && step.dropped === 1 && Object.values(step.held).reduce((a, b) => a + b, 0) === 2 && Object.values(step.samples).flat().includes(leadIds.mime), JSON.stringify(step));
+  check("its audit lines", (await one(`SELECT count(*)::int AS n FROM audit_logs WHERE details LIKE $1`, [`%lead run ${crun.id}%`])).n >= 3);
+  const again = await push.pushRunLeads(pool, { runId: crun.id });
+  check("a second ask: nothing to push, no second batch", again.status === 200 && again.body.pushed === 0 && again.body.batch === null &&
+    (await one(`SELECT count(*)::int AS n FROM push_batches WHERE client_tag = $1`, [M])).n === 2, JSON.stringify(again.body));
+  await setSetting("promotion", { auto_push: false });
+  const off = await push.pushRunLeads(pool, { runId: crun.id });
+  await setSetting("promotion", { auto_push: true });
+  await pool.query(`UPDATE client_runs SET mode = 'preview' WHERE id = $1`, [crun.id]);
+  const preview = await push.pushRunLeads(pool, { runId: crun.id });
+  await pool.query(`UPDATE client_runs SET mode = 'live' WHERE id = $1`, [crun.id]);
+  check("refused, changing nothing: the push off for the client, a preview run, no such run",
+    off.status === 409 && /off for/.test(off.body.error) && preview.status === 409 && (await push.pushRunLeads(pool, { runId: randomUUID() })).status === 404);
+
+  section("M3. The two routes: the worker's key, checked as every worker route checks it");
+  const campaignsRoute = (await LOADER.route("client-runs/auto/campaigns")).POST;
+  const pushRoute = (await LOADER.route("client-runs/auto/push")).POST;
+  const KEY = "crtest-made-up-auto-add-key-0123456789abcdef";
+  delete process.env.AIARK_AUTO_ADD_KEY;
+  const r503 = await LOADER.call(campaignsRoute, { body: { tag: M }, headers: { authorization: `Bearer ${KEY}` } });
+  process.env.AIARK_AUTO_ADD_KEY = KEY;
+  const r401 = await LOADER.call(pushRoute, { body: { run: crun.id }, headers: { authorization: "Bearer wrong-key-wrong-key-wrong-key-wrong" } });
+  const r400 = await LOADER.call(pushRoute, { body: { run: "nope" }, headers: { authorization: `Bearer ${KEY}` } });
+  const r200 = await LOADER.call(campaignsRoute, { body: { tag: M }, headers: { authorization: `Bearer ${KEY}` } });
+  const rPush = await LOADER.call(pushRoute, { body: { run: crun.id }, headers: { authorization: `Bearer ${KEY}` } });
+  delete process.env.AIARK_AUTO_ADD_KEY;
+  check("no key set: off (503); a wrong key: 401; a bad body: 400; with the key: the campaign check and the push answer",
+    r503.status === 503 && r401.status === 401 && r400.status === 400 && r200.status === 200 && r200.body.ok === true && rPush.status === 200 && rPush.body.pushed === 0,
+    JSON.stringify([r503.status, r401.status, r400.status, r200.status, rPush.status]));
+  const matcher = /"(\/\(\(\?![^"]+)"/.exec(source("src/middleware.ts"))?.[1]?.replace(/\\\\/g, "\\");
+  const mw = new RegExp(`^${matcher}$`);
+  check("the two worker routes are outside the session middleware, as every worker route; a person's own lead run routes and pages are not",
+    ["/api/client-runs/auto/campaigns", "/api/client-runs/auto/push", "/api/companies/promote/auto/push"].every((x) => !mw.test(x)) &&
+      ["/api/client-runs", "/api/client-runs/run-now", "/leads/runs"].every((x) => mw.test(x)), matcher);
+
+  section("M4. The worker's push step: asks, lists what was held, ends once every add is handled");
+  webState.push = async (runId) => {
+    const r = await push.pushRunLeads(pool, { runId });
+    return { ok: r.status === 200, status: r.status, body: r.body, why: r.body.error ?? null };
+  };
+  await pool.query(`UPDATE client_run_steps SET links = '{}'::jsonb WHERE run_id = $1 AND step = 'push'`, [crun.id]);
+  // The batch made above is the one this ask would make: it is taken back so the step's own ask makes it again.
+  await pool.query(`DELETE FROM push_batches WHERE client_tag = $1 AND id <> $2::uuid`, [M, prior.id]);
+  await pool.query(`UPDATE client_runs SET next_check_at = now() WHERE id = $1`, [crun.id]);
+  const ctx = await ctxFor(createDemoTransport({}));
+  await advanceClientRun(pool, crun.id, ctx);
+  const st = await stepsOf(crun.id);
+  const iss = await issuesOf(crun.id);
+  check("asked once, pushed, the held leads listed as needing you, the push step done",
+    webState.pushes.includes(crun.id) && st.push.status === "done" && /2 new leads handed to the push in 1 push batch/.test(st.push.reason) &&
+      iss.some((i) => i.code === "push_held" && i.owner === "you" && i.count === 2 && i.samples.length >= 1), JSON.stringify([st.push.status, st.push.reason, iss.map((i) => i.code)]));
+  check("the run's numbers count the push", st.push.counts.handed_over === 2 && st.push.counts.batches === 1 && st.push.counts.held === 2 && st.push.counts.dropped === 1, JSON.stringify(st.push.counts));
+  webState.push = null;
+  delete process.env.EMAILBISON_KEYS;
+}
+
+// ── N. The worker ───────────────────────────────────────────────────────────
+
+async function partN() {
+  section("N1. The lease: one worker at a time moves the runs");
+  const a = randomUUID();
+  const b = randomUUID();
+  await pool.query(`DELETE FROM worker_locks WHERE key = $1`, [LEASE_KEY]);
+  const first = await takeLease(pool, a);
+  const second = await takeLease(pool, b);
+  const renew = await takeLease(pool, a);
+  await pool.query(`UPDATE worker_locks SET locked_until = now() - interval '1 second' WHERE key = $1`, [LEASE_KEY]);
+  const taken = await takeLease(pool, b);
+  await releaseLease(pool, a);
+  const stillB = (await one(`SELECT owner::text FROM worker_locks WHERE key = $1`, [LEASE_KEY]))?.owner;
+  await releaseLease(pool, b);
+  check("taken, refused to another, renewed by its owner, taken over once it lapses; only its owner gives it back",
+    first === true && second === false && renew === true && taken === true && stillB === b && !(await one(`SELECT 1 FROM worker_locks WHERE key = $1`, [LEASE_KEY])));
+  const quiet0 = await one(`SELECT count(*)::int AS n FROM worker_locks WHERE key = $1`, [LEASE_KEY]);
+  await pool.query(`UPDATE client_runs SET next_check_at = now() + interval '1 hour' WHERE starts_with(client_tag, $1) AND status = ANY($2::text[])`, [PREFIX, ["queued", "running", "waiting", "finishing"]]);
+  const idle = await advanceClientRuns(pool, { owner: a, web, engineMode: "demo", clientFor: demoClient(createDemoTransport({})), geo: async () => GEO });
+  check("with no run due a look writes nothing, not even the lease", idle.leased === null && idle.due === 0 && quiet0.n === 0 &&
+    (await one(`SELECT count(*)::int AS n FROM worker_locks WHERE key = $1`, [LEASE_KEY])).n === 0);
+  const held = randomUUID();
+  await takeLease(pool, held);
+  await pool.query(`UPDATE client_runs SET next_check_at = now() WHERE client_tag = $1 AND status = ANY($2::text[])`, [K2, ["queued", "running", "waiting", "finishing"]]);
+  const before = await runRow((await one(`SELECT id FROM client_runs WHERE client_tag = $1 ORDER BY created_at DESC LIMIT 1`, [K2])).id);
+  const look = await advanceClientRuns(pool, { owner: randomUUID(), web, engineMode: "demo", clientFor: demoClient(createDemoTransport({})), geo: async () => GEO });
+  const after = await runRow(before.id);
+  await releaseLease(pool, held);
+  check("a look while another worker holds the lease moves nothing", look.leased === false && look.moved === 0 && String(after.updated_at) === String(before.updated_at));
+
+  section("N2. The Lead runs step in the enrichment worker");
+  const ws = source("scripts/enrich-worker.mjs");
+  check("its capability in the heartbeat; Run now refuses without it", /CAPABILITIES\.push\(CLIENT_RUNS_CAPABILITY\)/.test(ws) && CLIENT_RUNS_CAPABILITY === "client_runs" && /client_runs: \{ \.\.\.clientRunsState \}/.test(ws));
+  check("a look every minute, not awaited, with a busy flag and a pool of its own",
+    /if \(Date\.now\(\) - lastClientRuns > CLIENT_RUNS_LOOK_MS\) \{\s*lastClientRuns = Date\.now\(\);[\s\S]{0,120}if \(!clientRunsBusy\) clientRunsInFlight = clientRunsStep\(\);/.test(ws) &&
+      /async function clientRunsStep\(\) \{\s*if \(clientRunsBusy\) return;\s*clientRunsBusy = true;/.test(ws) && /const clientRunsPool = new pg\.Pool\(/.test(ws));
+  check("a stopping worker waits for the look in flight, then gives the lease back", /await clientRunsInFlight;\s*await releaseLease\(clientRunsPool, CLIENT_RUNS_OWNER\)/.test(ws));
+  check("a database without 155 leaves it idle, said once", /CLIENT_RUNS_UNREADY = new Set\(\["42P01", "42703"\]\)/.test(ws));
 }
 
 // ── Run ─────────────────────────────────────────────────────────────────────
@@ -565,6 +1506,18 @@ async function cleanup() {
   const runs = (await all(`SELECT id, source_id, registry_source_id FROM aiark_company_runs WHERE starts_with(client_tag, $1)`, [PREFIX]));
   await pool.query(`DELETE FROM aiark_companies WHERE run_id = ANY($1::uuid[])`, [runs.map((r) => r.id)]);
   await pool.query(`DELETE FROM aiark_company_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
+  const pulls = (await all(`SELECT id FROM aiark_runs WHERE starts_with(client_tag, $1)`, [PREFIX])).map((r) => r.id);
+  const peopleRuns = (await all(`SELECT id FROM aiark_people_runs WHERE starts_with(client_tag, $1)`, [PREFIX])).map((r) => r.id);
+  await pool.query(`DELETE FROM aiark_people WHERE run_id = ANY($1::uuid[]) OR people_run_id = ANY($2::uuid[]) OR person_id = ANY($3::text[])`, [pulls, peopleRuns, [...createdPersons]]);
+  await pool.query(`DELETE FROM upload_batches WHERE aiark_run_id = ANY($1::uuid[]) OR id = ANY($2::uuid[])`, [pulls, createdBatches]);
+  await pool.query(`DELETE FROM aiark_runs WHERE id = ANY($1::uuid[])`, [pulls]);
+  await pool.query(`DELETE FROM aiark_people_runs WHERE id = ANY($1::uuid[])`, [peopleRuns]);
+  await pool.query(`DELETE FROM push_batches WHERE starts_with(client_tag, $1)`, [PREFIX]);
+  await pool.query(`DELETE FROM leads WHERE id = ANY($1::uuid[])`, [createdLeads]);
+  await pool.query(`DELETE FROM audit_logs WHERE details LIKE '%' || $1 || '%'`, [PREFIX]);
+  await pool.query(`DELETE FROM worker_locks WHERE key = $1`, [LEASE_KEY]);
+  await pool.query(`DROP TRIGGER IF EXISTS crtest_fail_step_start ON client_run_steps`);
+  await pool.query(`DROP FUNCTION IF EXISTS crtest_fail_step_start()`);
   await pool.query(`DELETE FROM client_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
   const tables = (await all(`SELECT id FROM enrich_tables WHERE starts_with(client_tag, $1)`, [PREFIX])).map((r) => r.id);
   await pool.query(`DELETE FROM enrich_memory WHERE starts_with(client_tag, $1) OR table_id = ANY($2::uuid[])`, [PREFIX, tables]);
@@ -591,14 +1544,19 @@ if (!ready.ok) {
   await pool.end();
   process.exit(1);
 }
-const busy = await one(`SELECT count(*)::int AS n FROM aiark_company_runs WHERE status IN ('queued', 'running') AND NOT starts_with(client_tag, $1)`, [PREFIX]);
+const busy = await one(
+  `SELECT (SELECT count(*)::int FROM aiark_company_runs WHERE status IN ('queued', 'running') AND NOT starts_with(client_tag, $1))
+        + (SELECT count(*)::int FROM aiark_runs WHERE status IN ('queued', 'running') AND NOT starts_with(client_tag, $1))
+        + (SELECT count(*)::int FROM aiark_people_runs WHERE status IN ('queued', 'running', 'looked') AND NOT starts_with(client_tag, $1)) AS n`,
+  [PREFIX]
+);
 if (busy.n) {
-  console.error(`Refusing to run: ${busy.n} company pull(s) are queued or running in this database. Let them finish or cancel them first.`);
+  console.error(`Refusing to run: ${busy.n} AI Ark pull(s), company pull(s) or people run(s) are queued or running in this database. Let them finish or cancel them first.`);
   await pool.end();
   process.exit(1);
 }
 const t0 = Date.now();
-const SETTING_KEYS = ["company_pipeline", "linkedin_sources"];
+const SETTING_KEYS = ["company_pipeline", "linkedin_sources", "people_pipeline", "people_tracks", "promotion", CLIENT_RUNS_SETTING_KEY, "new_lead_batches", "campaign_cap"];
 try {
   await cleanup(); // anything an interrupted run left behind
   originalSettings = SETTING_KEYS.map((key) => ({ key, value: null }));
@@ -611,6 +1569,17 @@ try {
   await partB();
   await partC();
   await partD();
+  partE();
+  await engineSettings();
+  await partF();
+  await partG();
+  await partH();
+  await partJ();
+  await partK();
+  await partL();
+  await partP();
+  await partM();
+  await partN();
   check("nothing tried to reach a network", refused === 0, `${refused} refused`);
 } catch (e) {
   failed++;
@@ -623,8 +1592,13 @@ try {
             (SELECT count(*)::int FROM enrich_tables WHERE starts_with(client_tag, $1)) AS tables,
             (SELECT count(*)::int FROM aiark_company_runs WHERE starts_with(client_tag, $1)) AS pulls,
             (SELECT count(*)::int FROM client_runs WHERE starts_with(client_tag, $1)) AS client_runs,
+            (SELECT count(*)::int FROM aiark_runs WHERE starts_with(client_tag, $1)) AS ai_ark_pulls,
+            (SELECT count(*)::int FROM aiark_people_runs WHERE starts_with(client_tag, $1)) AS people_runs,
+            (SELECT count(*)::int FROM push_batches WHERE starts_with(client_tag, $1)) AS push_batches,
+            (SELECT count(*)::int FROM leads WHERE id = ANY($2::uuid[])) AS leads,
+            (SELECT count(*)::int FROM upload_batches WHERE id = ANY($3::uuid[])) AS uploads,
             (SELECT count(*)::int FROM enrich_originals WHERE starts_with(variant, 'crtest')) AS originals`,
-    [PREFIX]
+    [PREFIX, createdLeads, createdBatches]
   );
   const settingsBack = originalSettings
     ? (await all(`SELECT key, value FROM enrich_settings WHERE key = ANY($1::text[])`, [SETTING_KEYS])).every((r) =>
@@ -633,6 +1607,7 @@ try {
   const clean = Object.values(leftover).every((n) => n === 0) && settingsBack;
   console.log(`\ncleaned up: ${clean ? "yes" : `NO ${JSON.stringify({ ...leftover, settingsBack })}`}`);
   console.log(`${passed} passed, ${failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+  for (const p of globalThis.__crPools ?? []) await p.end().catch(() => {});
   await pool.end();
   process.exit(failed || !clean ? 1 : 0);
 }

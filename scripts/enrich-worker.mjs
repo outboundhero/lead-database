@@ -132,6 +132,18 @@
 // lists question_jobs; the web app starts no job without it. Ships off: no
 // job can start while the switch covers no client.
 //
+// Lead runs (P4, migration 155, scripts/lib/client-runs/): every 60 s, not
+// awaited, with a busy flag and on a pool of its own (3 connections), the lead
+// runs step moves the open client runs on, under a lease row in worker_locks
+// ("client_runs") so one worker at a time does: each run's steps start the
+// engines above (an AI Ark tab pull, company pulls, people runs) in the same
+// transaction as the step's own write, are watched and counted, and the run
+// asks the web app to check the client's campaigns and to push its AI Ark
+// pull's new leads (POST /api/client-runs/auto/campaigns and .../push, the
+// AIARK_AUTO_ADD_URL origin and AIARK_AUTO_ADD_KEY). The heartbeat lists
+// client_runs; Run now makes no run without it. Nothing happens while no run
+// is open, and none can be made while lead runs are off (155 ships them off).
+//
 // Env: DATABASE_URL (required). OPENAI_API_KEY: optional; without it, the
 // columns that need it show "Needs key" and the row waits.
 // FINDYMAIL_API_KEY, PROSPEO_API_KEY, ANYMAIL_FINDER_API_KEY, ENRICHLEY_API_KEY:
@@ -191,6 +203,7 @@ import { newShareMemory, SHARE_EVERY_MS, shareRefusals, shareRound } from "./lib
 import { SHARE_UNREADY } from "./lib/share/db.mjs";
 import { QUESTION_JOBS_CAPABILITY, questionStep } from "./lib/questions/jobs.mjs";
 import { cardsConfig, runScraperCards, safeText, SCRAPER_CARDS_CAPABILITY } from "./lib/enrich/scraper-cards.mjs";
+import { advanceClientRuns, CLIENT_RUNS_CAPABILITY, releaseLease } from "./lib/client-runs/advance.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
 
 const env = process.env;
@@ -651,6 +664,8 @@ async function heartbeat({ starting = false, stopping = false } = {}) {
     // builds URLs from (not a secret: the Clay tab checks it against the web's), and its last run or why it did
     // nothing at its last look.
     scraper_cards: { missing: cardsConfig(env).missing, origin: cardsConfig(env).origin, ...cardsState },
+    // Lead runs (155): the step's counters, whether this worker holds the lease, and its last error.
+    client_runs: { ...clientRunsState },
     host: os.hostname(),
     pid: process.pid,
     stopped: stopping,
@@ -1039,6 +1054,58 @@ async function questionTick() {
   }
 }
 
+// ── Lead runs (migration 155) ───────────────────────────────────────────────
+// A look every 60 s, not awaited, with a busy flag (scripts/lib/client-runs/advance.mjs).
+// Under the lease row (worker_locks "client_runs"), so one worker at a time moves the
+// open client runs on; its statements run on a pool of their own, so a run's start,
+// watch or count never takes a connection a row or a slice is waiting for. A stopping
+// worker waits for the look in flight, then gives the lease back.
+
+CAPABILITIES.push(CLIENT_RUNS_CAPABILITY);
+const CLIENT_RUNS_LOOK_MS = 60_000;
+const clientRunsPool = new pg.Pool({
+  connectionString: env.DATABASE_URL,
+  max: 3,
+  keepAlive: true,
+  connectionTimeoutMillis: 30_000,
+  idleTimeoutMillis: 30_000,
+  query_timeout: 70_000,
+});
+clientRunsPool.on("error", (e) => log(`lead runs pool idle-client error: ${e.message}`)); // never crash the loop
+const CLIENT_RUNS_OWNER = randomUUID();
+/** For the heartbeat: looks made, runs moved on and failed, whether this worker holds the lease, the last look and error. */
+const clientRunsState = { looks: 0, moved: 0, failed: 0, leased: null, last_look: null, last_error: null };
+let clientRunsBusy = false;
+let clientRunsInFlight = Promise.resolve();
+let clientRunsUnreadyLogged = false;
+// What a database without migration 155 answers: no client_runs table (42P01) or enrich_rows.client_run_id (42703).
+const CLIENT_RUNS_UNREADY = new Set(["42P01", "42703"]);
+
+async function clientRunsStep() {
+  if (clientRunsBusy) return;
+  clientRunsBusy = true;
+  try {
+    const r = await advanceClientRuns(clientRunsPool, { owner: CLIENT_RUNS_OWNER, env, log, capabilities: CAPABILITIES, shouldStop: () => shuttingDown });
+    clientRunsUnreadyLogged = false;
+    clientRunsState.looks++;
+    clientRunsState.moved += r.moved;
+    clientRunsState.failed += r.failed;
+    clientRunsState.leased = r.leased;
+    clientRunsState.last_look = new Date().toISOString();
+    clientRunsState.last_error = null;
+  } catch (e) {
+    if (CLIENT_RUNS_UNREADY.has(e?.code)) {
+      if (!clientRunsUnreadyLogged) log("lead runs are idle: migration 155 is not applied");
+      clientRunsUnreadyLogged = true;
+      return;
+    }
+    clientRunsState.last_error = String(e?.message ?? e).slice(0, 300);
+    log(`lead runs: ${e.message}`);
+  } finally {
+    clientRunsBusy = false;
+  }
+}
+
 // ── Template rows waiting on a key or a cap: queued again once it cleared ───
 
 let sweepBusy = false;
@@ -1204,6 +1271,7 @@ async function main() {
   let lastShare = 0;
   let lastQuestion = 0;
   let lastCards = 0;
+  let lastClientRuns = 0;
   while (!shuttingDown) {
     try {
       if (!questionBusy && Date.now() - lastQuestion > (questionState.idle ? QUESTION_IDLE_MS : 0)) {
@@ -1237,6 +1305,11 @@ async function main() {
         lastCards = Date.now();
         // A run still busy keeps its own promise, so a stopping worker waits for it.
         if (!cardsBusy) cardsInFlight = cardsStep();
+      }
+      if (Date.now() - lastClientRuns > CLIENT_RUNS_LOOK_MS) {
+        lastClientRuns = Date.now();
+        // A look still busy keeps its own promise, so a stopping worker waits for it.
+        if (!clientRunsBusy) clientRunsInFlight = clientRunsStep();
       }
       // The 60-second block and the heartbeat, beside the rows (not awaited): each starts when its time has come.
       if (!housekeepingBusy) housekeepingInFlight = housekeeping();
@@ -1281,6 +1354,10 @@ async function main() {
   // And the scraper cards run in flight: told to stop, it ends after the client it is on.
   await cardsInFlight;
   await cardsPool.end().catch(() => {});
+  // And the lead runs look in flight: told to stop, it ends after the run it is on; then the lease is given back.
+  await clientRunsInFlight;
+  await releaseLease(clientRunsPool, CLIENT_RUNS_OWNER).catch(() => {});
+  await clientRunsPool.end().catch(() => {});
   // The 60-second block and the heartbeat in flight end first, so the stopping heartbeat is the last one written,
   // then their pool closes.
   await housekeepingInFlight;

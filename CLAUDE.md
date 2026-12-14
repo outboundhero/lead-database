@@ -869,9 +869,8 @@ client's first day able to receive leads, for one client: it starts the engines
 that already do the work (the AI Ark tab's pull, the company pulls, the people
 runs) in the client's order, watches them and adds up what came out. It does
 no paid work itself. **This step adds the record, the settings and the
-plumbing only: nothing makes or reads a client run yet** (the worker's step,
-the routes and the pages come next). 155 and 156 are placeholder numbers,
-renumbered when pushed.
+plumbing only** (the worker's step is step 2, below; the routes and the pages
+come next). 155 and 156 are placeholder numbers, renumbered when pushed.
 
 - **155** (server-only like everything since 148: RLS on, no policy, nothing
   granted to `anon` or `authenticated`, the identity sequences revoked too):
@@ -929,6 +928,141 @@ renumbered when pushed.
 - Deploy: 155 in the SQL editor (with a go), then 156 alone, then the push,
   then the worker upload from a clean clone of that commit. Until the next
   steps nothing passes a link, so the code is safe before the SQL too.
+
+### Client runs, step 2: the run engine (no migration, 2026-12-12)
+
+The worker side of a client run and the two things only the web app can do
+for it. **Still no route or page makes a run** (Run now, the run's page and
+the Lead runs page are the next step), and lead runs ship OFF (155), so
+nothing runs until an admin switches them on and someone clicks Run now.
+
+- **Making a run** (`createClientRun`, `scripts/lib/client-runs/advance.mjs`,
+  for the Run now route): inside the caller's transaction, under the client's
+  advisory lock. A click while the client has a run open gets that run back
+  (one open run per client; the unique index is the second guard). Refused,
+  with plain words and nothing written: lead runs or Run now off, no step on,
+  not a client, left out of the new-lead batches' clients (A4's list as it
+  is), unable to receive leads (`fn_client_receive_block`), a live run with no
+  AI Ark price per credit (a preview still works), the enrichment worker
+  offline or without the `client_runs` capability. The run keeps the settings
+  and the budget it started with (A4's dollars at A4's price, split by
+  `stepBudgets()`: 40/30/30 for people, companies and decision makers, each
+  share divided among its steps that are on, a share with no step on passed to
+  the next), its batch day (`cycleDay()`: the A4 batch it counts toward), and
+  one line per step in the client's order, each in its lane; a step switched
+  off in the lead run settings is skipped at once.
+- **The worker's Lead runs step** (`scripts/enrich-worker.mjs`): every 60 s,
+  not awaited, with a busy flag and a pool of its own (3 connections), under a
+  lease row (`worker_locks` "client_runs", 5 minutes, renewed each look, taken
+  only when a run is due: an idle look writes nothing), so one worker at a time
+  moves the open runs on (`advanceClientRuns`: at most 20 a look, oldest due
+  first). The heartbeat lists `client_runs` with the step's
+  counters; without migration 155 it idles and says so once; a stopping worker
+  waits for the look in flight, then gives the lease back.
+- **The lanes** (one run of each engine per client at a time, so lanes that
+  don't share an engine go side by side): lane 1 the AI Ark people search (the
+  AI Ark tab's pull, `startRun`, one at a time with the database checked before
+  each buy, never an export job), then **the push** of its new leads; lane 2
+  the AI Ark company search, then the LinkedIn (AI Ark data) one, in parts
+  (`startCompanyPull`); lane 3 the LinkedIn (AI Ark data) people search, then
+  **decision makers**: once lane 2 has ended and every company the run brought
+  has had its first pass, a people run over the run's own companies only, one
+  person a company (see "People runs"); lane 4 Google Maps, which can't be
+  started yet (P11): it counts the deliveries during the run and asks a person
+  to start the scrape (a needs-attention line for information). General emails
+  are watched.
+- **Before a paid step starts**, in order: the client's own switch for that
+  engine (off: skipped, its credits pass on), the price per credit still set,
+  the receive rule, **campaigns with room** (asked of the web app: no campaign
+  could be picked, or a picked campaign at the cap, and the step buys nothing
+  and waits, with a needs-attention line for you; it carries on by itself when
+  the check passes), and **AI Ark's balance** against A4's floor (10,000 as
+  seeded, read free). A check that fails makes the step wait and is tried again
+  every `second_chance.recheck_minutes`. Then, in one transaction: the step row
+  locked and still waiting to start, the batch day's credits under one lock
+  (every live run of the same `cycle_date`: used plus held, plus this step's
+  whole budget, against A4's most a batch), a savepoint, the engine's own start
+  (its own client lock and one-run check), and the step's running state, its
+  engine id and its brake held on the run. **The engine and the step commit
+  together or not at all** (a test makes the step's write fail after the
+  engine's start: nothing is left). A refusal is rolled back to the savepoint
+  and becomes the step's state: waiting (another pull of the client going, the
+  batch's credits, the first pass), skipped (switched off for the client,
+  nothing left to look at, no credits) or needs a person (no people filters
+  saved, a plan blocker, the originals or tracks missing, an old worker: with
+  a needs-attention line naming who can fix it). An unexpected error is tried
+  3 times, then needs our team.
+- **Sizes:** each step's size is what keeps its engine's own brake inside its
+  credits: `aiarkPullSize()` (the AI Ark pull's `brakeFor`), `companyPullSize()`
+  (the company pull's ceiling over all its parts, `companyChainBrake()`), and
+  for people runs `peopleForBudget()` in `people-runs.mjs`. The hold is that
+  brake; when the engine ends, its credits are used, the hold is let go, and a
+  step's unused credits pass to the next paid step still to start. No new cap.
+- **Ending:** a running step ends with its engines (done, stopped, error, or
+  cancelled on its own tab), with a needs-attention line for a stop or an error.
+  When every paid step has ended the run is **finishing**: it waits for its
+  rows (`enrich_rows.client_run_id` queued or running) and its push, at most
+  `time_limits.finishing_days`, then **closes**: watched steps end, its numbers
+  are counted once more and freeze, and the note says how it went ("Done: 1
+  thing needs you. 47 AI Ark credits spent."). Lead runs switched off mid-run:
+  no step starts after, and the run closes as stopped once the going ones end.
+- **A preview** plans every step with the same code (searches, the size its
+  credits pay for, the most it could spend, or why it would not start; the
+  companies the don't-pay-twice ledger would skip are not known until P2),
+  records the run-level checks, starts nothing and closes at once. Without a
+  price per credit it still plans and says the sizes need it.
+- **The numbers** (`scripts/lib/client-runs/tally.mjs`): counts only, from the
+  records that hold them (the pulls, the company pulls' parts and their rows,
+  the people runs and their People rows, the Maps deliveries since the run
+  started, the general inboxes at the run's companies, the run's push batches
+  and their items, new or reused from A3's marks, held at the cap), tallied
+  every 5 minutes while open, when a step ends, and at close.
+- **The push of AI Ark pull leads** (new: today these pulls never reach
+  campaigns): while the push step runs, the worker asks `POST
+  /api/client-runs/auto/push {run}` at most every 2 minutes once an add of the
+  run's pull has finished. `src/lib/client-runs/push.ts` takes each finished add
+  (`upload_batches.aiark_run_id`) once: its new leads (the pull rows'
+  `add_to_database` cells), placed first with the location job's own code (as
+  promotion places its own), else after a location run or the placement wait;
+  the campaigns picked as the export popup and promotion's push pick them,
+  `push-batch-core.ts`'s checks, each lead to its own side, Mimecast held, a
+  lead already in one of the client's pushes dropped; ONE push batch with
+  promotion's push options (`PROMOTE_PUSH_OPTIONS`: forced, skipAlreadySent,
+  source "promote", so the export route's 24-hour guard ignores it as it
+  ignores promotion's) plus `client_run: { id, step: "push" }`. The add's id,
+  the batch and what was pushed, held (with up to 5 example lead ids a reason)
+  or dropped go into the step's `links.push` in the same transaction, so no
+  lead is pushed or held twice; held leads become a needs-attention line. Only
+  for a live open run whose push step is running and a client on Promotion and
+  "Push into campaigns"; a demo pull's people are never added, so its push is
+  skipped. The step ends once the pull has finished, nobody is waiting to be
+  added and every add is handled. Leads the People table's finders find for the
+  pull's no-email people after the run closes are added but not pushed by it.
+- **The campaign check** (`POST /api/client-runs/auto/campaigns {tag}`,
+  `campaignRoom()`): the client's live campaigns picked as above, each with
+  Bison's `total_leads` and its room under the cap's limit
+  (`enrich_settings.campaign_cap`); answers ok, `no_campaign` or `full` (a
+  person must act), or `search_error`/`no_size`/`no_bison_keys` (tried again).
+  Both routes are under `api/client-runs/auto`, outside the session middleware
+  like every worker route: a Bearer `AIARK_AUTO_ADD_KEY` checked by
+  `intakeKeyStatus` (constant time, off under 32 characters). The worker asks
+  them at the `AIARK_AUTO_ADD_URL` origin; without that pair nothing is bought
+  (the campaign check can't be made) and nothing is pushed.
+- **Engines changed for runs a client run starts only** (a manager's pulls and
+  runs are exactly as before): `startRun` keeps `filters.client_run` (one at a
+  time only); `runs.mjs` stops such a pull under A4's floor (see "Clay tab and AI
+  Ark tab"); people runs may be sized by a budget, limited to the run's
+  companies, one person a company and bought with no click (see "People runs").
+- Tests: `scripts/test-client-runs.mjs` (local, under the lock, 164 checks:
+  step 1's, plus the sums, Run now's refusals, a preview, a live run through
+  its lanes on the demo AI Ark, the engine start and step write committing
+  together, two looks at once, full campaigns, the refusals, the floor, one
+  person a company in the client's order, the push and its routes, the lease
+  and the worker's wiring). `test-people.mjs` and `test-linkedin.mjs` still
+  pass unchanged.
+- Deploy: no migration. Push, then the worker upload from a clean clone of
+  that commit (the capability `client_runs`). Nothing runs while lead runs are
+  off.
 
 ### Push throughput — what actually made it fast (2026-08-28)
 
@@ -2922,7 +3056,10 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   lists); past that an export can pay again for someone, written as "Bought
   before". While an export job is unread, no other run of its mode buys. A person
   whose Export Single answer never arrived stays unregistered, though AI Ark may
-  have charged for them.
+  have charged for them. A pull has no balance floor of its own, except one a client
+  run started (`filters.client_run`, P4): before each slice it reads AI Ark's balance
+  (free) and stops under the new-lead batches' `min_balance` (10,000 as seeded) with
+  the reason, before any paid call (`runs.mjs`, see "Client runs, step 2").
 - **Every match in parts, faster reading, pull rows first (2026-11-25, no migration).**
   An export pull may ask for up to 200,000 people (`SERIES_MAX`, start-run.mjs); one
   at a time stays at 10,000. One run still holds at most 10,000 (`PART_MAX`, one
@@ -3912,6 +4049,18 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
   lost Export Single answers back it off; switched off for the client mid-run, it stops
   before its next paid call; one run per client. A run never touches `leads` and never
   shows on the AI Ark tab (`pullsToAdd()` reads `aiark_runs` only).
+  **A run a client run starts** (P4, `createPeopleRun`'s options, each refused without
+  a client run) may also be: sized by its step's budget (`budgetCredits`:
+  `peopleForBudget()`, the most people whose brake fits, up to 10,000, instead of
+  `max_people_per_run`; refused with code `budget` when the searches alone take it);
+  limited to the client run's own companies (`onlyRunCompanies`); **one person a
+  company** (`onePerCompany`: a company's candidates in the client's order, facility or
+  office manager, then operations, then CEO or owner (`CLIENT_RUN_ROLE_ORDER`), best rank
+  first, at most `tries_per_track` a role, bought one at a time; the company settles at
+  the first person found with a good email, or when none is left); and bought with no
+  Buy click (`buyWithoutClick`, `filters.buy_without_click`). The client run's decision
+  makers use all four; its LinkedIn people search the budget and the click. Refusals
+  carry a `code` for the run engine (the route reads only the message).
 - ⚠ **The AI Ark tab and people the pipeline bought** (D43, `runs.mjs`): the tab's
   exclusion lists leave out people only a people run bought, a tab single run copies
   such a person free with the registry's email, and an export run pays for them.

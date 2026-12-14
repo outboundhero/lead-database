@@ -27,7 +27,11 @@ export const config = {
      *   found for an upload's no-email rows: Bearer AIARK_AUTO_ADD_KEY only)
      * - api/sharing/push/auto (the enrichment worker's push of a client's
      *   queued shares into its campaigns: Bearer SHARE_PUSH_KEY only)
+     * - api/client-runs/auto (the enrichment worker's Lead runs step: the
+     *   campaign room check and the push of a run's AI Ark leads, at
+     *   api/client-runs/auto/campaigns and api/client-runs/auto/push:
+     *   Bearer AIARK_AUTO_ADD_KEY only)
      */
-    "/((?!_next/static|_next/image|favicon.ico|api/uploads/process|api/enrich_email|api/leads/first5|api/leads/search|api/leads/update|api/costing|api/enrich/intake|api/aiark/webhook|api/aiark/add/auto|api/companies/promote/auto|api/uploads/found/auto|api/sharing/push/auto|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|api/uploads/process|api/enrich_email|api/leads/first5|api/leads/search|api/leads/update|api/costing|api/enrich/intake|api/aiark/webhook|api/aiark/add/auto|api/companies/promote/auto|api/uploads/found/auto|api/sharing/push/auto|api/client-runs/auto|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
 };

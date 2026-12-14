@@ -83,41 +83,58 @@ const keywordsOf = (run) => [...new Set((run.filters?.linkedin?.keywords?.union 
  * runs are off for the client (people runs and the LinkedIn searches both on,
  * the client on both lists), with a run of any source going, when the
  * settings changed since the page loaded them (`version`), or with a plan
- * blocker. No people tracks are needed (they only order the pick).
+ * blocker. No people tracks are needed (they only order the pick). Each
+ * refusal carries a code (PeopleRunRefused.code) for a client run's worker
+ * step. A run a client run starts may take `budgetCredits`: its most people is
+ * then what keeps its brake inside those credits (kit.peopleForBudget, up to
+ * 10,000), not people_pipeline.max_people_per_run, and it is refused with code
+ * "budget" when the searches alone take them; and `buyWithoutClick`
+ * (filters.buy_without_click): it never waits for a Buy click.
  *
  * @param {{ query: Function }} db
  * @param {{ tag: string, mode: "live" | "demo", source: string, maxPeople?: number | null, createdBy?: string | null,
- *           settings: object, version?: string | null, ensureTables: Function, clientRun?: { id: string, step: string } | null }} opts
+ *           settings: object, version?: string | null, ensureTables: Function, clientRun?: { id: string, step: string } | null,
+ *           budgetCredits?: number | null, buyWithoutClick?: boolean }} opts
  *   clientRun: the client run that starts it (filters.client_run), or none
  * @param {object} kit  people-runs.mjs's helpers
  */
 export async function createLinkedinPeopleRun(db, {
-  tag, mode, source, maxPeople = null, createdBy = null, settings, version = null, ensureTables, clientRun = null,
+  tag, mode, source, maxPeople = null, createdBy = null, settings, version = null, ensureTables, clientRun = null, budgetCredits = null, buyWithoutClick = false,
 }, kit) {
   const link = clientRunLink(clientRun);
+  if ((budgetCredits != null || buyWithoutClick) && !link) throw new Error("A budget and buying with no click are for runs a client run starts only");
   const s = settings;
   const pp = s.people_pipeline;
   const refuse = (msg, extra) => {
     throw Object.assign(new kit.PeopleRunRefused(msg), extra ?? {});
   };
-  if (!pp.enabled) refuse("People runs are off, so nothing was started.");
-  if (!s.flagOn("people_pipeline", tag)) refuse(`${tag} is not on the people runs' client list, so nothing was started.`);
-  if (!s.linkedin_sources?.enabled) refuse("LinkedIn searches are off, so nothing was started.");
-  if (!s.flagOn("linkedin_people", tag)) refuse(`${tag} is not on the LinkedIn searches' client list, so nothing was started.`);
+  if (!pp.enabled) refuse("People runs are off, so nothing was started.", { code: "people_off" });
+  if (!s.flagOn("people_pipeline", tag)) refuse(`${tag} is not on the people runs' client list, so nothing was started.`, { code: "not_listed" });
+  if (!s.linkedin_sources?.enabled) refuse("LinkedIn searches are off, so nothing was started.", { code: "linkedin_off" });
+  if (!s.flagOn("linkedin_people", tag)) refuse(`${tag} is not on the LinkedIn searches' client list, so nothing was started.`, { code: "linkedin_not_listed" });
   await db.query(`SELECT pg_advisory_xact_lock(hashtext('aiark-people-run:' || $1))`, [tag]);
   const going = await kit.activePeopleRun(db, tag);
-  if (going) refuse(`${tag} already has a people run going (${going.status}). Cancel it or let it finish first.`);
+  if (going) refuse(`${tag} already has a people run going (${going.status}). Cancel it or let it finish first.`, { code: "run_active" });
   const effective = await linkedinSettingsFor(db, { tag, kind: "people" });
   if (version != null && version !== effective.version) {
-    refuse(`${tag}'s LinkedIn people settings, its rules or its saved AI Ark filters changed since this page loaded them. Reload to see them; nothing was started.`, { changed: true });
+    refuse(`${tag}'s LinkedIn people settings, its rules or its saved AI Ark filters changed since this page loaded them. Reload to see them; nothing was started.`, { changed: true, code: "changed" });
   }
   const { geo } = await geoFor(db);
   // By role, within the pages the unsplit search would read (linkedinPeopleRequests).
   const built = linkedinPeopleRequests({ effective, geo, tracks: s.people_tracks ?? null, pagesPerSearch: pp.pages_per_search });
-  if (built.blockers.length) refuse(built.blockers.join(" "));
-  if (!built.requests.length) refuse(`${tag}'s LinkedIn people search has nothing to ask AI Ark, so nothing was started.`);
+  if (built.blockers.length) refuse(built.blockers.join(" "), { code: "blocked" });
+  if (!built.requests.length) refuse(`${tag}'s LinkedIn people search has nothing to ask AI Ark, so nothing was started.`, { code: "blocked" });
   const tables = await ensureTables(db, tag, { settings: s });
-  const size = Math.max(1, Math.min(pp.max_people_per_run, Number.isInteger(maxPeople) && maxPeople > 0 ? maxPeople : pp.max_people_per_run));
+  // A client run's step buys what its budget pays for (its brake inside the credits), not the settings' most a run.
+  const size = budgetCredits != null
+    ? kit.peopleForBudget(budgetCredits, built.requests.length, built.pagesPerSearch ?? pp.pages_per_search)
+    : Math.max(1, Math.min(pp.max_people_per_run, Number.isInteger(maxPeople) && maxPeople > 0 ? maxPeople : pp.max_people_per_run));
+  if (size < 1) {
+    refuse(
+      `The step's budget (${fmt(Math.floor(Number(budgetCredits)))} credits) doesn't cover ${tag}'s ${fmt(built.requests.length)} LinkedIn ${built.requests.length === 1 ? "search" : "searches"}, so nothing was started.`,
+      { code: "budget" }
+    );
+  }
 
   const id = randomUUID();
   const demo = mode === "demo";
@@ -148,6 +165,8 @@ export async function createLinkedinPeopleRun(db, {
     variant: tables.variant ?? "default",
     company_source_id: companies.id,
     ...(link ? { [CLIENT_RUN_FILTER_KEY]: link } : {}),
+    ...(budgetCredits != null ? { budget_credits: Math.floor(Number(budgetCredits)) } : {}),
+    ...(buyWithoutClick ? { buy_without_click: true } : {}),
   };
   const { rows: [run] } = await db.query(
     `INSERT INTO aiark_people_runs (id, client_tag, mode, source, companies_table_id, people_table_id, source_id, registry_source_id,

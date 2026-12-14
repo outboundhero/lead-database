@@ -80,6 +80,8 @@ import { PERSON_SEARCH_KEYS, RUN_COLUMNS, RUN_INPUT_KEYS } from "./columns.mjs";
 import { keywordsOfRun, sizeBandsOfRun } from "./filters.mjs";
 import { CLIENT_ACTIONS, companyKeywordHit } from "../enrich/client-checks.mjs";
 import { isTopupRunFilters } from "../overlap-topup.mjs";
+import { clientRunIdOf } from "../client-runs/link.mjs";
+import { NEW_LEAD_SETTING_KEY, newLeadBatchesFrom } from "../new-leads/settings.mjs";
 
 export const LEASE_MIN = 10;
 const MAX_ATTEMPTS = 6;
@@ -1712,6 +1714,17 @@ export async function advanceOneRun({ pool, env = process.env, log = () => {}, c
       if (Number(run.credits_used) >= spendCeiling(run)) {
         await finish(ctx, { status: "stopped", stopReason: brakeReason(run, Number(run.credits_used)) });
         return run.id;
+      }
+      // A pull a client run started (filters.client_run, P4) stops under the new-lead batches' lowest AI Ark
+      // balance (min_balance, 10,000 as seeded), read free before each slice. A pull started by hand has no floor.
+      if (clientRunIdOf(run)) {
+        const { rows: [nl] } = await pool.query(`SELECT value FROM enrich_settings WHERE key = $1`, [NEW_LEAD_SETTING_KEY]);
+        const floor = newLeadBatchesFrom(nl?.value ?? null).min_balance;
+        const balance = floor > 0 ? await ctx.client.credits().catch(() => null) : null;
+        if (balance != null && Number(balance) < floor) {
+          await finish(ctx, { status: "stopped", stopReason: `AI Ark's balance (${fmt(balance)} credits) is under the lead runs' minimum of ${fmt(floor)}, so nothing more was bought.` });
+          return run.id;
+        }
       }
     }
 

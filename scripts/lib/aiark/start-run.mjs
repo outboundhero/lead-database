@@ -40,6 +40,12 @@
 //     top-up pulls started today (UTC), and its brake fits inside the weekly
 //     budget, in all and for the client (scripts/lib/topup/budget.mjs).
 //
+// A pull a client run starts (P4, scripts/lib/client-runs/advance.mjs) passes
+// clientRun = { id, step }: the run keeps it in filters.client_run
+// (scripts/lib/client-runs/link.mjs), as a top-up pull keeps filters.topup.
+// The run's people are written as any pull's (runs.mjs stamps nothing); a
+// pull with no client run is made exactly as before.
+//
 // Plain JavaScript: the Next.js routes and the worker share it. Every query
 // runs on the caller's client, inside the caller's transaction.
 
@@ -53,6 +59,7 @@ import { ACTIVE_RUN_SQL, brakeFor, createRun, PART_MAX, partMax } from "./runs.m
 import { flagOn, normTag, settingsFrom } from "../enrich/settings.mjs";
 import { TOPUP_FILTER_KEY } from "../overlap-topup.mjs";
 import { budgetAllows, pullsStartedToday, topupBudget, TOPUP_BUDGET_LOCK } from "../topup/budget.mjs";
+import { CLIENT_RUN_FILTER_KEY, clientRunLink } from "../client-runs/link.mjs";
 
 /** The enrichment worker writes a heartbeat about every 10 s; 45 s of silence means it is down (src/lib/enrich/queries.ts). */
 export const WORKER_ONLINE_WITHIN_S = 45;
@@ -377,18 +384,21 @@ export function topupPullRefusal(settings, tag, clientType) {
  * @param {{ tag: string, mode: "live" | "demo", strategy: "single" | "export", size: number, matchCount?: number | null,
  *           versions?: { people: string | null, rules: string | null, lists?: string } | null, places?: unknown, topupPullId?: string | null,
  *           createdBy?: string | null, geo: any, workerOnline?: (db: any) => Promise<boolean>,
- *           workerChecksSize?: (db: any) => Promise<boolean> }} opts
+ *           workerChecksSize?: (db: any) => Promise<boolean>, clientRun?: { id: string, step: string } | null }} opts
  *   size: people asked for, at most 10,000 one at a time and SERIES_MAX by export job;
  *   versions: null skips the version check (the worker reads the current rows); versions.lists, when given, is the
  *   listsVersion the page loaded (peopleFor), so a pull starts only on the lists it showed; geo: loadGeo()'s value, or a
- *   function giving it.
+ *   function giving it; clientRun: the client run that starts the pull (filters.client_run), a one-at-a-time pull only;
+ *   a bad link throws.
  * @returns {Promise<{ run: any, pull: any | null } | { status: number, error: string, code: string, changed?: boolean }>}
  */
 export async function startRun(db, opts) {
   const {
     tag, mode, strategy, size, matchCount = null, versions = null, places = null, topupPullId = null, createdBy = null,
-    geo, workerOnline = enrichWorkerOnline, workerChecksSize = enrichWorkerChecksSize,
+    geo, workerOnline = enrichWorkerOnline, workerChecksSize = enrichWorkerChecksSize, clientRun = null,
   } = opts;
+  const link = clientRunLink(clientRun);
+  if (link && (strategy !== "single" || topupPullId)) throw new Error("A client run starts one-at-a-time pulls only, never a top-up pull");
   // One run holds at most PART_MAX people. A one-at-a-time pull is one run; an export pull of more is a series of parts.
   if (!Number.isInteger(size) || size < 1) return { status: 400, error: "A pull's size must be a whole number of at least 1.", code: "size" };
   if (strategy !== "export" && size > PART_MAX) {
@@ -527,6 +537,7 @@ export async function startRun(db, opts) {
       ...(p.keywords ? { keywords: p.keywords } : {}),
       ...(labels ? { places: labels } : {}),
       ...(pull ? { [TOPUP_FILTER_KEY]: { pass: pull.pass_id ?? null, pull: pull.id, places: labels ?? [] } } : {}),
+      ...(link ? { [CLIENT_RUN_FILTER_KEY]: link } : {}),
     },
     requests: p.requests,
     matchCount,
