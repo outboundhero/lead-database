@@ -63,7 +63,9 @@ async function clientOffice({ inputs, table, row, db }) {
   // A Google Maps row (maps-place.mjs: its place id is set, or its cid when Google sent no place id) has one office, the place itself.
   const mapsRow = Boolean(text(inputs.place_id) || text(inputs.cid));
   // A Clay row (scripts/lib/clay/map.mjs: its Clay id is set) has one office, the head office Clay gave; Clay was asked for it.
-  const clayRow = !mapsRow && Boolean(text(inputs.clay_id));
+  // A company row a Find People from LinkedIn (Clay) pull built from a person's job (its Clay pull is set, no Clay id)
+  // has the places Clay gave for the person, any of them counting: worded as Clay's too.
+  const clayRow = !mapsRow && Boolean(text(inputs.clay_id) || text(inputs.clay_run));
   const offices = parseOffices(inputs.offices);
   if (!offices.length) {
     const why = mapsRow
@@ -125,7 +127,11 @@ async function clientOffice({ inputs, table, row, db }) {
         note: `The place is in the client's area: ${why}.`,
       };
     }
-    const which = chosen.office.hq ? (hqOnly ? `The head office (${hqWhy})` : "The head office") : "A branch (the head office is not inside)";
+    // A company a Clay people pull built from a person's job knows only the places Clay gave for its people: no head office.
+    const personBuilt = clayRow && !text(inputs.clay_id);
+    const which = chosen.office.hq
+      ? (hqOnly ? `The head office (${hqWhy})` : "The head office")
+      : personBuilt ? "A place Clay gave for one of its people (Clay gives no head office with a person)" : "A branch (the head office is not inside)";
     const insideWhy = clayRow ? clayNote(chosen.verdict.note) : chosen.verdict.note;
     return {
       status: "done",

@@ -596,8 +596,8 @@ export function SettingsSheet({
                     label="Clay searches (Find Companies and Find People from LinkedIn)"
                     hint={
                       cs.enabled
-                        ? "On, for the clients listed below (they need company pulls on too): Find Companies from LinkedIn (Clay) starts from a client's Companies table on the Clay tab once the Clay key is set on the worker. Find People from LinkedIn (Clay) comes in a later step. Every result Clay returns counts against the Clay workspace's search results, which everything in that workspace shares."
-                        : "Off: no Clay search starts. Find Companies from LinkedIn (Clay) starts from a client's Companies table on the Clay tab when this is on for the client; Find People from LinkedIn (Clay) comes in a later step."
+                        ? "On, for the clients listed below (they need company pulls on too, and people runs for Find People): Find Companies from LinkedIn (Clay) starts from a client's Companies table on the Clay tab, and Find People from LinkedIn (Clay) from its People table, once the Clay key is set on the worker. Every result Clay returns counts against the Clay workspace's search results, which everything in that workspace shares."
+                        : "Off: no Clay search starts. Find Companies from LinkedIn (Clay) starts from a client's Companies table on the Clay tab, and Find People from LinkedIn (Clay) from its People table, when this is on for the client."
                     }
                     checked={cs.enabled}
                     onChange={(v) => setClaySearch("enabled", v)}
@@ -663,7 +663,7 @@ export function SettingsSheet({
                   </div>
                   <Switch
                     label="Fetch each person's company from Clay"
-                    hint="Off: a person's company row is built from their job, free. On: the company is fetched from Clay, 1 search result each."
+                    hint="Not built yet: a person's company row is built from their job, free, whatever this says. Once built, on: the company is fetched from Clay, 1 search result each."
                     checked={cs.people_company_lookup}
                     onChange={(v) => setClaySearch("people_company_lookup", v)}
                   />

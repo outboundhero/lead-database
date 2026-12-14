@@ -3391,10 +3391,12 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   email (see "People with no email go to the email finders" below). No AI Ark pull starts
   on the Clay tab (2026-12-12): every AI Ark pull starts on the AI Ark tab and its rows land
   here; old `?pull=` links redirect there (see "Pulls on the AI Ark tab" under "LinkedIn
-  sources"). Its "AI Ark runs" tab still lists each people pull's own table. The one pull
-  that starts here is Clay's own search (migration 158): **Find Companies from LinkedIn
+  sources"). Its "AI Ark runs" tab still lists each people pull's own table. The two pulls
+  that start here are Clay's own search (migration 158): **Find Companies from LinkedIn
   (Clay)**, from the "Find companies (Clay)" button on a client's Companies (pipeline)
-  table, its "no tables yet" view, or `?client=TAG&clay=companies` (see "Clay search").
+  table, and **Find People from LinkedIn (Clay)**, from the "Find people (Clay)" button
+  on its People (pipeline) table; both also from its "no tables yet" view or
+  `?client=TAG&clay=companies|people` (see "Clay search").
 - **AI Ark tab** (`/leads/ai-ark`): once a client is picked, three sections
   (`?section=`, `src/lib/aiark/sections.ts`, since 2026-12-12): **Pull people** (this
   bullet, the default), **Pull companies** and **Find people** (see "Pulls on the AI Ark
@@ -4205,8 +4207,9 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
   of an upload's no-email rows, and since 2026-11-21 its copy of AI Ark pulls' people
   with no email; input cells only): P#4 to P#62. Its key says who wrote
   it: `aiark:<person id>` (a people run, or a pull's person: `found_by` "aiark", `stage`
-  "no_email"), `w:<company row id>:<writer column>` or
-  `upload:<batch id>:<seq>` (`found_by` "upload", see "Upload no-email rows (migration 130)").
+  "no_email"), `w:<company row id>:<writer column>`,
+  `upload:<batch id>:<seq>` (`found_by` "upload", see "Upload no-email rows (migration 130)")
+  or `clay:<clay_profile_id>` (`found_by` "clay", see "Find People from LinkedIn (Clay)").
 - **Switches** (`flagOn()`; a switched-off column is skipped "Switched off: <switch>"
   and read as empty): `company_pipeline` (pulls and counts refuse a client not on
   `company_pipeline.tags`), `people_pipeline` (`people_at_company`, C#41 to C#58, people
@@ -5272,7 +5275,7 @@ one order (`filtersFor` in `scripts/lib/aiark/standard-filters.mjs`, written onc
   (LinkedIn's new order: a save first, the Clay lists second, the standard lists third;
   keywords and the competitors list with each).
 
-### Clay search: Find Companies and Find People from LinkedIn (Clay) (migration 158; phases 1 and 2 companies, 2026-12-14)
+### Clay search: Find Companies and Find People from LinkedIn (Clay) (migration 158; phases 1 and 2, 2026-12-14)
 
 2026-12-14, the user: "lets build the linkedin pull from clay instead of ai ark build
 now". The LinkedIn pull moves from AI Ark ("LinkedIn (AI Ark data)", above) to Clay's
@@ -5280,12 +5283,14 @@ own search, run from the Clay tab as two pulls: **Find Companies from LinkedIn (
 and **Find People from LinkedIn (Clay)**. Five phases: (1) the Clay client and the
 settings, this section; (2) the two pulls on the Clay tab; (3) LinkedIn (AI Ark data)
 off the screens (migration 159); (4) the lead runs' two LinkedIn steps on Clay; (5) the
-docs and the tests. **Phase 1 searches nothing and spends nothing.** **Phase 2's first
-half, Find Companies from LinkedIn (Clay), is built** (below, "Find Companies from
-LinkedIn (Clay)"): the query builder, the engine and the worker's Clay loop, the
-Companies rows, the Clay tab's panel and its routes; Find People from LinkedIn (Clay) is
-next. Everything ships off: no client is on the Clay searches switch. AI Ark's own pulls
-stay on the AI Ark tab.
+docs and the tests. **Phase 1 searches nothing and spends nothing.** **Phase 2 is
+built**: Find Companies from LinkedIn (Clay) (below, "Find Companies from LinkedIn
+(Clay)": the query builder, the engine and the worker's Clay loop, the Companies rows,
+the Clay tab's panel and its routes) and Find People from LinkedIn (Clay) (below, "Find
+People from LinkedIn (Clay)": the people queries by role, the held People rows with
+P#1 from Clay's record, a company row for each person, the dedupe and the room a
+company, the people panel). Everything ships off: no client is on the Clay searches
+switch. AI Ark's own pulls stay on the AI Ark tab.
 
 - **Clay's API** (developers.clay.com and its OpenAPI spec, read 2026-12-14; not yet
   called with a live key: the pilot confirms each shape). Base
@@ -5390,13 +5395,14 @@ stay on the AI Ark tab.
   to 100); `reserve_pct` 15 (0 to 90); `run_sizes` people 200, companies 500 (1 to
   50,000: small on purpose until the pilot); `query_chars` 8,000 (1,000 to 100,000:
   raised only after the pilot runs the largest client's query); `exclude_max` 200 (0 to
-  1,000); `people_company_lookup` false (a person's company row is built from their job,
-  free; on: fetched from Clay at 1 result each). Switches: `clay_search` (on and
+  1,000); `people_company_lookup` false (**not built yet**: a person's company row is
+  always built from their job, free, whatever it says; once built, on: fetched from Clay
+  at 1 result each; the settings sheet says so). Switches: `clay_search` (on and
   listed), `clay_companies` (with company pulls), `clay_people` (with people runs and
-  company pulls). The queries come from each client's Clay lists
-  (`client_linkedin_settings.clay_filters` with its places and keywords, through the one
-  list order), not the AI Ark tab's saved filters, unless a save exists (the order
-  above).
+  company pulls). The queries come from each client's Clay lists for the kind
+  (`client_linkedin_settings.clay_filters`, with its places and keywords from the one
+  resolver), else the standard lists: never the AI Ark tab's saved filters (those are
+  AI Ark's).
 - **Migration 158** (placeholder number; apply after 156, which it widens): `clay_runs`
   (one row per pull, either kind, live or demo: status, size 1 to 50,000, its tables and
   deliveries, the workspace, `queries` (one per role or place group, with its search id
@@ -5430,13 +5436,12 @@ stay on the AI Ark tab.
   that start an engine (the paid steps and the two Clay steps) where a step's start, the
   run's end and the engine read use it, and adds `src/lib/client-runs/types.ts`'s engine
   union.
-- **Left to the next phases** (the plan's check): Find People from LinkedIn (Clay): its
-  rows filling P#1 (the People table's source object) from the matched current job, so the
-  paid Current Employer step is skipped, the per-company room grouped by company domain,
-  else company name (issue 2), and `person_clay_id` and `clay_run` in `PEOPLE_INPUTS`
-  (issue 4); a Clay source label on promoted leads (promotion still labels every lead
-  "Companies (AI Ark)"); the lanes above (issue 5, step 4). Issues 1 and 3, and issue 4's
-  company half, are built (below).
+- **Left to the next phases** (the plan's check): a Clay source label on promoted leads
+  (promotion still labels every lead "Companies (AI Ark)": what a Clay lead's source
+  should say is a question for the client); the lanes above (issue 5, step 4); fetching a
+  person's company from Clay (`people_company_lookup`, not built). Issues 1 to 4 are built
+  (below: issue 2's P#1 and the room a company, and issue 4's People half, with Find
+  People from LinkedIn (Clay)).
 
 #### Find Companies from LinkedIn (Clay) (phase 2, 2026-12-14; no migration)
 
@@ -5572,7 +5577,7 @@ needs company pulls and the Clay searches switched on, and the client on both li
   /api/clay/search/runs/cancel {id}` (manager; audit `clay_search_cancel`), `POST
   /api/clay/search/pause/clear {mode}` (admin; ends the workspace's pause, Clay's words
   kept, the waiting pulls looked at again now; audit `clay_search_pause_clear`). Kind
-  `people` answers "not built yet".
+  `people` is Find People from LinkedIn (Clay), below.
 - **Deploy order, phase 2 companies** (each with a go): the push (the web: the panel and
   the routes; they refuse until the worker says `clay_search`); the enrich-worker
   uploaded from a clean clone, when no Clay pull is mid-page (none can be before this);
@@ -5612,6 +5617,124 @@ needs company pulls and the Clay searches switched on, and the client on both li
   each widened check rebuilt from the live list in rolled-back transactions, a check of
   another shape refused), the route's save with its audit line, the worker's free reads,
   and the key in no error, result, stats object or console line.
+
+#### Find People from LinkedIn (Clay) (phase 2, 2026-12-14; no migration)
+
+A manager pulls a client's people from Clay's search into its People (pipeline) table on
+the Clay tab ("Find people (Clay)" on the People table's bar, the "no tables yet" view,
+or `?client=TAG&clay=people`). Clay returns no emails: each new person gets a company
+row and the database check, and the email finders look for the rest. Ships off: it
+needs people runs, company pulls and the Clay searches switched on, and the client on
+all three lists (`claySwitchRefusal`: `people_off`, `people_not_listed`, then the
+companies checks).
+
+- **The lists** (the default, for the user to change): the client's own Clay lists for
+  people (`client_linkedin_settings.clay_filters` of kind people: titles, the title
+  match, titles left out, seniority, sizes, industries, people a company), else the
+  standard lists (`CLEANING_DEFAULTS`: 287 titles matched as whole words); never the AI
+  Ark tab's saved filters. Places and excluded keywords from the one resolver, as for
+  companies.
+- **The queries** (`scripts/lib/clay/query.mjs peopleQueryPlan`): one per role, the
+  titles split by the people tracks as the LinkedIn search on AI Ark splits them
+  (`titlesByRole`: facility and office, then operations, then owner or CEO, then the
+  other titles; one query with every title when the tracks are missing), read in that
+  order until the pull has its size. Each: `select from people where` the person's own
+  place (`location_country`, `location_state`, `location_city`; the places left out
+  under `not`), then one `experiences.any(is_current = true and ...)` holding every
+  condition about the current job (so Clay returns the job it matched): the role's
+  titles (SMART `is_similar_to`, WORD `contains` with Clay's " (General)" dropped and
+  "A (B)" sent as A and B, STRICT `in`), `not (job_title contains (...))` for the titles
+  left out, `seniority in (...)` (AI Ark's codes as Clay's levels, `claySeniority`; a
+  level Clay lacks is not sent), the employer's size, industries in and out and types
+  (`company.` prefix, empty kept with `is_null`), Clay's keywords to find on the
+  employer's description (an inference), and the excluded keywords on
+  `company.description` and `company_name`; then the standard keywords on the person's
+  `headline` and `about` (as AI Ark's HEADLINE and SUMMARY); then
+  `clay.exclude_people_identifiers((...))` with the client's newest held LinkedIn
+  addresses (`heldPeople`: "https://www." and the key; which identifiers Clay takes is
+  undocumented, the pilot checks); and last `limit N by clay_company_id` (people a
+  company: the client's Clay lists', else `clay_search.people_per_company`, 13).
+- **The longest query** (issue 1, as for companies): the held addresses give way first,
+  then the excluded keywords (as many as fit; every one is checked after the pull), never
+  the filters. A role too long with every place is split: its titles into smaller lists
+  and its places into groups, the room beyond the fixed filters shared between them (60%
+  of the longest query, then 80%, then all of it, only while the queries are more than
+  one pull holds, 100). Blocked only when one title with one place doesn't fit, when the
+  queries are still too many, with no places, or with no titles and no seniority.
+- **A Start** (`startClayPull`, kind people): the companies checks plus people runs; then
+  `createClayRun` makes the three tables (the People table gets `person_clay_id` and
+  `clay_run` before the first row), two deliveries (`enrich_sources` kind `clay`: "Find
+  People from LinkedIn (Clay)" on the People table, "Find People from LinkedIn (Clay):
+  their company" on the Companies table) and the run (`table_id` the People table,
+  `companies_table_id`, `company_source_id`, `filters.people_per_company`,
+  `filters.tracks`, each query with its role). The version a Start sends back also names
+  people a company and a hash of the queries' text (so the tracks count).
+- **The page** (`runs.mjs sortPeople` and its one-statement write): each person, the
+  first that applies: `skipped` (no Clay id, twice on the page, or no job with a company
+  name or domain: `progress.skipped_why`); `seen_before` (an earlier Clay pull of the
+  client got them; from this pull, `already_held`; one that was past the room then is
+  weighed again); `already_held` (in the client's People table from any source by
+  LinkedIn address, the source object's, the worked-out one or an upload's, or by name at
+  the same company: its domain, else its name; or twice on the page under another id);
+  `over_room` (people a company, less the People rows the client's table holds at that
+  company with a usable email or still to be worked, this pull's own held rows among
+  them, so the room holds across the role queries, and those written earlier on the
+  page); else `written`. Every one counts against the allowance, as Clay counted it.
+  Written people become **held** People rows keyed `clay:<clay_profile_id>` (the people
+  release, `releaseHeldPeopleRows`, queues them while the client is on people runs, at
+  most 2,000 open a table) with their input cells (`map.mjs clayPersonInputs`):
+  - **P#1** (`find_people_from_linkedin_company_url`, check issue 2), built by
+    `personSourceObject` the way `sourceObject()` builds it from an AI Ark person: `name`,
+    `last_name`, `latest_experience_title` and `latest_experience_company` (the current
+    matched job's), `url` (the LinkedIn address), `location_name`, `domain` (the job's
+    company domain). Filled, **the paid Current Employer web search (P#27) never runs**
+    (its condition asks for no `latest_experience_company`), and full name, title,
+    LinkedIn URL and company come from it;
+  - `found_by` clay, `stage` found (so the Outcome reads "No email yet", never "AI Ark
+    found none"), track and rank (`trackOf`, the pull's tracks), the person's own place
+    as `written_city` and `written_state` and `person_city`, `person_state`,
+    `person_country` (the last part of `location.name`, an inference), `company_website`
+    (`https://<the job's domain>`), `person_clay_id`, `clay_run`, the source, and
+    `company_row`: the client's Companies row with that domain from any source, else the
+    company row the page builds from the job (free, `personCompanyInputs`: key
+    `clay-co:<domain>`, or `clay-co:name:<name>` with no domain; queued; company,
+    domain, website, the job's place and the person's own as offices, any of them
+    counting, no `hq_only`; `clay_run`, so its office notes are Clay's and its rule check
+    reads the pull's keywords). Rows a lead run's pull writes carry its id, both kinds.
+- **The pipeline on a Clay person** (the People template, check issue 4; a template
+  change, no migration): `person_clay_id` and `clay_run` are People inputs;
+  `rule_match` passes `clay_run`, so the pull's whole keyword union is checked on the
+  person's company; **the database check (P#4) reads the row's own company domain**
+  (from `company_website`) while its company row has none yet, as an upload's row does,
+  so a person already in the lead database (by likely address or by name and company)
+  is "Already in the database" before any finder runs; and **the spend gate an upload's
+  rows have covers a Clay row** (`UPLOAD_SPEND_GATE`, `UNSCREENED_FOUND_BY`): the
+  finders, Reoon and Enrichley run only for a person inside the client's area and clear
+  of its rules, since nobody checked either before the row was written (an AI Ark
+  person is screened before being bought), and such a person can't become "Approved
+  email" anyway. Current Employer and the personalisation steps are not kept from a
+  Clay row (their answers reach its lead). The rest goes through the finders as usual.
+- **The panel** (the same sheet, kind people): the person's places ("Living in"), the
+  titles by role with their match, the titles left out, seniority, people a company, the
+  employer's industries, size and types, the keywords, the held LinkedIn addresses left
+  out, each query's text with its role; the size (`run_sizes.people`, 200, first); the
+  pulls with "past the people a company" counted; "People table" link. The routes are the
+  same (`kind=people`).
+- **Deploy order** (with phase 2 companies, each with a go): the push (the panel, the
+  routes, the template change: every client's People and Companies tables take the new
+  inputs at their next compile); the enrich-worker upload when no Clay pull is mid-page.
+  The pilot's go for Find People names the spend that follows: the email finder and
+  Enrichley calls for its new people (about 2.9 paid calls a person, roughly 8 per new
+  approved email, a loose estimate) and the company steps for the company rows it builds.
+- **Tests:** `scripts/test-clay.mjs` Q5 to Q7 (the people queries, P#1 and the inputs,
+  the template's Clay parts) and P (on the stand-in: the refusals, the Start, slices with
+  every outcome, the company rows, the release, a second pull's exclusions and an expired
+  search, the room freeing, the stamp, the routes); `test-pipeline-v2.mjs` L (a Clay
+  person worked: P#1 read, Current Employer not run with it filled and run without, the
+  database check at the row's own domain stopping a held person with no finder call, the
+  finders for a new one, the gate for one outside the area and one the pull's keyword
+  excludes, the company row built from the job); `test-upload-enrich`/`test-upload-people`
+  pin the widened gate; `test-tab-split.mjs` A (the Clay tab's two Clay pulls).
 
 ### Inbound URLs (migration 129)
 
@@ -6053,11 +6176,14 @@ the owner's OK. Everything ships off.
   <clause>`, so the clause can't bind to the last term of an original whose top level
   has `||`. Reoon, Enrichley and the six finder steps (`UPLOAD_AREA_GATED`) run on an
   upload row only for a person inside the client's area and clear of its rules; P#27,
-  P#58, P#60 and P#61 (`UPLOAD_NEVER`) never run on one. On every other row the
-  clause is true without reading the area or the rules: an AI Ark row works as before
-  (test-upload-enrich W3). An upload row's `in_database` looks for likely addresses at
-  its own website's domain. P#51 never runs on an upload row: its original run
-  condition needs the company row lookup.
+  P#58, P#60 and P#61 (`UPLOAD_NEVER`) never run on one. Since 158 the area gate
+  (`UPLOAD_SPEND_GATE`, over `UNSCREENED_FOUND_BY`) covers a Find People from LinkedIn
+  (Clay) row too, which is written unscreened as an upload's is; `UPLOAD_NEVER` stays
+  uploads' only. On every other row the clause is true without reading the area or the
+  rules: an AI Ark row works as before (test-upload-enrich W3). An upload row's
+  `in_database` looks for likely addresses at its own website's domain (a Clay row's
+  too, while its company row has no domain yet). P#51 never runs on an upload row: its
+  original run condition needs the company row lookup.
 - **On an upload row:** a person outside the area, excluded by the rules, or with no
   state the check can place ends with no paid call (a row of placeholders only has no
   place, so it ends "Outside the client's area"). A person nobody finds ends "No email

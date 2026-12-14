@@ -11,11 +11,12 @@ import { CLAY_LABELS } from "../../../../../../scripts/lib/clay/labels.mjs";
 //      Clay pulls of the kind and the workspace's search results left. The
 //      panel polls this.
 // POST /api/clay/search/runs {tag, kind, mode, size, version}: queues a Clay
-//      pull (migration 158): "Find Companies from LinkedIn (Clay)" now. The
+//      pull (migration 158): "Find Companies from LinkedIn (Clay)" (kind
+//      companies) or "Find People from LinkedIn (Clay)" (kind people). The
 //      checks and the start are startClayPull (scripts/lib/clay/start.mjs),
 //      which a lead run's Clay step will call too: the switches (company pulls
-//      and the Clay searches on, the client on both lists), one open pull per
-//      client and kind, the worker (online, the Clay searches, CLAY_API_KEY
+//      and the Clay searches on, the client on both lists; people runs too for
+//      people), one open pull per client and kind, the worker (online, the Clay searches, CLAY_API_KEY
 //      for a live pull, CLAY_DEMO=1 for a demo one), the originals, Clay
 //      paused after a 402, the reserve (a pull never takes the workspace under
 //      15% of the period's results: refused with the largest size allowed,
@@ -24,9 +25,12 @@ import { CLAY_LABELS } from "../../../../../../scripts/lib/clay/labels.mjs";
 //      every result Clay returns counts against the workspace's allowance,
 //      the ones skipped as already held too. In one transaction it makes the
 //      client's three pipeline tables (or brings their columns up to date),
-//      the pull's delivery and its clay_runs row; the enrichment worker's Clay
-//      loop does the asking. Manager and up: a live pull spends Clay results.
-//      Audit line clay_search_run.
+//      the pull's delivery (a people pull's second one for the company rows it
+//      builds from its people's jobs) and its clay_runs row; the enrichment
+//      worker's Clay loop does the asking. A people pull's rows wait, held,
+//      until the client is on people runs; each new person then goes through
+//      the database check and the paid email finders. Manager and up: a live
+//      pull spends Clay results. Audit line clay_search_run.
 
 export const dynamic = "force-dynamic";
 

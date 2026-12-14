@@ -295,7 +295,7 @@ async function partM() {
   const p4 = await col("in_database");
   check("... and its People table carries the upload gates: the finders by area and rules, Current Employer never, in_database's own domain",
     p46.run_if.endsWith(`\n) && ${UPLOAD_SPEND_GATE}`) && p27.run_if.endsWith(`\n) && ${NOT_UPLOAD_ROW}`) &&
-      p4.inputs.domain === `{{found_by}} === "upload" ? ({{lookup_company_data}}?.row?.use_domain || {{use_domain}}) : {{lookup_company_data}}?.row?.use_domain`,
+      p4.inputs.domain === `({{found_by}} === "upload" || {{found_by}} === "clay") ? ({{lookup_company_data}}?.row?.use_domain || {{use_domain}}) : {{lookup_company_data}}?.row?.use_domain`,
     JSON.stringify({ p46: p46.run_if.slice(-120), p27: p27.run_if.slice(-60), domain: p4.inputs.domain }));
   let rows = await rowsOf(tables[UA].people, main.id);
   check("two chunks of 4 a round: the first 8 kept-back rows are People rows, held, keyed upload:<batch id>:<seq>, in seq order",

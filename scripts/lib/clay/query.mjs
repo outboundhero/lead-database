@@ -46,10 +46,14 @@
 //
 // Plain JavaScript: the worker, the routes and the tests share it.
 
+import { createHash } from "node:crypto";
 import { clayFiltersOf } from "../aiark/clay-lists.mjs";
 import { CLEANING_DEFAULTS, condensePhrases } from "../aiark/filters.mjs";
 import { NOT_SEARCHED_FIX } from "../aiark/linkedin-settings.mjs";
-import { CLAY_COMPANY_TYPES, clayIndustriesFor, clayIndustry, COMPANY_TYPES_LEFT_OUT, isClayCountry, sizeParts } from "./fields.mjs";
+import { ROLE_ORDER, titlesByRole } from "../aiark/linkedin-requests.mjs";
+import {
+  CLAY_COMPANY_TYPES, clayIndustriesFor, clayIndustry, claySeniority, COMPANY_TYPES_LEFT_OUT, isClayCountry, isClayPersonCountry, sizeParts,
+} from "./fields.mjs";
 
 /** The longest a query may be until the setting says otherwise (enrich_settings.clay_search.query_chars). */
 export const QUERY_CHARS = 8000;
@@ -153,21 +157,24 @@ function sizeConjunct(bands, unknownToo, prefix = "") {
  * The places as units a query holds whole: a whole country, a whole state, or
  * one state's cities (which may be split into smaller lists). Names in Clay's
  * spelling (the country from the geo reference's names, checked against
- * Clay's list; the state's full name); a place Clay can't be asked for goes
- * to `notSent` with why.
+ * Clay's list: an office's countries for companies, a person's own for people;
+ * the state's full name); a place Clay can't be asked for goes to `notSent`
+ * with why.
  *
  * @param {Array<{ country: string, state?: string, city?: string }>} entries
  * @param {{ countryName: Map<string, string>, stateName: Map<string, string> }} geo
+ * @param {{ person?: boolean }} [opts]  person: the countries a person's location_country takes
  */
-export function placeUnits(entries, geo) {
+export function placeUnits(entries, geo, { person = false } = {}) {
   /** @type {Array<{ country: string, state?: string, cities?: string[] }>} */
   const units = [];
   const notSent = [];
   const byKey = new Map();
+  const known = person ? isClayPersonCountry : isClayCountry;
   for (const e of entries ?? []) {
     const cc = clean(e?.country).toUpperCase();
     const country = geo.countryName.get(cc) ?? null;
-    if (!country || !isClayCountry(country)) {
+    if (!country || !known(country)) {
       notSent.push({ field: "places", value: JSON.stringify(e), why: country ? `${country} is not one of Clay's countries` : `${cc || "?"} is not a supported country` });
       continue;
     }
@@ -286,8 +293,12 @@ export function withHeld(text, ids, { limit, max, fn = "clay.exclude_company_ide
   }
   const kept = fill(quoted, text.length, limit, `${fn}(`, ")");
   if (!kept.length) return { text, held: 0 };
+  // A people query ends with its "limit N by clay_company_id": the identifiers go before it.
+  const tail = /\nlimit \d+(?: by clay_company_id)?$/.exec(text);
+  const head = tail ? text.slice(0, tail.index) : text;
+  const end = tail ? tail[0] : "";
   // A query with no where yet takes the identifiers as its where.
-  const joined = text.includes("\nwhere ") ? `${text}${JOIN}${fn}(${listOf(kept)})` : `${text}\nwhere ${fn}(${listOf(kept)})`;
+  const joined = head.includes("\nwhere ") ? `${head}${JOIN}${fn}(${listOf(kept)})${end}` : `${head}\nwhere ${fn}(${listOf(kept)})${end}`;
   return { text: joined, held: kept.length };
 }
 
@@ -505,3 +516,439 @@ export function companyQueryPlan({ effective, geo, held = [], queryChars = QUERY
     heldOffered: Math.min(held.length, max),
   };
 }
+
+// ── Find People from LinkedIn (Clay) ────────────────────────────────────────
+//
+// One query per role (the people tracks' split of the titles, as the LinkedIn
+// search on AI Ark goes out, ../aiark/linkedin-requests.mjs titlesByRole):
+// facility and office first, then operations, then owner or CEO, then the
+// other titles, read one after another until the pull has its size (on 12-07,
+// one query with every title returned 92 founders, CEOs or owners in 100):
+//   select from people
+//   where (location_country = ... and (location_state = ... and location_city in (...)))   the person's own place
+//     and not (<places left out>)
+//     and experiences.any(                                     every condition about the current job, in ONE block,
+//       is_current = true                                       so Clay returns the job it matched
+//       and job_title is_similar_to (...)                       the role's titles: SMART is_similar_to, WORD contains, STRICT in
+//       and not (job_title contains (...))                      titles left out
+//       and seniority in (...)
+//       and (company.company_size in (...) or (...))            sizes
+//       and company.industry in (...)
+//       and (company.industry is_null or company.industry not_in (...))
+//       and (company.company_type is_null or company.company_type not_in ("Government Agency", "Self Employed"))
+//       and company.description contains (...)                 Clay's keywords to find (inference: the employer's)
+//       and (company.description is_null or not (company.description contains (...)))   excluded keywords
+//       and (company_name is_null or not (company_name contains (...)))                 excluded keywords
+//     )
+//     and (headline is_null or not (headline contains (...)))  the standard keywords, on the person's own text,
+//     and (about is_null or not (about contains (...)))        as the LinkedIn search on AI Ark sends them
+//     and clay.exclude_people_identifiers((...))               the LinkedIn addresses the client holds
+//   limit N by clay_company_id                                 people a company, in each query
+// The longest query: as for companies, the held addresses give way first,
+// then the excluded keywords (every one is checked after the pull), never the
+// filters: a role whose filters are too long with every place is split, its
+// titles into smaller lists and its places into groups (a query each), and a
+// pull is blocked only when one title with one place doesn't fit.
+
+/** The function a people query leaves out the client's held LinkedIn addresses with. */
+export const PEOPLE_EXCLUDE_FN = "clay.exclude_people_identifiers";
+/** People a company by default (enrich_settings.clay_search.people_per_company). */
+export const PEOPLE_PER_COMPANY = 13;
+const BLOCK_JOIN = "\n    and ";
+const TITLE_OP = { SMART: "is_similar_to", WORD: "contains", STRICT: "in" };
+/** What each role group is called in plain words. */
+export const ROLE_WORDS = Object.freeze({
+  facility_office: "facility and office", operations: "operations", ceo: "owner or CEO", other: "other titles", all: "every title",
+});
+const caseUniq = (arr) => {
+  const out = [];
+  const seen = new Set();
+  for (const s of arr) {
+    const k = s.toLowerCase();
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(s);
+    }
+  }
+  return out;
+};
+
+/**
+ * Titles as Clay's whole-word match ("contain", WORD) sends them: Clay's
+ * " (General)" suffix dropped and "A (B)" sent as A and B, so neither word in
+ * the parentheses is required (an inference: Clay doesn't document how
+ * parentheses are read), then condensed (a title holding a shorter one sent
+ * adds nothing to a whole-word match).
+ *
+ * @param {string[]} titles
+ */
+export function wordTitles(titles) {
+  const out = [];
+  for (const t of titles ?? []) {
+    const s = clean(t).replace(/\s*\(general\)\s*$/i, "");
+    const m = /^(.*?)\s*\(([^()]+)\)$/.exec(s);
+    for (const p of (m ? [m[1], m[2]] : [s]).map(clean).filter(Boolean)) out.push(p);
+  }
+  return condensePhrases(caseUniq(out));
+}
+
+/** The person's own place in these units (location_country, location_state, location_city), parenthesized; null for none. */
+function personPredicate(units) {
+  const byCountry = new Map();
+  for (const u of units) {
+    const list = byCountry.get(u.country) ?? [];
+    list.push(u);
+    byCountry.set(u.country, list);
+  }
+  const ors = [];
+  for (const [country, list] of byCountry) {
+    const c = `location_country = ${clayValue(country)}`;
+    if (list.some((u) => !u.state)) {
+      ors.push(c);
+      continue;
+    }
+    const states = list.map((u) =>
+      u.cities ? `(location_state = ${clayValue(u.state)} and location_city in ${listOf(u.cities.map(clayValue))})` : `location_state = ${clayValue(u.state)}`
+    );
+    ors.push(states.length === 1 ? `${c} and ${states[0]}` : `${c} and (${states.join(" or ")})`);
+  }
+  if (!ors.length) return null;
+  return ors.length === 1 ? `(${ors[0]})` : `(${ors.map((x) => `(${x})`).join(" or ")})`;
+}
+
+/**
+ * A people query's text from its parts. `kw`, `std` and `ids` are quoted
+ * values (clayValue's): the excluded keywords (the employer's description and
+ * name), the standard ones (the person's headline and about) and the held
+ * LinkedIn addresses.
+ */
+function peopleText({ outer, block, kw = [], std = [], ids = [], perCompany = null }) {
+  const inner = [...block];
+  if (kw.length) {
+    inner.push(`(company.description is_null or not (company.description contains ${listOf(kw)}))`);
+    inner.push(`(company_name is_null or not (company_name contains ${listOf(kw)}))`);
+  }
+  const conj = [...outer, `experiences.any(\n    ${inner.join(BLOCK_JOIN)}\n  )`];
+  if (std.length) {
+    conj.push(`(headline is_null or not (headline contains ${listOf(std)}))`);
+    conj.push(`(about is_null or not (about contains ${listOf(std)}))`);
+  }
+  if (ids.length) conj.push(`${PEOPLE_EXCLUDE_FN}(${listOf(ids)})`);
+  return `${textOf("people", conj)}${perCompany ? `\nlimit ${perCompany} by clay_company_id` : ""}`;
+}
+
+/**
+ * Units packed into groups whose query (lenOf) is at most `cap` characters, in
+ * order; a unit too long for the cap alone gets a group of its own when it fits
+ * the limit, and a city list is split into smaller lists. `tooLong` names what
+ * can't be asked even alone.
+ *
+ * @param {Array<{ country: string, state?: string, cities?: string[] }>} units
+ * @param {(units: Array<{ country: string, state?: string, cities?: string[] }>) => number} lenOf
+ * @param {{ cap: number, limit: number }} p
+ */
+function packUnits(units, lenOf, { cap, limit }) {
+  /** @type {Array<Array<{ country: string, state?: string, cities?: string[] }>>} */
+  const groups = [];
+  const tooLong = [];
+  let current = [];
+  const close = () => {
+    if (current.length) groups.push(current);
+    current = [];
+  };
+  for (const u of units) {
+    if (lenOf([...current, u]) <= cap) {
+      current.push(u);
+      continue;
+    }
+    close();
+    if (lenOf([u]) <= cap) {
+      current = [u];
+      continue;
+    }
+    if (!u.cities) {
+      if (lenOf([u]) <= limit) groups.push([u]);
+      else tooLong.push(unitText(u));
+      continue;
+    }
+    let part = [];
+    for (const city of u.cities) {
+      const next = { ...u, cities: [...part, city] };
+      if (lenOf([next]) <= cap || (!part.length && lenOf([next]) <= limit)) {
+        part.push(city);
+        continue;
+      }
+      if (part.length) groups.push([{ ...u, cities: part }]);
+      part = lenOf([{ ...u, cities: [city] }]) <= limit ? [city] : [];
+      if (!part.length) tooLong.push(`${city} (${u.state})`);
+    }
+    if (part.length) groups.push([{ ...u, cities: part }]);
+  }
+  close();
+  return { groups, tooLong };
+}
+
+/**
+ * The plan of a client's Find People from LinkedIn (Clay) pull: its queries
+ * (one per role, or more when a role's filters are too long with every place),
+ * what each holds, what is not sent and why, and the blockers.
+ *
+ * @param {{ effective: any, geo: { countryName: Map<string, string>, stateName: Map<string, string> }, tracks?: any,
+ *           held?: string[], queryChars?: number, excludeMax?: number, peoplePerCompany?: number }} p
+ *   effective: linkedinSettingsFor(db, { tag, kind: "people" }); tracks: the people tracks (settings.people_tracks),
+ *   which split the titles by role; held: the client's held LinkedIn addresses, newest first (linkedinUrlOf);
+ *   peoplePerCompany: the setting's, used when the client's Clay lists name none
+ * @returns {{
+ *   lists: ReturnType<typeof clayListsOf>,
+ *   queries: Array<{ role: string, text: string, base: string, chars: number, titles: number, places: string[], keywords: number, held: number }>,
+ *   sent: { titleMode: string, roles: Array<{ role: string, label: string, titles: string[] }>, excludeTitles: string[], seniority: string[],
+ *           industries: string[], excludeIndustries: string[], sizes: { buckets: string[], ranges: Array<{ start: number, end: number | null }> },
+ *           sizeUnknown: boolean, typesOut: string[], keywordsToFind: string[], places: string[], placesOut: string[], perCompany: number },
+ *   keywords: { union: string[], inEveryQuery: string[], cut: string[], cannot: string[] },
+ *   notSent: Array<{ field: string, value: string, why: string }>,
+ *   blockers: string[], notes: string[], queryChars: number, excludeMax: number, heldOffered: number, perCompany: number, basesHash: string,
+ * }}
+ */
+export function peopleQueryPlan({ effective, geo, tracks = null, held = [], queryChars = QUERY_CHARS, excludeMax = EXCLUDE_MAX, peoplePerCompany = PEOPLE_PER_COMPANY }) {
+  if (effective?.kind !== "people") throw new Error("peopleQueryPlan needs the resolver's people settings");
+  const limit = Math.max(1000, Math.floor(Number(queryChars) || QUERY_CHARS));
+  const max = Math.max(0, Math.floor(Number(excludeMax) || 0));
+  const lists = clayListsOf(effective);
+  const v = lists.value ?? {};
+  const tag = effective.tag;
+  const blockers = [...(effective.blockers ?? [])];
+  const notes = [];
+  const notSent = [];
+  const own = Number(lists.peoplePerCompany);
+  const fallback = Number(peoplePerCompany);
+  const perCompany = Number.isInteger(own) && own >= 1 && own <= 100 ? own : Number.isInteger(fallback) && fallback >= 1 && fallback <= 100 ? fallback : PEOPLE_PER_COMPANY;
+
+  // The titles, by role (the people tracks), each role's in the list's match.
+  const mode = v.title_mode === "STRICT" ? "STRICT" : v.title_mode === "WORD" ? "WORD" : "SMART";
+  const titlesOk = [];
+  for (const t of caseUniq((Array.isArray(v.titles) ? v.titles : []).map(clean).filter(Boolean))) {
+    if (clayValue(t)) titlesOk.push(t);
+    else notSent.push({ field: "titles", value: t, why: "a title Clay's query can't hold" });
+  }
+  const split = titlesByRole(titlesOk, tracks) ?? (titlesOk.length ? [{ role: "all", titles: titlesOk }] : []);
+  const roles = split.map((g) => ({ role: g.role, label: ROLE_WORDS[/** @type {keyof typeof ROLE_WORDS} */ (g.role)] ?? g.role, titles: mode === "WORD" ? wordTitles(g.titles) : g.titles }));
+  const excludeTitles = condensePhrases(caseUniq((Array.isArray(v.exclude_titles) ? v.exclude_titles : []).map(clean).filter((t) => {
+    if (!t) return false;
+    if (clayValue(t)) return true;
+    notSent.push({ field: "exclude_titles", value: t, why: "a title Clay's query can't hold" });
+    return false;
+  })));
+  const seniority = [];
+  for (const s of [...(Array.isArray(v.seniority) ? v.seniority : []), ...lists.notSent.filter((n) => n.field === "seniority").map((n) => n.value)]) {
+    const c = claySeniority(s);
+    if (c) {
+      if (!seniority.includes(c)) seniority.push(c);
+    } else notSent.push({ field: "seniority", value: String(s), why: "not one of Clay's seniority levels" });
+  }
+  for (const d of Array.isArray(v.departments) ? v.departments : []) notSent.push({ field: "departments", value: String(d), why: "Clay's search has no department field" });
+  for (const n of lists.notSent.filter((x) => x.field === "job_functions")) notSent.push({ field: "job_functions", value: n.value, why: "Clay's search has no job function field" });
+  if (!titlesOk.length && !seniority.length && !blockers.length) {
+    blockers.push(`${tag}'s lists for people have no job titles or seniority Clay can be asked for, so its search would reach everyone at the matching companies.`);
+  }
+
+  // The employer: industries, sizes and types (company. inside the job's block).
+  const inds = industriesOf(v.industries, lists, "industries_include");
+  const outs = industriesOf(v.exclude_industries, lists, "industries_exclude");
+  notSent.push(...inds.notSent, ...outs.notSent);
+  const sizeUnknown = v.employee_size_unknown === true;
+  const size = sizeConjunct(v.employee_bands, sizeUnknown, "company.");
+  for (const n of lists.notSent.filter((x) => x.field === "sizes")) notSent.push({ field: "sizes", value: n.value, why: "not one of Clay's company sizes" });
+  const typesOut = COMPANY_TYPES_LEFT_OUT.filter((t) => CLAY_COMPANY_TYPES.includes(t));
+  const toFind = lists.notSent.filter((n) => n.field === "keywords_include").map((n) => n.value);
+  const findQuoted = toFind.map(clayValue).filter(Boolean);
+  for (const k of toFind.filter((x) => !clayValue(x))) notSent.push({ field: "keywords_include", value: k, why: "a keyword Clay's query can't hold" });
+
+  // Places: the person's own, narrowed to the sending rules (the resolver's).
+  const search = effective.search ?? { include: effective.own?.include_locations ?? [], exclude: effective.own?.exclude_locations ?? [], notSearched: [], replaced: [] };
+  const inc = placeUnits(search.include, geo, { person: true });
+  const exc = placeUnits(search.exclude, geo, { person: true });
+  notSent.push(...inc.notSent, ...exc.notSent.map((n) => ({ ...n, field: "places_left_out" })));
+  if (!inc.units.length && !blockers.length) {
+    blockers.push(
+      `${tag} has no places Clay can be asked for, so its search would reach people everywhere. Add places on the AI Ark tab (LinkedIn settings), or to the client's rules.`
+    );
+  }
+  if (search.notSearched?.length) {
+    notes.push(`${fmt(search.notSearched.length)} of ${tag}'s places are not searched: they are outside its sending rules. ${NOT_SEARCHED_FIX}`);
+  }
+  if (search.replaced?.length) {
+    notes.push(`${fmt(search.replaced.length)} state or country ${search.replaced.length === 1 ? "place is" : "places are"} searched only where ${tag}'s sending rules reach inside it.`);
+  }
+  const exclPlaces = personPredicate(exc.units);
+
+  const blockOf = (titles) =>
+    [
+      "is_current = true",
+      titles.length ? `job_title ${TITLE_OP[mode]} ${listOf(titles.map(clayValue))}` : null,
+      excludeTitles.length ? `not (job_title contains ${listOf(excludeTitles.map(clayValue))})` : null,
+      seniority.length ? `seniority in ${listOf(seniority.map(clayValue))}` : null,
+      size,
+      inds.sent.length ? `company.industry in ${listOf(inds.sent.map(clayValue))}` : null,
+      outs.sent.length ? `(company.industry is_null or company.industry not_in ${listOf(outs.sent.map(clayValue))})` : null,
+      typesOut.length ? `(company.company_type is_null or company.company_type not_in ${listOf(typesOut.map(clayValue))})` : null,
+      findQuoted.length ? `company.description contains ${listOf(findQuoted)}` : null,
+    ].filter(Boolean);
+  const outerOf = (units) => [personPredicate(units), exclPlaces ? `not ${exclPlaces}` : null].filter(Boolean);
+  const textFor = (titles, units, extra = {}) => peopleText({ outer: outerOf(units), block: blockOf(titles), perCompany, ...extra });
+  const lenOf = (titles, units) => textFor(titles, units).length;
+
+  // Each role's queries: one when its filters fit with every place. Else its titles go in smaller lists and its places
+  // in groups: the room a query leaves beyond the fixed filters (cap, at most GROUP_SHARE of the longest query, so the
+  // excluded keywords still fit) is shared between the two, half each when both need more than half, which keeps the
+  // queries (titles lists x place groups) fewest. When that needs more queries than a pull holds, the room grows (80%,
+  // then the whole longest query: the keywords then mostly go to the check after the pull); a pull is blocked only when
+  // one title with one place, or one place with the titles, doesn't fit at all, or the queries are still too many.
+  /** @param {number} cap @returns {{ planned: Array<{ role: string, titles: string[], units: Array<{ country: string, state?: string, cities?: string[] }> }>, blocked: string[] }} */
+  const planWith = (cap) => {
+    const planned = [];
+    const blocked = [];
+    const fixed = lenOf([], []);
+    const placesLen = lenOf([], inc.units) - fixed;
+    const candidates = inc.units.flatMap((u) => (u.cities ? u.cities.map((city) => ({ ...u, cities: [city] })) : [u]));
+    const smallest = candidates.reduce((a, b) => ((personPredicate([b]) ?? "").length < (personPredicate([a]) ?? "").length ? b : a), candidates[0]);
+    for (const g of roles.length ? roles : [{ role: "all", label: ROLE_WORDS.all, titles: [] }]) {
+      if (lenOf(g.titles, inc.units) <= limit) {
+        planned.push({ role: g.role, titles: g.titles, units: inc.units });
+        continue;
+      }
+      const titlesLen = lenOf(g.titles, []) - fixed;
+      const room = Math.max(0, cap - fixed);
+      const titleRoom = placesLen <= room / 2 ? room - placesLen : titlesLen <= room / 2 ? titlesLen : Math.floor(room / 2);
+      const chunks = [];
+      let cur = [];
+      for (const t of g.titles) {
+        if (!cur.length || lenOf([...cur, t], []) - fixed <= titleRoom) {
+          cur.push(t);
+          continue;
+        }
+        chunks.push(cur);
+        cur = [t];
+      }
+      if (cur.length || !g.titles.length) chunks.push(cur);
+      for (const chunk of chunks) {
+        if (chunk.length && lenOf(chunk, [smallest]) > limit) {
+          // One title at a time, each with the smallest place: still too long means it can't be asked.
+          for (const t of chunk) {
+            if (lenOf([t], [smallest]) > limit) {
+              blocked.push(`The filters alone for the title "${t}" are longer than Clay's longest query (${fmt(limit)} characters), so nothing can be asked. Fewer titles left out, industries or places, or a longer query in the settings (Clay searches), would fit.`);
+            }
+          }
+          if (blocked.length) continue;
+        }
+        if (lenOf(chunk, inc.units) <= limit) {
+          planned.push({ role: g.role, titles: chunk, units: inc.units });
+          continue;
+        }
+        const packed = packUnits(inc.units, (units) => lenOf(chunk, units), { cap: Math.max(cap, lenOf(chunk, [smallest])), limit });
+        for (const t of packed.tooLong) {
+          blocked.push(`The filters alone for ${t} are longer than Clay's longest query (${fmt(limit)} characters), so nothing can be asked. Fewer titles, industries or places, or a longer query in the settings (Clay searches), would fit.`);
+        }
+        for (const units of packed.groups) planned.push({ role: g.role, titles: chunk, units });
+      }
+    }
+    return { planned, blocked };
+  };
+  /** @type {Array<{ role: string, titles: string[], units: Array<{ country: string, state?: string, cities?: string[] }> }>} */
+  let planned = [];
+  if (!blockers.length) {
+    // The room a query leaves for the excluded keywords shrinks step by step only while the queries are more than one pull holds.
+    let tried = planWith(Math.floor(limit * GROUP_SHARE));
+    for (const share of [0.8, 1]) {
+      if (tried.blocked.length || tried.planned.length <= QUERIES_MAX) break;
+      tried = planWith(Math.floor(limit * share));
+    }
+    blockers.push(...new Set(tried.blocked));
+    planned = tried.planned;
+    if (!blockers.length && planned.length > QUERIES_MAX) {
+      blockers.push(`These titles and places need ${fmt(planned.length)} Clay queries, more than one pull holds (${QUERIES_MAX}). Fewer titles or places, or a longer query in the settings (Clay searches), would fit.`);
+    }
+  }
+
+  // Keywords (as many as fit, the standard ones on the person's own text too), then the held addresses, in each query.
+  const kw = keywordsToSend(effective.keywords);
+  const quotedKw = kw.ordered.map(clayValue);
+  const standard = new Set((effective.keywords?.standard ?? []).map((k) => k.toLowerCase()));
+  const leading = kw.ordered.findIndex((k) => !standard.has(k.toLowerCase()));
+  const nStd = leading === -1 ? kw.ordered.length : leading;
+  const queries = [];
+  let fewestKeywords = null;
+  for (const p of blockers.length ? [] : planned) {
+    const at = (n) => textFor(p.titles, p.units, { kw: quotedKw.slice(0, n), std: quotedKw.slice(0, Math.min(n, nStd)) });
+    let lo = 0;
+    let hi = quotedKw.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (at(mid).length <= limit) lo = mid;
+      else hi = mid - 1;
+    }
+    const base = at(lo);
+    const h = withHeld(base, held, { limit, max, fn: PEOPLE_EXCLUDE_FN });
+    queries.push({ role: p.role, text: h.text, base, chars: h.text.length, titles: p.titles.length, places: p.units.map(unitText), keywords: lo, held: h.held });
+    if (fewestKeywords === null || lo < fewestKeywords) fewestKeywords = lo;
+  }
+  const inEvery = kw.ordered.slice(0, fewestKeywords ?? 0);
+  const cut = queries.length ? notCovered(effective.keywords?.union ?? [], inEvery) : [];
+
+  if (queries.length) {
+    const byRole = roles.filter((r) => r.role !== "all");
+    if (byRole.length > 1) {
+      notes.push(
+        `The search goes out by role, so each role's people come in queries of their own: ${byRole.map((r) => `${r.label} (${fmt(r.titles.length)} title${r.titles.length === 1 ? "" : "s"})`).join(", ")}. The ${fmt(queries.length)} queries are read one after another, in that order, until the pull has its size.`
+      );
+    } else if (queries.length > 1) {
+      notes.push(`The titles and places are split into ${fmt(queries.length)} Clay queries: together the filters would be longer than Clay's longest query (${fmt(limit)} characters). The queries are read one after another until the pull has its size.`);
+    }
+    if (mode === "WORD") {
+      notes.push("The titles are matched as whole words (Clay's \"contain\"): \" (General)\" is dropped from a title, and \"A (B)\" is sent as A and B, so neither is required.");
+    }
+    notes.push(`Clay matches each person's own location, as the LinkedIn search on AI Ark did. At most ${fmt(perCompany)} people a company in each query; across the queries the pull keeps at most ${fmt(perCompany)} a company, less the people ${tag}'s People table holds there (with a usable email, or still being worked).`);
+    if (cut.length) {
+      notes.push(
+        `${fmt(cut.length)} of the ${fmt(effective.keywords?.union?.length ?? 0)} excluded keywords did not fit in ${queries.length === 1 ? "the query" : "every query"} (${fmt(limit)} characters at most). Every keyword is checked after the pull on each person's company, and a match is Excluded before an email finder is paid for; a person a keyword would have left out still counts as a result.`
+      );
+    }
+    const heldIn = Math.min(...queries.map((q) => q.held));
+    if (held.length && heldIn < Math.min(held.length, max)) {
+      notes.push(`${fmt(heldIn)} of the ${fmt(Math.min(held.length, max))} newest LinkedIn addresses ${tag} already holds fit in the query; the rest are skipped after each page, and they count as results.`);
+    }
+    if (toFind.length) {
+      notes.push("Clay's keywords to find are asked in the employer's description, with the titles and industries (an inference: whether the client's Clay search meant the person's own profile is a question for the client).");
+    }
+  }
+  return {
+    lists,
+    queries,
+    sent: {
+      titleMode: mode,
+      roles,
+      excludeTitles,
+      seniority,
+      industries: inds.sent,
+      excludeIndustries: outs.sent,
+      sizes: sizeParts(v.employee_bands),
+      sizeUnknown,
+      typesOut,
+      keywordsToFind: toFind,
+      places: inc.units.map(unitText),
+      placesOut: exc.units.map(unitText),
+      perCompany,
+    },
+    keywords: { union: [...(effective.keywords?.union ?? [])], inEveryQuery: inEvery, cut, cannot: kw.cannot },
+    notSent,
+    blockers,
+    notes,
+    queryChars: limit,
+    excludeMax: max,
+    heldOffered: Math.min(held.length, max),
+    perCompany,
+    basesHash: createHash("sha256").update(queries.map((q) => q.base).join("\n\n")).digest("hex").slice(0, 16),
+  };
+}
+
+/** The roles a stored people query plan holds, in the order they are read (for the panel). */
+export const PEOPLE_ROLE_ORDER = Object.freeze([...ROLE_ORDER, "other", "all"]);

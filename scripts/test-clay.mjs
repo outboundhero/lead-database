@@ -86,12 +86,20 @@ import {
 import { CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal } from "./lib/clay/refusals.mjs";
 import { CLAY_READ_EVERY_MS, createClayHealth } from "./lib/clay/health.mjs";
 import { CLAY_SEARCH_RANGES, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
-import { CLAY_COMPANY_SIZES, CLAY_COMPANY_TYPES, CLAY_INDUSTRIES, clayIndustriesFor, clayIndustry, isClayCountry, sizeParts } from "./lib/clay/fields.mjs";
-import { clayListsOf, clayValue, companyQueryPlan, keywordsToSend, notCovered, placeUnits, withHeld } from "./lib/clay/query.mjs";
-import { clayCompanyInputs, companyKey, headOfficeOf, linkedinKey } from "./lib/clay/map.mjs";
-import { CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
+import { CLAY_COMPANY_SIZES, CLAY_COMPANY_TYPES, CLAY_INDUSTRIES, clayIndustriesFor, clayIndustry, claySeniority, isClayCountry, sizeParts } from "./lib/clay/fields.mjs";
+import {
+  clayListsOf, clayValue, companyQueryPlan, keywordsToSend, notCovered, PEOPLE_EXCLUDE_FN, peopleQueryPlan, placeUnits, QUERIES_MAX, withHeld, wordTitles,
+} from "./lib/clay/query.mjs";
+import {
+  clayCompanyInputs, clayPersonInputs, companyKey, currentJob, headOfficeOf, linkedinKey, linkedinUrlOf, nameKey, personCompanyInputs, personCompanyRowKey,
+  personPlaceOf, personSourceObject,
+} from "./lib/clay/map.mjs";
+import { CLAY_FOUND_BY, CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
 import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue } from "./lib/clay/runs.mjs";
-import { cancelClayRun, CLAY_SIZE_MAX, clayPlan, clayRunsFor, heldDomains, startClayPull } from "./lib/clay/start.mjs";
+import { cancelClayRun, CLAY_SIZE_MAX, clayPlan, clayRunsFor, heldDomains, heldPeople, startClayPull } from "./lib/clay/start.mjs";
+import { PEOPLE_COLUMNS, PEOPLE_FOUND_BY, PEOPLE_INPUT_KEYS, PEOPLE_INPUTS, sourceObject } from "./lib/enrich/people-template.mjs";
+import { SCREENED_ROW, UPLOAD_AREA_GATED, UPLOAD_NEVER, UPLOAD_SPEND_GATE } from "./lib/enrich/upload-people.mjs";
+import { releaseHeldPeopleRows } from "./lib/enrich/held.mjs";
 import { keywordsFor } from "./lib/aiark/linkedin-settings.mjs";
 import { isLinkedinSource } from "./lib/aiark/linkedin-labels.mjs";
 import { COMPANY_ACTIONS } from "./lib/enrich/company-actions.mjs";
@@ -1199,6 +1207,138 @@ function partQ() {
     linkedinKey("HTTPS://WWW.LinkedIn.example/company/Made-Up/?x=1") === "linkedin.example/company/made-up" && linkedinKey("https://uk.linkedin.com/in/made-up-person-cltest/") === "linkedin.com/in/made-up-person-cltest" &&
       linkedinKey("https://example.com/company/x") === null && linkedinKey("") === null);
   check("a company's key: its domain, else its name", companyKey("www.A.cltest.example", "A") === "a.cltest.example" && companyKey(null, " Made  Up ") === "name:made up" && companyKey(null, "") === null);
+
+  section("Q5. Find People from LinkedIn (Clay): the queries from the client's Clay lists for people");
+  const tracks = {
+    order: ["operations", "facility_office", "ceo"],
+    operations: { phrases: ["operations"] }, facility_office: { phrases: ["facilities", "office manager"] }, ceo: { phrases: ["owner", "ceo"] },
+  };
+  const peopleLists = {
+    titles: ["Facilities Manager", "Office Manager (General)", "Operations Director", "Owner", "Plant Engineer"], title_mode: "SMART",
+    exclude_titles: ["intern", "student intern"], seniority: ["owner"], departments: ["Operations"], employee_bands: [{ start: 1, end: 200 }], employee_size_unknown: false,
+    industries: ["facilities services"], exclude_industries: ["real estate"], people_per_company: 4,
+    not_sent: [{ field: "seniority", value: "Board Member", why: "x" }, { field: "seniority", value: "Grand Poobah", why: "x" }, { field: "job_functions", value: "Operations", why: "x" }],
+    renamed: [],
+  };
+  const pEff = (over = {}) => ({ ...qEffective({ clay: peopleLists, exclude: [{ country: "US", state: "NV" }], ...over }), kind: "people", tag: "CLTEST_QP" });
+  const held = ["https://www.linkedin.example/in/held-a", "https://www.linkedin.example/in/held-b"];
+  const pp = peopleQueryPlan({ effective: pEff(), geo: QGEO, tracks, held, peoplePerCompany: 13 });
+  check("one query per role, in the order they are read (facility and office, operations, owner or CEO, the other titles)",
+    pp.blockers.length === 0 && same(pp.queries.map((q) => q.role), ["facility_office", "operations", "ceo", "other"]) && pp.queries.every((q) => q.chars <= 8000) &&
+      same(pp.sent.roles.map((r) => [r.role, r.titles]), [["facility_office", ["Facilities Manager", "Office Manager (General)"]], ["operations", ["Operations Director"]], ["ceo", ["Owner"]], ["other", ["Plant Engineer"]]]),
+    JSON.stringify({ b: pp.blockers, roles: pp.queries.map((q) => q.role) }));
+  const pt = pp.queries[0].text;
+  check("the person's own place (location_country, location_state, location_city), the places left out under not",
+    pt.startsWith(`select from people\nwhere (location_country = "United States" and ((location_state = "California" and location_city in ("San Diego", "La Mesa")) or location_state = "Washington"))`) &&
+      pt.includes(`\n  and not (location_country = "United States" and location_state = "Nevada")`), pt.slice(0, 300));
+  check("every condition about the job in one experiences.any(is_current = true ...): the role's titles matched by meaning, the titles left out, seniority",
+    pt.includes(`experiences.any(\n    is_current = true\n    and job_title is_similar_to ("Facilities Manager", "Office Manager (General)")`) &&
+      pt.includes(`and not (job_title contains ("intern"))`) && pt.includes(`and seniority in ("Owner", "Board Member")`), pt.slice(0, 900));
+  check("the employer inside the block: sizes, industries in and out, company types, all with company.",
+    pt.includes(`and company.company_size in ("1", "2-10", "11-50", "51-200")`) && pt.includes(`and company.industry in ("Facilities Services")`) &&
+      pt.includes(`and (company.industry is_null or company.industry not_in ("Real Estate"))`) &&
+      pt.includes(`and (company.company_type is_null or company.company_type not_in ("Government Agency", "Self Employed"))`));
+  check("the excluded keywords on the employer's description and name (inside the block), the standard ones on the person's headline and about (outside)",
+    /\n    and \(company\.description is_null or not \(company\.description contains \("Remote", /.test(pt) && /\n    and \(company_name is_null or not \(company_name contains \("Remote", /.test(pt) &&
+      /\n  and \(headline is_null or not \(headline contains \("Remote", /.test(pt) && /\n  and \(about is_null or not \(about contains \("Remote", /.test(pt) &&
+      /company_name contains \([^)]*"made-up own term"/.test(pt) && !/headline contains \([^)]*"made-up own term"/.test(pt), pt.slice(-1200));
+  check("the held LinkedIn addresses last before the people a company: clay.exclude_people_identifiers, then limit N by clay_company_id (the client's Clay lists' N)",
+    pt.endsWith(`\n  and clay.exclude_people_identifiers(("https://www.linkedin.example/in/held-a", "https://www.linkedin.example/in/held-b"))\nlimit 4 by clay_company_id`) &&
+      pp.queries[0].held === 2 && pp.perCompany === 4 && pp.sent.perCompany === 4, pt.slice(-200));
+  check("a seniority Clay doesn't have, departments and job functions are listed as not sent, with why",
+    pp.notSent.some((n) => n.field === "seniority" && n.value === "Grand Poobah") && pp.notSent.some((n) => n.field === "departments" && /no department field/.test(n.why)) &&
+      pp.notSent.some((n) => n.field === "job_functions" && /no job function field/.test(n.why)));
+  check("claySeniority: AI Ark's codes and Clay's own names as Clay's levels, anything else none",
+    claySeniority("c_suite") === "C-suite" && claySeniority("mid_level") === "Mid-level" && claySeniority("intern") === "Intern / In Training" && claySeniority("Board member") === "Board Member" &&
+      claySeniority("C-suite") === "C-suite" && claySeniority("Grand Poobah") === null && claySeniority("") === null);
+  const noLists = peopleQueryPlan({ effective: { ...pEff(), row: null }, geo: QGEO, tracks: null, peoplePerCompany: 9 });
+  check("no Clay lists for people: the standard lists (whole-word titles), one query with every title when there are no tracks, the setting's people a company",
+    noLists.lists.from === "standard" && noLists.queries.length >= 1 && noLists.queries.every((q) => q.role === "all") && noLists.sent.titleMode === "WORD" &&
+      noLists.queries[0].text.includes("job_title contains (") && noLists.queries[0].text.endsWith("limit 9 by clay_company_id"),
+    JSON.stringify({ from: noLists.lists.from, n: noLists.queries.length, b: noLists.blockers }));
+  check("whole-word titles: Clay's (General) dropped, A (B) as A and B, a title holding a shorter one sent left out",
+    same(wordTitles(["Office Manager (General)", "CHRO (Chief Human Resources Officer)", "Facilities", "Facilities Manager", "office manager"]), ["Office Manager", "CHRO", "Chief Human Resources Officer", "Facilities"]));
+  const exact = peopleQueryPlan({ effective: pEff({ clay: { ...peopleLists, title_mode: "STRICT" } }), geo: QGEO, tracks: null });
+  check("exact titles (STRICT) go as job_title in (...)", exact.queries[0].text.includes(`job_title in ("Facilities Manager", "Office Manager (General)", "Operations Director", "Owner", "Plant Engineer")`));
+  const nothing = peopleQueryPlan({ effective: pEff({ clay: { ...peopleLists, titles: [], seniority: [], not_sent: [] } }), geo: QGEO, tracks });
+  check("no titles and no seniority: blocked (it would reach everyone at the companies), no query", nothing.queries.length === 0 && /no job titles or seniority/.test(nothing.blockers.join(" ")));
+  const nowhere = peopleQueryPlan({ effective: pEff({ include: [] }), geo: QGEO, tracks });
+  check("no places: blocked (it would reach people everywhere)", nowhere.queries.length === 0 && /no places Clay can be asked for, so its search would reach people everywhere/.test(nowhere.blockers.join(" ")));
+  const manyTitles = Array.from({ length: 150 }, (_, i) => `Made-up Facilities Role Number ${i}`);
+  const manyCities = Array.from({ length: 300 }, (_, i) => ({ country: "US", state: "IL", city: `Madeupville Number ${i}` }));
+  const big = peopleQueryPlan({ effective: pEff({ clay: { ...peopleLists, titles: manyTitles }, include: manyCities }), geo: QGEO, tracks, held: Array.from({ length: 300 }, (_, i) => `https://www.linkedin.example/in/h${i}`) });
+  const titleHits = (t) => big.queries.filter((q) => q.text.includes(`"${t}"`)).length;
+  const cityIn = (q) => (q.text.match(/"Madeupville Number \d+"/g) ?? []).length;
+  check("titles and places too long together: the titles in smaller lists and the places in groups, every query under the limit, nothing blocked",
+    big.blockers.length === 0 && big.queries.length > 1 && big.queries.length <= QUERIES_MAX && big.queries.every((q) => q.chars <= 8000) &&
+      big.notes.some((n) => /split into/.test(n)), JSON.stringify({ b: big.blockers, n: big.queries.length, chars: big.queries.map((q) => q.chars).slice(0, 8) }));
+  const titleLists = [...new Set(big.queries.map((q) => q.titles))];
+  check("... every title asked with every place: each title's queries hold every city once",
+    manyTitles.every((t) => big.queries.filter((q) => q.text.includes(`"${t}"`)).reduce((n, q) => n + cityIn(q), 0) === 300) && titleHits(manyTitles[0]) >= 1,
+    JSON.stringify({ lists: titleLists, firstTitleIn: titleHits(manyTitles[0]) }));
+  const longFilters = peopleQueryPlan({ effective: pEff({ clay: { ...peopleLists, exclude_titles: Array.from({ length: 600 }, (_, i) => `made-up excluded title number ${i}`) } }), geo: QGEO, tracks });
+  check("the filters alone longer than the longest query with one title and one place: blocked, with why",
+    longFilters.queries.length === 0 && /longer than Clay's longest query/.test(longFilters.blockers.join(" ")), longFilters.blockers.join(" ").slice(0, 200));
+  const again = withHeld(pp.queries[0].base, ["https://www.linkedin.example/in/x"], { limit: 8000, max: 5, fn: PEOPLE_EXCLUDE_FN });
+  check("withHeld puts a people query's identifiers before its limit N by clay_company_id", again.text.endsWith(`\n  and clay.exclude_people_identifiers(("https://www.linkedin.example/in/x"))\nlimit 4 by clay_company_id`) && again.held === 1);
+  check("the plan's bases are what a Start's version reads (the held addresses aside)", typeof pp.basesHash === "string" && pp.basesHash.length === 16 &&
+    peopleQueryPlan({ effective: pEff(), geo: QGEO, tracks, held: [] }).basesHash === pp.basesHash && peopleQueryPlan({ effective: pEff(), geo: QGEO, tracks: null, held }).basesHash !== pp.basesHash);
+  check("placeUnits for people: a person's countries (location_country), with why for one Clay doesn't list",
+    placeUnits([{ country: "US", state: "IL" }], QGEO, { person: true }).units.length === 1 && placeUnits([{ country: "ZZ" }], QGEO, { person: true }).notSent.length === 1);
+
+  section("Q6. A Clay person as a People row: the source object (P#1), the inputs, their company row");
+  const person = {
+    clay_profile_id: 770000001, name: "Avery Abbott", first_name: "Avery", last_name: "Abbott", linkedin_url: "https://www.linkedin.example/in/avery-abbott-cltest/",
+    location: { name: "Springfield, Illinois, United States", city: "Springfield", state_or_province: "Illinois" },
+    matched_experiences: [
+      { company: "Old Employer", title: "Intern", location: "Peoria, Illinois", start_date: "2015-01", end_date: "2016-01", company_domain: "old.cltest.example", is_current: false },
+      { company: "Made-up Facilities Co", title: "Facilities Manager", location: "Peoria, Illinois, United States", start_date: "2020-01", end_date: null, company_domain: "HTTPS://www.MadeUp-Fac.cltest.example/", is_current: true },
+    ],
+  };
+  const so = personSourceObject(person);
+  check("P#1 from the current matched job: name, last name, title and company, the LinkedIn address, the place and the bare domain",
+    same(so, { name: "Avery Abbott", last_name: "Abbott", latest_experience_title: "Facilities Manager", latest_experience_company: "Made-up Facilities Co",
+      url: "https://www.linkedin.example/in/avery-abbott-cltest/", location_name: "Springfield, Illinois, United States", domain: "madeup-fac.cltest.example" }), JSON.stringify(so));
+  check("... the same fields sourceObject() gives an AI Ark person, so the originals read it the same way", same(Object.keys(so).sort(), Object.keys(sourceObject({})).sort()));
+  check("the current job: the one Clay marks current, else one with no end date, else the first; none for no match",
+    currentJob(person)?.title === "Facilities Manager" && currentJob({ matched_experiences: [{ title: "A", end_date: "2019-01" }, { title: "B" }] })?.title === "B" &&
+      currentJob({ matched_experiences: [{ title: "A", end_date: "2019-01" }] })?.title === "A" && currentJob({}) === null);
+  check("the person's place: Clay's city and state, the country from location.name's last part (when Clay lists it as one)",
+    same(personPlaceOf(person), { city: "Springfield", state: "Illinois", country: "United States", name: "Springfield, Illinois, United States" }) &&
+      personPlaceOf({ location: { name: "Toronto, Ontario, Canada" } }).state === "Ontario" && personPlaceOf({ location: { name: "Springfield, Illinois" } }).country === "");
+  const pRunId = "11111111-2222-4333-8444-555555555556";
+  const pin = clayPersonInputs(person, { runId: pRunId, clientTag: "CLTEST_QP", track: "facility_office", rank: 0 });
+  check("the People row's inputs: P#1 as an object, found_by clay, stage found, the person's own place written, the company website, the Clay id and pull, the track",
+    same(pin.find_people_from_linkedin_company_url, so) && pin.found_by === CLAY_FOUND_BY && pin.stage === "found" && pin.written_city === "Springfield" && pin.written_state === "Illinois" &&
+      pin.person_country === "United States" && pin.company_website === "https://madeup-fac.cltest.example" && pin.person_clay_id === "770000001" && pin.clay_run === pRunId &&
+      pin.track === "facility_office" && pin.rank === "0" && pin.person_first_name === "Avery" && pin.person_last_name === "Abbott" && pin.source === CLAY_LABELS.people && pin.client_tag === "CLTEST_QP",
+    JSON.stringify(pin));
+  check("... every one a People input (PEOPLE_INPUTS holds person_clay_id and clay_run; the engine adds company_row); found_by clay is a People finder",
+    Object.keys(pin).every((k) => PEOPLE_INPUT_KEYS.includes(k)) && ["person_clay_id", "clay_run", "company_row"].every((k) => PEOPLE_INPUT_KEYS.includes(k)) &&
+      PEOPLE_FOUND_BY.includes("clay") && PEOPLE_INPUTS.find((c) => c.key === "find_people_from_linkedin_company_url")?.from === "P#1");
+  const coIn = personCompanyInputs(person, { runId: pRunId, clientTag: "CLTEST_QP" });
+  check("the company row built from the job: name, domain, website, the job's place and the person's own (any counts: no hq_only), the source, the pull",
+    coIn.company === "Made-up Facilities Co" && coIn.domain === "madeup-fac.cltest.example" && coIn.website === "https://madeup-fac.cltest.example" &&
+      same(JSON.parse(coIn.offices), [
+        { street: "", city: "Peoria", state: "Illinois", country: "United States", postal_code: "", hq: false },
+        { street: "", city: "Springfield", state: "Illinois", country: "United States", postal_code: "", hq: false },
+      ]) && coIn.office_count === "2" && !("hq_only" in coIn) && !("clay_id" in coIn) && coIn.clay_run === pRunId && coIn.source === CLAY_LABELS.peopleCompanies &&
+      isClaySource(coIn.source) && !isLinkedinSource(coIn.source) && Object.keys(coIn).every((k) => COMPANY_INPUT_KEYS_V2.includes(k)), JSON.stringify(coIn));
+  check("its key clay-co: and the company's key (the domain, else name:<name>); a person's name key holds their company's",
+    personCompanyRowKey("madeup-fac.cltest.example") === "clay-co:madeup-fac.cltest.example" && personCompanyRowKey(companyKey(null, "No Domain Co")) === "clay-co:name:no domain co" &&
+      nameKey("Avery  ABBOTT", "madeup-fac.cltest.example") === "avery abbott|madeup-fac.cltest.example" && nameKey("", "x") === null && nameKey("A", null) === null &&
+      linkedinUrlOf("linkedin.example/in/x") === "https://www.linkedin.example/in/x");
+
+  section("Q7. The People template on a Clay row: the pull's keywords, the domain for the database check, the spend gate");
+  const pcol = (k) => PEOPLE_COLUMNS.find((c) => c.key === k);
+  check("rule_match passes clay_run, so the Clay pull's excluded keywords are checked on the person's company", pcol("rule_match")?.inputs?.clay_run === "{{clay_run}}");
+  check("the database check (P#4) reads a Clay row's own company domain when its company row has none yet (as an upload's row)",
+    pcol("in_database")?.inputs?.domain === `({{found_by}} === "upload" || {{found_by}} === "clay") ? ({{lookup_company_data}}?.row?.use_domain || {{use_domain}}) : {{lookup_company_data}}?.row?.use_domain`);
+  check("the finders, Reoon and Enrichley run on a Clay row only inside the client's area and clear of its rules (nobody checked them before the row was written)",
+    SCREENED_ROW === `({{found_by}} !== "upload" && {{found_by}} !== "clay")` && UPLOAD_SPEND_GATE === `(${SCREENED_ROW} || ({{in_area}} === true && !{{rule_match}}))` &&
+      UPLOAD_AREA_GATED.includes("find_work_email_findymail") && !UPLOAD_NEVER.includes("find_work_email_findymail"));
+  check("... Current Employer and personalisation are not kept from a Clay row (their answers reach its lead): only an upload's",
+    PEOPLE_COLUMNS.find((c) => c.key === "current_employer")?.changes?.some((c) => c.and === `{{found_by}} !== "upload"`) === true);
 }
 
 // ── E. Find Companies from LinkedIn (Clay) on the stand-in (local database) ─
@@ -1357,7 +1497,9 @@ async function partE() {
   r = await eStart(E_TAGS.main, { size: 0 });
   const r2 = await eStart(E_TAGS.main, { size: CLAY_SIZE_MAX + 1 });
   const r3 = await eStart(E_TAGS.main, { kind: "people" });
-  check("a size out of 1 to 50,000 (400); Find People not built yet (409)", r.code === "size" && r2.code === "size" && r3.code === "not_built", JSON.stringify([r, r2, r3]));
+  const r3b = await eStart(E_TAGS.main, { kind: "places" });
+  check("a size out of 1 to 50,000 (400); Find People needs people runs (409, people_off); no other kind (400)",
+    r.code === "size" && r2.code === "size" && r3.code === "people_off" && r3b.code === "kind", JSON.stringify([r, r2, r3, r3b]));
   r = await eStart(E_TAGS.noplace);
   check("no places Clay can be asked for: blocked (400), with why", r.code === "blocked" && /no places/.test(r.error), JSON.stringify(r));
   r = await eStart(E_TAGS.main, { version: "an old version" });
@@ -1645,6 +1787,290 @@ async function partE() {
   check("clayRunsFor lists the client's newest pulls, newest first", (await clayRunsFor(pool, { tag: E_TAGS.dupe, kind: "companies" })).length >= 3);
 }
 
+
+// ── P. Find People from LinkedIn (Clay) on the stand-in (local database) ────
+// Made-up clients (tags CLTEST_PE...) with a people row of LinkedIn settings
+// (Clay lists for people: titles, people a company 2, places, keywords), the
+// made-up originals, people runs, company pulls and the Clay searches on for
+// them only (put back at the end). People records are made up (linkedin.example
+// addresses, .cltest.example domains).
+
+const P_TAGS = [`${CL}PE1`, `${CL}PE2`, `${CL}PE3`];
+eMade.tags.push(...P_TAGS);
+const ALL_TAGS = () => [...Object.values(E_TAGS), ...P_TAGS];
+
+async function pClient(tag, { places = [SPRINGFIELD_IL], perCompany = 2, keywords = [E_KEYWORD] } = {}) {
+  await pool.query(`INSERT INTO client_tags (tag, name, client_type) VALUES ($1, $2, NULL)`, [tag, `Clay test ${tag.slice(CL.length)}`]);
+  await pool.query(
+    `INSERT INTO client_targeting (client_tag, countries, include_locations, exclude_locations, exclude_terms, commercial_cleaning, updated_at)
+     VALUES ($1, '{US}', $2, '[]', '{}', false, now())`,
+    [tag, JSON.stringify(places)]
+  );
+  const lists = {
+    titles: ["Facilities Manager", "Office Manager", "Owner"], title_mode: "SMART", exclude_titles: ["intern"], seniority: [], departments: [],
+    employee_bands: [{ start: 1, end: 200 }], employee_size_unknown: false, industries: ["facilities services"], exclude_industries: [], people_per_company: perCompany,
+    not_sent: [], renamed: [],
+  };
+  await pool.query(
+    `INSERT INTO client_linkedin_settings (client_tag, kind, include_locations, exclude_locations, exclude_keywords, source, clay_filters)
+     VALUES ($1, 'people', $2, '[]', $3, 'manual', $4)`,
+    [tag, JSON.stringify(places), keywords, JSON.stringify(lists)]
+  );
+  eMade.variants.push(await seedFixtureVariant(pool, tag));
+}
+
+/** People runs on or off, for the made-up people clients only. */
+async function pPeople({ enabled = true, tags = P_TAGS } = {}) {
+  await pool.query(`UPDATE enrich_settings SET value = value || $2::jsonb WHERE key = $1`, ["people_pipeline", JSON.stringify({ enabled, tags })]);
+}
+
+const pStart = (tag, opts = {}) =>
+  inTx(pool, (c) => startClayPull(c, { tag, kind: "people", mode: "live", size: 40, createdBy: null, worker: eWorker(), ...opts }));
+
+/** A made-up Clay person at a made-up company (co), working there now. */
+function fakePerson(i, over = {}) {
+  const { co = i, company = `Made-up People Co ${over.co ?? i}`, domain = `pco${over.co ?? i}.cltest.example`, title = "Facilities Manager", ...rest } = over;
+  void co;
+  return {
+    clay_profile_id: 770_000_000 + i,
+    name: `Person${i} Cltest`,
+    first_name: `Person${i}`,
+    last_name: "Cltest",
+    linkedin_url: `https://www.linkedin.example/in/cltest-person-${i}/`,
+    location: { name: "Springfield, Illinois, United States", city: "Springfield", state_or_province: "Illinois" },
+    matched_experiences: [{ company, title, location: "Springfield, Illinois", start_date: "2020-01", end_date: null, company_domain: domain, is_current: true }],
+    ...rest,
+  };
+}
+
+/** A row of a client's table with its input cells (a P#1 object kept as one), as a pull writes it. */
+async function pRow(tableId, rowKey, cells, { status = "done" } = {}) {
+  const { rows: [r] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) VALUES ($1, $2, '', $3) RETURNING id`, [tableId, rowKey, status]);
+  for (const [k, v] of Object.entries(cells)) {
+    await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, $2, $3, 'done', $4::jsonb)`, [r.id, k, tableId, JSON.stringify(v)]);
+  }
+  return Number(r.id);
+}
+const pRaw = async (rowId) => Object.fromEntries((await all(`SELECT column_key, value FROM enrich_cells WHERE row_id = $1`, [rowId])).map((c) => [c.column_key, c.value]));
+
+async function partP() {
+  const [T1, T2, T3] = P_TAGS;
+  for (const t of P_TAGS) await pClient(t);
+  await eSwitches({ tags: ALL_TAGS(), extra: { page_size: 25 } });
+
+  section("P1. A Find People Start's refusals: people runs off, the client not on them (nothing written)");
+  const before = (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, $1)`, [`${CL}PE`])).n;
+  await pPeople({ enabled: false });
+  let r = await pStart(T1);
+  check("people runs off: refused (people_off), in plain words", r.code === "people_off" && /People runs are off/.test(r.error) && r.status === 409, JSON.stringify(r));
+  await pPeople({ tags: [T2] });
+  r = await pStart(T1);
+  check("the client not on the people runs' list: refused (people_not_listed)", r.code === "people_not_listed", JSON.stringify(r));
+  await pPeople();
+  check("... nothing written", (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, $1)`, [`${CL}PE`])).n === before);
+
+  section("P2. A Start: the People table with the Clay inputs, two deliveries, the queued pull with its role queries");
+  const S = settingsFrom(await all(`SELECT key, value FROM enrich_settings`));
+  const plan = await inTx(pool, async (c) => clayPlan(c, { tag: T1, kind: "people", settings: S }));
+  const started = await pStart(T1, { version: plan.version });
+  const run = started.run;
+  check("queued: kind people, its People table and its Companies table, people a company and the tracks kept, one query per role",
+    run?.status === "queued" && run.kind === "people" && run.table_id && run.companies_table_id && run.table_id !== run.companies_table_id && run.company_source_id &&
+      run.filters.people_per_company === 2 && run.filters.tracks?.order?.length === 3 && run.filters.version === plan.version && run.filters.lists_from === "clay" &&
+      run.queries.length === plan.plan.queries.length && run.queries.every((q) => q.text.startsWith("select from people") && /\nlimit 2 by clay_company_id$/.test(q.text) && q.role),
+    JSON.stringify(started).slice(0, 600));
+  const tableKinds = await all(`SELECT id, kind, template FROM enrich_tables WHERE id = ANY($1::uuid[])`, [[run.table_id, run.companies_table_id]]);
+  check("... the tables are the client's People (pipeline) and Companies (pipeline) tables",
+    tableKinds.find((t) => t.id === run.table_id)?.template === "people_v1" && tableKinds.find((t) => t.id === run.companies_table_id)?.template === "companies_v2");
+  const pcols = await all(`SELECT key, kind, inputs FROM enrich_columns WHERE table_id = $1`, [run.table_id]);
+  const pc = (k) => pcols.find((x) => x.key === k);
+  check("the People table has person_clay_id and clay_run as inputs before the first Clay row; rule_match reads clay_run; the database check reads a Clay row's own domain",
+    pc("person_clay_id")?.kind === "input" && pc("clay_run")?.kind === "input" && pc("rule_match")?.inputs?.clay_run === "{{clay_run}}" &&
+      String(pc("in_database")?.inputs?.domain ?? "").includes(`{{found_by}} === "clay"`), JSON.stringify(pcols.filter((x) => ["person_clay_id", "clay_run", "rule_match"].includes(x.key))));
+  const srcs = await all(`SELECT id, table_id, kind, label, meta FROM enrich_sources WHERE id = ANY($1::uuid[])`, [[run.source_id, run.company_source_id]]);
+  check("two deliveries, kind clay: the people on the People table, their companies on the Companies table",
+    srcs.find((x) => x.id === run.source_id)?.label === CLAY_LABELS.people && srcs.find((x) => x.id === run.source_id)?.table_id === run.table_id &&
+      srcs.find((x) => x.id === run.company_source_id)?.label === CLAY_LABELS.peopleCompanies && srcs.find((x) => x.id === run.company_source_id)?.table_id === run.companies_table_id &&
+      srcs.every((x) => x.kind === "clay" && x.meta.clay_run_id === run.id), JSON.stringify(srcs));
+  r = await pStart(T1);
+  check("a second people Start while one is open: refused (pull_active)", r.code === "pull_active" &&
+    /already has a Find People from LinkedIn \(Clay\) pull going/.test(r.error), JSON.stringify(r));
+
+  // What the client already holds: an AI Ark company with one usable person (room 2 - 1), an AI Ark person by
+  // LinkedIn address, and a person by name at a company.
+  const heldCoId = await pRow(run.companies_table_id, "aiark:cltest-held-co", { company: "Held Co", domain: "held-co.cltest.example", client_tag: T1 });
+  const heldPersonId = await pRow(run.table_id, "aiark:cltest-held-person", {
+    find_people_from_linkedin_company_url: { name: "Held Person", last_name: "Person", latest_experience_title: "Owner", latest_experience_company: "Held Co",
+      url: "https://www.linkedin.example/in/cltest-person-held/", location_name: "Springfield, Illinois, United States", domain: "held-co.cltest.example" },
+    company_row: String(heldCoId), client_tag: T1, found_by: "aiark", stage: "bought",
+  });
+  await pool.query(
+    `INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, usable, outcome) VALUES ($1, $2, $3, $4, 'person', true, 'Approved email')`,
+    [heldPersonId, heldCoId, run.table_id, T1]
+  );
+  await pRow(run.table_id, "aiark:cltest-same-name", {
+    find_people_from_linkedin_company_url: { name: "Same Name", last_name: "Name", latest_experience_title: "Owner", latest_experience_company: "Made-up People Co 9",
+      url: "", location_name: "", domain: "pco9.cltest.example" },
+    client_tag: T1, found_by: "aiark", stage: "bought",
+  });
+
+  section("P3. Slices: held People rows with P#1 from Clay's record, a company row for each, the dedupe and the room a company");
+  const g = scriptedRig({
+    pages: [
+      [
+        fakePerson(1, { co: 1 }), fakePerson(2, { co: 1 }), fakePerson(3, { co: 1 }), // room 2 at a new company: the third is past it
+        fakePerson(4, { company: "Held Co", domain: "held-co.cltest.example" }), fakePerson(5, { company: "Held Co", domain: "held-co.cltest.example" }), // room 2 - 1 held
+        fakePerson(6, { linkedin_url: "https://linkedin.example/in/cltest-person-held" }), // held by LinkedIn address
+        fakePerson(7, { name: "Same Name", first_name: "Same", last_name: "Name", co: 9 }), // held by name at the company
+        fakePerson(8, { clay_profile_id: null }), fakePerson(1, { co: 1 }), fakePerson(10, { matched_experiences: [] }), // skipped: no id, twice, no company
+        fakePerson(11, { company: "Nodomain Co", domain: null }), // written: its company row keyed by name
+      ],
+      [fakePerson(12, { co: 1 }), fakePerson(1, { co: 1 }), fakePerson(13, { co: 13 })],
+    ],
+  });
+  await eSlice(run.id, g.clientFor);
+  let row = await eRun(run.id);
+  check("slice 1: the search made (free), 25 asked (the allowance not read yet), 11 read: 4 new, 2 already held, 2 past the room, 3 skipped",
+    g.script.asked[0] === 25 && row.fetched === 11 && row.written === 4 && row.already_held === 2 && row.over_room === 2 && row.skipped === 3 && row.seen_before === 0 &&
+      row.progress.skipped_why?.no_id === 1 && row.progress.skipped_why?.twice === 1 && row.progress.skipped_why?.no_company === 1 && row.progress.companies_made === 2,
+    JSON.stringify({ asked: g.script.asked, f: row.fetched, w: row.written, h: row.already_held, o: row.over_room, s: row.skipped, p: row.progress }));
+  const prow = await all(`SELECT id, row_key, run_status, source_id FROM enrich_rows WHERE table_id = $1 AND starts_with(row_key, 'clay:') ORDER BY row_key`, [run.table_id]);
+  check("the People rows: keyed clay:<clay_profile_id>, held (the people release queues them), in the pull's delivery",
+    same(prow.map((x) => x.row_key), ["clay:770000001", "clay:770000002", "clay:770000004", "clay:770000011"]) && prow.every((x) => x.run_status === "held" && x.source_id === run.source_id),
+    JSON.stringify(prow));
+  const crow = await all(`SELECT id, row_key, run_status, source_id FROM enrich_rows WHERE table_id = $1 AND starts_with(row_key, 'clay-co:') ORDER BY row_key`, [run.companies_table_id]);
+  check("the company rows built from their jobs: one a company the client lacked (by domain, else by name), queued, in the companies' delivery; none for Held Co",
+    same(crow.map((x) => x.row_key), ["clay-co:name:nodomain co", "clay-co:pco1.cltest.example"]) && crow.every((x) => x.run_status === "queued" && x.source_id === run.company_source_id),
+    JSON.stringify(crow));
+  const p1 = await pRaw(prow[0].id);
+  check("P#1 (the source object) from the record: the current job's title and company, the LinkedIn address, the place, the bare domain",
+    same(p1.find_people_from_linkedin_company_url, { name: "Person1 Cltest", last_name: "Cltest", latest_experience_title: "Facilities Manager", latest_experience_company: "Made-up People Co 1",
+      url: "https://www.linkedin.example/in/cltest-person-1/", location_name: "Springfield, Illinois, United States", domain: "pco1.cltest.example" }), JSON.stringify(p1.find_people_from_linkedin_company_url));
+  const co1 = crow.find((x) => x.row_key === "clay-co:pco1.cltest.example");
+  check("... and the rest: found_by clay, stage found, the Clay id and pull, the person's own place written, the company website and its company row",
+    p1.found_by === "clay" && p1.stage === "found" && p1.person_clay_id === "770000001" && p1.clay_run === run.id && p1.written_city === "Springfield" && p1.written_state === "Illinois" &&
+      p1.person_country === "United States" && p1.company_website === "https://pco1.cltest.example" && p1.company_row === String(co1?.id) && p1.source === CLAY_LABELS.people &&
+      p1.client_tag === T1 && ["facility_office", "operations", "ceo", undefined].includes(p1.track), JSON.stringify(p1));
+  const p4 = await pRaw(prow.find((x) => x.row_key === "clay:770000004").id);
+  check("a person at a company the client already has (any source, by domain) goes under that row; no new company row", p4.company_row === String(heldCoId), JSON.stringify(p4.company_row));
+  const c1cells = await pRaw(co1.id);
+  check("the built company row: its name, domain, website, the person's place (any office counts: no hq_only, no Clay id), the pull and the source",
+    c1cells.company === "Made-up People Co 1" && c1cells.domain === "pco1.cltest.example" && c1cells.website === "https://pco1.cltest.example" &&
+      JSON.parse(c1cells.offices).every((o) => o.hq === false && o.state === "Illinois") && !("hq_only" in c1cells) && !("clay_id" in c1cells) &&
+      c1cells.clay_run === run.id && c1cells.source === CLAY_LABELS.peopleCompanies && c1cells.client_tag === T1, JSON.stringify(c1cells));
+  const outc = await all(`SELECT clay_id, outcome, company_key, name_key, linkedin_key FROM clay_client_records WHERE client_tag = $1 AND kind = 'people' ORDER BY clay_id`, [T1]);
+  const oc = (id) => outc.find((x) => x.clay_id === String(770_000_000 + id));
+  check("which client got which person: written, past the room, already held, skipped, with the dedupe keys",
+    oc(1)?.outcome === "written" && oc(3)?.outcome === "over_room" && oc(5)?.outcome === "over_room" && oc(6)?.outcome === "already_held" && oc(7)?.outcome === "already_held" &&
+      oc(10)?.outcome === "skipped" && oc(1).company_key === "pco1.cltest.example" && oc(1).name_key === "person1 cltest|pco1.cltest.example" &&
+      oc(1).linkedin_key === "linkedin.example/in/cltest-person-1" && oc(11)?.company_key === "name:nodomain co" && outc.length === 9,
+    JSON.stringify(outc));
+  check("the registry holds each person once", (await one(`SELECT count(*)::int AS n FROM clay_records WHERE kind = 'people' AND first_run_id = $1`, [run.id])).n === 9);
+  await eDrive(run.id, g.clientFor);
+  row = await eRun(run.id);
+  check("slice 2 and on: one more past the room at a company the pull's own held rows fill, its own person again already held, one new; then every role query runs out",
+    row.status === "done" && row.fetched === 14 && row.written === 5 && row.over_room === 3 && row.already_held === 3 && row.progress.companies_made === 3 &&
+      row.stop_reason === "All matches pulled: Clay had no more people for these searches." && (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE source_id = $1`, [run.source_id])).n === 5,
+    JSON.stringify({ st: row.status, f: row.fetched, w: row.written, o: row.over_room, h: row.already_held, sr: row.stop_reason, q: row.progress.query, n: row.queries.length }));
+  const ds = await all(`SELECT id, received, created FROM enrich_sources WHERE id = ANY($1::uuid[])`, [[run.source_id, run.company_source_id]]);
+  check("the deliveries get their counts at the finish: people read and made, companies made",
+    ds.find((x) => x.id === run.source_id)?.received === 14 && ds.find((x) => x.id === run.source_id)?.created === 5 && ds.find((x) => x.id === run.company_source_id)?.created === 3,
+    JSON.stringify(ds));
+
+  section("P4. The people release queues them while the client is on people runs, and only then");
+  await pPeople({ tags: [T2] });
+  await releaseHeldPeopleRows(pool);
+  const stillHeld = (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE table_id = $1 AND run_status = 'held'`, [run.table_id])).n;
+  await pPeople();
+  const rel = await releaseHeldPeopleRows(pool);
+  const queued = await one(`SELECT count(*) FILTER (WHERE run_status = 'queued')::int AS q, count(*) FILTER (WHERE run_status = 'held')::int AS h FROM enrich_rows WHERE table_id = $1 AND starts_with(row_key, 'clay:')`, [run.table_id]);
+  check("off for the client: they stay held; on: queued for the row loop", stillHeld === 5 && rel.released >= 5 && queued.q === 5 && queued.h === 0, JSON.stringify({ stillHeld, rel, queued }));
+
+  section("P5. A second pull: the held LinkedIn addresses left out in the query; an earlier pull's person, the room weighed again");
+  const second = (await pStart(T1)).run;
+  check("its queries leave out the client's newest held LinkedIn addresses (the earlier Clay people and the AI Ark one), before the people a company",
+    second.queries.every((q) => /\n  and clay\.exclude_people_identifiers\(\(.*"https:\/\/www\.linkedin\.example\/in\/cltest-person-1".*\)\)\nlimit 2 by clay_company_id$/s.test(q.text) &&
+      q.text.includes(`"https://www.linkedin.example/in/cltest-person-held"`)), second.queries[0].text.slice(-400));
+  const g2 = scriptedRig({ pages: [[fakePerson(1, { co: 1 }), fakePerson(3, { co: 1 }), fakePerson(14, { co: 14 })], [fakePerson(15, { co: 15 })]] });
+  await eSlice(second.id, g2.clientFor);
+  const s2 = await eRun(second.id);
+  const rec3 = await one(`SELECT outcome, seen_count FROM clay_client_records WHERE client_tag = $1 AND kind = 'people' AND clay_id = '770000003'`, [T1]);
+  check("an earlier pull's person: seen before; one past the room then is weighed again (still past it: the company's two are still being worked); a new one written",
+    s2.seen_before === 1 && s2.over_room === 1 && s2.written === 1 && rec3?.outcome === "over_room" && rec3.seen_count === 2, JSON.stringify({ s2: { sb: s2.seen_before, o: s2.over_room, w: s2.written }, rec3 }));
+  const sid = s2.queries[0]?.search_id;
+  g2.state.searches.get(sid).expired = true;
+  await eSlice(second.id, g2.clientFor);
+  const s2b = await eRun(second.id);
+  const remade = s2b.queries[0];
+  check("an expired search (404) is made again with this pull's own LinkedIn addresses first, still before the people a company",
+    remade?.remade === 1 && remade.search_id === null && /clay\.exclude_people_identifiers\(\("https:\/\/www\.linkedin\.example\/in\/cltest-person-(1|3|14)"/.test(remade.text) &&
+      /\nlimit 2 by clay_company_id$/.test(remade.text) && s2b.fetched === 3, JSON.stringify(remade ? { r: remade.remade, t: remade.text.slice(-300) } : null));
+  await cancelClayRun(pool, { id: second.id });
+
+  section("P6. The room frees once a person there is worked with no usable email");
+  const p2row = (await one(`SELECT id FROM enrich_rows WHERE table_id = $1 AND row_key = 'clay:770000002'`, [run.table_id])).id;
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = $1`, [p2row]);
+  await pool.query(
+    `INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, usable, outcome) VALUES ($1, $2, $3, $4, 'person', false, 'No email yet')`,
+    [p2row, co1.id, run.table_id, T1]
+  );
+  const third = (await pStart(T1)).run;
+  const g3 = scriptedRig({ pages: [[fakePerson(16, { co: 1 }), fakePerson(17, { co: 1 })]] });
+  await eSlice(third.id, g3.clientFor);
+  const s3 = await eRun(third.id);
+  check("pco1: one person still being worked, one worked with no email: room for one, the next past it", s3.written === 1 && s3.over_room === 1, JSON.stringify({ w: s3.written, o: s3.over_room }));
+  const p16 = await pRaw((await one(`SELECT id FROM enrich_rows WHERE table_id = $1 AND row_key = 'clay:770000016'`, [run.table_id])).id);
+  check("... under the company row the first pull built (no second row for the same domain)", p16.company_row === String(co1.id) &&
+    (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE table_id = $1 AND row_key = 'clay-co:pco1.cltest.example'`, [run.companies_table_id])).n === 1);
+  await cancelClayRun(pool, { id: third.id });
+
+  section("P7. heldPeople, and a lead run's stamp on both kinds of row");
+  const hp = await heldPeople(pool, { tag: T1, tableId: run.table_id, demo: false, limit: 4 });
+  check("heldPeople: the table's newest addresses first, then earlier Clay pulls', each once (https://www. and the key), at most the limit",
+    hp.length === 4 && new Set(hp).size === 4 && hp.every((u) => u.startsWith("https://www.linkedin.example/in/")), JSON.stringify(hp));
+  const link = { id: randomUUID(), step: "people_linkedin" };
+  const stampRun = (await pStart(T3, { clientRun: link, size: 25 })).run;
+  const g4 = scriptedRig({ pages: [[fakePerson(30, { co: 30 })]] });
+  await eSlice(stampRun.id, g4.clientFor);
+  const stamped = await all(
+    `SELECT row_key, client_run_id FROM enrich_rows WHERE (table_id = $1 AND source_id = $2) OR (table_id = $3 AND source_id = $4)`,
+    [stampRun.table_id, stampRun.source_id, stampRun.companies_table_id, stampRun.company_source_id]
+  );
+  check("a people pull a lead run started stamps its People rows and the company rows it built with the run's id",
+    stamped.length === 2 && stamped.every((x) => x.client_run_id === link.id) && stampRun.filters.client_run?.id === link.id, JSON.stringify(stamped));
+  await cancelClayRun(pool, { id: stampRun.id });
+
+  section("P8. The routes for people: the panel's plan by role, a Start, the poll");
+  const { T, route, call } = loader();
+  const setup = await route("clay/search/setup");
+  const runs = await route("clay/search/runs");
+  T.worker = {
+    id: "routes-test", online: true, seconds_ago: 2,
+    info: { capabilities: ["company_runs", "pipeline_v2", "clay_search"], clay: { key: true, demo: false, workspace: { id: E_WS, name: "Made-up workspace" } } },
+  };
+  T.role = "manager";
+  const ps = await call(setup.GET, { query: { tag: T2, kind: "people" } });
+  const pb = ps.body;
+  check("a manager reads the people panel: built, switched on (people runs, company pulls and Clay), the default size for people (200), no table yet",
+    ps.status === 200 && pb.built === true && pb.kind === "people" && pb.label === CLAY_LABELS.people && pb.blocked === null && pb.sizes.default === 200 && pb.table === null && !safeJson(pb).includes(KEY),
+    JSON.stringify({ st: ps.status, b: pb?.blocked, size: pb?.sizes, err: pb?.error ?? pb?.planError }));
+  check("... the plan: titles by role, people a company, the person's places, each query's text",
+    pb.plan?.people?.roles?.length >= 1 && pb.plan.people.perCompany === 2 && pb.plan.people.titleMode === "SMART" && pb.plan.people.excludeTitles.includes("intern") &&
+      pb.plan.queries.every((q) => q.text.startsWith("select from people") && q.role) && pb.plan.sent.places.some((x) => /Springfield/.test(x)) && pb.plan.blockers.length === 0,
+    JSON.stringify(pb?.plan).slice(0, 500));
+  T.audits = [];
+  const st = await call(runs.POST, { body: { tag: T2, kind: "people", mode: "live", size: 25, version: pb.plan.version } });
+  check("a people Start: 201, kind people, its audit line names Find People", st.status === 201 && st.body.run?.kind === "people" &&
+    T.audits.some((a) => a.action === "clay_search_run" && a.details.includes(CLAY_LABELS.people) && a.details.includes(T2)), JSON.stringify(st.body));
+  const poll = await call(runs.GET, { query: { tag: T2, kind: "people" } });
+  check("the poll for people lists it", poll.status === 200 && poll.body.runs[0]?.id === st.body.run.id && poll.body.runs[0].kind === "people");
+  const ps2 = await call(setup.GET, { query: { tag: T2, kind: "people" } });
+  check("... and the panel now names the client's People table", ps2.body.table === st.body.run.table_id);
+  await cancelClayRun(pool, { id: st.body.run.id });
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+  T.role = null;
+}
+
 let eSaved = null;
 /** Every row parts E and R made, removed (also before they start, after a run that failed half way). */
 async function eCleanup() {
@@ -1764,10 +2190,11 @@ try {
   await partB();
   await partM();
   await partC();
-  eSaved = await all(`SELECT key, value FROM enrich_settings WHERE key IN ('company_pipeline', 'clay_search')`);
+  eSaved = await all(`SELECT key, value FROM enrich_settings WHERE key IN ('company_pipeline', 'clay_search', 'people_pipeline')`);
   await eCleanup();
   await partE();
   await partR();
+  await partP();
   await eRestore();
   await partS();
   await partH();
@@ -1781,13 +2208,13 @@ try {
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id LIKE 'cltest-%'`).catch(() => {});
   const left = await one(
     `SELECT (SELECT count(*) FROM clay_runs WHERE starts_with(client_tag, $1))::int + (SELECT count(*) FROM clay_client_records WHERE starts_with(client_tag, $1))::int
-          + (SELECT count(*) FROM clay_records WHERE clay_id LIKE '88000%')::int + (SELECT count(*) FROM enrich_tables WHERE starts_with(client_tag, $1))::int
+          + (SELECT count(*) FROM clay_records WHERE clay_id LIKE '88000%' OR clay_id LIKE '77000%')::int + (SELECT count(*) FROM enrich_tables WHERE starts_with(client_tag, $1))::int
           + (SELECT count(*) FROM client_tags WHERE starts_with(tag, $1))::int + (SELECT count(*) FROM enrich_originals WHERE starts_with(variant, lower($1)))::int AS n`,
     ["CLTEST_"]
   ).catch(() => ({ n: -1 }));
   check("Z. no made-up client, table, Clay pull, record or variant is left", left?.n === 0, JSON.stringify(left));
   check("Z. the switches parts E and R changed are back as they were",
-    eSaved !== null && same(await all(`SELECT key, value FROM enrich_settings WHERE key IN ('company_pipeline', 'clay_search') ORDER BY key`), [...eSaved].sort((a, b) => a.key.localeCompare(b.key))));
+    eSaved !== null && same(await all(`SELECT key, value FROM enrich_settings WHERE key IN ('company_pipeline', 'clay_search', 'people_pipeline') ORDER BY key`), [...eSaved].sort((a, b) => a.key.localeCompare(b.key))));
   check("Z. the engine's log lines hold no key", eLogs.length > 0 && !eLogs.some((l) => l.includes(KEY)), String(eLogs.length));
   const back = savedRows ? await all(`SELECT key, value FROM enrich_settings WHERE key = ANY($1::text[])`, [savedRows.map((r) => r.key)]) : [];
   check("Z. every settings row the route reads is back as it was", savedRows !== null && savedRows.every((r) => same(back.find((b) => b.key === r.key)?.value, r.value)));

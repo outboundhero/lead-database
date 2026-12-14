@@ -1,7 +1,7 @@
 // What the Clay tab's Clay searches panel reads (GET /api/clay/search/setup and
 // GET /api/clay/search/runs, migration 158): "Find Companies from LinkedIn
-// (Clay)" now, "Find People from LinkedIn (Clay)" next. Clay counts results,
-// not dollars, and has no count before a pull, so the panel shows the size to
+// (Clay)" and "Find People from LinkedIn (Clay)". Clay counts results, not
+// dollars, and has no count before a pull, so the panel shows the size to
 // pull, the results left in the workspace's period, the progress and Cancel.
 
 export type ClayKind = "companies" | "people";
@@ -20,14 +20,15 @@ export interface ClayRunView {
   workspace_id: string | null;
   /** Results Clay returned: each counts against the workspace's period allowance. */
   fetched: number;
-  /** New rows in the client's Companies table. */
+  /** New rows in the client's Companies table (people: its People table). */
   written: number;
-  /** Already in the client's Companies table, from any source (or this pull). */
+  /** Already in the client's table, from any source (or this pull). */
   already_held: number;
   /** From an earlier Clay pull of this client. */
   seen_before: number;
+  /** People past the room at their company (people a company, less those the client holds there). */
   over_room: number;
-  /** Skipped for another reason (no Clay id, the same record twice). */
+  /** Skipped for another reason (no Clay id, the same record twice, a person with no company). */
   skipped: number;
   /** Possibly used by calls that failed with no data. */
   lost_results: number;
@@ -75,8 +76,22 @@ export interface ClayQueryView {
   places: string[];
   /** Excluded keywords in it (the rest are checked after the pull). */
   keywords: number;
-  /** Domains the client holds, left out in it. */
+  /** Domains (people: LinkedIn addresses) the client holds, left out in it. */
   held: number;
+  /** People: the role its titles are (facility_office, operations, ceo, other, or all), and how many titles it holds. */
+  role?: string;
+  titles?: number;
+}
+
+/** What a Find People from LinkedIn (Clay) pull asks beyond a companies pull: the titles by role, and the person's own side. */
+export interface ClayPeoplePlanView {
+  /** SMART (Clay's meaning match), WORD (whole words) or STRICT (exact titles). */
+  titleMode: "SMART" | "WORD" | "STRICT";
+  roles: Array<{ role: string; label: string; titles: string[] }>;
+  excludeTitles: string[];
+  seniority: string[];
+  /** The most people a company: each query's limit, and across the queries less those the client holds there. */
+  perCompany: number;
 }
 
 /** What Clay will be asked for a client, and why anything is not. */
@@ -105,6 +120,8 @@ export interface ClayPlanView {
   queryChars: number;
   excludeMax: number;
   heldOffered: number;
+  /** Find People from LinkedIn (Clay) only. */
+  people: ClayPeoplePlanView | null;
 }
 
 /** Why a mode can or can't start: live needs CLAY_API_KEY on the worker, demo needs CLAY_DEMO=1 there. */
@@ -117,7 +134,7 @@ export interface ClayModeView {
 export interface ClaySearchSetup {
   tag: string;
   kind: ClayKind;
-  /** Only Find Companies from LinkedIn (Clay) is built yet. */
+  /** Whether this kind of pull is built (both are). */
   built: boolean;
   label: string;
   /** Why the switches keep a pull from starting (company pulls, the Clay searches, the client on both), or null. */
@@ -129,7 +146,7 @@ export interface ClaySearchSetup {
   plan: ClayPlanView | null;
   planError: string | null;
   runs: ClayRunView[];
-  /** The client's Companies (pipeline) table, once it has one. */
+  /** The client's table this kind writes into (Companies, or People for people), once it has one. */
   table: string | null;
   /** Whether this person may clear a pause (admin). */
   canClearPause: boolean;

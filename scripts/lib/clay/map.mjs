@@ -27,10 +27,44 @@
 // States" is assumed: city, state, country); the pilot reads real rows. A
 // location the office check can't place reads "Can't tell" and is never listed.
 //
+// A Clay person record (PublicApiPersonSearchResult; every field may be null):
+// clay_profile_id, name, first_name, last_name, linkedin_url, location {name
+// ("New York, New York, United States"), city, state_or_province} (no country
+// of its own: read from the last part of name when Clay lists it as one), and
+// matched_experiences [{company, title, location, start_date, end_date,
+// company_domain, is_current}]: only the jobs the query matched (the query asks
+// for the current one inside experiences.any(is_current = true ...)). No
+// clay_company_id, no company LinkedIn address, no email, no seniority.
+//
+// Its People (pipeline) row (key clay:<clay_profile_id>, held until the people
+// release queues it), Find People from LinkedIn (Clay):
+//   find_people_from_linkedin_company_url  P#1, the person source object the
+//                originals read, as sourceObject() builds it from an AI Ark
+//                person (check issue 2): { name, last_name,
+//                latest_experience_title and latest_experience_company (the
+//                current matched job's), url (the LinkedIn address),
+//                location_name, domain (the job's company domain) }. Filled, the
+//                paid Current Employer step (P#27) never runs: its condition
+//                asks for no latest_experience_company.
+//   written_city, written_state   the person's own place (Clay matched it)
+//   person_city, person_state, person_country   the same, the country from location.name
+//   company_website  https://<the job's company domain>
+//   company_row      the company row (the engine adds it: the client's row with
+//                    that domain from any source, else one built from the job)
+//   found_by clay, stage found ("No email yet" until a finder finds one),
+//   track and rank (the people tracks, as AI Ark people get them),
+//   person_first_name, person_last_name, source, person_clay_id, clay_run
+//
+// The company row built from a person's job (key clay-co:<company key>), free:
+// company, domain, website, offices (the job's place and the person's own, any
+// of them counts: no hq_only), source "Find People from LinkedIn (Clay): their
+// company", client_tag, clay_run (the pull's keywords are checked on it too).
+//
 // Plain JavaScript: the worker and the tests share it.
 
 import { clip } from "./client.mjs";
-import { CLAY_LABELS } from "./labels.mjs";
+import { isClayPersonCountry } from "./fields.mjs";
+import { CLAY_FOUND_BY, CLAY_LABELS } from "./labels.mjs";
 import { bareDomain } from "../enrich/domain.mjs";
 
 /** The most characters of a company's description kept, as AI Ark's rows keep. */
@@ -140,3 +174,188 @@ export function sane(v) {
   if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, sane(x)]));
   return v;
 }
+
+// ── Find People from LinkedIn (Clay) ────────────────────────────────────────
+
+/**
+ * A LinkedIn address as an exclusion identifier for a people query, from its
+ * key (linkedinKey): "https://www." and the key. Which identifiers
+ * clay.exclude_people_identifiers takes is not documented; a profile address
+ * is the likely one (the pilot checks).
+ */
+export const linkedinUrlOf = (key) => (key ? `https://www.${key}` : null);
+
+/**
+ * The job a person record was matched on: the first matched experience Clay
+ * marks current, else the first with no end date, else the first. Null when
+ * Clay matched none (the query always asks for the current job, so a
+ * well-formed answer has one).
+ *
+ * @param {Record<string, any> | null | undefined} record
+ * @returns {{ company: string, title: string, location: string, domain: string | null } | null}
+ */
+export function currentJob(record) {
+  const jobs = (Array.isArray(record?.matched_experiences) ? record.matched_experiences : []).filter((j) => j && typeof j === "object");
+  const job = jobs.find((j) => j.is_current === true) ?? jobs.find((j) => !text(j.end_date)) ?? jobs[0] ?? null;
+  if (!job) return null;
+  return { company: text(job.company), title: text(job.title), location: text(job.location), domain: bareDomain(job.company_domain) ?? null };
+}
+
+/**
+ * The parts of a place's text: "City, State, Country", "City, State" or
+ * "State" (the last part dropped as the country when Clay lists it as a
+ * person's country). Every part trimmed; empty when there is none.
+ */
+function placeParts(value) {
+  const parts = text(value).split(",").map((p) => p.trim()).filter(Boolean);
+  const country = parts.length > 1 && isClayPersonCountry(parts.at(-1)) ? /** @type {string} */ (parts.pop()) : "";
+  return { city: parts.length >= 2 ? parts[0] : "", state: parts.length >= 2 ? parts[1] : parts[0] ?? "", country };
+}
+
+/**
+ * The person's own place: Clay's city and state_or_province, else read from
+ * location.name, with the country from the last part of location.name (Clay's
+ * person record has no country field: an inference the pilot checks).
+ *
+ * @param {Record<string, any> | null | undefined} record
+ * @returns {{ city: string, state: string, country: string, name: string }}
+ */
+export function personPlaceOf(record) {
+  const loc = record?.location && typeof record.location === "object" ? record.location : {};
+  const name = text(loc.name);
+  const parsed = placeParts(name);
+  return {
+    city: text(loc.city) || parsed.city,
+    state: text(loc.state_or_province ?? loc.state) || parsed.state,
+    country: parsed.country,
+    name,
+  };
+}
+
+/**
+ * The person source object (P#1's place, the find_people_from_linkedin_company_url
+ * input) from a Clay person record, in the shape sourceObject()
+ * (people-template.mjs) gives an AI Ark person: every field text, "" when
+ * Clay has none. The title and company are the current matched job's.
+ *
+ * @param {Record<string, any> | null | undefined} record
+ * @returns {import("../enrich/people-template.mjs").PersonSource}
+ */
+export function personSourceObject(record) {
+  const r = record ?? {};
+  const job = currentJob(r);
+  const place = personPlaceOf(r);
+  return {
+    name: text(r.name) || [text(r.first_name), text(r.last_name)].filter(Boolean).join(" "),
+    last_name: text(r.last_name),
+    latest_experience_title: job?.title ?? "",
+    latest_experience_company: job?.company ?? "",
+    url: text(r.linkedin_url),
+    location_name: place.name || [place.city, place.state, place.country].filter(Boolean).join(", "),
+    domain: job?.domain ?? "",
+  };
+}
+
+/** A person's name as the dedupe keys it: its words, lower case, one space apart. */
+const nameWords = (v) => (text(v).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
+
+/**
+ * A person's name key: the name's words with their company's key (companyKey),
+ * so the same name at another company is another person. Null without either.
+ */
+export function nameKey(name, companyKeyValue) {
+  const n = nameWords(name);
+  return n && companyKeyValue ? `${n.slice(0, 200)}|${companyKeyValue}` : null;
+}
+
+/** A person's first and last name: Clay's, else the name split at its first space. */
+function namesOf(r) {
+  const full = text(r?.name);
+  const first = text(r?.first_name) || (full.includes(" ") ? full.slice(0, full.indexOf(" ")) : full);
+  const last = text(r?.last_name) || (full.includes(" ") ? full.slice(full.indexOf(" ") + 1) : "");
+  return { first, last };
+}
+
+/**
+ * The input cells of one Clay person's People (pipeline) row, all but
+ * company_row (the engine adds the company row's id): the source object as a
+ * JSON object, every other value text (empty ones left out).
+ *
+ * @param {Record<string, any>} record
+ * @param {{ runId: string, clientTag: string, track?: string | null, rank?: number | null, source?: string }} opts
+ * @returns {Record<string, any>}
+ */
+export function clayPersonInputs(record, { runId, clientTag, track = null, rank = null, source = CLAY_LABELS.people }) {
+  const r = record ?? {};
+  const so = sane(personSourceObject(r));
+  const place = personPlaceOf(r);
+  const { first, last } = namesOf(r);
+  const out = {
+    client_tag: text(clientTag),
+    company_website: so.domain ? `https://${so.domain}` : "",
+    written_city: place.city,
+    written_state: place.state,
+    found_by: CLAY_FOUND_BY,
+    stage: "found",
+    track: text(track),
+    rank: Number.isInteger(rank) ? String(rank) : "",
+    person_first_name: first,
+    person_last_name: last,
+    person_city: place.city,
+    person_state: place.state,
+    person_country: place.country,
+    source: text(source),
+    person_clay_id: clayIdOf(r.clay_profile_id) ?? "",
+    clay_run: text(runId),
+  };
+  const cells = Object.fromEntries(Object.entries(out).filter(([, v]) => v).map(([k, v]) => [k, clip(String(v).replace(/\u0000/g, ""), CELL_MAX)]));
+  return { find_people_from_linkedin_company_url: so, ...cells };
+}
+
+/** Text a Clay person's row is found by in the Clay tab's search box, until the worker adds what it found. */
+export function personSearchText(inputs) {
+  const so = inputs?.find_people_from_linkedin_company_url ?? {};
+  return clip([so.name, so.latest_experience_title, so.latest_experience_company, inputs?.person_city, inputs?.person_state]
+    .filter(Boolean).join(" ").toLowerCase(), 2_000);
+}
+
+/**
+ * The company row built from a person's job (free), when the client's
+ * Companies table has no row with its domain: the company's name and domain,
+ * its website, and as offices the job's place and the person's own (any of
+ * them counts for the client's area: no hq_only, as a LinkedIn person's
+ * company on AI Ark), the source, the table's own tag and the pull's id.
+ * Every value text, empty ones left out.
+ *
+ * @param {Record<string, any>} record  the person (their current matched job)
+ * @param {{ runId: string, clientTag: string }} opts
+ * @returns {Record<string, string>}
+ */
+export function personCompanyInputs(record, { runId, clientTag }) {
+  const job = currentJob(record);
+  const own = personPlaceOf(record);
+  const at = placeParts(job?.location);
+  const offices = [];
+  const add = (p) => {
+    if (!p.state && !p.city) return;
+    const o = { street: "", city: p.city, state: p.state, country: p.country || own.country, postal_code: "", hq: false };
+    if (!offices.some((x) => x.city.toLowerCase() === o.city.toLowerCase() && x.state.toLowerCase() === o.state.toLowerCase())) offices.push(o);
+  };
+  add(at);
+  add(own);
+  const domain = job?.domain ?? "";
+  const out = {
+    company: job?.company ?? "",
+    website: domain ? `https://${domain}` : "",
+    domain,
+    offices: offices.length ? JSON.stringify(offices) : "",
+    office_count: offices.length ? String(offices.length) : "",
+    source: CLAY_LABELS.peopleCompanies,
+    client_tag: text(clientTag),
+    clay_run: text(runId),
+  };
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v).map(([k, v]) => [k, clip(v.replace(/\u0000/g, ""), CELL_MAX)]));
+}
+
+/** The key of the company row built from a person's job: clay-co: and its company key (its domain, else name:<its name>). */
+export const personCompanyRowKey = (companyKeyValue) => `clay-co:${companyKeyValue}`;

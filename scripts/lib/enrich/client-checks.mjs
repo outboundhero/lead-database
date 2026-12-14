@@ -16,10 +16,12 @@
 //                      table), against the excluded keywords that pull kept
 //                      (filters.keywords: the standard ones, the built-in
 //                      competitors list and the client's own), found through
-//                      the row's source, as whole words; on a Find Companies
-//                      from LinkedIn (Clay) row, against its Clay pull's
-//                      keywords (clay_runs.filters.keywords.union, read
-//                      through the row's clay_run, migration 158), the same way
+//                      the row's source, as whole words; on a Clay row (a
+//                      Find Companies from LinkedIn (Clay) row, a Find People
+//                      from LinkedIn (Clay) row or the company row it built),
+//                      against its Clay pull's keywords
+//                      (clay_runs.filters.keywords.union, read through the
+//                      row's clay_run, migration 158), the same way
 //
 // Each mirrors the database's own rule (fn_client_eligibility_conditions):
 // exclusion terms match anywhere in the company name and industry, cleaning
@@ -538,10 +540,11 @@ export async function linkedinKeywordsOf(db, runId) {
 }
 
 /**
- * The excluded keywords a Find Companies from LinkedIn (Clay) pull stored
- * (clay_runs.filters.keywords.union: the standard ones, the built-in
- * competitors list and the client's own, all of them, in Clay's query or
- * not), lower case; null when the pull holds none (or before migration 158).
+ * The excluded keywords a Clay pull stored (Find Companies or Find People
+ * from LinkedIn (Clay); clay_runs.filters.keywords.union: the standard ones,
+ * the built-in competitors list and the client's own, all of them, in Clay's
+ * query or not), lower case; null when the pull holds none (or before
+ * migration 158).
  */
 export async function clayKeywordsOf(db, runId) {
   if (clayCache.has(runId)) return clayCache.get(runId);

@@ -10,12 +10,18 @@
 
 export const CLAY_LABELS = Object.freeze({
   companies: "Find Companies from LinkedIn (Clay)", // the pull, its enrich_sources label and its rows' source input
-  people: "Find People from LinkedIn (Clay)",
+  people: "Find People from LinkedIn (Clay)", // the pull, its People rows' delivery and source input
+  // A Find People pull's company rows: the company each person works at, built from their job (free) when the
+  // client's Companies table has no row with its domain yet. Starts with the people label, so isClaySource holds.
+  peopleCompanies: "Find People from LinkedIn (Clay): their company",
   projection: "LinkedIn (Clay)", // enrich_companies.source of a Clay row (the Companies tab's source)
 });
 
 /** The words a pull of each kind is shown with. */
 export const CLAY_PULL_LABEL = Object.freeze({ companies: CLAY_LABELS.companies, people: CLAY_LABELS.people });
+
+/** found_by on a Find People from LinkedIn (Clay) row of the People (pipeline) table (people-template.mjs). */
+export const CLAY_FOUND_BY = "clay";
 
 /** Does a row's source input name a Clay search? */
 export const isClaySource = (source) =>

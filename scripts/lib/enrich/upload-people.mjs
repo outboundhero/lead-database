@@ -17,6 +17,7 @@
 
 import { bareDomain } from "./domain.mjs";
 import { normTag } from "./settings.mjs";
+import { CLAY_FOUND_BY } from "../clay/labels.mjs";
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -75,12 +76,22 @@ export const FOUND_STALE_HOURS = 3;
 /** True on every row that is not an upload row. */
 export const NOT_UPLOAD_ROW = `{{found_by}} !== "${UPLOAD_FOUND_BY}"`;
 /**
- * A paid step on an upload row runs only for a person inside the client's area
- * and clear of its rules: an upload never checked them, and a person outside
- * them can't become "Approved email". On every other row it is true without
- * reading either cell.
+ * found_by of the rows whose person nobody checked against the client's area
+ * and rules before the row was written: an upload's (130), and a Find People
+ * from LinkedIn (Clay) row's (158: Clay's search asked for the client's places
+ * and part of its keywords, but its people are written as Clay returned them;
+ * an AI Ark person is checked before being bought).
  */
-export const UPLOAD_SPEND_GATE = `(${NOT_UPLOAD_ROW} || ({{in_area}} === true && !{{rule_match}}))`;
+export const UNSCREENED_FOUND_BY = Object.freeze([UPLOAD_FOUND_BY, CLAY_FOUND_BY]);
+/** True on every row that is neither an upload row nor a Clay row. */
+export const SCREENED_ROW = `(${UNSCREENED_FOUND_BY.map((f) => `{{found_by}} !== "${f}"`).join(" && ")})`;
+/**
+ * A paid step on an upload row, or a Clay row, runs only for a person inside
+ * the client's area and clear of its rules: nobody checked them before the
+ * row was written, and a person outside them can't become "Approved email".
+ * On every other row it is true without reading either cell.
+ */
+export const UPLOAD_SPEND_GATE = `(${SCREENED_ROW} || ({{in_area}} === true && !{{rule_match}}))`;
 /** The People columns whose run condition takes UPLOAD_SPEND_GATE: Reoon (P#11), Enrichley (P#13, P#49, P#54) and the finders (P#46 to P#48, P#51 to P#53). */
 export const UPLOAD_AREA_GATED = Object.freeze([
   "reoon_validation", "enrichly_validation",

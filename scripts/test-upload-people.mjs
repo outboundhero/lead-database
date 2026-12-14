@@ -196,8 +196,9 @@ async function partA() {
   check("every People step that can spend or reach a provider is gated: by area and rules, or never on an upload row",
     paid.every((k) => UPLOAD_AREA_GATED.includes(k) || UPLOAD_NEVER.includes(k)) && paid.length === UPLOAD_AREA_GATED.length + UPLOAD_NEVER.length,
     JSON.stringify(paid.filter((k) => !UPLOAD_AREA_GATED.includes(k) && !UPLOAD_NEVER.includes(k))));
-  check("the gates read found_by, and the area gate reads the area and the rules only on an upload row",
-    NOT_UPLOAD_ROW === `{{found_by}} !== "upload"` && UPLOAD_SPEND_GATE === `({{found_by}} !== "upload" || ({{in_area}} === true && !{{rule_match}}))`);
+  check("the gates read found_by, and the area gate reads the area and the rules only on an upload row (or a Find People from LinkedIn (Clay) row, 158)",
+    NOT_UPLOAD_ROW === `{{found_by}} !== "upload"` &&
+      UPLOAD_SPEND_GATE === `(({{found_by}} !== "upload" && {{found_by}} !== "clay") || ({{in_area}} === true && !{{rule_match}}))`);
   const sql130 = readFileSync(new URL("../supabase/migrations/130_upload_people.sql", import.meta.url), "utf8");
   check("approvedCell() is exactly the approved-email index's terms", sql130.includes(`WHERE ${approvedCell("x").replace(/x\./g, "")};`), approvedCell("x"));
 }

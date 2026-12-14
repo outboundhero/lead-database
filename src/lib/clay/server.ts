@@ -1,14 +1,14 @@
 import type { PoolClient } from "pg";
 import { workerState } from "@/lib/enrich/queries";
 import { hasPermission, type UserRole } from "@/types/auth";
-import type { ClayKind, ClayModeView, ClayPlanView, ClayQuotaView, ClayRunView, ClaySearchSetup } from "@/lib/clay/types";
+import type { ClayKind, ClayModeView, ClayPeoplePlanView, ClayPlanView, ClayQueryView, ClayQuotaView, ClayRunView, ClaySearchSetup } from "@/lib/clay/types";
 import { placeText } from "../../../scripts/lib/aiark/linkedin-settings.mjs";
 import { geoFor } from "../../../scripts/lib/enrich/client-checks.mjs";
 import { settingsFrom } from "../../../scripts/lib/enrich/settings.mjs";
 import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";
 import { claySwitchRefusal } from "../../../scripts/lib/clay/refusals.mjs";
 import {
-  CLAY_KINDS_BUILT, CLAY_SIZE_MAX, CLAY_SIZE_PRESETS, clayPlan, clayQuotaView, clayRunsFor, clayWorkerView, companiesTableOf, modeRefusal,
+  CLAY_KINDS_BUILT, CLAY_SIZE_MAX, CLAY_SIZE_PRESETS, clayPlan, clayQuotaView, clayRunsFor, clayTableOf, clayWorkerView, modeRefusal,
   workspaceFor, type WorkerNow,
 } from "../../../scripts/lib/clay/start.mjs";
 
@@ -65,14 +65,20 @@ export async function claySetup(c: PoolClient, { tag, kind, role }: { tag: strin
   if (built) {
     try {
       const { geo } = await geoFor(c);
-      const p = await clayPlan(c, { tag, kind: "companies", settings, demo: false, geo });
+      const p = await clayPlan(c, { tag, kind, settings, demo: false, geo });
       const search = p.effective.search ?? { notSearched: [] };
+      const sent = p.plan.sent as ClayPlanView["sent"] & Partial<ClayPeoplePlanView>;
       plan = {
         listsFrom: p.plan.lists.from,
         placesFrom: p.effective.from,
         version: p.version,
-        queries: p.plan.queries.map((q) => ({ text: q.text, chars: q.chars, places: q.places, keywords: q.keywords, held: q.held })),
-        sent: p.plan.sent,
+        queries: p.plan.queries.map((q: ClayQueryView) => ({
+          text: q.text, chars: q.chars, places: q.places, keywords: q.keywords, held: q.held, ...(q.role ? { role: q.role, titles: q.titles } : {}),
+        })),
+        sent: {
+          industries: sent.industries, excludeIndustries: sent.excludeIndustries, sizes: sent.sizes, sizeUnknown: sent.sizeUnknown, typesOut: sent.typesOut,
+          keywordsToFind: sent.keywordsToFind, places: sent.places, placesOut: sent.placesOut,
+        },
         keywords: { union: p.plan.keywords.union.length, inEveryQuery: p.plan.keywords.inEveryQuery, cut: p.plan.keywords.cut, cannot: p.plan.keywords.cannot },
         notSent: p.plan.notSent,
         notSearched: (search.notSearched ?? []).map((x: { entry: { country: string; state?: string; city?: string }; why: string }) => ({ place: placeText(x.entry, geo), why: x.why })),
@@ -81,6 +87,10 @@ export async function claySetup(c: PoolClient, { tag, kind, role }: { tag: strin
         queryChars: p.plan.queryChars,
         excludeMax: p.plan.excludeMax,
         heldOffered: p.plan.heldOffered,
+        people:
+          kind === "people" && sent.roles
+            ? { titleMode: sent.titleMode ?? "SMART", roles: sent.roles, excludeTitles: sent.excludeTitles ?? [], seniority: sent.seniority ?? [], perCompany: sent.perCompany ?? 0 }
+            : null,
       };
     } catch (e) {
       planError = e instanceof Error ? e.message.slice(0, 300) : "The plan could not be read";
@@ -99,7 +109,7 @@ export async function claySetup(c: PoolClient, { tag, kind, role }: { tag: strin
     plan,
     planError,
     runs: await clayRuns(c, tag, kind),
-    table: await companiesTableOf(c, tag),
+    table: await clayTableOf(c, tag, kind),
     canClearPause: hasPermission(role, "admin"),
   };
 }

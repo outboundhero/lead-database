@@ -4,12 +4,14 @@ import { withTx } from "@/lib/enrich/db";
 import { cleanTag, TAG_RE } from "@/lib/aiark/server";
 import { claySetup, isClayKind } from "@/lib/clay/server";
 
-// GET /api/clay/search/setup?tag=ABC&kind=companies: what the Clay tab's Clay
-// searches panel shows for a client (migration 158): why a pull can't start
-// (the switches, the worker, Clay paused, the reserve), what Clay will be
-// asked (the lists in use, the places searched and left out, the industries,
-// sizes and types, the keywords in the query and those checked after, what is
-// not sent and why, the held domains left out, and each query's exact text),
+// GET /api/clay/search/setup?tag=ABC&kind=companies|people: what the Clay
+// tab's Clay searches panel shows for a client (migration 158): why a pull
+// can't start (the switches, the worker, Clay paused, the reserve), what Clay
+// will be asked (the lists in use, the places searched and left out, for
+// people the titles by role, the titles left out, seniority and people a
+// company, the industries, sizes and types, the keywords in the query and
+// those checked after, what is not sent and why, the held domains or LinkedIn
+// addresses left out, and each query's exact text),
 // the workspace's search results left and when they reset, the sizes, and the
 // 10 newest pulls. Clay has no count before a pull, so there is none here.
 // Read-only; nothing is asked of Clay (the worker holds the only key). Manager

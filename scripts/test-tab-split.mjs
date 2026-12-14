@@ -3,9 +3,9 @@
 // the source of the pages and panels, plus the two small modules they share.
 //   A. the Clay tab starts no AI Ark pull: no sheet, no Pull companies / Find
 //      people buttons; an old ?pull= link goes to the same section of the AI Ark
-//      tab; its empty states point there; its "AI Ark runs" view stays. The one
-//      pull it starts is Clay's own search (migration 158): Find Companies from
-//      LinkedIn (Clay), through its own sheet and routes
+//      tab; its empty states point there; its "AI Ark runs" view stays. The two
+//      pulls it starts are Clay's own search (migration 158): Find Companies and
+//      Find People from LinkedIn (Clay), through their own sheet and routes
 //   B. src/components/clay/pull-sheets.tsx is gone, and nothing imports it
 //   C. the AI Ark tab: Pull people, Pull companies and Find people (?section=),
 //      the panels from the client alone, the anchors and the edit links, the
@@ -91,8 +91,9 @@ check("no note says rows come from pulls or people runs on the Companies tab",
     clay.includes("People arrive from people runs on the AI Ark tab (Find people)"));
 check("the Companies tab buttons stay", countOf(clay, "<Store /> Companies tab") === 2);
 const claySheet = source("src/components/clay/clay-search-sheet.tsx");
-check("the one pull it starts is Clay's own search: Find Companies from LinkedIn (Clay), from the Companies table's bar and the no-tables view, through its sheet and its routes",
+check("the pulls it starts are Clay's own search: Find Companies and Find People from LinkedIn (Clay), from the Companies and People tables' bars and the no-tables view, through their sheet and routes",
   clay.includes('import { ClaySearchSheet } from "@/components/clay/clay-search-sheet";') && countOf(clay, "<Search /> Find companies (Clay)") === 2 &&
+    countOf(clay, "<Search /> Find people (Clay)") === 2 && clay.includes('table.template === "people_v1" && (') && clay.includes('kind === "people" ? "people" : "companies"') &&
     clay.includes('table.template === "companies_v2" && (') && !/\/api\/(companies|aiark)\/[a-z/]*runs/.test(clay) &&
     claySheet.includes('"/api/clay/search/runs"') && claySheet.includes('"/api/clay/search/runs/cancel"') && !/\/api\/(companies|aiark)\//.test(claySheet));
 check("its AI Ark runs view stays as it was: the tab, the run picker and the AI Ark tab button",

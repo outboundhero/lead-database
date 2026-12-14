@@ -8,8 +8,8 @@ import { CLAY_LABELS } from "../../../../../../../scripts/lib/clay/labels.mjs";
 // POST /api/clay/search/runs/cancel {id}: stops a queued or running Clay pull
 // (migration 158). Nothing more is asked of Clay after the page in flight: the
 // worker sees the cancel before it asks for each page, and a page Clay already
-// answered is still written (Clay counted it). Every company pulled so far
-// stays in the client's table and is still worked. The pull's delivery gets
+// answered is still written (Clay counted it). Every company or person
+// pulled so far stays in the client's table and is still worked. The pull's delivery gets
 // its counts now. 409 when the pull is not queued or running. Manager and up.
 // Audit line clay_search_cancel.
 

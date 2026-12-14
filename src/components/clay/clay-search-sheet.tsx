@@ -13,18 +13,22 @@ import { Card, fmt } from "@/components/companies/pull-panel";
 import type { ClayKind, ClayMode, ClayQuotaView, ClayRunView, ClayRunsPoll, ClaySearchSetup } from "@/lib/clay/types";
 
 // The Clay searches panel of a client on the Clay tab (migration 158): "Find
-// Companies from LinkedIn (Clay)" now, into the client's Companies (pipeline)
-// table, where the pipeline works each company as it works an AI Ark one.
-// Clay counts results, not dollars, and can't count matches before a pull,
-// so the panel shows the size to pull, the workspace's search results left,
-// what Clay will be asked, the newest pulls with their progress, and Cancel.
+// Companies from LinkedIn (Clay)", into the client's Companies (pipeline)
+// table, where the pipeline works each company as it works an AI Ark one, and
+// "Find People from LinkedIn (Clay)", into its People (pipeline) table, where
+// each person gets a company row, the database check and then the email
+// finders. Clay counts results, not dollars, and can't count matches before a
+// pull, so the panel shows the size to pull, the workspace's search results
+// left, what Clay will be asked, the newest pulls with their progress, and
+// Cancel.
 // Read when it opens and polled only while it is open: every 5 s while a pull
 // is going, else every 20 s; a hung request is given up after 30 s.
 
 const ABOUT: Record<ClayKind, string> = {
   companies:
     "Companies from Clay's search, with their head office in the client's places, into its Companies table, where the pipeline finds their websites and general emails.",
-  people: "People from Clay's search in the client's places, into its People table, where the email finders run.",
+  people:
+    "People from Clay's search who live in the client's places, into its People table: each gets a company row and the database check, and the email finders look for the rest. Clay returns no emails.",
 };
 
 const STATUS: Record<string, { label: string; cls: string }> = {
@@ -93,7 +97,7 @@ function usePoll(on: boolean, busy: boolean, tick: () => Promise<void>) {
   }, [on, busy, tick]);
 }
 
-/** The Clay searches sheet of a client, opened from its Companies table on the Clay tab. */
+/** The Clay searches sheet of a client, opened from its Companies or People table on the Clay tab. */
 export function ClaySearchSheet({
   kind,
   tag,
@@ -169,7 +173,8 @@ function Body({ kind, tag, onChanged }: { kind: ClayKind; tag: string; onChanged
   }, [going, onChanged, load]);
 
   const cancel = async (run: ClayRunView) => {
-    if (!window.confirm("Cancel this Clay pull? Nothing more is asked of Clay. A page Clay already answered is still written, and every company pulled so far stays in the client's table and is still worked.")) return;
+    const what = run.kind === "people" ? "person" : "company";
+    if (!window.confirm(`Cancel this Clay pull? Nothing more is asked of Clay. A page Clay already answered is still written, and every ${what} pulled so far stays in the client's table and is still worked.`)) return;
     try {
       const res = await fetch("/api/clay/search/runs/cancel", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: run.id }) });
       const j = await res.json().catch(() => ({}));
@@ -202,7 +207,7 @@ function Body({ kind, tag, onChanged }: { kind: ClayKind; tag: string; onChanged
     return (
       <div className="px-4 pb-8">
         <Card title="Not built yet">
-          <p className="text-[13px] text-muted-foreground">{setup.label} comes in a later step. Find Companies from LinkedIn (Clay) is on the client&apos;s Companies table.</p>
+          <p className="text-[13px] text-muted-foreground">{setup.label} is not built on this server yet.</p>
         </Card>
       </div>
     );
@@ -333,7 +338,7 @@ function PullCard({
         setup.worker.workspace && mode === "live"
           ? `Uses the Clay workspace ${setup.worker.workspace.name ?? setup.worker.workspace.id}.`
           : mode === "demo"
-            ? "Demo: made-up companies, nothing is asked of Clay."
+            ? `Demo: made-up ${setup.kind === "people" ? "people" : "companies"}, nothing is asked of Clay.`
             : undefined
       }
       right={
@@ -346,6 +351,8 @@ function PullCard({
         <p className="text-muted-foreground">
           Clay doesn&apos;t count matches before a pull. A pull reads results until it has your size or Clay has no more, and every result counts against
           the workspace&apos;s search results, even one the client already has (those are left out of the table).
+          {setup.kind === "people" &&
+            " Clay returns no emails: each new person goes through the database check, and the email finders look for the rest (paid per call)."}
         </p>
         {q?.pause && (
           <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--warning)]/12 px-3 py-2 text-[12.5px] text-[var(--warning)]">
@@ -406,7 +413,8 @@ function PullCard({
         {last && (
           <p className="text-[12.5px] text-muted-foreground">
             Last pull ({day(last.finished_at ?? last.created_at)}): read {fmt(last.fetched)} of {fmt(last.size_requested)}, {fmt(last.written)} new,{" "}
-            {fmt(last.already_held)} already in the table, {fmt(last.seen_before)} from an earlier Clay pull.
+            {fmt(last.already_held)} already in the table, {fmt(last.seen_before)} from an earlier Clay pull
+            {last.over_room ? `, ${fmt(last.over_room)} past the people a company` : ""}.
             {last.stop_reason ? ` ${last.stop_reason}` : last.status === "done" && last.fetched + last.lost_results >= last.size_requested ? " Clay may have more." : ""}
           </p>
         )}
@@ -417,7 +425,7 @@ function PullCard({
           </Button>
           {setup.table && (
             <Link href={`/leads/clay?t=${setup.table}`} className="flex items-center gap-1 rounded-full bg-muted px-2.5 py-1 text-[12px] font-medium hover:bg-accent">
-              <Table2 className="size-3.5" /> Companies table
+              <Table2 className="size-3.5" /> {setup.kind === "people" ? "People table" : "Companies table"}
             </Link>
           )}
         </div>
@@ -459,6 +467,7 @@ function RunRow({ run, onCancel }: { run: ClayRunView; onCancel: () => void }) {
     `${fmt(run.written)} new`,
     run.already_held ? `${fmt(run.already_held)} already in the table` : "",
     run.seen_before ? `${fmt(run.seen_before)} from an earlier Clay pull` : "",
+    run.over_room ? `${fmt(run.over_room)} past the people a company` : "",
     run.skipped ? `${fmt(run.skipped)} skipped` : "",
     run.lost_results ? `${fmt(run.lost_results)} possibly used by answers that were lost` : "",
     run.queries > 1 ? `query ${fmt(Math.min(run.query_at + 1, run.queries))} of ${fmt(run.queries)}` : "",
@@ -518,6 +527,12 @@ function Line({ label, children }: { label: string; children: React.ReactNode })
 
 const listWords = (xs: string[], none = "none") => (xs.length ? xs.join(", ") : none);
 
+const TITLE_MODE: Record<string, string> = {
+  SMART: "matched by meaning (Clay's smart match)",
+  WORD: "matched as whole words",
+  STRICT: "matched exactly",
+};
+
 function PlanCard({ setup }: { setup: ClaySearchSetup }) {
   const [shown, setShown] = useState<number | null>(null);
   const p = setup.plan;
@@ -528,36 +543,56 @@ function PlanCard({ setup }: { setup: ClaySearchSetup }) {
       </Card>
     );
   }
+  const people = setup.kind === "people" ? p.people : null;
+  const kindWords = setup.kind === "people" ? "people" : "companies";
   const sizes = [
     ...p.sent.sizes.buckets.map((b) => `${b} employees`),
     ...p.sent.sizes.ranges.map((r) => (r.end === null ? `${fmt(r.start)} or more employees` : `${fmt(r.start)} to ${fmt(r.end)} employees`)),
   ];
+  const roleOf = (role: string | undefined) => people?.roles.find((r) => r.role === role)?.label ?? null;
   return (
     <Card
       title="What Clay will be asked"
       sub={
         p.listsFrom === "clay"
-          ? `${setup.tag}'s own Clay search lists (not the AI Ark tab's saved filters).`
-          : `The standard lists: ${setup.tag} has no Clay search lists of its own for companies.`
+          ? `${setup.tag}'s own Clay search lists for ${kindWords} (not the AI Ark tab's saved filters).`
+          : `The standard lists: ${setup.tag} has no Clay search lists of its own for ${kindWords}.`
       }
     >
       <div className="space-y-1.5 text-[12.5px]">
-        <Line label="Head office in">{listWords(p.sent.places)}</Line>
+        <Line label={people ? "Living in" : "Head office in"}>{listWords(p.sent.places)}</Line>
         {p.sent.placesOut.length > 0 && <Line label="Left out">{listWords(p.sent.placesOut)}</Line>}
         {p.notSearched.length > 0 && (
           <Line label="Not searched">{p.notSearched.map((x) => `${x.place} (${x.why})`).join("; ")}</Line>
         )}
-        <Line label="Industries">{listWords(p.sent.industries, "any")}</Line>
+        {people && (
+          <>
+            {people.roles.map((r) => (
+              <Line key={r.role} label={people.roles.length > 1 ? `Titles: ${r.label}` : "Titles"}>
+                {listWords(r.titles)} ({TITLE_MODE[people.titleMode] ?? people.titleMode})
+              </Line>
+            ))}
+            {people.roles.length === 0 && <Line label="Titles">none</Line>}
+            {people.excludeTitles.length > 0 && <Line label="Titles left out">{listWords(people.excludeTitles)}</Line>}
+            {people.seniority.length > 0 && <Line label="Seniority">{listWords(people.seniority)}</Line>}
+            <Line label="People a company">
+              At most {fmt(people.perCompany)}, less the people {setup.tag}&apos;s People table holds there (with a usable email, or still being worked)
+            </Line>
+          </>
+        )}
+        <Line label={people ? "Employer's industries" : "Industries"}>{listWords(p.sent.industries, "any")}</Line>
         {p.sent.excludeIndustries.length > 0 && <Line label="Industries left out">{listWords(p.sent.excludeIndustries)}</Line>}
-        <Line label="Sizes">{sizes.length ? `${sizes.join(", ")}${p.sent.sizeUnknown ? ", or size not known" : ""}` : "any"}</Line>
+        <Line label={people ? "Employer's size" : "Sizes"}>{sizes.length ? `${sizes.join(", ")}${p.sent.sizeUnknown ? ", or size not known" : ""}` : "any"}</Line>
         <Line label="Company types left out">{listWords(p.sent.typesOut)}</Line>
         {p.sent.keywordsToFind.length > 0 && <Line label="Keywords to find">{listWords(p.sent.keywordsToFind)}</Line>}
         <Line label="Excluded keywords">
           {fmt(p.keywords.union)} in all: {fmt(p.keywords.inEveryQuery.length)} in the query
           {p.keywords.cut.length ? `, ${fmt(p.keywords.cut.length)} checked after the pull only (no room in the query)` : ""}. Every one is checked after the pull.
         </Line>
-        <Line label="Held domains left out">
-          {p.queries.length ? `${fmt(Math.min(...p.queries.map((x) => x.held)))} of the ${fmt(p.heldOffered)} newest the client holds` : "none"}
+        <Line label={people ? "Held people left out" : "Held domains left out"}>
+          {p.queries.length
+            ? `${fmt(Math.min(...p.queries.map((x) => x.held)))} of the ${fmt(p.heldOffered)} newest ${people ? "LinkedIn addresses" : "domains"} the client holds`
+            : "none"}
         </Line>
         {p.notSent.length > 0 && (
           <Line label="Not sent">
@@ -582,7 +617,8 @@ function PlanCard({ setup }: { setup: ClaySearchSetup }) {
           <div key={i} className="pt-1">
             <button type="button" className="flex items-center gap-1 text-[12.5px] font-medium text-primary" onClick={() => setShown(shown === i ? null : i)}>
               {shown === i ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-              Show the query{p.queries.length > 1 ? ` ${i + 1} of ${p.queries.length}` : ""} ({fmt(query.chars)} of {fmt(p.queryChars)} characters)
+              Show the query{p.queries.length > 1 ? ` ${i + 1} of ${p.queries.length}` : ""}
+              {roleOf(query.role) && people && people.roles.length > 1 ? `, ${roleOf(query.role)}` : ""} ({fmt(query.chars)} of {fmt(p.queryChars)} characters)
             </button>
             {shown === i && (
               <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-muted p-3 font-mono text-[11.5px]">{query.text}</pre>

@@ -112,7 +112,9 @@ export const COMPANY_MAPS_INPUT_KEYS = Object.freeze([
  * (migration 158, scripts/lib/clay/map.mjs), beside the shared ones and
  * hq_only: clay_id (Clay's id for the company: the row's key is clay: and it)
  * and clay_run (the pull's id: the client's exclusion check also reads that
- * pull's excluded keywords). Absent on every other row.
+ * pull's excluded keywords). A Find People from LinkedIn (Clay) pull writes
+ * clay_run alone on the company rows it builds from its people's jobs (key
+ * clay-co:, no hq_only: any of their places counts). Absent on every other row.
  */
 export const COMPANY_CLAY_INPUT_KEYS = Object.freeze(["clay_id", "clay_run"]);
 
@@ -354,7 +356,7 @@ const PHASE1 = {
   },
   source: {
     name: "Source", kind: "input", provider: BOTH,
-    description: "AI Ark pull: bought by the pull. Copied from an earlier pull: bought for any client before, inside this client's places, and copied for free. LinkedIn companies (AI Ark): bought or copied by a LinkedIn pull. LinkedIn people (AI Ark): the company of a person a LinkedIn people run bought. Google Maps: a place the GMaps Scraper app sent to the client's inbound URL. Find Companies from LinkedIn (Clay): a company Clay's search returned.",
+    description: "AI Ark pull: bought by the pull. Copied from an earlier pull: bought for any client before, inside this client's places, and copied for free. LinkedIn companies (AI Ark): bought or copied by a LinkedIn pull. LinkedIn people (AI Ark): the company of a person a LinkedIn people run bought. Google Maps: a place the GMaps Scraper app sent to the client's inbound URL. Find Companies from LinkedIn (Clay): a company Clay's search returned. Find People from LinkedIn (Clay): their company: a company a Clay people pull built from a person's job, when the client had no row with its domain.",
   },
   client_tag: { name: "Client tag", kind: "input", provider: BOTH, description: "The table's own client tag, written on every row by the pull or the inbound URL (C#9)." },
   hq_only: {
@@ -371,7 +373,7 @@ const PHASE1 = {
   },
   clay_run: {
     name: "Clay pull", kind: "input", provider: CLAY, hidden: true,
-    description: "The Find Companies from LinkedIn (Clay) pull that wrote the row: its excluded keywords (the standard ones, the built-in competitors list and the client's own, all of them, in Clay's query or not) are checked with the client's exclusion terms.",
+    description: "The Clay pull that wrote the row (Find Companies from LinkedIn (Clay), or Find People from LinkedIn (Clay) for a company it built from a person's job): its excluded keywords (the standard ones, the built-in competitors list and the client's own, all of them, in Clay's query or not) are checked with the client's exclusion terms.",
   },
   place_id: {
     name: "Place id", kind: "input", provider: MAPS,
@@ -395,8 +397,8 @@ const PHASE1 = {
   },
   office: {
     name: "Office in the client's area", kind: "action", action: "client_office", data_type: "json", provider: "Client rules",
-    inputs: { offices: "{{offices}}", hq_only: "{{hq_only}}", place_id: "{{place_id}}", cid: "{{cid}}", clay_id: "{{clay_id}}" },
-    description: "Checks every office against the client's places and excluded places, exactly as the send gate would place a lead there. The head office when it is inside, else the first office inside. Outside: no office is. Can't tell: AI Ark gave no state the lead database could place. On a LinkedIn pull's row only the head office counts: Outside (head office) when it is not inside. On a Google Maps row (its place id or cid is set) the place itself is the one office. On a Clay row (its Clay id is set) the head office Clay gave is the one office, judged alone.",
+    inputs: { offices: "{{offices}}", hq_only: "{{hq_only}}", place_id: "{{place_id}}", cid: "{{cid}}", clay_id: "{{clay_id}}", clay_run: "{{clay_run}}" },
+    description: "Checks every office against the client's places and excluded places, exactly as the send gate would place a lead there. The head office when it is inside, else the first office inside. Outside: no office is. Can't tell: AI Ark gave no state the lead database could place. On a LinkedIn pull's row only the head office counts: Outside (head office) when it is not inside. On a Google Maps row (its place id or cid is set) the place itself is the one office. On a Clay row (its Clay id is set) the head office Clay gave is the one office, judged alone; on a company a Find People from LinkedIn (Clay) pull built from a person's job, the places Clay gave for the person, any of them counting.",
   },
   use_city: { name: "City", kind: "formula", formula: "{{office}}?.office?.city", description: "The office's city (in C#7's place)." },
   use_state: { name: "State", kind: "formula", formula: "{{office}}?.office?.state", description: "The office's state, as a code (in C#8's place)." },

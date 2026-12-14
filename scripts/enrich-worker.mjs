@@ -165,8 +165,8 @@
 // never in a log line, the heartbeat or the database. With it, the worker reads
 // the key's workspace once at the start and the free credit balance every 15
 // minutes, for the heartbeat (info.clay), and its Clay loop works the Clay
-// tab's pulls (Find Companies from LinkedIn (Clay)), each page spending Clay
-// search results. CLAY_RPS (1): Clay calls a second. CLAY_DEMO=1: demo Clay
+// tab's pulls (Find Companies and Find People from LinkedIn (Clay)), each page
+// spending Clay search results. CLAY_RPS (1): Clay calls a second. CLAY_DEMO=1: demo Clay
 // searches with made-up records (local work only).
 // ENRICH_CONCURRENCY (6), ENRICH_POLL_MS (2000: the wait when nothing is
 // claimable), ENRICH_STALE_MIN (15), ENRICH_WORKER_ID ("enrich-worker"),
@@ -1144,9 +1144,11 @@ async function clayHealthStep() {
 }
 
 // ── Clay pulls (migration 158): their own loop ──────────────────────────────
-// Find Companies from LinkedIn (Clay), started on the Clay tab: one slice at a
-// time (scripts/lib/clay/runs.mjs advanceOneClayRun: one page of a pull,
-// written in one statement), beside the AI Ark loop and never sharing its
+// Find Companies and Find People from LinkedIn (Clay), started on the Clay tab:
+// one slice at a time (scripts/lib/clay/runs.mjs advanceOneClayRun: one page of
+// a pull, written in one statement; a people page's held People rows are
+// released by the housekeeping's people release, under people runs), beside
+// the AI Ark loop and never sharing its
 // throttle (Clay's own pace: one call at a time, CLAY_RPS a second, shared with
 // the free reads above). Its statements run on a pool of their own. A stopping
 // worker asks Clay nothing new (every wait ends), writes the page in flight and

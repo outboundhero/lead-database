@@ -9,7 +9,7 @@
 //                       `industry`, people `company.industry`
 //   company_size        company size buckets: `company_size`
 //   company_type        company types: `company_type`
-//   seniority           an experience's seniority (people)
+//   seniority           an experience's seniority (people: inside `experiences.any(...)`)
 //   country_name        an office's country (companies: `locations.any(country_name ...)`)
 //   location_country    a person's own country (people: `location_country`)
 //
@@ -262,6 +262,32 @@ export const CLAY_SENIORITY = Object.freeze([
  * a company with no type is kept.
  */
 export const COMPANY_TYPES_LEFT_OUT = Object.freeze(["Government Agency", "Self Employed"]);
+
+/**
+ * The stored seniority codes (AI Ark's, filters.mjs SENIORITY: the client's
+ * Clay lists were stored in that shape, clay-lists.mjs) as Clay's levels.
+ */
+export const CLAY_SENIORITY_OF = Object.freeze({
+  founder: "Founder", owner: "Owner", partner: "Partner", c_suite: "C-suite", vp: "VP", director: "Director", head: "Head",
+  manager: "Manager", senior: "Senior", mid_level: "Mid-level", entry: "Entry", intern: "Intern / In Training",
+});
+
+const SENIORITY_BY_KEY = new Map(CLAY_SENIORITY.map((v) => [v.toLowerCase(), v]));
+
+/**
+ * Clay's level for a stored seniority: an AI Ark code (CLAY_SENIORITY_OF),
+ * or one of Clay's own level names (a level AI Ark could not take, kept in
+ * not_sent), matched ignoring case; null when Clay has no such level.
+ *
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+export function claySeniority(value) {
+  const s = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  const code = /** @type {Record<string, string>} */ (CLAY_SENIORITY_OF)[s.toLowerCase().replace(/[\s-]+/g, "_")];
+  return code ?? SENIORITY_BY_KEY.get(s.toLowerCase()) ?? null;
+}
 
 const INDUSTRY_BY_KEY = new Map(CLAY_INDUSTRIES.map((v) => [keyOf(v), v]));
 const COUNTRIES = new Set(CLAY_COUNTRY_NAMES);

@@ -62,8 +62,10 @@ import { LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 // provider. Every AI Ark pull (people, companies, and LinkedIn (AI Ark data))
 // starts on the AI Ark tab (2026-12-12), and its rows land in these tables.
 // Clay's own search starts here (migration 158): "Find Companies from LinkedIn
-// (Clay)" opens from a client's Companies table (and from ?client=TAG&clay=
-// companies), and its rows land in that table; the worker asks Clay.
+// (Clay)" opens from a client's Companies table and "Find People from
+// LinkedIn (Clay)" from its People table (and both from the "no tables yet"
+// view and ?client=TAG&clay=companies|people); their rows land in those
+// tables, and the worker asks Clay.
 
 const KIND_TABS: { kind: EnrichTableSummary["kind"]; label: string }[] = [
   { kind: "companies", label: "Companies" },
@@ -123,7 +125,7 @@ const TEMPLATE_NOTE: Partial<Record<EnrichTableSummary["kind"], string>> = {
   companies:
     "Companies arrive from pulls on the AI Ark tab (Pull companies), from Clay's search (Find Companies from LinkedIn (Clay), the button above the table), and Google Maps places from the client's inbound URL (Inbound URLs, at the top). The places wait, held, until the client is switched on.",
   people:
-    `People arrive from people runs on the AI Ark tab (Find people): people at the client's companies, or in its places with ${LINKEDIN_SHOWN}, bought from AI Ark, or reused free when an earlier run already bought them. With the AI searches switched on, the Companies table writes the people its searches find here too. The no-email rows of the client's uploads arrive here as well, held until the client is on People runs.`,
+    `People arrive from people runs on the AI Ark tab (Find people): people at the client's companies, or in its places with ${LINKEDIN_SHOWN}, bought from AI Ark, or reused free when an earlier run already bought them. From Clay's search too (Find People from LinkedIn (Clay), the button above the table), held until the client is on People runs, each with a company row; Clay gives no emails, so the email finders look for them. With the AI searches switched on, the Companies table writes the people its searches find here too. The no-email rows of the client's uploads arrive here as well, held until the client is on People runs.`,
   inboxes:
     "General inboxes arrive from the Companies table: each general email its steps find becomes a row here, up to the settings' number of inboxes per company, and is checked as the originals check it.",
 };
@@ -212,11 +214,11 @@ function ClayTab() {
   const [setupTick, setSetupTick] = useState(0);
   const linkClient = params.get("client")?.trim().toUpperCase() || null;
   const linkKind = params.get("kind") === "people" ? "people" : "companies";
-  // The Clay searches sheet (158): opened from a client's Companies table, its "no tables yet" view, or the address
-  // (?client=TAG&clay=companies).
+  // The Clay searches sheet (158): opened from a client's Companies or People table, its "no tables yet" view, or the
+  // address (?client=TAG&clay=companies|people).
   const [claySheet, setClaySheet] = useState<{ open: boolean; tag: string | null; kind: ClayKind }>(() => {
     const kind = params.get("clay");
-    return { open: Boolean(linkClient) && kind === "companies", tag: linkClient, kind: "companies" };
+    return { open: Boolean(linkClient) && (kind === "companies" || kind === "people"), tag: linkClient, kind: kind === "people" ? "people" : "companies" };
   });
   // Pulls left this tab for the AI Ark tab (2026-12-12). An old link that opened a pull here
   // (?client=TAG&kind=…&pull=companies|people, the Companies tab's until then) opens the same
@@ -398,6 +400,9 @@ function ClayTab() {
             <Button size="sm" variant="outline" onClick={() => setClaySheet({ open: true, tag: bareTag, kind: "companies" })}>
               <Search /> Find companies (Clay)
             </Button>
+            <Button size="sm" variant="outline" onClick={() => setClaySheet({ open: true, tag: bareTag, kind: "people" })}>
+              <Search /> Find people (Clay)
+            </Button>
             <Button size="sm" variant="outline" onClick={() => router.push(`/leads/companies?client=${encodeURIComponent(bareTag)}`)}>
               <Store /> Companies tab
             </Button>
@@ -515,7 +520,7 @@ function ClayTab() {
             onOpenInbound={() => setInboundOpen(true)}
             setupTick={setupTick}
             onEditPrompt={(focus) => setSetup({ open: true, tag: table.client_tag, tab: "prompts", focus })}
-            onOpenClay={() => setClaySheet({ open: true, tag: table.client_tag, kind: "companies" })}
+            onOpenClay={(kind) => setClaySheet({ open: true, tag: table.client_tag, kind })}
           />
         </>
       )}
@@ -683,8 +688,8 @@ function TableView({
   setupTick: number;
   /** Opens the Client setup sheet on a personalisation step's prompt. */
   onEditPrompt: (focus: PromptFocus) => void;
-  /** Opens the client's Clay searches sheet (Find Companies from LinkedIn (Clay)). */
-  onOpenClay: () => void;
+  /** Opens the client's Clay searches sheet (Find Companies or Find People from LinkedIn (Clay)). */
+  onOpenClay: (kind: ClayKind) => void;
 }) {
   const canDelete = useHasPermission("admin");
   // An AI Ark run's table: its rows come from AI Ark, never from a CSV.
@@ -937,8 +942,13 @@ function TableView({
             <RefreshCw />
           </Button>
           {table.template === "companies_v2" && (
-            <Button size="sm" variant="outline" onClick={onOpenClay} title="Find Companies from LinkedIn (Clay): companies from Clay's search into this table">
+            <Button size="sm" variant="outline" onClick={() => onOpenClay("companies")} title="Find Companies from LinkedIn (Clay): companies from Clay's search into this table">
               <Search /> Find companies (Clay)
+            </Button>
+          )}
+          {table.template === "people_v1" && (
+            <Button size="sm" variant="outline" onClick={() => onOpenClay("people")} title="Find People from LinkedIn (Clay): people from Clay's search into this table">
+              <Search /> Find people (Clay)
             </Button>
           )}
           {takesCsv && (

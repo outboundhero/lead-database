@@ -23,6 +23,14 @@
 //     row and no AI Ark record: the person's name, title, company, website,
 //     LinkedIn link and place are the written values. The worker releases them
 //     only while the client is on the people_pipeline switch.
+//   - Find People from LinkedIn (Clay) (migration 158, scripts/lib/clay/):
+//     held rows keyed "clay:<clay_profile_id>", found_by clay, stage found,
+//     the source object (P#1) built from Clay's record as sourceObject() builds
+//     it from AI Ark's (so the paid Current Employer step never runs on one),
+//     the person's own place as the written city and state, a company row (the
+//     client's with that domain, else one built from the person's job),
+//     person_clay_id and clay_run (the pull: its excluded keywords are checked
+//     by rule_match). The worker releases them as an upload's.
 // Each writer writes input cells only (PEOPLE_INPUTS); every other column is
 // worked by the engine.
 //
@@ -36,10 +44,13 @@
 // Current Employer and the personalisation steps never run on one
 // (UPLOAD_NEVER): their answers never reach the lead a found email becomes.
 // The clause is added to the original's run condition (applyChanges "and");
-// on every other row it is true without reading the area or the rules.
+// on every other row it is true without reading the area or the rules. A
+// Clay row (158) takes the area gate too (nobody checked its person before
+// the row was written either), never UPLOAD_NEVER: its answers reach its lead.
 
 import { TRACKS } from "./settings.mjs";
 import { bareDomain } from "./domain.mjs";
+import { CLAY_FOUND_BY } from "../clay/labels.mjs";
 import { compileColumn, parseFrom, refMap } from "./compile-original.mjs";
 import { CLAY_TOOL_ACTIONS, toolInputs } from "./clay-tools.mjs";
 import { ORIGINAL_KEYS } from "./original-keys.mjs";
@@ -52,7 +63,7 @@ export const PEOPLE_TABLE_NAME = "People (pipeline)";
 /** stage: how the row came. */
 export const PEOPLE_STAGES = Object.freeze(["bought", "no_email", "copied", "found", UPLOAD_STAGE]);
 /** found_by: who found the person. */
-export const PEOPLE_FOUND_BY = Object.freeze(["aiark", "linkedin", "facilities_1", "facilities_2", "ceo", UPLOAD_FOUND_BY]);
+export const PEOPLE_FOUND_BY = Object.freeze(["aiark", "linkedin", "facilities_1", "facilities_2", "ceo", UPLOAD_FOUND_BY, CLAY_FOUND_BY]);
 /** The AI searches' write-to columns on the company row, the writer each one is, and its track. */
 export const PEOPLE_WRITERS = Object.freeze({
   person_2_facilities_1_write_to: { found_by: "facilities_1", track: "operations" }, // C#43, from C#41
@@ -87,7 +98,7 @@ export const writtenKey = (key) => `written_${key}`;
  * @type {ReadonlyArray<{ key: string, from: string | null, description: string }>}
  */
 export const PEOPLE_INPUTS = Object.freeze([
-  { key: "find_people_from_linkedin_company_url", from: "P#1", description: "The person source object the originals read, built from AI Ark's record by sourceObject(): { name, last_name, latest_experience_title, latest_experience_company, url, location_name, domain }. A JSON object, not text. Written by AI Ark people runs; empty for write-to people." },
+  { key: "find_people_from_linkedin_company_url", from: "P#1", description: "The person source object the originals read, built from AI Ark's record by sourceObject(), or from Clay's (the current matched job) by personSourceObject() in scripts/lib/clay/map.mjs: { name, last_name, latest_experience_title, latest_experience_company, url, location_name, domain }. A JSON object, not text. Written by AI Ark people runs and Find People from LinkedIn (Clay); empty for write-to people." },
   { key: "email", from: "P#9", description: "The person's email, lower case: AI Ark's (Export Single, or the registry's on a copy). Empty for a person bought with no email and for write-to people." },
   { key: "client_tag", from: "P#26", description: "The table's own tag (the write-tos' mapping writes it too, and must match)." },
   { key: "additional_category", from: "P#35", description: "Always empty: no source fills it." },
@@ -99,7 +110,7 @@ export const PEOPLE_INPUTS = Object.freeze([
   { key: "company_row", from: null, description: "The company row's id (enrich_rows.id of the client's Companies (pipeline) table), as text." },
   { key: "company_aiark_id", from: null, description: "AI Ark's company id." },
   { key: "person_aiark_id", from: null, description: "AI Ark's person id. Empty for write-to people." },
-  { key: "found_by", from: null, description: "aiark, linkedin, facilities_1, facilities_2, ceo, or upload (a row an upload kept back for having no usable email)." },
+  { key: "found_by", from: null, description: "aiark, linkedin, facilities_1, facilities_2, ceo, upload (a row an upload kept back for having no usable email), or clay (Find People from LinkedIn (Clay))." },
   { key: "stage", from: null, description: "bought, no_email, copied, found, or uploaded (an upload's row)." },
   { key: "track", from: null, description: "operations, facility_office or ceo: the candidate's track, or the writer's." },
   { key: "rank", from: null, description: "The candidate's rank in its track (the index of the first phrase its title holds), as text." },
@@ -113,7 +124,9 @@ export const PEOPLE_INPUTS = Object.freeze([
   { key: "aiark_email_status", from: null, description: "AI Ark's own check of the email: VALID, INVALID (reason) or PENDING." },
   { key: "aiark_email_domain_type", from: null, description: "SMTP, CATCH_ALL or UNKNOWN, as AI Ark reports the mailbox." },
   { key: "pulled_before", from: null, description: "Filled when the person was bought before by another run (copies)." },
-  { key: "source", from: null, description: "Where the row came from, shown on the Clay tab (\"AI Ark people run\", \"LinkedIn people run (AI Ark)\", \"Copied from an earlier run (no charge)\", \"AI search (write-to)\", \"Upload: <file name>\")." },
+  { key: "source", from: null, description: "Where the row came from, shown on the Clay tab (\"AI Ark people run\", \"LinkedIn people run (AI Ark)\", \"Copied from an earlier run (no charge)\", \"AI search (write-to)\", \"Upload: <file name>\", \"Find People from LinkedIn (Clay)\")." },
+  { key: "person_clay_id", from: null, description: "Clay's id for the person (clay_profile_id), on a Find People from LinkedIn (Clay) row: its key is clay: and this id, so each Clay person is stored once per client (migration 158)." },
+  { key: "clay_run", from: null, description: "The Find People from LinkedIn (Clay) pull that wrote the row: its excluded keywords (the standard ones, the built-in competitors list and the client's own, in Clay's query or not) are checked with the client's exclusion terms (rule_match)." },
 ]);
 
 export const PEOPLE_INPUT_KEYS = Object.freeze(PEOPLE_INPUTS.map((c) => c.key));
@@ -125,7 +138,10 @@ export const PEOPLE_INPUT_KEYS = Object.freeze(PEOPLE_INPUTS.map((c) => c.key));
  * UPLOAD_AREA_GATED and UPLOAD_NEVER (upload-people.mjs) gets its gate here.
  */
 const UPLOAD_GATES = Object.freeze({
-  area: Object.freeze({ in: "run_if", and: UPLOAD_SPEND_GATE, why: "On an upload row: only for a person inside the client's area and clear of its rules (130)." }),
+  area: Object.freeze({
+    in: "run_if", and: UPLOAD_SPEND_GATE,
+    why: "On an upload row or a Find People from LinkedIn (Clay) row: only for a person inside the client's area and clear of its rules (130, 158).",
+  }),
   never: Object.freeze({ in: "run_if", and: NOT_UPLOAD_ROW, why: "Never on an upload row: its answer never reaches the lead (130)." }),
 });
 
@@ -169,8 +185,10 @@ export const PEOPLE_COLUMNS = Object.freeze([
       last_name: "{{person_last_name}} || {{use_last_name}}",
       full_name: "{{full_name}}",
       company: "{{company}}",
-      // An upload's row has no company row: its own website's domain then (130). Every other row reads the company row's, as before.
-      domain: `{{found_by}} === "${UPLOAD_FOUND_BY}" ? ({{lookup_company_data}}?.row?.use_domain || {{use_domain}}) : {{lookup_company_data}}?.row?.use_domain`,
+      // An upload's row has no company row: its own website's domain then (130). A Clay row's company row may not be
+      // worked yet when it is (one built from the person's job): its own company website's domain then (158). Every other
+      // row reads the company row's, as before.
+      domain: `({{found_by}} === "${UPLOAD_FOUND_BY}" || {{found_by}} === "${CLAY_FOUND_BY}") ? ({{lookup_company_data}}?.row?.use_domain || {{use_domain}}) : {{lookup_company_data}}?.row?.use_domain`,
     },
     note: "The AI Ark tab's check with explicit inputs (2A.4), in DUPE CHECK's place: the address in leads, the Email Bison copy and the never-contact list; with no address, the person's likely addresses at the company's domain (an upload's row: the uploaded website's), then the same name and company. A Preview's masked last name fits by its letters.",
   },
@@ -181,8 +199,8 @@ export const PEOPLE_COLUMNS = Object.freeze([
   },
   {
     key: "rule_match", from: null, kind: "action", action: "client_exclusions", provider: "Client rules",
-    inputs: { company: "{{company}}", industry: "{{category}}", description: "{{sub_category}}", title: "{{title}}" },
-    note: "The client's exclusion terms on the company, its category and sub-category, and for cleaning clients the title.",
+    inputs: { company: "{{company}}", industry: "{{category}}", description: "{{sub_category}}", title: "{{title}}", clay_run: "{{clay_run}}" },
+    note: "The client's exclusion terms on the company, its category and sub-category, and for cleaning clients the title. On a Find People from LinkedIn (Clay) row, its Clay pull's excluded keywords too, as whole words on the company, as Clay's search matches them.",
   },
   { key: "safe_to_run", from: "P#5", change: true, kind: "formula", formula: "!{{in_database}}?.lead_id && !{{in_database}}?.in_bison && !{{in_database}}?.never_contact && !{{in_database}}?.bounced" },
   { key: "check", from: "P#7", kind: "waterfall" },
@@ -348,8 +366,12 @@ const NAMES = {
   // "Reused free" since 2026-12-12: only a free copy of a person an earlier run bought fills it (the Companies table's means paid for again).
   pulled_before: "Reused free",
   source: "Source",
+  person_clay_id: "Clay person id",
+  clay_run: "Clay pull",
 };
-const HIDDEN_INPUTS = new Set(["company_row", "company_aiark_id", "person_aiark_id", "rank", "person_first_name", "person_last_name", "aiark_email_domain_type"]);
+const HIDDEN_INPUTS = new Set([
+  "company_row", "company_aiark_id", "person_aiark_id", "rank", "person_first_name", "person_last_name", "aiark_email_domain_type", "person_clay_id", "clay_run",
+]);
 
 const RECORD_READ = /\{\{lookup_company_data\}\}\?\.record\?\.(?:\["((?:[^"\\]|\\.)*)"\]|([A-Za-z_$][\w$]*))/g;
 

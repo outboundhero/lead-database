@@ -1,15 +1,17 @@
 // Planning, starting, listing and cancelling a client's Clay pull ("Find
-// Companies from LinkedIn (Clay)"; "Find People from LinkedIn (Clay)" comes
-// next): the checks the Clay tab's routes make, in one place the lead runs'
-// Clay steps can call too (step 4), so a pull a lead run starts meets exactly
-// the rules a manager's does. The worker's engine is ./runs.mjs.
+// Companies from LinkedIn (Clay)" and "Find People from LinkedIn (Clay)"):
+// the checks the Clay tab's routes make, in one place the lead runs' Clay
+// steps can call too (step 4), so a pull a lead run starts meets exactly the
+// rules a manager's does. The worker's engine is ./runs.mjs.
 //
 // A Start, in this order (each refusal { status, error, code }, as the route
 // answers it; nothing is written):
 //   - the size (1 to 50,000: clay_runs.size_requested), the kind, the mode;
 //   - the client's Clay lock, so two clicks at once never start two pulls;
 //   - the switches (refusals.mjs claySwitchRefusal): company pulls on and the
-//     client listed, the Clay searches on and the client listed;
+//     client listed (people: people runs too, since each person's company row
+//     is worked by the company pipeline), the Clay searches on and the client
+//     listed;
 //   - one open pull per client and kind (a Clay pull may run beside an AI Ark
 //     pull of the same client: another vendor);
 //   - the enrichment worker online, with the pipeline's originals
@@ -22,8 +24,11 @@
 //   - the plan's blockers, and the version the page loaded (409 `changed`).
 // Then createClayRun makes or updates the client's three pipeline tables
 // (ensurePipelineTables, so the Companies table has the clay_id and clay_run
-// inputs before the first Clay row is written), the pull's delivery
-// (enrich_sources kind 'clay') and the queued clay_runs row.
+// inputs, and the People table person_clay_id and clay_run, before the first
+// Clay row is written), the pull's delivery (enrich_sources kind 'clay': on
+// the Companies table, or for people on the People table with a second one on
+// the Companies table for the company rows built from their jobs) and the
+// queued clay_runs row.
 //
 // Plain JavaScript: the Next.js routes and the worker share it. Every query
 // runs on the caller's client, inside the caller's transaction.
@@ -37,13 +42,14 @@ import { settingsFrom } from "../enrich/settings.mjs";
 import { ensurePipelineTables, hasRetiredV1, lockPipelineTables, variantFor } from "../enrich/templates.mjs";
 import { DEMO_WORKSPACE } from "./demo.mjs";
 import { CLAY_LABELS } from "./labels.mjs";
-import { companyQueryPlan } from "./query.mjs";
+import { linkedinKey, linkedinUrlOf } from "./map.mjs";
+import { companyQueryPlan, peopleQueryPlan } from "./query.mjs";
 import { readClayQuota, roomOf, workspaceIdOf } from "./quota.mjs";
 import { CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal } from "./refusals.mjs";
 
-/** The two kinds of Clay pull; only companies is built (Find People from LinkedIn (Clay) comes next). */
+/** The two kinds of Clay pull, both built. */
 export const CLAY_KINDS = Object.freeze(["companies", "people"]);
-export const CLAY_KINDS_BUILT = Object.freeze(["companies"]);
+export const CLAY_KINDS_BUILT = Object.freeze(["companies", "people"]);
 /** A pull reads 1 to 50,000 results (clay_runs.size_requested). No other cap: the reserve is the one limit. */
 export const CLAY_SIZE_MAX = 50_000;
 /** The sizes the Clay tab offers beside its own number. */
@@ -178,6 +184,66 @@ export async function companiesTableOf(db, tag) {
   return rows[0]?.id ?? null;
 }
 
+/** The client's People (pipeline) table, if it has one yet (no write). */
+export async function peopleTableOf(db, tag) {
+  const { rows } = await db.query(
+    `SELECT id FROM enrich_tables WHERE client_tag = $1 AND kind = 'people' AND template = 'people_v1' ORDER BY created_at LIMIT 1`,
+    [tag]
+  );
+  return rows[0]?.id ?? null;
+}
+
+/** The table a pull of this kind writes its rows into, if the client has it yet. */
+export const clayTableOf = (db, tag, kind) => (kind === "people" ? peopleTableOf(db, tag) : companiesTableOf(db, tag));
+
+/**
+ * The LinkedIn addresses a client holds, newest first, as a people query's
+ * exclusion identifiers (https://www. and the key, map.mjs linkedinUrlOf):
+ * the ones this pull already got (when `runId` is given: a search made again
+ * leaves those out first), then those of the newest rows of the client's
+ * People table (any source: AI Ark people runs, the AI searches, uploads,
+ * Clay; the source object's address, or the person's LinkedIn URL the row
+ * worked out), then those earlier Clay pulls returned (a row deleted since
+ * included), each once.
+ *
+ * @param {Db} db
+ * @param {{ tag: string, tableId: string | null, demo: boolean, limit: number, runId?: string | null }} p
+ * @returns {Promise<string[]>}
+ */
+export async function heldPeople(db, { tag, tableId, demo, limit, runId = null }) {
+  const n = Math.max(0, Math.floor(Number(limit) || 0));
+  if (!n) return [];
+  const { rows: clay } = await db.query(
+    `SELECT linkedin_key, last_run_id IS NOT DISTINCT FROM $3::uuid AS own FROM clay_client_records
+      WHERE client_tag = $1 AND kind = 'people' AND demo = $2 AND linkedin_key IS NOT NULL
+      ORDER BY 2 DESC, last_seen_at DESC
+      LIMIT $4`,
+    [tag, demo, runId, n]
+  );
+  const { rows: table } = tableId
+    ? await db.query(
+        `SELECT CASE WHEN jsonb_typeof(c.value) = 'object' THEN c.value ->> 'url' ELSE c.value #>> '{}' END AS url
+           FROM (SELECT id FROM enrich_rows WHERE table_id = $1 ORDER BY id DESC LIMIT $2) r
+           JOIN enrich_cells c ON c.row_id = r.id AND c.status = 'done'
+                AND c.column_key IN ('find_people_from_linkedin_company_url', 'person_linkedin_url', 'written_person_linkedin_url')
+          ORDER BY r.id DESC`,
+        [tableId, n * 2]
+      )
+    : { rows: [] };
+  const out = [];
+  const seen = new Set();
+  const add = (key) => {
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      out.push(/** @type {string} */ (linkedinUrlOf(key)));
+    }
+  };
+  for (const r of clay) if (r.own && runId) add(r.linkedin_key);
+  for (const r of table) add(linkedinKey(r.url));
+  for (const r of clay) add(r.linkedin_key);
+  return out.slice(0, n);
+}
+
 /**
  * The version a Start sends back: the client's own LinkedIn places and
  * keywords (or the rules and the starter list it has none of), its rules
@@ -185,25 +251,37 @@ export async function companiesTableOf(db, tag) {
  * two settings. A change to any of them since the page loaded the plan is a
  * 409 `changed`. The held identifiers are read again at the Start.
  */
-export function clayPlanVersion(effective, lists, cs) {
-  return `${effective.versions.own}|rules:${effective.versions.rules ?? "none"}|lists:${lists.version}|chars:${cs.query_chars}|held:${cs.exclude_max}`;
+export function clayPlanVersion(effective, lists, cs, plan = null) {
+  const base = `${effective.versions.own}|rules:${effective.versions.rules ?? "none"}|lists:${lists.version}|chars:${cs.query_chars}|held:${cs.exclude_max}`;
+  // A people plan also depends on people a company and the people tracks (its role split): its queries' text says both.
+  return plan?.basesHash ? `${base}|per:${plan.perCompany}|q:${plan.basesHash}` : base;
 }
 
 /**
  * The plan of a client's Clay pull of a kind: what Clay will be asked (the
- * queries, with the client's newest held domains left out as far as they
- * fit), what is not sent and why, the blockers and the version.
+ * queries, with the client's newest held domains, or for people LinkedIn
+ * addresses, left out as far as they fit), what is not sent and why, the
+ * blockers and the version.
  *
  * @param {Db} db
- * @param {{ tag: string, kind: "companies", settings: ReturnType<typeof settingsFrom>, demo?: boolean, geo?: any }} p
+ * @param {{ tag: string, kind: "companies" | "people", settings: ReturnType<typeof settingsFrom>, demo?: boolean, geo?: any }} p
  */
 export async function clayPlan(db, { tag, kind, settings, demo = false, geo = null }) {
-  if (kind !== "companies") throw new Error("Only Find Companies from LinkedIn (Clay) is built yet");
+  if (!CLAY_KINDS.includes(kind)) throw new Error("kind must be companies or people");
   const cs = settings.clay_search;
   const effective = await linkedinSettingsFor(db, { tag, kind });
+  const g = geo ?? (await geoFor(db)).geo;
+  if (kind === "people") {
+    const tableId = await peopleTableOf(db, tag);
+    const held = await heldPeople(db, { tag, tableId, demo, limit: cs.exclude_max });
+    const plan = peopleQueryPlan({
+      effective, geo: g, tracks: settings.people_tracks ?? null, held, queryChars: cs.query_chars, excludeMax: cs.exclude_max,
+      peoplePerCompany: cs.people_per_company,
+    });
+    return { effective, plan, tableId, version: clayPlanVersion(effective, plan.lists, cs, plan) };
+  }
   const tableId = await companiesTableOf(db, tag);
   const held = await heldDomains(db, { tag, tableId, demo, limit: cs.exclude_max });
-  const g = geo ?? (await geoFor(db)).geo;
   const plan = companyQueryPlan({ effective, geo: g, held, queryChars: cs.query_chars, excludeMax: cs.exclude_max });
   return { effective, plan, tableId, version: clayPlanVersion(effective, plan.lists, cs) };
 }
@@ -212,9 +290,11 @@ export async function clayPlan(db, { tag, kind, settings, demo = false, geo = nu
  * What a pull keeps in clay_runs.filters: where its lists came from, the
  * version, the keywords (the whole union: client_exclusions reads
  * filters.keywords.union through each row's clay_run), what was not sent,
- * the plan's notes, and the client run that started it.
+ * the plan's notes, and the client run that started it. A people pull also
+ * keeps people a company (the room a company, across its role queries) and
+ * the people tracks (its rows' track and rank), as an AI Ark people run does.
  */
-export function clayRunFilters({ effective, plan, version, link = null }) {
+export function clayRunFilters({ effective, plan, version, link = null, tracks = null }) {
   return {
     lists_from: plan.lists.from,
     lists_version: plan.lists.version,
@@ -226,37 +306,53 @@ export function clayRunFilters({ effective, plan, version, link = null }) {
     notes: plan.notes,
     query_chars: plan.queryChars,
     exclude_max: plan.excludeMax,
+    ...(plan.perCompany ? { people_per_company: plan.perCompany, tracks } : {}),
     ...(link ? { [CLIENT_RUN_FILTER_KEY]: link } : {}),
   };
 }
 
 /**
  * Makes or updates the client's three pipeline tables, then the pull's
- * delivery (enrich_sources kind 'clay') and its queued clay_runs row. Inside
- * the caller's transaction.
+ * delivery (enrich_sources kind 'clay') and its queued clay_runs row. A people
+ * pull writes its People rows into the People table (table_id, source_id) and
+ * the company rows built from their jobs into the Companies table
+ * (companies_table_id, company_source_id). Inside the caller's transaction.
  *
  * @param {Db} db
- * @param {{ tag: string, kind: "companies", mode: "live" | "demo", size: number, plan: any, effective: any, version: string,
- *           workspaceId: string | null, createdBy?: string | null, clientRun?: { id: string, step: string } | null }} p
+ * @param {{ tag: string, kind: "companies" | "people", mode: "live" | "demo", size: number, plan: any, effective: any, version: string,
+ *           workspaceId: string | null, createdBy?: string | null, clientRun?: { id: string, step: string } | null, tracks?: any }} p
+ *   tracks: the people tracks (settings.people_tracks), kept on a people pull for its rows' track and rank
  */
-export async function createClayRun(db, { tag, kind, mode, size, plan, effective, version, workspaceId, createdBy = null, clientRun = null }) {
-  if (kind !== "companies") throw new Error("Only Find Companies from LinkedIn (Clay) is built yet");
+export async function createClayRun(db, { tag, kind, mode, size, plan, effective, version, workspaceId, createdBy = null, clientRun = null, tracks = null }) {
+  if (!CLAY_KINDS.includes(kind)) throw new Error("kind must be companies or people");
   const link = clientRunLink(clientRun);
   await lockPipelineTables(db, tag);
-  // Compiled now, so the Companies table has the clay_id and clay_run inputs before the first Clay row lands.
+  // Compiled now, so the tables have the Clay inputs (clay_id and clay_run; person_clay_id and clay_run) before the
+  // first Clay row lands.
   const tables = await ensurePipelineTables(db, tag);
   const { rows: [{ id }] } = await db.query(`SELECT gen_random_uuid() AS id`);
-  const demo = mode === "demo" ? " (made-up companies)" : "";
+  const madeUp = mode === "demo" ? (kind === "people" ? " (made-up people)" : " (made-up companies)") : "";
+  const meta = JSON.stringify({ clay_run_id: id, mode, size });
+  const tableId = kind === "people" ? tables.people : tables.companies;
   const { rows: [source] } = await db.query(
     `INSERT INTO enrich_sources (table_id, kind, label, meta, created_by) VALUES ($1, 'clay', $2, $3, $4) RETURNING id`,
-    [tables.companies, `${CLAY_LABELS.companies}${demo}`, JSON.stringify({ clay_run_id: id, mode, size }), createdBy]
+    [tableId, `${CLAY_LABELS[kind]}${madeUp}`, meta, createdBy]
   );
-  const queries = plan.queries.map((q) => ({ text: q.text, base: q.base, places: q.places, keywords: q.keywords, held: q.held, search_id: null }));
+  const companySource = kind === "people"
+    ? (await db.query(
+        `INSERT INTO enrich_sources (table_id, kind, label, meta, created_by) VALUES ($1, 'clay', $2, $3, $4) RETURNING id`,
+        [tables.companies, `${CLAY_LABELS.peopleCompanies}${madeUp}`, meta, createdBy]
+      )).rows[0]
+    : null;
+  const queries = plan.queries.map((q) => ({
+    text: q.text, base: q.base, places: q.places, keywords: q.keywords, held: q.held, search_id: null, ...(q.role ? { role: q.role, titles: q.titles } : {}),
+  }));
   const { rows: [run] } = await db.query(
-    `INSERT INTO clay_runs (id, client_tag, kind, mode, size_requested, table_id, source_id, workspace_id, queries, filters, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
-    [id, tag, kind, mode, size, tables.companies, source.id, workspaceId, JSON.stringify(queries),
-      JSON.stringify(clayRunFilters({ effective, plan, version, link })), createdBy]
+    `INSERT INTO clay_runs (id, client_tag, kind, mode, size_requested, table_id, companies_table_id, source_id, company_source_id, workspace_id,
+                            queries, filters, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
+    [id, tag, kind, mode, size, tableId, kind === "people" ? tables.companies : null, source.id, companySource?.id ?? null, workspaceId,
+      JSON.stringify(queries), JSON.stringify(clayRunFilters({ effective, plan, version, link, tracks: kind === "people" ? tracks : null })), createdBy]
   );
   return run;
 }
@@ -275,7 +371,7 @@ export async function startClayPull(db, opts) {
   const { tag, kind, mode, size, version = null, createdBy = null, clientRun = null, worker = clayWorkerNow, geo = null } = opts;
   if (!CLAY_KINDS.includes(kind)) return { status: 400, error: "kind must be companies or people", code: "kind" };
   if (!CLAY_KINDS_BUILT.includes(kind)) {
-    return { status: 409, error: "Find People from LinkedIn (Clay) is not built yet, so nothing was started.", code: "not_built" };
+    return { status: 409, error: `${CLAY_LABELS[kind]} is not built yet, so nothing was started.`, code: "not_built" };
   }
   if (mode !== "live" && mode !== "demo") return { status: 400, error: "mode must be live or demo", code: "mode" };
   if (!Number.isInteger(size) || size < 1 || size > CLAY_SIZE_MAX) {
@@ -322,7 +418,7 @@ export async function startClayPull(db, opts) {
   }
   if (plan.blockers.length) return { status: 400, error: plan.blockers.join(" "), code: "blocked" };
   if (!plan.queries.length) return { status: 400, error: "There is nothing to ask Clay, so nothing was started.", code: "blocked" };
-  const run = await createClayRun(db, { tag, kind, mode, size, plan, effective, version: now, workspaceId, createdBy, clientRun });
+  const run = await createClayRun(db, { tag, kind, mode, size, plan, effective, version: now, workspaceId, createdBy, clientRun, tracks: settings.people_tracks ?? null });
   return { run };
 }
 
