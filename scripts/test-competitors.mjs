@@ -464,7 +464,9 @@ async function partD() {
 function partE() {
   section("E. The wiring");
   const runsRoute = source("src/app/api/companies/runs/route.ts");
-  check("the company pull route keeps the plan's keywords on the pull", /keywords: p\.keywords/.test(runsRoute) && /competitorsFor\(c, client\.client_type/.test(runsRoute));
+  const pullStart = source("scripts/lib/aiark/start-company-pull.mjs");
+  check("the company pull's start (the route's and the worker's) keeps the plan's keywords on the pull",
+    /startCompanyPull\(c, \{/.test(runsRoute) && /keywords: p\.keywords/.test(pullStart) && /competitorsOf\(db, clientType\)/.test(pullStart));
   for (const f of ["src/app/api/companies/count/route.ts", "src/app/api/companies/setup/route.ts", "src/app/api/aiark/count/route.ts", "src/app/api/aiark/setup/route.ts"]) {
     check(`${f} reads the list for the plan`, /competitorsFor\(c, client\??\.client_type/.test(source(f)));
   }

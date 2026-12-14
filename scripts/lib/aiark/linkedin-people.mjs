@@ -41,6 +41,11 @@
 // lists keep repeats out of the Look; a buy is written with its registry entry
 // in one statement.
 //
+// A run a client run started (filters.client_run, P4) stamps the client run's
+// id on the People rows and the company rows it writes
+// (enrich_rows.client_run_id, migration 155); any other run writes them as
+// before.
+//
 // Plain JavaScript: the worker and the tests use it through people-runs.mjs,
 // which hands it its own helpers (the kit), so the two never import each other.
 
@@ -58,6 +63,7 @@ import { COMPANY_SEARCH_KEYS, companyInputs } from "../enrich/company-template.m
 import { COMPANY_INPUT_KEYS_V2 } from "../enrich/company-template-v2.mjs";
 import { aiarkPersonRowKey } from "../enrich/people-template.mjs";
 import { TRACKS } from "../enrich/settings.mjs";
+import { CLIENT_RUN_FILTER_KEY, clientRunIdOf, clientRunLink } from "../client-runs/link.mjs";
 
 const fmt = (n) => Number(n).toLocaleString("en-US");
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
@@ -81,10 +87,14 @@ const keywordsOf = (run) => [...new Set((run.filters?.linkedin?.keywords?.union 
  *
  * @param {{ query: Function }} db
  * @param {{ tag: string, mode: "live" | "demo", source: string, maxPeople?: number | null, createdBy?: string | null,
- *           settings: object, version?: string | null, ensureTables: Function }} opts
+ *           settings: object, version?: string | null, ensureTables: Function, clientRun?: { id: string, step: string } | null }} opts
+ *   clientRun: the client run that starts it (filters.client_run), or none
  * @param {object} kit  people-runs.mjs's helpers
  */
-export async function createLinkedinPeopleRun(db, { tag, mode, source, maxPeople = null, createdBy = null, settings, version = null, ensureTables }, kit) {
+export async function createLinkedinPeopleRun(db, {
+  tag, mode, source, maxPeople = null, createdBy = null, settings, version = null, ensureTables, clientRun = null,
+}, kit) {
+  const link = clientRunLink(clientRun);
   const s = settings;
   const pp = s.people_pipeline;
   const refuse = (msg, extra) => {
@@ -137,6 +147,7 @@ export async function createLinkedinPeopleRun(db, { tag, mode, source, maxPeople
     notes: built.notes,
     variant: tables.variant ?? "default",
     company_source_id: companies.id,
+    ...(link ? { [CLIENT_RUN_FILTER_KEY]: link } : {}),
   };
   const { rows: [run] } = await db.query(
     `INSERT INTO aiark_people_runs (id, client_tag, mode, source, companies_table_id, people_table_id, source_id, registry_source_id,
@@ -595,10 +606,12 @@ async function previewCompanyOf(pool, runId, companyId) {
   return rows[0]?.record ? { ...rows[0].record, id: companyId } : null;
 }
 
-const BRING_SQL = `
+// Stamped (a run a client run started), the two row writes below also write the
+// client run's id on the rows they insert (their last parameter).
+const bringSql = (stamp) => `
   WITH r AS (
-    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text)
-    VALUES ($1::uuid, $2::uuid, $3, $4)
+    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text${stamp ? ", client_run_id" : ""})
+    VALUES ($1::uuid, $2::uuid, $3, $4${stamp ? ", $6::uuid" : ""})
     ON CONFLICT (table_id, row_key) DO NOTHING
     RETURNING id
   ), c AS (
@@ -609,6 +622,8 @@ const BRING_SQL = `
   )
   SELECT coalesce((SELECT id FROM r), (SELECT e.id FROM enrich_rows e WHERE e.table_id = $1::uuid AND e.row_key = $3)) AS id,
          (SELECT count(*) FROM r)::int AS inserted`;
+const BRING_SQL = bringSql(false);
+const BRING_SQL_STAMPED = bringSql(true);
 
 /**
  * A LinkedIn person's company brought into the client's Companies table (D-P4-8,
@@ -626,11 +641,13 @@ export async function bringCompanyIn(db, { run, record }) {
     if (v) cells[k] = clip(String(v).replace(/\u0000/g, ""), 5_000);
   }
   const search = clip(COMPANY_SEARCH_KEYS.map((k) => cells[k]).filter(Boolean).join(" ").toLowerCase(), 2_000);
-  const { rows: [r] } = await db.query(BRING_SQL, [run.companies_table_id, run.filters?.company_source_id ?? null, `aiark:${record.id}`, search, JSON.stringify(cells)]);
+  const params = [run.companies_table_id, run.filters?.company_source_id ?? null, `aiark:${record.id}`, search, JSON.stringify(cells)];
+  const stamp = clientRunIdOf(run);
+  const { rows: [r] } = await db.query(stamp ? BRING_SQL_STAMPED : BRING_SQL, stamp ? [...params, stamp] : params);
   return { id: Number(r.id), inserted: r.inserted > 0 };
 }
 
-const AREA_BUY_SQL = `
+const areaBuySql = (stamp) => `
   WITH st AS (
     SELECT status, claim_token = $2 AS held FROM aiark_people_runs WHERE id = $1 FOR UPDATE
   ), cand AS (
@@ -638,8 +655,8 @@ const AREA_BUY_SQL = `
   ), fresh AS (
     SELECT coalesce((SELECT pick FROM cand) = 'picked', false) AND ($19::boolean OR coalesce((SELECT held FROM st), false)) AS yes
   ), r AS (
-    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text)
-    SELECT $4::uuid, $5::uuid, $6::text, $7::text WHERE (SELECT yes FROM fresh) AND $8::jsonb IS NOT NULL
+    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text${stamp ? ", client_run_id" : ""})
+    SELECT $4::uuid, $5::uuid, $6::text, $7::text${stamp ? ", $22::uuid" : ""} WHERE (SELECT yes FROM fresh) AND $8::jsonb IS NOT NULL
     ON CONFLICT (table_id, row_key) DO NOTHING
     RETURNING id
   ), c AS (
@@ -676,6 +693,8 @@ const AREA_BUY_SQL = `
   SELECT (SELECT held FROM st) AS held, (SELECT status FROM st) AS status, (SELECT yes FROM fresh) AS fresh,
          (SELECT id FROM rowid) AS row_id, (SELECT count(*) FROM r)::int AS inserted,
          (SELECT bought FROM u) AS bought, (SELECT credits_used::float8 FROM u) AS used`;
+const AREA_BUY_SQL = areaBuySql(false);
+const AREA_BUY_SQL_STAMPED = areaBuySql(true);
 
 /**
  * What happened to one pick, in one statement: the People row with its input
@@ -692,11 +711,13 @@ async function writePick(ctx, kit, c, w) {
     try {
       const cells = w.cells ? JSON.stringify(plain ? kit.plainOf(w.cells) : kit.sane(w.cells)) : null;
       const record = w.record ? JSON.stringify(plain ? kit.plainOf(w.record) : kit.sane(w.record)) : null;
-      const { rows: [r] } = await ctx.pool.query(AREA_BUY_SQL, [
+      const params = [
         run.id, run.claim_token, c.person_id, run.people_table_id, w.copy ? run.registry_source_id : run.source_id, aiarkPersonRowKey(c.person_id),
         w.search ?? "", cells, run.mode === "demo", w.email ?? "", w.emailStatus ?? "", c.company_id, record, w.pick, w.verdict,
         w.companyRowId ?? null, Number(w.credits) || 0, JSON.stringify(next), !w.copy, w.copy ? 0 : 1, !w.copy && Boolean(w.email),
-      ]);
+      ];
+      const stamp = clientRunIdOf(run);
+      const { rows: [r] } = await ctx.pool.query(stamp ? AREA_BUY_SQL_STAMPED : AREA_BUY_SQL, stamp ? [...params, stamp] : params);
       ctx.spent = r.used;
       ctx.run.bought = r.bought;
       if (!r.held) throw new kit.LostClaim();

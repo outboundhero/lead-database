@@ -78,12 +78,19 @@
 // the client ends the chain, with the reason on the finished part. A part that
 // would search from the top while today's lists can't leave out what is held
 // stops rather than pay again for companies already bought.
+//
+// Client runs (P4, migration 155): a pull a client run starts keeps the run in
+// filters.client_run (createCompanyRun's clientRun; its next parts copy it),
+// and every row it writes, or queues again when it takes over a LinkedIn
+// pull's row, carries the run's id in enrich_rows.client_run_id. A pull with
+// no client run writes its rows exactly as before.
 
 import { randomUUID } from "node:crypto";
 import { AiArkError, clip, COMPANY_PRICE, LIST_MAX, LISTS_PER_DAY, LISTS_PER_REQUEST, PAGE_MAX, SEARCH_CAP } from "./client.mjs";
 import { companyHqKeys, companyMatch, companyPlaceKeys, companySpendCeiling, matchesCompanyFilters } from "./company-filters.mjs";
 import { LINKEDIN_LABELS } from "./linkedin-labels.mjs";
 import { aiArkFor, LEASE_MIN, LIST_BUDGET, LIST_LIFE_MS, LIST_REFRESH_MS, listsMadeToday } from "./runs.mjs";
+import { CLIENT_RUN_FILTER_KEY, clientRunIdOf, clientRunLink } from "../client-runs/link.mjs";
 import { geoFor } from "../enrich/client-checks.mjs";
 import { COMPANY_SEARCH_KEYS, companyInputs, SOURCE_BOUGHT, SOURCE_COPIED } from "../enrich/company-template.mjs";
 import { COMPANY_INPUT_KEYS_V2 } from "../enrich/company-template-v2.mjs";
@@ -161,15 +168,22 @@ export async function ensureTemplateTable(db, tag, { settings = null } = {}) {
  * `progress` is the pull's starting cursor: part 1 of a pull in parts carries
  * its chain there (seriesStart's progress), and its sources say "part 1".
  *
+ * `clientRun` ({ id, step }) is the client run that starts the pull, kept in
+ * filters.client_run: the rows the pull writes carry its id. Left out (a
+ * manager's pull), nothing about the pull changes.
+ *
  * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db  a client inside the caller's transaction
  * @param {{ tag: string, mode: "live" | "demo", size: number, filters: object, requests: object[],
  *           matchCount?: number | null, createdBy?: string | null, source?: "ai_ark" | "linkedin", targeting?: object | null,
- *           progress?: object | null }} opts
+ *           progress?: object | null, clientRun?: { id: string, step: string } | null }} opts
  *   filters: what the tab showed (versions, report, notes; for LinkedIn, filters.linkedin); requests: the search bodies
  * @returns {Promise<{ id: string, table_id: string, status: string } & Record<string, unknown>>} the aiark_company_runs row
  */
-export async function createCompanyRun(db, { tag, mode, size, filters, requests, matchCount = null, createdBy = null, source = "ai_ark", targeting = null, progress = null }) {
+export async function createCompanyRun(db, {
+  tag, mode, size, filters, requests, matchCount = null, createdBy = null, source = "ai_ark", targeting = null, progress = null, clientRun = null,
+}) {
   if (!COMPANY_SOURCES.includes(source)) throw new Error(`A company pull's source is ai_ark or linkedin, not "${source}"`);
+  const link = clientRunLink(clientRun);
   const linkedin = source === "linkedin";
   if (linkedin && !targeting) throw new Error("A LinkedIn pull needs the rules its search was built from (linkedinTargeting)");
   if (linkedin && !Array.isArray(filters?.linkedin?.keywords?.union)) {
@@ -185,7 +199,8 @@ export async function createCompanyRun(db, { tag, mode, size, filters, requests,
   const copy = companyMatch({ targeting: rules ?? null, request: requests?.[0], geo });
   if (linkedin) copy.hq = true;
   return insertPull(db, {
-    tag, mode, size, tableId: table.id, filters: { ...(filters ?? {}), copy }, requests, matchCount, createdBy, source, progress,
+    tag, mode, size, tableId: table.id, filters: { ...(filters ?? {}), copy, ...(link ? { [CLIENT_RUN_FILTER_KEY]: link } : {}) },
+    requests, matchCount, createdBy, source, progress,
   });
 }
 
@@ -556,20 +571,24 @@ function companyRow(record, { source, pulledBefore = null, geo = null, clientTag
  * only) and the rows queued again, preempting a pass already under way (its
  * paid answers are remembered, so the new pass reuses them).
  */
-async function clearLinkedin(db, rowIds) {
+async function clearLinkedin(db, rowIds, clientRunId = null) {
   if (!rowIds.length) return 0;
   const { rows } = await db.query(
     `WITH d AS (DELETE FROM enrich_cells WHERE row_id = ANY($1::bigint[]) AND column_key IN ('hq_only', 'linkedin_run') RETURNING 1)
      UPDATE enrich_rows
-        SET run_status = 'queued', next_run_at = now(), attempts = 0, claim_token = NULL, claimed_at = NULL, last_error = NULL, updated_at = now()
+        SET run_status = 'queued', next_run_at = now(), attempts = 0, claim_token = NULL, claimed_at = NULL, last_error = NULL, updated_at = now()${
+          clientRunId ? ", client_run_id = $2::uuid" : ""}
       WHERE id = ANY($1::bigint[])
      RETURNING id`,
-    [rowIds]
+    clientRunId ? [rowIds, clientRunId] : [rowIds]
   );
   return rows.length;
 }
 
-const WRITE_SQL = `
+// The pull's write. Stamped (a pull a client run started) it also writes the
+// run's id ($13) on the rows it inserts or takes over; unstamped it is the
+// statement every pull has always written.
+const writeSql = (stamp) => `
   WITH st AS (
     SELECT status, claim_token = $2 AS held, (progress->>'last_page') IS NOT DISTINCT FROM $8::text AS repeat
       FROM aiark_company_runs WHERE id = $1 FOR UPDATE
@@ -578,8 +597,8 @@ const WRITE_SQL = `
            AS x(company_id text, row_key text, search text, cells jsonb, record jsonb, name text, domain text,
                 place_keys text[], hq_keys text[], updated date)
   ), r AS (
-    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text)
-    SELECT $3::uuid, $4::uuid, x.row_key, x.search FROM x
+    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text${stamp ? ", client_run_id" : ""})
+    SELECT $3::uuid, $4::uuid, x.row_key, x.search${stamp ? ", $13::uuid" : ""} FROM x
     ON CONFLICT (table_id, row_key) DO NOTHING
     RETURNING id, row_key
   ), c AS (
@@ -601,7 +620,8 @@ const WRITE_SQL = `
     RETURNING 1
   ), rq AS (
     UPDATE enrich_rows q
-       SET run_status = 'queued', next_run_at = now(), attempts = 0, claim_token = NULL, claimed_at = NULL, last_error = NULL, updated_at = now()
+       SET run_status = 'queued', next_run_at = now(), attempts = 0, claim_token = NULL, claimed_at = NULL, last_error = NULL, updated_at = now()${
+         stamp ? ", client_run_id = $13::uuid" : ""}
      WHERE q.id IN (SELECT id FROM lk)
     RETURNING q.id
   ), u AS (
@@ -618,6 +638,8 @@ const WRITE_SQL = `
   SELECT (SELECT held FROM st) AS held, (SELECT status FROM st) AS status, (SELECT count(*) FROM r)::int AS inserted,
          (SELECT count(*) FROM g)::int AS registered, (SELECT pulled FROM u) AS pulled, (SELECT credits_used::float8 FROM u) AS used,
          (SELECT count(*) FROM rq)::int AS taken_over`;
+const WRITE_SQL = writeSql(false);
+const WRITE_SQL_STAMPED = writeSql(true);
 
 /**
  * Companies into the client's table (and, for a bought page, the registry),
@@ -630,10 +652,13 @@ const WRITE_SQL = `
 async function writeOnce(ctx, { companies, sourceId, register, credits = 0, boughtBefore = 0, pageId = null, progress = null }) {
   // An AI Ark pull's bought page takes over the rows a LinkedIn pull wrote for the same companies.
   const takeOver = register && ctx.run.source !== "linkedin";
-  const { rows: [r] } = await ctx.pool.query(WRITE_SQL, [
+  const params = [
     ctx.run.id, ctx.run.claim_token, ctx.run.table_id, sourceId, JSON.stringify(companies), ctx.run.mode === "demo", register,
     pageId, boughtBefore, credits, progress === null ? null : JSON.stringify(progress), takeOver,
-  ]);
+  ];
+  const { rows: [r] } = ctx.clientRunId
+    ? await ctx.pool.query(WRITE_SQL_STAMPED, [...params, ctx.clientRunId])
+    : await ctx.pool.query(WRITE_SQL, params);
   ctx.pulled = r.pulled;
   ctx.spent = r.used;
   if (r.held && progress) ctx.progress = progress;
@@ -701,7 +726,7 @@ async function takeOverLinkedinRows(ctx, copy, geo) {
     [run.table_id, copy.include, run.mode === "demo"]
   );
   const ids = rows.filter((r) => matchesCompanyFilters(r.record, copy, geo)).map((r) => Number(r.row_id));
-  const n = await clearLinkedin(pool, ids);
+  const n = await clearLinkedin(pool, ids, ctx.clientRunId);
   if (n) ctx.progress = { ...ctx.progress, taken_over: Number(ctx.progress.taken_over ?? 0) + n };
 }
 
@@ -1001,9 +1026,10 @@ export async function advanceOneCompanyRun({
   if (!run) return null;
   const got = clientFor ? await clientFor(run.mode) : await aiArkFor(run.mode, { env, db: pool });
   // spent: the pull's credits_used as its own writes return it, for the spending brake.
+  // clientRunId: the client run that started the pull (filters.client_run), stamped on the rows it writes; null for a manager's pull.
   const ctx = {
     pool, env, log, run, client: got.client, progress: run.progress ?? {}, pulled: run.pulled, spent: Number(run.credits_used),
-    shouldStop, searchCap, copyBatch,
+    shouldStop, searchCap, copyBatch, clientRunId: clientRunIdOf(run),
   };
 
   const why = !got.client ? got.why : !run.table_id ? "The client's Companies table was deleted, so the pull has nowhere to write" : null;

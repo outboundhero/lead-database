@@ -29,7 +29,9 @@
 //      without an email, reserves, a pick bought elsewhere since the Look),
 //      settling and the company row queued again, the money brakes, one run
 //      per client, cancel, a crash mid-slice, the AI Ark tab unchanged (D43),
-//      the routes and their refusals, nothing written to leads
+//      the routes and their refusals, nothing written to leads; runs a
+//      client run starts (migration 155): every row they write carries it,
+//      and no other run's rows do
 //   C. with Builder A's templates in place (ensurePipelineTables compiles):
 //      the start route end to end and a bought person's email worked by the
 //      compiled People template (Reoon stubbed)
@@ -222,6 +224,9 @@ const V1 = tagOf("V1"); // a retired companies_v1 table
 const NOTAB = tagOf("NOTAB"); // no pipeline Companies table
 const TAB = tagOf("TAB"); // the AI Ark tab's runs (D43)
 const created = { runs: [], tabRuns: [], tables: [], persons: new Set() };
+// Two runs a client run starts (migration 155): the main run (its Look's copies and its Buys) and B7's (a Buy and a copy before it).
+const LINKS = { main: { id: randomUUID(), step: "decision_makers" }, b7: { id: randomUUID(), step: "decision_makers" } };
+const stampOf = async (rowId) => (await one(`SELECT client_run_id::text AS id FROM enrich_rows WHERE id = $1`, [rowId]))?.id ?? null;
 
 // The tracks, made up: real phrases come from the originals through the database.
 const TRACKS_FIX = {
@@ -335,11 +340,11 @@ async function leadFor(p, extra = {}) {
   await pool.query(`INSERT INTO leads (${Object.keys(cols).join(", ")}) VALUES (${Object.keys(cols).map((_, i) => `$${i + 1}`).join(", ")})`, Object.values(cols));
 }
 
-async function newPeopleRun(t, { mode = "demo", maxPeople = null, settings = SETTINGS, ensureTables = testTables } = {}) {
+async function newPeopleRun(t, { mode = "demo", maxPeople = null, settings = SETTINGS, ensureTables = testTables, clientRun = null } = {}) {
   const c = await pool.connect();
   try {
     await c.query("BEGIN");
-    const run = await createPeopleRun(c, { tag: t, mode, maxPeople, createdBy: null, settings, ensureTables });
+    const run = await createPeopleRun(c, { tag: t, mode, maxPeople, createdBy: null, settings, ensureTables, clientRun });
     await c.query("COMMIT");
     created.runs.push(run.id);
     return run;
@@ -722,8 +727,9 @@ async function partB2() {
   for (const p of [regPerson, tabPerson, co.noemail.people[0]]) created.persons.add(p.id);
   world.tabCells = tabCells;
 
-  const run = await newPeopleRun(A, { maxPeople: 30 });
+  const run = await newPeopleRun(A, { maxPeople: 30, clientRun: LINKS.main });
   world.run = run;
+  check("a run a client run starts keeps it in filters.client_run", JSON.stringify(run.filters.client_run) === JSON.stringify(LINKS.main), JSON.stringify(run.filters.client_run));
   const entries = await all(`SELECT * FROM aiark_people_run_companies WHERE run_id = $1`, [run.id]);
   check("the run is queued with its companies in one batch", run.status === "queued" && run.companies === Object.keys(co).length && run.batches === 1 && entries.length === Object.keys(co).length && entries.every((e) => e.batch === 0 && e.state === "waiting"));
   check("... its two sources on the People table: bought, and copied free", Boolean(run.source_id && run.registry_source_id) && run.people_table_id === tA.people && run.companies_table_id === tA.companies);
@@ -788,6 +794,7 @@ async function partB3() {
   check("a registry row with no record takes the tab row's name, LinkedIn URL and title: no masked name copied", Boolean(tabRow) && tabCells.person_last_name === world.tabCells.last_name && tabCells.find_people_from_linkedin_company_url?.name === world.tabCells.full_name && tabCells.find_people_from_linkedin_company_url?.url === world.tabCells.linkedin && !JSON.stringify(tabCells).includes("***"));
   check("a registry person with no email is not copied (D27)", !(await one(`SELECT 1 AS x FROM enrich_rows WHERE table_id = $1 AND row_key = $2`, [tA.people, `aiark:${co.noemail.people[0].id}`])));
   check("the copies are counted and their candidates point at them", r.copied === 2 && byP.get(co.reg.people[0].id).row_id === String(regRow?.id) && byP.get(co.noemail.people[0].id).row_id === null);
+  check("... and carry the client run that started the run (155)", (await stampOf(regRow?.id)) === LINKS.main.id && (await stampOf(tabRow?.id)) === LINKS.main.id);
   check("a company AI Ark has nobody at costs nothing more", !cands.some((c) => c.company_row_id === String(rows.empty)));
   const pageAgain = await (async () => {
     await pool.query(`UPDATE aiark_people_runs SET progress = progress - 'look_done' || '{"batch": 0, "body": 0, "page": 0}'::jsonb, status = 'queued', next_run_at = now() WHERE id = $1`, [run.id]);
@@ -910,7 +917,7 @@ async function partB7(routes) {
   const rowPair = await addCompanyRow(B2, tB.companies, { record: pair.record });
   const rowElse = await addCompanyRow(B2, tB.companies, { record: elsewhere.record });
   const settings = settingsFor(ON_TAGS, { tries_per_track: 2, auto_buy: true });
-  const run = await newPeopleRun(B2, { settings });
+  const run = await newPeopleRun(B2, { settings, clientRun: LINKS.b7 });
   const tx = counted(createDemoTransport({ companies: [pair.record, elsewhere.record], balance: 5_000 }));
   const cf = demoClient(tx);
   // Look only: stop before the first Buy, then register one pick as bought by someone else.
@@ -933,6 +940,9 @@ async function partB7(routes) {
   // The candidates route's answer now, for B14 (B12 deletes this table's company rows, and the candidates go with them).
   const b7Page = await call(routes.candidates.GET, { query: { id: run.id } });
   world.b7 = { stolen: stolen.person_id, noEmail: ceoAfter[0]?.person_id, bought: ceoAfter[1]?.person_id, status: b7Page.status, rows: b7Page.body?.rows ?? [], error: b7Page.body?.error ?? null };
+  const b7Rows = after.filter((c) => c.row_id).map((c) => c.row_id);
+  check("the rows bought (with and without an email) and the copy before the Buy carry the client run that started the run (155)",
+    b7Rows.length >= 3 && (await Promise.all(b7Rows.map(stampOf))).every((x) => x === LINKS.b7.id), JSON.stringify(await Promise.all(b7Rows.map(stampOf))));
   const r = await runOf(run.id);
   check("credits: the Look's page and one per email found, nothing for the miss or the copy", Number(r.credits_used) === tx.state.charged && tx.state.charged === 1 + after.filter((c) => c.pick === "bought").length && tx.n.single - singles === after.filter((c) => ["bought", "no_email"].includes(c.pick)).length);
   for (const x of await all(`SELECT person_id FROM aiark_people WHERE people_run_id = $1`, [run.id])) created.persons.add(x.person_id);
@@ -1705,7 +1715,17 @@ try {
   await partB12b(routes);
   await partB14();
   await partC(routes);
-  section("B13. Nothing reaches leads or a push");
+  section("B13. Client runs (migration 155): only a run a client run started stamps its rows");
+  const written = await all(
+    `SELECT r.client_run_id::text AS stamp, pr.filters #>> '{client_run,id}' AS want
+       FROM aiark_people_runs pr JOIN enrich_rows r ON r.source_id IN (pr.source_id, pr.registry_source_id)
+      WHERE starts_with(pr.client_tag, $1)`,
+    [PREFIX]
+  );
+  check("every People row any test run wrote carries exactly its run's client run, or none",
+    written.length > 0 && written.every((x) => x.stamp === (x.want ?? null)) && written.some((x) => x.want) && written.some((x) => !x.want && x.stamp === null),
+    JSON.stringify({ rows: written.length, wrong: written.filter((x) => x.stamp !== (x.want ?? null)).length }));
+  section("B14. Nothing reaches leads or a push");
   const leadsNow = (await one(`SELECT count(*)::int AS n FROM leads WHERE email NOT LIKE $1`, [`%.${TEST_HOST}`])).n;
   check("no lead written, no push item", leadsNow === baseline.leads && (await one(`SELECT count(*)::int AS n FROM push_items`)).n === baseline.push);
   check("nothing tried to reach any address", net.refused === 0, `${net.refused} refused`);

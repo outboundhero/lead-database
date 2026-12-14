@@ -4,35 +4,21 @@ import { withTx } from "@/lib/enrich/db";
 import { workerState } from "@/lib/enrich/queries";
 import { logAudit } from "@/lib/api/log-audit";
 import {
-  aiArkClayLists,
   cleanTag,
-  clientInfo,
   COMPANY_RUN_FIELDS,
   COMPANY_SERIES_MAX,
-  companyFiltersFor,
   companyModes,
-  companyPartSize,
-  companyPlan,
   companyRunsFor,
-  competitorsFor,
   countsFor,
-  createCompanyRun,
   geo,
   pipelineView,
   readPipelineSettings,
-  savedPeople,
-  seriesStart,
   TAG_RE,
-  targetingOf,
   workerView,
 } from "@/lib/companies/server";
 import type { RunMode } from "@/lib/aiark/types";
 import type { PullSource } from "@/lib/linkedin/types";
-import { changedText, createLinkedinCompanyRun, linkedinPlanOf, linkedinPullFilters, switchRefusal } from "@/lib/linkedin/server";
-import { linkedinSettingsFor } from "../../../../../scripts/lib/aiark/linkedin-settings.mjs";
-import { settingsFrom } from "../../../../../scripts/lib/enrich/settings.mjs";
-import { hasRetiredV1, variantFor } from "../../../../../scripts/lib/enrich/templates.mjs";
-import { originalsSummary } from "../../../../../scripts/lib/enrich/compile-original.mjs";
+import { startCompanyPull } from "../../../../../scripts/lib/aiark/start-company-pull.mjs";
 
 // GET  /api/companies/runs?tag=ABC: a client's 10 newest company pulls, the
 //      worker, the counts on its list and the settings' switch. The tab polls this.
@@ -66,6 +52,11 @@ import { originalsSummary } from "../../../../../scripts/lib/enrich/compile-orig
 //      (linkedin_sources), and with `changed` when its LinkedIn search changed
 //      since the page loaded it. One pull per client, of either source. The
 //      pull keeps what it was asked in filters.linkedin.
+//      The checks and the start are startCompanyPull (scripts/lib/aiark/
+//      start-company-pull.mjs), which the enrichment worker calls too when a
+//      client run starts a pull; this route keeps the session, the request's
+//      shape, the modes this server can start, the count rule, the versions
+//      the page sends, the answer and the audit line.
 
 export const dynamic = "force-dynamic";
 
@@ -127,140 +118,27 @@ export async function POST(req: NextRequest) {
   try {
     const out = await withTx(
       async (c) => {
-        // Two clicks at once must not start two pulls for the client.
-        await c.query(`SELECT pg_advisory_xact_lock(hashtext('aiark-company-run:' || $1))`, [tag]);
-        const settings = (await readPipelineSettings(c)).value.company_pipeline;
-        if (!settings.enabled) {
-          return { status: 409, error: "Company pulls are off, so nothing was started. An admin can switch them on in the settings." };
-        }
-        const { rows: settingRows } = await c.query<{ key: string; value: unknown }>(`SELECT key, value FROM enrich_settings`);
-        const all = settingsFrom(settingRows);
-        if (!all.flagOn("company_pipeline", tag)) {
-          return {
-            status: 409,
-            error: `${tag} is not on the company pipeline's client list, so nothing was started. An admin adds it in the settings.`,
-          };
-        }
-        if (source === "linkedin") {
-          const why = switchRefusal(all, tag, "companies", "started");
-          if (why) return { status: 409, error: why };
-        }
-        // The largest pull is the size of one part: a bigger pull starts as part 1 of a chain.
-        const partSize = companyPartSize(settings.max_pull_size);
-        const start = seriesStart(size, partSize);
-        const { rows: active } = await c.query(
-          `SELECT id FROM aiark_company_runs WHERE client_tag = $1 AND status IN ('queued', 'running') LIMIT 1`,
-          [tag]
-        );
-        if (active.length) return { status: 409, error: `${tag} already has a company pull going. Cancel it or let it finish first.` };
-        // A pull queued now would start spending the moment a worker that knows company pulls appears.
-        const worker = workerView(await workerState(c));
-        if (!worker?.online) {
-          return { status: 409, error: "Pulls can't start yet: the service that runs them is off, so nothing was started." };
-        }
-        if (!worker.companyRuns) {
-          return { status: 409, error: "The worker that is running doesn't do company pulls yet, so nothing was started. Deploy the latest worker first." };
-        }
-        const capabilities = (await workerState(c))?.info?.capabilities;
-        if (!Array.isArray(capabilities) || !capabilities.includes("pipeline_v2")) {
-          return {
-            status: 409,
-            error: "The worker that is running doesn't run the pipeline's Clay originals yet, so nothing was started. Deploy the latest worker first.",
-          };
-        }
-        if (source === "linkedin" && !worker.linkedin) {
-          return { status: 409, error: "The worker that is running doesn't do LinkedIn searches yet, so nothing was started. Deploy the latest worker first." };
-        }
-        // An older worker would end the pull after its first part.
-        if (start.progress && !worker.companyParts) {
-          return {
-            status: 409,
-            error: `The worker that is running can't pull in parts yet, so nothing was started. Pull at most ${fmt(partSize)} companies, or deploy the latest worker first.`,
-          };
-        }
-        if (await hasRetiredV1(c, tag)) {
-          return {
-            status: 409,
-            error: `${tag} still has a phase 1 (companies_v1) table, so nothing was started: its pulls wait until the owner decides what happens to it.`,
-          };
-        }
-        const variant = await variantFor(c, tag);
-        const loaded = await originalsSummary(c, variant === "default" ? null : variant);
-        if (!(variant === "default" ? loaded.default.complete : loaded.client?.complete)) {
-          return {
-            status: 409,
-            error: "The Clay originals are not loaded, so nothing was started. They are loaded with scripts/enrich-seed-originals.mjs.",
-          };
-        }
-        const client = await clientInfo(c, tag);
-        if (!client) return { status: 404, error: `${tag} is not a client` };
-        if (source === "linkedin") {
-          const effective = await linkedinSettingsFor(c, { tag, kind: "companies" });
-          if (effective.version !== linkedinVersion) return { status: 409, error: changedText(tag, "companies", "started"), changed: true };
-          const built = linkedinPlanOf(effective, await geo(c));
-          const blocked = [...built.blockers, ...built.pullBlockers];
-          if (blocked.length) return { status: 400, error: blocked.join(" ") };
-          // As createCompanyRun below, plus the source: the copy matches the LinkedIn places, the bought rows are kind linkedin.
-          const run = await createLinkedinCompanyRun(c, {
-            tag,
-            mode,
-            size: start.size,
-            progress: start.progress,
-            filters: linkedinPullFilters(effective, built),
-            requests: built.requests,
-            matchCount,
-            createdBy: auth.user.id,
-            targeting: built.targeting,
-          });
-          const { rows } = await c.query(
-            `SELECT ${COMPANY_RUN_FIELDS} FROM aiark_company_runs r LEFT JOIN user_profiles up ON up.id = r.created_by WHERE r.id = $1`,
-            [run.id]
-          );
-          return { run: rows[0], partSize };
-        }
-        const targeting = await targetingOf(c, tag);
-        const saved = await savedPeople(c, tag);
-        // The one list order (P3): a save, else its company Clay lists while it is on the switch, else the standard lists.
-        const filters = companyFiltersFor(saved, client.client_type ?? null, await aiArkClayLists(c, tag, "companies"));
-        // filters.version: the save's version as before, or the Clay lists' (a switch or a Clay list changed is a change).
-        const filtersChanged = filters.version !== filtersVersion;
-        if (filtersChanged || (targeting?.version ?? null) !== rulesVersion) {
-          const what = filtersChanged ? "company filters (size and industries: saved on the AI Ark tab, or its Clay lists)" : "rules (locations and exclusions)";
-          return { status: 409, error: `${tag}'s ${what} changed since this page loaded them, so nothing was started.`, changed: true };
-        }
-        const p = companyPlan(targeting, filters.value, await geo(c), client.client_type ?? null, await competitorsFor(c, client.client_type ?? null));
-        const blocked = [...p.blockers, ...p.pullBlockers];
-        if (blocked.length) return { status: 400, error: blocked.join(" ") };
-        // createCompanyRun makes the client's three pipeline tables (Companies companies_v2, General
-        // inboxes, People), compiled from the Clay originals, on its first pull and brings their columns
-        // up to date on every pull, then adds the pull's sources and row. The checks above make its own
-        // refusals (a v1 table, originals missing) unreachable, short of a race.
-        const run = await createCompanyRun(c, {
+        const started = await startCompanyPull(c, {
           tag,
           mode,
-          size: start.size,
-          progress: start.progress,
-          filters: {
-            company: filters.value,
-            defaults_from: filters.defaultsFrom,
-            rules_version: rulesVersion,
-            filters_version: filtersVersion,
-            targeting_updated_at: targeting?.updated_at ?? null,
-            filters_updated_at: saved?.updated_at ?? null,
-            report: p.report,
-            notes: p.notes,
-            // The excluded keywords the pull keeps: each row it writes is checked against all of them (client_exclusions).
-            ...(p.keywords ? { keywords: p.keywords } : {}),
-          },
-          requests: p.requests,
+          size,
+          source,
           matchCount,
+          versions: { rules: rulesVersion, filters: filtersVersion, linkedin: linkedinVersion },
           createdBy: auth.user.id,
+          geo: () => geo(c),
+          // The heartbeat as this app reads it everywhere else (workerState).
+          worker: async () => {
+            const w = await workerState(c);
+            return w ? { online: w.online, capabilities: w.info?.capabilities } : null;
+          },
         });
+        if ("error" in started) return started;
         const { rows } = await c.query(
           `SELECT ${COMPANY_RUN_FIELDS} FROM aiark_company_runs r LEFT JOIN user_profiles up ON up.id = r.created_by WHERE r.id = $1`,
-          [run.id]
+          [started.run.id]
         );
-        return { run: rows[0], partSize };
+        return { run: rows[0], partSize: started.partSize };
       },
       { timeoutMs: 20_000 }
     );

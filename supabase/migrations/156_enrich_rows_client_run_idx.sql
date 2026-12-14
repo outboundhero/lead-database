@@ -1,0 +1,33 @@
+-- 156: a client run's rows by status (P4, step 1). Apply after 155.
+--
+-- The number is a placeholder: migrations are numbered when they are pushed.
+--
+-- WHY. A client run's page counts the rows its engines wrote (155's
+-- enrich_rows.client_run_id) by status: how many companies and people are
+-- still queued, being worked, done or in error. This index holds only the
+-- rows a client run wrote (client_run_id set), by run and status, so that
+-- count reads a run's own rows and nothing else. Rows written outside a run
+-- (every row before 155, and every manual pull's) are not in it, so it starts
+-- empty and grows only with client runs. The index on the rows' source
+-- (enrich_rows_source_status_idx, migration 130) already exists and is not
+-- repeated here.
+--
+-- ⚠ CREATE INDEX CONCURRENTLY CANNOT RUN INSIDE A TRANSACTION BLOCK, and a run
+-- of more than one statement is one. In the Supabase SQL editor, paste ONLY
+-- the CREATE INDEX statement at the end of this file (no BEGIN/COMMIT, nothing
+-- else in the editor) and run it; with psql, `psql -f` this file. It builds
+-- without blocking the worker's claims and writes.
+--
+-- Verify (each its own query):
+--   SELECT indexname, indexdef FROM pg_indexes
+--    WHERE tablename = 'enrich_rows' AND indexname = 'enrich_rows_client_run_idx';
+--   SELECT indisvalid, indisready FROM pg_index
+--    WHERE indexrelid = 'enrich_rows_client_run_idx'::regclass;  -- both true
+-- A build that was stopped (a timeout, a closed tab) leaves the index INVALID
+-- (indisvalid false), and IF NOT EXISTS then skips it: drop it, then create it
+-- again.
+--
+-- Drop (also on its own): DROP INDEX CONCURRENTLY IF EXISTS enrich_rows_client_run_idx;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS enrich_rows_client_run_idx
+  ON enrich_rows (client_run_id, run_status) WHERE client_run_id IS NOT NULL;

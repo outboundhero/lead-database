@@ -502,6 +502,13 @@ src/lib/questions/                         - Their server helpers, the popup's s
 src/components/clay/question-variable-tab.tsx - The Client setup sheet's Question variable tab (location-tab.tsx: its Location tab)
 src/components/exports/question-variable-row.tsx - The export popup's Question variable row (readiness, the write job, the Bison and copy checks)
 scripts/lib/push-question-var.mjs          - The push-worker's side of a batch's question variable: values, the install check, create and PATCH
+
+── Client runs (155 and 156, 2026-12-12; step 1: the record and the plumbing) ──
+scripts/lib/client-runs/settings.mjs       - enrich_settings.client_runs read and its save checked; A4's money read through new-leads/settings.mjs
+scripts/lib/client-runs/link.mjs           - filters.client_run on an engine run, and the client run id its row writes stamp
+scripts/lib/aiark/start-company-pull.mjs   - The one company pull start (POST /api/companies/runs and, next, the worker's client runs)
+scripts/lib/aiark/linkedin-refusals.mjs    - The LinkedIn switch and "changed" refusal words, shared by the routes and the start
+scripts/test-client-runs.mjs               - Local checks for the above (settings, 155/156, the shared start, stamping)
 ```
 
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
@@ -854,6 +861,74 @@ job is step 5.**
 - Test: `scripts/test-new-lead-batches.mjs` (local, 50 checks: the reads,
   every refusal, the exact credits, the batch days, 153 twice, and the route
   end to end with its audit line and 409).
+
+### Client runs, step 1: the record and the plumbing (migrations 155 and 156, 2026-12-12)
+
+A client run will be one click (Run now), a batch day (the 1st and 15th) or a
+client's first day able to receive leads, for one client: it starts the engines
+that already do the work (the AI Ark tab's pull, the company pulls, the people
+runs) in the client's order, watches them and adds up what came out. It does
+no paid work itself. **This step adds the record, the settings and the
+plumbing only: nothing makes or reads a client run yet** (the worker's step,
+the routes and the pages come next). 155 and 156 are placeholder numbers,
+renumbered when pushed.
+
+- **155** (server-only like everything since 148: RLS on, no policy, nothing
+  granted to `anon` or `authenticated`, the identity sequences revoked too):
+  `client_runs` (trigger `run_now`/`scheduled`/`onboarding`, mode
+  `preview`/`live`, status open `queued`/`running`/`waiting`/`finishing` or
+  closed `done`/`stopped`/`error`/`cancelled`/`skipped`, `cycle_date`, who
+  clicked, the settings and budget it started with, credits held and used,
+  frozen totals); `client_run_steps` (one line per step: `people_aiark`,
+  `people_linkedin`, `companies_aiark`, `companies_linkedin`, `companies_maps`,
+  `decision_makers`, `general_emails`, `push`; the engine runs it started,
+  counts, credits, reasons in plain words, a short log); `client_run_issues`
+  (the needs-attention list: who can fix it (`you`, `our_team`, `vendor`), an
+  app path, never a full URL, at most 5 example ids). Unique indexes: one open
+  run per client; one scheduled run per client per batch day and mode; one
+  onboarding run per client and mode. A closed run needs `finished_at`.
+- **`enrich_rows.client_run_id`** (155): the client run whose engine wrote the
+  row. Nullable, no default, no foreign key (a catalog change only). **156** is
+  its index, `(client_run_id, run_status) WHERE client_run_id IS NOT NULL`,
+  built `CONCURRENTLY` on its own in the SQL editor, as 142 was.
+- **The settings** (`enrich_settings.client_runs`, seeded OFF by 155, read by
+  `scripts/lib/client-runs/settings.mjs` on its own, never through
+  `scripts/lib/enrich/settings.mjs`): `enabled`; each trigger and each step on
+  or off (all off); `budget_split` 40/30/30 per cent for people, companies and
+  decision makers with `pass_unused` (credits a step leaves pass on);
+  `waves.runs_per_hour` (not set: the 1st/15th trigger can't be saved on
+  without it); time limits (finishing 5 days, Maps 3 days, onboarding waits 7
+  days for campaigns, placement 3 hours); second chances (`[60, 360]` minutes,
+  re-checks every 15); vendor prices (empty). `cleanClientRuns()` checks a
+  save and refuses, never quietly replaces. **The money is the new-lead
+  batches' (153), read through `scripts/lib/new-leads/settings.mjs` and never
+  copied:** `clientRunBudget()` is `newLeadBudget()`'s credits ($100 at AI
+  Ark's price per credit, rounded down), split by `splitCredits()`, with A4's
+  batch cap and 10,000-credit floor beside it. Without a price per credit a
+  live run is refused with a plain reason; a preview still works. No spend cap
+  is added. `onBatchList()` reads A4's client list as it is.
+- **The link** (`scripts/lib/client-runs/link.mjs`): an engine run a client
+  run starts keeps it in its filters as `client_run: { id, step }`, the way a
+  top-up pull keeps `topup`, so the engine tables get no column.
+  `createCompanyRun` and `createPeopleRun` (and `createLinkedinPeopleRun`) take
+  `clientRun`; a company pull's next parts copy their filters, so every part
+  carries it. Where they write rows they stamp `client_run_id`: a company
+  pull's rows (bought or copied free) and the LinkedIn rows an AI Ark pull
+  takes over; a people run's Look copies, Buys and copies before a Buy; a
+  LinkedIn people run's People rows and the companies it brings in. **With no
+  link, every one of those statements is byte for byte what it was**, so a
+  manager's pull or run changes in nothing (the tests check this).
+- **The company pull's start is shared** (`scripts/lib/aiark/start-company-pull.mjs`,
+  `startCompanyPull()`): see "Company pipeline" below.
+- Tests: `scripts/test-client-runs.mjs` (local, 60 checks: the settings and
+  their save, the money, the link, the refusal words, 155's tables, grants,
+  unique indexes and seed, 156's index, the shared start's refusals with their
+  codes, a stamped pull to done and in parts, an unstamped one, the wiring);
+  stamped runs in `test-people.mjs` (B2, B3, B7, B13) and `test-linkedin.mjs`
+  (C3, C7).
+- Deploy: 155 in the SQL editor (with a go), then 156 alone, then the push,
+  then the worker upload from a clean clone of that commit. Until the next
+  steps nothing passes a link, so the code is safe before the SQL too.
 
 ### Push throughput — what actually made it fast (2026-08-28)
 
@@ -3291,6 +3366,24 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   to main (the web app), then upload the enrich-worker from a clean clone of main, check
   its heartbeat lists `company_parts`, then raise Largest pull to 10,000 on the settings
   sheet.
+- **The start is shared (2026-12-12, client runs step 1).** `POST /api/companies/runs`
+  keeps the session, the request's shape, the modes this server can start, the count
+  rule, the versions the page sends, the answer and the audit line; every check after
+  that and the pull itself are `startCompanyPull()` in
+  `scripts/lib/aiark/start-company-pull.mjs`, which the enrichment worker will call
+  for a client run's company steps (as `start-run.mjs` is shared for the AI Ark tab):
+  the client's pull lock, company pulls on and the client listed (and the LinkedIn
+  switch for a LinkedIn pull), one pull per client, the worker online with
+  `company_runs`, `pipeline_v2`, `linkedin_sources` and `company_parts` as needed, no
+  `companies_v1` table, the originals loaded, the client, the versions (skipped when
+  the caller passes none: the worker reads the current rows), the plan's blockers,
+  then `createCompanyRun`. A refusal is `{ status, error, code }` in the route's own
+  words (`changed: true` only for a changed version); the route reads the worker
+  through `workerState()` as before. The tab's `companyFiltersFor()` calls the start's
+  `companyPullFilters()`, and the LinkedIn refusal words are
+  `scripts/lib/aiark/linkedin-refusals.mjs`'s, which `switchRefusal()` and
+  `changedText()` in `src/lib/linkedin/server.ts` return, so the tab, its count and
+  the pull never differ.
 - **The template** is `companies_v2` since migration 125 (see "Pipeline v2"): phase 1's
   own office, rules and database checks (`client_office`, `client_exclusions`,
   `held_general_email`: 14 role addresses at the domain, then general-inbox leads at

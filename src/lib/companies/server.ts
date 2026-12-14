@@ -1,7 +1,8 @@
 import type { PoolClient } from "pg";
-import { buildCompanyRequests, companyFiltersFor as companyFiltersRule } from "../../../scripts/lib/aiark/company-filters.mjs";
+import { buildCompanyRequests } from "../../../scripts/lib/aiark/company-filters.mjs";
 import { placeLists } from "../../../scripts/lib/aiark/filters.mjs";
 import { COMPANY_SERIES_MAX } from "../../../scripts/lib/aiark/company-runs.mjs";
+import { companyPullFilters } from "../../../scripts/lib/aiark/start-company-pull.mjs";
 import { standardFor } from "../../../scripts/lib/aiark/standard-filters.mjs";
 import { bareDomain } from "../../../scripts/lib/enrich/domain.mjs";
 import {
@@ -16,7 +17,7 @@ import {
 import { backfillFrom, cleanDatabaseBackfill } from "../../../scripts/lib/backfill/settings.mjs";
 import { cleanNewLeadBatches, newLeadBatchesFrom } from "../../../scripts/lib/new-leads/settings.mjs";
 import { questionSettingsFrom } from "../../../scripts/lib/questions/settings.mjs";
-import { competitorsFor, geo, listsVersionOf, modes, peopleOrDefaults } from "@/lib/aiark/server";
+import { competitorsFor, geo, modes } from "@/lib/aiark/server";
 import type { RowStatus, WorkerState } from "@/lib/enrich/types";
 import { contactsFor } from "./people";
 import {
@@ -93,9 +94,8 @@ export function companyModes() {
 
 // ── Company filters and the plan ────────────────────────────────────────────
 
-type ClayLists = NonNullable<Parameters<typeof peopleOrDefaults>[2]>;
-type ClayNotSent = NonNullable<CompanyFiltersInUse["clay"]>["notSent"][number];
-type ClayRenamed = NonNullable<CompanyFiltersInUse["clay"]>["renamed"][number];
+/** A client's company Clay lists, as aiArkClayLists(..., "companies") reads them. */
+type ClayLists = NonNullable<NonNullable<Parameters<typeof companyPullFilters>[2]>["clay"]>;
 
 /**
  * The company filters a pull uses, in the one list order (P3,
@@ -105,37 +105,20 @@ type ClayRenamed = NonNullable<CompanyFiltersInUse["clay"]>["renamed"][number];
  * else a cleaning client's standard ones. Job titles, seniority and
  * departments are people filters and are not used. version is what a count or
  * pull sends back: the save's (null when nothing is saved), or "clay:<the Clay
- * lists' version>"; without the Clay lists the answer is as before P3.
+ * lists' version>"; without the Clay lists the answer is as before P3. The
+ * rule is companyPullFilters (scripts/lib/aiark/start-company-pull.mjs), which
+ * a pull's start reads too, so the tab, its count and the pull never differ.
  */
 export function companyFiltersFor(saved: Record<string, unknown> | null, clientType: string | null, clay: ClayLists | null = null): CompanyFiltersInUse {
-  const rule = companyFiltersRule(saved, clientType, { clay }) as {
-    defaultsFrom: "clay" | "cleaning" | null;
-    value: CompanyFilters;
-    clay?: { notSent: ClayNotSent[]; renamed: ClayRenamed[]; version: string };
-  };
-  if (rule.defaultsFrom === "clay" && rule.clay) {
-    return {
-      saved: false,
-      updatedAt: null,
-      version: listsVersionOf("clay", rule.clay.version),
-      defaultsFrom: "clay",
-      value: rule.value,
-      clay: { notSent: rule.clay.notSent, renamed: rule.clay.renamed },
-    };
-  }
-  // A save, the standard lists or none: exactly as before P3.
-  const p = peopleOrDefaults(saved, clientType);
-  const value: CompanyFilters = {
-    employee_bands: p.value.employee_bands,
-    industries: p.value.industries,
-    exclude_industries: p.value.exclude_industries,
-  };
+  const f = companyPullFilters(saved, clientType, { clay });
+  const value: CompanyFilters = { employee_bands: f.value.employee_bands, industries: f.value.industries, exclude_industries: f.value.exclude_industries };
   return {
-    saved: p.saved,
-    updatedAt: p.updatedAt,
-    version: p.version,
-    defaultsFrom: p.defaultsFrom === "cleaning" ? "cleaning" : null,
+    saved: f.saved,
+    updatedAt: f.updatedAt,
+    version: f.version,
+    defaultsFrom: f.defaultsFrom,
     value,
+    ...(f.clay ? { clay: { notSent: f.clay.notSent, renamed: f.clay.renamed } } : {}),
   };
 }
 

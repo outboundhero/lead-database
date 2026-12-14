@@ -56,6 +56,12 @@
 // LinkedIn people runs (source "linkedin", which looks by area: migration 128)
 // take the same queue, claim, brakes and pause, with their own Look, pick and
 // Buy (linkedin-people.mjs, handed this file's helpers as KIT below).
+//
+// Client runs (P4, migration 155): a run a client run starts keeps it in
+// filters.client_run (createPeopleRun's clientRun), and every People row it
+// writes (and, for a LinkedIn run, every company row it brings in) carries the
+// run's id in enrich_rows.client_run_id. A run with no client run writes its
+// rows exactly as before.
 
 import { randomUUID } from "node:crypto";
 import { AiArkError, clip, PAGE_MAX, personInputs, SEARCH_CAP } from "./client.mjs";
@@ -70,6 +76,7 @@ import { normTag, readSettings, settingsFrom, TRACKS } from "../enrich/settings.
 import { ensurePipelineTables } from "../enrich/templates.mjs";
 import { aiarkPersonRowKey, PEOPLE_INPUT_KEYS, sourceObject } from "../enrich/people-template.mjs";
 import { bareDomain } from "../enrich/domain.mjs";
+import { CLIENT_RUN_FILTER_KEY, clientRunIdOf, clientRunLink } from "../client-runs/link.mjs";
 
 const MAX_ATTEMPTS = 6;
 const BACKOFF_MAX_MS = 15 * 60_000;
@@ -222,21 +229,30 @@ export async function activePeopleRun(db, tag) {
  * `version` (the LinkedIn settings' version the page loaded) is no longer
  * current (PeopleRunRefused with changed), or with a plan blocker.
  *
+ * `clientRun` ({ id, step }) is the client run that starts the run, kept in
+ * filters.client_run: the rows the run writes carry its id. Left out (a
+ * manager's run), nothing about the run changes.
+ *
  * @param {Db} db  a client inside the caller's transaction
  * @param {{ tag: string, mode: "live" | "demo", source?: string, maxPeople?: number | null, createdBy?: string | null,
  *           settings?: import("../enrich/settings.mjs").PipelineSettings | null, version?: string | null,
- *           ensureTables?: typeof ensurePipelineTables }} opts
+ *           ensureTables?: typeof ensurePipelineTables, clientRun?: { id: string, step: string } | null }} opts
  *   ensureTables: tests only, a stand-in for ensurePipelineTables
  * @returns {Promise<Record<string, any>>} the aiark_people_runs row
  */
-export async function createPeopleRun(db, { tag, mode, source = "ai_ark", maxPeople = null, createdBy = null, settings = null, version = null, ensureTables = ensurePipelineTables }) {
+export async function createPeopleRun(db, {
+  tag, mode, source = "ai_ark", maxPeople = null, createdBy = null, settings = null, version = null, ensureTables = ensurePipelineTables, clientRun = null,
+}) {
   const t = normTag(tag);
   if (!t) throw new PeopleRunRefused("No client tag");
   if (mode !== "live" && mode !== "demo") throw new PeopleRunRefused("mode must be live or demo");
   const sourceInfo = peopleSourceInfo(source);
   if (!sourceInfo) throw new PeopleRunRefused(`No people source "${source}"`);
+  const link = clientRunLink(clientRun);
   const s = settings ?? settingsFrom((await db.query(`SELECT key, value FROM enrich_settings`)).rows);
-  if (sourceInfo.look === "by_area") return createLinkedinPeopleRun(db, { tag: t, mode, source, maxPeople, createdBy, settings: s, version, ensureTables }, KIT);
+  if (sourceInfo.look === "by_area") {
+    return createLinkedinPeopleRun(db, { tag: t, mode, source, maxPeople, createdBy, settings: s, version, ensureTables, clientRun: link }, KIT);
+  }
   const pp = s.people_pipeline;
   if (!pp.enabled) throw new PeopleRunRefused("People runs are off, so nothing was started.");
   if (!s.flagOn("people_pipeline", t)) throw new PeopleRunRefused(`${t} is not on the people runs' client list, so nothing was started.`);
@@ -292,6 +308,7 @@ export async function createPeopleRun(db, { tag, mode, source = "ai_ark", maxPeo
     notes: probe.notes,
     variant: tables.variant ?? "default",
     more_companies: found.length > COMPANIES_MAX,
+    ...(link ? { [CLIENT_RUN_FILTER_KEY]: link } : {}),
   };
   const { rows: [run] } = await db.query(
     `INSERT INTO aiark_people_runs (id, client_tag, mode, source, companies_table_id, people_table_id, source_id, registry_source_id,
@@ -749,15 +766,18 @@ async function screenPage(ctx, people, companies) {
   return { candidates, copies, skipped: people.length - facts.length };
 }
 
-const LOOK_SQL = `
+// Each row write below has two forms: stamped (a run a client run started), it
+// also writes the client run's id on the rows it inserts (its last parameter);
+// unstamped it is the statement every run has always written.
+const lookSql = (stamp) => `
   WITH st AS (
     SELECT status, claim_token = $2 AS held, (progress->>'last_page') IS NOT DISTINCT FROM $3::text AS repeat
       FROM aiark_people_runs WHERE id = $1 FOR UPDATE
   ), cx AS (
     SELECT * FROM jsonb_to_recordset($5::jsonb) AS x(person_id text, row_key text, search text, cells jsonb)
   ), r AS (
-    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text)
-    SELECT $6::uuid, $7::uuid, cx.row_key, cx.search FROM cx
+    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text${stamp ? ", client_run_id" : ""})
+    SELECT $6::uuid, $7::uuid, cx.row_key, cx.search${stamp ? ", $10::uuid" : ""} FROM cx
     ON CONFLICT (table_id, row_key) DO NOTHING
     RETURNING id, row_key
   ), c AS (
@@ -794,6 +814,8 @@ const LOOK_SQL = `
   )
   SELECT (SELECT held FROM st) AS held, (SELECT status FROM st) AS status, (SELECT count(*) FROM cand)::int AS looked,
          (SELECT count(*) FROM r)::int AS copied, (SELECT credits_used::float8 FROM u) AS used`;
+const LOOK_SQL = lookSql(false);
+const LOOK_SQL_STAMPED = lookSql(true);
 
 /**
  * A Look page into the run, in one statement: its candidates, the registry
@@ -810,10 +832,12 @@ async function writeLookPage(ctx, { candidates, copies, pageId, progress, credit
     try {
       const cand = plain ? plainOf(candidates) : sane(candidates);
       const cop = plain ? plainOf(copies) : sane(copies);
-      const { rows: [r] } = await ctx.pool.query(LOOK_SQL, [
+      const params = [
         ctx.run.id, ctx.run.claim_token, pageId, JSON.stringify(cand), JSON.stringify(cop), ctx.run.people_table_id,
         ctx.run.registry_source_id, credits, JSON.stringify(progress),
-      ]);
+      ];
+      const stamp = clientRunIdOf(ctx.run);
+      const { rows: [r] } = await ctx.pool.query(stamp ? LOOK_SQL_STAMPED : LOOK_SQL, stamp ? [...params, stamp] : params);
       ctx.spent = r.used;
       if (!r.held) throw new LostClaim();
       ctx.progress = progress;
@@ -1147,7 +1171,7 @@ async function requeueCompanies(ctx) {
   ctx.progress = { ...ctx.progress, requeue: rows.map((r) => Number(r.id)) };
 }
 
-const BUY_SQL = `
+const buySql = (stamp) => `
   WITH st AS (
     SELECT status, claim_token = $2 AS held FROM aiark_people_runs WHERE id = $1 FOR UPDATE
   ), cand AS (
@@ -1155,8 +1179,8 @@ const BUY_SQL = `
   ), fresh AS (
     SELECT coalesce((SELECT pick FROM cand) IN ('picked', 'reserve'), false) AS yes
   ), r AS (
-    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text)
-    SELECT $4::uuid, $5::uuid, $6::text, $7::text WHERE (SELECT yes FROM fresh)
+    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text${stamp ? ", client_run_id" : ""})
+    SELECT $4::uuid, $5::uuid, $6::text, $7::text${stamp ? ", $19::uuid" : ""} WHERE (SELECT yes FROM fresh)
     ON CONFLICT (table_id, row_key) DO NOTHING
     RETURNING id
   ), c AS (
@@ -1196,6 +1220,8 @@ const BUY_SQL = `
   SELECT (SELECT held FROM st) AS held, (SELECT status FROM st) AS status, (SELECT yes FROM fresh) AS fresh,
          (SELECT id FROM rowid) AS row_id, (SELECT count(*) FROM r)::int AS inserted,
          (SELECT bought FROM u) AS bought, (SELECT credits_used::float8 FROM u) AS used`;
+const BUY_SQL = buySql(false);
+const BUY_SQL_STAMPED = buySql(true);
 
 /**
  * A person bought, in one statement: the People row with its input cells
@@ -1220,12 +1246,14 @@ async function writeBought(ctx, c, company, got) {
   let plain = false;
   for (let tries = 0; ; tries++) {
     try {
-      const { rows: [r] } = await ctx.pool.query(BUY_SQL, [
+      const params = [
         ctx.run.id, ctx.run.claim_token, c.person_id, ctx.run.people_table_id, ctx.run.source_id, aiarkPersonRowKey(c.person_id), search,
         JSON.stringify(plain ? plainOf(cells) : sane(cells)), ctx.run.mode === "demo", email, found ? inputs.email_status ?? "" : "",
         c.company_id, JSON.stringify(plain ? plainOf(record) : sane(record)), found ? "bought" : "no_email", Boolean(email), c.company_row_id, credits,
         JSON.stringify(next),
-      ]);
+      ];
+      const stamp = clientRunIdOf(ctx.run);
+      const { rows: [r] } = await ctx.pool.query(stamp ? BUY_SQL_STAMPED : BUY_SQL, stamp ? [...params, stamp] : params);
       ctx.spent = r.used;
       ctx.run.bought = r.bought;
       if (!r.held) throw new LostClaim();
@@ -1274,7 +1302,7 @@ async function markLost(ctx, personId, why) {
   ctx.progress = r.progress;
 }
 
-const COPY_SQL = `
+const copySql = (stamp) => `
   WITH st AS (
     SELECT status, claim_token = $2 AS held FROM aiark_people_runs WHERE id = $1 FOR UPDATE
   ), cand AS (
@@ -1282,8 +1310,8 @@ const COPY_SQL = `
   ), fresh AS (
     SELECT coalesce((SELECT pick FROM cand) IN ('picked', 'reserve'), false) AND coalesce((SELECT held FROM st), false) AS yes
   ), r AS (
-    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text)
-    SELECT $4::uuid, $5::uuid, $6::text, $7::text WHERE (SELECT yes FROM fresh) AND $8::jsonb IS NOT NULL
+    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text${stamp ? ", client_run_id" : ""})
+    SELECT $4::uuid, $5::uuid, $6::text, $7::text${stamp ? ", $9::uuid" : ""} WHERE (SELECT yes FROM fresh) AND $8::jsonb IS NOT NULL
     ON CONFLICT (table_id, row_key) DO NOTHING
     RETURNING id
   ), c AS (
@@ -1306,6 +1334,8 @@ const COPY_SQL = `
   )
   SELECT (SELECT held FROM st) AS held, (SELECT status FROM st) AS status, (SELECT count(*) FROM k)::int AS changed,
          (SELECT count(*) FROM r)::int AS copied`;
+const COPY_SQL = copySql(false);
+const COPY_SQL_STAMPED = copySql(true);
 
 /**
  * A pick another run bought between the Look and this Buy (the AI Ark tab, or
@@ -1323,10 +1353,12 @@ async function copyBeforeBuy(ctx, c, company, reg) {
   for (let plain = false; ; plain = true) {
     try {
       const cells = copy ? JSON.stringify(plain ? plainOf(copy.cells) : sane(copy.cells)) : null;
-      const { rows: [r] } = await ctx.pool.query(COPY_SQL, [
+      const params = [
         ctx.run.id, ctx.run.claim_token, c.person_id, ctx.run.people_table_id, ctx.run.registry_source_id,
         aiarkPersonRowKey(c.person_id), copy?.search ?? "", cells,
-      ]);
+      ];
+      const stamp = clientRunIdOf(ctx.run);
+      const { rows: [r] } = await ctx.pool.query(stamp ? COPY_SQL_STAMPED : COPY_SQL, stamp ? [...params, stamp] : params);
       if (!r.held) throw new LostClaim();
       if (r.status === "cancelled") throw new Cancelled();
       return r;

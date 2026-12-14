@@ -1,7 +1,5 @@
 import type { PoolClient } from "pg";
 import { CLEANING_EXCLUDE_COMPANY_TYPES } from "../../../scripts/lib/aiark/cleaning-filters.mjs";
-import { pickCompanyFilters } from "../../../scripts/lib/aiark/company-filters.mjs";
-import { createCompanyRun } from "../../../scripts/lib/aiark/company-runs.mjs";
 import { COMPETITORS_EDIT_HREF, COMPETITORS_FALLBACK, readCompetitors } from "../../../scripts/lib/aiark/competitors.mjs";
 import type { loadGeo } from "../../../scripts/lib/aiark/geo.mjs";
 import {
@@ -19,7 +17,8 @@ import {
   readTargeting,
   resolveLinkedin,
 } from "../../../scripts/lib/aiark/linkedin-settings.mjs";
-import { linkedinCompanyRequests, linkedinPeopleRequests, linkedinRunFilters } from "../../../scripts/lib/aiark/linkedin-requests.mjs";
+import { linkedinChangedText, linkedinSwitchRefusal } from "../../../scripts/lib/aiark/linkedin-refusals.mjs";
+import { linkedinCompanyRequests, linkedinPeopleRequests } from "../../../scripts/lib/aiark/linkedin-requests.mjs";
 import { createPeopleRun } from "../../../scripts/lib/aiark/people-runs.mjs";
 import { normTag, settingsFrom } from "../../../scripts/lib/enrich/settings.mjs";
 import type { PeopleFilters } from "@/lib/aiark/types";
@@ -64,7 +63,6 @@ const iso = (v: unknown): string | null => {
   const d = v instanceof Date ? v : new Date(String(v));
   return Number.isNaN(d.getTime()) ? String(v) : d.toISOString();
 };
-const kindWord = (kind: LinkedinKind) => (kind === "people" ? "people" : "company");
 
 /** The settings, read fresh (the routes never use the worker's 30-second cache). */
 export async function readSettingsNow(c: PoolClient): Promise<Settings> {
@@ -89,25 +87,17 @@ export function switchView(s: Settings, tag: string): LinkedinSwitchView {
  * Why a LinkedIn search of this kind can't run for the client now, as the
  * routes answer it (409): the pipeline the source needs (company pulls for a
  * company search, people runs for a people search), then the LinkedIn switch
- * and its client list. Null when nothing stops it here.
+ * and its client list. Null when nothing stops it here. The words are
+ * linkedin-refusals.mjs's, which the company pull's start (shared with the
+ * worker) reads too.
  */
 export function switchRefusal(s: Settings, tag: string, kind: LinkedinKind, what: "counted" | "started"): string | null {
-  const t = normTag(tag);
-  if (kind === "companies") {
-    if (!s.company_pipeline.enabled) return `Company pulls are off, so nothing was ${what}. An admin can switch them on in the settings.`;
-    if (!s.flagOn("company_pipeline", t)) return `${t} is not on the company pipeline's client list, so nothing was ${what}. An admin adds it in the settings.`;
-  } else {
-    if (!s.people_pipeline.enabled) return `People runs are off, so nothing was ${what}. An admin can switch them on in the settings.`;
-    if (!s.flagOn("people_pipeline", t)) return `${t} is not on the people runs' client list, so nothing was ${what}. An admin can add it in the settings.`;
-  }
-  if (!s.linkedin_sources.enabled) return `LinkedIn searches are off, so nothing was ${what}. An admin can switch them on in the settings.`;
-  if (!s.flagOn("linkedin_sources", t)) return `${t} is not on the LinkedIn searches' client list, so nothing was ${what}. An admin adds it in the settings.`;
-  return null;
+  return linkedinSwitchRefusal(s, tag, kind, what)?.error ?? null;
 }
 
 /** The 409 for a count, pull or run whose LinkedIn search changed since the page loaded it. */
-export function changedText(tag: string, kind: LinkedinKind, what: "counted" | "started") {
-  return `${normTag(tag)}'s LinkedIn ${kindWord(kind)} search changed since this page loaded it (its LinkedIn settings, its rules or its AI Ark people filters), so nothing was ${what}. Reload to see it.`;
+export function changedText(tag: string, kind: LinkedinKind, what: "counted" | "started"): string {
+  return linkedinChangedText(tag, kind, what);
 }
 
 // ── What the engine says, read in one place each (O1, O2) ───────────────────
@@ -387,48 +377,11 @@ export async function linkedinPlanViewSafe(c: PoolClient, opts: Parameters<typeo
   }
 }
 
-// ── Starting a LinkedIn pull or run ─────────────────────────────────────────
+// ── Starting a LinkedIn run ─────────────────────────────────────────────────
+// A LinkedIn company pull starts in scripts/lib/aiark/start-company-pull.mjs
+// (startCompanyPull, shared with the worker), with its filters and its refusal.
 
-/** What a LinkedIn company pull keeps in its aiark_company_runs.filters: what it was asked, and filters.linkedin (the engine's linkedinRunFilters). */
-export function linkedinPullFilters(e: Effective, built: Built) {
-  return {
-    source: "linkedin",
-    company: pickCompanyFilters(e.filters.value),
-    filters_from: e.filters.from,
-    linkedin_version: e.version,
-    report: built.report,
-    notes: built.notes,
-    linkedin: linkedinRunFilters(e),
-  };
-}
-
-type CompanyRunArgs = Parameters<typeof createCompanyRun>[1];
 type PeopleRunArgs = Parameters<typeof createPeopleRun>[1];
-
-/** A LinkedIn pull the engine could not make as one: the route answers 409 and the transaction is rolled back. */
-export class LinkedinPullRefused extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "LinkedinPullRefused";
-  }
-}
-
-/**
- * createCompanyRun with source "linkedin" and the resolver's made-up rules
- * (linkedinTargeting, the builder's `targeting`), so the free registry copy
- * matches the places AI Ark is asked for (contract section 8). An engine that
- * did not keep the source would copy and buy by the client's database rules
- * instead: such a pull is refused (thrown, so the caller's transaction rolls
- * back) and nothing is started.
- */
-export async function createLinkedinCompanyRun(c: PoolClient, args: CompanyRunArgs & { targeting: object }) {
-  const opts: CompanyRunArgs & { source: "linkedin"; targeting: object } = { ...args, source: "linkedin" };
-  const run = await createCompanyRun(c, opts);
-  if (run?.source !== "linkedin") {
-    throw new LinkedinPullRefused("This build can't make LinkedIn company pulls yet (the pull engine kept no LinkedIn source), so nothing was started.");
-  }
-  return run;
-}
 
 /** createPeopleRun with source "linkedin" and the version the page showed (the engine refuses a changed one; contract section 7). */
 export function createLinkedinPeopleRun(c: PoolClient, args: PeopleRunArgs & { version: string }) {
