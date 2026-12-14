@@ -442,6 +442,7 @@ src/lib/aiark/sections.ts                  - The AI Ark tab's sections (?section
 src/lib/companies/plain-words.ts           - The people panels' words: one Result per person found, the run line and its Details (no React)
 src/components/companies/list-parts.tsx    - FullList (every value of a list, "Show all N" past 24) and Details (closed fine print)
 src/components/aiark/linkedin-lists.tsx    - Every list a LinkedIn (AI Ark data) search uses, the values not sent under their reasons
+src/components/aiark/linkedin-settings-card.tsx - Each client's own places and keywords: the Clay tab's search panel (variant="clay"); the AI Ark tab's card off the screens (LINKEDIN_ON_SCREENS)
 scripts/lib/enrich/email-verdict.mjs       - Who found or approved a promoted address: the lead's validation status and source
 scripts/lib/enrich/pull-no-email.mjs       - AI Ark pulls' people with no email: copied into the People table, found addresses handed back
 scripts/clay-fetch-tables.mjs              - Reads clients' Clay tables, read only, for the originals loads (its files hold keys: 0700/0600)
@@ -518,7 +519,7 @@ scripts/lib/client-runs/link.mjs           - filters.client_run on an engine run
 scripts/lib/aiark/start-company-pull.mjs   - The one company pull start (POST /api/companies/runs and, next, the worker's client runs)
 scripts/lib/aiark/linkedin-refusals.mjs    - The LinkedIn switch and "changed" refusal words, shared by the routes and the start
 scripts/test-client-runs.mjs               - Local checks for client runs (settings, 156/157, the engine, the routes and pages; see "Client runs (P4)")
-scripts/lib/client-runs/advance.mjs        - Step 2: making a run (createClientRun) and the worker's look that moves runs on
+scripts/lib/client-runs/advance.mjs        - Step 2: making a run (createClientRun) and the worker's look that moves runs on (the two LinkedIn steps start Clay pulls)
 scripts/lib/client-runs/tally.mjs          - Step 2: what each step found, counted from the records that hold it
 scripts/lib/client-runs/cancel.mjs         - Step 3: cancelling a run (its engines stopped with their own tabs' statements)
 src/app/api/client-runs/route.ts           - Step 3: the runs going and history (GET), Run now (POST); manager and up
@@ -924,30 +925,38 @@ say how each part was built, in detail.
   (a value that isn't valid reads as its default, off, field by field). Which
   clients get runs is A4's client list (the new-lead batches'). Within a run
   the engines' own switches still decide for each client: Company pulls and
-  its client list (the company searches and Maps), LinkedIn searches (both
-  LinkedIn steps), People runs (decision makers), Promotion with "Push into
-  campaigns" (the push). A step switched off for the client is skipped and
-  says why.
+  its client list (the AI Ark company search and Maps), the Clay searches
+  (`clay_search`, with company pulls, and people runs for the people pull: both
+  LinkedIn steps, in the Clay tab's own words), People runs (decision makers),
+  Promotion with "Push into campaigns" (the push). A step switched off for the
+  client is skipped and says why.
 - **The lanes** (each engine allows one run per client at a time, so lanes
-  that share no engine go side by side): (1) the AI Ark people search, one at
-  a time with the database checked before each buy, never an export job, then
-  **the push** of its new leads into the client's campaigns (new: these pulls
-  never reached campaigns before); (2) the AI Ark company search, then the
-  LinkedIn (AI Ark data) one, in parts; (3) the LinkedIn (AI Ark data) people
-  search, then **decision makers** at the run's own companies once lane 2 has
-  ended and every company it brought has had its first pass: one person a
-  company (facility or office manager, then operations, then CEO or owner,
-  stopping at the first good email), sized by its credits, bought with no Buy
-  click; (4) Google Maps, which a run can't start yet (P11): it counts the
-  deliveries during the run and asks for the scrape (a needs-attention line).
-  When the two LinkedIn steps move to Clay (step 4 of the Clay work), the lanes
-  change as "Lane plan for the Clay steps" says (under "Clay search"): decision
-  makers follow the AI Ark company pull in lane 2, and lane 3 holds the two
-  Clay pulls. Not built yet: the code above is still the lanes in force.
+  that share no engine go side by side; since step 4 of the Clay work,
+  2026-12-14): (1) the AI Ark people search, one at a time with the database
+  checked before each buy, never an export job, then **the push** of its new
+  leads into the client's campaigns (new: these pulls never reached campaigns
+  before); (2) the AI Ark company search, in parts, then **decision makers**
+  at the run's own AI Ark companies once that search has ended and every AI
+  Ark company it brought has had its first pass: one person a company
+  (facility or office manager, then operations, then CEO or owner, stopping at
+  the first good email), sized by its credits, bought with no Buy click. They
+  need AI Ark company ids, so they never wait for a Clay pull or its rows
+  (check issue 5: `decisionMakersGate` counts only the run's `aiark:` rows);
+  (3) the two Clay pulls, **Find People from LinkedIn (Clay)** then **Find
+  Companies from LinkedIn (Clay)** (steps `people_linkedin` and
+  `companies_linkedin`, engine `clay_runs`; see "The lead runs' two LinkedIn
+  steps on Clay" under "Clay search"); (4) Google Maps, which a run can't start
+  yet (P11): it counts the deliveries during the run and asks for the scrape (a
+  needs-attention line). The lane check stays 1 to 4.
 - **The money is A4's; no new cap.** Run now fixes the run's credits:
   `usd_per_client` ($100) at `usd_per_credit`, split 40/30/30 over the paid
-  steps that are on (people, companies, decision makers; a share with no step
-  on passes to the next). Before an engine starts, under one lock, the batch's
+  steps that are on (people: the AI Ark people search; companies: the AI Ark
+  company search; decision makers; a share with no step on passes to the
+  next). The two Clay steps spend Clay search results, never AI Ark credits:
+  they take no share (`CLAY_STEPS`, not `STEP_BUDGET_GROUP`), hold nothing, are
+  not counted in the batch's credits and skip AI Ark's balance check; their
+  size is `clay_search.run_sizes` for the kind, cut to the room above Clay's
+  15% reserve when the allowance is known. Before an engine starts, under one lock, the batch's
   credits are checked (every live run of the same batch day, used plus held,
   plus this step's credits, against `usd_batch_cap`, $9,000); the engine is
   sized so that its own brake (the most it can spend) fits the step's credits,
@@ -958,7 +967,9 @@ say how each part was built, in detail.
   more is bought (company pulls and people runs keep their own floors while
   they work, `company_pipeline.min_balance` and `people_pipeline.min_balance`,
   500 by default). A live run needs AI Ark's price per credit; a preview
-  doesn't.
+  doesn't. `PAID_STEPS` is the money's list (the three AI Ark steps);
+  `ENGINE_STEPS` (them and the two Clay steps) is the list of steps that start
+  an engine: a step's start, the preview's plan and the run's end read it.
 - **Refusals.** Run now (`POST /api/client-runs`) writes nothing and says why,
   409 unless noted: lead runs or Run now off (`runs_off`, `trigger_off`), no
   step on (`no_steps`), not a client (404 `not_client`), left out of the
@@ -968,10 +979,13 @@ say how each part was built, in detail.
   going answers `already_open` with that run, so a second click opens it. Inside
   a run, before each paid step: the client's own switch off means **skipped**,
   its credits passed on; the price gone, the client unable to receive, its
-  campaigns full or missing, AI Ark under the floor, the batch's credits taken
-  or another pull of the client going mean **waiting**: nothing is bought, a
-  needs-attention line is raised, and the step starts by itself once the check
-  passes (the line is marked fixed); a campaign check that can't be made (the
+  campaigns full or missing, AI Ark under the floor (AI Ark steps), Clay paused
+  after a 402 or no room above Clay's reserve (Clay steps: `clay_paused`,
+  `clay_quota`), the batch's credits taken or another pull of the client going
+  mean **waiting**: nothing is bought, a needs-attention line is raised, and
+  the step starts by itself once the check passes (the line is marked fixed);
+  a worker without the Clay searches or without `CLAY_API_KEY` (`worker_clay`,
+  `clay_key`) makes a Clay step **need our team**; a campaign check that can't be made (the
   worker without `AIARK_AUTO_ADD_URL` and `AIARK_AUTO_ADD_KEY`, or the web app
   failing) is waiting too, with a line for our team; no people filters saved,
   a plan blocker, a worker without the engine's capability or 3 failed starts
@@ -1027,8 +1041,8 @@ say how each part was built, in detail.
   onboarding runs and their waves (P8); the don't-pay-twice skips in a preview
   (P2); starting the Maps scrape (P11).
 - **Tests:** `scripts/test-client-runs.mjs` (local database only, under the
-  shared lock; AI Ark's demo transport, Bison and the web app's two asks
-  stubbed, so nothing reaches a network; 246 checks): every refusal, one open
+  shared lock; AI Ark's demo transport, Clay's stand-in, Bison and the web
+  app's two asks stubbed, so nothing reaches a network; 286 checks): every refusal, one open
   run per client, the budget, its holds and its split, a preview, an engine
   never started twice, full or missing campaigns, one person a company, the
   stamped rows and the numbers, the push through a stub of its route, cancel.
@@ -1039,7 +1053,14 @@ say how each part was built, in detail.
   push, lead runs switched off mid-run, an engine's error and stop, finishing
   and the time limit, the Maps, general email and decision-maker numbers, a
   refused push, a worker look that fails, and a cancel with decision makers
-  going.
+  going. Step 4 of the Clay work (2026-12-14) added part X: the two Clay steps
+  on the stand-in (a preview from Clay's own plan; a live run's Clay people
+  pull, then its company pull, in lane 3, every row stamped, their ends and the
+  run's numbers and note in Clay's results; Clay paused; no room above the
+  reserve and a size cut to the room, and an allowance read before a reset
+  that has passed (no longer holding the step up); a worker without the Clay
+  searches or without the key; a cancel with a Clay pull going; decision makers
+  starting while a Clay pull and its rows are still going).
 
 ### Client runs, step 1: the record and the plumbing (migrations 156 and 157, 2026-12-12)
 
@@ -1142,14 +1163,17 @@ someone clicks Run now.
   don't share an engine go side by side): lane 1 the AI Ark people search (the
   AI Ark tab's pull, `startRun`, one at a time with the database checked before
   each buy, never an export job), then **the push** of its new leads; lane 2
-  the AI Ark company search, then the LinkedIn (AI Ark data) one, in parts
-  (`startCompanyPull`); lane 3 the LinkedIn (AI Ark data) people search, then
-  **decision makers**: once lane 2 has ended and every company the run brought
-  has had its first pass, a people run over the run's own companies only, one
-  person a company (see "People runs"); lane 4 Google Maps, which can't be
-  started yet (P11): it counts the deliveries during the run and asks a person
-  to start the scrape (a needs-attention line for information). General emails
-  are watched.
+  the AI Ark company search, in parts (`startCompanyPull`), then **decision
+  makers**: once it has ended and every AI Ark company the run brought has had
+  its first pass, a people run over the run's own AI Ark companies only, one
+  person a company (see "People runs"); lane 3 the two Clay pulls (Find People,
+  then Find Companies from LinkedIn (Clay), `startClayPull`); lane 4 Google
+  Maps, which can't be started yet (P11): it counts the deliveries during the
+  run and asks a person to start the scrape (a needs-attention line for
+  information). General emails are watched (a Clay people pull's company rows
+  count as companies the run brings). Until 2026-12-14 the two LinkedIn steps
+  were the LinkedIn (AI Ark data) searches, in lanes 2 and 3; no run was ever
+  made with them in production.
 - **Before a paid step starts**, in order: the client's own switch for that
   engine (off: skipped, its credits pass on), the price per credit still set,
   the receive rule, **campaigns with room** (asked of the web app: no campaign
@@ -1286,11 +1310,13 @@ can switch them on in the settings." (that switch is not on the sheet yet).
   advance.mjs: "Running: {people_aiark}, {companies_linkedin}."), and
   `server.ts` hands every such text out with the labels in their place
   (`stepWords` in words.ts; braces around anything that is not a step stay).
-  So "LinkedIn (AI Ark data)" (`LINKEDIN_SHOWN`, which the LinkedIn steps'
-  labels read) is never written, as D2 decided for every stored label and
-  worker message; `scripts/test-tab-split.mjs` checks that nothing in
-  `scripts/lib` says "AI Ark data" and that the run words read
-  `LINKEDIN_SHOWN`.
+  So a step's name on screen is never written, as D2 decided for every stored
+  label and worker message: the two LinkedIn steps read "Find People from
+  LinkedIn (Clay)" and "Find Companies from LinkedIn (Clay)" since step 4 of
+  the Clay work (`CLAY_LABELS`, the Clay tab's own names; they read
+  `LINKEDIN_SHOWN` before), with no stored text changed;
+  `scripts/test-tab-split.mjs` checks that nothing in `scripts/lib` says "AI
+  Ark data" and that the run words read `CLAY_LABELS`.
 - **`POST /api/client-runs/cancel {id}`** (`cancelClientRun`,
   `scripts/lib/client-runs/cancel.mjs`): the run's steps locked, then the run
   (the worker's order). The engines it started are stopped with their own
@@ -4801,6 +4827,22 @@ score; `promotion.min_fit_score` is kept as stored and not read).
 
 ### LinkedIn sources (migration 128)
 
+> **Off the screens since 2026-12-14** (phase 3 of the Clay work, see "Clay search"): the
+> LinkedIn pull moved to Clay's own search on the Clay tab. `LINKEDIN_ON_SCREENS` (false, in
+> `src/lib/linkedin/types.ts`) keeps the AI Ark tab's source pickers, the LinkedIn plan boxes,
+> the LinkedIn (AI Ark data) card and the settings sheet's block from being drawn; migration 159
+> (data only, run after the Clay pilot) switches `linkedin_sources` off with its client list
+> kept. **Everything below is kept, so it can come back:** its data (the pulls, people runs,
+> deliveries, rows and `client_linkedin_settings` with its log and Clay lists), its history
+> (a pull's or run's `LINKEDIN_SHOWN` badge is still drawn), its stored labels, its engines, its
+> routes (they refuse while the switch is off) and its settings (a sheet save sends them back
+> unchanged). To bring it back: `LINKEDIN_ON_SCREENS = true` (one push), then the switch on
+> again for its clients (`UPDATE enrich_settings SET value = jsonb_set(value, '{enabled}',
+> 'true') WHERE key = 'linkedin_sources'`, with a go). Each client's own places and excluded
+> keywords, which Clay's searches use too, are edited on the Clay tab's search panel now (the
+> same card as `variant="clay"`). The lead runs' two LinkedIn steps start Clay pulls since step
+> 4 of the Clay work: no lead run starts a LinkedIn (AI Ark data) search any more.
+
 Phase 4: each client's two Clay LinkedIn searches ("Find companies" and "Find people")
 rebuilt as AI Ark searches with the source `linkedin`: LinkedIn company pulls
 (`aiark_company_runs.source`) and LinkedIn people runs (`aiark_people_runs.source`), worked
@@ -4940,7 +4982,8 @@ spends nothing.
     table" lands there, and "Add to the database" for a cancelled pull lives there.
   - *The Companies tab*'s card says pulls are on the AI Ark tab; its Pull companies and
     Find people buttons open those sections.
-  - *The name:* every screen calls the source **LinkedIn (AI Ark data)** (`LINKEDIN_SHOWN`
+  - *The name (all but the badges off the screens since 2026-12-14, `LINKEDIN_ON_SCREENS`):*
+    every screen calls the source **LinkedIn (AI Ark data)** (`LINKEDIN_SHOWN`
     in `src/lib/linkedin/types.ts`): the source picker, run badges, the plan box, confirms,
     the Start button, the LinkedIn card (title, pill, preview, toasts), the settings
     sheet's switch, client list and hints, the candidates' hints and the Lists page. Its
@@ -5262,7 +5305,10 @@ one order (`filtersFor` in `scripts/lib/aiark/standard-filters.mjs`, written onc
   searches will once it is added. The Pull companies panel's "Company filters (AI Ark
   search)" card says the same of the company lists, with their values not sent. The
   LinkedIn card reloads after a People filters save (`reloadKey`) and says a save replaces
-  the Clay lists.
+  the Clay lists. **Since 2026-12-14** (LinkedIn (AI Ark data) off the screens, Clay's own
+  search on the Clay tab): a save replaces the Clay lists in the AI Ark searches only, as the
+  notes and the first-save confirm now say (the confirm asks only for a client on the switch);
+  Clay's own searches always use the client's Clay lists, never a save here.
 - ⚠ **Deploy:** web only; no migration. The topup-worker (hourly cron) prepares and starts
   the weekly top-up's pulls with this code (`preparePull`, `startRun`): until its service
   runs this commit it ignores the switch and pulls with the standard lists. Deploy it before
@@ -5289,8 +5335,10 @@ built**: Find Companies from LinkedIn (Clay) (below, "Find Companies from Linked
 the Clay tab's panel and its routes) and Find People from LinkedIn (Clay) (below, "Find
 People from LinkedIn (Clay)": the people queries by role, the held People rows with
 P#1 from Clay's record, a company row for each person, the dedupe and the room a
-company, the people panel). Everything ships off: no client is on the Clay searches
-switch. AI Ark's own pulls stay on the AI Ark tab.
+company, the people panel). **Phases 3 and 4 are built** (below, "LinkedIn (AI Ark
+data) off the screens, and the lead runs' two LinkedIn steps on Clay"). Everything
+ships off: no client is on the Clay searches switch, and lead runs are off. AI Ark's
+own pulls stay on the AI Ark tab.
 
 - **Clay's API** (developers.clay.com and its OpenAPI spec, read 2026-12-14; not yet
   called with a live key: the pilot confirms each shape). Base
@@ -5347,7 +5395,11 @@ switch. AI Ark's own pulls stay on the AI Ark tab.
   year, reset January 1 UTC (the 12-07 test search read "1M a year": most likely this);
   Enterprise 10,000,000 per 30 days. `period_quota` comes back on run answers only and
   is optional: each one is kept (`recordPeriodQuota`), and **an answer without one keeps
-  the last allowance read** (check issue 7c).
+  the last allowance read** (check issue 7c). **An allowance whose reset time has passed
+  reads as not known** (`readClayQuota`, since phase 4): the period reset or aged out since it
+  was read, so a reserve reached before the reset refuses no Start after it (the Clay tab's,
+  or a lead run's Clay step waiting on `clay_quota`), and the pull's first page asks for 25
+  to read it again. Before this, nothing read it again: only pages do.
   - **The reserve, the one limit (no other cap):** a pull never takes the workspace
     under `clay_search.reserve_pct` (15) of the period's limit. Each page asks for no
     more than the room above it (`pageAsk`); with no room the pull stops: "Stopped:
@@ -5424,7 +5476,7 @@ switch. AI Ark's own pulls stay on the AI Ark tab.
   policy, nothing for anon or authenticated, any sequence they own revoked too: none
   today). Idempotent, with an end-state check that rolls everything back if the result
   is not exactly that.
-- **Lane plan for the Clay steps** (decided now, built in phase 4; 158 needs no new
+- **Lane plan for the Clay steps** (decided in phase 1, built in phase 4; 158 needs no new
   lane, so the lane check stays 1 to 4): lane 1 `people_aiark`, then `push` (as now);
   lane 2 `companies_aiark`, then `decision_makers` (decision makers need AI Ark company
   ids, so they wait for the AI Ark company pull and its rows' first pass only, counting
@@ -5432,16 +5484,18 @@ switch. AI Ark's own pulls stay on the AI Ark tab.
   `companies_linkedin` (both Clay pulls, engine `clay_runs`, in the client's order: they
   share Clay's allowance, its pause and the one Clay loop, and spend no AI Ark credits,
   so no AI Ark step waits on them and they wait on none); lane 4 `companies_maps` (as
-  now). Phase 4 also keeps `PAID_STEPS` for money and adds a separate list of the steps
-  that start an engine (the paid steps and the two Clay steps) where a step's start, the
-  run's end and the engine read use it, and adds `src/lib/client-runs/types.ts`'s engine
-  union.
+  now). Phase 4 kept `PAID_STEPS` for money and added `ENGINE_STEPS`, the list of the
+  steps that start an engine (the paid steps and the two Clay steps), which a step's
+  start, the preview's plan and the run's end read, and `clay_runs` in
+  `src/lib/client-runs/types.ts`'s engine union (see "The lead runs' two LinkedIn steps on
+  Clay" below).
 - **Left to the next phases** (the plan's check): a Clay source label on promoted leads
   (promotion still labels every lead "Companies (AI Ark)": what a Clay lead's source
-  should say is a question for the client); the lanes above (issue 5, step 4); fetching a
-  person's company from Clay (`people_company_lookup`, not built). Issues 1 to 4 are built
-  (below: issue 2's P#1 and the room a company, and issue 4's People half, with Find
-  People from LinkedIn (Clay)).
+  should say is a question for the client); fetching a person's company from Clay
+  (`people_company_lookup`, not built). Issues 1 to 5 are built (below: issue 2's P#1 and
+  the room a company, and issue 4's People half, with Find People from LinkedIn (Clay);
+  issue 5, the lanes and the list of steps that start an engine, with the lead runs' two
+  LinkedIn steps).
 
 #### Find Companies from LinkedIn (Clay) (phase 2, 2026-12-14; no migration)
 
@@ -5735,6 +5789,123 @@ companies checks).
   finders for a new one, the gate for one outside the area and one the pull's keyword
   excludes, the company row built from the job); `test-upload-enrich`/`test-upload-people`
   pin the widened gate; `test-tab-split.mjs` A (the Clay tab's two Clay pulls).
+
+#### LinkedIn (AI Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay (phases 3 and 4, 2026-12-14; migration 159)
+
+Phase 3 takes LinkedIn (AI Ark data) off the screens, keeping everything else of it so it can
+come back; phase 4 makes the lead runs' two LinkedIn steps start Clay's own search. Ships off:
+lead runs and the Clay searches are off, and 159 is run only after the Clay pilot.
+
+- **Off the screens (phase 3):** `LINKEDIN_ON_SCREENS` (false, `src/lib/linkedin/types.ts`).
+  Not drawn: the AI Ark tab's source picker ("Search": AI Ark or LinkedIn (AI Ark data)) in
+  Pull companies and Find people, and its LinkedIn plan box (each panel reads
+  `setup.linkedin` only under the flag, so a pull is the AI Ark search alone); the LinkedIn
+  (AI Ark data) card under the People filters; the settings sheet's LinkedIn (AI Ark data)
+  block. The texts that named it now say what is true: the AI Ark tab's header and section
+  hints (AI Ark only); its People filters notes (a save replaces the Clay lists in its AI Ark
+  searches, Clay's own searches keep the Clay lists; the first-save confirm asks only when
+  the client is on "Clay lists in AI Ark searches"); the settings sheet's "Clay lists in AI
+  Ark searches" hint; the Companies tab's note; the Clay tab's People note; the Lists page's
+  competitors note (the Clay searches leave those terms out too, and check them after the
+  pull). **Kept:** its data and history (a pull's or run's `LINKEDIN_SHOWN` badge, the
+  candidates' hints for its old runs), `LINKEDIN_SHOWN` and `LINKEDIN_ABOUT`,
+  `LINKEDIN_LABELS` and `isLinkedinSource`, the engines, the routes (they refuse while its
+  switch is off), the worker's `linkedin_sources` capability, the settings and their save
+  (the sheet sends `linkedin_sources` back as it read it). To bring it back: see "LinkedIn
+  sources (migration 128)".
+- **The places and keywords editor is on the Clay tab now.** Clay's searches read each
+  client's own places and excluded keywords (`client_linkedin_settings`, through the one
+  resolver). With the card off the AI Ark tab, the Clay tab's search panel draws it below
+  "What Clay will be asked" (`<LinkedinSettingsCard variant="clay" kind={kind}>`, for the
+  panel's kind): the same route (`/api/aiark/linkedin-settings`, manager and up), saves and
+  log; without what only an AI Ark request needs (the kind picker, the LinkedIn (AI Ark
+  data) switch's pill, the AI Ark request's preview); with the places not searched (outside
+  the client's sending rules, which Clay's query leaves out too). A save reads the panel's
+  plan again, so a Start sends the new version.
+- **Migration 159** (`159_linkedin_sources_off.sql`, placeholder number; data only; needs
+  128, not 158; run after the pilot, with a go): `linkedin_sources.enabled` false and nothing
+  else (its clients, people a company, any other key and `updated_by` cleared as a
+  migration's), in one transaction with `lock_timeout` 5 s, ending with a check that rolls it
+  back unless it reads off with every other key as before. Safe twice (a switch already off is
+  not rewritten); a missing row, or a value that isn't an object, reads as off already and is
+  left as it is. Undo (with a go): `UPDATE enrich_settings SET value = jsonb_set(value,
+  '{enabled}', 'true') WHERE key = 'linkedin_sources'`. Applied to the local database only
+  (twice; it was off there already). Renumber it at the push with its header and the tests
+  that read it by path (`test-clay.mjs` M4, `test-tab-split.mjs` H).
+- **The lead runs' two LinkedIn steps on Clay (phase 4):** `people_linkedin` is Find People
+  from LinkedIn (Clay) and `companies_linkedin` Find Companies from LinkedIn (Clay), engine
+  `clay_runs` (158 added it to the engine check), in lane 3 in the client's order (the lane
+  plan above). In `scripts/lib/client-runs/`:
+  - *The start* is the Clay tab's own (`startClayPull`: the switches, one open pull per
+    client and kind, the worker with `clay_search` and `CLAY_API_KEY` held (demo pulls:
+    `CLAY_DEMO=1`), no companies_v1 table, the originals, the client, Clay's pause, the
+    reserve), with no version (the worker reads the current lists) and the run kept in
+    `filters.client_run`, so every row the pull writes carries `enrich_rows.client_run_id`.
+    The worker hands the look its own Clay part of its heartbeat (`clayInfo:
+    clayHealth.info()`: the key held or not, never the key; the key's workspace); a look
+    without it reads the latest heartbeat.
+  - *The size:* `clay_search.run_sizes` for the kind (people 200, companies 500 as shipped,
+    editable on the settings sheet), cut to the room above Clay's reserve when the
+    allowance is known (the plan says so); no room at all: the step waits (`clay_quota`).
+    No other cap.
+  - *No AI Ark money:* no share of the budget (`CLAY_STEPS`, not `STEP_BUDGET_GROUP`: the
+    people and companies shares now go whole to the AI Ark people and company searches),
+    nothing held, nothing of the batch's credits, no AI Ark balance check. `PAID_STEPS`
+    stays the money's list; `ENGINE_STEPS` (the paid steps and the Clay steps) decides a
+    step's start, the preview's plan and the run's end (check issue 5).
+  - *Before the start* (`CLAY_GATE`): the price per credit, the receive rule, the campaigns,
+    then Clay (`clay`): paused after a 402 (Clay's words; a line for you when a person clears
+    it on the Clay tab's panel, for a vendor when it ends at Clay's reset) or no room above
+    the reserve (a line for you): the step waits and is looked at again by itself. The
+    start's own refusals: the switches skip it (in the Clay tab's words); `worker_clay`,
+    `clay_key` and `demo_off` need our team (deploy the worker; set `CLAY_API_KEY` in the
+    Railway dashboard); `clay_paused`, `clay_quota` and `pull_active` wait; `blocked` needs
+    you.
+  - *Watch and end:* `engineEnd` reads `clay_runs` (no credits); a stop at the reserve raises
+    a line for you, a switch turned off one for information, lost answers or an expired
+    search one for our team.
+  - *The numbers* (`tally.mjs clayStepCounts`, marked `clay: true`): results read, new rows,
+    already in the client's table, from an earlier Clay pull, past the people a company,
+    skipped, possibly used by lost answers, the pull still going; a company pull's rows by
+    outcome as a company pull's; a people pull's People rows (in work, held for the people
+    release, good emails) and the company rows built from their jobs. The run's totals add
+    `clay_results` (read plus possibly used) and `clay_people`; its companies add a Clay
+    company pull's new rows, and "already had" what Clay returned that the client had. The
+    run's note on closing and on a cancel names the Clay results used before the AI Ark
+    credits ("Done. 60 Clay search results used. 0 AI Ark credits spent.").
+  - *Finishing* waits for the run's held rows too (a Clay people pull's People rows wait for
+    the people release), at most `finishing_days`, as before.
+  - *Decision makers* follow the AI Ark company search in lane 2: they wait for it and the
+    first pass of the run's `aiark:` rows only, never for a Clay pull or its rows (they need
+    AI Ark ids); no AI Ark company from the run, and they are skipped, saying so. Clay's
+    companies get their people from Find People from LinkedIn (Clay) and the template's AI
+    searches.
+  - *General emails* are watched while a Clay people pull runs too (its company rows).
+  - *Cancel* stops each Clay pull of the run with the Clay tab's own cancel
+    (`cancelClayRun`: nothing more asked of Clay, the page in flight still written); the step
+    ends cancelled with no AI Ark credits; the route's audit line counts them.
+  - *The screens:* the steps are named `CLAY_LABELS` (words.ts `STEP_LABELS`); a Clay step's
+    card says the Clay results used of its size; its pulls are listed (`kind: clay_runs`,
+    results read and new rows), linking to the Clay tab's panel of their kind
+    (`/leads/clay?client=TAG&clay=people|companies`); their counts and a preview's plan in
+    plain words; the totals add "People from Clay" and "Clay search results used"; a
+    preview records the Clay check ("Clay's search results: not paused, and room above the
+    reserve") when a Clay step is on; the money line adds the Clay results.
+  - A run made before step 4 (its LinkedIn steps on AI Ark engines; none in production) is
+    still watched, counted and shown by its engines.
+- **Deploy order** (each with a go): phase 3, the push (the web only), then 159 in the SQL
+  editor after the pilot; phase 4, the push and the enrich-worker upload from a clean clone
+  when no Clay pull is mid-page. Lead runs stay off until switched on; their two Clay steps
+  are off in the lead run settings as seeded, and need the client on the Clay searches too.
+  The go for switching them on names the spend that follows each run: up to the Clay sizes
+  in Clay search results (people 200, companies 500 as shipped), then the pipeline's paid
+  steps for the rows they bring: the email finders and Enrichley for each new person (about
+  2.9 paid calls a person, roughly 8 per new approved email, a loose estimate) and the
+  company steps for each new company and each company row built from a person's job.
+- **Tests:** `scripts/test-client-runs.mjs` part X (the two Clay steps on the stand-in) and
+  the parts the budget split and the lanes changed; `scripts/test-tab-split.mjs` G (the run
+  words read `CLAY_LABELS`) and H (off the screens, the editor on the Clay tab, 159);
+  `scripts/test-clay.mjs` M4 (159, rolled back).
 
 ### Inbound URLs (migration 129)
 

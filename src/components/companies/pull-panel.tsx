@@ -12,6 +12,7 @@ import type { EmployeeBand, RunMode } from "@/lib/aiark/types";
 import type { CompaniesSetup, CompanyCountResult, CompanyRun, CompanyRunStatus, CompanySeries, CompanyWorker, ModelPrice, PipelineView } from "@/lib/companies/types";
 import {
   LINKEDIN_ABOUT,
+  LINKEDIN_ON_SCREENS,
   LINKEDIN_SHOWN,
   type LinkedinKind,
   type LinkedinPlanView,
@@ -32,11 +33,12 @@ import { Details, FullList } from "./list-parts";
 // placeList); notes and long explanations sit under a closed Details, while
 // blockers stay in view. Every figure on cost comes from the design's prices (AI Ark
 // 0.1 credit a company; web searches and Reoon checks below). A pull is an AI
-// Ark search of the client's rules, or LinkedIn (AI Ark data): an AI Ark search
-// of the client's own places and keywords (migration 128, edited in the card
-// beside it), shown as LINKEDIN_SHOWN. A pull bigger than the settings' largest
-// pull runs as parts of that size, one after another, each a row of its own in
-// the Pulls list.
+// Ark search of the client's rules. LinkedIn (AI Ark data), an AI Ark search of
+// the client's own places and keywords (migration 128), is off the screens
+// since 2026-12-14 (LINKEDIN_ON_SCREENS): its source picker and its box below
+// are not drawn, and a pull's LINKEDIN_SHOWN badge still marks the ones made
+// with it. A pull bigger than the settings' largest pull runs as parts of that
+// size, one after another, each a row of its own in the Pulls list.
 
 export const fmt = (n: number | null | undefined) => (n ?? 0).toLocaleString("en-US");
 export const cr = (n: number | null | undefined) => (n ?? 0).toLocaleString("en-US", { maximumFractionDigits: 1 });
@@ -500,8 +502,8 @@ export function FiltersCard({ setup, onEdit }: { setup: CompaniesSetup; onEdit: 
       : f.defaultsFrom === "cleaning"
         ? "Standard cleaning lists. Nothing is saved for this client yet."
         : "Nothing is saved for this client: any size, any industry.";
-  // What the client's LinkedIn (AI Ark data) company search uses, when it can be read.
-  const li = setup.linkedin;
+  // What the client's LinkedIn (AI Ark data) company search uses, when it can be read (and it is on the screens).
+  const li = LINKEDIN_ON_SCREENS ? setup.linkedin : null;
   const liLists = !li
     ? null
     : li.filtersFrom === "clay"
@@ -566,7 +568,8 @@ export function PullCard({
   onEdit: (to: EditTarget) => void;
 }) {
   const { modes, pipeline, worker, plan } = setup;
-  const li = setup.linkedin;
+  // LinkedIn (AI Ark data) as a source, while it is on the screens; else the pull is the AI Ark search alone.
+  const li = LINKEDIN_ON_SCREENS ? setup.linkedin : null;
   const [mode, setMode] = useState<RunMode>(() => (modes.demo.ready ? "demo" : "live"));
   const [source, setSource] = useState<PullSource>(() => (linkedinWhyNot(li, tag, worker) ? "ai_ark" : "linkedin"));
   const [count, setCount] = useState<HeldCount | null>(null);
@@ -725,18 +728,20 @@ export function PullCard({
           />
           {mode === "live" && !modes.live.ready && <span className="text-[12px] text-[var(--warning)]">{modes.live.why}</span>}
         </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="w-20 text-[12.5px] text-muted-foreground">Search</span>
-          <SourcePicker
-            value={source}
-            onChange={(v) => {
-              picked.current = true;
-              setSource(v);
-              setCount(null);
-            }}
-            linkedinWhy={liWhy}
-          />
-        </div>
+        {LINKEDIN_ON_SCREENS && (
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="w-20 text-[12.5px] text-muted-foreground">Search</span>
+            <SourcePicker
+              value={source}
+              onChange={(v) => {
+                picked.current = true;
+                setSource(v);
+                setCount(null);
+              }}
+              linkedinWhy={liWhy}
+            />
+          </div>
+        )}
         {linkedin && <LinkedinPlanBox tag={tag} plan={linkedin} onEdit={onEdit} />}
 
         <div className="flex flex-wrap items-center gap-2">

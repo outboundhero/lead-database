@@ -53,14 +53,14 @@ import { ROW_STATUSES, type EnrichColumn, type EnrichTableSummary, type RowsPage
 import type { TableDetailView } from "@/app/api/enrich/table/route";
 import type { AddState } from "@/lib/aiark/types";
 import { aiArkHref, type AiArkSection } from "@/lib/aiark/sections";
-import { LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 
 // The Clay tab: a client's Clay tables, rebuilt inside the lead database.
 // Columns are the client's own Clay columns (formulas and run conditions
 // copied verbatim); the enrichment worker (npm run enrich-worker) fills the
 // cells. Everything on screen is read from Postgres — nothing here calls a
-// provider. Every AI Ark pull (people, companies, and LinkedIn (AI Ark data))
-// starts on the AI Ark tab (2026-12-12), and its rows land in these tables.
+// provider. Every AI Ark pull (people and companies) starts on the AI Ark tab
+// (2026-12-12), and its rows land in these tables. LinkedIn (AI Ark data) is
+// off the screens since 2026-12-14: Clay's own search below took its place.
 // Clay's own search starts here (migration 158): "Find Companies from LinkedIn
 // (Clay)" opens from a client's Companies table and "Find People from
 // LinkedIn (Clay)" from its People table (and both from the "no tables yet"
@@ -125,7 +125,7 @@ const TEMPLATE_NOTE: Partial<Record<EnrichTableSummary["kind"], string>> = {
   companies:
     "Companies arrive from pulls on the AI Ark tab (Pull companies), from Clay's search (Find Companies from LinkedIn (Clay), the button above the table), and Google Maps places from the client's inbound URL (Inbound URLs, at the top). The places wait, held, until the client is switched on.",
   people:
-    `People arrive from people runs on the AI Ark tab (Find people): people at the client's companies, or in its places with ${LINKEDIN_SHOWN}, bought from AI Ark, or reused free when an earlier run already bought them. From Clay's search too (Find People from LinkedIn (Clay), the button above the table), held until the client is on People runs, each with a company row; Clay gives no emails, so the email finders look for them. With the AI searches switched on, the Companies table writes the people its searches find here too. The no-email rows of the client's uploads arrive here as well, held until the client is on People runs.`,
+    "People arrive from people runs on the AI Ark tab (Find people): people at the client's companies, bought from AI Ark, or reused free when an earlier run already bought them. From Clay's search too (Find People from LinkedIn (Clay), the button above the table), held until the client is on People runs, each with a company row; Clay gives no emails, so the email finders look for them. With the AI searches switched on, the Companies table writes the people its searches find here too. The no-email rows of the client's uploads arrive here as well, held until the client is on People runs.",
   inboxes:
     "General inboxes arrive from the Companies table: each general email its steps find becomes a row here, up to the settings' number of inboxes per company, and is checked as the originals check it.",
 };

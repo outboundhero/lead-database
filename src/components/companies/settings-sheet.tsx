@@ -28,11 +28,11 @@ import {
   type WeeklyTopupSettings,
 } from "@/lib/companies/types";
 import type { SharingClient } from "@/lib/sharing/types";
-import { LINKEDIN_ABOUT, LINKEDIN_SHOWN } from "@/lib/linkedin/types";
+import { LINKEDIN_ABOUT, LINKEDIN_ON_SCREENS, LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 import { newLeadBudget, nextBatchDay } from "../../../scripts/lib/new-leads/settings.mjs";
 
 // The pipeline's settings (enrich_settings), admins only: company pulls, people
-// runs, the LinkedIn (AI Ark data) searches, personalisation and promotion into leads (with
+// runs, personalisation and promotion into leads (with
 // the push of the leads it adds into the clients' campaigns, migration 140),
 // each switch with its client list (an empty list covers no client), their caps,
 // the daily spend caps (OpenAI, Reoon, and the calls of each email finder and
@@ -41,7 +41,11 @@ import { newLeadBudget, nextBatchDay } from "../../../scripts/lib/new-leads/sett
 // reads them every 30 s, so a model is swapped with no deploy. Promotion needs
 // no fit score: fit scoring and the gate (kept for v2, off) have their own
 // panel, which also shows promotion's counts and Promote now; each client's
-// LinkedIn places and keywords are edited on the AI Ark tab.
+// LinkedIn places and keywords, which the Clay searches use, are edited on the
+// Clay tab's search panel. The LinkedIn (AI Ark data) searches' block is off
+// the screens since 2026-12-14 (LINKEDIN_ON_SCREENS): its switch, client list
+// and people a company are kept as stored (a save sends them back unchanged;
+// migration 159 switches it off), so it can come back.
 //
 // Also overlap sharing, the weekly top-up and never-contact inboxes
 // (migrations 134 to 136), each shipped off: the switch and its client list,
@@ -538,7 +542,8 @@ export function SettingsSheet({
                 </div>
               </Section>
 
-              {ls && (
+              {/* LinkedIn (AI Ark data): off the screens (LINKEDIN_ON_SCREENS); its stored values go back unchanged with a save. */}
+              {LINKEDIN_ON_SCREENS && ls && (
                 <Section>
                   <Switch
                     label={`${LINKEDIN_SHOWN} searches`}
@@ -573,8 +578,8 @@ export function SettingsSheet({
                     label="Clay lists in AI Ark searches"
                     hint={
                       cl.enabled
-                        ? `On, for the clients listed below: when nothing is saved on the AI Ark tab, their AI Ark searches (Pull people, Pull companies and the weekly top-up's pulls) use their own Clay lists in place of the standard cleaning lists: people lists for people searches, company lists for company searches. A list saved on the AI Ark tab still comes first. Their ${LINKEDIN_SHOWN} searches use the same order.`
-                        : `Off: AI Ark searches use the lists saved on the AI Ark tab, else the standard cleaning lists, as before. ${LINKEDIN_SHOWN} searches use each client's Clay lists either way, unless something is saved on the AI Ark tab.`
+                        ? "On, for the clients listed below: when nothing is saved on the AI Ark tab, their AI Ark searches (Pull people, Pull companies and the weekly top-up's pulls) use their own Clay lists in place of the standard cleaning lists: people lists for people searches, company lists for company searches. A list saved on the AI Ark tab still comes first. The Clay searches on the Clay tab use each client's Clay lists whatever this says."
+                        : "Off: AI Ark searches use the lists saved on the AI Ark tab, else the standard cleaning lists, as before. The Clay searches on the Clay tab use each client's Clay lists either way."
                     }
                     checked={cl.enabled}
                     onChange={(v) => setClayLists("enabled", v)}

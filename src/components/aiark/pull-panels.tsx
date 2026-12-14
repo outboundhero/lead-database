@@ -12,13 +12,14 @@ import type { CompaniesSetup, CompanyRun, PeopleRun, PeopleSetup } from "@/lib/c
 // only Clay"). They were a sheet on the Clay tab from 2026-12-08, and on the
 // Companies tab before that. Pull companies brings companies into the client's
 // Companies table on the Clay tab; Find people brings people into its People
-// table, at its companies or in its places. Either can search AI Ark with the
-// client's rules or use LinkedIn (AI Ark data): an AI Ark search with the
-// client's places and keywords from its Clay LinkedIn search. It runs on AI Ark
-// and uses AI Ark credits; nothing here calls Clay. The rows still land in the
-// same Clay-tab tables. Read when the section opens and polled while it is
-// shown: every 5 s while something is being worked, else every 20 s, a hung
-// request given up after 30 s.
+// table, at its companies. Each searches AI Ark with the client's rules and
+// lists, and uses AI Ark credits; nothing here calls Clay. The rows land in the
+// same Clay-tab tables. LinkedIn (AI Ark data), an AI Ark search with the
+// client's places and keywords from its Clay LinkedIn search, was a second
+// source here until 2026-12-14: it is off the screens (LINKEDIN_ON_SCREENS),
+// and Clay's own search on the Clay tab took its place. Read when the section
+// opens and polled while it is shown: every 5 s while something is being
+// worked, else every 20 s, a hung request given up after 30 s.
 
 export type PullKind = "companies" | "people";
 

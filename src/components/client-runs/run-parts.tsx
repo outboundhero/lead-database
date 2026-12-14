@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import type { ClientRunMode, ClientRunStatus, ClientRunStepStatus, ClientRunSummary, ClientRunView } from "@/lib/client-runs/types";
 import {
   credits,
+  fmt,
   LINE_GROUPS,
   MODE_LABEL,
   planLines,
@@ -83,12 +84,15 @@ export function MoneyLine({ run }: { run: ClientRunView }) {
   }
   if (!b?.ok) return <p className="text-[13px] text-muted-foreground">{b?.reason ?? "The run's budget is not known."}</p>;
   const spentUsd = typeof b.usdPerCredit === "number" ? ` (${usd(run.used_credits * b.usdPerCredit)})` : " (price not set)";
+  // The Clay steps' search results: Clay's own allowance, not AI Ark credits, so beside the money rather than in it.
+  const clay = Number(run.totals.clay_results ?? 0);
   return (
     <p className="text-[13px]">
       Budget {credits(b.credits)}
       {typeof b.usd === "number" && typeof b.usdPerCredit === "number" ? ` (${usd(b.usd)} at $${b.usdPerCredit} a credit)` : ""} · Spent {credits(run.used_credits)}
       {spentUsd}
       {run.held_credits > 0 ? ` · Set aside for the searches going ${credits(run.held_credits)}` : ""}
+      {clay > 0 ? ` · ${fmt(clay)} Clay search result${clay === 1 ? "" : "s"} used` : ""}
     </p>
   );
 }
@@ -98,6 +102,7 @@ const CHECK_LABEL: Record<string, string> = {
   receive: "The client can receive leads",
   campaigns: "Campaigns with room",
   balance: "AI Ark's balance above the minimum",
+  clay: "Clay's search results: not paused, and room above the reserve",
 };
 
 /** A preview: the checks a live run makes before it buys, then each step's plan. */

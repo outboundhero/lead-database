@@ -6,14 +6,17 @@ import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import type { ClientRunIssueView, ClientRunStepView, ClientRunView, EngineRunView, IssueOwner } from "@/lib/client-runs/types";
 import { aiArkHref } from "@/lib/aiark/sections";
-import { credits, ENGINE_STATUS_LABEL, fmt, inTime, OWNER_LABEL, totalsList, when } from "@/lib/client-runs/words";
+import { credits, ENGINE_STATUS_LABEL, fmt, inTime, isClayStepKey, OWNER_LABEL, PAID_STEP_KEYS, totalsList, when } from "@/lib/client-runs/words";
 import { StepCounts, StepStatusBadge } from "./run-parts";
 
 // The run page's sections (/leads/runs/<id>): what came out, what needs
 // attention and who can fix it, and one card per step in the client's order
-// with its counts in plain words, the engine runs it started and its log.
+// with its counts in plain words, the engine runs it started and its log. The
+// two Clay steps (Find People and Find Companies from LinkedIn (Clay)) spend
+// Clay search results, never AI Ark credits: their cards say how many results
+// they used, and their pulls link to the Clay tab's search panel.
 
-const PAID = new Set(["people_aiark", "people_linkedin", "companies_aiark", "companies_linkedin", "decision_makers"]);
+const PAID = new Set<string>(PAID_STEP_KEYS);
 const OWNER_ORDER: IssueOwner[] = ["you", "our_team", "vendor"];
 
 /** The run's numbers, frozen when it closes. */
@@ -104,11 +107,14 @@ function IssueLine({ issue: i }: { issue: ClientRunIssueView }) {
   );
 }
 
-/** Where an engine run is seen: its table on the Clay tab, its section of the AI Ark tab, or the Exports page. */
+/** Where an engine run is seen: its table on the Clay tab, the Clay tab's search panel, its section of the AI Ark tab, or the Exports page. */
 export function engineLink(tag: string, e: EngineRunView): { href: string; label: string } {
   switch (e.kind) {
     case "aiark_runs":
       return e.table_id ? { href: `/leads/clay?t=${e.table_id}`, label: "its table" } : { href: `/leads/clay?client=${encodeURIComponent(tag)}`, label: "Clay tab" };
+    case "clay_runs":
+      // The Clay tab's search panel of the client, on the pull's kind: its pulls with their progress, and Cancel.
+      return { href: `/leads/clay?client=${encodeURIComponent(tag)}&clay=${e.step === "people_linkedin" ? "people" : "companies"}`, label: "on the Clay tab" };
     case "aiark_company_runs":
       return { href: aiArkHref(tag, "pull-companies"), label: "on the AI Ark tab" };
     case "aiark_people_runs":
@@ -130,6 +136,8 @@ export function engineText(e: EngineRunView): string {
       return `Company pull ${e.part ? `part ${e.part} ` : ""}${short}: ${status}, ${fmt(e.done)}${e.size != null ? ` of ${fmt(e.size)}` : ""} companies${spent}`;
     case "aiark_people_runs":
       return `People run ${short}: ${status}, ${fmt(e.done)} bought${e.size != null ? ` of at most ${fmt(e.size)}` : ""}${spent}`;
+    case "clay_runs":
+      return `Clay pull ${short}: ${status}, ${fmt(e.done)}${e.size != null ? ` of ${fmt(e.size)}` : ""} results read, ${fmt(e.written ?? 0)} new rows`;
     default:
       return `Push batch ${short}: ${status}, ${fmt(e.done)}${e.size != null ? ` of ${fmt(e.size)}` : ""} sent`;
   }
@@ -138,6 +146,8 @@ export function engineText(e: EngineRunView): string {
 /** One step: its state and why, its credits, its counts in plain words, the engine runs it started, and its log. */
 export function StepCard({ run, step: s, engines }: { run: ClientRunView; step: ClientRunStepView; engines: EngineRunView[] }) {
   const paid = PAID.has(s.step);
+  // A Clay step's results used: read from Clay's search, and possibly used by answers that were lost.
+  const clayUsed = isClayStepKey(s.step) ? Number(s.counts.results ?? 0) + Number(s.counts.lost_results ?? 0) : 0;
   return (
     <section className="space-y-2 rounded-2xl bg-card p-4 shadow-ios">
       <div className="flex flex-wrap items-center gap-2">
@@ -148,6 +158,11 @@ export function StepCard({ run, step: s, engines }: { run: ClientRunView; step: 
           <span className="ml-auto text-[12px] text-muted-foreground">
             {credits(s.credits_used)} spent{s.budget_credits != null ? ` of ${credits(s.budget_credits)}` : ""}
             {s.credits_held > 0 ? ` · ${credits(s.credits_held)} set aside` : ""}
+          </span>
+        )}
+        {clayUsed > 0 && (
+          <span className="ml-auto text-[12px] text-muted-foreground">
+            {fmt(clayUsed)} Clay search result{clayUsed === 1 ? "" : "s"} used{s.size_requested != null ? ` of up to ${fmt(s.size_requested)}` : ""}
           </span>
         )}
       </div>

@@ -308,9 +308,14 @@ export async function readClayQuota(db, { workspaceId, demo = false, now = Date.
   if (!id) return null;
   const { rows: [r] } = await db.query(`SELECT ${QUOTA_FIELDS} FROM clay_quota WHERE workspace_id = $1 AND demo = $2`, [id, demo === true]);
   if (!r) return null;
-  const quota = r.period_limit === null || r.period_remaining === null
+  const read = r.period_limit === null || r.period_remaining === null
     ? null
     : { limit: Number(r.period_limit), used: Number(r.period_used ?? 0), remaining: Number(r.period_remaining), resetsAt: isoOrNull(r.resets_at) };
+  // An allowance whose reset has passed is no longer known: the period reset (or aged out) since it was read. Kept as
+  // known, a reserve reached before the reset would refuse every Start after it (the Clay tab's and a lead run's Clay
+  // steps alike), and nothing would ever read it again: only a pull's page does, and the first page of a pull with
+  // the allowance unknown asks for 25 at most (pageAsk).
+  const quota = read && read.resetsAt && Date.parse(read.resetsAt) <= now ? null : read;
   return { ...r, quota, readAt: isoOrNull(r.quota_read_at), pause: pauseOf(r, now) };
 }
 

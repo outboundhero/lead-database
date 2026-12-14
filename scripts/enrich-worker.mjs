@@ -136,8 +136,10 @@
 // awaited, with a busy flag and on a pool of its own (3 connections), the lead
 // runs step moves the open client runs on, under a lease row in worker_locks
 // ("client_runs") so one worker at a time does: each run's steps start the
-// engines above (an AI Ark tab pull, company pulls, people runs) in the same
-// transaction as the step's own write, are watched and counted, and the run
+// engines above (an AI Ark tab pull, company pulls, people runs, and the two
+// Clay pulls, Find People and Find Companies from LinkedIn (Clay), which the
+// Clay loop below works) in the same transaction as the step's own write, are
+// watched and counted, and the run
 // asks the web app to check the client's campaigns and to push its AI Ark
 // pull's new leads (POST /api/client-runs/auto/campaigns and .../push, the
 // AIARK_AUTO_ADD_URL origin and AIARK_AUTO_ADD_KEY). The heartbeat lists
@@ -238,7 +240,8 @@ const SEARCH_KEYS = [
 // What this worker can run: the Companies tab starts a pull or a people run only when the worker says it can.
 // pipeline_v2: the Clay originals' templates (companies_v2, inboxes_v1, people_v1).
 // linkedin_sources: LinkedIn company pulls and LinkedIn people runs (migration 128), claimed from the same two
-// run tables by the same slices (a people run's source says whether it looks by company or by area).
+// run tables by the same slices (a people run's source says whether it looks by company or by area). Off the
+// screens since the Clay switch (2026-12-14) and switched off by migration 159; kept, so it can come back.
 // held_release: held Google Maps rows (migration 129) are released once a minute for clients switched on; the
 // Clay tab warns while the worker running lacks it.
 // upload_people (UPLOAD_CAPABILITY): uploads' no-email rows are copied into the People tables and released under
@@ -1100,7 +1103,11 @@ async function clientRunsStep() {
   if (clientRunsBusy) return;
   clientRunsBusy = true;
   try {
-    const r = await advanceClientRuns(clientRunsPool, { owner: CLIENT_RUNS_OWNER, env, log, capabilities: CAPABILITIES, shouldStop: () => shuttingDown });
+    // clayInfo: this worker's own Clay part of the heartbeat (CLAY_API_KEY held or not, never the key; the key's
+    // workspace), for a run's Clay steps (Find People and Find Companies from LinkedIn (Clay)), as a Clay tab Start reads it.
+    const r = await advanceClientRuns(clientRunsPool, {
+      owner: CLIENT_RUNS_OWNER, env, log, capabilities: CAPABILITIES, shouldStop: () => shuttingDown, clayInfo: async () => clayHealth.info(),
+    });
     clientRunsUnreadyLogged = false;
     clientRunsState.looks++;
     clientRunsState.moved += r.moved;

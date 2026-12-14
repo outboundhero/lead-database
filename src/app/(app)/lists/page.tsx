@@ -10,7 +10,6 @@ import {
 } from "@/components/ui/dialog";
 import { TagInput } from "@/components/ui/ios/tag-input";
 import { toast } from "sonner";
-import { LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 
 // Editable term lists (client req #4): commercial-cleaning titles, competitor
 // keywords, big-brand domains, security gateways — apply/edit/duplicate/create
@@ -190,7 +189,7 @@ function ListEditorDialog({ list, onClose, onSaved }: { list: TermList | null; o
               {list.name === "Commercial cleaning titles"
                 ? "Saving updates the Commercial Cleaning filter toggle AND the push-time title gate."
                 : list.built_in && list.kind === "competitors"
-                  ? `Apply this list from the Leads page filter bar (Lists chip). AI Ark searches also leave these terms out as company keywords, from the next count or pull on: cleaning clients' AI Ark people and company pulls, and every client's ${LINKEDIN_SHOWN} searches.`
+                  ? "Apply this list from the Leads page filter bar (Lists chip). Searches also leave these terms out as company keywords, from the next count or pull on: cleaning clients' AI Ark people and company pulls, and every client's Clay searches (Find Companies and Find People from LinkedIn (Clay)), which also check them after the pull."
                   : "Apply this list from the Leads page filter bar (Lists chip)."}
             </p>
           </div>

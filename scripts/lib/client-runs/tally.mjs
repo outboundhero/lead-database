@@ -11,16 +11,29 @@
 //                       the wrong size) and their adds (add.mjs addState:
 //                       added as new leads, already in the database, waiting
 //                       to be added, with no email)
-//   companies_aiark,    every part of its company pull (aiark_company_runs
-//   companies_linkedin  whose filters.client_run names the run and step:
+//   companies_aiark     every part of its company pull (aiark_company_runs
+//                       whose filters.client_run names the run and step:
 //                       pulled, copied free from earlier pulls, bought before,
 //                       credits) and the rows they wrote (enrich_rows by the
 //                       parts' sources: in work, errors, passing the client's
 //                       rules, each outcome)
-//   people_linkedin,    its people runs (aiark_people_runs: companies,
-//   decision_makers     looked at, bought, copied free, held already,
+//   decision_makers     its people runs (aiark_people_runs: companies,
+//                       looked at, bought, copied free, held already,
 //                       credits) and the People rows they wrote (good emails
 //                       found, from enrich_contacts)
+//   people_linkedin,    its Clay pulls (clay_runs, engine clay_runs: Find
+//   companies_linkedin  People and Find Companies from LinkedIn (Clay)):
+//                       Clay's results read, new rows written, already in
+//                       the client's table, from an earlier Clay pull, past
+//                       the people a company, skipped, possibly used by lost
+//                       answers; then the rows they wrote, as the company pull's
+//                       (companies) or the people runs' (people: in work, held
+//                       for the people release, good emails, and the company
+//                       rows built from their jobs). No AI Ark credits: their
+//                       counts carry `clay: true` and no credits. (A run made
+//                       before step 4 of the Clay work, whose LinkedIn steps
+//                       started AI Ark engines, is still counted as those
+//                       engines are.)
 //   companies_maps      deliveries into the client's Companies table since
 //                       the run started (enrich_sources kind maps: places,
 //                       new rows, already in the table)
@@ -81,9 +94,52 @@ async function companyRowsOf(db, sources) {
   return r;
 }
 
+/** The engine a Clay step starts (client_run_steps.engine; advance.mjs CLAY_ENGINE). */
+const CLAY_ENGINE = "clay_runs";
+
+/**
+ * What a Clay step's pulls found (clay_runs by the step's engine ids), and the rows they wrote: a company pull's as the
+ * company pulls' rows are counted; a people pull's People rows (in work, held for the people release, good emails)
+ * and the company rows it built from their jobs.
+ */
+async function clayStepCounts(db, ids) {
+  if (!ids.length) return {};
+  const { rows: [p] } = await db.query(
+    `SELECT count(*)::int AS pulls, min(kind) AS kind, coalesce(sum(fetched), 0)::int AS results, coalesce(sum(written), 0)::int AS written,
+            coalesce(sum(already_held), 0)::int AS already_held, coalesce(sum(seen_before), 0)::int AS seen_before,
+            coalesce(sum(over_room), 0)::int AS over_room, coalesce(sum(skipped), 0)::int AS skipped,
+            coalesce(sum(lost_results), 0)::int AS lost_results,
+            coalesce(sum(coalesce((progress ->> 'companies_made')::int, 0)), 0)::int AS companies_made,
+            count(*) FILTER (WHERE status IN ('queued', 'running'))::int AS going,
+            coalesce(array_agg(source_id) FILTER (WHERE source_id IS NOT NULL), '{}') AS sources
+       FROM clay_runs WHERE id = ANY($1::uuid[])`,
+    [ids]
+  );
+  if (!p.pulls) return {};
+  const base = {
+    clay: true, pulls: p.pulls, results: p.results, written: p.written, already_held: p.already_held, seen_before: p.seen_before,
+    over_room: p.over_room, skipped: p.skipped, lost_results: p.lost_results, going: p.going,
+  };
+  const sources = (p.sources ?? []).filter(Boolean);
+  if (p.kind !== "people") return { ...base, ...(await companyRowsOf(db, sources)) };
+  const { rows: [c] } = sources.length
+    ? await db.query(
+        `SELECT count(*)::int AS people_rows,
+                count(*) FILTER (WHERE r.run_status IN ('queued', 'running'))::int AS in_work,
+                count(*) FILTER (WHERE r.run_status = 'held')::int AS held,
+                count(*) FILTER (WHERE k.usable)::int AS good_emails
+           FROM enrich_rows r LEFT JOIN enrich_contacts k ON k.row_id = r.id
+          WHERE r.source_id = ANY($1::uuid[])`,
+        [sources]
+      )
+    : { rows: [{ people_rows: 0, in_work: 0, held: 0, good_emails: 0 }] };
+  return { ...base, companies_made: p.companies_made, ...c };
+}
+
 /** What one step found, as its records say now. */
 export async function tallyStep(db, run, step) {
   const ids = uuids(step.engine_ids);
+  if (step.engine === CLAY_ENGINE) return clayStepCounts(db, ids);
   switch (step.step) {
     case "people_aiark": {
       if (!ids.length) return {};
@@ -220,26 +276,32 @@ export async function tallyStep(db, run, step) {
 }
 
 /**
- * The run's totals from its steps' counts: credits the engines spent, companies, people bought, good emails, new
- * leads, leads pushed and held. Pure.
+ * The run's totals from its steps' counts: AI Ark credits the engines spent, Clay search results the Clay steps used
+ * (read, and possibly used by lost answers), companies, people bought, people from Clay, good emails, new leads,
+ * leads pushed and held. Pure. A Clay step's counts (`clay: true`) hold no credits, `written` for its new rows and no
+ * `pulled` or `bought`; an older run's AI Ark LinkedIn steps are added up as before.
  *
  * @param {Array<{ step: string, counts: Record<string, any> }>} steps
  */
 export function runTotals(steps) {
   const c = (key) => steps.find((s) => s.step === key)?.counts ?? {};
+  const clay = (key) => (c(key).clay === true ? c(key) : {});
   const sum = (keys, field) => keys.reduce((n, k) => n + num(c(k)[field]), 0);
+  const claySum = (field) => num(clay("people_linkedin")[field]) + num(clay("companies_linkedin")[field]);
   return {
     credits: round2(sum(["people_aiark", "people_linkedin", "companies_aiark", "companies_linkedin", "decision_makers"], "credits")),
+    clay_results: claySum("results") + claySum("lost_results"),
     people_pulled: num(c("people_aiark").pulled),
     leads_added: num(c("people_aiark").added),
-    companies: sum(["companies_aiark", "companies_linkedin"], "pulled") + num(c("companies_maps").new_rows),
+    companies: sum(["companies_aiark", "companies_linkedin"], "pulled") + num(clay("companies_linkedin").written) + num(c("companies_maps").new_rows),
     people_bought: sum(["people_linkedin", "decision_makers"], "bought"),
+    clay_people: num(clay("people_linkedin").written),
     good_emails: sum(["people_linkedin", "decision_makers"], "good_emails") + num(c("general_emails").usable),
     pushed: num(c("push").sent),
     held: num(c("push").held) + num(c("push").held_at_cap),
     already_had: num(c("people_aiark").bought_before) + num(c("people_aiark").already_in_database) +
       sum(["companies_aiark", "companies_linkedin"], "copied_free") + sum(["people_linkedin", "decision_makers"], "copied_free") +
-      num(c("companies_maps").already_in_table),
+      claySum("already_held") + claySum("seen_before") + num(c("companies_maps").already_in_table),
   };
 }
 

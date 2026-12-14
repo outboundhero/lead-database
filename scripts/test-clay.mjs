@@ -45,7 +45,9 @@
 //   M. migration 158: the tables (server-only), their checks, the two widened
 //      checks (rebuilt from the live list: a kind added since is kept; a check
 //      of another shape stops it), the lane check unchanged, the setting row
-//      seeded off, the new column, applied twice
+//      seeded off, the new column, applied twice; migration 159 (LinkedIn (AI
+//      Ark data) switched off with its clients kept, nothing else touched, run
+//      twice, a missing or odd row left as it is; rolled back)
 //   S. the settings route: clay_search read off, saved for a made-up client
 //      with its audit line, refused when wrong, a field left out kept, a key
 //      the sheet doesn't know kept
@@ -102,6 +104,7 @@ import { SCREENED_ROW, UPLOAD_AREA_GATED, UPLOAD_NEVER, UPLOAD_SPEND_GATE } from
 import { releaseHeldPeopleRows } from "./lib/enrich/held.mjs";
 import { keywordsFor } from "./lib/aiark/linkedin-settings.mjs";
 import { isLinkedinSource } from "./lib/aiark/linkedin-labels.mjs";
+import { linkedinSwitchRefusal } from "./lib/aiark/linkedin-refusals.mjs";
 import { COMPANY_ACTIONS } from "./lib/enrich/company-actions.mjs";
 import { CLIENT_ACTIONS, resetClientChecks } from "./lib/enrich/client-checks.mjs";
 import { companySummaryV2 } from "./lib/enrich/project-company.mjs";
@@ -746,6 +749,11 @@ async function partC() {
   const r3 = await readClayQuota(pool, { workspaceId: WS, now: NOW });
   check("the next answer replaces it; the request cap stays", r3?.quota?.remaining === 998_900 && r3.request_max === 50);
   check("demo and live are kept apart", (await readClayQuota(pool, { workspaceId: WS, demo: true, now: NOW })) === null);
+  const afterReset = await readClayQuota(pool, { workspaceId: WS, now: Date.parse("2027-01-01T00:00:01Z") });
+  check("once its reset has passed, the allowance reads as not known (the period reset since): no Start is refused by it, and the next page asks for 25 to read it again",
+    afterReset?.quota === null && afterReset.readAt === r3.readAt && afterReset.workspace_name === "Made-up workspace" &&
+      pageAsk({ want: 100, pageSize: 100, quota: afterReset.quota, readAt: afterReset.readAt, now: Date.parse("2027-01-01T00:00:01Z") }).ask === 25,
+    JSON.stringify(afterReset?.quota));
   check("a workspace id that isn't one is refused", (await failure(recordPeriodQuota(pool, { workspaceId: "x y", quota: null }))) instanceof Error &&
     (await readClayQuota(pool, { workspaceId: "'; DROP TABLE x; --" })) === null);
 
@@ -933,6 +941,48 @@ async function partM() {
   }
   const kindsBack = await defOf("public.enrich_sources", "enrich_sources_kind_check");
   check("... all of it rolled back: the checks as 158 left them", kindsBack === kinds && (await defOf("public.client_run_steps", "client_run_steps_engine_check")) === engines);
+
+  section("M4. 159: LinkedIn (AI Ark data) switched off, its clients kept, nothing else touched (rolled back)");
+  const m159 = source("supabase/migrations/159_linkedin_sources_off.sql");
+  const body = m159.slice(m159.indexOf("DO $$"), m159.lastIndexOf("END $$;") + "END $$;".length);
+  check("159's block found, in one transaction with its timeouts", body.startsWith("DO $$") && body.endsWith("END $$;") && /BEGIN;\nSET LOCAL lock_timeout = '5s';/.test(m159));
+  const stored = await one(`SELECT value FROM enrich_settings WHERE key = 'linkedin_sources'`);
+  const e = await pool.connect();
+  try {
+    await e.query("BEGIN");
+    const on = { enabled: true, tags: ["CLTEST_LS1", "CLTEST_LS2"], people_per_company: 7, a_later_key: { kept: true } };
+    await e.query(
+      `INSERT INTO enrich_settings (key, value, updated_by) VALUES ('linkedin_sources', $1::jsonb, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by`,
+      [JSON.stringify(on), randomUUID()]
+    );
+    await e.query(body);
+    const r1 = (await e.query(`SELECT value, updated_by, ctid::text AS at FROM enrich_settings WHERE key = 'linkedin_sources'`)).rows[0];
+    check("on for two clients: switched off; its clients, people a company and a key it doesn't know exactly as they were; written as a migration (no person)",
+      same(r1.value, { ...on, enabled: false }) && r1.updated_by === null, JSON.stringify(r1));
+    const S = settingsFrom([
+      { key: "company_pipeline", value: { enabled: true, tags: ["CLTEST_LS1"] } },
+      { key: "people_pipeline", value: { enabled: true, tags: ["CLTEST_LS1"] } },
+      { key: "linkedin_sources", value: r1.value },
+    ]);
+    check("... so its routes and slices refuse a new pull or people run, as for any client off the switch (linkedin_off)",
+      S.flagOn("linkedin_sources", "CLTEST_LS1") === false && linkedinSwitchRefusal(S, "CLTEST_LS1", "companies", "started")?.code === "linkedin_off" &&
+        linkedinSwitchRefusal(S, "CLTEST_LS1", "people", "started")?.code === "linkedin_off");
+    await e.query(body);
+    const r2 = (await e.query(`SELECT value, ctid::text AS at FROM enrich_settings WHERE key = 'linkedin_sources'`)).rows[0];
+    check("run again: nothing written (the row not even rewritten)", same(r2.value, r1.value) && r2.at === r1.at, JSON.stringify([r1.at, r2.at]));
+    await e.query(`DELETE FROM enrich_settings WHERE key = 'linkedin_sources'`);
+    await e.query(body);
+    const none = (await e.query(`SELECT count(*)::int AS n FROM enrich_settings WHERE key = 'linkedin_sources'`)).rows[0].n;
+    await e.query(`INSERT INTO enrich_settings (key, value) VALUES ('linkedin_sources', '"on"'::jsonb)`);
+    await e.query(body);
+    const odd = (await e.query(`SELECT value FROM enrich_settings WHERE key = 'linkedin_sources'`)).rows[0].value;
+    check("no row, or a value that isn't a setting: left as it is (each reads as off already)",
+      none === 0 && odd === "on" && settingsFrom([{ key: "linkedin_sources", value: "on" }]).linkedin_sources.enabled === false);
+  } finally {
+    await e.query("ROLLBACK").catch(() => {});
+    e.release();
+  }
+  check("... all of it rolled back: linkedin_sources as it was", same((await one(`SELECT value FROM enrich_settings WHERE key = 'linkedin_sources'`))?.value ?? null, stored?.value ?? null));
 }
 
 // ── S. The settings route ───────────────────────────────────────────────────

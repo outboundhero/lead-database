@@ -38,6 +38,18 @@ export const LINKEDIN_SHOWN = "LinkedIn (AI Ark data)";
 export const LINKEDIN_ABOUT =
   "An AI Ark search that uses the client's places and keywords from its Clay LinkedIn search. It runs on AI Ark and uses AI Ark credits. Clay is not used.";
 
+/**
+ * Whether LinkedIn (AI Ark data) is on the screens. Off since 2026-12-14: the LinkedIn pull moved to Clay's own search
+ * ("Find Companies from LinkedIn (Clay)" and "Find People from LinkedIn (Clay)", on the Clay tab), so the AI Ark tab
+ * draws no LinkedIn (AI Ark data) source picker, search box or card, and the settings sheet no block for its switch.
+ * Everything else stays so it can come back: its data, its pulls' and runs' history (their LINKEDIN_SHOWN badges are
+ * still drawn), the engines, the routes (they refuse while linkedin_sources is off, as migration 159 leaves it), the
+ * settings and their saves. Bringing it back: true here (one push), then linkedin_sources switched on again for its
+ * clients. Each client's own places and keywords, which Clay's searches use too, are edited on the Clay tab's search
+ * panel (the card below, as `variant="clay"`).
+ */
+export const LINKEDIN_ON_SCREENS = false as boolean;
+
 /** A place in client_targeting's format: codes, the geo reference's city spelling. */
 export interface PlaceEntry {
   country: string;
@@ -250,8 +262,14 @@ export interface LinkedinPreview {
 
 /** The editor card on the AI Ark tab (src/components/aiark/linkedin-settings-card.tsx), mounted after "People filters". */
 export interface LinkedinSettingsCardProps {
-  /** The client on the AI Ark tab (its ?client=). */
+  /** The client on screen (the AI Ark tab's ?client=, or the Clay tab's search panel's client). */
   tag: string;
+  /**
+   * Where the card is drawn: the AI Ark tab's LinkedIn (AI Ark data) card ("ai_ark", the default; off the screens with
+   * LINKEDIN_ON_SCREENS), or the Clay tab's search panel ("clay"): the same places and keywords, which Clay's searches
+   * use, edited and saved through the same route, without what only an AI Ark request needs (its preview, its switch).
+   */
+  variant?: "ai_ark" | "clay";
   /** Called after a save, so the page can reload what depends on it. */
   onSaved?: (view: LinkedinSettingsView) => void;
   /**

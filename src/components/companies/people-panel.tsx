@@ -11,7 +11,7 @@ import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
 import type { RunMode } from "@/lib/aiark/types";
 import { ACTIVE_PEOPLE_RUN_STATUSES, type CompaniesSetup, type PeopleRun, type PeopleRunStatus, type PeopleSetup } from "@/lib/companies/types";
 import { PEOPLE_STATUS_WORDS, peopleRunDetails, peopleRunSummary } from "@/lib/companies/plain-words";
-import { LINKEDIN_SHOWN, type PullSource } from "@/lib/linkedin/types";
+import { LINKEDIN_ON_SCREENS, LINKEDIN_SHOWN, type PullSource } from "@/lib/linkedin/types";
 import { Card, type EditTarget, fmt, LinkedinPlanBox, linkedinWhyNot, Row, SourcePicker } from "./pull-panel";
 import { CandidatesList } from "./candidates-list";
 import { Details, FullList } from "./list-parts";
@@ -26,7 +26,11 @@ import { Details, FullList } from "./list-parts";
 // the Clay templates' role steps, the same for every client; the titles left
 // out are the People filters'. A LinkedIn (AI Ark data) people run (migration
 // 128) searches the client's own places instead, chooses up to its people a
-// company, and brings each bought person's company into the client's table.
+// company, and brings each bought person's company into the client's table: off
+// the screens since 2026-12-14 (LINKEDIN_ON_SCREENS), so its source picker and
+// box are not drawn, and the runs made with it keep their LINKEDIN_SHOWN badge.
+// People in the client's places come from Clay's own search on the Clay tab
+// (Find People from LinkedIn (Clay)) now.
 // Plain words on screen (2026-12-12, src/lib/companies/plain-words.ts): the
 // fine print is under a closed Details; blockers, stop reasons and errors stay
 // in view.
@@ -99,7 +103,9 @@ export function PeoplePanel({
 }) {
   const { modes, worker } = setup;
   const [mode, setMode] = useState<RunMode>(() => (modes.demo.ready ? "demo" : "live"));
-  const [source, setSource] = useState<PullSource>(() => (people && !linkedinWhyNot(people.linkedin ?? null, tag, worker) ? "linkedin" : "ai_ark"));
+  const [source, setSource] = useState<PullSource>(() =>
+    LINKEDIN_ON_SCREENS && people && !linkedinWhyNot(people.linkedin ?? null, tag, worker) ? "linkedin" : "ai_ark"
+  );
   const [maxPeople, setMaxPeople] = useState<number>(() => Math.min(30, people?.plan.settings.max_people_per_run ?? 30));
   const [starting, setStarting] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -112,7 +118,7 @@ export function PeoplePanel({
   // LinkedIn is the default once it can be used for this client (2026-12-08), unless the
   // manager picked a source themselves; back to AI Ark when LinkedIn can't be used any more.
   // While the people setup loads, liWhy is null but nothing is known yet: liReady waits for it.
-  const li = people?.linkedin ?? null;
+  const li = LINKEDIN_ON_SCREENS ? (people?.linkedin ?? null) : null;
   const liWhy = people ? linkedinWhyNot(li, tag, worker) : null;
   const liReady = Boolean(people) && liWhy === null;
   const picked = useRef(false);
@@ -229,10 +235,12 @@ export function PeoplePanel({
       }
     >
       <div className="space-y-4 text-[13px]">
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="w-20 text-[12.5px] text-muted-foreground">Search</span>
-          <SourcePicker value={source} onChange={pickSource} linkedinWhy={liWhy} aiArk={AT_ITS_COMPANIES} />
-        </div>
+        {LINKEDIN_ON_SCREENS && (
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="w-20 text-[12.5px] text-muted-foreground">Search</span>
+            <SourcePicker value={source} onChange={pickSource} linkedinWhy={liWhy} aiArk={AT_ITS_COMPANIES} />
+          </div>
+        )}
         {linkedin && <LinkedinPlanBox tag={tag} plan={linkedin} onEdit={onEdit} />}
         {!linkedin && plan.blockers.length > 0 && (
           <ul className="space-y-1 rounded-xl bg-[var(--warning)]/12 px-3 py-2 text-[12.5px]">

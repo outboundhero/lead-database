@@ -10,8 +10,12 @@
 //     no next part starts (the statement of POST /api/companies/runs/cancel);
 //   - its people runs stop before their next paid call (cancelPeopleRun, the
 //     people runs' own cancel);
+//   - its Clay pulls (Find People and Find Companies from LinkedIn (Clay))
+//     ask Clay nothing more after the page in flight, which is still written
+//     (cancelClayRun, the Clay tab's own cancel: Clay counted that page);
 // and their sources get their counts now, as those routes give them.
-// Everything bought so far stays in the client's tables and is still worked.
+// Everything bought or pulled so far stays in the client's tables and is still
+// worked.
 //
 // The run closes at once as cancelled: its steps that had not started are
 // cancelled, the running ones end with the credits their engines spent so
@@ -26,9 +30,10 @@
 // transaction; the run's numbers are counted once more after it commits
 // (tally.mjs tallyRun, by the route).
 
-import { OPEN_STATUSES } from "./advance.mjs";
+import { CLAY_ENGINE, OPEN_STATUSES } from "./advance.mjs";
 import { companyPartsOf } from "./tally.mjs";
 import { cancelPeopleRun } from "../aiark/people-runs.mjs";
+import { cancelClayRun } from "../clay/start.mjs";
 
 const LOG_MAX = 50;
 const fmt = (n) => Math.round(Number(n)).toLocaleString("en-US");
@@ -44,8 +49,9 @@ function logWith(log, text) {
   return JSON.stringify([...list, { at: new Date().toISOString(), text: String(text).slice(0, 500) }].slice(-LOG_MAX));
 }
 
-/** The credits a running step's engines have spent so far. */
+/** The credits a running step's engines have spent so far (a Clay pull spends Clay search results, no AI Ark credits). */
 async function engineCredits(db, run, step) {
+  if (step.engine === CLAY_ENGINE) return 0;
   if (step.engine === "aiark_company_runs") {
     return round2((await companyPartsOf(db, run, step.step)).reduce((n, x) => n + Number(x.credits_used ?? 0), 0));
   }
@@ -67,7 +73,9 @@ function cancelReason(step, who) {
     case "general_emails":
       return `Cancelled ${who}: general emails found after this are not counted for the run.`;
     default:
-      return `Cancelled ${who}: its search was told to stop, so nothing more is bought. What it found so far stays and is still worked.`;
+      return step.engine === CLAY_ENGINE
+        ? `Cancelled ${who}: its Clay pull was told to stop, so nothing more is asked of Clay (a page Clay already answered is still written). What it found so far stays and is still worked.`
+        : `Cancelled ${who}: its search was told to stop, so nothing more is bought. What it found so far stays and is still worked.`;
   }
 }
 
@@ -79,7 +87,7 @@ function cancelReason(step, who) {
  * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db
  * @param {{ runId: string, byName?: string | null }} opts  byName: who cancelled it, for the note
  * @returns {Promise<{ status: number, error: string }
- *   | { run: Record<string, any>, stopped: { pulls: string[], companyPulls: string[], peopleRuns: string[] }, notes: string[] }>}
+ *   | { run: Record<string, any>, stopped: { pulls: string[], companyPulls: string[], peopleRuns: string[], clayPulls: string[] }, notes: string[] }>}
  */
 export async function cancelClientRun(db, { runId, byName = null }) {
   const who = byName ? `by ${byName}` : "by a manager";
@@ -136,6 +144,21 @@ export async function cancelClientRun(db, { runId, byName = null }) {
     if (r) peopleRuns.push(String(r.id));
   }
 
+  // Its Clay pulls: the Clay tab's own cancel (under the client's Clay lock; the delivery gets its counts now). A
+  // database without migration 158 has none.
+  const { rows: [{ clay: hasClay }] } = await db.query(`SELECT to_regclass('public.clay_runs') IS NOT NULL AS clay`);
+  const { rows: clayGoing } = hasClay
+    ? await db.query(
+        `SELECT id FROM clay_runs WHERE client_tag = $1 AND filters->'client_run'->>'id' = $2 AND status IN ('queued', 'running') ORDER BY created_at`,
+        [tag, id]
+      )
+    : { rows: [] };
+  const clayPulls = [];
+  for (const g of clayGoing) {
+    const r = await cancelClayRun(db, { id: g.id });
+    if (r) clayPulls.push(String(r.id));
+  }
+
   // The steps: those not started are cancelled, the running ones end with what their engines spent.
   for (const s of steps.filter((x) => ["pending", "waiting", "running"].includes(x.status))) {
     const spent = s.status === "running" && s.engine ? await engineCredits(db, run, s) : Number(s.credits_used ?? 0);
@@ -150,10 +173,18 @@ export async function cancelClientRun(db, { runId, byName = null }) {
   }
 
   const { rows: [{ used }] } = await db.query(`SELECT coalesce(sum(credits_used), 0)::float8 AS used FROM client_run_steps WHERE run_id = $1`, [id]);
+  // Clay's search results its Clay pulls used (read, and possibly used by lost answers), when there were any.
+  const { rows: [{ results }] } = hasClay
+    ? await db.query(
+        `SELECT coalesce(sum(fetched + lost_results), 0)::int AS results FROM clay_runs WHERE client_tag = $1 AND filters->'client_run'->>'id' = $2`,
+        [tag, id]
+      )
+    : { rows: [{ results: 0 }] };
+  const clay = Number(results) > 0 ? ` ${fmt(results)} Clay search result${Number(results) === 1 ? "" : "s"} used.` : "";
   const note =
     run.mode === "preview"
       ? `Cancelled ${who}${run.status === "queued" ? " before the preview was planned" : ""}. Nothing was started.`
-      : `Cancelled ${who}. ${fmt(used)} AI Ark credits spent.`;
+      : `Cancelled ${who}.${clay} ${fmt(used)} AI Ark credits spent.`;
   const { rows: [closed] } = await db.query(
     `UPDATE client_runs
         SET status = 'cancelled', reason_code = 'cancelled', stop_reason = $2, note = $3, held_credits = 0, used_credits = $4,
@@ -162,5 +193,5 @@ export async function cancelClientRun(db, { runId, byName = null }) {
       RETURNING *`,
     [id, `Cancelled ${who}`, note, round2(used)]
   );
-  return { run: closed, stopped: { pulls: pulls.map((p) => String(p.id)), companyPulls: parts.map((p) => String(p.id)), peopleRuns }, notes };
+  return { run: closed, stopped: { pulls: pulls.map((p) => String(p.id)), companyPulls: parts.map((p) => String(p.id)), peopleRuns, clayPulls }, notes };
 }

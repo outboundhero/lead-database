@@ -23,7 +23,7 @@ import type {
   AiArkPlan, AiArkRun, AiArkSetup, CompetitorsListView, CountResult, EmployeeBand, PeopleFilters, RunMode, RunStatus, RunStrategy,
 } from "@/lib/aiark/types";
 import { aiArkHref, sectionOf, type AiArkSection } from "@/lib/aiark/sections";
-import { LINKEDIN_SHOWN, type LinkedinKind } from "@/lib/linkedin/types";
+import { LINKEDIN_ON_SCREENS, LINKEDIN_SHOWN, type LinkedinKind } from "@/lib/linkedin/types";
 
 // The AI Ark tab: every AI Ark pull starts here (2026-12-12; the client: "AI Ark
 // company and people pulls live only in the AI Ark tab, and the Clay tab is only
@@ -41,14 +41,18 @@ import { LINKEDIN_SHOWN, type LinkedinKind } from "@/lib/linkedin/types";
 //   Pull companies  companies into the client's Companies table on the Clay tab,
 //   Find people     and people into its People table: the pull and people panels
 //                   (src/components/aiark/pull-panels.tsx), each by an AI Ark
-//                   search or by LinkedIn (AI Ark data).
-// The client's rules, its People filters and its LinkedIn (AI Ark data) places
-// and keywords stay on the left in every section: company pulls read the size
-// and industries saved there, and both LinkedIn sources read the card. A save
-// of the People filters comes first in the one list order (P3) for the AI Ark
-// searches and the LinkedIn (AI Ark data) searches alike, so it replaces the
-// client's Clay lists in both; the editor starts from the lists in use, so a
-// save changes only what the manager edits.
+//                   search.
+// The client's rules and its People filters stay on the left in every section:
+// company pulls read the size and industries saved there. A save of the People
+// filters comes first in the one list order (P3) for the AI Ark searches, so
+// it replaces the client's Clay lists in them; the editor starts from the
+// lists in use, so a save changes only what the manager edits. Clay's own
+// searches (Find Companies and Find People from LinkedIn (Clay), on the Clay
+// tab) always use the client's Clay lists, never a save here.
+// LinkedIn (AI Ark data) is off this tab since 2026-12-14 (LINKEDIN_ON_SCREENS
+// in src/lib/linkedin/types.ts): its source in the panels and its card are not
+// drawn; the code stays so it can come back. Each client's own places and
+// keywords, which Clay's searches use, are edited on the Clay tab's panel.
 
 const BANDS: { label: string; start: number; end?: number }[] = [
   { label: "1–10", start: 1, end: 10 },
@@ -176,14 +180,23 @@ function listsInUse(people: AiArkSetup["people"]): string {
 }
 
 /**
- * What a client's first save asks when it holds Clay lists: the save replaces them for both searches, AI Ark and
- * LinkedIn (AI Ark data), since a save comes first in the one list order (P3). Null when nothing is replaced (a save
- * exists already, or the client holds no Clay lists).
+ * What a client's first save asks when it holds Clay lists: the save replaces them in its AI Ark searches, since a save
+ * comes first in the one list order (P3) (and in LinkedIn (AI Ark data)'s searches, when that is on the screens).
+ * Clay's own searches on the Clay tab keep its Clay lists. Null when nothing on screen is replaced (a save exists
+ * already, the client holds no Clay lists, or its AI Ark searches don't use them).
  */
 function replacesClayLists(tag: string, setup: AiArkSetup): string | null {
   const c = setup.clayLists;
   if (setup.people.saved || !c || (!c.people && !c.companies)) return null;
   const both = "for people and for companies (their company size and industries)";
+  if (c.on && !LINKEDIN_ON_SCREENS) {
+    return (
+      `Save these lists for ${tag}? A save replaces its Clay lists in its AI Ark searches: from now on they use the lists saved here, ${both}, ` +
+      "and not its Clay lists. Its Clay searches on the Clay tab keep using its Clay lists. " +
+      (c.people ? "Only what you changed differs from its Clay people lists." : "") +
+      (c.companyListsDiffer ? " Its company Clay lists hold other company sizes or industries than these, so its company searches change more than that." : "")
+    ).trim();
+  }
   if (c.on) {
     return (
       `Save these lists for ${tag}? A save replaces its Clay lists for both searches: from now on its AI Ark searches and its ` +
@@ -192,6 +205,8 @@ function replacesClayLists(tag: string, setup: AiArkSetup): string | null {
       (c.companyListsDiffer ? " Its company Clay lists hold other company sizes or industries than these, so its company searches change more than that." : "")
     ).trim();
   }
+  // Off the switch its AI Ark searches don't use its Clay lists: only LinkedIn (AI Ark data)'s did.
+  if (!LINKEDIN_ON_SCREENS) return null;
   return (
     `Save these lists for ${tag}? A save replaces its Clay lists for both searches: its ${LINKEDIN_SHOWN} searches use its Clay lists now, ` +
     `and from now on they use the lists saved here, as its AI Ark searches do, ${both}. ` +
@@ -211,12 +226,12 @@ const SECTIONS: { section: AiArkSection; label: string; hint: string }[] = [
   {
     section: "pull-companies",
     label: "Pull companies",
-    hint: `Companies for the client's Companies table on the Clay tab, from an AI Ark search or ${LINKEDIN_SHOWN}.`,
+    hint: "Companies for the client's Companies table on the Clay tab, from an AI Ark search.",
   },
   {
     section: "find-people",
     label: "Find people",
-    hint: `People for the client's People table on the Clay tab: at the companies in its Companies table, or in its places with ${LINKEDIN_SHOWN}.`,
+    hint: "People for the client's People table on the Clay tab, at the companies in its Companies table, from AI Ark.",
   },
 ];
 
@@ -617,7 +632,7 @@ function AiArkTab() {
           <div>
             <h1 className="text-[22px] font-semibold tracking-tight">AI Ark</h1>
             <p className="text-[12.5px] text-muted-foreground">
-              Pull companies and people from AI Ark, including {LINKEDIN_SHOWN}. They land in the client&apos;s tables on the Clay tab.
+              Pull companies and people from AI Ark. They land in the client&apos;s tables on the Clay tab, where Clay&apos;s own searches start too.
             </p>
           </div>
         </div>
@@ -748,21 +763,22 @@ function AiArkTab() {
                   {!setup.people.saved && (
                     <p className="mb-3 rounded-xl bg-[var(--warning)]/12 px-3 py-2 text-[12.5px] leading-relaxed">
                       {setup.people.defaultsFrom === "clay"
-                        ? `This client's own Clay lists, in use for its AI Ark searches as its Clay search held them: every list is in full below. Change anything, then Save, to keep this client's own copy. A save replaces the Clay lists for both searches, AI Ark and ${LINKEDIN_SHOWN}. ${setup.competitors ? "The standard keywords, the competitors list and company types still apply." : "Its exclusion terms still apply."}`
+                        ? `This client's own Clay lists, in use for its AI Ark searches as its Clay search held them: every list is in full below. Change anything, then Save, to keep this client's own copy. A save replaces the Clay lists in its AI Ark searches; its Clay searches on the Clay tab keep using its Clay lists. ${setup.competitors ? "The standard keywords, the competitors list and company types still apply." : "Its exclusion terms still apply."}`
                         : setup.people.defaultsFrom === "cleaning"
                           ? "Standard cleaning lists: the standard AI Ark filters for cleaning clients, in use for this client as they are. Change anything, then Save, to keep this client's own copy. The standard keywords and company types always apply."
                           : "Nothing saved for this client yet, and no lists to start from. Add job titles, seniority or departments, then Save."}
                       {setup.people.defaultsFrom !== "clay" && setup.clayLists && !setup.clayLists.on && (setup.clayLists.people || setup.clayLists.companies) && (
                         <span className="mt-1 block text-muted-foreground">
-                          This client has Clay lists: its {LINKEDIN_SHOWN} searches use them. Its AI Ark searches use them once an admin adds it to
-                          “Clay lists in AI Ark searches” in the pipeline settings.
+                          This client has Clay lists: its Clay searches on the Clay tab use them. Its AI Ark searches use them once an admin adds it
+                          to “Clay lists in AI Ark searches” in the pipeline settings.
                         </span>
                       )}
                     </p>
                   )}
                   {setup.people.saved && setup.clayLists && (setup.clayLists.people || setup.clayLists.companies) && (
                     <p className="mb-3 text-[12px] leading-relaxed text-muted-foreground">
-                      These saved lists replace this client&apos;s Clay lists in its AI Ark searches and its {LINKEDIN_SHOWN} searches.
+                      These saved lists replace this client&apos;s Clay lists in its AI Ark searches. Its Clay searches on the Clay tab keep using
+                      its Clay lists.
                     </p>
                   )}
                   {setup.people.defaultsFrom === "clay" && setup.people.clay && (
@@ -773,8 +789,8 @@ function AiArkTab() {
                       )}
                       {setup.people.clay.peoplePerCompany ? (
                         <p className="text-[12px] leading-relaxed text-muted-foreground">
-                          Its Clay search took at most {fmt(setup.people.clay.peoplePerCompany)} people a company. A people pull here has no such limit; its{" "}
-                          {LINKEDIN_SHOWN} people runs keep it.
+                          Its Clay search took at most {fmt(setup.people.clay.peoplePerCompany)} people a company. A people pull here has no such limit;
+                          its Find People from LinkedIn (Clay) pulls on the Clay tab keep it.
                         </p>
                       ) : null}
                     </div>
@@ -866,18 +882,21 @@ function AiArkTab() {
                   </div>
                 </Card>
 
-                <div id="linkedin-searches" className="scroll-mt-4">
-                  <LinkedinSettingsCard
-                    tag={tag}
-                    kind={linkedinKind}
-                    onKindChange={setLinkedinKind}
-                    // A saved search changes what the LinkedIn (AI Ark data) pulls send: the panels read their setup
-                    // again, and a count of it is redone (a count of the AI Ark search still stands).
-                    onSaved={() => setPanelsTick((n) => n + 1)}
-                    // A People filters save comes before its Clay lists in LinkedIn's order too (P3), and Reload: read again.
-                    reloadKey={panelsTick}
-                  />
-                </div>
+                {/* The LinkedIn (AI Ark data) card: off the screens (LINKEDIN_ON_SCREENS). Its places and keywords are edited on the Clay tab's panel. */}
+                {LINKEDIN_ON_SCREENS && (
+                  <div id="linkedin-searches" className="scroll-mt-4">
+                    <LinkedinSettingsCard
+                      tag={tag}
+                      kind={linkedinKind}
+                      onKindChange={setLinkedinKind}
+                      // A saved search changes what the LinkedIn (AI Ark data) pulls send: the panels read their setup
+                      // again, and a count of it is redone (a count of the AI Ark search still stands).
+                      onSaved={() => setPanelsTick((n) => n + 1)}
+                      // A People filters save comes before its Clay lists in LinkedIn's order too (P3), and Reload: read again.
+                      reloadKey={panelsTick}
+                    />
+                  </div>
+                )}
               </>
             ) : !loadError ? (
               <div className="flex min-h-[200px] items-center justify-center text-muted-foreground">

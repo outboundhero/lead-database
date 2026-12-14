@@ -14,8 +14,15 @@
 //      loads, polls, Cancel and "a pull started or ended"
 //   E. the Companies tab links to the AI Ark tab; no link opens a pull on the Clay tab
 //   F. sectionOf and aiArkHref (src/lib/aiark/sections.ts), run for real
-//   G. "LinkedIn (AI Ark data)" on screen, its hint, and every stored label as it was
-//      (the lead runs' step names included: on screen only, the worker keeps step keys)
+//   G. "LinkedIn (AI Ark data)" where it is still drawn (the history badges), its hint, and
+//      every stored label as it was; the lead runs' two LinkedIn steps named on screen as
+//      the Clay tab's two Clay searches, "Find People from LinkedIn (Clay)" and "Find
+//      Companies from LinkedIn (Clay)" (on screen only: the worker keeps step keys)
+//   H. LinkedIn (AI Ark data) off the screens since the Clay switch (2026-12-14):
+//      LINKEDIN_ON_SCREENS false, every picker, box, card and settings block of it drawn
+//      only under that flag (its code kept, so it can come back), the screens that named
+//      it no longer do, its places and keywords edited on the Clay tab's search panel,
+//      and migration 159 switching it off with its client list kept
 //
 // Placeholder tags only: the repo is public.
 //
@@ -25,6 +32,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import ts from "typescript";
 import { checker } from "./fixtures/test-support.mjs";
 import { isLinkedinSource, LINKEDIN_LABELS } from "./lib/aiark/linkedin-labels.mjs";
+import { CLAY_LABELS } from "./lib/clay/labels.mjs";
 
 const t0 = Date.now();
 const count = checker();
@@ -214,8 +222,13 @@ const bare = ui
     /label="LinkedIn searches"/.test(text) || /LinkedIn: \{/.test(text))
   .map(([p]) => p);
 check("no bare 'LinkedIn' label left: no >LinkedIn<, \"LinkedIn\", (LinkedIn), \"LinkedIn …\", `LinkedIn …`", bare.length === 0, bare.join(", "));
-const importsShown = [PULL, PEOPLE, CARD, SHEET, PLAIN, LISTS, AIARK, COMPANIES, CLAY, RUN_WORDS].filter((p) => !/import \{[^}]*\bLINKEDIN_SHOWN\b[^}]*\} from "@\/lib\/linkedin\/types";/.test(source(p)));
-check("each screen that names the source reads LINKEDIN_SHOWN", importsShown.length === 0, importsShown.join(", "));
+const importsShown = [PULL, PEOPLE, CARD, SHEET, PLAIN, AIARK].filter((p) => !/import \{[^}]*\bLINKEDIN_SHOWN\b[^}]*\} from "@\/lib\/linkedin\/types";/.test(source(p)));
+check("each screen that still names the source (its badges, its code kept behind LINKEDIN_ON_SCREENS, the candidates' hints) reads LINKEDIN_SHOWN",
+  importsShown.length === 0, importsShown.join(", "));
+/** A file's code without its comments (a line comment, a block or JSX comment), so a note about the change doesn't count as naming it on screen. */
+const codeOf = (p) => source(p).replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+const stillNamed = [LISTS, COMPANIES, CLAY, RUN_WORDS].filter((p) => /LINKEDIN_SHOWN|AI Ark data/.test(codeOf(p)));
+check("the screens it was taken off no longer name it: the Lists page, the Companies tab, the Clay tab and the lead runs' words", stillNamed.length === 0, stillNamed.join(", "));
 check("the source picker: AI Ark search or the panel's own name, and LinkedIn (AI Ark data), its hint or why it can't be used, wide enough",
   pull.includes('label: "AI Ark search",') && pull.includes('option("ai_ark", aiArk.label, false, aiArk.title)') &&
     pull.includes('option("linkedin", LINKEDIN_SHOWN, Boolean(linkedinWhy) && value !== "linkedin", linkedinWhy ?? LINKEDIN_ABOUT)') && pull.includes("w-[360px]"));
@@ -253,12 +266,56 @@ check("LINKEDIN_LABELS as it was, every value",
 check("isLinkedinSource still matches the stored labels, and only them",
   Object.values(LINKEDIN_LABELS).every((l) => isLinkedinSource(l)) && !isLinkedinSource("Companies (AI Ark)") && !isLinkedinSource(null));
 const runWords = source(RUN_WORDS);
-check("the lead runs' LinkedIn steps are named on screen by LINKEDIN_SHOWN, and the worker names its steps by key (stepRef), never by label",
-  runWords.includes("people_linkedin: `${LINKEDIN_SHOWN} people search`,") && runWords.includes("companies_linkedin: `${LINKEDIN_SHOWN} company search`,") &&
+check("the lead runs' two LinkedIn steps are named on screen as the Clay tab's two Clay searches (CLAY_LABELS), and the worker names its steps by key (stepRef), never by label",
+  runWords.includes("people_linkedin: CLAY_LABELS.people,") && runWords.includes("companies_linkedin: CLAY_LABELS.companies,") &&
+    runWords.includes('import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";') &&
+    CLAY_LABELS.people === "Find People from LinkedIn (Clay)" && CLAY_LABELS.companies === "Find Companies from LinkedIn (Clay)" &&
     /export const stepRef = \(step\) => `\{\$\{step\}\}`;/.test(source("scripts/lib/client-runs/advance.mjs")) &&
     !/\bSTEP_LABELS\s*=/.test(source("scripts/lib/client-runs/advance.mjs")));
+check("... and those labels are the ones the Clay tab shows: its panel's titles and its table bar's buttons",
+  claySheet.includes('const title = kind === "companies" ? "Find Companies from LinkedIn (Clay)" : "Find People from LinkedIn (Clay)";') &&
+    clay.includes('title="Find Companies from LinkedIn (Clay): companies from Clay\'s search into this table"') &&
+    clay.includes('title="Find People from LinkedIn (Clay): people from Clay\'s search into this table"'));
 const libNew = filesUnder("scripts/lib").filter(([, text]) => text.includes("AI Ark data")).map(([p]) => p);
 check("no stored label or worker message changed: nothing in scripts/lib says AI Ark data", libNew.length === 0, libNew.join(", "));
+
+// ── H. Off the screens since the Clay switch ────────────────────────────────
+
+section("H. LinkedIn (AI Ark data) off the screens (2026-12-14), its code kept so it can come back");
+check("LINKEDIN_ON_SCREENS is false", linkedinTypes.LINKEDIN_ON_SCREENS === false);
+check("Pull companies: its source picker drawn only under the flag, and the LinkedIn search read only under it (twice: the pull and the filters card)",
+  pull.includes("{LINKEDIN_ON_SCREENS && (\n          <div className=\"flex flex-wrap items-center gap-3\">\n            <span className=\"w-20 text-[12.5px] text-muted-foreground\">Search</span>\n            <SourcePicker") &&
+    countOf(pull, "const li = LINKEDIN_ON_SCREENS ? setup.linkedin : null;") === 2 && !pull.includes("const li = setup.linkedin;"));
+check("Find people: the same, its first source AI Ark whatever the setup says",
+  people.includes("{LINKEDIN_ON_SCREENS && (\n          <div className=\"flex flex-wrap items-center gap-3\">\n            <span className=\"w-20 text-[12.5px] text-muted-foreground\">Search</span>\n            <SourcePicker") &&
+    people.includes("const li = LINKEDIN_ON_SCREENS ? (people?.linkedin ?? null) : null;") &&
+    people.includes('LINKEDIN_ON_SCREENS && people && !linkedinWhyNot(people.linkedin ?? null, tag, worker) ? "linkedin" : "ai_ark"'));
+check("the history badges stay: a pull or people run made with it still shows LINKEDIN_SHOWN",
+  pull.includes('{run.source === "linkedin" && <span className="ml-1 rounded-full bg-primary/12 px-1.5 text-[12px] text-primary">{LINKEDIN_SHOWN}</span>}') &&
+    countOf(people, '.source === "linkedin" && <span className="rounded-full bg-primary/12 px-2 py-0.5 text-[12px] font-medium text-primary">{LINKEDIN_SHOWN}</span>}') === 2);
+check("the AI Ark tab: its card drawn only under the flag; its section hints and header name AI Ark only",
+  aiark.includes("{LINKEDIN_ON_SCREENS && (\n                  <div id=\"linkedin-searches\" className=\"scroll-mt-4\">") &&
+    aiark.includes('hint: "Companies for the client\'s Companies table on the Clay tab, from an AI Ark search.",') &&
+    aiark.includes('hint: "People for the client\'s People table on the Clay tab, at the companies in its Companies table, from AI Ark.",') &&
+    aiark.includes("Pull companies and people from AI Ark. They land in the client&apos;s tables on the Clay tab") && !aiark.includes("including {LINKEDIN_SHOWN}"));
+check("... its People filters say a save replaces the Clay lists in the AI Ark searches only: Clay's own searches keep the Clay lists",
+  aiark.includes("A save replaces the Clay lists in its AI Ark searches; its Clay searches on the Clay tab keep using its Clay lists.") &&
+    aiark.includes("its Find People from LinkedIn (Clay) pulls on the Clay tab keep it.") && aiark.includes("if (!LINKEDIN_ON_SCREENS) return null;"));
+check("the settings sheet: the LinkedIn (AI Ark data) block drawn only under the flag (its values go back unchanged with a save); the Clay lists hint names Clay's searches",
+  sheet.includes("{LINKEDIN_ON_SCREENS && ls && (") && sheet.includes("linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },") &&
+    sheet.includes("The Clay searches on the Clay tab use each client's Clay lists either way."));
+check("its places and keywords, which Clay's searches use, are edited on the Clay tab's search panel: the same card, as the Clay variant, read again after a save",
+  claySheet.includes('import { LinkedinSettingsCard } from "@/components/aiark/linkedin-settings-card";') &&
+    claySheet.includes('<LinkedinSettingsCard tag={tag} kind={kind} variant="clay" onSaved={() => load()} />'));
+check("... the Clay variant leaves out what only an AI Ark request needs (the kind picker, the switch pill, the request's preview) and keeps the places not searched",
+  card.includes('export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChange, reloadKey = 0, variant = "ai_ark" }: LinkedinSettingsCardProps) {') &&
+    card.includes("{!clay && (") && card.includes('<h2 className="text-[15px] font-semibold tracking-tight">Places and keywords</h2>') &&
+    card.includes('<p className="text-[13px] font-medium">Places Clay is asked about</p>') && card.includes("clay={clay}"));
+const m159 = source("supabase/migrations/159_linkedin_sources_off.sql");
+check("migration 159: data only, the switch off and nothing else (its clients kept), checked before it commits, safe to run twice",
+  m159.includes("SET value = jsonb_set(value, '{enabled}', 'false'::jsonb, true), updated_by = NULL") && m159.includes("WHERE key = 'linkedin_sources';") &&
+    m159.includes("IF before -> 'enabled' IS DISTINCT FROM 'false'::jsonb THEN") && m159.includes("(after - 'enabled') IS DISTINCT FROM (before - 'enabled')") &&
+    !/\b(DELETE|DROP|TRUNCATE|ALTER|CREATE)\b/.test(m159.replace(/--[^\n]*/g, "")) && /^BEGIN;$/m.test(m159) && /^COMMIT;$/m.test(m159));
 
 console.log(`\n${count.passed} passed, ${count.failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
 process.exit(count.failed ? 1 : 0);

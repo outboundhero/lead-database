@@ -8,10 +8,11 @@ import { tallyRun } from "../../../../../scripts/lib/client-runs/tally.mjs";
 
 // POST /api/client-runs/cancel {id}: cancels a lead run that is going. Cancel
 // means no new paid call, exactly as each engine's own Cancel on its tab means
-// it: the AI Ark tab pulls, every part of the company pulls and the people
-// runs the run started are stopped with those routes' own statements (the
-// worker sees it before its next paid call; a call already on its way is still
-// written, as it is paid for). Everything bought so far stays in the client's
+// it: the AI Ark tab pulls, every part of the company pulls, the people runs
+// and the Clay pulls (Find People and Find Companies from LinkedIn (Clay)) the
+// run started are stopped with those routes' own statements (the worker sees
+// it before its next paid call or Clay page; a call already on its way is
+// still written, as it is paid for or counted). Everything bought so far stays in the client's
 // tables and is still worked. The run closes at once as cancelled, its steps
 // not started are cancelled, nothing stays held, and its note says who
 // cancelled it (scripts/lib/client-runs/cancel.mjs). Then its numbers are
@@ -37,7 +38,7 @@ export async function POST(req: NextRequest) {
     if ("error" in out) return NextResponse.json({ error: out.error }, { status: out.status });
     // The worker no longer looks at a closed run: its numbers are counted once more here.
     await withTx((c) => tallyRun(c, id), { timeoutMs: 30_000 }).catch((e) => console.error("client-runs/cancel tally:", e));
-    const n = out.stopped.pulls.length + out.stopped.companyPulls.length + out.stopped.peopleRuns.length;
+    const n = out.stopped.pulls.length + out.stopped.companyPulls.length + out.stopped.peopleRuns.length + out.stopped.clayPulls.length;
     await logAudit({
       action: "client_run_cancel",
       performedBy: auth.user.id,

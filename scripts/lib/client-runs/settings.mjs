@@ -3,16 +3,23 @@
 // through scripts/lib/enrich/settings.mjs, which the push-worker imports.
 //
 // A client run starts, for one client, the engines that already do the work
-// (the AI Ark tab's pull, the company pulls, the people runs), in the client's
-// order. This row holds only what the new-lead batches switch (A4, migration
-// 153) does not: the master switch, each trigger and each step on or off, how
-// the run's credits are split over the paid steps, the pace of scheduled runs,
-// the time limits, the second chances and the vendors' prices. The money is
-// A4's, read through scripts/lib/new-leads/settings.mjs and never copied:
-// dollars per client per batch, AI Ark's price per credit, the most dollars a
-// batch and the lowest AI Ark balance. Without a price per credit a live run
-// can't start (clientRunBudget says why); a preview still can. No spend cap
-// is added here.
+// (the AI Ark tab's pull, the company pulls, the people runs, and the Clay
+// tab's two Clay searches), in the client's order. This row holds only what
+// the new-lead batches switch (A4, migration 153) does not: the master switch,
+// each trigger and each step on or off, how the run's credits are split over
+// the paid steps, the pace of scheduled runs, the time limits, the second
+// chances and the vendors' prices. The money is A4's, read through
+// scripts/lib/new-leads/settings.mjs and never copied: dollars per client per
+// batch, AI Ark's price per credit, the most dollars a batch and the lowest AI
+// Ark balance. Without a price per credit a live run can't start
+// (clientRunBudget says why); a preview still can. No spend cap is added here.
+//
+// The two LinkedIn steps (step 4 of the Clay work, 2026-12-14) start Clay's own
+// search, "Find People from LinkedIn (Clay)" and "Find Companies from LinkedIn
+// (Clay)" (scripts/lib/clay/, engine clay_runs, migration 158). They spend
+// Clay search results, not AI Ark credits, so they draw on no share of the
+// budget (CLAY_STEPS, not STEP_BUDGET_GROUP); their size is the Clay setting's
+// run_sizes, under Clay's own reserve.
 //
 // Ships off (156): enabled false, every trigger and step false, waves not set,
 // vendor prices empty. Plain JavaScript with no database access but
@@ -33,11 +40,11 @@ export const CLIENT_RUN_TRIGGERS = Object.freeze(["run_now", "scheduled", "onboa
  */
 export const CLIENT_RUN_STEPS = Object.freeze([
   "people_aiark", // raw people from AI Ark, one at a time with the database check (the AI Ark tab's pull)
-  "people_linkedin", // the LinkedIn people search by area (on AI Ark)
+  "people_linkedin", // Find People from LinkedIn (Clay): a Clay people pull (the Clay tab's search)
   "companies_aiark", // AI Ark companies (a company pull)
-  "companies_linkedin", // the LinkedIn company search (a company pull, on AI Ark)
+  "companies_linkedin", // Find Companies from LinkedIn (Clay): a Clay company pull (the Clay tab's search)
   "companies_maps", // Google Maps places (watched until the run can start a scrape)
-  "decision_makers", // the people at the run's companies (a people run)
+  "decision_makers", // the people at the run's AI Ark companies (a people run)
   "general_emails", // each company row's general inboxes (watched)
   "push", // the AI Ark pull's leads into the client's campaigns
 ]);
@@ -46,13 +53,20 @@ export const SWITCHED_STEPS = Object.freeze(CLIENT_RUN_STEPS.filter((s) => s !==
 
 /** How the run's credits are split: people, companies, decision makers. */
 export const BUDGET_GROUPS = Object.freeze(["people", "companies", "decision_makers"]);
-/** The paid steps and the share of the budget each draws on. */
+/** The paid steps (AI Ark credits) and the share of the budget each draws on. */
 export const STEP_BUDGET_GROUP = Object.freeze({
   people_aiark: "people",
-  people_linkedin: "people",
   companies_aiark: "companies",
-  companies_linkedin: "companies",
   decision_makers: "decision_makers",
+});
+/**
+ * The Clay steps and the kind of Clay pull each starts (clay_runs.kind). They
+ * spend Clay search results, never AI Ark credits: no share of the budget, no
+ * AI Ark balance check.
+ */
+export const CLAY_STEPS = Object.freeze({
+  people_linkedin: "people",
+  companies_linkedin: "companies",
 });
 
 /** The vendors whose dollars per paid unit the run page multiplies (null: not set). */

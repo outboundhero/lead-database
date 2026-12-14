@@ -5,7 +5,9 @@
 // A lead run is a client run (migration 156): one click (Run now), a batch day
 // or a client's first day able to receive leads, for one client. Its steps
 // start the engines that already do the work and count what came out
-// (scripts/lib/client-runs/advance.mjs and tally.mjs).
+// (scripts/lib/client-runs/advance.mjs and tally.mjs). The two LinkedIn steps
+// start Clay's own search (Find People and Find Companies from LinkedIn
+// (Clay), engine clay_runs): they spend Clay search results, no AI Ark credits.
 
 export type ClientRunTrigger = "run_now" | "scheduled" | "onboarding";
 export type ClientRunMode = "preview" | "live";
@@ -27,7 +29,12 @@ export type IssueOwner = "you" | "our_team" | "vendor";
 
 /** What a run counted, frozen when it closes (tally.mjs runTotals). */
 export interface ClientRunTotals {
+  /** AI Ark credits its engines spent. */
   credits?: number;
+  /** Clay search results its Clay steps used: read, and possibly used by answers that were lost. */
+  clay_results?: number;
+  /** New People rows from its Find People from LinkedIn (Clay) pulls. */
+  clay_people?: number;
   people_pulled?: number;
   leads_added?: number;
   companies?: number;
@@ -100,6 +107,14 @@ export interface StepPlan {
   after?: string;
   order?: string;
   companies?: number;
+  /** A Clay step's plan: its Clay queries, the setting's size for a lead run, the room above Clay's reserve (null: not read yet). */
+  queries?: number;
+  run_size?: number;
+  room?: number | null;
+  clay_results?: number;
+  /** Where a Clay step's lists come from: the client's own Clay lists ("clay"), else the standard lists. */
+  lists_from?: string;
+  people_per_company?: number;
 }
 
 export interface ClientRunStepView {
@@ -145,14 +160,16 @@ export interface ClientRunIssueView {
   last_seen_at: string;
 }
 
-/** An engine run a step started: an AI Ark tab pull, a part of a company pull, a people run, or a push batch. */
+/** An engine run a step started: an AI Ark tab pull, a part of a company pull, a people run, a Clay pull, or a push batch. */
 export interface EngineRunView {
   id: string;
   step: ClientRunStepKey;
-  kind: "aiark_runs" | "aiark_company_runs" | "aiark_people_runs" | "push_batches";
+  kind: "aiark_runs" | "aiark_company_runs" | "aiark_people_runs" | "clay_runs" | "push_batches";
   status: string;
-  /** Pulled (a pull), bought (a people run), leads (a push batch). */
+  /** Pulled (a pull), bought (a people run), results read (a Clay pull), leads (a push batch). */
   done: number;
+  /** A Clay pull's new rows in the client's table. */
+  written?: number;
   /** What it was asked for: the size of a pull, the most people of a people run. */
   size: number | null;
   credits: number | null;

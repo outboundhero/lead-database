@@ -6,10 +6,14 @@
 // what is still waiting, and what failed or was held back. It also names each
 // step (STEP_LABELS): the worker writes no step label, so a text it keeps
 // names a step by its key in braces and stepWords puts the label in its place.
-// No imports but types and LINKEDIN_SHOWN (a constant): client components and
+// The two LinkedIn steps are Clay's own search since step 4 of the Clay work
+// (2026-12-14): "Find People from LinkedIn (Clay)" and "Find Companies from
+// LinkedIn (Clay)", the labels the Clay tab and the worker's deliveries use
+// (CLAY_LABELS); they count Clay search results, never AI Ark credits.
+// No imports but types and the Clay labels (constants): client components and
 // the tests read it.
 
-import { LINKEDIN_SHOWN } from "@/lib/linkedin/types";
+import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";
 import type {
   ClientRunMode,
   ClientRunStatus,
@@ -92,18 +96,26 @@ export const RUN_STATUS_HINT: Record<ClientRunStatus, string> = {
 /**
  * What the run pages call each step (client_run_steps.step). The labels live here, on the screens' side: the
  * worker names a step by its key in braces ("{people_linkedin}", stepRef in scripts/lib/client-runs/advance.mjs)
- * in the texts it keeps, so what the screens call the LinkedIn sources (LINKEDIN_SHOWN) is never written (D2).
+ * in the texts it keeps, so a step's name on screen never has to be written by the worker (D2). The two LinkedIn
+ * steps are the Clay tab's two Clay searches, named as the Clay tab names them.
  */
 export const STEP_LABELS: Record<ClientRunStepKey, string> = {
   people_aiark: "AI Ark people search",
-  people_linkedin: `${LINKEDIN_SHOWN} people search`,
+  people_linkedin: CLAY_LABELS.people,
   companies_aiark: "AI Ark company search",
-  companies_linkedin: `${LINKEDIN_SHOWN} company search`,
+  companies_linkedin: CLAY_LABELS.companies,
   companies_maps: "Google Maps places",
   decision_makers: "Decision makers at the run's companies",
   general_emails: "General emails",
   push: "Into the client's campaigns",
 };
+
+/** The steps that spend AI Ark credits, each from its share of the run's budget (advance.mjs PAID_STEPS). */
+export const PAID_STEP_KEYS: readonly ClientRunStepKey[] = ["people_aiark", "companies_aiark", "decision_makers"];
+/** The Clay steps: they spend Clay search results, never AI Ark credits (settings.mjs CLAY_STEPS). */
+export const CLAY_STEP_KEYS: readonly ClientRunStepKey[] = ["people_linkedin", "companies_linkedin"];
+/** Is this step one of the Clay steps? */
+export const isClayStepKey = (step: string) => (CLAY_STEP_KEYS as readonly string[]).includes(step);
 
 /** A step's label; anything that is not a step as it is. */
 export function stepLabel(step: string): string {
@@ -247,6 +259,12 @@ export function stepLines(step: ClientRunStepKey, counts: Record<string, unknown
   const add = (group: keyof StepLines, count: number, text: string) => {
     if (count > 0) out[group].push(text);
   };
+  // A Clay step's counts (tally.mjs marks them clay: true): Clay's results, never AI Ark credits. (A run made before the
+  // Clay steps counted its LinkedIn steps as AI Ark engines: those counts are read as before, below.)
+  if (c.clay === true && isClayStepKey(step)) {
+    clayLines(step === "people_linkedin" ? "people" : "companies", n, c, add);
+    return out;
+  }
   switch (step) {
     case "people_aiark": {
       const pulls = n("pulls");
@@ -272,12 +290,7 @@ export function stepLines(step: ClientRunStepKey, counts: Record<string, unknown
       add("found", n("passing"), `${plural(n("passing"), "company", "companies")} pass the client's rules.`);
       add("alreadyHad", n("copied_free"), `${plural(n("copied_free"), "company", "companies")} bought by an earlier pull, copied free.`);
       add("alreadyHad", n("bought_before"), `${plural(n("bought_before"), "company", "companies")} we had already were paid for again: AI Ark's lists couldn't leave them out.`);
-      const outcomes = c.outcomes && typeof c.outcomes === "object" ? (c.outcomes as Record<string, unknown>) : {};
-      for (const [o, v] of Object.entries(outcomes).sort((a, b) => num(b[1]) - num(a[1]))) {
-        const k = num(v);
-        if (o === "Not worked yet") add("waiting", k, `${plural(k, "company", "companies")} not worked yet.`);
-        else add(outcomeGroup(o), k, `${o}: ${plural(k, "company", "companies")}.`);
-      }
+      outcomeLines(c, add);
       add("waiting", n("going"), n("going") === 1 ? "A part of the pull is still going." : `${fmt(n("going"))} parts of the pull are still going.`);
       add("waiting", n("in_work"), `${plural(n("in_work"), "company", "companies")} still being worked (area, rules, website, general emails).`);
       add("failed", n("errors"), `${plural(n("errors"), "company", "companies")} stopped with an error (shown on the Clay tab).`);
@@ -319,6 +332,49 @@ export function stepLines(step: ClientRunStepKey, counts: Record<string, unknown
   return out;
 }
 
+type AddLine = (group: keyof StepLines, count: number, text: string) => void;
+
+/** A company search's rows by what their first pass made of them, each outcome in its group. */
+function outcomeLines(c: Record<string, unknown>, add: AddLine) {
+  const outcomes = c.outcomes && typeof c.outcomes === "object" ? (c.outcomes as Record<string, unknown>) : {};
+  for (const [o, v] of Object.entries(outcomes).sort((a, b) => num(b[1]) - num(a[1]))) {
+    const k = num(v);
+    if (o === "Not worked yet") add("waiting", k, `${plural(k, "company", "companies")} not worked yet.`);
+    else add(outcomeGroup(o), k, `${o}: ${plural(k, "company", "companies")}.`);
+  }
+}
+
+/**
+ * A Clay step's counts (tally.mjs): the results Clay's search returned (each counts against the Clay workspace's
+ * period), the new rows, what the client had already, what was left out, and the rows still to be worked.
+ */
+function clayLines(kind: "people" | "companies", n: (k: string) => number, c: Record<string, unknown>, add: AddLine) {
+  const pulls = n("pulls");
+  const [one, many] = kind === "people" ? ["person", "people"] : ["company", "companies"];
+  add("found", n("results"), `${plural(n("results"), "result")} read from Clay's search${pulls > 1 ? ` (${fmt(pulls)} pulls)` : ""}, each counted against the Clay workspace's search results.`);
+  if (kind === "people") {
+    add(
+      "found",
+      n("written"),
+      `${plural(n("written"), "new person", "new people")} into the client's People table${n("companies_made") ? `, with ${plural(n("companies_made"), "company row")} built from their jobs` : ""}.`
+    );
+    add("found", n("good_emails"), `${plural(n("good_emails"), "good email")} found.`);
+  } else {
+    add("found", n("written"), `${plural(n("written"), "new company", "new companies")} into the client's Companies table.`);
+    add("found", n("passing"), `${plural(n("passing"), "company", "companies")} pass the client's rules.`);
+  }
+  add("alreadyHad", n("already_held"), `${plural(n("already_held"), one, many)} already in the client's table (from any source), so not written again.`);
+  add("alreadyHad", n("seen_before"), `${plural(n("seen_before"), one, many)} from an earlier Clay pull of this client, so not written again.`);
+  add("notUsed", n("over_room"), `${plural(n("over_room"), "person", "people")} past the people a company, so not written.`);
+  if (kind === "companies") outcomeLines(c, add);
+  add("waiting", n("going"), "The Clay pull is still going.");
+  add("waiting", n("in_work"), `${plural(n("in_work"), one, many)} still being worked (${kind === "people" ? "email checks and finders" : "area, rules, website, general emails"}).`);
+  add("waiting", n("held"), `${plural(n("held"), "person", "people")} held until the people release queues them (while the client is on people runs).`);
+  add("failed", n("skipped"), `${plural(n("skipped"), "result")} skipped (no Clay id, twice on a page, or no company).`);
+  add("failed", n("lost_results"), `${plural(n("lost_results"), "result")} possibly used by answers that were lost: counted, never written.`);
+  add("failed", n("errors"), `${plural(n("errors"), "company", "companies")} stopped with an error (shown on the Clay tab).`);
+}
+
 const FILTERS_FROM: Record<string, string> = {
   saved: "the people filters saved on the AI Ark tab",
   // The one list order (P3): with nothing saved, a client on the switch uses its own Clay people lists.
@@ -327,9 +383,33 @@ const FILTERS_FROM: Record<string, string> = {
   none: "no people filters",
 };
 
+/** A Clay step's preview plan (advance.mjs engineInputs), as sentences. */
+function clayPlanLines(step: ClientRunStepKey, plan: StepPlan): string[] {
+  const out: string[] = [];
+  const people = step === "people_linkedin";
+  const size = plan.size ?? 0;
+  const cut = typeof plan.run_size === "number" && size < plan.run_size ? ` (the lead runs' ${fmt(plan.run_size)}, cut to the room above Clay's reserve)` : "";
+  out.push(
+    `Up to ${plural(size, "result")} from Clay's search${cut}, ${plural(plan.queries ?? 0, "query", "queries")}: ${
+      people ? "people in the client's places, by role" : "companies with their head office in the client's places"
+    }.`
+  );
+  out.push(
+    typeof plan.room === "number"
+      ? `${plural(plan.room, "Clay search result")} can be used now above the reserve; the pull never takes the workspace under it.`
+      : "Clay's search results left are not read yet: the pull's first page asks for 25 to learn them."
+  );
+  if (plan.lists_from) out.push(plan.lists_from === "clay" ? "Uses the client's own Clay search lists." : "Uses the standard lists: the client has no Clay search lists of its own.");
+  if (people && typeof plan.people_per_company === "number") out.push(`At most ${plural(plan.people_per_company, "person", "people")} a company.`);
+  out.push("Spends Clay search results, no AI Ark credits.");
+  for (const note of plan.notes ?? []) out.push(note);
+  return out;
+}
+
 /** A preview's plan for one step, as sentences. */
 export function planLines(step: ClientRunStepKey, plan: StepPlan | null | undefined): string[] {
   if (!plan) return [];
+  if (isClayStepKey(step) && typeof plan.queries === "number") return clayPlanLines(step, plan);
   const out: string[] = [];
   const sized = typeof plan.size === "number";
   switch (step) {
@@ -380,11 +460,13 @@ export function totalsList(t: ClientRunTotals | null | undefined): Array<{ label
     ["Companies", x.companies],
     ["People pulled", x.people_pulled],
     ["People bought", x.people_bought],
+    ["People from Clay", x.clay_people],
     ["Good emails", x.good_emails],
     ["New leads", x.leads_added],
     ["In campaigns", x.pushed],
     ["Held back", x.held],
     ["Skipped, already had", x.already_had],
+    ["Clay search results used", x.clay_results],
   ];
   return rows.filter(([, v]) => num(v) > 0).map(([label, v]) => ({ label, value: fmt(num(v)) }));
 }

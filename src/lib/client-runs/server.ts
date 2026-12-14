@@ -89,7 +89,7 @@ type StepRow = Record<string, unknown>;
 function totalsOf(v: unknown): ClientRunSummary["totals"] {
   const t = obj(v);
   const out: ClientRunSummary["totals"] = {};
-  for (const k of ["credits", "people_pulled", "leads_added", "companies", "people_bought", "good_emails", "pushed", "held", "already_had"] as const) {
+  for (const k of ["credits", "clay_results", "people_pulled", "leads_added", "companies", "people_bought", "clay_people", "good_emails", "pushed", "held", "already_had"] as const) {
     if (t[k] !== undefined) out[k] = n(t[k]);
   }
   return out;
@@ -244,7 +244,7 @@ function stepView(s: StepRow): ClientRunStepView {
   };
 }
 
-/** The engine runs a run's steps started: its AI Ark tab pulls, every part of its company pulls, its people runs and its push batches. */
+/** The engine runs a run's steps started: its AI Ark tab pulls, every part of its company pulls, its people runs, its Clay pulls and its push batches. */
 async function enginesOf(c: PoolClient, run: RunRow, steps: ClientRunStepView[]): Promise<EngineRunView[]> {
   const out: EngineRunView[] = [];
   const idsOf = (engine: string) => steps.filter((s) => s.engine === engine).flatMap((s) => s.engine_ids.map((id) => ({ id, step: s.step })));
@@ -296,6 +296,25 @@ async function enginesOf(c: PoolClient, run: RunRow, steps: ClientRunStepView[])
       out.push({
         id: r.id, step: at.get(r.id) ?? "decision_makers", kind: "aiark_people_runs", status: r.status, done: n(r.bought), size: nOrNull(r.max_people),
         credits: nOrNull(r.credits), part: null, table_id: r.table_id ?? null, stop_reason: r.stop_reason ?? null, last_error: r.last_error ?? null,
+        created_at: iso(r.created_at) ?? "", finished_at: iso(r.finished_at),
+      });
+    }
+  }
+  // Its Clay pulls (Find People and Find Companies from LinkedIn (Clay)): each keeps the run in its filters, as a
+  // company pull's parts do. Clay results read, not AI Ark credits.
+  if (steps.some((s) => s.engine === "clay_runs")) {
+    const { rows } = await c.query(
+      `SELECT id::text AS id, status, size_requested, fetched, written, table_id::text AS table_id, stop_reason, last_error, created_at, finished_at,
+              filters->'client_run'->>'step' AS step
+         FROM clay_runs
+        WHERE client_tag = $1 AND filters->'client_run'->>'id' = $2
+        ORDER BY created_at`,
+      [run.client_tag, String(run.id)]
+    );
+    for (const r of rows) {
+      out.push({
+        id: r.id, step: r.step as ClientRunStepKey, kind: "clay_runs", status: r.status, done: n(r.fetched), written: n(r.written), size: nOrNull(r.size_requested),
+        credits: null, part: null, table_id: r.table_id ?? null, stop_reason: r.stop_reason ?? null, last_error: r.last_error ?? null,
         created_at: iso(r.created_at) ?? "", finished_at: iso(r.finished_at),
       });
     }

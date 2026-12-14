@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
 import { Card, fmt } from "@/components/companies/pull-panel";
+import { LinkedinSettingsCard } from "@/components/aiark/linkedin-settings-card";
 import type { ClayKind, ClayMode, ClayQuotaView, ClayRunView, ClayRunsPoll, ClaySearchSetup } from "@/lib/clay/types";
 
 // The Clay searches panel of a client on the Clay tab (migration 158): "Find
@@ -20,7 +21,10 @@ import type { ClayKind, ClayMode, ClayQuotaView, ClayRunView, ClayRunsPoll, Clay
 // finders. Clay counts results, not dollars, and can't count matches before a
 // pull, so the panel shows the size to pull, the workspace's search results
 // left, what Clay will be asked, the newest pulls with their progress, and
-// Cancel.
+// Cancel. Below them, the client's own places and excluded keywords for this
+// search, edited and saved here (the places and keywords card, as
+// variant="clay": it was the AI Ark tab's LinkedIn (AI Ark data) card until
+// that left the screens on 2026-12-14); a save reads the plan again.
 // Read when it opens and polled only while it is open: every 5 s while a pull
 // is going, else every 20 s; a hung request is given up after 30 s.
 
@@ -227,6 +231,8 @@ function Body({ kind, tag, onChanged }: { kind: ClayKind; tag: string; onChanged
       />
       <RunsCard tag={tag} runs={runs} onCancel={cancel} />
       <PlanCard setup={setup} />
+      {/* What the search's places and excluded keywords come from (client_linkedin_settings, through the one resolver). */}
+      <LinkedinSettingsCard tag={tag} kind={kind} variant="clay" onSaved={() => load()} />
     </div>
   );
 }

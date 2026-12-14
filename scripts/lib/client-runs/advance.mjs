@@ -13,28 +13,38 @@
 //           an export job); then push: its new leads into the client's
 //           campaigns, asked of the web app (POST /api/client-runs/auto/push)
 //           once each add has finished and its leads are placed.
-//   lane 2  companies_aiark, then companies_linkedin: company pulls in parts
-//           (startCompanyPull, the shared start the Companies tab uses).
-//   lane 3  people_linkedin: the LinkedIn people search by area (on AI Ark); then
-//           decision_makers: a people run over the run's own companies, once
-//           lane 2 is done and every company it brought has had its first
-//           pass, one person a company in the client's order (facility or
-//           office manager, then operations, then CEO or owner), stopping at
-//           the first good email (people-runs.mjs).
+//   lane 2  companies_aiark: a company pull in parts (startCompanyPull, the
+//           shared start the AI Ark tab uses); then decision_makers: a people
+//           run over the run's own AI Ark companies, once that pull is done
+//           and every AI Ark company it brought has had its first pass, one
+//           person a company in the client's order (facility or office
+//           manager, then operations, then CEO or owner), stopping at the
+//           first good email (people-runs.mjs). Decision makers need AI Ark
+//           company ids, so they never wait for a Clay pull they can't use.
+//   lane 3  people_linkedin, then companies_linkedin: Clay's own search, "Find
+//           People from LinkedIn (Clay)" and "Find Companies from LinkedIn
+//           (Clay)" (startClayPull, the shared start the Clay tab uses; the
+//           worker's Clay loop works them, engine clay_runs). They share
+//           Clay's allowance, its pause and the one Clay loop, and spend no AI
+//           Ark credits: no AI Ark step waits on them and they wait on none.
 //   lane 4  companies_maps: until the scraper app takes requests it only
 //           counts the deliveries that arrive during the run and asks a
 //           person to start the scrape (a needs-attention line).
 // general_emails is watched (each company row finds its own inboxes).
 //
-// Before a paid step starts, in this order: the client's own switch for that
-// engine (off: skipped, its credits pass on), the run's money (AI Ark's price
-// per credit still set), the receive rule (fn_client_receive_block), the
+// Before an engine step starts, in this order: the client's own switch for
+// that engine (off: skipped, its credits pass on), the run's money (AI Ark's
+// price per credit still set), the receive rule (fn_client_receive_block), the
 // client's campaigns with room under the cap (asked of the web app, POST
 // /api/client-runs/auto/campaigns: full or missing campaigns buy nothing and
-// add a needs-attention line), and AI Ark's balance against the new-lead
-// batches' floor (10,000 as seeded), read free. A check that fails makes the
-// step wait, with the reason in plain words, and is tried again by itself
-// (time_limits and second_chance.recheck_minutes of the client_runs setting).
+// add a needs-attention line), then for an AI Ark step AI Ark's balance against
+// the new-lead batches' floor (10,000 as seeded), read free, and for a Clay
+// step Clay itself (clay_paused: the workspace paused after a 402; clay_quota:
+// no room above the Clay reserve, 15% of the period's results). A check that
+// fails makes the step wait, with the reason in plain words, and is tried
+// again by itself (time_limits and second_chance.recheck_minutes of the
+// client_runs setting). A worker that can't run Clay searches, or holds no
+// CLAY_API_KEY, makes a Clay step need our team (startClayPull's refusal).
 //
 // The money is A4's (scripts/lib/new-leads/settings.mjs, through
 // settings.mjs): the run's credits at Run now, split over the paid steps
@@ -44,7 +54,13 @@
 // step's size is what keeps its engine's own brake inside its credits, and
 // that brake is held against the run, and against the whole batch day's
 // credits (every live run of the same cycle_date) under one lock, before the
-// engine starts. No new cap: only A4's fields.
+// engine starts. No new cap: only A4's fields. The Clay steps hold no credits:
+// a Clay step's size is the Clay setting's run_sizes for its kind, cut to the
+// room above Clay's reserve when the allowance is known (the pull itself never
+// takes the workspace under the reserve); PAID_STEPS stays the money's list,
+// and ENGINE_STEPS (the paid steps and the Clay steps) is the list of steps
+// that start an engine, which decides a step's start, the preview's plan and
+// the run's end.
 //
 // An engine start is written in the same transaction as its step: the step
 // row is locked, re-read and must still be waiting to start; the engine's own
@@ -77,16 +93,16 @@ import { aiArkClayLists, clientInfo, competitorsOf, peopleFor, planFor, savedPeo
 import { companyPullFilters, companyPullPlan, enrichWorkerNow, startCompanyPull } from "../aiark/start-company-pull.mjs";
 import { COMPANY_SERIES_MAX, companyPartSize } from "../aiark/company-runs.mjs";
 import { companySpendCeiling } from "../aiark/company-filters.mjs";
-import { linkedinCompanyRequests, linkedinPeopleRequests } from "../aiark/linkedin-requests.mjs";
-import { linkedinSwitchRefusal } from "../aiark/linkedin-refusals.mjs";
-import { linkedinSettingsFor } from "../aiark/linkedin-settings.mjs";
-import { activePeopleRun, createPeopleRun, eligibleCompanies, PeopleRunRefused, peopleForBudget, peopleSpendCeiling } from "../aiark/people-runs.mjs";
+import { activePeopleRun, createPeopleRun, eligibleCompanies, PeopleRunRefused, peopleSpendCeiling } from "../aiark/people-runs.mjs";
 import { addState } from "../aiark/add.mjs";
+import { clayPlan, clayWorkerNow, clayWorkerView, startClayPull, workspaceFor } from "../clay/start.mjs";
+import { claySwitchRefusal } from "../clay/refusals.mjs";
+import { pauseText, readClayQuota, roomOf, startRoom } from "../clay/quota.mjs";
 import { geoFor } from "../enrich/client-checks.mjs";
 import { COMPANY_TEMPLATE_V2 } from "../enrich/company-template-v2.mjs";
 import { normTag, settingsFrom } from "../enrich/settings.mjs";
 import {
-  BUDGET_GROUPS, CLIENT_RUN_STEPS, CLIENT_RUN_TRIGGERS, clientRunBudget, onBatchList, readClientRunSettings, splitCredits, STEP_BUDGET_GROUP,
+  BUDGET_GROUPS, CLAY_STEPS, CLIENT_RUN_STEPS, CLIENT_RUN_TRIGGERS, clientRunBudget, onBatchList, readClientRunSettings, splitCredits, STEP_BUDGET_GROUP,
   SWITCHED_STEPS, triggerRefusal,
 } from "./settings.mjs";
 import { companyPartsOf, TALLY_EVERY_MS, tallyRun } from "./tally.mjs";
@@ -95,17 +111,30 @@ import { companyPartsOf, TALLY_EVERY_MS, tallyRun } from "./tally.mjs";
 export const CLIENT_RUNS_CAPABILITY = "client_runs";
 /** A run still going. */
 export const OPEN_STATUSES = Object.freeze(["queued", "running", "waiting", "finishing"]);
-/** The paid steps, in the client's order: each draws on one share of the budget. */
+/** The paid steps (AI Ark credits), in the client's order: each draws on one share of the budget. Money only. */
 export const PAID_STEPS = Object.freeze(Object.keys(STEP_BUDGET_GROUP));
-/** Each step's lane (general emails are only watched). */
+/** The engine the Clay steps start (client_run_steps.engine, 158): a Clay pull, worked by the worker's Clay loop. */
+export const CLAY_ENGINE = "clay_runs";
+/** Is this one of the Clay steps (Find People and Find Companies from LinkedIn (Clay))? */
+export const isClayStep = (step) => Object.hasOwn(CLAY_STEPS, step);
+/**
+ * The steps that start an engine, in the client's order: the paid steps and the Clay steps. A step outside it never
+ * starts an engine; the preview plans these; the run is finishing once each has ended (check issue 5).
+ */
+export const ENGINE_STEPS = Object.freeze(CLIENT_RUN_STEPS.filter((s) => Object.hasOwn(STEP_BUDGET_GROUP, s) || isClayStep(s)));
+/**
+ * Each step's lane (general emails are only watched). Lane 2: decision makers after the AI Ark company pull, whose
+ * companies alone have the AI Ark ids they need; lane 3: the two Clay pulls (158 keeps the lane check at 1 to 4).
+ */
 export const STEP_LANES = Object.freeze({
-  people_aiark: 1, push: 1, companies_aiark: 2, companies_linkedin: 2, people_linkedin: 3, decision_makers: 3, companies_maps: 4, general_emails: null,
+  people_aiark: 1, push: 1, companies_aiark: 2, decision_makers: 2, people_linkedin: 3, companies_linkedin: 3, companies_maps: 4, general_emails: null,
 });
 /**
  * A step named in a text the run keeps (its note, a step's reason or a log line): the step's key in braces,
  * "{people_linkedin}". The worker writes no step label: the run pages put each step's label in its place
- * (STEP_LABELS and stepWords in src/lib/client-runs/words.ts), so what the screens call the LinkedIn
- * sources is never written, as for every other stored label and worker message (D2).
+ * (STEP_LABELS and stepWords in src/lib/client-runs/words.ts), so a step's name on screen can change without
+ * touching what the worker wrote (D2): the two LinkedIn steps read "Find People from LinkedIn (Clay)" and "Find
+ * Companies from LinkedIn (Clay)" since step 4 of the Clay work.
  */
 export const stepRef = (step) => `{${step}}`;
 /** A step that has ended, for its lane: the next step of the lane may start. */
@@ -479,7 +508,7 @@ export async function createClientRun(db, { tag, mode, trigger = "run_now", requ
 /**
  * What a look reads once for every run it moves: the client_runs and
  * new-lead batches settings, the pipeline switches, and how the engines, AI
- * Ark and the web app are reached.
+ * Ark, Clay's state on the worker and the web app are reached.
  */
 export async function lookContext(pool, opts) {
   const { runs, batches } = await readClientRunSettings(pool);
@@ -493,6 +522,9 @@ export async function lookContext(pool, opts) {
     capabilities: Array.isArray(opts.capabilities) ? opts.capabilities : [],
     web: opts.web === undefined ? webAsks(clientRunsWebConfig(opts.env ?? process.env)) : opts.web,
     aiark: opts.clientFor ? () => opts.clientFor(engineMode) : () => aiArkFor(engineMode, { env: opts.env ?? process.env, db: pool }),
+    // The worker's Clay part, as its heartbeat carries it (info.clay: CLAY_API_KEY held or not, never the key; demo; the
+    // key's workspace): the worker passes its own, else the latest heartbeat is read.
+    clayInfo: opts.clayInfo ?? (async () => (await clayWorkerNow(pool))?.clay ?? null),
     geo: opts.geo ?? (async () => (await geoFor(pool)).geo),
     recheckS: Math.max(60, Number(opts.recheckS ?? 0) || 0) || null,
     log: opts.log ?? (() => {}),
@@ -509,10 +541,12 @@ export async function lookContext(pool, opts) {
  * @param {Pool} pool
  * @param {{ owner: string, env?: Record<string, string | undefined>, log?: (m: string) => void, shouldStop?: () => boolean,
  *           capabilities?: string[], engineMode?: "live" | "demo", clientFor?: (mode: string) => Promise<{ client: any, why?: string }>,
+ *           clayInfo?: () => Promise<{ key?: boolean, demo?: boolean, workspace?: { id?: string, name?: string | null } | null } | null>,
  *           web?: { campaigns: (tag: string) => Promise<any>, push: (runId: string) => Promise<any> } | null, geo?: () => Promise<any>,
  *           maxRuns?: number, recheckS?: number }} opts
- *   engineMode: the engines' mode (live; demo in the tests); clientFor: how AI Ark is reached (tests); web: the web app's asks
- *   (left out: from AIARK_AUTO_ADD_URL and AIARK_AUTO_ADD_KEY); recheckS: tests only, the wait before a check is made again
+ *   engineMode: the engines' mode (live; demo in the tests); clientFor: how AI Ark is reached (tests); clayInfo: the worker's
+ *   Clay part of its heartbeat (left out: the latest heartbeat's); web: the web app's asks (left out: from
+ *   AIARK_AUTO_ADD_URL and AIARK_AUTO_ADD_KEY); recheckS: tests only, the wait before a check is made again
  * @returns {Promise<{ leased: boolean | null, due: number, moved: number, failed: number }>}
  */
 export async function advanceClientRuns(pool, opts) {
@@ -595,10 +629,27 @@ export async function advanceClientRun(pool, runId, ctx) {
 // ── The run's checks before a paid step (each read once a look) ─────────────
 
 /**
- * The run-level checks, each made at most once a look and only when a paid
+ * Clay as a lead run's Clay step sees it: the workspace the pull would use (the worker's key's, once the worker read
+ * it, or the demo one), its allowance and pause as last kept (clay_quota), and the room above the reserve (null while
+ * the allowance is not known: the pull's first page asks for 25 to learn it). Reads only.
+ *
+ * @param {Db} db
+ * @param {Awaited<ReturnType<typeof lookContext>>} ctx
+ */
+async function clayStateFor(db, ctx) {
+  const view = clayWorkerView({ online: true, capabilities: ctx.capabilities, clay: await ctx.clayInfo() });
+  const workspaceId = workspaceFor(ctx.engineMode, view);
+  const q = workspaceId ? await readClayQuota(db, { workspaceId, demo: ctx.engineMode === "demo" }) : null;
+  const quota = q?.quota ?? null;
+  return { workspaceId, quota, pause: q?.pause ?? null, room: roomOf(quota, ctx.pipeline.clay_search.reserve_pct) };
+}
+
+/**
+ * The run-level checks, each made at most once a look and only when an engine
  * step is about to start: the price per credit, the receive rule, the
- * campaigns, AI Ark's balance. Each answers null (passes) or why not:
- * { code, reason, owner, fix }.
+ * campaigns, AI Ark's balance (AI Ark steps), Clay's pause and its reserve
+ * (Clay steps). Each answers null (passes) or why not: { code, reason, owner,
+ * fix }.
  */
 function runChecks(pool, run, ctx) {
   const memo = new Map();
@@ -657,17 +708,58 @@ function runChecks(pool, run, ctx) {
         }
         return null;
       }),
+    // Clay's own state, for a Clay step (Find People or Find Companies from LinkedIn (Clay)): paused after a 402, or no
+    // room above the reserve. A worker that can't run Clay searches or holds no key is the start's refusal instead
+    // (startClayPull: worker_clay, clay_key, needing our team).
+    clay: () =>
+      once("clay", async () => {
+        const s = await clayStateFor(pool, ctx);
+        if (s.pause?.paused) {
+          return s.pause.needsPerson
+            ? {
+                code: "clay_paused",
+                reason: `${pauseText(s.pause)} Nothing is pulled from Clay until the pause is cleared.`,
+                owner: "you",
+                fix: "Read Clay's words and sort what it names, then an admin clears the pause in the Clay tab's search panel; the run carries on by itself.",
+                link: "/leads/clay",
+              }
+            : {
+                code: "clay_paused",
+                reason: `${pauseText(s.pause)} Nothing is pulled from Clay until then.`,
+                owner: "vendor",
+                fix: "Nothing to do: the pause ends at Clay's reset, and the run carries on by itself.",
+              };
+        }
+        if (s.room === 0) {
+          const pct = ctx.pipeline.clay_search.reserve_pct;
+          return {
+            code: "clay_quota",
+            reason: `${startRoom({ size: 1, quota: s.quota, pct }).reason} Nothing is pulled from Clay until there is room.`,
+            owner: "you",
+            fix: `It starts by itself once Clay's period resets, or once the reserve (Clay searches, on the settings sheet: ${pct}% kept back) leaves room.`,
+          };
+        }
+        return null;
+      }),
   };
 }
 
-/** The run-level checks in order; the first that fails, or null. Its needs-attention line is raised, the ones that pass cleared. */
-async function gateFor(pool, run, checks) {
-  const order = [
-    ["price", ["no_price"]],
-    ["receive", ["cannot_receive"]],
-    ["campaigns", ["campaigns_full", "no_campaign", "campaign_check"]],
-    ["balance", ["aiark_unready", "balance_unread", "balance_low"]],
-  ];
+/** The run-level checks an AI Ark step makes before it starts, in order, with the needs-attention codes each may raise. */
+const AIARK_GATE = Object.freeze([
+  ["price", ["no_price"]],
+  ["receive", ["cannot_receive"]],
+  ["campaigns", ["campaigns_full", "no_campaign", "campaign_check"]],
+  ["balance", ["aiark_unready", "balance_unread", "balance_low"]],
+]);
+/** A Clay step's: the run's own checks, then Clay instead of AI Ark's balance (it spends Clay results, no AI Ark credits). */
+const CLAY_GATE = Object.freeze([...AIARK_GATE.slice(0, 3), ["clay", ["clay_paused", "clay_quota"]]]);
+/** Every run-level check, in the order a preview records them. */
+const CHECK_NAMES = Object.freeze(["price", "receive", "campaigns", "balance", "clay"]);
+/** The checks a step makes before it starts: a Clay step's, else an AI Ark step's. */
+const gateOf = (step) => (isClayStep(step) ? CLAY_GATE : AIARK_GATE);
+
+/** The run-level checks of a step's gate in order; the first that fails, or null. Its needs-attention line is raised, the ones that pass cleared. */
+async function gateFor(pool, run, checks, order = AIARK_GATE) {
   for (const [name, codes] of order) {
     const why = await checks[name]();
     if (why) {
@@ -693,7 +785,9 @@ function switchedOff(s, step, tag) {
       return null;
     case "companies_linkedin":
     case "people_linkedin": {
-      const r = linkedinSwitchRefusal(s, t, step === "companies_linkedin" ? "companies" : "people", "started");
+      // The Clay searches' switches, word for word as the Clay tab's Start answers them (refusals.mjs): company pulls (and
+      // people runs for people), then the Clay searches and the client on their list.
+      const r = claySwitchRefusal(s, t, CLAY_STEPS[step], "started");
       return r ? `Skipped: ${r.error}` : null;
     }
     case "decision_makers":
@@ -760,7 +854,7 @@ async function passOn(c, run, step, unused) {
 async function startStep(pool, run, step, steps, ctx, checks) {
   if (step.step === "push") return startPush(pool, run, step, steps, ctx);
   if (step.step === "companies_maps") return startMaps(pool, run, step, ctx);
-  if (!PAID_STEPS.includes(step.step)) return null;
+  if (!ENGINE_STEPS.includes(step.step)) return null;
   const off = switchedOff(ctx.pipeline, step.step, run.client_tag);
   if (off) return endUnstarted(pool, run, step, { status: "skipped", code: "switched_off", reason: off });
   if (step.step === "decision_makers") {
@@ -768,35 +862,42 @@ async function startStep(pool, run, step, steps, ctx, checks) {
     if (gate?.status === "waiting") return stepWaiting(pool, run, step, gate);
     if (gate) return endUnstarted(pool, run, step, gate);
   }
-  const budget = Math.floor(Number(step.budget_credits ?? 0));
-  if (budget <= 0) {
+  // A Clay step holds no AI Ark credits: no share of the budget to check, and its size comes from the Clay setting.
+  const clay = isClayStep(step.step);
+  const budget = clay ? 0 : Math.floor(Number(step.budget_credits ?? 0));
+  if (!clay && budget <= 0) {
     return endUnstarted(pool, run, step, { status: "skipped", code: "no_budget", reason: "Skipped: its share of the run's budget is 0 credits." });
   }
-  const gate = await gateFor(pool, run, checks);
+  const gate = await gateFor(pool, run, checks, gateOf(step.step));
   if (gate) return stepWaiting(pool, run, step, { code: gate.code, reason: gate.reason, retryS: ctx.recheckS ?? ctx.runs.second_chance.recheck_minutes * 60 });
   return startEngine(pool, run, step, ctx, budget);
 }
 
-/** Why decision makers can't start yet (waiting), or never will for this run (skipped, needs a person); null to start. */
+/**
+ * Why decision makers can't start yet (waiting), or never will for this run (skipped, needs a person); null to start.
+ * They look for people at the run's AI Ark companies only (an AI Ark people run needs AI Ark company ids), so they wait
+ * for the AI Ark company pull and its rows' first pass, never for a Clay pull (check issue 5).
+ */
 async function decisionMakersGate(pool, run, steps, ctx) {
-  const lane2 = ["companies_aiark", "companies_linkedin"].map((k) => stepOf(steps, k));
-  if (lane2.some((s) => s && !ENDED.has(s.status))) {
-    return { status: "waiting", code: "after_companies", reason: "It starts once the run's company searches have finished.", retryS: 60 };
+  const pull = stepOf(steps, "companies_aiark");
+  if (pull && !ENDED.has(pull.status)) {
+    return { status: "waiting", code: "after_companies", reason: "It starts once the run's AI Ark company search has finished.", retryS: 60 };
   }
+  // The run's AI Ark company rows (keyed aiark:<id>, bought or copied free): Clay's rows have no AI Ark id.
   const { rows: [r] } = await pool.query(
     `SELECT count(*)::int AS total, count(*) FILTER (WHERE r.run_status IN ('queued', 'running'))::int AS working
        FROM enrich_rows r JOIN enrich_tables t ON t.id = r.table_id
-      WHERE r.client_run_id = $1 AND t.template = $2`,
+      WHERE r.client_run_id = $1 AND t.template = $2 AND r.row_key LIKE 'aiark:%'`,
     [run.id, COMPANY_TEMPLATE_V2]
   );
   if (!r.total) {
-    return { status: "skipped", code: "no_companies", reason: "Skipped: no companies came from this run's company searches, so there was nobody to look for." };
+    return { status: "skipped", code: "no_companies", reason: "Skipped: no companies came from this run's AI Ark company search, so there was nobody to look for." };
   }
   if (r.working) {
     return {
       status: "waiting",
       code: "first_pass",
-      reason: `It starts once the run's companies have had their first pass (their place, the client's rules, who is held already): ${fmt(r.working)} of ${fmt(r.total)} still in work.`,
+      reason: `It starts once the run's AI Ark companies have had their first pass (their place, the client's rules, who is held already): ${fmt(r.working)} of ${fmt(r.total)} still in work.`,
       retryS: SHORT_WAIT_S,
     };
   }
@@ -854,6 +955,19 @@ const REFUSALS = Object.freeze({
   no_companies: { status: "skipped" },
   budget: { status: "skipped" },
   no_budget: { status: "skipped" },
+  // The Clay pulls (startClayPull, refusals.mjs): the switches skip; a worker that can't run them, or has no key, needs our
+  // team (phase 1's rule); Clay paused or no room above its reserve waits (they clear by themselves or by an admin).
+  clay_off: { status: "skipped" },
+  clay_not_listed: { status: "skipped" },
+  worker_clay: { status: "needs_person", owner: "our_team", fix: "Deploy the latest enrichment worker." },
+  clay_key: {
+    status: "needs_person",
+    owner: "our_team",
+    fix: "Set CLAY_API_KEY on the enrich-worker in the Railway dashboard (never with a command-line flag); the next run starts it.",
+  },
+  demo_off: { status: "needs_person", owner: "our_team", fix: "Demo Clay pulls need CLAY_DEMO=1 on the worker." },
+  clay_paused: { status: "waiting" },
+  clay_quota: { status: "waiting" },
 });
 
 /**
@@ -871,22 +985,25 @@ async function startEngine(pool, run, step, ctx, budget) {
       const { rows: [r] } = await c.query(`SELECT * FROM client_runs WHERE id = $1 FOR UPDATE`, [run.id]);
       // A second look, or a retry after a crash, never starts the same step twice.
       if (!s || !["pending", "waiting"].includes(s.status) || !r || !OPEN_STATUSES.includes(r.status)) return { gone: true };
-      // The batch day's credits: every live run of this batch, each step's worst case held, under one lock.
-      await c.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [BUDGET_LOCK]);
-      const money = clientRunBudget(ctx.batches, ctx.runs);
-      if (!money.ok) return { refusal: { code: "no_price", reason: money.reason } };
-      const { rows: [b] } = await c.query(
-        `SELECT coalesce(sum(used_credits + held_credits), 0)::float8 AS n FROM client_runs
-          WHERE mode = 'live' AND cycle_date = (SELECT cycle_date FROM client_runs WHERE id = $1)`,
-        [run.id]
-      );
-      if (Number(b.n) + budget > money.batchCredits) {
-        return {
-          refusal: {
-            code: "batch_budget",
-            reason: `The batch's credits are used up or held (${fmt(b.n)} of ${fmt(money.batchCredits)}, the new-lead batches' most a batch), and this step may spend up to ${fmt(budget)}. It waits for room.`,
-          },
-        };
+      // The batch day's credits: every live run of this batch, each step's worst case held, under one lock. A Clay step
+      // holds no AI Ark credits, so it takes nothing of the batch's (its gate checked the price already).
+      if (!isClayStep(s.step)) {
+        await c.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [BUDGET_LOCK]);
+        const money = clientRunBudget(ctx.batches, ctx.runs);
+        if (!money.ok) return { refusal: { code: "no_price", reason: money.reason } };
+        const { rows: [b] } = await c.query(
+          `SELECT coalesce(sum(used_credits + held_credits), 0)::float8 AS n FROM client_runs
+            WHERE mode = 'live' AND cycle_date = (SELECT cycle_date FROM client_runs WHERE id = $1)`,
+          [run.id]
+        );
+        if (Number(b.n) + budget > money.batchCredits) {
+          return {
+            refusal: {
+              code: "batch_budget",
+              reason: `The batch's credits are used up or held (${fmt(b.n)} of ${fmt(money.batchCredits)}, the new-lead batches' most a batch), and this step may spend up to ${fmt(budget)}. It waits for room.`,
+            },
+          };
+        }
       }
       await c.query("SAVEPOINT client_run_engine");
       let started;
@@ -976,11 +1093,9 @@ async function engineStart(c, run, step, ctx, budget, link) {
         text: `Started an AI Ark pull of ${plural(res.run.size_requested, "person", "people")}, one at a time with the database checked before each buy (pull ${String(res.run.id).slice(0, 8)}; at most ${fmt(hold)} credits).`,
       };
     }
-    case "companies_aiark":
-    case "companies_linkedin": {
-      const source = step.step === "companies_linkedin" ? "linkedin" : "ai_ark";
+    case "companies_aiark": {
       const res = await startCompanyPull(c, {
-        tag, mode: ctx.engineMode, size: p.size, source, versions: null, createdBy, clientRun: link, geo: ctx.geo,
+        tag, mode: ctx.engineMode, size: p.size, source: "ai_ark", versions: null, createdBy, clientRun: link, geo: ctx.geo,
         worker: async () => ({ online: true, capabilities: ctx.capabilities }),
       });
       if (!("run" in res)) return { refusal: { code: res.code, reason: res.error } };
@@ -992,18 +1107,30 @@ async function engineStart(c, run, step, ctx, budget, link) {
       };
     }
     case "people_linkedin":
+    case "companies_linkedin": {
+      // Clay's own search, started as the Clay tab starts it (every check of a manager's Start, no version: the worker reads
+      // the current lists), kept on the run (filters.client_run), so every row it writes carries the run's id.
+      const kind = CLAY_STEPS[step.step];
+      const res = await startClayPull(c, {
+        tag, kind, mode: ctx.engineMode, size: p.size, version: null, createdBy, clientRun: link, geo: await ctx.geo(),
+        worker: async () => ({ online: true, capabilities: ctx.capabilities, clay: await ctx.clayInfo() }),
+      });
+      if (!("run" in res)) return { refusal: { code: res.code, reason: res.error } };
+      const queries = Array.isArray(res.run.queries) ? res.run.queries.length : 0;
+      return {
+        engine: CLAY_ENGINE, id: res.run.id, size: Number(res.run.size_requested), hold: 0, plan: p.plan,
+        text: `Started the ${stepRef(step.step)}: a Clay pull of up to ${plural(Number(res.run.size_requested), "result")} from ${plural(queries, "query", "queries")} (pull ${String(res.run.id).slice(0, 8)}). It uses Clay's search results, no AI Ark credits.`,
+      };
+    }
     case "decision_makers": {
-      const dm = step.step === "decision_makers";
       const res = await createPeopleRun(c, {
-        tag, mode: ctx.engineMode, source: dm ? "ai_ark" : "linkedin", createdBy, settings: ctx.pipeline, clientRun: link, budgetCredits: budget, buyWithoutClick: true,
-        ...(dm ? { onlyRunCompanies: true, onePerCompany: true } : {}),
+        tag, mode: ctx.engineMode, source: "ai_ark", createdBy, settings: ctx.pipeline, clientRun: link, budgetCredits: budget, buyWithoutClick: true,
+        onlyRunCompanies: true, onePerCompany: true,
       });
       const hold = peopleSpendCeiling(res);
       return {
         engine: "aiark_people_runs", id: res.id, size: Number(res.max_people), hold, plan: { ...p.plan, companies: Number(res.companies), searches: Number(res.batches) },
-        text: dm
-          ? `Started looking for decision makers at ${plural(Number(res.companies), "company", "companies")} of this run, one person a company (facility or office manager, then operations, then CEO or owner), at most ${plural(Number(res.max_people), "person", "people")} (people run ${String(res.id).slice(0, 8)}; at most ${fmt(hold)} credits).`
-          : `Started the ${stepRef(step.step)}: ${plural(Number(res.batches), "search", "searches")}, at most ${plural(Number(res.max_people), "person", "people")} (people run ${String(res.id).slice(0, 8)}; at most ${fmt(hold)} credits).`,
+        text: `Started looking for decision makers at ${plural(Number(res.companies), "company", "companies")} of this run, one person a company (facility or office manager, then operations, then CEO or owner), at most ${plural(Number(res.max_people), "person", "people")} (people run ${String(res.id).slice(0, 8)}; at most ${fmt(hold)} credits).`,
       };
     }
     default:
@@ -1036,49 +1163,50 @@ async function engineInputs(c, run, step, ctx, budget) {
       if (known && size < 1) return { refusal: { code: "no_budget", reason: `Its share of the budget (${fmt(budget)} credits) is too small for an AI Ark pull of ${plural(searches, "search", "searches")}.` } };
       return { size, plan: { searches, size, most_credits: size == null ? null : brakeFor(size, searches), filters_from: people.from, notes: p.notes } };
     }
-    case "companies_aiark":
-    case "companies_linkedin": {
+    case "companies_aiark": {
       const partSize = companyPartSize(ctx.pipeline.company_pipeline.max_pull_size);
-      let requests;
-      let blocked;
-      let notes;
-      if (step.step === "companies_linkedin") {
-        const built = linkedinCompanyRequests({ effective: await linkedinSettingsFor(c, { tag, kind: "companies" }), geo });
-        requests = built.requests;
-        blocked = [...built.blockers, ...built.pullBlockers];
-        notes = built.notes;
-      } else {
-        // The one list order (P3), read as startCompanyPull reads it: a save, else its company Clay lists while it is on
-        // the switch, else the standard lists.
-        const filters = companyPullFilters(await savedPeople(c, tag), type, { clay: await aiArkClayLists(c, tag, "companies") });
-        const p = companyPullPlan(await targetingOf(c, tag), filters.value, geo, type, await competitorsOf(c, type));
-        requests = p.requests;
-        blocked = [...p.blockers, ...p.pullBlockers];
-        notes = p.notes;
-      }
+      // The one list order (P3), read as startCompanyPull reads it: a save, else its company Clay lists while it is on
+      // the switch, else the standard lists.
+      const filters = companyPullFilters(await savedPeople(c, tag), type, { clay: await aiArkClayLists(c, tag, "companies") });
+      const p = companyPullPlan(await targetingOf(c, tag), filters.value, geo, type, await competitorsOf(c, type));
+      const blocked = [...p.blockers, ...p.pullBlockers];
       if (blocked.length) return { refusal: { code: "blocked", reason: blocked.join(" ") } };
-      const searches = Math.max(1, requests.length);
+      const searches = Math.max(1, p.requests.length);
       const size = known ? companyPullSize(budget, searches, partSize) : null;
       if (known && size < 1) return { refusal: { code: "no_budget", reason: `Its share of the budget (${fmt(budget)} credits) is too small for a company pull of ${plural(searches, "search", "searches")}.` } };
       return {
         size,
         plan: {
-          searches, size, part_size: partSize, most_credits: size == null ? null : companyChainBrake(size, searches, partSize), notes,
+          searches, size, part_size: partSize, most_credits: size == null ? null : companyChainBrake(size, searches, partSize), notes: p.notes,
           // The "don't pay twice" ledger (P2) is not built yet: a preview can't say which companies it would skip.
           ledger_skips: null,
         },
       };
     }
-    case "people_linkedin": {
-      const pp = ctx.pipeline.people_pipeline;
-      const built = linkedinPeopleRequests({
-        effective: await linkedinSettingsFor(c, { tag, kind: "people" }), geo, tracks: ctx.pipeline.people_tracks ?? null, pagesPerSearch: pp.pages_per_search,
-      });
-      if (built.blockers.length) return { refusal: { code: "blocked", reason: built.blockers.join(" ") } };
-      const searches = built.requests.length;
-      const pages = built.pagesPerSearch ?? pp.pages_per_search;
-      const size = known ? peopleForBudget(budget, searches, pages) : null;
-      return { plan: { searches, pages_per_search: pages, size, most_credits: size == null ? null : searches * pages + Math.ceil(size * 1.25) + 10 } };
+    case "people_linkedin":
+    case "companies_linkedin": {
+      // Clay's own search, planned as the Clay tab plans it (start.mjs clayPlan: the client's Clay lists, else the standard
+      // lists, never the AI Ark tab's saved filters; its places and keywords from the one resolver). Its size is the Clay
+      // setting's run_sizes for the kind, cut to the room above Clay's reserve when the allowance is known; no AI Ark
+      // credits, so the budget plays no part.
+      const kind = CLAY_STEPS[step.step];
+      const cs = ctx.pipeline.clay_search;
+      const { plan } = await clayPlan(c, { tag, kind, settings: ctx.pipeline, demo: ctx.engineMode === "demo", geo });
+      const blocked = [...plan.blockers, ...(plan.queries.length ? [] : ["There is nothing to ask Clay."])];
+      if (blocked.length) return { refusal: { code: "blocked", reason: blocked.join(" ") } };
+      const state = await clayStateFor(c, ctx);
+      const want = cs.run_sizes[kind];
+      const size = state.room === null ? want : Math.min(want, state.room);
+      if (size < 1) {
+        return { refusal: { code: "clay_quota", reason: `${startRoom({ size: want, quota: state.quota, pct: cs.reserve_pct }).reason} Nothing is pulled from Clay until there is room.` } };
+      }
+      return {
+        size,
+        plan: {
+          queries: plan.queries.length, size, clay_results: size, run_size: want, room: state.room, lists_from: plan.lists.from, notes: plan.notes,
+          ...(kind === "people" ? { people_per_company: plan.perCompany } : {}),
+        },
+      };
     }
     case "decision_makers":
       return { plan: { one_per_company: true, most_credits: known ? budget : null } };
@@ -1132,9 +1260,12 @@ async function startMaps(pool, run, step, ctx) {
   return null;
 }
 
-/** General emails are watched while the run brings companies; skipped when no company source runs. */
+/**
+ * General emails are watched while the run brings companies; skipped when no company source runs. A Clay people pull
+ * brings companies too: the company row each new person gets, built from their job.
+ */
 async function startGeneralEmails(pool, run, step, steps) {
-  const sources = ["companies_aiark", "companies_linkedin", "companies_maps"].map((k) => stepOf(steps, k));
+  const sources = ["companies_aiark", "companies_linkedin", "companies_maps", "people_linkedin"].map((k) => stepOf(steps, k));
   if (sources.every((s) => !s || s.status === "skipped")) {
     return endUnstarted(pool, run, step, { status: "skipped", code: "no_companies", reason: "Skipped: no company search runs in this run." });
   }
@@ -1162,6 +1293,12 @@ async function engineEnd(pool, run, step) {
   } else if (step.engine === "aiark_people_runs") {
     ({ rows } = await pool.query(
       `SELECT id, status, finished_at, credits_used::float8 AS credits_used, stop_reason, last_error FROM aiark_people_runs WHERE id = ANY($1::uuid[]) ORDER BY created_at`,
+      [ids]
+    ));
+  } else if (step.engine === CLAY_ENGINE) {
+    // A Clay pull spends Clay search results, never AI Ark credits.
+    ({ rows } = await pool.query(
+      `SELECT id, status, finished_at, 0::float8 AS credits_used, stop_reason, last_error FROM clay_runs WHERE id = ANY($1::uuid[]) ORDER BY created_at`,
       [ids]
     ));
   } else return null;
@@ -1209,6 +1346,14 @@ async function watchStep(pool, run, step, ctx) {
   });
   if (end.status === "error") {
     await raiseIssue(pool, run, { step: step.step, code: "engine_error", owner: "our_team", severity: "partial", message: end.reason });
+  } else if (end.status === "stopped" && step.engine === CLAY_ENGINE) {
+    // A Clay pull stopped at the reserve (Clay's period results) is yours to weigh; lost answers or an expired search ours;
+    // switches turned off, for information.
+    const quota = /search results for this period/i.test(end.reason);
+    const switches = /are off|is not on the/i.test(end.reason);
+    await raiseIssue(pool, run, {
+      step: step.step, code: "engine_stopped", owner: quota || switches ? "you" : "our_team", severity: quota ? "partial" : switches ? "info" : "partial", message: end.reason,
+    });
   } else if (end.status === "stopped") {
     const money = /balance|credits|brake/i.test(end.reason);
     await raiseIssue(pool, run, { step: step.step, code: "engine_stopped", owner: /balance|ran out of credits/i.test(end.reason) ? "you" : "our_team", severity: money ? "partial" : "info", message: end.reason });
@@ -1339,14 +1484,17 @@ async function settleRun(pool, runId, ctx, { off = null } = {}) {
   );
   if (!run || !OPEN_STATUSES.includes(run.status)) return run ?? null;
   const steps = await readSteps(pool, runId);
-  const paidDone = steps.filter((s) => PAID_STEPS.includes(s.step)).every((s) => ENDED.has(s.status));
+  // Every step that starts an engine (the paid steps and the Clay steps) has ended.
+  const paidDone = steps.filter((s) => ENGINE_STEPS.includes(s.step)).every((s) => ENDED.has(s.status));
   if (run.tally_due) await tallyRun(pool, runId, { run, steps });
 
   if (paidDone) {
     const push = stepOf(steps, "push");
     const pushDone = !push || ENDED.has(push.status);
+    // Its rows still to be worked: queued or running, and a Clay people pull's held People rows, which the people
+    // release queues while the client is on people runs.
     const { rows: [w] } = await pool.query(
-      `SELECT count(*)::int AS n FROM enrich_rows WHERE client_run_id = $1 AND run_status IN ('queued', 'running')`,
+      `SELECT count(*)::int AS n FROM enrich_rows WHERE client_run_id = $1 AND run_status IN ('queued', 'running', 'held')`,
       [runId]
     );
     if ((pushDone && !w.n) || run.time_up) return closeRun(pool, run, ctx, { off, timeUp: !(pushDone && !w.n), inWork: w.n });
@@ -1400,7 +1548,9 @@ async function closeRun(pool, run, ctx, { off = null, timeUp = false, inWork = 0
   if (ours) parts.push(`${plural(ours, "thing")} with our team`);
   if (timeUp && inWork) parts.push(`${plural(inWork, "row")} still in work carry on in the background`);
   const head = off ? `Stopped: ${off.code === "runs_off" ? "lead runs were switched off" : "its trigger was switched off"}` : "Done";
-  const note = `${head}${parts.length ? `: ${parts.join("; ")}` : ""}. ${fmt(totals.credits ?? 0)} AI Ark credits spent.`;
+  // Clay's search results, when a Clay step pulled any: they count against the Clay workspace's period, not AI Ark's credits.
+  const clay = Number(totals.clay_results ?? 0) > 0 ? ` ${plural(totals.clay_results, "Clay search result")} used.` : "";
+  const note = `${head}${parts.length ? `: ${parts.join("; ")}` : ""}.${clay} ${fmt(totals.credits ?? 0)} AI Ark credits spent.`;
   await pool.query(
     `UPDATE client_runs SET status = $2, note = $3, finished_at = coalesce(finished_at, now()), paid_done_at = coalesce(paid_done_at, now()),
             held_credits = 0, next_check_at = now() WHERE id = $1 AND status = ANY($4::text[])`,
@@ -1419,23 +1569,28 @@ async function closeRun(pool, run, ctx, { off = null, timeUp = false, inWork = 0
  */
 async function previewRun(pool, run, ctx, checks) {
   const steps = await readSteps(pool, run.id);
+  // The run-level checks a live run makes before its steps start: Clay's only when a Clay step is on in this run.
+  const clayOn = steps.some((s) => isClayStep(s.step) && s.status !== "skipped");
   const gate = {};
-  for (const name of ["price", "receive", "campaigns", "balance"]) {
+  for (const name of CHECK_NAMES.filter((n) => n !== "clay" || clayOn)) {
     const why = await checks[name]().catch((e) => ({ code: "check_failed", reason: String(e?.message ?? e).slice(0, 300) }));
     gate[name] = why ? { ok: false, code: why.code, reason: why.reason } : { ok: true };
   }
-  const blocking = Object.values(gate).find((g) => !g.ok) ?? null;
+  // A step waits for the first check of its own gate that fails (an AI Ark step for AI Ark's balance, a Clay step for Clay).
+  const blockingOf = (step) => gateOf(step).map(([name]) => gate[name]).find((g) => g && !g.ok) ?? null;
+  let firstBlock = null;
   const budgetKnown = run.budget?.ok === true;
   let wouldStart = 0;
   for (const s of steps) {
     let plan;
     if (s.status === "skipped") plan = { would: "skip", reason: s.reason };
-    else if (PAID_STEPS.includes(s.step) || s.step === "push" || s.step === "companies_maps") {
+    else if (ENGINE_STEPS.includes(s.step) || s.step === "push" || s.step === "companies_maps") {
       const off = switchedOff(ctx.pipeline, s.step, run.client_tag);
       if (off) plan = { would: "skip", reason: off };
       else if (s.step === "push") plan = { would: "start", reason: "After the AI Ark people search: its new leads go into the client's campaigns as each add finishes." };
       else if (s.step === "companies_maps") plan = { would: "watch", reason: "Not connected yet: start the scrape in the scraper app. Deliveries during the run are counted." };
       else {
+        const clay = isClayStep(s.step);
         const budget = budgetKnown ? Math.floor(Number(s.budget_credits ?? 0)) : NaN;
         const p = await tx(pool, async (c) => {
           await c.query("SET TRANSACTION READ ONLY");
@@ -1445,12 +1600,15 @@ async function previewRun(pool, run, ctx, checks) {
           const map = REFUSALS[p.refusal.code] ?? { status: "needs_person" };
           plan = { would: map.status === "skipped" ? "skip" : map.status === "waiting" ? "wait" : "needs_person", code: p.refusal.code, reason: p.refusal.reason };
         } else {
+          const blocking = blockingOf(s.step);
+          if (blocking && !firstBlock) firstBlock = blocking;
           plan = {
             would: blocking ? "wait" : "start",
             ...(blocking ? { reason: blocking.reason } : {}),
-            ...(s.step === "decision_makers" ? { after: "the company searches and their first pass", order: "facility or office manager, then operations, then CEO or owner" } : {}),
-            budget: budgetKnown ? Math.floor(Number(s.budget_credits ?? 0)) : null,
-            ...(budgetKnown ? {} : { sizes: "Sizes need AI Ark's price per credit (New-lead batches, on the settings sheet)." }),
+            ...(s.step === "decision_makers" ? { after: "the AI Ark company search and its first pass", order: "facility or office manager, then operations, then CEO or owner" } : {}),
+            // A Clay step's size is the Clay setting's, not a share of the budget: it needs no price per credit.
+            ...(clay ? {} : { budget: budgetKnown ? Math.floor(Number(s.budget_credits ?? 0)) : null }),
+            ...(budgetKnown || clay ? {} : { sizes: "Sizes need AI Ark's price per credit (New-lead batches, on the settings sheet)." }),
             ...p.plan,
           };
         }
@@ -1464,7 +1622,7 @@ async function previewRun(pool, run, ctx, checks) {
       [s.id, JSON.stringify(plan), reason, logWith(s.log, s.status === "skipped" ? null : "Planned for the preview.")]
     );
   }
-  const note = `Preview: nothing was started. ${plural(wouldStart, "step")} would start${blocking ? `, once this clears: ${blocking.reason}` : ""}.`;
+  const note = `Preview: nothing was started. ${plural(wouldStart, "step")} would start${firstBlock ? `, once this clears: ${firstBlock.reason}` : ""}.`;
   await pool.query(
     `UPDATE client_runs SET status = 'done', note = $2, totals = coalesce(totals, '{}'::jsonb) || jsonb_build_object('preview', $3::jsonb),
             started_at = coalesce(started_at, now()), finished_at = now(), tallied_at = now() WHERE id = $1 AND status = ANY($4::text[])`,

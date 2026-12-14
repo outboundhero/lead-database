@@ -40,6 +40,17 @@ import {
 // the last change): the keywords AI Ark's request can't hold, which are
 // checked after the pull instead, and the client's places outside its
 // sending rules, which are not searched.
+//
+// Since 2026-12-14 (the LinkedIn pull moved to Clay's own search) this card is
+// off the AI Ark tab (LINKEDIN_ON_SCREENS) and drawn on the Clay tab's search
+// panel as `variant="clay"`: the same places and excluded keywords, which
+// "Find Companies from LinkedIn (Clay)" and "Find People from LinkedIn (Clay)"
+// use (scripts/lib/clay/start.mjs clayPlan, through the one resolver), saved
+// through the same route and log. That variant leaves out what only an AI Ark
+// request needs (its preview of the request, the LinkedIn (AI Ark data)
+// switch, the kind picker: the panel's kind decides) and keeps the places not
+// searched (outside the client's sending rules), which Clay's query leaves out
+// too; the panel shows the Clay query itself.
 
 const fmt = (n: number | null | undefined) => (n ?? 0).toLocaleString("en-US");
 const day = (iso: string | null | undefined) =>
@@ -101,7 +112,8 @@ function errorsByField(errors: string[]) {
 const drafts = new Map<string, { version: string; draft: Draft }>();
 const draftKey = (tag: string, kind: LinkedinKind) => `${tag}|${kind}`;
 
-export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChange, reloadKey = 0 }: LinkedinSettingsCardProps) {
+export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChange, reloadKey = 0, variant = "ai_ark" }: LinkedinSettingsCardProps) {
+  const clay = variant === "clay";
   const [data, setData] = useState<LinkedinSettingsResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   // The search on screen: the page's when it keeps it (a pull panel's edit link opens one), else the card's own.
@@ -122,7 +134,7 @@ export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChan
       const res = await fetch(`/api/aiark/linkedin-settings?tag=${encodeURIComponent(tag)}`);
       const j = await res.json();
       if (mine !== seq.current) return;
-      if (!res.ok) throw new Error(j.error ?? `Could not load the ${LINKEDIN_SHOWN} settings`);
+      if (!res.ok) throw new Error(j.error ?? (clay ? "Could not load the places and keywords" : `Could not load the ${LINKEDIN_SHOWN} settings`));
       const r = j as LinkedinSettingsResponse;
       const next: Partial<Record<LinkedinKind, Draft>> = {};
       for (const k of ["people", "companies"] as LinkedinKind[]) {
@@ -141,9 +153,9 @@ export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChan
       setSaveErrors({});
     } catch (e) {
       if (mine !== seq.current) return;
-      setLoadError(e instanceof Error ? e.message : `Could not load the ${LINKEDIN_SHOWN} settings`);
+      setLoadError(e instanceof Error ? e.message : clay ? "Could not load the places and keywords" : `Could not load the ${LINKEDIN_SHOWN} settings`);
     }
-  }, [tag]);
+  }, [tag, clay]);
 
   useEffect(() => {
     setData(null);
@@ -214,7 +226,7 @@ export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChan
           signal: ctl.signal,
         });
         const j = await res.json();
-        if (!res.ok) throw new Error(j.error ?? `Could not work out the ${LINKEDIN_SHOWN} search`);
+        if (!res.ok) throw new Error(j.error ?? (clay ? "Could not check the places and keywords" : `Could not work out the ${LINKEDIN_SHOWN} search`));
         setPreviews((p) => ({ ...p, [kind]: { ...(j as LinkedinPreview), key: previewKey } }));
       } catch (e) {
         if ((e as Error).name !== "AbortError") toast.error((e as Error).message);
@@ -259,14 +271,20 @@ export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChan
           drafts.delete(draftKey(tag, k));
           await load();
         } else if (Array.isArray(j.errors)) setSaveErrors((e) => ({ ...e, [k]: j.errors }));
-        throw new Error(j.error ?? `Could not save the ${LINKEDIN_SHOWN} settings`);
+        throw new Error(j.error ?? (clay ? "Could not save the places and keywords" : `Could not save the ${LINKEDIN_SHOWN} settings`));
       }
       const v = j.view as LinkedinSettingsView;
       setData((d) => (d ? { ...d, [k]: v } : d));
       // Edits made while the save was on its way stay on screen, as unsaved.
       setForms((f) => (f[k] === sent ? { ...f, [k]: draftOf(v) } : f));
       drafts.delete(draftKey(tag, k));
-      toast.success(j.unchanged ? "Nothing changed" : `${LINKEDIN_SHOWN} ${k === "people" ? "people" : "company"} search saved for ${tag}`);
+      toast.success(
+        j.unchanged
+          ? "Nothing changed"
+          : clay
+            ? `Places and keywords saved for ${tag}'s Clay ${k === "people" ? "people" : "company"} search`
+            : `${LINKEDIN_SHOWN} ${k === "people" ? "people" : "company"} search saved for ${tag}`
+      );
       onSaved?.(v);
     } catch (e) {
       toast.error((e as Error).message);
@@ -286,12 +304,23 @@ export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChan
   return (
     <section className="rounded-2xl bg-card p-4 shadow-ios">
       <div className="mb-3 flex items-start gap-3">
-        <div className="min-w-0">
-          <h2 className="text-[15px] font-semibold tracking-tight">{LINKEDIN_SHOWN} searches</h2>
-          <p className="text-[12px] text-muted-foreground">
-            {LINKEDIN_ABOUT} Edit this client&apos;s own places and excluded keywords for its people search and its company search here.
-          </p>
-        </div>
+        {clay ? (
+          <div className="min-w-0">
+            <h2 className="text-[15px] font-semibold tracking-tight">Places and keywords</h2>
+            <p className="text-[12px] text-muted-foreground">
+              This client&apos;s own places and excluded keywords for its Clay {kind === "people" ? "people" : "company"} search, copied from its Clay search or
+              saved here. Clay is asked about the places inside the client&apos;s sending rules only, and every excluded keyword is checked after the pull
+              too. A save changes the next pull, not one already going.
+            </p>
+          </div>
+        ) : (
+          <div className="min-w-0">
+            <h2 className="text-[15px] font-semibold tracking-tight">{LINKEDIN_SHOWN} searches</h2>
+            <p className="text-[12px] text-muted-foreground">
+              {LINKEDIN_ABOUT} Edit this client&apos;s own places and excluded keywords for its people search and its company search here.
+            </p>
+          </div>
+        )}
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {dirty && (
             <Button size="xs" variant="ghost" onClick={undo}>
@@ -320,32 +349,35 @@ export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChan
 
       {data && sw && (
         <div className="space-y-4 text-[13px]">
-          <div className="flex flex-wrap items-center gap-2">
-            <IosSegmentedControl
-              size="sm"
-              className="w-[280px]"
-              value={kind}
-              onChange={setKind}
-              options={KINDS.map((k) => ({ value: k.value, label: dirtyOf(k.value) ? `${k.label} (edited)` : k.label }))}
-            />
-            <span
-              className={cn(
-                "rounded-full px-2.5 py-1 text-[12px] font-medium",
-                (kind === "people" ? sw.people : sw.companies) ? "bg-[var(--success)]/15 text-[var(--success)]" : "bg-muted text-muted-foreground"
-              )}
-              title={`At most ${fmt(sw.peoplePerCompany)} people a company on a ${LINKEDIN_SHOWN} people run: the settings' number, unless the client's own Clay search sets its own.`}
-            >
-              {!sw.enabled
-                ? `${LINKEDIN_SHOWN} searches off`
-                : !sw.onList
-                  ? "On, but not for this client"
-                  : (kind === "people" ? sw.people : sw.companies)
-                    ? "On for this client"
-                    : kind === "people"
-                      ? "On, but people runs are off for this client"
-                      : "On, but company pulls are off for this client"}
-            </span>
-          </div>
+          {/* The Clay panel's kind decides the search, and the LinkedIn (AI Ark data) switch is not Clay's. */}
+          {!clay && (
+            <div className="flex flex-wrap items-center gap-2">
+              <IosSegmentedControl
+                size="sm"
+                className="w-[280px]"
+                value={kind}
+                onChange={setKind}
+                options={KINDS.map((k) => ({ value: k.value, label: dirtyOf(k.value) ? `${k.label} (edited)` : k.label }))}
+              />
+              <span
+                className={cn(
+                  "rounded-full px-2.5 py-1 text-[12px] font-medium",
+                  (kind === "people" ? sw.people : sw.companies) ? "bg-[var(--success)]/15 text-[var(--success)]" : "bg-muted text-muted-foreground"
+                )}
+                title={`At most ${fmt(sw.peoplePerCompany)} people a company on a ${LINKEDIN_SHOWN} people run: the settings' number, unless the client's own Clay search sets its own.`}
+              >
+                {!sw.enabled
+                  ? `${LINKEDIN_SHOWN} searches off`
+                  : !sw.onList
+                    ? "On, but not for this client"
+                    : (kind === "people" ? sw.people : sw.companies)
+                      ? "On for this client"
+                      : kind === "people"
+                        ? "On, but people runs are off for this client"
+                        : "On, but company pulls are off for this client"}
+              </span>
+            </div>
+          )}
 
           {view && form && (
             <KindEditor
@@ -356,6 +388,7 @@ export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChan
               shown={shown}
               previewing={dirty && previewing}
               errors={errors}
+              clay={clay}
             />
           )}
         </div>
@@ -371,6 +404,7 @@ function KindEditor({
   shown,
   previewing,
   errors,
+  clay = false,
 }: {
   view: LinkedinSettingsView;
   form: Draft;
@@ -379,6 +413,8 @@ function KindEditor({
   shown: LinkedinPreview | null;
   previewing: boolean;
   errors: ReturnType<typeof errorsByField>;
+  /** On the Clay tab's search panel: what only an AI Ark request needs is left out. */
+  clay?: boolean;
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
   const p = view.provenance;
@@ -426,7 +462,11 @@ function KindEditor({
 
       <Field
         label={`Places (${fmt(form.places.length)})`}
-        hint={'As AI Ark is sent them: "City, State", "State" or "Country". A city is checked against the place reference when saved.'}
+        hint={
+          clay
+            ? '"City, State", "State" or "Country". A city is checked against the place reference when saved.'
+            : 'As AI Ark is sent them: "City, State", "State" or "Country". A city is checked against the place reference when saved.'
+        }
         errors={errors.places}
       >
         <div className={CHIPS_12}>
@@ -503,51 +543,65 @@ function KindEditor({
         </ul>
       )}
 
-      <div className="space-y-3 rounded-xl bg-muted/50 p-3">
-        <div className="flex items-center gap-2">
-          <p className="text-[13px] font-medium">
-            What a {LINKEDIN_SHOWN} {kindWord} search sends
+      {clay ? (
+        <div className="space-y-2 rounded-xl bg-muted/50 p-3">
+          <div className="flex items-center gap-2">
+            <p className="text-[13px] font-medium">Places Clay is asked about</p>
+            {previewing && <Loader2 className="size-3.5 animate-spin text-muted-foreground" />}
+            {shown && <span className="text-[12px] text-muted-foreground">with the lists on screen</span>}
+          </div>
+          <NotSearched notSearched={notSearched} narrowed={narrowed} rules={view.rules} />
+          <p className="text-[12px] leading-relaxed text-muted-foreground">
+            The Clay query itself, with what it sends and what is checked after the pull, is under &ldquo;What Clay will be asked&rdquo; above, once saved.
           </p>
-          {previewing && <Loader2 className="size-3.5 animate-spin text-muted-foreground" />}
-          {shown && <span className="text-[12px] text-muted-foreground">with the lists on screen</span>}
         </div>
-        <p className="text-[12.5px]">
-          {fmt(plan.searches)} search{plan.searches === 1 ? "" : "es"}, {fmt(placesSent.length)} place{placesSent.length === 1 ? "" : "s"} searched
-          {view.kind === "people"
-            ? " (the person's own place)."
-            : " (any office). A pull of this search keeps a company only when its head office is in the client's area."}
-        </p>
-        {plan.blockers.length > 0 && (
-          <ul className="space-y-1 rounded-xl bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
-            {plan.blockers.map((b) => (
-              <li key={b}>{b}</li>
-            ))}
-          </ul>
-        )}
-        <NotSearched notSearched={notSearched} narrowed={narrowed} rules={view.rules} />
-        <CheckedAfter keywords={keywords} />
-        <Standard view={view} />
-        {plan.pullBlockers.length > 0 && (
-          <ul className="space-y-1.5 text-[12.5px] leading-relaxed text-[var(--warning)]">
-            {plan.pullBlockers.map((n) => (
-              <li key={n} className="flex gap-2">
-                <AlertTriangle className="mt-0.5 size-3.5 shrink-0" /> {n}
-              </li>
-            ))}
-          </ul>
-        )}
-        {plan.notes.length > 0 && (
-          <Details summary={`Details (${fmt(plan.notes.length)} note${plan.notes.length === 1 ? "" : "s"})`}>
-            <ul className="space-y-1.5">
-              {plan.notes.map((n) => (
+      ) : (
+        <div className="space-y-3 rounded-xl bg-muted/50 p-3">
+          <div className="flex items-center gap-2">
+            <p className="text-[13px] font-medium">
+              What a {LINKEDIN_SHOWN} {kindWord} search sends
+            </p>
+            {previewing && <Loader2 className="size-3.5 animate-spin text-muted-foreground" />}
+            {shown && <span className="text-[12px] text-muted-foreground">with the lists on screen</span>}
+          </div>
+          <p className="text-[12.5px]">
+            {fmt(plan.searches)} search{plan.searches === 1 ? "" : "es"}, {fmt(placesSent.length)} place{placesSent.length === 1 ? "" : "s"} searched
+            {view.kind === "people"
+              ? " (the person's own place)."
+              : " (any office). A pull of this search keeps a company only when its head office is in the client's area."}
+          </p>
+          {plan.blockers.length > 0 && (
+            <ul className="space-y-1 rounded-xl bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
+              {plan.blockers.map((b) => (
+                <li key={b}>{b}</li>
+              ))}
+            </ul>
+          )}
+          <NotSearched notSearched={notSearched} narrowed={narrowed} rules={view.rules} />
+          <CheckedAfter keywords={keywords} />
+          <Standard view={view} />
+          {plan.pullBlockers.length > 0 && (
+            <ul className="space-y-1.5 text-[12.5px] leading-relaxed text-[var(--warning)]">
+              {plan.pullBlockers.map((n) => (
                 <li key={n} className="flex gap-2">
-                  <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
+                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0" /> {n}
                 </li>
               ))}
             </ul>
-          </Details>
-        )}
-      </div>
+          )}
+          {plan.notes.length > 0 && (
+            <Details summary={`Details (${fmt(plan.notes.length)} note${plan.notes.length === 1 ? "" : "s"})`}>
+              <ul className="space-y-1.5">
+                {plan.notes.map((n) => (
+                  <li key={n} className="flex gap-2">
+                    <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
+                  </li>
+                ))}
+              </ul>
+            </Details>
+          )}
+        </div>
+      )}
 
       <Log log={view.log} />
     </div>
