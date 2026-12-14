@@ -75,13 +75,31 @@ export function pickCompanyFilters(filters) {
 }
 
 /**
- * A client's company filters: its saved client_people_filters row, else a
- * cleaning client's defaults, else none (filtersFor's rule, scope "ai_ark").
- * `saved` is the row or null.
+ * A client's company filters in the one list order (filtersFor, scope
+ * "ai_ark"): its saved client_people_filters row, else its company Clay lists
+ * when given (`clay`: the client's company lists, which an AI Ark company
+ * search gets only while the client is on the "Clay lists in AI Ark searches"
+ * switch: aiArkClayLists in start-run.mjs), else a cleaning client's defaults,
+ * else none. `saved` is the row or null. defaultsFrom says where the filters
+ * that apply until someone saves come from ("clay" or "cleaning"); with the
+ * Clay lists, `clay` carries their values not sent to AI Ark, with why, and
+ * their version. Without them the answer is as before P3.
+ *
+ * @param {Record<string, unknown> | null | undefined} saved
+ * @param {string | null | undefined} clientType
+ * @param {{ clay?: import("./standard-filters.mjs").ClayLists | null }} [opts]
  */
-export function companyFiltersFor(saved, clientType) {
-  const r = filtersFor(saved ?? null, { clientType, scope: "ai_ark" });
+export function companyFiltersFor(saved, clientType, { clay = null } = {}) {
+  const r = filtersFor(saved ?? null, { clientType, scope: "ai_ark", clay });
   if (r.from === "saved") return { saved: true, defaultsFrom: null, value: pickCompanyFilters(saved) };
+  if (r.from === "clay" && clay) {
+    return {
+      saved: false,
+      defaultsFrom: "clay",
+      value: pickCompanyFilters(clay.value),
+      clay: { notSent: [...clay.notSent], renamed: [...clay.renamed], version: clay.version },
+    };
+  }
   const cleaning = r.from === "cleaning";
   return { saved: false, defaultsFrom: cleaning ? "cleaning" : null, value: cleaning ? { ...CLEANING_COMPANY_DEFAULTS } : { ...EMPTY_COMPANY_FILTERS } };
 }

@@ -33,6 +33,50 @@ export interface PeopleFilters {
   exclude_industries: string[];
 }
 
+/** A Clay value AI Ark can't take, with why: not sent (clay-lists.mjs). */
+export interface ClayNotSent {
+  field: string;
+  value: string;
+  why: string;
+}
+
+/** A Clay industry name AI Ark lists under its own name for the same industry: sent as `to`. */
+export interface ClayRenamed {
+  field: string;
+  from: string;
+  to: string;
+}
+
+/**
+ * The lists a client's AI Ark people searches use now, in the one list order (P3): a save on the AI Ark tab,
+ * else its Clay people lists (defaultsFrom "clay", only while it is on the "Clay lists in AI Ark searches"
+ * switch), else the standard cleaning lists (defaultsFrom "cleaning"), else none. The tab's editor starts from
+ * `value`. version: the save's updated_at as text (null when nothing is saved), sent back with a save;
+ * listsVersion: the lists in use, sent back with a pull.
+ */
+export interface PeopleInUse {
+  saved: boolean;
+  updatedAt: string | null;
+  version: string | null;
+  defaultsFrom: "cleaning" | "clay" | null;
+  value: PeopleFilters;
+  listsVersion: string;
+  /** With the Clay lists: their values not sent to AI Ark (with why), renamed industries, and the Clay search's people a company. */
+  clay?: { notSent: ClayNotSent[]; renamed: ClayRenamed[]; peoplePerCompany: number | null };
+}
+
+/**
+ * A client's Clay lists as the AI Ark tab sees them (P3). on: its AI Ark searches use them (the switch);
+ * people, companies: it holds them (its LinkedIn (AI Ark data) searches use them unless something is saved);
+ * companyListsDiffer: its company lists hold other sizes or industries than its people lists.
+ */
+export interface ClayListsView {
+  on: boolean;
+  people: boolean;
+  companies: boolean;
+  companyListsDiffer: boolean;
+}
+
 export interface Readiness {
   ready: boolean;
   why: string | null;
@@ -145,8 +189,10 @@ export interface AiArkSetup {
   client: { tag: string; name: string | null; client_type: string | null; status: string | null } | null;
   /** version: the rules' updated_at as text, sent back with a pull. */
   targeting: { updatedAt: string; version: string; places: number; excludeTerms: number; commercialCleaning: boolean } | null;
-  /** version: the saved filters' updated_at as text (null when nothing is saved), sent back with a save or a pull. */
-  people: { saved: boolean; updatedAt: string | null; version: string | null; defaultsFrom: "cleaning" | null; value: PeopleFilters };
+  /** The lists in use (PeopleInUse): version is sent back with a save or a pull, listsVersion with a pull. */
+  people: PeopleInUse;
+  /** The client's Clay lists and the switch (null with no client picked). */
+  clayLists: ClayListsView | null;
   /** The built-in competitors list this client's searches leave out (cleaning clients), or null. */
   competitors: CompetitorsListView | null;
   plan: AiArkPlan;

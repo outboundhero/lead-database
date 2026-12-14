@@ -1,6 +1,6 @@
 // Shapes shared by the Companies tab's routes and its page.
 
-import type { EmployeeBand, Readiness, RunMode } from "@/lib/aiark/types";
+import type { ClayNotSent, ClayRenamed, EmployeeBand, Readiness, RunMode } from "@/lib/aiark/types";
 import type { RowStatus } from "@/lib/enrich/types";
 import type { LinkedinPlanView, PullSource } from "@/lib/linkedin/types";
 
@@ -174,6 +174,11 @@ export interface PipelineSettings {
    * search people runs.
    */
   linkedin_sources: { enabled: boolean; tags: string[]; people_per_company: number };
+  /**
+   * Clay lists in AI Ark searches (P3, no migration: a missing row reads as off): for the listed clients, the AI Ark
+   * people and company searches use their own Clay lists while nothing is saved on the AI Ark tab. Ships off.
+   */
+  aiark_clay_lists: { enabled: boolean; tags: string[] };
   /** Promotion into leads (migration 126), as settingsFrom reads it. Ships off. Needs no fit score. */
   promotion: PromotionSettings;
   /** Overlap sharing (migration 134), as settingsFrom reads it. Ships off. */
@@ -383,6 +388,8 @@ export interface SettingsInput {
   models: Record<ModelStep, { model: string; reasoning_effort: Effort | null; max_searches: number | null }>;
   /** Optional: left out, what is stored is kept. */
   linkedin_sources?: PipelineSettings["linkedin_sources"];
+  /** Optional: left out, what is stored is kept; written only when it changes. */
+  aiark_clay_lists?: PipelineSettings["aiark_clay_lists"];
   /** Optional: left out, what is stored is kept; the rest of the promotion row is always kept as stored. */
   promotion?: PromotionInput;
   /** Optional: left out, what is stored is kept. */
@@ -489,13 +496,28 @@ export interface CompanyCounts {
   rows: Partial<Record<RowStatus, number>>;
 }
 
+/**
+ * The company filters an AI Ark company search uses, in the one list order (P3): a save on the AI Ark tab, else the
+ * client's company Clay lists (defaultsFrom "clay", only while it is on the "Clay lists in AI Ark searches" switch),
+ * else the standard cleaning lists (defaultsFrom "cleaning"), else none (any size, any industry). version: the save's
+ * updated_at as text, "clay:<the lists' version>" with the Clay lists, else null: sent back with a count or a pull.
+ */
+export interface CompanyFiltersInUse {
+  saved: boolean;
+  updatedAt: string | null;
+  version: string | null;
+  defaultsFrom: "cleaning" | "clay" | null;
+  value: CompanyFilters;
+  /** With the Clay lists: their values not sent to AI Ark, with why, and the industries sent under AI Ark's own name. */
+  clay?: { notSent: ClayNotSent[]; renamed: ClayRenamed[] };
+}
+
 export interface CompaniesSetup {
   modes: { live: Readiness; demo: Readiness };
   client: { tag: string; name: string | null; client_type: string | null; status: string | null } | null;
   /** version: the rules' updated_at as text, sent back with a count or a pull. */
   targeting: { updatedAt: string; version: string; places: number; excludePlaces: number; excludeTerms: number } | null;
-  /** version: the saved filters' updated_at as text (null when nothing is saved), sent back with a count or a pull. */
-  filters: { saved: boolean; updatedAt: string | null; version: string | null; defaultsFrom: "cleaning" | null; value: CompanyFilters };
+  filters: CompanyFiltersInUse;
   plan: CompanyPlan | null;
   runs: CompanyRun[];
   counts: CompanyCounts | null;

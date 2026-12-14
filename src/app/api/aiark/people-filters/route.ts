@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireRole } from "@/lib/enrich/auth";
 import { withTx } from "@/lib/enrich/db";
 import { logAudit } from "@/lib/api/log-audit";
-import { cleanPeopleFilters, cleanTag, savedPeople, TAG_RE } from "@/lib/aiark/server";
+import { cleanPeopleFilters, cleanTag, listsVersionOf, savedPeople, TAG_RE } from "@/lib/aiark/server";
 
 // PUT /api/aiark/people-filters {tag, filters, version} — saves a client's
 // people filters for the AI Ark tab (client_people_filters): job titles,
@@ -10,6 +10,10 @@ import { cleanPeopleFilters, cleanTag, savedPeople, TAG_RE } from "@/lib/aiark/s
 // none of these, and nothing here writes to a sheet. `version` is the saved
 // filters' version the page loaded (null when nothing was saved); if someone
 // has saved since, the answer is 409 and nothing is overwritten. Manager and up.
+// A save comes first in the one list order (P3): from then on the client's AI
+// Ark searches and its LinkedIn (AI Ark data) searches use it in place of its
+// Clay lists and the standard ones. The answer's listsVersion is what a pull
+// sends back.
 
 export const dynamic = "force-dynamic";
 
@@ -65,7 +69,7 @@ export async function PUT(req: NextRequest) {
       performedBy: auth.user.id,
       details: `${tag}: ${f.titles.length} titles (${f.title_mode}), ${f.exclude_titles.length} excluded titles, seniority [${f.seniority.join(", ")}], ${f.departments.length} departments, ${f.employee_bands.length} size bands${f.employee_size_unknown ? " + N/A" : ""}, ${f.industries.length}/${f.exclude_industries.length} industries`,
     });
-    return NextResponse.json({ saved: true, updatedAt: out.updatedAt, version: out.version, value: f });
+    return NextResponse.json({ saved: true, updatedAt: out.updatedAt, version: out.version, listsVersion: listsVersionOf("saved", out.version), value: f });
   } catch (err) {
     console.error("aiark/people-filters:", err);
     return NextResponse.json({ error: "Could not save the people filters" }, { status: 500 });

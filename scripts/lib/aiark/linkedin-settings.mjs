@@ -2,17 +2,20 @@
 // the one resolver every LinkedIn search, the AI Ark tab's LinkedIn editor and
 // the seed script read (D-P4-1 to D-P4-5).
 //
-//   Shared by every client: the standard filters (cleaning-filters.mjs) for job
-//   titles, excluded titles, excluded industries, employee bands and excluded
-//   company types, whatever the client's type; or the client's own saved AI
-//   Ark people filters (client_people_filters) when it has them, here and on
-//   the AI Ark tab alike (filtersFor in standard-filters.mjs, scope "linkedin").
-//   The standard keywords and company types always go.
-//   A client whose row holds its own Clay search lists (clay_filters,
-//   migration 147, clay-lists.mjs) searches with those instead: its job
-//   titles, title match, titles left out, seniority, sizes, industries and
-//   people a company, as its Clay search held them (filters.from "clay"). They
-//   are for LinkedIn only: the AI Ark tab never reads them.
+//   The titles, sizes and industries follow the one list order of the AI Ark
+//   searches too (filtersFor in standard-filters.mjs, scope "linkedin"; P3,
+//   2026-12-12): the client's own saved AI Ark people filters
+//   (client_people_filters, the AI Ark tab's People filters) when it has them;
+//   else, when its row holds its own Clay search lists for the kind
+//   (clay_filters, migration 147, clay-lists.mjs), those: its job titles,
+//   title match, titles left out, seniority, sizes and industries, as its
+//   Clay search held them (filters.from "clay"); else the standard filters
+//   (cleaning-filters.mjs), whatever the client's type. Before P3 the Clay
+//   lists won over a save; no client had a save, so no search changed. The
+//   Clay search's people a company is not something a save holds, so a
+//   LinkedIn people run keeps it under a save too. The standard keywords,
+//   the competitors list and company types always go, whichever lists are
+//   used.
 //   The client's own, per kind (people, companies): places to include and to
 //   exclude, Clay values the seed could not place (shown, never searched), and
 //   excluded keywords (client_linkedin_settings).
@@ -91,7 +94,8 @@ import { normTag, starterFrom } from "../enrich/settings.mjs";
  *   from: "row" | "rules_and_starter",
  *   own: LinkedinOwn,
  *   filters: { value: Record<string, any>, from: "clay" | "saved" | "cleaning", peoplePerCompany: number | null,
- *     notSent: Array<{ field: string, value: string, why: string }>, renamed: Array<{ field: string, from: string, to: string }> },
+ *     notSent: Array<{ field: string, value: string, why: string }>, renamed: Array<{ field: string, from: string, to: string }>,
+ *     clayStored: boolean },
  *   cleaning: true,
  *   keywords: { standard: string[], list: { name: string, from: "database" | "fallback", terms: number, added: string[] },
  *     own: string[], union: string[], sent: string[], checkedAfter: string[] },
@@ -105,10 +109,11 @@ import { normTag, starterFrom } from "../enrich/settings.mjs";
  *   version: string,
  * }} EffectiveLinkedin
  *   own: the client's own lists as stored (the row's, or derived for a client with no row: rules places, starter keywords);
- *   filters.from "clay": the row's own Clay search lists (clay_filters), which win over the saved AI Ark filters and the
- *     standard ones; "cleaning": the standard filters (never "none" on LinkedIn); peoplePerCompany: the Clay search's
- *     people a company (null: the settings sheet's); notSent and renamed: Clay values AI Ark can't take, or takes under
- *     another name, shown on the AI Ark tab;
+ *   filters.from, the one list order (P3): "saved": the saved AI Ark filters, which come first; "clay": the row's own
+ *     Clay search lists (clay_filters), with nothing saved; "cleaning": the standard filters (never "none" on LinkedIn);
+ *     peoplePerCompany: the Clay search's people a company, kept under a save, which doesn't hold one (null: the
+ *     settings sheet's); notSent and renamed: Clay values AI Ark can't take, or takes under another name, shown on the
+ *     AI Ark tab while the Clay lists are used; clayStored: the row holds Clay lists, used or not;
  *   keywords.checkedAfter: keywords of the union AI Ark's request could not take: "checked after the pull (AI Ark limit)";
  *   keywords.list: the built-in competitors list (added: its terms the union holds beside the standard and own ones);
  *   competitors: the list as read (readCompetitors), which the request builders leave out too (the 069 seed when undefined);
@@ -553,13 +558,22 @@ export function resolveLinkedin({ tag, kind, row, targeting, starter, saved, cli
   if (own.include_locations.length && !search.include.length) {
     blockers.push(`None of ${t}'s ${fmtN(own.include_locations.length)} LinkedIn ${kind} places is inside its sending rules, so nothing would be searched. ${NOT_SEARCHED_FIX} Or change the LinkedIn places on the AI Ark tab.`);
   }
-  // The row's own Clay search lists win (migration 147); else the saved AI Ark filters, else the standard ones.
+  // The one list order (P3): the saved AI Ark filters, else the row's own Clay search lists (migration 147), else the
+  // standard ones. People a company is not part of a save, so the Clay search's stays under one.
   const clay = row ? clayFiltersOf(row.clay_filters) : null;
   const savedValue = saved ? Object.fromEntries(Object.entries(saved).filter(([k]) => k !== "version" && k !== "updated_at")) : null;
-  const f = filtersFor(savedValue, { clientType, scope: "linkedin" });
-  const filters = clay
-    ? { value: clay.value, from: "clay", peoplePerCompany: clay.peoplePerCompany, notSent: clay.notSent, renamed: clay.renamed }
-    : { value: f.from === "saved" ? cleanPeopleFilters(f.value).value : f.value, from: f.from === "saved" ? "saved" : "cleaning", peoplePerCompany: null, notSent: [], renamed: [] };
+  const f = filtersFor(savedValue, { clientType, scope: "linkedin", clay });
+  const filters =
+    f.from === "clay" && clay
+      ? { value: clay.value, from: "clay", peoplePerCompany: clay.peoplePerCompany, notSent: clay.notSent, renamed: clay.renamed, clayStored: true }
+      : {
+          value: f.from === "saved" ? cleanPeopleFilters(f.value).value : f.value,
+          from: f.from === "saved" ? "saved" : "cleaning",
+          peoplePerCompany: clay?.peoplePerCompany ?? null,
+          notSent: [],
+          renamed: [],
+          clayStored: Boolean(clay),
+        };
   const versions = {
     own: ownVersionOf({ row, targeting, starter }),
     filters: saved ? String(saved.version ?? "") || null : null,

@@ -2,15 +2,18 @@ import type { PoolClient } from "pg";
 import { enrichPool } from "@/lib/enrich/db";
 import { loadGeo, placeLists } from "../../../scripts/lib/aiark/filters.mjs";
 import { aiArkFor as aiArkClient, webhookFor } from "../../../scripts/lib/aiark/runs.mjs";
-import { competitorsOf, peopleFor, planFor } from "../../../scripts/lib/aiark/start-run.mjs";
+import { clayListsOf, clayListsOn, competitorsOf, peopleFor, planFor } from "../../../scripts/lib/aiark/start-run.mjs";
+import { pickCompanyFilters } from "../../../scripts/lib/aiark/company-filters.mjs";
 import { competitorsView, type readCompetitors } from "../../../scripts/lib/aiark/competitors.mjs";
-import type { AiArkModes, AiArkPlan, AiArkRun, CompetitorsListView, PeopleFilters, PlanReport, RunMode } from "./types";
+import type { AiArkModes, AiArkPlan, AiArkRun, ClayListsView, CompetitorsListView, PeopleFilters, PeopleInUse, PlanReport, RunMode } from "./types";
 
 export { cleanPeopleFilters, DEPARTMENT_SUGGESTIONS, INDUSTRY_SUGGESTIONS, SENIORITY } from "../../../scripts/lib/aiark/filters.mjs";
 export { createRun } from "../../../scripts/lib/aiark/runs.mjs";
 export { addState, beginAdd, EXTRA_FIELDS, finishAdd, IMPORT_COLUMNS, STALE_HOURS } from "../../../scripts/lib/aiark/add.mjs";
 export { AiArkError, personInputs } from "../../../scripts/lib/aiark/client.mjs";
-export { clientInfo, savedPeople, startRun, subsetTargeting, targetingOf } from "../../../scripts/lib/aiark/start-run.mjs";
+export {
+  aiArkClayLists, clayListsOf, clayListsOn, clientInfo, listsVersionOf, savedPeople, startRun, subsetTargeting, targetingOf,
+} from "../../../scripts/lib/aiark/start-run.mjs";
 
 // Server side of the AI Ark tab. The filter mapper, the AI Ark client, the
 // run engine and the start checks (start-run.mjs, which the weekly top-up's
@@ -54,14 +57,20 @@ export function modes(): AiArkModes {
 // clientInfo, targetingOf and savedPeople are start-run.mjs's (re-exported
 // above): the start checks read the client the same way the tab does.
 
+type ClayLists = NonNullable<Awaited<ReturnType<typeof clayListsOf>>["people"]>;
+
 /**
- * The saved filters, or what applies until someone saves: the standard filters
- * for a cleaning client, nothing otherwise. The rule is filtersFor()'s (scope
- * "ai_ark"), the one the LinkedIn sources read too (D-P4-1), through
+ * The lists a client's AI Ark people searches use, in the one list order
+ * (filtersFor(), scope "ai_ark", the one the LinkedIn sources read too; P3):
+ * the saved filters, else the client's Clay people lists when given (`clay`:
+ * aiArkClayLists(..., "people"), null for a client off the "Clay lists in AI
+ * Ark searches" switch), else the standard filters for a cleaning client,
+ * else nothing. What applies until someone saves is also where the tab's
+ * editor starts, so a save changes only what the manager edits. Through
  * start-run.mjs's peopleFor().
  */
-export function peopleOrDefaults(saved: Record<string, unknown> | null, clientType: string | null) {
-  const p = peopleFor(saved, clientType);
+export function peopleOrDefaults(saved: Record<string, unknown> | null, clientType: string | null, clay: ClayLists | null = null): PeopleInUse {
+  const p = peopleFor(saved, clientType, { clay });
   if (p.saved) {
     return {
       saved: true,
@@ -69,14 +78,51 @@ export function peopleOrDefaults(saved: Record<string, unknown> | null, clientTy
       version: p.version as string,
       defaultsFrom: null,
       value: p.value as PeopleFilters,
+      listsVersion: p.listsVersion,
     };
   }
   return {
     saved: false,
     updatedAt: null,
     version: null,
-    defaultsFrom: p.defaultsFrom === "cleaning" ? ("cleaning" as const) : null,
+    defaultsFrom: p.defaultsFrom === "cleaning" || p.defaultsFrom === "clay" ? p.defaultsFrom : null,
     value: p.value as PeopleFilters,
+    listsVersion: p.listsVersion,
+    ...(p.clay ? { clay: { notSent: p.clay.notSent, renamed: p.clay.renamed, peoplePerCompany: p.clay.peoplePerCompany } } : {}),
+  };
+}
+
+/** Company filters as text that sorts the same whatever their order. */
+const companyKey = (f: Record<string, unknown>) => {
+  const c = pickCompanyFilters(f) as { employee_bands: Array<{ start?: number; end?: number }>; industries: string[]; exclude_industries: string[] };
+  return JSON.stringify([
+    c.employee_bands.map((b) => `${b.start ?? ""}-${b.end ?? ""}`).sort(),
+    [...c.industries].sort(),
+    [...c.exclude_industries].sort(),
+  ]);
+};
+
+/**
+ * A client's Clay lists as the AI Ark tab reads them (P3): whether its AI Ark
+ * searches use them (the switch, clayListsOn), and the lists it holds, per kind
+ * (clayListsOf: its LinkedIn (AI Ark data) searches use them whatever the
+ * switch, unless something is saved). Two small reads.
+ */
+export async function readClayLists(c: PoolClient, tag: string) {
+  return { on: await clayListsOn(c, tag), held: await clayListsOf(c, tag) };
+}
+
+/**
+ * What the AI Ark tab says of them: the switch, which kinds the client holds,
+ * and whether its company Clay lists hold other sizes or industries than its
+ * people lists, whose sizes and industries the People filters start from.
+ */
+export function clayListsView({ on, held }: Awaited<ReturnType<typeof readClayLists>>): ClayListsView {
+  return {
+    on,
+    people: Boolean(held.people),
+    companies: Boolean(held.companies),
+    companyListsDiffer: Boolean(held.people && held.companies && companyKey(held.people.value) !== companyKey(held.companies.value)),
   };
 }
 

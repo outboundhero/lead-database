@@ -112,8 +112,14 @@ export interface LinkedinSettingsView {
    * standard filters, the same for every client (D-P4-1).
    */
   standard: {
-    /** clay: the client's own Clay search lists (migration 147), which replace the standard ones for its LinkedIn searches. */
+    /**
+     * Where the titles, sizes and industries come from, in the one list order (P3): saved (the AI Ark tab's People
+     * filters, first), clay (the client's own Clay search lists, migration 147, with nothing saved) or cleaning (the
+     * standard ones).
+     */
     from: "clay" | "saved" | "cleaning";
+    /** The client's row holds Clay search lists, used or not (a save comes before them). */
+    clayStored: boolean;
     titles: number;
     titleMode: string;
     excludeTitles: number;
@@ -254,6 +260,8 @@ export interface LinkedinSettingsCardProps {
    */
   kind?: LinkedinKind;
   onKindChange?: (kind: LinkedinKind) => void;
+  /** Read the settings again when this changes (a People filters save, which comes first in the one list order, or Reload). */
+  reloadKey?: number;
 }
 
 /** The source picker on the AI Ark tab's Pull companies and Find people panels. */

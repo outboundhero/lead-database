@@ -28,9 +28,10 @@ import {
 // 2026-12-12, LINKEDIN_SHOWN): each client's own places and excluded keywords
 // for its LinkedIn people search and its LinkedIn company search, edited by a
 // manager. These are AI Ark searches, run on AI Ark with AI Ark credits; Clay is
-// not used. Everything else a LinkedIn search sends is the client's own Clay
-// search lists, its saved AI Ark people filters, or the standard filters, shown
-// read only and in full (src/components/aiark/linkedin-lists.tsx).
+// not used. Everything else a LinkedIn search sends follows the one list order
+// (P3): the client's saved AI Ark people filters, else its own Clay search
+// lists, else the standard filters, shown read only and in full
+// (src/components/aiark/linkedin-lists.tsx).
 // Loads and saves through /api/aiark/linkedin-settings; every save is logged
 // with the lists before and after. Editing works with the LinkedIn searches
 // switched off: nothing here spends.
@@ -100,7 +101,7 @@ function errorsByField(errors: string[]) {
 const drafts = new Map<string, { version: string; draft: Draft }>();
 const draftKey = (tag: string, kind: LinkedinKind) => `${tag}|${kind}`;
 
-export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChange }: LinkedinSettingsCardProps) {
+export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChange, reloadKey = 0 }: LinkedinSettingsCardProps) {
   const [data, setData] = useState<LinkedinSettingsResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   // The search on screen: the page's when it keeps it (a pull panel's edit link opens one), else the card's own.
@@ -148,6 +149,15 @@ export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChan
     setData(null);
     load();
   }, [load]);
+
+  // The page's reloadKey: a People filters save (a save comes first in the one list order, P3) or Reload. Read again,
+  // keeping the edits on screen (a draft stays while its lists' version does).
+  const lastReload = useRef(reloadKey);
+  useEffect(() => {
+    if (lastReload.current === reloadKey) return;
+    lastReload.current = reloadKey;
+    load();
+  }, [reloadKey, load]);
 
   const view = data?.[kind] ?? null;
   const form = forms[kind] ?? null;
@@ -578,7 +588,9 @@ function Standard({ view }: { view: LinkedinSettingsView }) {
         {s.from === "clay"
           ? "This client's own Clay search lists replace the standard titles, sizes and industries: "
           : s.from === "saved"
-            ? "This client's own AI Ark people filters (above) replace the standard titles, sizes and industries: "
+            ? s.clayStored
+              ? "This client's People filters saved on the AI Ark tab (above) come first, so they replace its Clay search lists and the standard titles, sizes and industries: "
+              : "This client's own AI Ark people filters (above) replace the standard titles, sizes and industries: "
             : "Same for every client, the standard filters: "}
         {view.kind === "people" ? `${fmt(s.titles)} job titles (${s.titleMode.toLowerCase()} match), ${fmt(s.excludeTitles)} titles left out, ` : ""}
         {bands}, {s.industries ? `${fmt(s.industries)} industries to find, ` : ""}

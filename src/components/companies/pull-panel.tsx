@@ -19,12 +19,15 @@ import {
   type LinkedinSettingsView,
   type PullSource,
 } from "@/lib/linkedin/types";
-import { LinkedinLists } from "@/components/aiark/linkedin-lists";
+import { LinkedinLists, NotSent } from "@/components/aiark/linkedin-lists";
 import { Details, FullList } from "./list-parts";
 
 // The AI Ark tab's Pull companies (src/components/aiark/pull-panels.tsx): what
 // an AI Ark search asks for the client, its company filters (read-only: they are
-// saved with the People filters beside it), the count and the pull, and the
+// saved with the People filters beside it; the card says which lists are in
+// use, in the one list order of P3: saved, else the client's company Clay lists
+// while it is on the "Clay lists in AI Ark searches" switch, with the Clay
+// values AI Ark can't take as not sent, else the standard ones), the count and the pull, and the
 // client's pulls. Every list shows in full (2026-12-12: FullList, the plan's
 // placeList); notes and long explanations sit under a closed Details, while
 // blockers stay in view. Every figure on cost comes from the design's prices (AI Ark
@@ -489,17 +492,22 @@ export function PlanCard({ tag, setup }: { tag: string; setup: CompaniesSetup })
 
 export function FiltersCard({ setup, onEdit }: { setup: CompaniesSetup; onEdit: (to: EditTarget) => void }) {
   const f = setup.filters;
+  // Which lists are in use, in the one list order (P3): saved, else the company Clay lists (on the switch), else the standard ones.
   const where = f.saved
-    ? `Saved for this client in the People filters${f.updatedAt ? ` on ${new Date(f.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : ""}.`
-    : f.defaultsFrom === "cleaning"
-      ? "The standard lists for cleaning clients. Nothing is saved for this client yet."
-      : "Nothing is saved for this client: any size, any industry.";
-  // What the client's LinkedIn (AI Ark data) company search uses instead, when it can be read.
+    ? `Saved on the AI Ark tab${f.updatedAt ? ` on ${new Date(f.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : ""}, in the People filters.`
+    : f.defaultsFrom === "clay"
+      ? "Using this client's Clay lists (its company Clay search). Nothing is saved for this client."
+      : f.defaultsFrom === "cleaning"
+        ? "Standard cleaning lists. Nothing is saved for this client yet."
+        : "Nothing is saved for this client: any size, any industry.";
+  // What the client's LinkedIn (AI Ark data) company search uses, when it can be read.
   const li = setup.linkedin;
   const liLists = !li
     ? null
     : li.filtersFrom === "clay"
-      ? "uses this client's own Clay search lists instead"
+      ? f.defaultsFrom === "clay"
+        ? "uses the same Clay lists"
+        : "uses this client's own Clay search lists instead"
       : li.filtersFrom === "saved"
         ? "uses these saved filters too"
         : "uses the standard lists, the same for every client";
@@ -518,9 +526,18 @@ export function FiltersCard({ setup, onEdit }: { setup: CompaniesSetup; onEdit: 
         <Row label="Industries to find">{f.value.industries.length ? <FullList items={f.value.industries} /> : "any"}</Row>
         <Row label="Industries left out">{f.value.exclude_industries.length ? <FullList items={f.value.exclude_industries} /> : "none"}</Row>
       </div>
+      {f.defaultsFrom === "clay" && f.clay && (
+        <div className="mt-3 space-y-2">
+          <NotSent notSent={f.clay.notSent} />
+          {f.clay.renamed.length > 0 && (
+            <FullList label="Sent under AI Ark's name for the same industry" items={f.clay.renamed.map((r) => `${r.from} = ${r.to}`)} />
+          )}
+        </div>
+      )}
       <p className="mt-3 text-[12px] leading-relaxed text-muted-foreground">
-        Used when Search is AI Ark. The same size and industries go into the client&apos;s people pulls; job titles, seniority and departments are for
-        people only.
+        {f.defaultsFrom === "clay"
+          ? "Used when Search is AI Ark. The client's people pulls use its people Clay lists, with their own sizes and industries. A save of the People filters replaces both."
+          : "Used when Search is AI Ark. The same size and industries go into the client's people pulls; job titles, seniority and departments are for people only."}
         {liLists ? ` A ${LINKEDIN_SHOWN} search ${liLists}: pick it as the Search above, then Show the lists.` : ""}
       </p>
     </Card>

@@ -6,6 +6,7 @@ import { workerState } from "@/lib/enrich/queries";
 import {
   cleanPeopleFilters,
   cleanTag,
+  clayListsView,
   clientInfo,
   competitorsFor,
   competitorsListView,
@@ -16,6 +17,7 @@ import {
   modes,
   peopleOrDefaults,
   planView,
+  readClayLists,
   runsFor,
   savedPeople,
   SENIORITY,
@@ -25,8 +27,11 @@ import {
 import type { AiArkSetup, PeopleFilters } from "@/lib/aiark/types";
 
 // GET  /api/aiark/setup?tag=ABC — everything the AI Ark tab shows for a
-//      client: its rules, its people filters (saved, or the starting point),
-//      the built-in competitors list its searches leave out (cleaning clients),
+//      client: its rules, the lists its people searches use in the one list
+//      order (P3: saved, else its Clay people lists while it is on the "Clay
+//      lists in AI Ark searches" switch, else the standard ones: the editor's
+//      starting point), its Clay lists and the switch (clayLists), the
+//      built-in competitors list its searches leave out (cleaning clients),
 //      what AI Ark would be asked, its runs, the credits left and whether the
 //      worker is up. Reading the balance is a free AI Ark call.
 // POST /api/aiark/setup {tag, filters} — the plan for filters not saved yet.
@@ -45,11 +50,15 @@ async function setupFor(c: PoolClient, tag: string | null, override: PeopleFilte
   };
   if (!tag) {
     const people = peopleOrDefaults(null, null);
-    return { ...base, client: null, targeting: null, people, competitors: null, plan: planView(null, people.value, g), runs: await runsFor(c, null) };
+    return {
+      ...base, client: null, targeting: null, people, clayLists: null, competitors: null, plan: planView(null, people.value, g), runs: await runsFor(c, null),
+    };
   }
   const client = await clientInfo(c, tag);
   const targeting = await targetingOf(c, tag);
-  const people = peopleOrDefaults(await savedPeople(c, tag), client?.client_type ?? null);
+  // The one list order (P3): its Clay people lists come after a save, and only while it is on the switch.
+  const clay = await readClayLists(c, tag);
+  const people = peopleOrDefaults(await savedPeople(c, tag), client?.client_type ?? null, clay.on ? clay.held.people : null);
   const competitors = await competitorsFor(c, client?.client_type ?? null);
   const p = planView(targeting, override ?? people.value, g, client?.client_type ?? null, competitors);
   return {
@@ -65,6 +74,7 @@ async function setupFor(c: PoolClient, tag: string | null, override: PeopleFilte
         }
       : null,
     people,
+    clayLists: clayListsView(clay),
     competitors: competitorsListView(competitors),
     plan: p,
     runs: await runsFor(c, tag),

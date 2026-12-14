@@ -5,6 +5,7 @@ import { withTx } from "@/lib/enrich/db";
 import { workerState } from "@/lib/enrich/queries";
 import { hasPermission } from "@/types/auth";
 import {
+  aiArkClayLists,
   cleanTag,
   clientInfo,
   companyFiltersFor,
@@ -26,8 +27,10 @@ import type { CompaniesSetup } from "@/lib/companies/types";
 import { linkedinPlanViewSafe, readSettingsNow } from "@/lib/linkedin/server";
 
 // GET /api/companies/setup?tag=ABC: everything the Companies tab shows for a
-// client. Its rules (client_targeting), its company filters (the size and
-// industries saved on the AI Ark tab, or a cleaning client's standard ones),
+// client. Its rules (client_targeting), its company filters in the one list
+// order (P3: the size and industries saved on the AI Ark tab, else its company
+// Clay lists while it is on the "Clay lists in AI Ark searches" switch, with
+// their values not sent to AI Ark, else a cleaning client's standard ones),
 // what AI Ark would be asked, its pulls, the counts on its list, the worker,
 // the settings' switch and caps (the stored settings too, for admins), the
 // client's LinkedIn company search (its places sent and not searched, keywords
@@ -52,7 +55,7 @@ async function setupFor(c: PoolClient, tag: string | null, admin: boolean) {
   }
   const client = await clientInfo(c, tag);
   const targeting = await targetingOf(c, tag);
-  const filters = companyFiltersFor(await savedPeople(c, tag), client?.client_type ?? null);
+  const filters = companyFiltersFor(await savedPeople(c, tag), client?.client_type ?? null, await aiArkClayLists(c, tag, "companies"));
   return {
     ...base,
     client,

@@ -4,6 +4,7 @@ import { enrichPool, withTx } from "@/lib/enrich/db";
 import { logAudit } from "@/lib/api/log-audit";
 import { AiArkError, aiArkFor } from "@/lib/aiark/server";
 import {
+  aiArkClayLists,
   cleanTag,
   clientInfo,
   companyFiltersFor,
@@ -33,7 +34,12 @@ import { settingsFrom } from "../../../../../scripts/lib/enrich/settings.mjs";
 // search (demo: made-up companies, nothing spent). Nothing is stored, so a
 // pull may buy the sampled companies again.
 //
-// rulesVersion and filtersVersion are the versions the tab loaded: when either
+// The company filters follow the one list order (P3): saved on the AI Ark
+// tab, else the client's company Clay lists while it is on the "Clay lists in
+// AI Ark searches" switch, else a cleaning client's standard ones.
+// rulesVersion and filtersVersion are the versions the tab loaded
+// (filtersVersion: the company filters in use, companyFiltersFor's version, so
+// a switch or a Clay list changed since counts as a change): when either
 // changed since, the answer is 409 with `changed` and nothing is spent. The
 // answer carries the versions it counted with, and a pull needs a count made
 // for the versions on screen. Refused while company pulls are switched off,
@@ -91,13 +97,15 @@ export async function POST(req: NextRequest) {
           const client = await clientInfo(c, tag);
           const targeting = await targetingOf(c, tag);
           const saved = await savedPeople(c, tag);
-          const filters = companyFiltersFor(saved, client?.client_type ?? null);
+          const settingsNow = settingsFrom(settingRows);
+          const filters = companyFiltersFor(saved, client?.client_type ?? null, await aiArkClayLists(c, tag, "companies", { settings: settingsNow }));
           return {
             enabled: settings.value.company_pipeline.enabled,
-            listed: settingsFrom(settingRows).flagOn("company_pipeline", tag),
+            listed: settingsNow.flagOn("company_pipeline", tag),
             ...companyPlan(targeting, filters.value, await geo(c), client?.client_type ?? null, await competitorsFor(c, client?.client_type ?? null)),
             rulesVersion: (targeting?.version as string | undefined) ?? null,
-            filtersVersion: (saved?.version as string | undefined) ?? null,
+            // The company filters in use: the save's version, or the Clay lists' (null for the standard lists or none).
+            filtersVersion: filters.version,
           };
         },
         { readOnly: true, timeoutMs: 10_000 }
@@ -114,7 +122,7 @@ export async function POST(req: NextRequest) {
       const rulesChanged = body.rulesVersion !== undefined && p.rulesVersion !== body.rulesVersion;
       const filtersChanged = body.filtersVersion !== undefined && p.filtersVersion !== body.filtersVersion;
       if (rulesChanged || filtersChanged) {
-        const what = rulesChanged ? "rules (locations and exclusions)" : "company filters (size and industries, on the AI Ark tab)";
+        const what = rulesChanged ? "rules (locations and exclusions)" : "company filters (size and industries: saved on the AI Ark tab, or its Clay lists)";
         return NextResponse.json(
           { error: `${tag}'s ${what} changed since this page loaded them, so nothing was counted. Reload to see them.`, changed: true },
           { status: 409 }

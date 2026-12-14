@@ -17,12 +17,16 @@
 //
 // Starting goes through scripts/lib/aiark/start-run.mjs, the AI Ark run
 // route's own checks, so a pull the worker starts meets the same rules as a
-// manager's. Auto mode makes no count (match_count is only shown).
+// manager's, the one list order included (P3: a save on the AI Ark tab, else
+// the client's Clay people lists while it is on the "Clay lists in AI Ark
+// searches" switch, else the standard lists). Auto mode makes no count
+// (match_count is only shown).
 
 import { settingsFrom } from "../enrich/settings.mjs";
 import { brakeFor } from "../aiark/runs.mjs";
 import {
-  competitorsOf, enrichWorkerOnline, peopleFor, placeLabel, planFor, savedPeople, startRun, subsetTargeting, targetingOf, topupPullRefusal,
+  aiArkClayLists, competitorsOf, enrichWorkerOnline, peopleFor, placeLabel, planFor, savedPeople, startRun, subsetTargeting, targetingOf,
+  topupPullRefusal,
 } from "../aiark/start-run.mjs";
 import { budgetAllows, topupBudget, TOPUP_BUDGET_LOCK } from "./budget.mjs";
 
@@ -152,11 +156,14 @@ export async function preparePull(db, { passId, client, settings, low, minimum, 
   if (!settings.flagOn("topup_pull", tag, { clientType: clientType ?? undefined })) {
     return { action: "not_on_pull_list", reason: `${tag} is not on the top-up pull list.`, pull: null };
   }
-  const people = peopleFor(await savedPeople(db, tag), clientType);
+  // The one list order (P3): a save, else its Clay people lists while it is on the switch, else the standard lists.
+  const people = peopleFor(await savedPeople(db, tag), clientType, { clay: await aiArkClayLists(db, tag, "people", { settings }) });
   if (people.from === "none") {
     return {
       action: "no_people_filters",
-      reason: `${tag} has no saved AI Ark people filters, and only Cleaning clients get the standard ones. Save its filters on the AI Ark tab.`,
+      reason:
+        `${tag} has no lists for AI Ark searches: no saved AI Ark people filters, no Clay lists in use for its AI Ark searches, ` +
+        "and only Cleaning clients get the standard ones. Save its people filters on the AI Ark tab.",
       pull: null,
     };
   }

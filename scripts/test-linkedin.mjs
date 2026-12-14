@@ -37,8 +37,12 @@
 //   Q. (migration 147) each client's own Clay search lists: AI Ark's industry
 //      list and LinkedIn's renames, a search rebuilt from a made-up copy, its
 //      lists as AI Ark filters (what can't be sent named), the resolver and the
-//      request bodies using them for LinkedIn only, the seed's writes, a
-//      manager's save keeping them, and the Clay lists written alone
+//      request bodies using them, the seed's writes, a manager's save keeping
+//      them, and the Clay lists written alone. Q4 and Q7 (P3, 2026-12-12):
+//      LinkedIn's order is the AI Ark searches' one: a save on the AI Ark tab
+//      first, the Clay lists second, the standard lists third, with the
+//      standard keywords, the competitors list, the client's own keywords and
+//      its places in every search whichever lists are used
 
 import pg from "pg";
 import os from "node:os";
@@ -813,7 +817,7 @@ function partQ() {
     stored?.value.titles.length === 1 && stored.peoplePerCompany === null && stored.notSent.length === fp.not_sent.length &&
       clayFiltersOf(null) === null && clayFiltersOf([1]) === null && clayFiltersOf("x") === null);
 
-  section("Q4. The resolver and the requests use a client's Clay lists, for LinkedIn only");
+  section("Q4. The resolver and the requests use a client's Clay lists, after a save on the AI Ark tab (P3)");
   const rules = { include_locations: [place("Quuxville")], exclude_locations: [], version: "rules-q" };
   const starter = { items: ["quux diner"], version: 1, source: "made up", sha256: null, seeded_at: null, updatedAt: "starter-q", loaded: true };
   const rowOf = (kind, clay) => ({
@@ -821,15 +825,23 @@ function partQ() {
     notes: [], flags: [], source: "clay", copied_from: null, clay_filters: clay, version: `row-${kind}`,
   });
   const savedFilters = { ...EMPTY_PEOPLE_FILTERS, titles: ["Saved Quux"], version: "saved-q" };
-  const ep = resolveLinkedin({ tag: "LITEST_Q", kind: "people", row: rowOf("people", fp), targeting: rules, starter, saved: savedFilters, clientType: "Cleaning" });
-  check("a row with Clay lists: they win over the saved AI Ark filters and the standard ones",
+  const ep = resolveLinkedin({ tag: "LITEST_Q", kind: "people", row: rowOf("people", fp), targeting: rules, starter, saved: null, clientType: "Cleaning" });
+  check("a row with Clay lists and nothing saved: they replace the standard ones",
     ep.filters.from === "clay" && JSON.stringify(ep.filters.value.titles) === JSON.stringify(fp.titles) && ep.filters.peoplePerCompany === 7 &&
-      ep.filters.notSent.length === fp.not_sent.length && ep.filters.renamed.length === 2);
+      ep.filters.notSent.length === fp.not_sent.length && ep.filters.renamed.length === 2 && ep.filters.clayStored === true);
   check("... the standard keywords still go", ep.keywords.standard.length > 0 && ep.keywords.union.includes("quuxable diner"));
+  const underSave = resolveLinkedin({ tag: "LITEST_Q", kind: "people", row: rowOf("people", fp), targeting: rules, starter, saved: savedFilters, clientType: "Cleaning" });
+  check("a save on the AI Ark tab comes first (P3; before, the Clay lists won): its titles, no Clay value shown as not sent",
+    underSave.filters.from === "saved" && JSON.stringify(underSave.filters.value.titles) === '["Saved Quux"]' && underSave.filters.notSent.length === 0 &&
+      underSave.filters.renamed.length === 0 && underSave.filters.clayStored === true && underSave.version.endsWith("|filters:saved-q"));
+  check("... the Clay search's people a company stays under a save, which holds none", underSave.filters.peoplePerCompany === 7);
   const none = resolveLinkedin({ tag: "LITEST_Q", kind: "people", row: rowOf("people", null), targeting: rules, starter, saved: savedFilters, clientType: "Cleaning" });
-  check("a row without them: as before (saved, else standard)", none.filters.from === "saved" && none.filters.peoplePerCompany === null && none.filters.notSent.length === 0);
-  check("the AI Ark tab's rule never reads them",
-    filtersFor(savedFilters, { clientType: "Cleaning", scope: "ai_ark" }).from === "saved" && filtersFor(null, { clientType: "Cleaning", scope: "ai_ark" }).from === "cleaning");
+  check("a row without them: as before (saved, else standard)",
+    none.filters.from === "saved" && none.filters.peoplePerCompany === null && none.filters.notSent.length === 0 && none.filters.clayStored === false);
+  check("the AI Ark searches' rule reads them only when handed them (a client on \"Clay lists in AI Ark searches\"), after a save",
+    filtersFor(savedFilters, { clientType: "Cleaning", scope: "ai_ark" }).from === "saved" && filtersFor(null, { clientType: "Cleaning", scope: "ai_ark" }).from === "cleaning" &&
+      filtersFor(null, { clientType: "Cleaning", scope: "ai_ark", clay: clayFiltersOf(fp) }).from === "clay" &&
+      filtersFor(savedFilters, { clientType: "Cleaning", scope: "ai_ark", clay: clayFiltersOf(fp) }).from === "saved");
   const pr = linkedinPeopleRequests({ effective: ep, geo: GEO });
   const body = JSON.stringify(pr.requests);
   check("the people search sends the Clay titles with their match, sizes and industries left out, nothing of the saved filters or not sent",
@@ -841,6 +853,47 @@ function partQ() {
   const cbody = JSON.stringify(cr.requests);
   check("the company search sends the Clay sizes and industries left out",
     cr.requests.length > 0 && cbody.includes('"range":[{"start":51,"end":500}]') && cbody.includes("food and beverage services"), cr.blockers.join("; "));
+
+  section("Q7. LinkedIn's order is the AI Ark searches' (P3): a save first, the Clay lists second, the standard lists third");
+  const comp = competitorsFrom({ id: "l7", name: "Janitorial & facility-service competitors", items: ["quux mop crew", "zorb floor care"] });
+  const savedRow = { ...EMPTY_PEOPLE_FILTERS, titles: ["Saved Quux"], employee_bands: [{ start: 3, end: 30 }], exclude_industries: ["dental"], version: "saved-7" };
+  const resolve = (kind, clay, saved, clientType = "Cleaning") =>
+    resolveLinkedin({ tag: "LITEST_Q7", kind, row: rowOf(kind, clay), targeting: rules, starter, saved, clientType, competitors: comp });
+  const order = [];
+  for (const kind of ["people", "companies"]) {
+    const clay = kind === "people" ? fp : fc;
+    for (const type of ["Cleaning", "OS"]) {
+      order.push(`${kind}/${type}:${resolve(kind, clay, savedRow, type).filters.from},${resolve(kind, clay, null, type).filters.from},${resolve(kind, null, null, type).filters.from}`);
+    }
+  }
+  check("for people and company searches, whatever the client's type: saved, then clay, then the standard lists",
+    order.every((x) => x.endsWith(":saved,clay,cleaning")), order.join(" | "));
+  const sentOf = (e) => {
+    const built = e.kind === "people" ? linkedinPeopleRequests({ effective: e, geo: GEO }) : linkedinCompanyRequests({ effective: e, geo: GEO });
+    return { built, body: JSON.stringify(built.requests) };
+  };
+  const gaps = [];
+  for (const kind of ["people", "companies"]) {
+    const clay = kind === "people" ? fp : fc;
+    for (const [label, e] of [["a save", resolve(kind, clay, savedRow)], ["the Clay lists", resolve(kind, clay, null)], ["the standard lists", resolve(kind, null, null)]]) {
+      const { built } = sentOf(e);
+      const kws = built.requests.map((q) => q.account?.keyword?.any?.exclude?.content ?? []);
+      const places = built.requests.flatMap((q) => (kind === "people" ? q.contact?.location?.any?.include : q.account?.location?.any?.include) ?? []);
+      const ok = built.requests.length > 0 && kws.every((kw) => ["quux mop crew", "zorb floor care", "quuxable diner", ...CLEANING_EXCLUDE_KEYWORDS].every((t) => kw.some((k) => hasWords(t, k)))) &&
+        places.length > 0 && places.every((x) => x.startsWith("Quuxville")) && built.requests.every((q) => q.account?.type);
+      if (!ok) gaps.push(`${kind}, ${label}: ${JSON.stringify({ n: built.requests.length, kw: kws[0]?.slice(-4), places: places.slice(0, 2), blockers: built.blockers })}`);
+    }
+  }
+  check("whichever lists are used: the standard keywords, the competitors list, the client's own keywords, company types and its places in every search",
+    gaps.length === 0, gaps.join(" | "));
+  const peopleBody = (e) => sentOf(e).body;
+  check("the people search sends the save's titles under a save, the Clay titles with nothing saved, the standard titles with neither",
+    peopleBody(resolve("people", fp, savedRow)).includes("Saved Quux") && !peopleBody(resolve("people", fp, savedRow)).includes("Zorb Captain") &&
+      peopleBody(resolve("people", fp, null)).includes("Zorb Captain") && !peopleBody(resolve("people", fp, null)).includes("Saved Quux") &&
+      peopleBody(resolve("people", null, null)).includes(condensePhrases(CLEANING_TITLES)[0]));
+  const cs = sentOf(resolve("companies", fc, savedRow)).built.requests[0]?.account;
+  check("the company search under a save: the save's size and industries left out, not the Clay ones",
+    JSON.stringify(cs?.employeeSize?.range) === '[{"start":3,"end":30}]' && JSON.stringify(cs?.industries?.any?.exclude?.content) === '["dental"]');
 }
 
 async function partQdb(geo) {
@@ -873,6 +926,12 @@ async function partQdb(geo) {
     check("the column holds an object or nothing (a check refuses a list)", refused?.code === "23514", refused?.message ?? "no error");
     const live = await linkedinSettingsFor(c, { tag: T, kind: "people" });
     check("read live: the client's LinkedIn people search uses its Clay lists", live.filters.from === "clay" && live.filters.peoplePerCompany === 7);
+    await c.query(`INSERT INTO client_people_filters (client_tag, titles, title_mode) VALUES ($1, $2, 'WORD')`, [T, ["Saved Quux By Hand"]]);
+    const liveSaved = await linkedinSettingsFor(c, { tag: T, kind: "people" });
+    check("... a save on the AI Ark tab comes first (P3): read live, its titles, the Clay search's people a company kept, a new version",
+      liveSaved.filters.from === "saved" && JSON.stringify(liveSaved.filters.value.titles) === '["Saved Quux By Hand"]' && liveSaved.filters.peoplePerCompany === 7 &&
+        liveSaved.filters.clayStored === true && liveSaved.version !== live.version && liveSaved.versions.own === live.versions.own);
+    await c.query(`DELETE FROM client_people_filters WHERE client_tag = $1`, [T]);
     const saved = await saveLinkedinSettings(c, { tag: T, kind: "people", input: { ...ownOf(r1), exclude_keywords: ["quux by hand"] }, version: live.versions.own, userId: randomUUID(), geo });
     const r2 = await readLinkedinRow(c, T, "people");
     check("a manager's save keeps the Clay lists",

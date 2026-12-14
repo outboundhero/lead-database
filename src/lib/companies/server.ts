@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg";
-import { buildCompanyRequests } from "../../../scripts/lib/aiark/company-filters.mjs";
+import { buildCompanyRequests, companyFiltersFor as companyFiltersRule } from "../../../scripts/lib/aiark/company-filters.mjs";
 import { placeLists } from "../../../scripts/lib/aiark/filters.mjs";
 import { COMPANY_SERIES_MAX } from "../../../scripts/lib/aiark/company-runs.mjs";
 import { standardFor } from "../../../scripts/lib/aiark/standard-filters.mjs";
@@ -16,7 +16,7 @@ import {
 import { backfillFrom, cleanDatabaseBackfill } from "../../../scripts/lib/backfill/settings.mjs";
 import { cleanNewLeadBatches, newLeadBatchesFrom } from "../../../scripts/lib/new-leads/settings.mjs";
 import { questionSettingsFrom } from "../../../scripts/lib/questions/settings.mjs";
-import { competitorsFor, geo, modes, peopleOrDefaults } from "@/lib/aiark/server";
+import { competitorsFor, geo, listsVersionOf, modes, peopleOrDefaults } from "@/lib/aiark/server";
 import type { RowStatus, WorkerState } from "@/lib/enrich/types";
 import { contactsFor } from "./people";
 import {
@@ -27,6 +27,7 @@ import {
   type CompanyCountResult,
   type CompanyCounts,
   type CompanyFilters,
+  type CompanyFiltersInUse,
   type CompanyPlan,
   type CompanyPlanReport,
   type CompanyRow,
@@ -55,6 +56,7 @@ import {
 } from "./types";
 
 export {
+  aiArkClayLists,
   cleanTag,
   clientInfo,
   competitorsFor,
@@ -91,12 +93,37 @@ export function companyModes() {
 
 // ── Company filters and the plan ────────────────────────────────────────────
 
+type ClayLists = NonNullable<Parameters<typeof peopleOrDefaults>[2]>;
+type ClayNotSent = NonNullable<CompanyFiltersInUse["clay"]>["notSent"][number];
+type ClayRenamed = NonNullable<CompanyFiltersInUse["clay"]>["renamed"][number];
+
 /**
- * The company filters a pull uses: the size and industries saved on the AI
- * Ark tab, or a cleaning client's standard ones while nothing is saved. Job
- * titles, seniority and departments are people filters and are not used.
+ * The company filters a pull uses, in the one list order (P3,
+ * companyFiltersFor in company-filters.mjs): the size and industries saved on
+ * the AI Ark tab, else the client's company Clay lists (`clay`: given only
+ * while it is on the "Clay lists in AI Ark searches" switch, aiArkClayLists),
+ * else a cleaning client's standard ones. Job titles, seniority and
+ * departments are people filters and are not used. version is what a count or
+ * pull sends back: the save's (null when nothing is saved), or "clay:<the Clay
+ * lists' version>"; without the Clay lists the answer is as before P3.
  */
-export function companyFiltersFor(saved: Record<string, unknown> | null, clientType: string | null) {
+export function companyFiltersFor(saved: Record<string, unknown> | null, clientType: string | null, clay: ClayLists | null = null): CompanyFiltersInUse {
+  const rule = companyFiltersRule(saved, clientType, { clay }) as {
+    defaultsFrom: "clay" | "cleaning" | null;
+    value: CompanyFilters;
+    clay?: { notSent: ClayNotSent[]; renamed: ClayRenamed[]; version: string };
+  };
+  if (rule.defaultsFrom === "clay" && rule.clay) {
+    return {
+      saved: false,
+      updatedAt: null,
+      version: listsVersionOf("clay", rule.clay.version),
+      defaultsFrom: "clay",
+      value: rule.value,
+      clay: { notSent: rule.clay.notSent, renamed: rule.clay.renamed },
+    };
+  }
+  // A save, the standard lists or none: exactly as before P3.
   const p = peopleOrDefaults(saved, clientType);
   const value: CompanyFilters = {
     employee_bands: p.value.employee_bands,
@@ -107,7 +134,7 @@ export function companyFiltersFor(saved: Record<string, unknown> | null, clientT
     saved: p.saved,
     updatedAt: p.updatedAt,
     version: p.version,
-    defaultsFrom: (p.defaultsFrom === "cleaning" ? "cleaning" : null) as "cleaning" | null,
+    defaultsFrom: p.defaultsFrom === "cleaning" ? "cleaning" : null,
     value,
   };
 }
@@ -171,7 +198,8 @@ export function companyPlanView(...args: Parameters<typeof companyPlan>): Compan
 
 /**
  * The settings rows this tab reads and its sheet edits (linkedin_sources:
- * migration 128; promotion: 126, its switch and client list only;
+ * migration 128; aiark_clay_lists: P3, no migration, a missing row reads as
+ * off; promotion: 126, its switch and client list only;
  * overlap_sharing, weekly_topup, never_contact_inboxes: migrations 134 to 136;
  * database_backfill: 138, read by scripts/lib/backfill/settings.mjs, since the
  * worker's settingsFrom does not know it; question_variables: 139, read by
@@ -181,6 +209,7 @@ export function companyPlanView(...args: Parameters<typeof companyPlan>): Compan
 const SETTING_KEYS = [
   "company_pipeline", "people_pipeline", "personalisation", "spend_caps", "models", "linkedin_sources", "promotion",
   "overlap_sharing", "weekly_topup", "never_contact_inboxes", "database_backfill", "question_variables", "new_lead_batches",
+  "aiark_clay_lists",
 ];
 /** The largest pull in the settings, the size of one part of a pull: aiark_company_runs.size_requested takes at most 10,000. */
 export const PULL_SIZE_LIMIT = 10_000;
@@ -215,6 +244,8 @@ export function normalizeSettings(rows: { key: string; value: unknown }[]): Pipe
     spend_caps: s.spend_caps as PipelineSettings["spend_caps"],
     models: s.models as PipelineSettings["models"],
     linkedin_sources: { enabled: s.linkedin_sources.enabled, tags: [...s.linkedin_sources.tags], people_per_company: s.linkedin_sources.people_per_company },
+    // A missing row (before its first save) reads as switched off.
+    aiark_clay_lists: { enabled: s.aiark_clay_lists.enabled, tags: [...s.aiark_clay_lists.tags] },
     // Promotion's switch and client list, the push into campaigns (140), and what the sheet says of it; min_fit_score
     // and batch_max stay server side.
     promotion: {
@@ -352,6 +383,8 @@ type SettingsRows = {
   models: Record<string, unknown>;
   /** Only when the sheet sent it: left out, the stored row is kept as it is. */
   linkedin_sources?: Record<string, unknown>;
+  /** Only when the sheet sent it and it changes (P3: the row is made by its first save). */
+  aiark_clay_lists?: Record<string, unknown>;
   /** The four below: only when the sheet sent them and they change. */
   promotion?: Record<string, unknown>;
   overlap_sharing?: Record<string, unknown>;
@@ -377,7 +410,9 @@ const PEOPLE_PER_COMPANY_MAX = 100;
  * kept. So is promotion (126): only its switch, its client list and the
  * push into campaigns (140, auto_push) are taken, merged over the stored row
  * (batch_max, require_question, source_label and min_fit_score stay as
- * stored), and the row is written only when they change.
+ * stored), and the row is written only when they change. So is
+ * aiark_clay_lists (P3, "Clay lists in AI Ark searches": the switch and its
+ * client list), written only when it changes; its first save makes its row.
  */
 export function cleanSettingsInput(
   input: unknown,
@@ -462,6 +497,18 @@ export function cleanSettingsInput(
         tags: cleanTags(ls.tags, "LinkedIn searches", errors),
         people_per_company: whole(ls.people_per_company, 1, PEOPLE_PER_COMPANY_MAX, "People a company (LinkedIn people runs)"),
       };
+    }
+  }
+  // Clay lists in AI Ark searches (P3): the switch and its client list. Left out (an older sheet): kept as stored, not
+  // written. No migration: the row is made by the first save that changes it.
+  let clayLists: { enabled: boolean; tags: string[] } | null = null;
+  if (body.aiark_clay_lists !== undefined) {
+    const raw = body.aiark_clay_lists;
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      errors.push("Clay lists in AI Ark searches: must be the switch and its client list.");
+    } else {
+      const cl = raw as Record<string, unknown>;
+      clayLists = { enabled: bool(cl.enabled, "Clay lists in AI Ark searches"), tags: cleanTags(cl.tags, "Clay lists in AI Ark searches", errors) };
     }
   }
   // Promotion into leads (126): the switch and its client list, as the other
@@ -590,6 +637,14 @@ export function cleanSettingsInput(
     diff("LinkedIn searches", l0.enabled, linkedin.enabled, said);
     diff("LinkedIn searches' clients", l0.tags, linkedin.tags, listText);
     diff("people a company (LinkedIn)", l0.people_per_company, linkedin.people_per_company);
+  }
+  const beforeClayLists = changes.length;
+  let clayListsChanged = false;
+  if (clayLists) {
+    const a0 = current.aiark_clay_lists;
+    diff("Clay lists in AI Ark searches", a0.enabled, clayLists.enabled, said);
+    diff("Clay lists in AI Ark searches' clients", a0.tags, clayLists.tags, listText);
+    clayListsChanged = changes.length > beforeClayLists;
   }
   // The four rows below are written only when they change (a save of the
   // sheet that leaves them alone writes nothing to them).
@@ -728,6 +783,7 @@ export function cleanSettingsInput(
       },
       models,
       ...(linkedin ? { linkedin_sources: { ...obj(stored.linkedin_sources), ...linkedin } } : {}),
+      ...(clayLists && clayListsChanged ? { aiark_clay_lists: { ...obj(stored.aiark_clay_lists), ...clayLists } } : {}),
       // The rest of the row (batch_max, require_question, source_label, min_fit_score) stays as stored.
       ...(promotion && promotionChanged ? { promotion: { ...obj(stored.promotion), ...promotion } } : {}),
       ...(sharing && sharingChanged ? { overlap_sharing: { ...obj(stored.overlap_sharing), ...sharing } } : {}),
@@ -778,6 +834,7 @@ export function settingsInputOf(v: PipelineSettings): SettingsInput {
     },
     models,
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
+    aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] },
     promotion: { promote_to_leads: v.promotion.promote_to_leads, tags: [...v.promotion.tags], auto_push: v.promotion.auto_push },
     overlap_sharing: {
       ...v.overlap_sharing,

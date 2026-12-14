@@ -62,6 +62,10 @@ import { newLeadBudget, nextBatchDay } from "../../../scripts/lib/new-leads/sett
 // per credit (needed to switch on), the lowest AI Ark balance, the batch days
 // and start hour (UTC). Saving with the switch turned on sets the first batch
 // to the next batch day. Nothing runs the batches yet (step 5).
+// And Clay lists in AI Ark searches (P3, no migration, shipped off): the switch
+// and its clients. A listed client's AI Ark searches use its own Clay lists
+// while nothing is saved on the AI Ark tab (the one list order); a client is
+// added after its counts are checked.
 
 const NOT_SENT = "__not_sent"; // a Select item can't have an empty value
 
@@ -90,6 +94,7 @@ function toInput(v: PipelineSettings): SettingsInput {
     },
     models,
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
+    ...(v.aiark_clay_lists ? { aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] } } : {}),
     promotion: { promote_to_leads: v.promotion.promote_to_leads, tags: [...v.promotion.tags], auto_push: v.promotion.auto_push },
     overlap_sharing: {
       ...v.overlap_sharing,
@@ -354,6 +359,9 @@ export function SettingsSheet({
   type LinkedinInput = NonNullable<SettingsInput["linkedin_sources"]>;
   const setLinkedin = <K extends keyof LinkedinInput>(k: K, v: LinkedinInput[K]) =>
     setForm((f) => (f?.linkedin_sources ? { ...f, linkedin_sources: { ...f.linkedin_sources, [k]: v } } : f));
+  type ClayListsInput = NonNullable<SettingsInput["aiark_clay_lists"]>;
+  const setClayLists = <K extends keyof ClayListsInput>(k: K, v: ClayListsInput[K]) =>
+    setForm((f) => (f?.aiark_clay_lists ? { ...f, aiark_clay_lists: { ...f.aiark_clay_lists, [k]: v } } : f));
   const setPromotion = <K extends keyof PromotionInput>(k: K, v: PromotionInput[K]) =>
     setForm((f) => (f?.promotion ? { ...f, promotion: { ...f.promotion, [k]: v } } : f));
   const setSharing = <K extends keyof OverlapSharingSettings>(k: K, v: OverlapSharingSettings[K]) =>
@@ -408,6 +416,7 @@ export function SettingsSheet({
   const pp = form?.people_pipeline;
   const ps = form?.personalisation;
   const ls = form?.linkedin_sources;
+  const cl = form?.aiark_clay_lists;
   const pr = form?.promotion;
   const prView = state?.value.promotion;
   const os = form?.overlap_sharing;
@@ -541,6 +550,29 @@ export function SettingsSheet({
                   </div>
                   <p className="text-[12px] leading-relaxed text-muted-foreground">
                     A {LINKEDIN_SHOWN} company search also needs company pulls on for the client; its people search needs people runs on.
+                  </p>
+                </Section>
+              )}
+
+              {cl && (
+                <Section>
+                  <Switch
+                    label="Clay lists in AI Ark searches"
+                    hint={
+                      cl.enabled
+                        ? `On, for the clients listed below: when nothing is saved on the AI Ark tab, their AI Ark searches (Pull people, Pull companies and the weekly top-up's pulls) use their own Clay lists in place of the standard cleaning lists: people lists for people searches, company lists for company searches. A list saved on the AI Ark tab still comes first. Their ${LINKEDIN_SHOWN} searches use the same order.`
+                        : `Off: AI Ark searches use the lists saved on the AI Ark tab, else the standard cleaning lists, as before. ${LINKEDIN_SHOWN} searches use each client's Clay lists either way, unless something is saved on the AI Ark tab.`
+                    }
+                    checked={cl.enabled}
+                    onChange={(v) => setClayLists("enabled", v)}
+                  />
+                  <Clients label="Clay lists in AI Ark searches" tags={cl.tags} onChange={(t) => setClayLists("tags", t)} />
+                  <p className="text-[12px] leading-relaxed text-muted-foreground">
+                    A client&apos;s Clay lists can find more or fewer people and companies than the standard lists, so check its counts first: count
+                    on the AI Ark tab before adding it, then add it, reload the tab and count again. A count costs a few credits and buys no one; the
+                    client&apos;s weekly top-up pulls use the same lists as its other AI Ark searches. Whichever lists are used, a client&apos;s
+                    exclusion terms and the places from its sending rules always go, and for cleaning clients the standard keywords and the
+                    competitors list too. A client with no Clay lists keeps the standard lists.
                   </p>
                 </Section>
               )}

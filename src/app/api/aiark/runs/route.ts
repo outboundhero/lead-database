@@ -9,12 +9,14 @@ import { PART_SIZE, PULL_MAX, type RunMode, type RunStrategy } from "@/lib/aiark
 // GET  /api/aiark/runs?tag=ABC — a client's AI Ark runs, newest first, and the
 //      worker's heartbeat (the tab polls this while a run is going).
 // POST /api/aiark/runs {tag, mode, strategy, size, matchCount, peopleVersion,
-//      rulesVersion, places?, topupPullId?}: queues a pull. It uses the
-//      client's SAVED people filters (with none saved, a cleaning client's
-//      standard filters) and its current rules, never filters from the request.
-//      The page sends the versions of both it loaded, and a 409 with `changed`
-//      answers any change since (the page then reloads them), so a run is what
-//      the tab showed. A count must come first (matchCount). One active run per
+//      rulesVersion, listsVersion?, places?, topupPullId?}: queues a pull. It
+//      uses the lists in the one list order (P3): the client's SAVED people
+//      filters, else its Clay people lists while it is on the "Clay lists in AI
+//      Ark searches" switch, else a cleaning client's standard filters; and its
+//      current rules, never filters from the request. The page sends the
+//      versions it loaded (listsVersion: the lists in use, peopleFor's), and a
+//      409 with `changed` answers any change since (the page then reloads
+//      them), so a run is what the tab showed. A count must come first (matchCount). One active run per
 //      client. The enrichment worker does the pulling. Manager and up: a live
 //      run spends AI Ark credits.
 //
@@ -59,7 +61,7 @@ export async function POST(req: NextRequest) {
   const auth = await requireRole("manager");
   if ("error" in auth) return auth.error;
   let body: {
-    tag?: unknown; mode?: unknown; strategy?: unknown; size?: unknown; matchCount?: unknown; peopleVersion?: unknown; rulesVersion?: unknown;
+    tag?: unknown; mode?: unknown; strategy?: unknown; size?: unknown; matchCount?: unknown; peopleVersion?: unknown; rulesVersion?: unknown; listsVersion?: unknown;
     places?: unknown; topupPullId?: unknown;
   };
   try {
@@ -91,6 +93,8 @@ export async function POST(req: NextRequest) {
   }
   const peopleVersion = typeof body.peopleVersion === "string" ? body.peopleVersion : null;
   const rulesVersion = typeof body.rulesVersion === "string" ? body.rulesVersion : null;
+  // Left out (the Low places tab, an older page): not checked, as before P3.
+  const listsVersion = typeof body.listsVersion === "string" ? body.listsVersion : undefined;
   if (body.places !== undefined && body.places !== null && !Array.isArray(body.places)) {
     return NextResponse.json({ error: "places must be a list of the client's own places" }, { status: 400 });
   }
@@ -109,7 +113,7 @@ export async function POST(req: NextRequest) {
           strategy,
           size,
           matchCount,
-          versions: { people: peopleVersion, rules: rulesVersion },
+          versions: { people: peopleVersion, rules: rulesVersion, ...(listsVersion !== undefined ? { lists: listsVersion } : {}) },
           places,
           topupPullId,
           createdBy: auth.user.id,

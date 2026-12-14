@@ -2837,7 +2837,9 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   bullet, the default), **Pull companies** and **Find people** (see "Pulls on the AI Ark
   tab" under "LinkedIn sources"). Pull people: pick a client, see what AI Ark will be asked
   (locations and exclusion terms from `client_targeting`, job titles / seniority /
-  company size from `client_people_filters`), count (People Preview, 1 credit a
+  company size from `client_people_filters`, else, since P3, the client's Clay lists while
+  it is on "Clay lists in AI Ark searches", else the standard lists: see "One list order: the
+  Clay lists in AI Ark searches (P3)"), count (People Preview, 1 credit a
   search), then pull. Each pull is an `aiark_runs` row and its own Clay-tab table
   (kind `ai_ark`), where every person gets an Outcome ("Ready to add", "No email",
   "Outside the client's area" …). `aiark_people` keeps single runs from buying
@@ -2931,7 +2933,9 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   keywords as the limit below allows, broadest first; the rest are re-checked by
   the Outcome after the pull, when the person is already paid for. Titles, size and
   industries are defaults: a pull with nothing saved uses them, and a client's
-  saved filters replace them. Keywords and company types always apply. AI Ark's size
+  saved filters replace them (since P3 a client on "Clay lists in AI Ark searches" with
+  Clay lists uses those before these: see "One list order: the Clay lists in AI Ark searches
+  (P3)"). Keywords and company types always apply. AI Ark's size
   filter takes ranges only, so the brief's "plus unknown size" can't be sent.
 - **The built-in competitors list in AI Ark searches** (`scripts/lib/aiark/competitors.mjs`,
   2026-11-21, no migration). Every AI Ark search that sends the standard keywords also
@@ -4209,17 +4213,22 @@ spends nothing.
   type. A client's saved AI Ark people filters (`client_people_filters`) replace the titles,
   sizes and industries; the standard keywords and company types always go. The AI Ark tab
   keeps its own rule (standard filters for `Cleaning` clients only): one function, two scopes.
+  Since P3 (2026-12-12) both scopes read one list order: a save, then the client's Clay lists,
+  then the standard lists (see "One list order: the Clay lists in AI Ark searches (P3)").
 - **Each client's own Clay search lists (migration 147, 2026-12-05, user: "load them", so a
   LinkedIn pull finds the people Clay did):** `client_linkedin_settings.clay_filters` holds,
   per client and kind, the job titles, the title match (Clay's smart is `SMART`, "contain"
   `WORD`, exact keyword match `STRICT`), titles left out, seniority, company sizes (Clay's
   bands as AI Ark ranges, touching ones joined, clipped to an employee range), industries
   to find and to leave out, and people a company of the client's Clay search
-  (`scripts/lib/aiark/clay-lists.mjs`). When a row holds them, that client's LinkedIn
-  searches use them in place of the saved AI Ark filters and the standard ones
+  (`scripts/lib/aiark/clay-lists.mjs`). When a row holds them and nothing is saved on the AI
+  Ark tab, that client's LinkedIn searches use them in place of the standard ones
   (`filters.from` `clay`; the standard keywords, the competitors list and company types
-  still go), and a LinkedIn people run takes its people a company over the settings sheet's.
-  The AI Ark tab never reads them. An industry is sent as AI Ark's exact catalog value
+  still go), and a LinkedIn people run takes its people a company over the settings sheet's
+  (under a save too: a save holds no people a company). ⚠ Until P3 (2026-12-12) they also
+  won over a save; since P3 a save on the AI Ark tab comes first, and the AI Ark searches
+  read them too for a client on "Clay lists in AI Ark searches" (see "One list order: the
+  Clay lists in AI Ark searches (P3)"). An industry is sent as AI Ark's exact catalog value
   (`scripts/lib/aiark/industries.mjs`: static.ai-ark.com/ark/industries.csv as read
   2026-12-05, 902 values, plus LinkedIn's pre-2022 names for the same industry, e.g.
   "Government Relations" is "government relations services"); LinkedIn's finer 2022
@@ -4572,6 +4581,94 @@ spends nothing.
   resolver and request bodies, a people run's people a company, the seed's writes, a
   manager's save keeping them and `--clay-filters-only`. The six suites of phases 2 and 3 must
   still pass.
+
+### One list order: the Clay lists in AI Ark searches (P3, no migration)
+
+2026-12-12, the user: "yes start step 3 and 4" (step 3 is the build plan's P3, "One list
+order; AI Ark searches use Clay lists", with the decision "one list order for both
+searches"). The AI Ark
+searches and the LinkedIn (AI Ark data) searches pick their titles, sizes and industries in
+one order (`filtersFor` in `scripts/lib/aiark/standard-filters.mjs`, written once):
+
+1. the lists a manager saved on the AI Ark tab (`client_people_filters`, the People filters);
+2. else the client's own Clay lists (`client_linkedin_settings.clay_filters`, migration 147,
+   read through `clayFiltersOf`): the people lists for people searches, the company lists
+   (sizes and industries only) for company searches;
+3. else the standard cleaning lists (`cleaning-filters.mjs`; on AI Ark searches only for a
+   client whose type is exactly `Cleaning`, on LinkedIn for every client);
+4. else none: a non-cleaning client with no lists is refused with the plan's plain reason
+   ("Choose job titles, seniority or departments first …", code `no_people_filters`), as
+   before; its company pulls ask for any size and industry, as before. A weekly top-up pull
+   of such a client is refused with "… has no lists for AI Ark searches …" (the Low places
+   tab says "No lists for AI Ark searches").
+
+- **LinkedIn's order changed to match:** before P3 its Clay lists won over a save. No client
+  had a save (0 rows in `client_people_filters` on 12-11), so no live LinkedIn search
+  changed. A save holds no people a company, so a LinkedIn people run keeps the Clay
+  search's under a save. The resolver's `filters.clayStored` says the row holds Clay lists,
+  used or not (the LinkedIn card says a save replaces them).
+- **The switch "Clay lists in AI Ark searches"** (`enrich_settings.aiark_clay_lists`
+  `{ enabled, tags }`, flag `aiark_clay_lists`; settings sheet, admins): **ships off, no
+  client**, and a missing row reads as off, so it needs no migration (the sheet's first save
+  that changes it makes the row). The AI Ark searches read the Clay lists only for a listed
+  client (`aiArkClayLists` in `scripts/lib/aiark/start-run.mjs`: off, the lists are not even
+  read, and every answer is exactly as before P3). It covers the AI Ark tab's Pull people
+  (setup, count, `startRun`), the weekly top-up's pulls (`preparePull`, and `startRun` for
+  their start) and Pull companies (the companies setup, count and runs routes). Not covered:
+  the Companies people runs "At its companies (AI Ark)" (`excludedTitlesFor`: the tracks'
+  titles, and a save's or the standard titles left out, as before). The plan's go: switch it
+  on per client after comparing counts on 3 to 5 clients (count with the switch off, add the
+  client, reload, count again).
+- **Always sent, whichever lists are used:** the client's exclusion keywords
+  (`client_targeting.exclude_terms` on AI Ark searches; its own LinkedIn keywords on
+  LinkedIn), the places from its sending rules, and wherever the standard keywords go (every
+  AI Ark search of a `Cleaning` client, every LinkedIn search) the standard keywords, the
+  built-in competitors list and the company types. These are not lists of the order, so a
+  save or the Clay lists never drop them. "Canada Cleaning" and other types still get no
+  standard keywords or competitors list on AI Ark searches (D-P4-7, unchanged).
+- **What a search keeps and checks:** `peopleFor` (start-run.mjs) answers `from`
+  (`saved`, `clay`, `cleaning`, `none`), `defaultsFrom` `clay` with the Clay lists, their
+  `clay.notSent`, `clay.renamed` and `clay.peoplePerCompany` (an AI Ark search has no
+  people-a-company limit), and `listsVersion` (`saved:<updated_at>`, `clay:<16 hex of the
+  sha256 of the checked lists>` from `clayFiltersOf`'s `version`, `cleaning`, `none`). The
+  AI Ark tab sends `listsVersion` with a pull (`versions.lists` in `startRun`): a switch or
+  Clay list changed since the page loaded answers 409 `changed`; the Low places tab and the
+  topup-worker send none, so they are checked as before. A pull that used the Clay lists
+  keeps `filters.lists_from` `clay` and `lists_version`; every other pull's filters are as
+  before. Company filters (`companyFiltersFor` in company-filters.mjs) answer `defaultsFrom`
+  `clay` and `clay` (not sent, renamed, version) with the Clay lists, and the shape of
+  before without them; the routes' `filters.version` (sent back as `filtersVersion`) is the
+  save's version as before, or `clay:<version>`, and a company pull keeps `defaults_from`
+  `clay`. Parts of a pull in parts copy the first part's filters, so a switch flipped
+  mid-chain changes nothing in it.
+- **The AI Ark tab:** the People filters card says which lists are in use ("Saved on the AI
+  Ark tab on <date>", "Using this client's Clay lists", "Standard cleaning lists", "No lists
+  yet"), shows every list in full in the editor, and with the Clay lists the Clay values AI
+  Ark can't take as "Not sent to AI Ark" under their reasons (`NotSent` from
+  `linkedin-lists.tsx`: job functions and keywords to find are not carried over, industries
+  and seniorities AI Ark lacks), the industries sent under AI Ark's name, and the Clay
+  search's people a company. The editor starts from the lists in use, so a save changes only
+  what the manager edits. A client's first save, while it holds Clay lists, asks first: a
+  save replaces the Clay lists for both searches (AI Ark and LinkedIn (AI Ark data)), people
+  and companies; it says when its company Clay lists hold other sizes or industries than the
+  people lists the card starts from (`clayLists.companyListsDiffer`), and, for a client off
+  the switch, that an admin can add it first so the editor starts from its Clay lists. A
+  client off the switch with Clay lists is told its LinkedIn searches use them and its AI Ark
+  searches will once it is added. The Pull companies panel's "Company filters (AI Ark
+  search)" card says the same of the company lists, with their values not sent. The
+  LinkedIn card reloads after a People filters save (`reloadKey`) and says a save replaces
+  the Clay lists.
+- ⚠ **Deploy:** web only; no migration. The topup-worker (hourly cron) prepares and starts
+  the weekly top-up's pulls with this code (`preparePull`, `startRun`): until its service
+  runs this commit it ignores the switch and pulls with the standard lists. Deploy it before
+  putting on the switch a client whose top-up pulls are prepared or start on their own.
+- **Tests:** `test-aiark.mjs` A6 (the people order, not sent, the competitors list and the
+  sheet terms with the Clay lists, the switch's reader) and B20 (`startRun` and
+  `preparePull` with the switch off, on, and on under a save, in rolled-back transactions);
+  `test-companies.mjs` A11 (the company order) and B15 (the setup, count and runs routes and
+  the settings sheet with the switch); `test-linkedin.mjs` Q4, Q5 (read live) and Q7
+  (LinkedIn's new order: a save first, the Clay lists second, the standard lists third;
+  keywords and the competitors list with each).
 
 ### Inbound URLs (migration 129)
 

@@ -179,6 +179,7 @@ function standardOf(e: Effective): LinkedinSettingsView["standard"] {
   const list = e.competitors ?? COMPETITORS_FALLBACK;
   return {
     from: e.filters.from,
+    clayStored: Boolean(e.filters.clayStored),
     titles: f.titles?.length ?? 0,
     titleMode: f.title_mode ?? "WORD",
     excludeTitles: f.exclude_titles?.length ?? 0,

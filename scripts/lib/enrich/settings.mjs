@@ -31,6 +31,11 @@
 // fn_client_pool_value, 134) and inboxPatternOf() the "is the filter loaded"
 // rule (SQL twin: fn_never_contact_inbox_pattern_value, 136). The cleanX()
 // functions check the settings sheet's edits before a save.
+//
+// aiark_clay_lists (P3, 2026-12-12, no migration: a missing row reads as off)
+// is the switch "Clay lists in AI Ark searches" with its client list: for a
+// listed client, the AI Ark searches use its own Clay lists when nothing is
+// saved on the AI Ark tab (the one list order, standard-filters.mjs).
 
 import { createHash } from "node:crypto";
 
@@ -73,6 +78,7 @@ export const FLAGS = [
   "company_pipeline", "auto_buy", "promotion", "promotion_push", "fit_gate", "fit_scoring",
   "linkedin_sources", "linkedin_companies", "linkedin_people",
   "overlap_sharing", "share_push", "share_tag_writes", "weekly_topup", "topup_pull", "never_contact_inboxes",
+  "aiark_clay_lists",
 ];
 
 /** A sharing pool's name (overlap_sharing.pools), as fn_client_pool_value() reads it (134). */
@@ -212,6 +218,12 @@ export const SETTINGS_DEFAULTS = frozen({
   fit_gate_refresh: { pending: false, since: null },
   /** One switch for both LinkedIn sources, with its client list (D-P4-7), and the people a company (D-P4-6). */
   linkedin_sources: { enabled: false, tags: [], people_per_company: PEOPLE_PER_COMPANY },
+  /**
+   * Clay lists in AI Ark searches (P3): off, no client. For a listed client, its AI Ark people and
+   * company searches use its own Clay lists (client_linkedin_settings.clay_filters, migration 147)
+   * while nothing is saved on the AI Ark tab. No migration: a missing row reads as this.
+   */
+  aiark_clay_lists: { enabled: false, tags: [] },
   /** The excluded keywords of a client with no LinkedIn row (D-P4-5): empty until the seed writes them. */
   linkedin_starter_keywords: { items: [], version: null, source: null, sha256: null, seeded_at: null },
   /**
@@ -798,6 +810,7 @@ function tracksOf(v) {
  *   fit_gate: { enabled: boolean, tags: string[], threshold: number, client_types: string[], require_scored: boolean },
  *   fit_gate_refresh: { pending: boolean, since: string | null },
  *   linkedin_sources: { enabled: boolean, tags: string[], people_per_company: number },
+ *   aiark_clay_lists: { enabled: boolean, tags: string[] },
  *   linkedin_starter_keywords: { items: string[], version: number | null, source: string | null, sha256: string | null, seeded_at: string | null },
  *   overlap_sharing: OverlapSharing,
  *   weekly_topup: WeeklyTopup,
@@ -931,6 +944,9 @@ export function settingsFrom(rows) {
     people_per_company: whole(ls.people_per_company, 1, 100, D.linkedin_sources.people_per_company),
   };
 
+  const cl = objectOr(byKey.get("aiark_clay_lists"));
+  const aiark_clay_lists = { enabled: bool(cl.enabled, D.aiark_clay_lists.enabled), tags: tagsOf(cl.tags) };
+
   const os = objectOr(byKey.get("overlap_sharing"));
   const dos = D.overlap_sharing;
   /** @type {OverlapSharing} */
@@ -994,6 +1010,7 @@ export function settingsFrom(rows) {
     fit_gate,
     fit_gate_refresh,
     linkedin_sources,
+    aiark_clay_lists,
     linkedin_starter_keywords: starterFrom(byKey.get("linkedin_starter_keywords")),
     overlap_sharing,
     weekly_topup,
@@ -1034,6 +1051,8 @@ export function settingsFrom(rows) {
  *                           false without ctx.clientType (the flag pass)
  *   topup_pull              weekly_topup on for the client, pull_mode prepare or auto, tag on pull_tags
  *   never_contact_inboxes   enabled, and the filter loaded (inboxPatternOf; no client list)
+ *   aiark_clay_lists        enabled, tag on aiark_clay_lists.tags: the client's AI Ark searches use its
+ *                           own Clay lists while nothing is saved on the AI Ark tab (P3)
  * An unknown name throws, so a typo can't read as "off" silently.
  *
  * @param {Omit<PipelineSettings, "flagOn"> | PipelineSettings} settings  settingsFrom()'s value
@@ -1106,6 +1125,9 @@ export function flagOn(settings, name, tag, ctx = {}) {
       );
     case "never_contact_inboxes":
       return s.never_contact_inboxes?.enabled === true && typeof s.never_contact_inboxes?.pattern === "string";
+    case "aiark_clay_lists":
+      // Fails closed on a settings object made before P3 (no aiark_clay_lists key).
+      return Boolean(t) && s.aiark_clay_lists?.enabled === true && listed(s.aiark_clay_lists?.tags);
     default:
       throw new Error(`Unknown switch "${name}"`);
   }

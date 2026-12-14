@@ -12,9 +12,13 @@
 //     it paid for counts);
 //   - a live pull only while the enrichment worker is online (a pull queued
 //     with no worker would start spending the moment one appears);
-//   - the client's saved people filters, else a cleaning client's standard
-//     filters (filtersFor, scope "ai_ark"); with neither, nothing starts;
-//   - the versions the tab loaded, when the caller has them;
+//   - the one list order (filtersFor, scope "ai_ark", P3): the client's saved
+//     people filters, else its own Clay people lists while it is on the "Clay
+//     lists in AI Ark searches" switch (aiArkClayLists), else a cleaning
+//     client's standard filters; with none of them, nothing starts;
+//   - the versions the tab loaded, when the caller has them (versions.lists:
+//     the lists in use, so a switch or a Clay list changed since a count
+//     starts nothing);
 //   - the plan's blockers.
 //
 // A cleaning client's search leaves out the built-in competitors list beside
@@ -41,11 +45,12 @@
 
 import { randomUUID } from "node:crypto";
 import { buildRequests, cleanPeopleFilters } from "./filters.mjs";
+import { clayFiltersOf } from "./clay-lists.mjs";
 import { readCompetitors } from "./competitors.mjs";
 import { filtersFor, standardFor } from "./standard-filters.mjs";
 import { placeKeyOf } from "./company-filters.mjs";
 import { ACTIVE_RUN_SQL, brakeFor, createRun, PART_MAX, partMax } from "./runs.mjs";
-import { settingsFrom } from "../enrich/settings.mjs";
+import { flagOn, normTag, settingsFrom } from "../enrich/settings.mjs";
 import { TOPUP_FILTER_KEY } from "../overlap-topup.mjs";
 import { budgetAllows, pullsStartedToday, topupBudget, TOPUP_BUDGET_LOCK } from "../topup/budget.mjs";
 
@@ -136,19 +141,92 @@ export async function savedPeople(db, tag, { lock = false } = {}) {
   return rows[0] ?? null;
 }
 
+// ── Each client's Clay lists in its AI Ark searches (P3) ─────────────────────
+
+/** The switch "Clay lists in AI Ark searches" (enrich_settings.aiark_clay_lists, flagOn in settings.mjs): off, no client. */
+export const CLAY_LISTS_SWITCH = "aiark_clay_lists";
+
 /**
- * The saved filters, or what applies until someone saves: the standard
- * filters for a cleaning client, nothing otherwise (filtersFor(), scope
- * "ai_ark"). from "none" means the client has neither, so a pull is blocked.
+ * Is the client on the "Clay lists in AI Ark searches" switch? `settings` is
+ * settingsFrom()'s value when the caller has it; otherwise the one settings
+ * row is read (a missing row reads as off).
+ *
+ * @param {Db} db
+ * @param {string} tag
+ * @param {{ settings?: any }} [opts]
+ * @returns {Promise<boolean>}
+ */
+export async function clayListsOn(db, tag, { settings = null } = {}) {
+  const s = settings ?? settingsFrom((await db.query(`SELECT key, value FROM enrich_settings WHERE key = $1`, [CLAY_LISTS_SWITCH])).rows);
+  return flagOn(s, CLAY_LISTS_SWITCH, tag);
+}
+
+/**
+ * The client's own Clay lists, per kind (client_linkedin_settings.clay_filters,
+ * migration 147), checked (clayFiltersOf), whether or not its AI Ark searches
+ * use them: null for a kind with none stored. One read.
+ *
+ * @param {Db} db
+ * @param {string} tag
+ * @returns {Promise<{ people: import("./standard-filters.mjs").ClayLists | null, companies: import("./standard-filters.mjs").ClayLists | null }>}
+ */
+export async function clayListsOf(db, tag) {
+  const { rows } = await db.query(`SELECT kind, clay_filters FROM client_linkedin_settings WHERE client_tag = $1`, [normTag(tag)]);
+  const of = (kind) => clayFiltersOf(rows.find((r) => r.kind === kind)?.clay_filters ?? null);
+  return { people: of("people"), companies: of("companies") };
+}
+
+/**
+ * The Clay lists a client's AI Ark searches of one kind use (P3): its own lists
+ * of that kind while it is on the switch (clayListsOn), else null, and then
+ * nothing about its AI Ark searches changes: off, the lists are not even read.
+ * They come after a save on the AI Ark tab (filtersFor).
+ *
+ * @param {Db} db
+ * @param {string} tag
+ * @param {"people" | "companies"} kind
+ * @param {{ settings?: any }} [opts]  settings: settingsFrom()'s value, when the caller has it
+ * @returns {Promise<import("./standard-filters.mjs").ClayLists | null>}
+ */
+export async function aiArkClayLists(db, tag, kind, { settings = null } = {}) {
+  if (!(await clayListsOn(db, tag, { settings }))) return null;
+  return (await clayListsOf(db, tag))[kind];
+}
+
+/**
+ * The version of the lists a client's AI Ark searches use, which the AI Ark
+ * tab sends back with a pull (versions.lists): "saved:<the save's version>",
+ * "clay:<the Clay lists' version>", "cleaning" or "none".
+ *
+ * @param {"saved" | "clay" | "cleaning" | "none"} from
+ * @param {string | null} [version]
+ */
+export function listsVersionOf(from, version = null) {
+  return from === "saved" || from === "clay" ? `${from}:${version ?? ""}` : from;
+}
+
+/**
+ * The lists a client's AI Ark people searches use, in the one list order
+ * (filtersFor(), scope "ai_ark"): its saved filters, else its Clay people
+ * lists when given (`clay`: aiArkClayLists(..., "people"), null for a client
+ * off the switch), else the standard filters for a cleaning client, else none.
+ * from "none" means the client has none of them, so a pull is blocked. With
+ * the Clay lists, `clay` carries their values not sent to AI Ark (with why),
+ * the industries sent under AI Ark's own name, and the Clay search's people a
+ * company (which an AI Ark search doesn't use). listsVersion is what a pull
+ * sends back (listsVersionOf).
  *
  * @param {Record<string, unknown> | null} saved  savedPeople()'s row
  * @param {string | null} clientType
- * @returns {{ saved: boolean, updatedAt: string | null, version: string | null, defaultsFrom: "cleaning" | null,
- *             from: "saved" | "cleaning" | "none", value: any }}
+ * @param {{ clay?: import("./standard-filters.mjs").ClayLists | null }} [opts]
+ * @returns {{ saved: boolean, updatedAt: string | null, version: string | null, defaultsFrom: "cleaning" | "clay" | null,
+ *             from: "saved" | "clay" | "cleaning" | "none", value: any, listsVersion: string,
+ *             clay?: { notSent: Array<{ field: string, value: string, why: string }>, renamed: Array<{ field: string, from: string, to: string }>,
+ *                      peoplePerCompany: number | null, version: string } }}
  */
-export function peopleFor(saved, clientType) {
+export function peopleFor(saved, clientType, { clay = null } = {}) {
   const { updated_at, version, ...stored } = saved ?? {};
-  const r = filtersFor(saved ? stored : null, { clientType, scope: "ai_ark" });
+  const r = filtersFor(saved ? stored : null, { clientType, scope: "ai_ark", clay });
   if (r.from === "saved") {
     return {
       saved: true,
@@ -157,9 +235,25 @@ export function peopleFor(saved, clientType) {
       defaultsFrom: null,
       from: "saved",
       value: cleanPeopleFilters(r.value).value,
+      listsVersion: listsVersionOf("saved", /** @type {string} */ (version)),
     };
   }
-  return { saved: false, updatedAt: null, version: null, defaultsFrom: r.from === "cleaning" ? "cleaning" : null, from: r.from, value: r.value };
+  if (r.from === "clay" && clay) {
+    return {
+      saved: false,
+      updatedAt: null,
+      version: null,
+      defaultsFrom: "clay",
+      from: "clay",
+      value: clay.value,
+      listsVersion: listsVersionOf("clay", clay.version),
+      clay: { notSent: [...clay.notSent], renamed: [...clay.renamed], peoplePerCompany: clay.peoplePerCompany, version: clay.version },
+    };
+  }
+  return {
+    saved: false, updatedAt: null, version: null, defaultsFrom: r.from === "cleaning" ? "cleaning" : null, from: r.from, value: r.value,
+    listsVersion: listsVersionOf(r.from === "cleaning" ? "cleaning" : "none"),
+  };
 }
 
 /**
@@ -281,11 +375,13 @@ export function topupPullRefusal(settings, tag, clientType) {
  *
  * @param {Db} db
  * @param {{ tag: string, mode: "live" | "demo", strategy: "single" | "export", size: number, matchCount?: number | null,
- *           versions?: { people: string | null, rules: string | null } | null, places?: unknown, topupPullId?: string | null,
+ *           versions?: { people: string | null, rules: string | null, lists?: string } | null, places?: unknown, topupPullId?: string | null,
  *           createdBy?: string | null, geo: any, workerOnline?: (db: any) => Promise<boolean>,
  *           workerChecksSize?: (db: any) => Promise<boolean> }} opts
  *   size: people asked for, at most 10,000 one at a time and SERIES_MAX by export job;
- *   versions: null skips the version check (the worker reads the current rows); geo: loadGeo()'s value, or a function giving it.
+ *   versions: null skips the version check (the worker reads the current rows); versions.lists, when given, is the
+ *   listsVersion the page loaded (peopleFor), so a pull starts only on the lists it showed; geo: loadGeo()'s value, or a
+ *   function giving it.
  * @returns {Promise<{ run: any, pull: any | null } | { status: number, error: string, code: string, changed?: boolean }>}
  */
 export async function startRun(db, opts) {
@@ -324,7 +420,16 @@ export async function startRun(db, opts) {
     }
   }
   const clientType = client.client_type ?? null;
-  const people = peopleFor(saved, clientType);
+  // The one list order (P3): a save, else its Clay people lists while it is on the switch, else the standard lists.
+  const people = peopleFor(saved, clientType, { clay: await aiArkClayLists(db, tag, "people") });
+  if (versions && versions.lists !== undefined && versions.lists !== people.listsVersion) {
+    return {
+      status: 409,
+      error: `The lists ${tag}'s AI Ark searches use changed since this page loaded them (its Clay lists, or whether its AI Ark searches use them), so nothing was started.`,
+      changed: true,
+      code: "changed",
+    };
+  }
   // Company size N/A asks AI Ark for any size; only a worker that checks the size after the pull may run it.
   if (mode === "live" && people.value.employee_size_unknown && !(await workerChecksSize(db))) {
     return {
@@ -414,6 +519,8 @@ export async function startRun(db, opts) {
     filters: {
       people: people.value,
       people_updated_at: peopleUpdatedAt,
+      // Only a pull that used the client's Clay lists says so (P3); every other pull's filters are as before.
+      ...(people.from === "clay" ? { lists_from: "clay", lists_version: people.listsVersion } : {}),
       targeting_updated_at: targeting?.updated_at ?? null,
       report: p.report,
       notes: p.notes,

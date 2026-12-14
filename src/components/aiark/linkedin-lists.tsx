@@ -33,10 +33,10 @@ export function notSentGroups(list: LinkedinSettingsView["standard"]["notSent"])
   return [...by].map(([why, values]) => ({ why, values }));
 }
 
-/** Where a search's titles, sizes and industries come from, in a few words. */
+/** Where a search's titles, sizes and industries come from (the one list order: saved, Clay, standard), in a few words. */
 export function listsFromWords(from: LinkedinSettingsView["standard"]["from"] | string | null | undefined): string {
   if (from === "clay") return "this client's own Clay search lists";
-  if (from === "saved") return "this client's filters saved in the People filters";
+  if (from === "saved") return "this client's filters saved in the People filters, which come before its Clay lists";
   return "the standard lists, the same for every client";
 }
 

@@ -54,6 +54,11 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     balance, the batch days (1 to 28, at most 4) and start hour (UTC).
 //     first_batch is the save's own: turning the switch on sets it to the next
 //     batch day, turning it off clears it.
+//     Also optional, left out = kept as stored: aiark_clay_lists (P3, no
+//     migration: a missing row reads as off; the first save that changes it
+//     makes the row), the switch "Clay lists in AI Ark searches" and its client
+//     list: a listed client's AI Ark searches use its own Clay lists while
+//     nothing is saved on the AI Ark tab. Written only when it changes.
 
 export const dynamic = "force-dynamic";
 

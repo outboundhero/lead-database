@@ -41,6 +41,14 @@
 // export pull of every match run as a chain of parts (B17, with parts of a few
 // made-up people through AIARK_PART_MAX), the sizes a pull may ask for (B18) and
 // company size N/A (A1b, B19: any size asked for, the bands checked after).
+//
+// P3 (2026-12-12), one list order for people searches: A6 (no database) a save
+// first, the client's Clay lists second, the standard lists third, the Clay
+// values AI Ark can't take listed as not sent, and the competitors list, the
+// sheet's exclusion terms and the places in every search whichever lists are
+// used; B20 (rolled back) startRun and the weekly top-up's preparePull with the
+// "Clay lists in AI Ark searches" switch off (as before), on, and on under a
+// save, and a pull refused when the lists changed since the page loaded them.
 
 import pg from "pg";
 import ts from "typescript";
@@ -61,7 +69,14 @@ import { cityKey, findState } from "./lib/aiark/geo.mjs";
 import { ck } from "./lib/lead-places.mjs";
 import { advanceOneRun, aiArkFor, createRun, PART_MAX, partMax, runDue, webhookFor } from "./lib/aiark/runs.mjs";
 import { planLists } from "./lib/aiark/list-set.mjs";
-import { ACTIVE_RUN_SQL, enrichWorkerChecksSize, SERIES_MAX, startRun } from "./lib/aiark/start-run.mjs";
+import {
+  ACTIVE_RUN_SQL, aiArkClayLists, clayListsOf, clayListsOn, enrichWorkerChecksSize, listsVersionOf, peopleFor, planFor, SERIES_MAX, startRun,
+} from "./lib/aiark/start-run.mjs";
+import { clayFiltersOf } from "./lib/aiark/clay-lists.mjs";
+import { competitorsFrom, COMPETITORS_LIST_NAME, readCompetitors } from "./lib/aiark/competitors.mjs";
+import { filtersFor } from "./lib/aiark/standard-filters.mjs";
+import { preparePull } from "./lib/topup/pulls.mjs";
+import { settingsFrom } from "./lib/enrich/settings.mjs";
 import { CLIENT_ACTIONS, likelyAddresses, resetClientChecks, wholeTermSource } from "./lib/enrich/client-checks.mjs";
 import { runRow as engineRow } from "./lib/enrich/engine.mjs";
 import { evaluate, makeContext, order } from "./lib/enrich/formula.mjs";
@@ -576,6 +591,116 @@ function listPlans() {
   }
 }
 
+// ── A6. One list order for people searches (P3) ─────────────────────────────
+
+/** Made-up Clay people lists in the stored shape (clay_filters, clayFiltersFrom's), with values AI Ark can't take. */
+const CLAY_PEOPLE = Object.freeze({
+  titles: ["Quux Wrangler", "Zorb Steward"], title_mode: "WORD", exclude_titles: ["Quux Apprentice"], seniority: ["owner"], departments: [],
+  employee_bands: [{ start: 11, end: 200 }], employee_size_unknown: false, industries: [], exclude_industries: ["government relations services"],
+  people_per_company: 7,
+  not_sent: [
+    { field: "job_functions", value: "Quux Function", why: "Clay's job functions are not carried over" },
+    { field: "keywords_include", value: "quux things wanted", why: "Clay's keywords to find are not carried over" },
+    { field: "industries_exclude", value: "Courts of Quux", why: "AI Ark has no industry of this name (it uses LinkedIn's broader industries)" },
+  ],
+  renamed: [{ field: "industries_exclude", from: "Quux Relations", to: "government relations services" }],
+});
+/** JSON with every object's keys in order: a value read back from jsonb reorders them. */
+const canon = (v) => {
+  const sort = (x) => (Array.isArray(x) ? x.map(sort) : x && typeof x === "object" ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, sort(x[k])])) : x);
+  return JSON.stringify(sort(v));
+};
+
+function listOrder(geo) {
+  section("A6. One list order for people searches (P3): a save first, the Clay lists second, the standard lists third");
+  const t = {
+    include_locations: [{ city: "Armonk", state: "NY", country: "US" }, { state: "CT", country: "US" }],
+    exclude_locations: [{ city: "Bedford", state: "NY", country: "US" }],
+    exclude_terms: ["quuxbar", "quux bistro"],
+    commercial_cleaning: true,
+  };
+  const clay = clayFiltersOf(CLAY_PEOPLE);
+  const saved = { ...EMPTY_PEOPLE_FILTERS, titles: ["Saved Quux Title"], updated_at: "2026-12-12 10:00:00+00", version: "2026-12-12 10:00:00.123456+00" };
+
+  const first = peopleFor(saved, "Cleaning", { clay });
+  check("a save first: it wins over the Clay lists",
+    first.from === "saved" && first.saved && JSON.stringify(first.value.titles) === '["Saved Quux Title"]' && first.listsVersion === `saved:${saved.version}` && !first.clay,
+    JSON.stringify(first).slice(0, 200));
+  const second = peopleFor(null, "Cleaning", { clay });
+  check("the Clay lists second: with nothing saved, they are searched in place of the standard lists",
+    second.from === "clay" && second.defaultsFrom === "clay" && !second.saved && second.version === null && second.value === clay.value &&
+      JSON.stringify(second.value.titles) === JSON.stringify(CLAY_PEOPLE.titles) && /^clay:[0-9a-f]{16}$/.test(second.listsVersion),
+    JSON.stringify(second).slice(0, 200));
+  check("... the Clay values AI Ark can't take listed as not sent, each with why; the renames and the people a company kept",
+    second.clay?.notSent.length === 3 && second.clay.notSent.every((x) => x.why && x.value) && second.clay.notSent.some((x) => x.field === "job_functions") &&
+      second.clay.notSent.some((x) => x.field === "keywords_include") && second.clay.renamed.length === 1 && second.clay.peoplePerCompany === 7);
+  const third = peopleFor(null, "Cleaning");
+  check("the standard lists third: a cleaning client with no save and no Clay lists in use",
+    third.from === "cleaning" && third.defaultsFrom === "cleaning" && third.value === CLEANING_DEFAULTS && third.listsVersion === "cleaning");
+  check("the order is filtersFor's, written once: saved, clay, cleaning, none",
+    filtersFor(saved, { clientType: "Cleaning", clay }).from === "saved" && filtersFor(null, { clientType: "Cleaning", clay }).from === "clay" &&
+      filtersFor(null, { clientType: "Cleaning" }).from === "cleaning" && filtersFor(null, { clientType: "Non-Cleaning" }).from === "none" &&
+      filtersFor(null, { clientType: "Non-Cleaning", clay }).from === "clay");
+  const none = peopleFor(null, "Non-Cleaning");
+  const nonePlan = planFor(t, none.value, geo, "Non-Cleaning");
+  check("a non-cleaning client with no lists: none, refused with the plan's plain reason, as before",
+    none.from === "none" && none.listsVersion === "none" && nonePlan.pullBlockers.length === 1 && /^Choose job titles, seniority or departments first/.test(nonePlan.pullBlockers[0]));
+  check("... and with Clay lists in use it has lists to search", peopleFor(null, "Non-Cleaning", { clay }).from === "clay" && planFor(t, clay.value, geo, "Non-Cleaning").pullBlockers.length === 0);
+  // Switch off (no Clay lists passed): the answer is exactly what it was before P3, a listsVersion added.
+  const old = (x) => JSON.stringify({ saved: x.saved, updatedAt: x.updatedAt, version: x.version, defaultsFrom: x.defaultsFrom, from: x.from, value: x.value });
+  check("the switch off changes nothing: the same answer as before P3 for a save, the standard lists and none",
+    old(peopleFor(saved, "Cleaning")) === old(first) && !("clay" in peopleFor(saved, "Cleaning")) &&
+      old(third) === JSON.stringify({ saved: false, updatedAt: null, version: null, defaultsFrom: "cleaning", from: "cleaning", value: CLEANING_DEFAULTS }) &&
+      old(none) === JSON.stringify({ saved: false, updatedAt: null, version: null, defaultsFrom: null, from: "none", value: EMPTY_PEOPLE_FILTERS }));
+  check("listsVersionOf: saved:<v>, clay:<v>, cleaning, none",
+    listsVersionOf("saved", "v1") === "saved:v1" && listsVersionOf("clay", "abc") === "clay:abc" && listsVersionOf("cleaning") === "cleaning" && listsVersionOf("none") === "none");
+  check("the Clay lists' version: the same lists read back with their keys reordered give the same version; other lists another",
+    clayFiltersOf(JSON.parse(canon(CLAY_PEOPLE)))?.version === clay.version && clayFiltersOf({ ...CLAY_PEOPLE, titles: ["Quux Wrangler"] })?.version !== clay.version &&
+      clayFiltersOf(null) === null);
+
+  // Whichever lists are used, the competitors list, the sheet's exclusion terms and the places go in every search.
+  const comp = competitorsFrom({ id: "l1", name: COMPETITORS_LIST_NAME, items: ["quux mop crew", "zorb floor care"] });
+  const wordsIn = (x) => String(x).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const within = (a, b) => {
+    for (let i = 0; i + a.length <= b.length; i++) if (a.every((w, j) => b[i + j] === w)) return true;
+    return false;
+  };
+  const covered = (sent, term) => sent.some((k) => within(wordsIn(k), wordsIn(term)));
+  const always = (label, people) => {
+    const p = planFor(t, people, geo, "Cleaning", comp);
+    const bad = p.requests.filter((q) => {
+      const kw = q.account?.keyword?.any?.exclude?.content ?? [];
+      const loc = q.contact?.location?.any ?? {};
+      return !["quux mop crew", "zorb floor care", "quuxbar", "quux bistro"].every((x) => covered(kw, x)) || !CLEANING_EXCLUDE_KEYWORDS.every((x) => covered(kw, x)) ||
+        !(loc.include ?? []).includes("Armonk, New York") || !(loc.include ?? []).includes("Connecticut") || JSON.stringify(loc.exclude) !== '["Bedford, New York"]' ||
+        JSON.stringify(q.account?.type) !== '{"any":{"exclude":["GOVERNMENT_AGENCY","SELF_EMPLOYED"]}}';
+    });
+    check(`${label}: the competitors list, the sheet's exclusion terms, the standard keywords, company types and the places in every search`,
+      p.requests.length > 0 && bad.length === 0 && p.keywords?.list?.name === COMPETITORS_LIST_NAME && p.keywords.union.includes("quux mop crew") && p.keywords.union.includes("quux bistro"),
+      JSON.stringify(bad[0] ?? p.blockers).slice(0, 300));
+    return p;
+  };
+  always("a save", first.value);
+  const withClay = always("the Clay lists", second.value);
+  always("the standard lists", third.value);
+  const body = JSON.stringify(withClay.requests);
+  const titleIn = withClay.requests[0].contact.experience.latest.title.any;
+  check("with the Clay lists: their titles (their match), titles left out, seniority, size and industries left out go; the standard titles don't",
+    titleIn.include.mode === "WORD" && JSON.stringify(titleIn.include.content) === JSON.stringify(condensePhrases(CLAY_PEOPLE.titles)) &&
+      titleIn.exclude.content.includes("Quux Apprentice") && body.includes('"seniority":{"any":{"include":["owner"]}}') &&
+      JSON.stringify(withClay.requests[0].account.employeeSize) === '{"type":"RANGE","range":[{"start":11,"end":200}]}' &&
+      JSON.stringify(withClay.requests[0].account.industries) === '{"any":{"exclude":{"mode":"STRICT","content":["government relations services"]}}}' &&
+      !body.includes("facility manager") && !body.includes("Saved Quux Title"),
+    body.slice(0, 300));
+  check("... and nothing AI Ark can't take: no job function, keyword to find or industry it lacks is sent",
+    !body.includes("Quux Function") && !body.includes("quux things wanted") && !body.includes("Courts of Quux"));
+  const nonCleaning = planFor(t, second.value, geo, "Non-Cleaning");
+  const ncKw = nonCleaning.requests[0]?.account?.keyword?.any?.exclude?.content ?? [];
+  check("a client of another type with the Clay lists: its own exclusion terms and the places still go; no standard keywords or competitors list, as on its AI Ark searches before (D-P4-7)",
+    nonCleaning.requests.length > 0 && JSON.stringify(ncKw) === '["quuxbar","quux bistro"]' && !nonCleaning.requests[0].account.type && !nonCleaning.keywords &&
+      nonCleaning.requests[0].contact.location.any.include.includes("Armonk, New York"));
+}
+
 // ── B. Runs against the database ────────────────────────────────────────────
 
 const TERMINAL = new Set(["done", "stopped", "error", "cancelled"]);
@@ -920,6 +1045,7 @@ async function partB() {
   await parts();
   await startSizes();
   await sizeUnknownPulls();
+  await clayListsPulls();
 
   const left = await one(`SELECT count(*)::int AS n FROM aiark_runs WHERE id = ANY($1::uuid[]) AND finished_at IS NULL`, [created.runs]);
   check("every run here has ended", left.n === 0, `${left.n} still open`);
@@ -2843,6 +2969,136 @@ async function sizeUnknownPulls() {
   }
 }
 
+/** B20. Pull people with the "Clay lists in AI Ark searches" switch (P3), all in a transaction that is rolled back. */
+async function clayListsPulls() {
+  section("B20. Pull people and the weekly top-up's pulls with the Clay lists switch (P3), rolled back");
+  const going = await one(ACTIVE_RUN_SQL, [TAG]);
+  if (going) {
+    check("no run of the test client going before startRun is asked", false, JSON.stringify(going));
+    return;
+  }
+  const geo = await loadGeo(pool);
+  const c = await pool.connect();
+  /** startRun inside a savepoint that is rolled back, so no start sees another's run. */
+  const tryStart = async (opts = {}) => {
+    await c.query("SAVEPOINT b20");
+    try {
+      return await startRun(c, { tag: TAG, mode: "demo", strategy: "single", size: 10, geo, ...opts });
+    } finally {
+      await c.query("ROLLBACK TO SAVEPOINT b20");
+    }
+  };
+  const setSwitch = (value) =>
+    c.query(
+      `INSERT INTO enrich_settings (key, value) VALUES ('aiark_clay_lists', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [JSON.stringify(value)]
+    );
+  const shown = (out) => JSON.stringify(out.run ? { people: out.run.filters.people, from: out.run.filters.lists_from } : out).slice(0, 300);
+  try {
+    await c.query("BEGIN");
+    await c.query(`DELETE FROM client_people_filters WHERE client_tag = $1`, [TAG]);
+    await c.query(`DELETE FROM client_linkedin_settings WHERE client_tag = $1`, [TAG]);
+    await c.query(`DELETE FROM enrich_settings WHERE key = 'aiark_clay_lists'`);
+    const rules = (await c.query(`SELECT include_locations, exclude_locations, updated_at::text AS version FROM client_targeting WHERE client_tag = $1`, [TAG])).rows[0];
+    const shipped = await tryStart();
+    check("no switch row (as shipped) and no Clay lists: the standard lists, and the run's filters as before P3 (no lists_from)",
+      canon(shipped.run?.filters?.people) === canon(CLEANING_DEFAULTS) && !("lists_from" in (shipped.run?.filters ?? { lists_from: 1 })), shown(shipped));
+
+    await c.query(
+      `INSERT INTO client_linkedin_settings (client_tag, kind, source, seeded_at, clay_filters) VALUES ($1, 'people', 'clay', now(), $2)`,
+      [TAG, JSON.stringify(CLAY_PEOPLE)]
+    );
+    const want = clayFiltersOf(CLAY_PEOPLE);
+    const held = await clayListsOf(c, TAG);
+    check("clayListsOf: the stored lists per kind, read back from jsonb, whatever the switch", held.people?.version === want.version && held.companies === null);
+    const offNoRow = await tryStart();
+    await setSwitch({ enabled: false, tags: [TAG] });
+    const off = await tryStart();
+    check("the switch off (no row, or off with the client listed) changes nothing: the same lists and the same requests as with no Clay lists",
+      [offNoRow, off].every((o) => canon(o.run?.filters?.people) === canon(shipped.run.filters.people) && canon(o.run.requests) === canon(shipped.run.requests) && !("lists_from" in o.run.filters)) &&
+        (await clayListsOn(c, TAG)) === false && (await aiArkClayLists(c, TAG, "people")) === null,
+      shown(off));
+    await setSwitch({ enabled: true, tags: ["ABCTEST_SOMEONE_ELSE"] });
+    const other = await tryStart();
+    check("the switch on for another client only: still the standard lists", canon(other.run?.filters?.people) === canon(CLEANING_DEFAULTS), shown(other));
+
+    await setSwitch({ enabled: true, tags: [TAG] });
+    const on = await tryStart();
+    check("the switch on for the client: its Clay lists, and the run says so (lists_from, lists_version)",
+      canon(on.run?.filters?.people) === canon(want.value) && on.run.filters.lists_from === "clay" && on.run.filters.lists_version === `clay:${want.version}` &&
+        (await aiArkClayLists(c, TAG, "people"))?.version === want.version,
+      shown(on));
+    const body = JSON.stringify(on.run?.requests ?? []);
+    const kw = on.run?.filters?.keywords;
+    // The built-in list as a pull reads it (the 069 seed when the database holds none).
+    const listTerms = (await readCompetitors(c)).terms.map((x) => x.toLowerCase());
+    const union = (kw?.union ?? []).map((x) => x.toLowerCase());
+    const placesWanted = placeLists(rules, geo);
+    const sentPlaces = new Set((on.run?.requests ?? []).flatMap((q) => q.contact.location.any.include));
+    check("... the competitors list, the client's exclusion terms and the places from its rules still go, in every search",
+      listTerms.length > 0 && listTerms.every((x) => union.includes(x)) && union.includes("bistro") && union.includes("bar") &&
+        (on.run?.requests ?? []).every((q) => canon(q.account.keyword.any.exclude.content) === canon(kw.sent) && q.account.type) &&
+        placesWanted.include.length > 0 && placesWanted.include.every((x) => sentPlaces.has(x)) && sentPlaces.size === placesWanted.include.length,
+      JSON.stringify({ list: listTerms.length, union: union.length, places: [placesWanted.include.length, sentPlaces.size] }));
+    check("... the Clay titles go, never a value AI Ark can't take", body.includes("Quux Wrangler") && !body.includes("Quux Function") && !body.includes("Courts of Quux"));
+
+    const stale = await tryStart({ versions: { people: null, rules: rules.version, lists: "cleaning" } });
+    check("a page that loaded the standard lists, the switch turned on since: 409 changed, nothing started",
+      stale.status === 409 && stale.code === "changed" && stale.changed === true && !stale.run && /Clay lists/.test(stale.error ?? ""), JSON.stringify(stale));
+    const fresh = await tryStart({ versions: { people: null, rules: rules.version, lists: `clay:${want.version}` } });
+    const unchecked = await tryStart({ versions: { people: null, rules: rules.version } });
+    check("... the lists it loaded: started; no lists version sent (the Low places tab): checked as before", Boolean(fresh.run) && Boolean(unchecked.run), `${shown(fresh)} ${shown(unchecked)}`);
+
+    await c.query(`INSERT INTO client_people_filters (client_tag, titles, title_mode) VALUES ($1, $2, 'WORD')`, [TAG, ["Saved Quux Title"]]);
+    const underSave = await tryStart();
+    check("the switch on under a save: the save first, the run's filters as before P3",
+      JSON.stringify(underSave.run?.filters?.people?.titles) === '["Saved Quux Title"]' && !("lists_from" in (underSave.run?.filters ?? { lists_from: 1 })) &&
+        Boolean(underSave.run.filters.people_updated_at),
+      shown(underSave));
+    await c.query(`DELETE FROM client_people_filters WHERE client_tag = $1`, [TAG]);
+
+    // The weekly top-up's pulls read the same order (preparePull, with the settings it is handed).
+    const { rows: [pass] } = await c.query(`INSERT INTO topup_passes (state, trigger) VALUES ('requested', 'manual') RETURNING id`);
+    const topupSettings = (on, type) => settingsFrom([
+      { key: "weekly_topup", value: { enabled: true, client_types: [type], pull_mode: "prepare", pull_tags: [TAG] } },
+      { key: "aiark_clay_lists", value: { enabled: on, tags: [TAG] } },
+    ]);
+    const prep = async (on, type = "Cleaning") => {
+      await c.query("SAVEPOINT b20p");
+      try {
+        return await preparePull(c, {
+          passId: pass.id, client: { tag: TAG, client_type: type }, settings: topupSettings(on, type),
+          low: [{ entry: rules.include_locations[0], available: 0 }], minimum: 5, geo,
+        });
+      } finally {
+        await c.query("ROLLBACK TO SAVEPOINT b20p");
+      }
+    };
+    const pOn = await prep(true);
+    const pOff = await prep(false);
+    check("a top-up pull, the switch on: prepared with the Clay titles; off: with the standard ones",
+      pOn.action === "prepared" && JSON.stringify(pOn.pull?.requests ?? []).includes("Quux Wrangler") &&
+        pOff.action === "prepared" && !JSON.stringify(pOff.pull?.requests ?? []).includes("Quux Wrangler") && JSON.stringify(pOff.pull?.requests ?? []).length > 2,
+      JSON.stringify({ on: pOn.action, off: pOff.action, reason: pOn.reason ?? pOff.reason }));
+    const ncOff = await prep(false, "Non-Cleaning");
+    const ncOn = await prep(true, "Non-Cleaning");
+    check("... a non-cleaning client with no lists in use: no pull, with a plain no-lists reason; with its Clay lists on: prepared",
+      ncOff.action === "no_people_filters" && /no lists for AI Ark searches/.test(ncOff.reason ?? "") && /people filters/.test(ncOff.reason ?? "") &&
+        ncOn.action === "prepared",
+      JSON.stringify({ off: ncOff, on: ncOn.action }));
+  } finally {
+    await c.query("ROLLBACK").catch(() => {});
+    c.release();
+  }
+  const left = await one(
+    `SELECT (SELECT count(*)::int FROM enrich_settings WHERE key = 'aiark_clay_lists') AS switch_rows,
+            (SELECT count(*)::int FROM client_linkedin_settings WHERE client_tag = $1 AND clay_filters ? 'not_sent'
+               AND clay_filters->'titles' ? 'Quux Wrangler') AS clay_rows`,
+    [TAG]
+  );
+  check("... and nothing of it is kept: no Clay lists or switch row written", left.clay_rows === 0, JSON.stringify(left));
+}
+
 // ── C. Outcomes against the database's own rules ────────────────────────────
 
 async function partC({ r1 }) {
@@ -4116,6 +4372,7 @@ try {
   const geo = await loadGeo(pool);
   await partA(geo);
   listPlans();
+  listOrder(geo);
   const b = await partB();
   await dropRuleData();
   await partC(b);

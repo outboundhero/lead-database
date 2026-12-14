@@ -4,6 +4,7 @@ import { withTx } from "@/lib/enrich/db";
 import { workerState } from "@/lib/enrich/queries";
 import { logAudit } from "@/lib/api/log-audit";
 import {
+  aiArkClayLists,
   cleanTag,
   clientInfo,
   COMPANY_RUN_FIELDS,
@@ -37,8 +38,12 @@ import { originalsSummary } from "../../../../../scripts/lib/enrich/compile-orig
 //      worker, the counts on its list and the settings' switch. The tab polls this.
 // POST /api/companies/runs {tag, mode, size, matchCount, rulesVersion,
 //      filtersVersion}: queues a pull. It uses the client's current rules and
-//      saved company filters, never filters from the request; the page sends the
-//      versions it showed, and a 409 with `changed` answers any change since. In
+//      its company filters in the one list order (P3: saved on the AI Ark tab,
+//      else its company Clay lists while it is on the "Clay lists in AI Ark
+//      searches" switch, else a cleaning client's standard ones; the pull keeps
+//      where they came from in filters.defaults_from), never filters from the
+//      request; the page sends the versions it showed, and a 409 with `changed`
+//      answers any change since. In
 //      one transaction it makes the client's Companies table on the Clay tab (or
 //      brings its columns up to date), the pull's source and its
 //      aiark_company_runs row; the enrichment worker does the buying.
@@ -215,12 +220,14 @@ export async function POST(req: NextRequest) {
         }
         const targeting = await targetingOf(c, tag);
         const saved = await savedPeople(c, tag);
-        const filtersChanged = (saved?.version ?? null) !== filtersVersion;
+        // The one list order (P3): a save, else its company Clay lists while it is on the switch, else the standard lists.
+        const filters = companyFiltersFor(saved, client.client_type ?? null, await aiArkClayLists(c, tag, "companies"));
+        // filters.version: the save's version as before, or the Clay lists' (a switch or a Clay list changed is a change).
+        const filtersChanged = filters.version !== filtersVersion;
         if (filtersChanged || (targeting?.version ?? null) !== rulesVersion) {
-          const what = filtersChanged ? "company filters (size and industries, on the AI Ark tab)" : "rules (locations and exclusions)";
+          const what = filtersChanged ? "company filters (size and industries: saved on the AI Ark tab, or its Clay lists)" : "rules (locations and exclusions)";
           return { status: 409, error: `${tag}'s ${what} changed since this page loaded them, so nothing was started.`, changed: true };
         }
-        const filters = companyFiltersFor(saved, client.client_type ?? null);
         const p = companyPlan(targeting, filters.value, await geo(c), client.client_type ?? null, await competitorsFor(c, client.client_type ?? null));
         const blocked = [...p.blockers, ...p.pullBlockers];
         if (blocked.length) return { status: 400, error: blocked.join(" ") };

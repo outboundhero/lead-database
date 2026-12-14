@@ -58,7 +58,8 @@ const ACTION_WORDS: Record<string, string> = {
   not_on_pull_list: "Not on the top-up pull list",
   pull_mode_off: "Pulls are off",
   cannot_receive: "Cannot receive",
-  no_people_filters: "No saved people filters",
+  // No save on the AI Ark tab, no Clay lists in use (P3) and not a cleaning client: the reason says which.
+  no_people_filters: "No lists for AI Ark searches",
   blocked: "Blocked",
   error: "Error",
 };

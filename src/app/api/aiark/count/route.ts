@@ -4,6 +4,7 @@ import { enrichPool, isUuid, withTx } from "@/lib/enrich/db";
 import { logAudit } from "@/lib/api/log-audit";
 import {
   AiArkError,
+  aiArkClayLists,
   aiArkFor,
   cleanPeopleFilters,
   cleanTag,
@@ -26,8 +27,10 @@ import type { CountResult, PeopleFilters, RunMode } from "@/lib/aiark/types";
 // POST /api/aiark/count {tag, mode, filters?, rulesVersion?, places?, topupPullId?}:
 // how many people AI Ark has for a client's rules and people filters, one
 // People Preview page per search, 1 credit each (demo: made-up people, nothing
-// spent). `filters` lets the tab count before saving; without it the saved
-// filters (or the starting point) are used. Counts include people bought
+// spent). `filters` lets the tab count before saving; without it the lists in
+// use are counted (the one list order, P3: saved, else the client's Clay
+// people lists while it is on the "Clay lists in AI Ark searches" switch,
+// else the standard ones). Counts include people bought
 // before: leaving them out takes AI Ark exclusion lists, which are kept for
 // pulls. `rulesVersion` is the rules' version the tab loaded: when the rules
 // have changed since, the answer is 409 with `changed` and nothing is spent.
@@ -156,7 +159,8 @@ export async function POST(req: NextRequest) {
           if (sub.error !== null) return { status: 400, error: sub.error.replace("nothing was started", "nothing was counted") };
           use = sub.targeting;
         }
-        const people = override ?? peopleOrDefaults(await savedPeople(c, tag), client?.client_type ?? null).value;
+        // Without filters from the page: the one list order (P3), as a pull's start reads it.
+        const people = override ?? peopleOrDefaults(await savedPeople(c, tag), client?.client_type ?? null, await aiArkClayLists(c, tag, "people")).value;
         const competitors = await competitorsFor(c, client?.client_type ?? null);
         const planned = { ...plan(use, people, await geo(c), client?.client_type ?? null, competitors), rulesVersion: targeting?.version ?? null };
         if (pull && !planned.blockers.length) {

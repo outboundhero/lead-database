@@ -1,10 +1,12 @@
-// Each client's own Clay search lists for the LinkedIn sources (migration 147):
-// the job titles, the title match, titles left out, seniority, company sizes,
-// industries to find and to leave out, and people a company, as the client's
-// Clay "Find people" or "Find companies" search held them. A client's LinkedIn
-// searches send these to AI Ark in place of the standard filters (user,
-// 2026-12-05: "load them", so a LinkedIn pull finds the people Clay did). The
-// AI Ark tab keeps its own filters: client_people_filters is not touched.
+// Each client's own Clay search lists (migration 147): the job titles, the
+// title match, titles left out, seniority, company sizes, industries to find
+// and to leave out, and people a company, as the client's Clay "Find people" or
+// "Find companies" search held them. A client's LinkedIn searches send these to
+// AI Ark in place of the standard filters (user, 2026-12-05: "load them", so a
+// LinkedIn pull finds the people Clay did), and since P3 (2026-12-12) so do its
+// AI Ark searches while it is on the "Clay lists in AI Ark searches" switch.
+// Both come after a save on the AI Ark tab in the one list order
+// (standard-filters.mjs); client_people_filters is never written from here.
 //
 //   rebuildClaySearch()  a search's settings from the normalized Clay copy
 //                        (normalized.json, version 3), as its how_to_read says:
@@ -21,13 +23,15 @@
 //                        (industries.mjs), a seniority it has no level for,
 //                        Clay's job functions and keywords to find.
 //   clayFiltersOf()      the stored value (client_linkedin_settings.clay_filters)
-//                        checked, for the resolver; null when there is none.
+//                        checked, for the resolvers, with a version of the
+//                        lists it sends; null when there is none.
 //
 // The copy is read from outside this public repo (the seed refuses a file
 // inside it); this code holds no client data.
 //
-// Plain JavaScript: the seed, the resolver, the routes and the tests share it.
+// Plain JavaScript: the seed, the resolvers, the routes and the tests share it.
 
+import { createHash } from "node:crypto";
 import { cleanPeopleFilters, SENIORITY } from "./filters.mjs";
 import { aiarkIndustry } from "./industries.mjs";
 
@@ -221,13 +225,18 @@ export function clayFiltersFrom(settings, { kind }) {
 }
 
 /**
- * The stored Clay lists checked for the resolver: AI Ark's people filters
+ * The stored Clay lists checked for the resolvers: AI Ark's people filters
  * (cleanPeopleFilters), people a company, and what was not sent or renamed.
- * Null when there are none.
+ * Null when there are none. `version` names the lists a search sends (the
+ * first 16 of the sha256 of the checked value, whose keys cleanPeopleFilters
+ * always writes in one order, so jsonb's key order never changes it): an AI
+ * Ark count or pull sends it back, and a seed write that changes the lists
+ * changes it.
  *
  * @param {unknown} stored  client_linkedin_settings.clay_filters
  * @returns {{ value: ReturnType<typeof cleanPeopleFilters>["value"], peoplePerCompany: number | null,
- *   notSent: Array<{ field: string, value: string, why: string }>, renamed: Array<{ field: string, from: string, to: string }> } | null}
+ *   notSent: Array<{ field: string, value: string, why: string }>, renamed: Array<{ field: string, from: string, to: string }>,
+ *   version: string } | null}
  */
 export function clayFiltersOf(stored) {
   if (!isObject(stored)) return null;
@@ -239,5 +248,6 @@ export function clayFiltersOf(stored) {
     peoplePerCompany: Number.isInteger(n) && n >= PER_COMPANY_MIN && n <= PER_COMPANY_MAX ? n : null,
     notSent: (Array.isArray(stored.not_sent) ? stored.not_sent : []).filter(isObject).map((x) => one(x, ["field", "value", "why"])),
     renamed: (Array.isArray(stored.renamed) ? stored.renamed : []).filter(isObject).map((x) => one(x, ["field", "from", "to"])),
+    version: createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16),
   };
 }
