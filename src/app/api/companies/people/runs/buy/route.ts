@@ -35,7 +35,7 @@ export async function POST(req: NextRequest) {
         [id]
       );
       if (!run) return { status: 404, error: "No such people run" };
-      if (run.status !== "looked") return { status: 409, error: "That people run is not waiting for Buy" };
+      if (run.status !== "looked") return { status: 409, error: "That people run is not waiting for approval to buy" };
       const settings = await readSettingsFresh(c);
       if (!settings.flagOn("people_pipeline", run.client_tag)) {
         return { status: 409, error: `People runs are off for ${run.client_tag}, so nothing is bought. An admin can switch them on in the settings.` };
@@ -52,7 +52,7 @@ export async function POST(req: NextRequest) {
         return { status: 409, error: "The worker that is running doesn't do LinkedIn searches yet, so nothing is bought. Deploy the latest worker first." };
       }
       const approved = await approveBuy(c, { runId: id, userId: auth.user.id });
-      if (!approved) return { status: 409, error: "That people run is not waiting for Buy" };
+      if (!approved) return { status: 409, error: "That people run is not waiting for approval to buy" };
       return { run: await peopleRunById(c, id), approved };
     });
     if ("error" in out) return NextResponse.json({ error: out.error }, { status: out.status });
@@ -64,6 +64,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ run: out.run });
   } catch (err) {
     console.error("companies/people/runs/buy:", err);
-    return NextResponse.json({ error: "Could not approve the Buy" }, { status: 500 });
+    return NextResponse.json({ error: "Could not approve buying" }, { status: 500 });
   }
 }

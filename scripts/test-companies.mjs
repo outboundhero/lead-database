@@ -41,6 +41,9 @@
 //      counts, deletes, nothing written to leads
 //   E. shared code: CSV imports, the tables list, settings (the Maps intake's
 //      checks are in scripts/test-inbound.mjs)
+//   A1b (2026-12-12). Every list in full: placeLists and the plan views'
+//      placeList / excludePlaceList (never stored on a pull), and the pull
+//      panel's source: no list cut to "and N more"
 
 import pg from "pg";
 import { createHash, randomUUID } from "node:crypto";
@@ -50,7 +53,7 @@ import { createRequire, register } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createAiArk } from "./lib/aiark/client.mjs";
 import { createDemoTransport, DEMO_TOKEN } from "./lib/aiark/demo.mjs";
-import { buildRequests, CLEANING_DEFAULTS, loadGeo } from "./lib/aiark/filters.mjs";
+import { buildRequests, CLEANING_DEFAULTS, loadGeo, placeLists } from "./lib/aiark/filters.mjs";
 import { CLEANING_EXCLUDE_KEYWORDS } from "./lib/aiark/cleaning-filters.mjs";
 import {
   buildCompanyRequests, companyFiltersFor, companyMatch, companyPlaceKeys, companySpendCeiling, hasWords, matchesCompanyFilters,
@@ -451,6 +454,40 @@ async function partA(geo) {
   check("blocker: more than 50 searches", huge.blockers.length === 1 && /more than one pull/.test(huge.blockers[0]) && huge.requests.length === 0);
   check("every search has places to include", [...r.requests, ...many.requests].every((q) => q.account.location.any.include.length > 0));
   check("the brake: a 100-company pull with 1 search stops at 16 credits", companySpendCeiling(100, 1) === 16);
+
+  section("A1b. Every list in full: the plan views' place lists and the pull panel");
+  const pl = placeLists(t, geo);
+  check("placeLists: every place searched and left out, once each, as sent; an entry that can't be placed is not there",
+    JSON.stringify(pl) === JSON.stringify({ include: ["Springfield, Illinois", "New York", "United States"], exclude: ["Normal, Illinois"] }), JSON.stringify(pl));
+  check("... the builders' answers are unchanged: no place list in them or in their reports",
+    !("places" in r) && !("placeList" in r) && !JSON.stringify(r.report).includes("placeList") && !("places" in huge));
+  const hugeLists = placeLists({ include_locations: Array.from({ length: 3000 }, (_, i) => ({ city: `Somewhere Long Town Name ${i}`, state: "NY", country: "US" })) }, geo);
+  check("... all 3,000 places listed even while a blocker leaves no request", hugeLists.include.length === 3000 && huge.requests.length === 0);
+  const outMany = placeLists({ include_locations: [IL("Springfield")], exclude_locations: Array.from({ length: 450 }, (_, i) => ({ city: `Out${i}`, state: "NY", country: "US" })) }, geo);
+  const outBuilt = buildCompanyRequests({ targeting: { include_locations: [IL("Springfield")], exclude_locations: Array.from({ length: 450 }, (_, i) => ({ city: `Out${i}`, state: "NY", country: "US" })) }, geo });
+  check("... all 450 places left out listed, though a search sends 300 of them", outMany.exclude.length === 450 && outBuilt.requests[0].account.location.any.exclude.length === 300 && outBuilt.report.excludeLocations.sent === 300);
+  const { companyPlan, companyPlanView } = await srcModule("lib/companies/server.ts");
+  const view = companyPlanView(t, companyFiltersFor(null, "Cleaning").value, geo, "Cleaning");
+  check("companyPlanView: placeList and excludePlaceList, and the 13 standard industries left out in full in its report",
+    JSON.stringify(view.placeList) === JSON.stringify(pl.include) && JSON.stringify(view.excludePlaceList) === JSON.stringify(pl.exclude) && view.report.excludeIndustryValues?.length === 13,
+    JSON.stringify({ placeList: view.placeList, industriesLeftOut: view.report.excludeIndustryValues?.length }));
+  check("... companyPlan, whose report the runs route stores, carries no place list", !("placeList" in companyPlan(t, companyFiltersFor(null, "Cleaning").value, geo, "Cleaning")));
+  const { planView } = await srcModule("lib/aiark/server.ts");
+  check("planView (the AI Ark tab): placeList, the places the people searches ask for", JSON.stringify(planView(t, CLEANING_DEFAULTS, geo, "Cleaning").placeList) === JSON.stringify(pl.include));
+  const pullSrc = source("src/components/companies/pull-panel.tsx");
+  check("the pull panel's source: no list cut to 'and N more' or a few examples; the filters card and the plan show every value",
+    !/and \$\{[^}]*\} more/.test(pullSrc) && !/\.slice\(0, \d+\)\.join/.test(pullSrc) && !pullSrc.includes("examples.slice") &&
+      pullSrc.includes("<FullList items={f.value.industries} />") && pullSrc.includes("<FullList items={f.value.exclude_industries} />") &&
+      pullSrc.includes("const places = plan.placeList ?? [];") && pullSrc.includes('<FullList label="Left out" items={r.excludeIndustryValues} />'));
+  check("... places that can't be matched split in two: not searched, and not sent as left out",
+    pullSrc.includes("dropped.filter((d) => !d.exclude)") && pullSrc.includes("dropped.filter((d) => d.exclude)") && pullSrc.includes("not sent as left out"));
+  check("... the LinkedIn (AI Ark data) box: Show the lists, read from the settings route (no AI Ark call), and the Start button's reason names the card's new title",
+    pullSrc.includes("fetch(`/api/aiark/linkedin-settings?tag=${encodeURIComponent(tag)}&kind=${plan.kind}`)") && pullSrc.includes("<LinkedinLists view={lists.view} />") &&
+      pullSrc.includes('title="What an AI Ark search asks for"') && pullSrc.includes("Fix what is listed under “What an AI Ark search asks for”"));
+  const listsSrc = source("src/components/aiark/linkedin-lists.tsx") + source("src/components/aiark/linkedin-settings-card.tsx");
+  check("the LinkedIn lists: values not sent under their own reasons, narrowed places and save errors in full",
+    listsSrc.includes("Not sent to AI Ark ({fmt(total)})") && !listsSrc.includes("it has no value for them") && !/n\.into\.slice\(0, \d+\)/.test(listsSrc) &&
+      !/and \{fmt\(errors\.length - 20\)\} more/.test(listsSrc) && listsSrc.includes("<LinkedinLists view={view} onCard />"));
 
   section("A2. People requests send the same bytes as before the refactor (cleaning ones with the competitors list since 2026-11-21)");
   for (const [i, f] of A2_FIXTURES.entries()) {

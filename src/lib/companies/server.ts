@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import { buildCompanyRequests } from "../../../scripts/lib/aiark/company-filters.mjs";
+import { placeLists } from "../../../scripts/lib/aiark/filters.mjs";
 import { COMPANY_SERIES_MAX } from "../../../scripts/lib/aiark/company-runs.mjs";
 import { standardFor } from "../../../scripts/lib/aiark/standard-filters.mjs";
 import { bareDomain } from "../../../scripts/lib/enrich/domain.mjs";
@@ -146,10 +147,24 @@ export function companyPlan(
   };
 }
 
-/** The plan as the page shows it: no request bodies beyond the first. */
+/**
+ * The plan as the page shows it: no request bodies beyond the first, and every
+ * place the searches ask for and leave out (placeLists), which the pull panel
+ * shows in full. The runs route stores companyPlan's report, never these lists.
+ */
 export function companyPlanView(...args: Parameters<typeof companyPlan>): CompanyPlan {
   const p = companyPlan(...args);
-  return { searches: p.searches, report: p.report, notes: p.notes, blockers: p.blockers, pullBlockers: p.pullBlockers, example: p.example };
+  const places = placeLists(args[0], args[2]) as { include: string[]; exclude: string[] };
+  return {
+    searches: p.searches,
+    report: p.report,
+    notes: p.notes,
+    blockers: p.blockers,
+    pullBlockers: p.pullBlockers,
+    example: p.example,
+    placeList: places.include,
+    excludePlaceList: places.exclude,
+  };
 }
 
 // ── Settings (enrich_settings) ──────────────────────────────────────────────
@@ -408,10 +423,10 @@ export function cleanSettingsInput(
     ai_searches: bool(pp.ai_searches, "AI searches"),
     ids_per_search: whole(pp.ids_per_search, 1, 300, "Companies per search"),
     pages_per_search: whole(pp.pages_per_search, 1, 20, "Pages per search"),
-    tries_per_track: whole(pp.tries_per_track, 1, 10, "Tries per track"),
-    max_people_per_run: whole(pp.max_people_per_run, 1, 10_000, "The most people a run buys"),
-    recheck_days: whole(pp.recheck_days, 1, 365, "Days before a company is looked at again"),
-    skip_company_when_held: bool(pp.skip_company_when_held, "Skip a company where someone is held"),
+    tries_per_track: whole(pp.tries_per_track, 1, 10, "Tries per role"),
+    max_people_per_run: whole(pp.max_people_per_run, 1, 10_000, "People one run may buy"),
+    recheck_days: whole(pp.recheck_days, 1, 365, "Days before searching a company again"),
+    skip_company_when_held: bool(pp.skip_company_when_held, "Skip companies where we already have a contact"),
     min_balance: whole(pp.min_balance, 0, 1_000_000, "The people runs' lowest AI Ark balance"),
   };
   const personal = {

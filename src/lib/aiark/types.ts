@@ -46,7 +46,8 @@ export interface AiArkModes {
 }
 
 export interface PlanReport {
-  locations: { total: number; sent: number; requests: number; examples: string[]; dropped: { entry: unknown; why: string }[] };
+  /** dropped: rules entries that can't be placed; exclude marks a place to leave out. */
+  locations: { total: number; sent: number; requests: number; examples: string[]; dropped: { entry: unknown; why: string; exclude?: boolean }[] };
   excludeLocations?: { total: number; sent: number };
   /**
    * standard: how many of them are the cleaning clients' standard keywords; list: how many the built-in
@@ -83,6 +84,8 @@ export interface AiArkPlan {
   pullBlockers: string[];
   /** The first search's filter body, exactly as it would be sent. */
   example: object | null;
+  /** Every place the searches ask for, once each, as AI Ark is sent them. For the page only: never stored on a run. */
+  placeList?: string[];
 }
 
 export interface AiArkRun {

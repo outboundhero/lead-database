@@ -380,6 +380,31 @@ export function listTermsNote(acct, after) {
 const fmtN = (n) => Number(n).toLocaleString("en-US");
 
 /**
+ * Every place a client's searches ask for and every place they leave out, once
+ * each in the rules' order, as AI Ark is sent them ("City, State", a state or a
+ * country). An entry that can't be placed is not here: the builders report it
+ * in `dropped`. The pull panels and the AI Ark tab show these lists in full
+ * (2026-12-12): a request carries at most ARRAY_MAX places left out, and there
+ * are no requests at all while a blocker stands. Shared by people and company
+ * searches; never stored on a run, and the builders' own answers don't change.
+ *
+ * @param {object | null} targeting  client_targeting's row
+ * @param {object} geo  the geo reference (loadGeo)
+ * @returns {{ include: string[], exclude: string[] }}
+ */
+export function placeLists(targeting, geo) {
+  const placed = (entries) => {
+    const out = [];
+    for (const e of Array.isArray(entries) ? entries : []) {
+      const r = placeString(e, geo);
+      if (r.value) out.push(r.value);
+    }
+    return [...new Set(out)];
+  };
+  return { include: placed(targeting?.include_locations), exclude: placed(targeting?.exclude_locations) };
+}
+
+/**
  * The AI Ark filter bodies for a client: one per group of titles × group of
  * places, each within what AI Ark is known to take. The exclusions go in every
  * search. A cleaning client's standard filters always go; the built-in

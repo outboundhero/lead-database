@@ -22,7 +22,8 @@
 // Paying twice for a company: the registry copy, then the lists, keep a pull
 // from buying what any pull bought. Past them (more than 100,000 ids, or no
 // list budget) AI Ark may return one again: it is paid again, written once
-// (ON CONFLICT), marked "Bought before" and counted in bought_before.
+// (ON CONFLICT), marked in its pulled_before cell (the "Paid for again"
+// column) and counted in bought_before.
 //
 // One search pages through 10,000 records at most. At that point the pull
 // makes its lists again, now leaving out what it bought, and starts the search

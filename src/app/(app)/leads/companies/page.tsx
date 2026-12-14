@@ -298,8 +298,9 @@ function CompaniesTab() {
           <p className="text-[15px] font-semibold">Pick a client to start</p>
           <p className="mx-auto mt-1 max-w-lg text-[13px] text-muted-foreground">
             A pull asks AI Ark for companies in the client&apos;s places, leaving out its exclusions (both from its rules), at the company size and
-            industries saved on the AI Ark tab. Each company is then checked and its general emails looked for; a people run then finds one
-            person a track at each company. Only companies with a usable general email or person email are listed.
+            industries of its People filters on the AI Ark tab (the standard ones for a cleaning client with nothing saved). Each company is then
+            checked and its general emails looked for; a people run then finds one person per role at each company. Only companies with a usable
+            general email or person email are listed.
           </p>
         </div>
       )}

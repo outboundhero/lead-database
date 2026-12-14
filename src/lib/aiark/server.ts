@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { enrichPool } from "@/lib/enrich/db";
-import { loadGeo } from "../../../scripts/lib/aiark/filters.mjs";
+import { loadGeo, placeLists } from "../../../scripts/lib/aiark/filters.mjs";
 import { aiArkFor as aiArkClient, webhookFor } from "../../../scripts/lib/aiark/runs.mjs";
 import { competitorsOf, peopleFor, planFor } from "../../../scripts/lib/aiark/start-run.mjs";
 import { competitorsView, type readCompetitors } from "../../../scripts/lib/aiark/competitors.mjs";
@@ -108,7 +108,11 @@ export function plan(
   return { ...p, report: p.report as PlanReport };
 }
 
-/** The plan as the page shows it: everything but the request bodies beyond the first. */
+/**
+ * The plan as the page shows it: everything but the request bodies beyond the
+ * first, and every place the searches ask for (placeLists), which the tab
+ * shows in full. The place list is never stored on a run.
+ */
 export function planView(
   targeting: Record<string, unknown> | null,
   people: PeopleFilters,
@@ -117,7 +121,15 @@ export function planView(
   competitors: Competitors | null = null
 ): AiArkPlan {
   const p = plan(targeting, people, g, clientType, competitors);
-  return { searches: p.searches, report: p.report, notes: p.notes, blockers: p.blockers, pullBlockers: p.pullBlockers, example: p.example };
+  return {
+    searches: p.searches,
+    report: p.report,
+    notes: p.notes,
+    blockers: p.blockers,
+    pullBlockers: p.pullBlockers,
+    example: p.example,
+    placeList: (placeLists(targeting, g) as { include: string[] }).include,
+  };
 }
 
 const CREDITS_WAIT_MS = 5_000;

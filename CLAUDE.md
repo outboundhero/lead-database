@@ -430,6 +430,9 @@ src/components/clay/client-setup-sheet.tsx - The Clay tab's Client setup sheet: 
 src/components/clay/prompts-tab.tsx        - Its Prompts tab: each step's text, placeholder chips, Save, Reset to Clay original (139)
 src/components/aiark/pull-panels.tsx       - The AI Ark tab's Pull companies and Find people: the pull and people panels (2026-12-12)
 src/lib/aiark/sections.ts                  - The AI Ark tab's sections (?section=) and aiArkHref, the one link format to them
+src/lib/companies/plain-words.ts           - The people panels' words: one Result per person found, the run line and its Details (no React)
+src/components/companies/list-parts.tsx    - FullList (every value of a list, "Show all N" past 24) and Details (closed fine print)
+src/components/aiark/linkedin-lists.tsx    - Every list a LinkedIn (AI Ark data) search uses, the values not sent under their reasons
 scripts/lib/enrich/email-verdict.mjs       - Who found or approved a promoted address: the lead's validation status and source
 scripts/lib/enrich/pull-no-email.mjs       - AI Ark pulls' people with no email: copied into the People table, found addresses handed back
 scripts/clay-fetch-tables.mjs              - Reads clients' Clay tables, read only, for the originals loads (its files hold keys: 0700/0600)
@@ -3241,7 +3244,8 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   at full price, and 3 in a row stop the pull. Brake: `ceil(size × 0.125) +
   searches + 2` credits, checked before each page. 401/403 and 400 end in an error,
   402 stops. Past the lists (over 100,000 ids, or no budget) a company can be paid
-  again: written once, marked "Bought before", counted in `bought_before`.
+  again: written once, marked in its `pulled_before` cell (the column the grid shows as
+  "Paid for again" since 2026-12-12; "Bought before" until then), counted in `bought_before`.
 - **Every match, in parts (2026-12-12, no migration).** A pull may ask for up to
   100,000 companies (`COMPANY_SERIES_MAX`, company-runs.mjs: AI Ark's lists leave out
   at most 100,000 a search). One pull row still holds at most 10,000 (the
@@ -3793,7 +3797,8 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
      is missing) and the client's excluded titles. Everyone seen becomes a candidate,
      screened free in the same slice: the database (by name and company), the person's
      own place, the client's exclusions, the track, and the registry (`aiark_people`). A
-     person another run bought with an email is copied free as a People row.
+     person another run bought with an email is copied free as a People row (its
+     `pulled_before` cell, shown as "Reused free" since 2026-12-12, says when and by which run).
   2. **Pick:** one candidate per track (operations, facility and office, CEO or owner, in
      that order), with reserves up to `tries_per_track` (1); a company where anyone
      usable is already held is skipped (`skip_company_when_held`).
@@ -4269,8 +4274,8 @@ spends nothing.
     client's Companies table and **Find people** on its People table, and by the Companies
     tab's `/leads/clay?client=TAG&kind=people&pull=people`). Since 2026-12-12 they are on
     the AI Ark tab and the sheet is gone: see "Pulls on the AI Ark tab" below. The LinkedIn
-    panel's Filters line says where the lists come from (`filtersFrom`: clay, saved or the
-    standard ones).
+    box's "Lists used" line says where the lists come from (`filtersFrom`: clay, saved or the
+    standard ones), and its "Show the lists" shows them all (see "Every list in full" below).
   - *LinkedIn is the panels' default (2026-12-08, user: "make linkedin the default in the
     panels")*: Pull companies and Find people open on Search = LinkedIn whenever
     `linkedinWhyNot` finds nothing against it (switch on, client listed, the pipeline it needs
@@ -4338,6 +4343,88 @@ spends nothing.
     switch, the client list and the worker first, in the new words.
   - *Tests:* `node scripts/test-tab-split.mjs` (no database, no network): the move, the
     redirect, the links, the labels, the edit links, and `LINKEDIN_LABELS` unchanged.
+- **Every list in full, and plain words (2026-12-12, no migration, web only; the client,
+  testing: the filter summary "says 'and 7 more' without showing them", and "Too many
+  terms: candidate, picked, bought before, outside service area, start look, most people.
+  We don't need to see all of this; it just needs to run correctly. One lead showed both
+  picked and bought before").** The "and 7 more" was most likely the 13 standard
+  industries left out that a cleaning client with nothing saved gets (6 were shown).
+  - *Lists:* no list on the pull panels, the people panel, the AI Ark tab or the LinkedIn
+    card is cut any more. `FullList` (`src/components/companies/list-parts.tsx`) shows every
+    value as a chip, with its count and where the list comes from; past 24 it opens with
+    "Show all N" and then scrolls. The Company filters card (now "Company filters (AI Ark
+    search)") shows both industry lists in full and says what the client's LinkedIn (AI Ark
+    data) search uses instead (`setup.linkedin.filtersFrom`: its own Clay lists, these saved
+    filters, or the standard lists). The AI Ark search card ("What an AI Ark search asks
+    for", "Used when Search is AI Ark"; the Start button's reason names it) lists every
+    place searched and left out ("N of M sent" past the 300 a search takes), the industries
+    to find and to leave out, and splits the entries that can't be placed in two: places
+    not searched, and places to leave out that are not sent as left out. The place lists
+    come from `placeLists(targeting, geo)` (scripts/lib/aiark/filters.mjs), which
+    `companyPlanView` (`placeList`, `excludePlaceList`) and the AI Ark tab's `planView`
+    (`placeList`, its Locations row, with the entries that can't be placed listed in full
+    there too) add for the page only: the builders' own answers don't
+    change (test-companies' A2 hashes `buildRequests`' whole answer) and nothing stored on a
+    run grows. The LinkedIn box gets "Show the lists" (GET
+    /api/aiark/linkedin-settings?kind=, no AI Ark call; "These lists changed since this page
+    loaded" when its `searchVersion` is not the plan's `version`): `LinkedinLists`
+    (`src/components/aiark/linkedin-lists.tsx`) shows the Clay values not sent to AI Ark
+    first, each group under its own reason (some have no AI Ark value; Clay's job functions
+    and keywords to find are not carried over by choice), then titles, sizes, industries,
+    every place (searched, not searched, narrowed, left out, not matched) and every keyword
+    list. The LinkedIn card uses the same parts (`onCard` leaves out what it edits, and its
+    not-searched places and checked-after keywords follow its unsaved preview); its narrowed
+    places and a refused save's reasons show in full. The people panel lists the titles
+    left out and each role's title words in full. Still counts only: a client's exclusion
+    terms (listed on the Clients page, linked from the card) and the LinkedIn box's figures
+    until Show the lists.
+  - *Words* (`src/lib/companies/plain-words.ts`, no React, so the screens and test-people
+    use the same ones): the people-found table has one **Result** column in place of
+    Screen and Pick (`personResult(candidate, run status)`, its hint on hover): "Passed
+    checks" while the run is queued, going or waiting for approval, "Passed checks, not
+    chosen" once it ended; "Chosen to buy"; "Backup"; "Bought"; "Bought, no email found (no
+    charge)"; "No answer from AI Ark (counted as 1 credit)"; a LinkedIn run's chosen person
+    bought before reads "Chosen: reuse earlier copy free" (never "Picked" and "Bought before"
+    together). A person bought in an earlier pull reads "Already bought: reused free" with a
+    row, "Already bought" / "Already bought, not chosen" when we hold their email and this
+    run didn't choose them, and "Already bought, no email: skipped" only when we hold none:
+    `candidatesPage` now answers `has_email` (aiark_people), since a LinkedIn run copies
+    nobody until it buys. Look is "search" ("Start people search", "Start demo search"),
+    "Most people" is "Buy up to N people", "Waiting for Buy" is "Waiting for approval to
+    buy", track is "role", held is "already in the database" (only that meaning: the Clay
+    row status Held is another thing and stays), "copied free" is "reused free", a company
+    pull's `bought_before` is "paid for again (already bought in an earlier pull)", settled
+    is done. A run shows one line, "N found · N chosen (to buy or reuse) · N bought (N with
+    an email) · N reused free · N credits" (a LinkedIn run's chosen include people it reuses
+    free), plus its stop reason or error; who the free checks left out, titles per role,
+    pages, page limits and AI Ark not answering go under a closed **Details** (`Details` in
+    list-parts.tsx), as do plan notes and the long cost reasons on the pull panel, the people
+    panel, the LinkedIn box and card, and the AI Ark tab (plan notes; a run's skipped
+    counts). Blockers, stop reasons, errors and every credit figure in the confirms stay in
+    view. The role words are described as the Clay templates' role steps, the same for
+    every client (`people_tracks` is one shared setting). Also the Companies tab's chips,
+    the settings sheet's people section (labels and hints, and the matching validation
+    labels in `settingsInputOf`) and the people routes' refusals.
+  - *The Clay grid:* the two `pulled_before` columns that meant opposite things under one
+    name are now "Paid for again" (Companies table: AI Ark returned a company an earlier
+    pull bought, and it was paid again) and "Reused free" (People table: a free copy of a
+    person an earlier run bought). Display names only: the key, the cells and the AI Ark
+    run tables' own "Bought before" column (and its outcome "Bought in an earlier run") are
+    as they were. `syncTemplateColumns` writes the names, from the web (a pull or people
+    run) and the worker alike, so a client's tables show them after their next sync, and
+    until the enrich-worker carrying this commit runs, its syncs write the old names back.
+  - *Kept as stored and as tests pin them:* verdict and pick codes, outcome values (the
+    Companies tab's chip links filter on them), enrich_sources labels, the change-log texts
+    ("most people a run"), "people tracks are not loaded" (people-runs.mjs and the people
+    runs route), "No company of TAG is ready", the worker's stop reasons ("exclusion
+    lists"), the grid value "Outside (head office)" and its note (the worker writes them:
+    left out so old and new words don't mix), and the AI Ark tab's 600-character rule
+    beside "Leave out industries".
+  - *Tests:* `test-people.mjs` B14 (every verdict x pick x run state, the run line and
+    Details, the route's `has_email`, no jargon left), `test-companies.mjs` A1b
+    (`placeLists`, both plan views, the panel's source), a `placeLists` check in
+    `test-aiark.mjs` A1, and `test-tab-split.mjs` (the candidates' hints now live in
+    plain-words.ts).
 - **Each client's own, per kind** (people, companies): places to search, places left out
   and excluded keywords in `client_linkedin_settings` (server-only, RLS on, no policy),
   in `client_targeting`'s place format. Seeded from the client's newest Clay search of each

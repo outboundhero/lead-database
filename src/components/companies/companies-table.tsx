@@ -39,14 +39,14 @@ const FOUND_FILTER: FoundBy[] = ["database", "aiark", "claygent_1", "claygent_2"
 // projection's. Those the template works out open the Clay section on the
 // row's own outcome cell; waiting and errors open it on the row status.
 const NOT_LISTED: { outcome: string; label: string; status?: "waiting" | "error"; noLink?: boolean }[] = [
-  { outcome: "Outside the client's area", label: "Outside the area" },
+  { outcome: "Outside the client's area", label: "Outside the client's area" },
   { outcome: "Excluded by the client's rules", label: "Excluded by the rules" },
   { outcome: "A large company (brand list)", label: "A large company" },
   { outcome: "No inclusion keyword matched", label: "No inclusion keyword" },
   { outcome: "Stopped by the client's filters", label: "Stopped by the filters" },
   { outcome: "On the never-contact list", label: "Never contact" },
-  { outcome: "General inbox already in the database", label: "Inbox already held" },
-  { outcome: "People already in the database", label: "People already held" },
+  { outcome: "General inbox already in the database", label: "Inbox already in the database" },
+  { outcome: "People already in the database", label: "People already in the database" },
   { outcome: "General emails sent to checks", label: "Emails being checked" },
   { outcome: "No working website", label: "No working website" },
   { outcome: "No general email found", label: "No general email found" },
@@ -164,9 +164,9 @@ export function CountsStrip({ counts }: { counts: CompanyCounts | null }) {
         <div>
           <p className="text-[12px] font-medium text-muted-foreground">People</p>
           <div className="mt-1.5 flex flex-wrap gap-1.5">
-            <CountChip n={people.looked} label="looked at" cls={PILL.muted} href={null} title="Everyone the people runs' Looks saw (1 credit a page of 100)" />
-            <CountChip n={people.held} label="already held" cls={PILL.held} href={null} title="Seen by a Look and already in the database by name and company: not bought" />
-            <CountChip n={people.bought} label="bought" cls={PILL.muted} href={pt ? `/leads/clay?t=${pt}` : null} title="Export Single calls made" />
+            <CountChip n={people.looked} label="found by people searches" cls={PILL.muted} href={null} title="Everyone a people search found. Each page of 100 costs 1 credit." />
+            <CountChip n={people.held} label="already in the database" cls={PILL.held} href={null} title="Found by a people search but already in the database by name and company: not bought." />
+            <CountChip n={people.bought} label="bought" cls={PILL.muted} href={pt ? `/leads/clay?t=${pt}` : null} title="People bought: 1 credit each when an email is found." />
             <CountChip n={people.approved} label="with an approved email" cls={PILL.valid} href={people.approved ? person("Approved email") : null} />
             <CountChip n={people.waiting} label="waiting for Enrichley" cls={PILL.catch_all} href={people.waiting ? person("Waiting for Enrichley") : null} />
             <CountChip n={people.noEmail} label="no email" cls={PILL.muted} href={people.noEmail ? person("No email (AI Ark found none)") : null} />
@@ -329,7 +329,7 @@ function CompanyLine({ row, tag }: { row: CompanyRow; tag: string }) {
           <p>{row.run ? `Pull of ${day(row.run.created_at)}` : row.source}</p>
           <p className="text-[12px] text-muted-foreground">
             Listed {day(row.found_at)}
-            {row.run?.copied ? " · copied free" : ""}
+            {row.run?.copied ? " · reused free" : ""}
             {row.run?.mode === "demo" ? " · demo" : ""}
           </p>
         </td>

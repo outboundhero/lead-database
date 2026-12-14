@@ -51,7 +51,7 @@ import { fileURLToPath } from "node:url";
 import { AiArkError, clip, createAiArk, personInputs, sizeCheck } from "./lib/aiark/client.mjs";
 import { createDemoTransport, DEMO_TOKEN } from "./lib/aiark/demo.mjs";
 import {
-  BANDS_NOTE, buildRequests, cleanPeopleFilters, CLEANING_DEFAULTS, condensePhrases, EMPTY_PEOPLE_FILTERS, loadGeo, sizeBandsOfRun,
+  BANDS_NOTE, buildRequests, cleanPeopleFilters, CLEANING_DEFAULTS, condensePhrases, EMPTY_PEOPLE_FILTERS, loadGeo, placeLists, sizeBandsOfRun,
 } from "./lib/aiark/filters.mjs";
 import { buildCompanyRequests } from "./lib/aiark/company-filters.mjs";
 import { CLEANING_EXCLUDE_KEYWORDS } from "./lib/aiark/cleaning-filters.mjs";
@@ -189,6 +189,9 @@ async function partA(geo) {
   check("city+state, state and country strings", JSON.stringify(loc?.include) === JSON.stringify(["Armonk, New York", "Connecticut", "United States"]), JSON.stringify(loc?.include));
   check("excluded place sent", JSON.stringify(loc?.exclude) === JSON.stringify(["Bedford, New York"]));
   check("2 unusable entries reported, not sent", r.report.locations.dropped.length === 2 && r.notes.some((n) => n.includes("left out")));
+  check("placeLists: the same places, once each, for the tab's full list; buildRequests' own answer carries none (2026-12-12)",
+    JSON.stringify(placeLists(t, geo)) === JSON.stringify({ include: ["Armonk, New York", "Connecticut", "United States"], exclude: ["Bedford, New York"] }) &&
+      !("places" in r) && !("placeList" in r));
   check("city/state wording note", r.notes.some((n) => n.includes('"City, State"')));
   const kw = r.requests[0]?.account?.keyword?.any?.exclude;
   check("exclusion terms as WORD company keywords on NAME/INDUSTRY/DESCRIPTION",

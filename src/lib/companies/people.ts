@@ -39,7 +39,6 @@ export {
 
 type Settings = ReturnType<typeof settingsFrom>;
 
-const fmt = (n: number) => n.toLocaleString("en-US");
 // The AI searches' worst case per company (C#41 and C#56 at their caps, section 7.2): about 3 cents each with web search.
 const AI_SEARCH_USD = 0.045;
 
@@ -88,7 +87,7 @@ export async function peoplePlan(c: PoolClient, tag: string, settings?: Settings
   const blockers: string[] = [];
   if (!pp.enabled) blockers.push("People runs are off. An admin can switch them on in the settings.");
   else if (!pp.tags.includes(t)) blockers.push(`${t} is not on the people runs' client list. An admin can add it in the settings.`);
-  if (!tracks) blockers.push("The people tracks are not loaded: they come from the Clay originals' seed.");
+  if (!tracks) blockers.push("The roles' title words are not loaded yet: the seed copies them from the Clay templates' role steps, the same for every client.");
   if (!table("companies")) blockers.push(`${t} has no pipeline Companies table yet: pull companies first.`);
   else if (!companies.eligible) blockers.push("No company is ready for a people run.");
   return {
@@ -353,7 +352,10 @@ export const CANDIDATES_PAGE = 100;
  * keyset pages of 100, no OFFSET. A Preview's last name stays masked. A
  * LinkedIn candidate whose company is not in the client's table yet has no
  * company row: those come first (as row 0), the order of an AI Ark run's
- * candidates is unchanged.
+ * candidates is unchanged. has_email: we hold an email for the person from an
+ * earlier pull (aiark_people), so the Result column never calls a person bought
+ * before "no email" when this run simply didn't choose them (a LinkedIn run
+ * copies nobody until it buys).
  */
 export async function candidatesPage(c: PoolClient, { runId, after }: { runId: string; after: string | null }): Promise<CandidatesPage | null> {
   const cur = after ? decode(after, ["number", "string"]) : null;
@@ -366,8 +368,10 @@ export async function candidatesPage(c: PoolClient, { runId, after }: { runId: s
   }
   const { rows } = await c.query<Candidate & { company_row_id: string | null; row_id: string | null }>(
     `SELECT k.person_id, k.company_row_id::bigint AS company_row_id, coalesce(e.company, pc.record #>> '{summary,name}') AS company,
-            k.first_name, k.last_name, k.title, k.city, k.region, k.country, k.seniority, k.track, k.rank, k.verdict, k.pick, k.row_id::bigint AS row_id
+            k.first_name, k.last_name, k.title, k.city, k.region, k.country, k.seniority, k.track, k.rank, k.verdict, k.pick, k.row_id::bigint AS row_id,
+            (a.email IS NOT NULL) AS has_email
        FROM aiark_people_candidates k
+       LEFT JOIN aiark_people a ON a.person_id = k.person_id
        LEFT JOIN enrich_companies e ON e.row_id = k.company_row_id
        -- A LinkedIn Look's candidate has no company row until bought: its company is named from the Preview (128).
        LEFT JOIN aiark_people_preview_companies pc ON k.company_row_id IS NULL AND pc.run_id = k.run_id AND pc.company_id = k.company_id
@@ -381,10 +385,4 @@ export async function candidatesPage(c: PoolClient, { runId, after }: { runId: s
     .map((r) => ({ ...r, company_row_id: r.company_row_id == null ? null : Number(r.company_row_id), row_id: r.row_id == null ? null : Number(r.row_id) }));
   const last = page[page.length - 1];
   return { rows: page, next: rows.length > CANDIDATES_PAGE && last ? encode([last.company_row_id ?? 0, last.person_id]) : null };
-}
-
-/** The plan's note on the estimate, as words. */
-export function estimateText(p: PeoplePlan): string {
-  const e = p.estimate;
-  return `Look: at least ${fmt(e.lookMin)} credit${e.lookMin === 1 ? "" : "s"} (one page a search), at most ${fmt(e.lookMax)}. Buy: at most ${fmt(e.buyMax)} people, 1 credit each with an email.`;
 }

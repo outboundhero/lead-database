@@ -39,6 +39,9 @@ export interface CompanyPlanReport {
   bands?: EmployeeBand[];
   industries?: number;
   excludeIndustries?: number;
+  /** The industries to find and to leave out, as AI Ark is sent them. */
+  industryValues?: string[];
+  excludeIndustryValues?: string[];
   commercialCleaning?: boolean;
 }
 
@@ -53,6 +56,12 @@ export interface CompanyPlan {
   pullBlockers: string[];
   /** The first search's body, exactly as it would be sent. */
   example: object | null;
+  /**
+   * Every place the searches ask for and every place they leave out, once each, as AI Ark is sent them (a search
+   * sends at most 300 left out). For the page only: never stored on a pull.
+   */
+  placeList?: string[];
+  excludePlaceList?: string[];
 }
 
 // ── Settings (enrich_settings, migrations 124 and 125) ──────────────────────
@@ -731,6 +740,11 @@ export interface Candidate {
   verdict: CandidateVerdict;
   pick: CandidatePick;
   row_id: number | null;
+  /**
+   * We hold an email for the person from an earlier pull (aiark_people). With verdict bought_before and no row,
+   * it tells "bought before, not chosen" from "bought before with no email" (a LinkedIn run copies nobody until it buys).
+   */
+  has_email: boolean;
 }
 
 export interface CandidatesPage {

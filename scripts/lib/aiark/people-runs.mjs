@@ -252,7 +252,7 @@ export async function createPeopleRun(db, { tag, mode, source = "ai_ark", maxPeo
     tag: t, source, recheckDays: pp.recheck_days, tableId: tables.companies, skipHeld: pp.skip_company_when_held, limit: COMPANIES_MAX + 1,
   });
   if (!found.length) {
-    throw new PeopleRunRefused(`No company of ${t} is ready for a people run: none passes the client's rules with an AI Ark id and nobody usable held, outside those looked at in the last ${pp.recheck_days} days.`);
+    throw new PeopleRunRefused(`No company of ${t} is ready for a people run: none passes the client's rules with an AI Ark id and no usable contact already, apart from those searched in the last ${pp.recheck_days} days.`);
   }
   const companies = found.slice(0, COMPANIES_MAX);
   const { rows: [client] } = await db.query(`SELECT client_type FROM client_tags WHERE tag = $1`, [t]);

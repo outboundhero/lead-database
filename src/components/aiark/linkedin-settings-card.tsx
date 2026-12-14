@@ -6,8 +6,10 @@ import { AlertTriangle, ChevronDown, Info, Loader2, Save } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { Details } from "@/components/companies/list-parts";
 import { TagInput } from "@/components/ui/ios/tag-input";
 import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
+import { CheckedAfter, LinkedinLists, NotSearched, notSentGroups } from "./linkedin-lists";
 import {
   LINKEDIN_ABOUT,
   LINKEDIN_SHOWN,
@@ -19,8 +21,6 @@ import {
   type LinkedinSettingsCardProps,
   type LinkedinSettingsResponse,
   type LinkedinSettingsView,
-  type NarrowedPlace,
-  type PlaceView,
   type UnplacedValue,
 } from "@/lib/linkedin/types";
 
@@ -28,8 +28,9 @@ import {
 // 2026-12-12, LINKEDIN_SHOWN): each client's own places and excluded keywords
 // for its LinkedIn people search and its LinkedIn company search, edited by a
 // manager. These are AI Ark searches, run on AI Ark with AI Ark credits; Clay is
-// not used. Everything else a LinkedIn search sends is the same for every client
-// (the standard filters) or the client's own Clay search lists, shown read only.
+// not used. Everything else a LinkedIn search sends is the client's own Clay
+// search lists, its saved AI Ark people filters, or the standard filters, shown
+// read only and in full (src/components/aiark/linkedin-lists.tsx).
 // Loads and saves through /api/aiark/linkedin-settings; every save is logged
 // with the lists before and after. Editing works with the LinkedIn searches
 // switched off: nothing here spends.
@@ -322,7 +323,7 @@ export function LinkedinSettingsCard({ tag, onSaved, kind: shownKind, onKindChan
                 "rounded-full px-2.5 py-1 text-[12px] font-medium",
                 (kind === "people" ? sw.people : sw.companies) ? "bg-[var(--success)]/15 text-[var(--success)]" : "bg-muted text-muted-foreground"
               )}
-              title={`At most ${fmt(sw.peoplePerCompany)} people a company on a ${LINKEDIN_SHOWN} people run, one setting for every client.`}
+              title={`At most ${fmt(sw.peoplePerCompany)} people a company on a ${LINKEDIN_SHOWN} people run: the settings' number, unless the client's own Clay search sets its own.`}
             >
               {!sw.enabled
                 ? `${LINKEDIN_SHOWN} searches off`
@@ -401,7 +402,7 @@ function KindEditor({
         <div>
           <button type="button" onClick={() => setNotesOpen((v) => !v)} className="flex items-center gap-1 text-[12px] font-medium text-primary">
             <ChevronDown className={cn("size-3.5 transition-transform", notesOpen && "rotate-180")} />
-            {notesOpen ? "Hide" : "Show"} how the seed read the Clay search ({fmt(p.notes.length)} note{p.notes.length === 1 ? "" : "s"})
+            {notesOpen ? "Hide" : "Show"} how this was copied from Clay ({fmt(p.notes.length)} note{p.notes.length === 1 ? "" : "s"})
           </button>
           {notesOpen && (
             <ul className={cn("mt-2 list-disc space-y-1 pl-5 text-[12px] leading-relaxed text-muted-foreground", LONG_LIST)}>
@@ -439,8 +440,8 @@ function KindEditor({
 
       {view.own.unplaced.length > 0 && (
         <Field
-          label={`Clay values not placed (${fmt(view.own.unplaced.length - removed.length)})`}
-          hint="The seed could not turn these into places. They are never searched. Use a suggestion to add it to the places, or remove the value."
+          label={`Places from Clay we could not match (${fmt(view.own.unplaced.length - removed.length)})`}
+          hint="These could not be matched to a real place, so they are never searched. Use a suggestion to add it to the places, or remove it."
           errors={errors.unplaced}
         >
           <ul className={cn("space-y-1.5", LONG_LIST)}>
@@ -516,19 +517,25 @@ function KindEditor({
         <NotSearched notSearched={notSearched} narrowed={narrowed} rules={view.rules} />
         <CheckedAfter keywords={keywords} />
         <Standard view={view} />
-        {(plan.notes.length > 0 || plan.pullBlockers.length > 0) && (
-          <ul className="space-y-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+        {plan.pullBlockers.length > 0 && (
+          <ul className="space-y-1.5 text-[12.5px] leading-relaxed text-[var(--warning)]">
             {plan.pullBlockers.map((n) => (
-              <li key={n} className="flex gap-2 text-[var(--warning)]">
+              <li key={n} className="flex gap-2">
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0" /> {n}
               </li>
             ))}
-            {plan.notes.map((n) => (
-              <li key={n} className="flex gap-2">
-                <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
-              </li>
-            ))}
           </ul>
+        )}
+        {plan.notes.length > 0 && (
+          <Details summary={`Details (${fmt(plan.notes.length)} note${plan.notes.length === 1 ? "" : "s"})`}>
+            <ul className="space-y-1.5">
+              {plan.notes.map((n) => (
+                <li key={n} className="flex gap-2">
+                  <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
+                </li>
+              ))}
+            </ul>
+          </Details>
         )}
       </div>
 
@@ -559,84 +566,12 @@ function Provenance({ view }: { view: LinkedinSettingsView }) {
   );
 }
 
-function NotSearched({ notSearched, narrowed, rules }: { notSearched: PlaceView[]; narrowed: NarrowedPlace[]; rules: LinkedinSettingsView["rules"] }) {
-  if (!rules.places) {
-    return (
-      <p className="text-[12.5px] text-muted-foreground">
-        The client&apos;s sending rules hold no places, so its places here are searched as they are.
-      </p>
-    );
-  }
-  if (!notSearched.length && !narrowed.length) {
-    return <p className="text-[12.5px] text-muted-foreground">Every place is inside the client&apos;s sending rules.</p>;
-  }
-  return (
-    <div className="space-y-2">
-      {notSearched.length > 0 && (
-        <div>
-          <p className="text-[12.5px] font-medium text-[var(--warning)]">
-            Not searched: outside the client&apos;s sending rules ({fmt(notSearched.length)})
-          </p>
-          <PlaceChips places={notSearched} />
-          <p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">
-            Nobody is looked for there, so nothing is paid for that could never be sent. Adding them to the client&apos;s rules (the{" "}
-            <Link className="underline" href="/clients">
-              Clients page
-            </Link>{" "}
-            or the onboarding sheet) brings them in. The client&apos;s own list here stays as it is.
-          </p>
-        </div>
-      )}
-      {narrowed.length > 0 && (
-        <div>
-          <p className="text-[12.5px] font-medium">Searched as the rules&apos; places inside them ({fmt(narrowed.length)})</p>
-          <ul className="mt-1 space-y-1 text-[12px] text-muted-foreground">
-            {narrowed.map((n) => (
-              <li key={n.entry.text}>
-                <span className="font-medium text-foreground">{n.entry.text}</span>: {n.into.slice(0, 6).map((x) => x.text).join(" · ")}
-                {n.into.length > 6 ? ` and ${fmt(n.into.length - 6)} more` : ""}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function CheckedAfter({ keywords }: { keywords: LinkedinPreview["keywords"] }) {
-  const n = keywords.checkedAfter.length;
-  return (
-    <div>
-      <p className="text-[12.5px]">
-        Keywords: {fmt(keywords.union)} left out, in {fmt(keywords.sent)} phrases sent to AI Ark
-        {n ? "" : ", all of them in the request"}.
-      </p>
-      {n > 0 && (
-        <div className="mt-1">
-          <p className="text-[12.5px] font-medium">Checked after the pull (AI Ark limit) ({fmt(n)})</p>
-          <div className={cn("mt-1 flex flex-wrap gap-1", LONG_LIST)}>
-            {keywords.checkedAfter.map((k) => (
-              <span key={k} className="rounded-full bg-card px-2 py-0.5 text-[12px]">
-                {k}
-              </span>
-            ))}
-          </div>
-          <p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">
-            AI Ark&apos;s request can&apos;t hold these. Every company and person the search finds is checked against all of the client&apos;s keywords
-            before anything more is spent on it or it is listed, and a match is left out.
-          </p>
-        </div>
-      )}
-    </div>
-  );
-}
-
 function Standard({ view }: { view: LinkedinSettingsView }) {
   const [open, setOpen] = useState(false);
   const s = view.standard;
   const bands = s.bands.length ? s.bands.map((b) => (b.end ? `${fmt(b.start ?? 1)} to ${fmt(b.end)}` : `${fmt(b.start ?? 1)}+`)).join(", ") + " employees" : "any size";
   const types = s.companyTypes.map((t) => t.replace(/_/g, " ").toLowerCase()).join(" or ");
+  const notSent = notSentGroups(s.notSent).reduce((n, g) => n + g.values.length, 0);
   return (
     <div>
       <p className="text-[12.5px] leading-relaxed">
@@ -654,9 +589,10 @@ function Standard({ view }: { view: LinkedinSettingsView }) {
         <Link href={s.competitors.editHref} className="underline">edit it on the Lists page</Link>).
         {s.from !== "cleaning" ? " The standard keywords, the list and company types still go." : ""}
       </p>
-      {s.notSent.length > 0 && (
+      {notSent > 0 && (
         <p className="mt-1 text-[12px] leading-relaxed text-[var(--warning)]">
-          {fmt(s.notSent.length)} of the Clay search&apos;s values are not sent to AI Ark (it has no value for them): see the lists.
+          {fmt(notSent)} of the Clay search&apos;s values are not sent to AI Ark: some have no AI Ark value, and some Clay settings are not
+          carried over. Show the lists says which, and why.
         </p>
       )}
       {s.competitors.note && <p className="mt-1 text-[12px] leading-relaxed text-[var(--warning)]">{s.competitors.note}</p>}
@@ -665,60 +601,10 @@ function Standard({ view }: { view: LinkedinSettingsView }) {
         {open ? "Hide" : "Show"} the lists
       </button>
       {open && (
-        <div className="mt-2 space-y-2">
-          {view.kind === "people" && <ChipList label="Job titles" items={s.filters.titles} />}
-          {view.kind === "people" && <ChipList label="Titles left out" items={s.filters.exclude_titles} />}
-          {view.kind === "people" && s.filters.seniority.length > 0 && <ChipList label="Seniority" items={s.filters.seniority} />}
-          {s.filters.industries.length > 0 && <ChipList label="Industries to find" items={s.filters.industries} />}
-          <ChipList label="Industries left out" items={s.filters.exclude_industries} />
-          {s.renamed.length > 0 && <ChipList label="Sent under AI Ark's name for the same industry" items={s.renamed.map((r) => `${r.from} = ${r.to}`)} />}
-          {notSentGroups(s.notSent).map((g) => (
-            <ChipList key={g.why} label={`Not sent: ${g.why}`} items={g.values} />
-          ))}
-          <ChipList label="Standard keywords" items={s.keywords} />
-          <ChipList label={`Competitors list: ${s.competitors.name}`} items={s.competitors.terms} />
+        <div className="mt-2">
+          <LinkedinLists view={view} onCard />
         </div>
       )}
-    </div>
-  );
-}
-
-/** The Clay values not sent, one group per reason, values once each in their order. */
-function notSentGroups(list: Array<{ field: string; value: string; why: string }>): Array<{ why: string; values: string[] }> {
-  const by = new Map<string, string[]>();
-  for (const x of list) {
-    const values = by.get(x.why) ?? [];
-    if (!values.includes(x.value)) values.push(x.value);
-    by.set(x.why, values);
-  }
-  return [...by].map(([why, values]) => ({ why, values }));
-}
-
-function ChipList({ label, items }: { label: string; items: string[] }) {
-  return (
-    <div>
-      <p className="text-[12px] font-medium text-muted-foreground">
-        {label} ({fmt(items.length)})
-      </p>
-      <div className={cn("mt-1 flex flex-wrap gap-1", LONG_LIST)}>
-        {items.map((x) => (
-          <span key={x} className="rounded-full bg-card px-2 py-0.5 text-[12px]">
-            {x}
-          </span>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function PlaceChips({ places }: { places: PlaceView[] }) {
-  return (
-    <div className={cn("mt-1 flex flex-wrap gap-1", LONG_LIST)}>
-      {places.map((p) => (
-        <span key={p.text} className="rounded-full bg-[var(--warning)]/15 px-2 py-0.5 text-[12px]">
-          {p.text}
-        </span>
-      ))}
     </div>
   );
 }
@@ -726,12 +612,12 @@ function PlaceChips({ places }: { places: PlaceView[] }) {
 const COUNT_WORDS: { key: keyof LinkedinCounts; label: string }[] = [
   { key: "places", label: "places" },
   { key: "excluded_places", label: "left out" },
-  { key: "unplaced", label: "not placed" },
+  { key: "unplaced", label: "not matched" },
   { key: "keywords", label: "keywords" },
 ];
 
 function Log({ log }: { log: LinkedinLogEntry[] }) {
-  if (!log.length) return <p className="text-[12px] text-muted-foreground">No saves or seed writes yet.</p>;
+  if (!log.length) return <p className="text-[12px] text-muted-foreground">No saves or copies from Clay yet.</p>;
   return (
     <div>
       <p className="mb-1 text-[12px] font-medium text-muted-foreground">Changes, newest first</p>
@@ -742,7 +628,7 @@ function Log({ log }: { log: LinkedinLogEntry[] }) {
             <span className="text-muted-foreground">
               {" "}
               on {day(l.at)}
-              {l.action === "seed" && l.seededBy ? ` (seed run by ${l.seededBy})` : ""}:{" "}
+              {l.action === "seed" && l.seededBy ? ` (copied by ${l.seededBy})` : ""}:{" "}
               {COUNT_WORDS.map(({ key, label }) => (l.before && l.before[key] !== l.after[key] ? `${label} ${fmt(l.before[key])} to ${fmt(l.after[key])}` : `${label} ${fmt(l.after[key])}`)).join(", ")}
             </span>
           </li>
@@ -758,13 +644,26 @@ function Field({ label, hint, errors, children }: { label: string; hint?: string
       <p className="mb-1.5 text-[12.5px] font-medium">{label}</p>
       {children}
       {hint && <p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">{hint}</p>}
-      {errors && errors.length > 0 && (
-        <ul className="mt-1 space-y-0.5 text-[12px] text-destructive">
-          {errors.slice(0, 20).map((e) => (
-            <li key={e}>{e}</li>
-          ))}
-          {errors.length > 20 && <li>and {fmt(errors.length - 20)} more</li>}
-        </ul>
+      {errors && errors.length > 0 && <Errors errors={errors} />}
+    </div>
+  );
+}
+
+/** A save's or a preview's reasons for one field: every one, the first 20 until "Show all N". */
+function Errors({ errors }: { errors: string[] }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? errors : errors.slice(0, 20);
+  return (
+    <div className="mt-1">
+      <ul className={cn("space-y-0.5 text-[12px] text-destructive", all && LONG_LIST)}>
+        {shown.map((e) => (
+          <li key={e}>{e}</li>
+        ))}
+      </ul>
+      {errors.length > 20 && (
+        <button type="button" onClick={() => setAll((v) => !v)} className="mt-0.5 text-[12px] font-medium text-primary hover:underline">
+          {all ? "Show fewer" : `Show all ${fmt(errors.length)}`}
+        </button>
       )}
     </div>
   );

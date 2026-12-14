@@ -33,6 +33,10 @@
 //   C. with Builder A's templates in place (ensurePipelineTables compiles):
 //      the start route end to end and a bought person's email worked by the
 //      compiled People template (Reoon stubbed)
+//   B14. the panels' words (src/lib/companies/plain-words.ts, run for real):
+//      one Result per person for every verdict, pick and run state, never "no
+//      email" for someone simply not chosen; the run line and its Details; the
+//      candidates route's has_email; no jargon left in the people panel
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -891,7 +895,7 @@ async function partB6() {
   await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = ANY($1::bigint[])`, [Object.values(rows)]);
 }
 
-async function partB7() {
+async function partB7(routes) {
   section("B7. Tries per track, a no-email miss and its reserve, a pick bought elsewhere since the Look");
   const tB = await testTables(pool, B2);
   created.tables.push(tB.companies, tB.inboxes, tB.people);
@@ -926,6 +930,9 @@ async function partB7() {
   const s = after.find((c) => c.person_id === stolen.person_id);
   const sRow = await one(`SELECT id FROM enrich_rows WHERE table_id = $1 AND row_key = $2`, [tB.people, `aiark:${stolen.person_id}`]);
   check("a pick someone else bought since the Look is copied free, never bought again", s.verdict === "bought_before" && s.pick === "none" && Boolean(sRow) && String(s.row_id) === String(sRow.id) && (await cellsOf(sRow.id)).stage === "copied");
+  // The candidates route's answer now, for B14 (B12 deletes this table's company rows, and the candidates go with them).
+  const b7Page = await call(routes.candidates.GET, { query: { id: run.id } });
+  world.b7 = { stolen: stolen.person_id, noEmail: ceoAfter[0]?.person_id, bought: ceoAfter[1]?.person_id, status: b7Page.status, rows: b7Page.body?.rows ?? [], error: b7Page.body?.error ?? null };
   const r = await runOf(run.id);
   check("credits: the Look's page and one per email found, nothing for the miss or the copy", Number(r.credits_used) === tx.state.charged && tx.state.charged === 1 + after.filter((c) => c.pick === "bought").length && tx.n.single - singles === after.filter((c) => ["bought", "no_email"].includes(c.pick)).length);
   for (const x of await all(`SELECT person_id FROM aiark_people WHERE people_run_id = $1`, [run.id])) created.persons.add(x.person_id);
@@ -1420,6 +1427,99 @@ async function partB12b(routes) {
   }
 }
 
+async function partB14() {
+  section("B14. The panels' words: one Result per person, the run line, no jargon (plain-words.ts)");
+  const W = await srcModule("lib/companies/plain-words.ts");
+  const VERDICTS = ["candidate", "held", "never_contact", "bounced", "outside", "excluded", "no_track", "bought_before", "no_company"];
+  const PICKS = ["none", "picked", "reserve", "bought", "no_email", "lost"];
+  const STATUSES = ["queued", "running", "looked", "done", "stopped", "error", "cancelled"];
+  const JARGON = /\b(candidates?|picked|picks?|looks?|looked|held|tracks?|settled|screen)\b/i;
+  const bad = [];
+  for (const verdict of VERDICTS) {
+    for (const pick of PICKS) {
+      for (const status of STATUSES) {
+        for (const row_id of [null, 7]) {
+          for (const has_email of [false, true]) {
+            const r = W.personResult({ verdict, pick, row_id, has_email }, status);
+            if (!r?.label || !r.hint || !["good", "info", "warn", "bad", "muted"].includes(r.tone) || JARGON.test(r.label) || JARGON.test(r.hint)) {
+              bad.push(`${verdict}/${pick}/${status}/${row_id}/${has_email}: ${JSON.stringify(r)}`);
+            }
+          }
+        }
+      }
+    }
+  }
+  check("every verdict x pick x run state gives a label, a hint and a tone, none with Candidate, Picked, Look, held, track or settled", bad.length === 0, bad.slice(0, 3).join(" | "));
+  const res = (c, status) => W.personResult({ row_id: null, has_email: false, ...c }, status).label;
+  check("passed checks: 'Passed checks' while the run is queued, going or waiting to buy, 'Passed checks, not chosen' once it ended",
+    ["queued", "running", "looked"].every((st) => res({ verdict: "candidate", pick: "none" }, st) === "Passed checks") &&
+      ["done", "stopped", "error", "cancelled"].every((st) => res({ verdict: "candidate", pick: "none" }, st) === "Passed checks, not chosen"));
+  check("chosen and bought before (a LinkedIn run's reuse): one result, reused free, never 'Picked' and 'Bought before' together",
+    res({ verdict: "bought_before", pick: "picked" }, "running") === "Chosen: reuse earlier copy free" &&
+      res({ verdict: "bought_before", pick: "picked" }, "stopped") === "Chosen to reuse free; search ended first");
+  check("chosen: 'Chosen to buy' while going, 'Chosen; search ended before buying' after; a backup the same way",
+    res({ verdict: "candidate", pick: "picked" }, "looked") === "Chosen to buy" && res({ verdict: "candidate", pick: "picked" }, "cancelled") === "Chosen; search ended before buying" &&
+      res({ verdict: "candidate", pick: "reserve" }, "running") === "Backup" && res({ verdict: "candidate", pick: "reserve" }, "done") === "Backup, not bought");
+  check("bought before: reused free with a row; with an email and no row 'Already bought' (going) or 'Already bought, not chosen' (ended); no email only when we hold none",
+    res({ verdict: "bought_before", pick: "none", row_id: 7 }, "done") === "Already bought: reused free" &&
+      res({ verdict: "bought_before", pick: "none", has_email: true }, "running") === "Already bought" &&
+      res({ verdict: "bought_before", pick: "none", has_email: true }, "done") === "Already bought, not chosen" &&
+      res({ verdict: "bought_before", pick: "none", has_email: false }, "done") === "Already bought, no email: skipped");
+  const noEmailWrong = STATUSES.filter((st) => /no email/i.test(res({ verdict: "bought_before", pick: "none", has_email: true }, st)) || /no email/i.test(res({ verdict: "candidate", pick: "none" }, st)));
+  check("nobody simply not chosen is called 'no email'", noEmailWrong.length === 0, noEmailWrong.join());
+  check("bought, no email found, a lost answer, and the check after buying",
+    res({ verdict: "candidate", pick: "bought" }, "done") === "Bought" && res({ verdict: "candidate", pick: "no_email" }, "done") === "Bought, no email found (no charge)" &&
+      res({ verdict: "candidate", pick: "lost" }, "done") === "No answer from AI Ark (counted as 1 credit)" &&
+      res({ verdict: "excluded", pick: "bought" }, "done") === "Bought, then left out: excluded by the client's rules" &&
+      res({ verdict: "outside", pick: "no_email" }, "done") === "Bought, then left out: company outside the client's area");
+  check("the free checks' words", res({ verdict: "held", pick: "none" }, "done") === "Already in the database" && res({ verdict: "outside", pick: "none" }, "done") === "Outside the client's area" &&
+    res({ verdict: "no_track", pick: "none" }, "done") === "Title matches no role" && res({ verdict: "no_company", pick: "none" }, "done") === "AI Ark gave no company");
+  check("the run's status words: 'Waiting for approval to buy', not 'Waiting for Buy'", W.PEOPLE_STATUS_WORDS.looked === "Waiting for approval to buy" && W.peopleRunGoing("looked") && !W.peopleRunGoing("done"));
+  const runLike = {
+    looked: 120, picked: 9, bought: 7, with_email: 5, copied: 2, credits_used: 8, pages: 3, skipped_held: 1, capped_batches: 1, more_companies: true, lost_answers: 1, ceiling: 40,
+    verdicts: { candidate: 30, held: 4, outside: 6, bought_before: 3 }, tracks: { operations: 2, facility_office: 3, ceo: 1 },
+  };
+  const line = W.peopleRunSummary(runLike);
+  check("the run line: found, chosen (to buy or reuse), bought with an email, reused free, credits",
+    line === "120 found · 9 chosen (to buy or reuse) · 7 bought (5 with an email) · 2 reused free · 8 credits" && !JARGON.test(line), line);
+  const details = W.peopleRunDetails(runLike);
+  check("its Details: the free checks, titles per role, pages, companies skipped, page limits, the next run, AI Ark not answering, the brake",
+    details.some((d) => d.startsWith("Left out by the free checks: 4 already in the database, 6 outside the client's area")) &&
+      details.some((d) => d === "Titles found per role: Operations 2, Facility and office 3, CEO or owner 1.") &&
+      details.some((d) => d === "1 company skipped: we already have a usable contact there.") && details.some((d) => d.includes("page limit")) &&
+      details.some((d) => d.startsWith("AI Ark did not answer 1 time.")) && details.some((d) => d.includes("next run takes the rest")) && !details.some((d) => JARGON.test(d)),
+    JSON.stringify(details));
+
+  // The candidates route says whether we hold each person's email (aiark_people), for the Result column.
+  const b7 = world.b7;
+  if (b7) {
+    const rows = b7.rows;
+    const by = (id) => rows.find((x) => x.person_id === id);
+    check("the candidates route: every row says has_email (true or false)", b7.status === 200 && rows.length > 0 && rows.every((x) => typeof x.has_email === "boolean"),
+      JSON.stringify({ status: b7.status, rows: rows.length, error: b7.error }));
+    const st = by(b7.stolen);
+    check("... a person bought elsewhere since the search and copied: has_email, 'Already bought: reused free'",
+      st?.has_email === true && W.personResult(st, "done").label === "Already bought: reused free", JSON.stringify(st));
+    check("... bought with an email: has_email, 'Bought'; bought with none: no email held, 'Bought, no email found (no charge)'",
+      by(b7.bought)?.has_email === true && W.personResult(by(b7.bought), "done").label === "Bought" &&
+        by(b7.noEmail)?.has_email === false && W.personResult(by(b7.noEmail), "done").label === "Bought, no email found (no charge)");
+  } else {
+    check("the candidates route: B7's run is there to read", false, "B7 did not run");
+  }
+
+  // No jargon left on the panels; the people-found table has one Result column.
+  const panel = source("src/components/companies/people-panel.tsx");
+  const list = source("src/components/companies/candidates-list.tsx");
+  const pull = source("src/components/companies/pull-panel.tsx");
+  check("the people panel: no Start Look, Most people, looked at, Waiting for Buy, picks or 'The people seen'",
+    !/Start (demo )?Look|Most people|looked at|Waiting for Buy|\bpicks\b|people seen|companies settled/.test(panel) && panel.includes('"Start people search"') && panel.includes('aria-label="People to buy, at most"'));
+  check("the people-found table: one Result column (no Screen, no Pick), its status passed in, 'Role' for the track",
+    (list.match(/<th /g) ?? []).length === 4 && />\s*Result\s*<\/th>/.test(list) && !/>\s*(Screen|Pick|Track)\s*</.test(list) && list.includes("personResult(c, status)") &&
+      (panel.match(/<CandidatesList runId=\{[^}]+\} status=\{[^}]+\} \/>/g) ?? []).length === 2);
+  check("company pulls: 'reused free' and 'paid for again', not 'copied free' or 'bought before and paid again'",
+    pull.includes("reused free`") && pull.includes("paid for again (already bought in an earlier pull)") && !pull.includes("copied free") && !pull.includes("bought before and paid again"));
+}
+
 async function partC(routes) {
   section("C. With Builder A's templates in place");
   const built = !/TODO\(A\)/.test(syncTemplateColumns.toString());
@@ -1596,13 +1696,14 @@ try {
   await partB4();
   await partB5();
   await partB6();
-  await partB7();
+  await partB7(routes);
   await partB8();
   await partB9(routes);
   await partB10();
   await partB11();
   await partB12(routes);
   await partB12b(routes);
+  await partB14();
   await partC(routes);
   section("B13. Nothing reaches leads or a push");
   const leadsNow = (await one(`SELECT count(*)::int AS n FROM leads WHERE email NOT LIKE $1`, [`%.${TEST_HOST}`])).n;

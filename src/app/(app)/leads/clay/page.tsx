@@ -119,7 +119,7 @@ const TEMPLATE_NOTE: Partial<Record<EnrichTableSummary["kind"], string>> = {
   companies:
     "Companies arrive from pulls on the AI Ark tab (Pull companies), and Google Maps places from the client's inbound URL (Inbound URLs, at the top). The places wait, held, until the client is switched on.",
   people:
-    `People arrive from people runs on the AI Ark tab (Find people): people at the client's companies, or in its places with ${LINKEDIN_SHOWN}, bought from AI Ark or copied free when another run bought them. With the AI searches switched on, the Companies table writes the people its searches find here too. The no-email rows of the client's uploads arrive here as well, held until the client is on People runs.`,
+    `People arrive from people runs on the AI Ark tab (Find people): people at the client's companies, or in its places with ${LINKEDIN_SHOWN}, bought from AI Ark, or reused free when an earlier run already bought them. With the AI searches switched on, the Companies table writes the people its searches find here too. The no-email rows of the client's uploads arrive here as well, held until the client is on People runs.`,
   inboxes:
     "General inboxes arrive from the Companies table: each general email its steps find becomes a row here, up to the settings' number of inboxes per company, and is checked as the originals check it.",
 };

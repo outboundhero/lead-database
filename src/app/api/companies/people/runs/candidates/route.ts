@@ -23,6 +23,6 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(page, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {
     console.error("companies/people/runs/candidates:", err);
-    return NextResponse.json({ error: "Could not load the candidates" }, { status: 500 });
+    return NextResponse.json({ error: "Could not load the people found" }, { status: 500 });
   }
 }

@@ -10,12 +10,24 @@ import { Input } from "@/components/ui/input";
 import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
 import type { EmployeeBand, RunMode } from "@/lib/aiark/types";
 import type { CompaniesSetup, CompanyCountResult, CompanyRun, CompanyRunStatus, CompanySeries, CompanyWorker, ModelPrice, PipelineView } from "@/lib/companies/types";
-import { LINKEDIN_ABOUT, LINKEDIN_SHOWN, type LinkedinKind, type LinkedinPlanView, type PullSource } from "@/lib/linkedin/types";
+import {
+  LINKEDIN_ABOUT,
+  LINKEDIN_SHOWN,
+  type LinkedinKind,
+  type LinkedinPlanView,
+  type LinkedinSettingsResponse,
+  type LinkedinSettingsView,
+  type PullSource,
+} from "@/lib/linkedin/types";
+import { LinkedinLists } from "@/components/aiark/linkedin-lists";
+import { Details, FullList } from "./list-parts";
 
 // The AI Ark tab's Pull companies (src/components/aiark/pull-panels.tsx): what
-// AI Ark will be asked for the client, its company filters (read-only: they are
+// an AI Ark search asks for the client, its company filters (read-only: they are
 // saved with the People filters beside it), the count and the pull, and the
-// client's pulls. Every figure on cost comes from the design's prices (AI Ark
+// client's pulls. Every list shows in full (2026-12-12: FullList, the plan's
+// placeList); notes and long explanations sit under a closed Details, while
+// blockers stay in view. Every figure on cost comes from the design's prices (AI Ark
 // 0.1 credit a company; web searches and Reoon checks below). A pull is an AI
 // Ark search of the client's rules, or LinkedIn (AI Ark data): an AI Ark search
 // of the client's own places and keywords (migration 128, edited in the card
@@ -148,7 +160,7 @@ export function linkedinWhyNot(li: LinkedinPlanView | null | undefined, tag: str
 /** The AI Ark source's name and hint, as Pull companies shows it. */
 const AI_ARK_SEARCH = {
   label: "AI Ark search",
-  title: "An AI Ark search in the client's places, leaving out its exclusions (both from its rules), at the size and industries saved with the People filters.",
+  title: "An AI Ark search in the client's places, leaving out its exclusions (both from its rules), at the size and industries of the company filters below.",
 };
 
 /**
@@ -195,14 +207,46 @@ export function SourcePicker({
   );
 }
 
+/** What each kind of search takes from the lists it uses (`filtersFrom`), as the box's "Lists used" row says it. */
+function listsUsed(plan: LinkedinPlanView): string {
+  if (plan.filtersFrom === "clay") {
+    return plan.kind === "people"
+      ? "This client's own Clay search lists: job titles, titles left out, seniority, company sizes, industries"
+      : "This client's own Clay search lists: company sizes, industries to find, industries left out";
+  }
+  if (plan.filtersFrom === "saved") return "This client's filters saved in the People filters";
+  return "The standard lists, the same for every client";
+}
+
 /**
  * The client's LinkedIn (AI Ark data) search as the panels show it: its places
  * (the ones its sending rules allow are searched), its keywords (the ones AI
- * Ark's request can't hold are checked after the pull), the searches, and what
- * stops it. Its places and keywords are edited in the card beside the panels.
+ * Ark's request can't hold are checked after the pull), the lists it uses, the
+ * searches, and what stops it. "Show the lists" shows every list in full, read
+ * from GET /api/aiark/linkedin-settings (no AI Ark call). Its places and
+ * keywords are edited in the card beside the panels.
  */
-export function LinkedinPlanBox({ plan, onEdit }: { plan: LinkedinPlanView; onEdit: (to: EditTarget) => void }) {
+export function LinkedinPlanBox({ tag, plan, onEdit }: { tag: string; plan: LinkedinPlanView; onEdit: (to: EditTarget) => void }) {
   const k = plan.keywords;
+  const [lists, setLists] = useState<{ open: boolean; view: LinkedinSettingsView | null; error: string | null }>({ open: false, view: null, error: null });
+  const seq = useRef(0);
+  const toggleLists = async () => {
+    const mine = ++seq.current;
+    if (lists.open) {
+      setLists({ open: false, view: null, error: null });
+      return;
+    }
+    setLists({ open: true, view: null, error: null });
+    try {
+      const res = await fetch(`/api/aiark/linkedin-settings?tag=${encodeURIComponent(tag)}&kind=${plan.kind}`);
+      const j = await res.json().catch(() => ({}));
+      const view = res.ok ? ((j as LinkedinSettingsResponse)[plan.kind] ?? null) : null;
+      if (!view) throw new Error(j.error ?? "Could not load the lists");
+      if (mine === seq.current) setLists({ open: true, view, error: null });
+    } catch (e) {
+      if (mine === seq.current) setLists({ open: true, view: null, error: e instanceof Error ? e.message : "Could not load the lists" });
+    }
+  };
   return (
     <div className="space-y-2 rounded-xl border border-border/70 p-3 text-[13px]">
       <div className="flex flex-wrap items-center gap-2">
@@ -228,60 +272,98 @@ export function LinkedinPlanBox({ plan, onEdit }: { plan: LinkedinPlanView; onEd
         {fmt(plan.placesSent)} searched
         {plan.notSearched ? (
           <span className="block text-[12px] text-[var(--warning)]">
-            {fmt(plan.notSearched)} not searched: outside the client&apos;s sending rules (adding them to its rules brings them in)
+            {fmt(plan.notSearched)} not searched: outside the client&apos;s sending rules. Adding them to its rules brings them in.
           </span>
         ) : null}
         {plan.narrowed ? (
           <span className="block text-[12px] text-muted-foreground">
-            {fmt(plan.narrowed)} state{plan.narrowed === 1 ? "" : "s"} or countr{plan.narrowed === 1 ? "y" : "ies"} searched as the rules&apos; places inside {plan.narrowed === 1 ? "it" : "them"}
+            {fmt(plan.narrowed)} {plan.narrowed === 1 ? "state or country" : "states or countries"} searched only where the client&apos;s rules reach inside{" "}
+            {plan.narrowed === 1 ? "it" : "them"}
           </span>
         ) : null}
-        {plan.unplaced ? <span className="block text-[12px] text-muted-foreground">{fmt(plan.unplaced)} Clay values not placed (never searched)</span> : null}
+        {plan.unplaced ? (
+          <span className="block text-[12px] text-muted-foreground">
+            {fmt(plan.unplaced)} {plan.unplaced === 1 ? "place" : "places"} from Clay could not be matched (never searched)
+          </span>
+        ) : null}
       </Row>
       <Row label="Places left out">{plan.excludedPlaces ? fmt(plan.excludedPlaces) : "none"}</Row>
       <Row label="Keywords">
-        {fmt(k.union)} left out, {fmt(k.sent)} phrases sent
-        {k.checkedAfter ? <span className="block text-[12px] text-muted-foreground">{fmt(k.checkedAfter)} checked after the pull (AI Ark limit)</span> : null}
+        {fmt(k.union)} excluded keywords, sent to AI Ark as {fmt(k.sent)} phrases
+        {k.checkedAfter ? `; ${fmt(k.checkedAfter)} more checked by us after the pull` : ""}
       </Row>
-      <Row label="Filters">
-        {plan.filtersFrom === "clay"
-          ? "this client's own Clay search lists (job titles, titles left out, company sizes, industries left out)"
-          : plan.filtersFrom === "saved"
-            ? "this client's saved AI Ark filters"
-            : "the standard titles, sizes, industries and company types, the same for every client"}
-      </Row>
-      {(plan.notes.length > 0 || plan.pullBlockers.length > 0) && (
-        <ul className="space-y-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+      <Row label="Lists used">{listsUsed(plan)}</Row>
+      {plan.pullBlockers.length > 0 && (
+        <ul className="space-y-1.5 text-[12.5px] leading-relaxed text-[var(--warning)]">
           {plan.pullBlockers.map((n) => (
-            <li key={n} className="flex gap-2 text-[var(--warning)]">
+            <li key={n} className="flex gap-2">
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0" /> {n}
             </li>
           ))}
-          {plan.notes.map((n) => (
-            <li key={n} className="flex gap-2">
-              <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
-            </li>
-          ))}
         </ul>
+      )}
+      <div>
+        <button type="button" onClick={toggleLists} className="flex items-center gap-1 text-[12px] font-medium text-primary">
+          <ChevronDown className={cn("size-3.5 transition-transform", lists.open && "rotate-180")} />
+          {lists.open ? "Hide" : "Show"} the lists
+        </button>
+        {lists.open && (
+          <div className="mt-2">
+            {lists.error ? (
+              <p className="text-[12.5px] text-destructive">{lists.error}</p>
+            ) : !lists.view ? (
+              <Loader2 className="size-4 animate-spin text-muted-foreground" />
+            ) : (
+              <>
+                {lists.view.searchVersion !== plan.version && (
+                  <p className="mb-2 text-[12.5px] text-[var(--warning)]">These lists changed since this page loaded. Reload to see them.</p>
+                )}
+                <LinkedinLists view={lists.view} />
+              </>
+            )}
+          </div>
+        )}
+      </div>
+      {plan.notes.length > 0 && (
+        <Details>
+          <ul className="space-y-1.5">
+            {plan.notes.map((n) => (
+              <li key={n} className="flex gap-2">
+                <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
+              </li>
+            ))}
+          </ul>
+        </Details>
       )}
     </div>
   );
 }
 
-// ── What AI Ark will be asked ───────────────────────────────────────────────
+// ── What an AI Ark search asks for ──────────────────────────────────────────
+
+/** A rules entry as text: "City, State, Country", whatever it holds. */
+const entryText = (e: unknown) => {
+  const o = e && typeof e === "object" ? (e as Record<string, unknown>) : {};
+  const parts = [o.city, o.state, o.country].filter((x) => typeof x === "string" && x.trim()) as string[];
+  return parts.length ? parts.join(", ") : JSON.stringify(e);
+};
 
 export function PlanCard({ tag, setup }: { tag: string; setup: CompaniesSetup }) {
   const [showBody, setShowBody] = useState(false);
   const plan = setup.plan;
   if (!plan) return null;
   const r = plan.report;
-  const places = { total: r.locations?.total ?? 0, examples: r.locations?.examples ?? [] };
+  const places = plan.placeList ?? [];
+  const out = plan.excludePlaceList ?? [];
+  const sentOut = r.excludeLocations?.sent ?? out.length;
   const dropped = r.locations?.dropped ?? [];
+  const droppedIn = dropped.filter((d) => !d.exclude).map((d) => `${entryText(d.entry)}: ${d.why}`);
+  const droppedOut = dropped.filter((d) => d.exclude).map((d) => `${entryText(d.entry)}: ${d.why}`);
   const types = r.excludeCompanyTypes ?? [];
   return (
     <Card
-      title="What AI Ark will be asked"
-      sub={plan.searches ? `${plan.searches} search${plan.searches === 1 ? "" : "es"}, one for each group of places` : undefined}
+      title="What an AI Ark search asks for"
+      sub={`${plan.searches ? `${plan.searches} search${plan.searches === 1 ? "" : "es"}, one for each group of places. ` : ""}Used when Search is AI Ark.`}
     >
       {!setup.targeting && (
         <p className="mb-3 text-[13px] text-destructive">
@@ -302,23 +384,36 @@ export function PlanCard({ tag, setup }: { tag: string; setup: CompaniesSetup })
       {setup.targeting && (
         <div className="space-y-2 text-[13px]">
           <Row label="Places">
-            {fmt(places.total)} place{places.total === 1 ? "" : "s"}
-            {places.examples.length > 0 && (
-              <span className="text-muted-foreground">
-                : {places.examples.slice(0, 4).join(" · ")}
-                {places.total > 4 ? " …" : ""}
-              </span>
-            )}
-            {dropped.length > 0 && (
-              <span className="block text-[12px] text-[var(--warning)]">
-                {fmt(dropped.length)} {dropped.length === 1 ? "entry" : "entries"} left out (see the notes below)
+            {fmt(places.length)} place{places.length === 1 ? "" : "s"}
+            <FullList items={places} />
+            {droppedIn.length > 0 && (
+              <span className="mt-1 block">
+                <span className="block text-[12px] text-[var(--warning)]">
+                  {fmt(droppedIn.length)} {droppedIn.length === 1 ? "place" : "places"} could not be matched, so {droppedIn.length === 1 ? "it is" : "they are"} not
+                  searched:
+                </span>
+                <FullList items={droppedIn} tone="warn" />
               </span>
             )}
           </Row>
           <Row label="Places left out">
-            {r.excludeLocations?.total
-              ? `${fmt(r.excludeLocations.sent)}${r.excludeLocations.sent < r.excludeLocations.total ? ` of ${fmt(r.excludeLocations.total)}` : ""} sent`
-              : "none"}
+            {out.length ? (
+              <>
+                {sentOut < out.length ? `${fmt(sentOut)} of ${fmt(out.length)} sent (a search takes at most ${fmt(sentOut)})` : fmt(out.length)}
+                <FullList items={out} />
+              </>
+            ) : (
+              "none"
+            )}
+            {droppedOut.length > 0 && (
+              <span className="mt-1 block">
+                <span className="block text-[12px] text-[var(--warning)]">
+                  {fmt(droppedOut.length)} {droppedOut.length === 1 ? "place" : "places"} to leave out could not be matched, so{" "}
+                  {droppedOut.length === 1 ? "it is" : "they are"} not sent as left out:
+                </span>
+                <FullList items={droppedOut} tone="warn" />
+              </span>
+            )}
           </Row>
           <Row label="Exclusion terms">
             {r.excludeTerms?.total ? (
@@ -335,27 +430,35 @@ export function PlanCard({ tag, setup }: { tag: string; setup: CompaniesSetup })
           </Row>
           <Row label="Company size">{r.bands?.length ? r.bands.map(bandText).join(", ") : "any"}</Row>
           <Row label="Industries">
-            {r.industries ? `in ${fmt(r.industries)}` : "any"}
-            {r.excludeIndustries ? `, ${fmt(r.excludeIndustries)} left out` : ""}
+            <span className="flex flex-col gap-1">
+              {r.industryValues?.length ? <FullList label="To find" items={r.industryValues} /> : <span>Any industry</span>}
+              {r.excludeIndustryValues?.length ? <FullList label="Left out" items={r.excludeIndustryValues} /> : null}
+            </span>
           </Row>
           <Row label="Company types">
             {types.length ? `no ${types.map((t) => t.replace(/_/g, " ").toLowerCase()).join(" or ")} companies` : "any"}
           </Row>
         </div>
       )}
-      {(plan.notes.length > 0 || (plan.pullBlockers.length > 0 && !plan.blockers.length)) && (
-        <ul className="mt-3 space-y-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+      {plan.pullBlockers.length > 0 && !plan.blockers.length && (
+        <ul className="mt-3 space-y-1.5 text-[12.5px] leading-relaxed text-[var(--warning)]">
           {plan.pullBlockers.map((n) => (
-            <li key={n} className="flex gap-2 text-[var(--warning)]">
+            <li key={n} className="flex gap-2">
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0" /> {n}
             </li>
           ))}
-          {plan.notes.map((n) => (
-            <li key={n} className="flex gap-2">
-              <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
-            </li>
-          ))}
         </ul>
+      )}
+      {plan.notes.length > 0 && (
+        <Details className="mt-3">
+          <ul className="space-y-1.5">
+            {plan.notes.map((n) => (
+              <li key={n} className="flex gap-2">
+                <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
+              </li>
+            ))}
+          </ul>
+        </Details>
       )}
       {plan.example && (
         <div className="mt-3">
@@ -371,7 +474,7 @@ export function PlanCard({ tag, setup }: { tag: string; setup: CompaniesSetup })
       {setup.targeting && (
         <p className="mt-3 text-[12px] text-muted-foreground">
           Places and exclusions come from the client sheet, last changed{" "}
-          {new Date(setup.targeting.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}. Edit them on the{" "}
+          {new Date(setup.targeting.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}. See and edit them on the{" "}
           <Link className="underline" href="/clients">
             Clients page
           </Link>
@@ -387,14 +490,22 @@ export function PlanCard({ tag, setup }: { tag: string; setup: CompaniesSetup })
 export function FiltersCard({ setup, onEdit }: { setup: CompaniesSetup; onEdit: (to: EditTarget) => void }) {
   const f = setup.filters;
   const where = f.saved
-    ? `Saved with the People filters${f.updatedAt ? ` on ${new Date(f.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : ""}.`
+    ? `Saved for this client in the People filters${f.updatedAt ? ` on ${new Date(f.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : ""}.`
     : f.defaultsFrom === "cleaning"
-      ? "The standard filters for cleaning clients: nothing is saved for this client yet."
-      : "Nothing saved for this client: any size, any industry.";
-  const list = (xs: string[]) => (xs.length > 6 ? `${xs.slice(0, 6).join(", ")} and ${fmt(xs.length - 6)} more` : xs.join(", "));
+      ? "The standard lists for cleaning clients. Nothing is saved for this client yet."
+      : "Nothing is saved for this client: any size, any industry.";
+  // What the client's LinkedIn (AI Ark data) company search uses instead, when it can be read.
+  const li = setup.linkedin;
+  const liLists = !li
+    ? null
+    : li.filtersFrom === "clay"
+      ? "uses this client's own Clay search lists instead"
+      : li.filtersFrom === "saved"
+        ? "uses these saved filters too"
+        : "uses the standard lists, the same for every client";
   return (
     <Card
-      title="Company filters"
+      title="Company filters (AI Ark search)"
       sub={where}
       right={
         <Button size="xs" variant="outline" onClick={() => onEdit("filters")}>
@@ -404,11 +515,13 @@ export function FiltersCard({ setup, onEdit }: { setup: CompaniesSetup; onEdit: 
     >
       <div className="space-y-2 text-[13px]">
         <Row label="Company size">{f.value.employee_bands.length ? f.value.employee_bands.map(bandText).join(", ") : "any"}</Row>
-        <Row label="Industries">{f.value.industries.length ? list(f.value.industries) : "any"}</Row>
-        <Row label="Left out">{f.value.exclude_industries.length ? list(f.value.exclude_industries) : "none"}</Row>
+        <Row label="Industries to find">{f.value.industries.length ? <FullList items={f.value.industries} /> : "any"}</Row>
+        <Row label="Industries left out">{f.value.exclude_industries.length ? <FullList items={f.value.exclude_industries} /> : "none"}</Row>
       </div>
       <p className="mt-3 text-[12px] leading-relaxed text-muted-foreground">
-        The same size and industries go into the client&apos;s people pulls. Job titles, seniority and departments are for people only.
+        Used when Search is AI Ark. The same size and industries go into the client&apos;s people pulls; job titles, seniority and departments are for
+        people only.
+        {liLists ? ` A ${LINKEDIN_SHOWN} search ${liLists}: pick it as the Search above, then Show the lists.` : ""}
       </p>
     </Card>
   );
@@ -497,7 +610,7 @@ export function PullCard({
     !modes[mode].ready ? modes[mode].why ?? "Not available" :
     !worker?.online ? "The service that runs pulls is off. Counting works" :
     !worker.companyRuns ? "The worker that is running doesn't do company pulls yet. Counting works" :
-    blockers.length ? (linkedin ? `Fix what is listed under the ${LINKEDIN_SHOWN} company search` : "Fix what is listed under “What AI Ark will be asked”") :
+    blockers.length ? (linkedin ? `Fix what is listed under the ${LINKEDIN_SHOWN} company search` : "Fix what is listed under “What an AI Ark search asks for”") :
     pullBlockers.length ? pullBlockers[0] :
     activeHere ? "This client already has a pull going" :
     !Number.isInteger(size) || size < 1 || size > pipeline.seriesMax ? `Pull between 1 and ${fmt(pipeline.seriesMax)} companies` :
@@ -607,7 +720,7 @@ export function PullCard({
             linkedinWhy={liWhy}
           />
         </div>
-        {linkedin && <LinkedinPlanBox plan={linkedin} onEdit={onEdit} />}
+        {linkedin && <LinkedinPlanBox tag={tag} plan={linkedin} onEdit={onEdit} />}
 
         <div className="flex flex-wrap items-center gap-2">
           <Button onClick={runCount} variant="outline" disabled={counting || !canCount}>
@@ -666,20 +779,26 @@ export function PullCard({
             <p>
               <b>AI Ark:</b> about <b>{cr(size * PER_COMPANY)}</b> credits in all (0.1 a company). It runs as {fmt(chain.parts)} parts of up to{" "}
               {fmt(partSize)}, one after another. Each part stops itself before passing {fmt(chain.partBrake)} credits, so the whole pull stops before
-              about {fmt(chain.whole)}. Companies an earlier pull bought for any client are copied in free when{" "}
+              about {fmt(chain.whole)}. Companies already bought in an earlier pull, for any client, are reused free when{" "}
               {linkedin ? "their head office is" : "they are"} in this client&apos;s places.
             </p>
           ) : (
             <p>
               <b>AI Ark:</b> about <b>{cr(size * PER_COMPANY)}</b> credits (0.1 a company). The pull stops itself before passing {fmt(ceiling)}. Companies
-              an earlier pull bought for any client are copied in free when {linkedin ? "their head office is" : "they are"} in this client&apos;s places.
+              already bought in an earlier pull, for any client, are reused free when {linkedin ? "their head office is" : "they are"} in this client&apos;s
+              places.
             </p>
           )}
           <p>
-            <b>Searches and checks:</b> at most about <b>{usd(worst)}</b>, if every company took the website search and both email searches at their
-            most tool calls, and a Reoon check for AI Ark&apos;s email and for each of up to {fmt(pipeline.inboxesPerCompany)} general inboxes. Companies
-            outside the client&apos;s area, excluded, or already in the database cost nothing more. The day&apos;s spend caps hold the rest for the next day.
+            <b>Searches and checks:</b> at most about <b>{usd(worst)}</b>.
           </p>
+          <Details>
+            <p>
+              That is if every company took the website search and both email searches at their most tool calls, and a Reoon check for AI Ark&apos;s
+              email and for each of up to {fmt(pipeline.inboxesPerCompany)} general inboxes. Companies outside the client&apos;s area, excluded by its
+              rules, or already in the database cost nothing more. The day&apos;s spend caps hold the rest for the next day.
+            </p>
+          </Details>
           {left?.credits != null && (
             <p className="text-muted-foreground">
               {cr(left.credits)} AI Ark credits left{mode === "demo" ? " on the demo account" : ""}.
@@ -711,13 +830,17 @@ function CountView({ count }: { count: CompanyCountResult }) {
         <span className="text-[12px] text-muted-foreground">
           {" "}
           · {cr(count.credits)} AI Ark credit{count.credits === 1 ? "" : "s"} used
-          {count.perSearch.length > 1 ? ` · ${count.perSearch.map(fmt).join(" + ")}` : ""}
         </span>
       </p>
-      <p className="mt-0.5 text-[12px] text-muted-foreground">
-        {count.perSearch.length > 1 ? "Searches are added up, so a company with offices in two groups of places counts twice. " : ""}
-        Includes companies bought before; a pull leaves them out or copies them in free.
-      </p>
+      <p className="mt-0.5 text-[12px] text-muted-foreground">Includes companies already bought in earlier pulls. A pull skips them, or reuses them free.</p>
+      {count.perSearch.length > 1 && (
+        <Details className="mt-1">
+          <p>
+            By search: {count.perSearch.map(fmt).join(" + ")}. Each group of places is counted on its own, so a company with offices in two groups counts
+            twice.
+          </p>
+        </Details>
+      )}
       {count.sample.length > 0 && (
         <div className="mt-2 overflow-x-auto">
           <table className="w-full min-w-[520px] text-[12px]">
@@ -776,11 +899,11 @@ function RunRow({ run, onCancel }: { run: CompanyRun; onCancel: () => void }) {
   const parts = [
     `${fmt(run.pulled)} of ${fmt(run.size_requested)} pulled`,
     series ? `${fmt(series.before + run.pulled)} of ${fmt(series.total)} pulled across the parts so far` : "",
-    run.from_registry ? `${fmt(run.from_registry)} copied free` : "",
-    run.bought_before ? `${fmt(run.bought_before)} bought before and paid again` : "",
+    run.from_registry ? `${fmt(run.from_registry)} reused free` : "",
+    run.bought_before ? `${fmt(run.bought_before)} paid for again (already bought in an earlier pull)` : "",
     `${cr(run.credits_used)} credits`,
     series ? `${cr(Number(series.spent ?? 0) + run.credits_used)} credits across the parts` : "",
-    run.match_count != null ? `${fmt(run.match_count)} matched at the count` : "",
+    run.match_count != null ? `${fmt(run.match_count)} matches when counted` : "",
   ].filter(Boolean);
   return (
     <div className="py-3 first:pt-0 last:pb-0">

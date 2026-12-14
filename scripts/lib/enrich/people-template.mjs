@@ -345,7 +345,8 @@ const NAMES = {
   person_country: "Person's country",
   aiark_email_status: "AI Ark email status",
   aiark_email_domain_type: "AI Ark mailbox type",
-  pulled_before: "Bought before",
+  // "Reused free" since 2026-12-12: only a free copy of a person an earlier run bought fills it (the Companies table's means paid for again).
+  pulled_before: "Reused free",
   source: "Source",
 };
 const HIDDEN_INPUTS = new Set(["company_row", "company_aiark_id", "person_aiark_id", "rank", "person_first_name", "person_last_name", "aiark_email_domain_type"]);

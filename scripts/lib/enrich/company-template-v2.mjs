@@ -335,8 +335,9 @@ const PHASE1 = {
   },
   office_count: { name: "Offices listed", kind: "input", provider: BOTH, hidden: true },
   aiark_updated: { name: "AI Ark updated", kind: "input", provider: AI_ARK, hidden: true, description: "When AI Ark last refreshed the record." },
+  // Shown as "Paid for again" since 2026-12-12: the People table's pulled_before means the opposite (reused free). Key and cells as before.
   pulled_before: {
-    name: "Bought before", kind: "input", provider: AI_ARK,
+    name: "Paid for again", kind: "input", provider: AI_ARK,
     description: "Filled when AI Ark returned a company an earlier pull had already bought (past its exclusion lists). It was paid for again and is written once.",
   },
   source: {

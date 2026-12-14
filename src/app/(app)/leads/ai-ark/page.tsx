@@ -16,6 +16,7 @@ import { ClientSelector } from "@/components/filters/client-selector";
 import { LinkedinSettingsCard } from "@/components/aiark/linkedin-settings-card";
 import { PullPanels } from "@/components/aiark/pull-panels";
 import type { EditTarget } from "@/components/companies/pull-panel";
+import { Details, FullList } from "@/components/companies/list-parts";
 import { PART_SIZE, PULL_MAX } from "@/lib/aiark/types";
 import type {
   AiArkPlan, AiArkRun, AiArkSetup, CompetitorsListView, CountResult, EmployeeBand, PeopleFilters, RunMode, RunStatus, RunStrategy,
@@ -122,12 +123,39 @@ const partsOf = (strategy: RunStrategy, size: number) => (strategy === "export" 
  * figure is for a full part. A demo part is never added or sent anywhere.
  */
 function partsNote(parts: number, mode: RunMode, partBrake: number) {
-  const how = `It runs as ${fmt(parts)} parts of up to ${fmt(PART_SIZE)}, one after another, each leaving out everyone bought before.`;
+  const how = `It runs as ${fmt(parts)} parts of up to ${fmt(PART_SIZE)}, one after another, each skipping everyone already bought.`;
   if (mode === "demo") return how;
   return `${how} Each part's people are checked, added and sent to the email finders as soon as that part is read in. The spending brake is per part: each part stops itself before passing ${cr(partBrake)} credits.`;
 }
 
 type HeldCount = CountResult & { key: string };
+
+/** A rules entry as text: "City, State, Country", whatever it holds. */
+function entryText(e: unknown) {
+  const o = e && typeof e === "object" ? (e as Record<string, unknown>) : {};
+  const parts = [o.city, o.state, o.country].filter((x) => typeof x === "string" && x.trim()) as string[];
+  return parts.length ? parts.join(", ") : JSON.stringify(e);
+}
+
+/**
+ * The rules entries that can't be placed, in full (the plan's note names 3):
+ * a place to search is not searched, a place to leave out is not sent as left out.
+ */
+function Unmatched({ dropped }: { dropped: AiArkPlan["report"]["locations"]["dropped"] }) {
+  const groups = [
+    { key: "in", items: dropped.filter((d) => !d.exclude), what: "not searched" },
+    { key: "out", items: dropped.filter((d) => d.exclude), what: "not sent as left out" },
+  ].filter((g) => g.items.length);
+  return groups.map((g) => (
+    <span key={g.key} className="mt-1 block">
+      <span className="block text-[12px] text-[var(--warning)]">
+        {fmt(g.items.length)} {g.items.length === 1 ? "place" : "places"}
+        {g.key === "out" ? " to leave out" : ""} could not be matched, so {g.items.length === 1 ? "it is" : "they are"} {g.what}:
+      </span>
+      <FullList items={g.items.map((d) => `${entryText(d.entry)}: ${d.why}`)} tone="warn" />
+    </span>
+  ));
+}
 
 /** The sections a client's view opens on, each with its one-line hint. */
 const SECTIONS: { section: AiArkSection; label: string; hint: string }[] = [
@@ -628,9 +656,9 @@ function AiArkTab() {
                     <div className="space-y-2.5 text-[13px]">
                       <Row label="Locations">
                         {fmt(setup.targeting.places)} places
-                        {plan.report.locations.examples.length > 0 && (
-                          <span className="text-muted-foreground"> — {plan.report.locations.examples.slice(0, 4).join(" · ")}{setup.targeting.places > 4 ? " …" : ""}</span>
-                        )}
+                        {/* every place the searches ask for (the plan view's placeList), not a few examples */}
+                        <FullList items={plan.placeList ?? []} />
+                        <Unmatched dropped={plan.report.locations.dropped} />
                       </Row>
                       <Row label="Exclusions">
                         {fmt(setup.targeting.excludeTerms)} terms
@@ -846,19 +874,25 @@ function AiArkTab() {
                       ) : null}
                     </div>
                   )}
-                  {(plan.notes.length > 0 || (plan.pullBlockers.length > 0 && !blockers.length)) && (
-                    <ul className="mt-3 space-y-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+                  {plan.pullBlockers.length > 0 && !blockers.length && (
+                    <ul className="mt-3 space-y-1.5 text-[12.5px] leading-relaxed text-[var(--warning)]">
                       {plan.pullBlockers.map((n) => (
-                        <li key={n} className="flex gap-2 text-[var(--warning)]">
+                        <li key={n} className="flex gap-2">
                           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" /> {n}
                         </li>
                       ))}
-                      {plan.notes.map((n) => (
-                        <li key={n} className="flex gap-2">
-                          <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
-                        </li>
-                      ))}
                     </ul>
+                  )}
+                  {plan.notes.length > 0 && (
+                    <Details className="mt-3">
+                      <ul className="space-y-1.5">
+                        {plan.notes.map((n) => (
+                          <li key={n} className="flex gap-2">
+                            <Info className="mt-0.5 size-3.5 shrink-0" /> {n}
+                          </li>
+                        ))}
+                      </ul>
+                    </Details>
                   )}
                   {plan.example && (
                     <div className="mt-3">
@@ -965,8 +999,8 @@ function AiArkTab() {
                       )}{" "}
                       {parts > 0 && <>{partsNote(parts, mode, partCeiling)}{" "}</>}
                       <span className="text-muted-foreground">
-                        Assumes 6 in 10 people have an email. People bought before are left out up to AI Ark&apos;s list limits; past those, an export job
-                        can buy some of them again.
+                        Assumes 6 in 10 people have an email. People we already bought are skipped, up to AI Ark&apos;s list limits. Past those limits, an
+                        export job may buy some of them again.
                       </span>
                       {setup.credits[mode]?.credits != null && (
                         <span className="block text-muted-foreground">{cr(setup.credits[mode]!.credits)} credits left{mode === "demo" ? " on the demo account" : ""}.</span>
@@ -1050,7 +1084,7 @@ function CountView({ count, tag }: { count: CountResult; tag: string }) {
       <p className="mt-0.5 text-[11.5px] text-muted-foreground">
         {count.bought
           ? "The count is AI Ark's own total, which includes them. People pulled for other clients are left out too, so fewer may be new."
-          : "The count is AI Ark's own total, which includes anyone bought before; a pull leaves them out, up to AI Ark's list limits."}
+          : "The count is AI Ark's own total, which includes people we already bought. A pull skips them, up to AI Ark's list limits."}
       </p>
       {count.sample.length > 0 && (
         <table className="mt-2 w-full text-[12px]">
@@ -1090,6 +1124,18 @@ function RunRow({ run, onCancel }: { run: AiArkRun; onCancel: () => void }) {
   // A cancelled live pull's people marked Ready to add and not added yet: they wait for the button.
   // Outcomes are read for a client's newest runs only, so an older run without them gets the hint too.
   const readyLeft = run.outcomes ? Math.max(0, (run.outcomes["Ready to add"] ?? 0) - (run.added ?? 0)) : null;
+  // The rest of the run, under Details. skipped_held: already bought, which a one-at-a-time pull skips and an export job pays again.
+  const skipped = [
+    run.skipped_held
+      ? run.strategy === "export"
+        ? `${fmt(run.skipped_held)} already bought: the export job charged for them again (not added twice)`
+        : `${fmt(run.skipped_held)} already bought: skipped, no charge`
+      : "",
+    run.keyword_skipped ? `${fmt(run.keyword_skipped)} at a company with an excluded keyword: not bought` : "",
+    run.size_skipped ? `${fmt(run.size_skipped)} at a company outside the size ranges, or with no company: not bought` : "",
+    run.db_skipped ? `${fmt(run.db_skipped)} already in our database: not bought` : "",
+    run.match_count != null ? `${fmt(run.match_count)} matches when counted` : "",
+  ].filter(Boolean);
   return (
     <div className="py-3 first:pt-0 last:pb-0">
       <div className="flex flex-wrap items-center gap-2">
@@ -1123,18 +1169,19 @@ function RunRow({ run, onCancel }: { run: AiArkRun; onCancel: () => void }) {
         <div className={cn("h-full rounded-full transition-all", run.status === "error" ? "bg-destructive" : "bg-primary")} style={{ width: `${pct}%` }} />
       </div>
       <p className="mt-1.5 text-[12px] tabular-nums text-muted-foreground">
-        {fmt(run.pulled)} of {fmt(run.size_requested)} pulled · {fmt(run.with_email)} with an email
+        {fmt(run.pulled)} of {fmt(run.size_requested)} pulled · {fmt(run.with_email)} with an email · {cr(run.credits_used)} credits
         {series ? ` · ${fmt(series.before + run.pulled)} of ${fmt(series.total)} pulled across the parts so far` : ""}
-        {run.skipped_held
-          ? ` · ${fmt(run.skipped_held)} bought before, ${run.strategy === "export" ? "bought again by the export" : "skipped"}`
-          : ""}
-        {run.keyword_skipped ? ` · ${fmt(run.keyword_skipped)} at a company holding an excluded keyword, not bought` : ""}
-        {run.size_skipped ? ` · ${fmt(run.size_skipped)} at a company outside the size ranges or with no company, not bought` : ""}
-        {run.db_skipped ? ` · ${fmt(run.db_skipped)} already in our database, not bought` : ""}{" "}
-        · {cr(run.credits_used)} credits
-        {run.match_count != null ? ` · ${fmt(run.match_count)} matched at the count` : ""}
         {waiting ? " · AI Ark is preparing the export" : ""}
       </p>
+      {skipped.length > 0 && (
+        <Details className="mt-1">
+          {skipped.map((n) => (
+            <p key={n} className="tabular-nums">
+              {n}
+            </p>
+          ))}
+        </Details>
+      )}
       {run.status === "cancelled" && (run.finishing || (run.mode === "live" && run.pulled > 0 && readyLeft !== 0)) && (
         <p className="mt-1 text-[12px] text-muted-foreground">
           {run.finishing && "Cancelled: nothing new is bought. The export AI Ark was already paid for is still being read in, so nobody paid for is lost. "}

@@ -110,7 +110,7 @@ export async function POST(req: NextRequest) {
           return { status: 409, error: `${tag} is not on the people runs' client list, so nothing was started. An admin can add it in the settings.` };
         }
         if (maxPeople !== null && maxPeople > pp.max_people_per_run) {
-          return { status: 400, error: `A people run buys at most ${fmt(pp.max_people_per_run)} people for now (the settings' most people a run).` };
+          return { status: 400, error: `A people run buys at most ${fmt(pp.max_people_per_run)} people for now (the settings' People one run may buy).` };
         }
         if (!settings.people_tracks) {
           return { status: 409, error: "The people tracks are not loaded (the Clay originals' seed writes them), so nothing was started." };
@@ -127,9 +127,9 @@ export async function POST(req: NextRequest) {
             ORDER BY template = 'companies_v2' DESC LIMIT 1`,
           [tag]
         );
-        if (!table) return { status: 409, error: `${tag} has no pipeline Companies table yet: pull companies first, then look for their people.` };
+        if (!table) return { status: 409, error: `${tag} has no pipeline Companies table yet: pull companies first, then search for their people.` };
         if (table.template !== "companies_v2") {
-          return { status: 409, error: `${tag}'s Companies table is ${table.template}, not the pipeline's companies_v2: its people can't be looked for until an admin decides what happens to it.` };
+          return { status: 409, error: `${tag}'s Companies table is ${table.template}, not the pipeline's companies_v2: its people can't be searched for until an admin decides what happens to it.` };
         }
         return { minBalance: pp.min_balance };
       },
@@ -194,7 +194,7 @@ async function startLinkedinRun({ tag, mode, maxPeople, loadedVersion, userId }:
         const why = switchRefusal(settings, tag, "people", "started");
         if (why) return { status: 409, error: why };
         if (maxPeople !== null && maxPeople > pp.max_people_per_run) {
-          return { status: 400, error: `A people run buys at most ${fmt(pp.max_people_per_run)} people for now (the settings' most people a run).` };
+          return { status: 400, error: `A people run buys at most ${fmt(pp.max_people_per_run)} people for now (the settings' People one run may buy).` };
         }
         const worker = workerView(await workerState(c));
         if (!worker?.online) return { status: 409, error: "People runs can't start yet: the service that runs them is off, so nothing was started." };
@@ -212,7 +212,7 @@ async function startLinkedinRun({ tag, mode, maxPeople, loadedVersion, userId }:
           [tag]
         );
         if (table && table.template !== "companies_v2") {
-          return { status: 409, error: `${tag}'s Companies table is ${table.template}, not the pipeline's companies_v2: its people can't be looked for until an admin decides what happens to it.` };
+          return { status: 409, error: `${tag}'s Companies table is ${table.template}, not the pipeline's companies_v2: its people can't be searched for until an admin decides what happens to it.` };
         }
         const effective = await linkedinSettingsFor(c, { tag, kind: "people" });
         if (!effective.client) return { status: 404, error: `${tag} is not a client` };

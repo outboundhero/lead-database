@@ -481,7 +481,7 @@ export function SettingsSheet({
                   label="People runs"
                   hint={
                     pp.enabled
-                      ? "On, for the clients listed below: managers can look for the people at their companies and buy them. It also starts the no-email rows of those clients' uploads, held in their People tables, within the daily caps."
+                      ? "On, for the clients listed below: managers can search for the people at their companies and buy them. It also starts the no-email rows of those clients' uploads, held in their People tables, within the daily caps."
                       : "Off: no people run can start, and a run going stops before its next paid call. The no-email rows of uploads stay held in the People tables."
                   }
                   checked={pp.enabled}
@@ -490,28 +490,28 @@ export function SettingsSheet({
                 <Clients label="People runs" tags={pp.tags} onChange={(t) => set("people_pipeline", "tags", t)} />
                 <Switch
                   label="Buy without a click"
-                  hint="Off: after a Look a run waits for a manager to click Buy, so the credits are seen first. Keep it off until the first runs show the find rate."
+                  hint="Off: after the search, a run waits for a manager to click Buy, so the cost is seen first. Keep it off until the first runs show the find rate."
                   checked={pp.auto_buy}
                   onChange={(v) => set("people_pipeline", "auto_buy", v)}
                 />
                 <Switch
                   label="AI searches for decision makers"
-                  hint="The original web searches for a track where AI Ark found nobody. Their people get no email until a finder key is held, so they cost OpenAI dollars with little to show yet."
+                  hint="The original web searches for a role where AI Ark found nobody. Their people get no email until we have an email finder key, so they cost OpenAI dollars with little to show yet."
                   checked={pp.ai_searches}
                   onChange={(v) => set("people_pipeline", "ai_searches", v)}
                 />
                 <Switch
-                  label="Skip a company where someone is held"
-                  hint="On: a company with a usable named lead already in the database, or one the Look finds held, is not bought for."
+                  label="Skip companies where we already have a contact"
+                  hint="On: nobody is bought at a company that already has a usable named lead in the database, or where the search finds someone already in the database."
                   checked={pp.skip_company_when_held}
                   onChange={(v) => set("people_pipeline", "skip_company_when_held", v)}
                 />
                 <div className="flex flex-wrap gap-3">
-                  <NumberField label="Companies per search" hint="AI Ark company ids in one Look, 1 to 300. Halved by itself when AI Ark says the request is too large." value={pp.ids_per_search} min={1} max={300} onChange={(n) => set("people_pipeline", "ids_per_search", n)} />
-                  <NumberField label="Pages per search" hint="Preview pages of 100 one search may look at (1 credit each), 1 to 20." value={pp.pages_per_search} min={1} max={20} onChange={(n) => set("people_pipeline", "pages_per_search", n)} />
-                  <NumberField label="Tries per track" hint="People one track may buy when the one before had no email, 1 to 10. Keep 1 until a Buy shows a miss is free." value={pp.tries_per_track} min={1} max={10} onChange={(n) => set("people_pipeline", "tries_per_track", n)} />
-                  <NumberField label="Most people a run" hint="People one run may buy, 1 to 10,000." value={pp.max_people_per_run} min={1} max={10000} onChange={(n) => set("people_pipeline", "max_people_per_run", n)} />
-                  <NumberField label="Days before a look again" hint="A company settled this recently is left out of the next run, 1 to 365." value={pp.recheck_days} min={1} max={365} onChange={(n) => set("people_pipeline", "recheck_days", n)} />
+                  <NumberField label="Companies per search" hint="Companies in one search, 1 to 300. If AI Ark says a search is too big, the run splits it in two by itself." value={pp.ids_per_search} min={1} max={300} onChange={(n) => set("people_pipeline", "ids_per_search", n)} />
+                  <NumberField label="Pages per search" hint="Pages of 100 people one search may read, 1 to 20. Each page costs 1 credit." value={pp.pages_per_search} min={1} max={20} onChange={(n) => set("people_pipeline", "pages_per_search", n)} />
+                  <NumberField label="Tries per role" hint="People one role may buy when the one before had no email, 1 to 10. Keep 1 until a Buy shows a miss is free." value={pp.tries_per_track} min={1} max={10} onChange={(n) => set("people_pipeline", "tries_per_track", n)} />
+                  <NumberField label="People one run may buy" hint="1 to 10,000. A run can ask for fewer when it starts." value={pp.max_people_per_run} min={1} max={10000} onChange={(n) => set("people_pipeline", "max_people_per_run", n)} />
+                  <NumberField label="Days before searching a company again" hint="A company searched this recently is left out of the next run, 1 to 365." value={pp.recheck_days} min={1} max={365} onChange={(n) => set("people_pipeline", "recheck_days", n)} />
                   <NumberField label="Lowest AI Ark balance" hint="A run stops before going under it (credits)." value={pp.min_balance} min={0} max={1000000} onChange={(n) => set("people_pipeline", "min_balance", n)} />
                 </div>
               </Section>
