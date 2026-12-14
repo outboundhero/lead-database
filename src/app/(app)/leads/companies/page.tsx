@@ -14,6 +14,7 @@ import { CompaniesTable, CountsStrip } from "@/components/companies/companies-ta
 import { isPeopleActive, KeysList, PipelinePills } from "@/components/companies/people-panel";
 import { SettingsSheet } from "@/components/companies/settings-sheet";
 import { FitPanel } from "@/components/companies/fit-panel";
+import { LeadRunsCard } from "@/components/client-runs/lead-runs-card";
 import type { CompaniesSetup, CompanyCounts, CompanyRun, CompanyWorker, PeopleRun, PeopleSetup } from "@/lib/companies/types";
 import { aiArkHref } from "@/lib/aiark/sections";
 import { LINKEDIN_SHOWN } from "@/lib/linkedin/types";
@@ -26,7 +27,9 @@ import { LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 // LinkedIn (AI Ark data)) into the client's Companies table and Find people
 // brings people into its People table, where the original Clay steps work each
 // row (area, exclusions, website, the office's general emails, Reoon). This
-// page links there. Nothing here writes leads.
+// page links there. Nothing here writes leads. Its Lead runs card (P4) shows
+// the client's lead run and has Run now: a preview first, then a live run that
+// the enrichment worker carries out (src/components/client-runs/).
 
 const KEY_LABELS: Record<string, string> = { OPENAI_API_KEY: "OpenAI", ENRICH_REOON_API_KEY: "Reoon" };
 
@@ -325,6 +328,8 @@ function CompaniesTab() {
               </Link>
             </Button>
           </div>
+          {/* keyed: one client's runs, read again for another client */}
+          <LeadRunsCard key={`runs-${tag}`} tag={tag} />
           {/* keyed: the fit panel shows one client's promotion and gate, read again after a settings save (promotion's switch is there) */}
           <FitPanel key={`fit-${tag}-${settingsSaves}`} tag={tag} />
           <CompaniesTable key={tag} tag={tag} live={busy || peopleActive} listedTotal={counts?.listed.total ?? 0} />

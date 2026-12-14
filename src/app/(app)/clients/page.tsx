@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { RefreshCw, Search, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,6 +16,9 @@ import { RulesSyncProvider, RulesSyncButton, RulesSyncPanel } from "@/components
 import { ChurnLine, GroupsTabMark, ReceiveCell } from "@/components/clients/receive-cells";
 import { ReceiveNotice } from "@/components/clients/receive-notice";
 import type { ClientRow } from "@/app/api/clients/route";
+import { RunNowButton } from "@/components/client-runs/run-now";
+import { RunStatusBadge } from "@/components/client-runs/run-parts";
+import type { ClientRunSummary, RunsAnswer } from "@/lib/client-runs/types";
 // Every client dropdown shows a cached copy of the client list: each change made here refreshes it at once.
 import { refreshRoster } from "@/lib/clients/roster";
 
@@ -55,6 +59,19 @@ export default function ClientsPage() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [targetingTag, setTargetingTag] = useState<string | null>(null);
+  // Each client's lead run going now (Run now on its row opens it instead of starting another): managers and up.
+  const [openRuns, setOpenRuns] = useState<Record<string, ClientRunSummary>>({});
+
+  const loadRuns = useCallback(async () => {
+    try {
+      const res = await fetch("/api/client-runs?limit=0", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as RunsAnswer;
+      setOpenRuns(Object.fromEntries(data.open.map((r) => [r.tag, r])));
+    } catch {
+      /* the column keeps Run now; its confirm says why if a run can't start */
+    }
+  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -74,6 +91,9 @@ export default function ClientsPage() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (canRefresh) void loadRuns();
+  }, [canRefresh, loadRuns]);
 
   async function refreshStats() {
     setRefreshing(true);
@@ -188,6 +208,9 @@ export default function ClientsPage() {
     });
   }, [clients, search, filter]);
 
+  // The table's columns: Lead run is for managers and up (Run now is theirs).
+  const columns = (receiveRule ? 12 : 11) + (canRefresh ? 1 : 0);
+
   const totals = useMemo(() => ({
     clients: clients.length,
     active: clients.filter((c) => !c.churned).length,
@@ -277,13 +300,18 @@ export default function ClientsPage() {
                 Shared in, last 7 days
               </TableHead>
               <TableHead className="text-xs">Status</TableHead>
+              {canRefresh && (
+                <TableHead className="text-xs" title="Run now: a preview of the client's lead run first, then a manager can start it live. A run going opens instead.">
+                  Lead run
+                </TableHead>
+              )}
             </TableRow>
           </TableHeader>
           <TableBody>
             {loading ? (
-              <TableRow><TableCell colSpan={receiveRule ? 12 : 11} className="py-8 text-center text-xs text-muted-foreground">Loading…</TableCell></TableRow>
+              <TableRow><TableCell colSpan={columns} className="py-8 text-center text-xs text-muted-foreground">Loading…</TableCell></TableRow>
             ) : filtered.length === 0 ? (
-              <TableRow><TableCell colSpan={receiveRule ? 12 : 11} className="py-8 text-center text-xs text-muted-foreground">No clients match.</TableCell></TableRow>
+              <TableRow><TableCell colSpan={columns} className="py-8 text-center text-xs text-muted-foreground">No clients match.</TableCell></TableRow>
             ) : filtered.map((c) => {
               const pct = c.leads > 0 ? Math.round((c.categorized / c.leads) * 100) : 0;
               return (
@@ -351,6 +379,17 @@ export default function ClientsPage() {
                     )}
                     {receiveRule && <ChurnLine c={c} />}
                   </TableCell>
+                  {canRefresh && (
+                    <TableCell className="text-xs">
+                      {openRuns[c.tag] ? (
+                        <Link href={`/leads/runs/${openRuns[c.tag].id}`} className="inline-flex" title="Open the lead run going now">
+                          <RunStatusBadge status={openRuns[c.tag].status} />
+                        </Link>
+                      ) : (
+                        <RunNowButton tag={c.tag} size="xs" variant="outline" onClosed={loadRuns} />
+                      )}
+                    </TableCell>
+                  )}
                 </TableRow>
               );
             })}

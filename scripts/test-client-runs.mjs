@@ -68,6 +68,15 @@
 //      dropped ones, never twice; the campaign room check; the two routes'
 //      key; the worker's push step to done
 //   N. the worker: the lease, the Lead runs step and its capability
+//   R. step 3, the routes and pages: who may call each route; Run now
+//      (POST /api/client-runs) with its refusals, its 409 for a run already
+//      going and its audit line; the list (open runs, then history, paged) and
+//      Run now's state in words; one run with its steps, plans, lines and
+//      engines; cancel (POST /api/client-runs/cancel): every engine stopped
+//      with its own tab's statement, the steps and the run closed, nothing
+//      held, never reopened by the worker, even by a look under way when it
+//      lands; the run page's words for every count, plan and status; the nav,
+//      the buttons and the middleware
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -90,9 +99,10 @@ import { ensureTable } from "./lib/enrich/templates.mjs";
 import { projectContact } from "./lib/enrich/project-contacts.mjs";
 import {
   advanceClientRun, advanceClientRuns, aiarkPullSize, CLIENT_RUNS_CAPABILITY, clientRunsWebConfig, companyChainBrake, companyPullSize, createClientRun,
-  cycleDay, LEASE_KEY, lookContext, PAID_STEPS, releaseLease, STEP_LANES, stepBudgets, takeLease,
+  cycleDay, LEASE_KEY, lookContext, OPEN_STATUSES, PAID_STEPS, releaseLease, STEP_LABELS, STEP_LANES, stepBudgets, takeLease,
 } from "./lib/client-runs/advance.mjs";
-import { runTotals } from "./lib/client-runs/tally.mjs";
+import { runTotals, tallyRun } from "./lib/client-runs/tally.mjs";
+import { COMPANY_OUTCOMES, LISTED_OUTCOMES_V2 } from "./lib/enrich/company-template-v2.mjs";
 import { linkedinChangedText, linkedinSwitchRefusal } from "./lib/aiark/linkedin-refusals.mjs";
 import { companyPullFilters, enrichWorkerNow, startCompanyPull } from "./lib/aiark/start-company-pull.mjs";
 import { CLIENT_RUN_FILTER_KEY, clientRunIdOf, clientRunLink, isClientRunId } from "./lib/client-runs/link.mjs";
@@ -174,6 +184,9 @@ export function getPool() {
   if (!p) { p = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 4 }); (globalThis.__crPools ??= []).push(p); }
   return p;
 }`;
+// The run page's parts are rendered once (R9): next/link as a plain link, React from this checkout.
+ROUTE_STUBS["next/link"] = `import { createElement } from "${pathToFileURL(require.resolve("react")).href}";
+export default function Link({ href, children, prefetch, replace, scroll, ...rest }) { void prefetch; void replace; void scroll; return createElement("a", { href: String(href), ...rest }, children); }`;
 const LOADER = routeLoader(randomUUID());
 
 const pool = new pg.Pool({ connectionString: url, max: 6 });
@@ -1498,6 +1511,327 @@ async function partN() {
   check("a database without 155 leaves it idle, said once", /CLIENT_RUNS_UNREADY = new Set\(\["42P01", "42703"\]\)/.test(ws));
 }
 
+// ── R. Step 3: the routes and the pages ─────────────────────────────────────
+
+const RN = tag("RN"); // Run now through the route, the list and one run
+const RC = tag("RC"); // cancel
+const RG = tag("RG"); // a look under way when the cancel lands
+/** The statuses 155 allows: the runs' first, then the steps' (each CHECK (status IN (...)), in the file's order). */
+const statuses155 = () =>
+  [...source("supabase/migrations/155_client_runs.sql").matchAll(/CHECK \(status IN \(([^)]+)\)\)/g)].map((m) => [...m[1].matchAll(/'([a-z_]+)'/g)].map((x) => x[1]).sort());
+
+async function partR() {
+  const T = LOADER.T;
+  const list = (await LOADER.route("client-runs")).GET;
+  const runNowRoute = (await LOADER.route("client-runs")).POST;
+  const one1 = (await LOADER.route("client-runs/[id]")).GET;
+  const cancelRoute = (await LOADER.route("client-runs/cancel")).POST;
+  const words = await LOADER.srcModule("lib/client-runs/words.ts");
+  await addReceiver(RN, [IL("Galva")]);
+  await addReceiver(RC, [IL("Moline")]);
+  await addReceiver(RG, [IL("Bushnell")]);
+  await setCompanyPipeline({ tags: [...ON_LIST, H, H2, T1, J, K2, F, PV, RN, RC, RG] });
+  await setSetting("people_pipeline", { tags: [H, H2, T1, J, K, K2, F, PV, P, RG] });
+  T.worker = LOADER.heartbeat({ capabilities: [...WORKER_CAPS] });
+  T.role = "manager";
+  T.audits.length = 0;
+  const runsOf = async (t) => (await one(`SELECT count(*)::int AS n FROM client_runs WHERE client_tag = $1`, [t])).n;
+
+  section("R1. Each route checks the caller itself: no session 401, a viewer 403");
+  const calls = [
+    () => LOADER.call(list, { query: { client: RN } }),
+    () => LOADER.call(runNowRoute, { body: { tag: RN, mode: "preview" } }),
+    () => LOADER.call(one1, { params: { id: randomUUID() } }),
+    () => LOADER.call(cancelRoute, { body: { id: randomUUID() } }),
+  ];
+  const codes = [];
+  for (const role of [null, "viewer"]) {
+    T.role = role;
+    for (const c of calls) codes.push((await c()).status);
+  }
+  T.role = "manager";
+  check("401 for each without a session, 403 for each for a viewer, and nothing made", same(codes, [401, 401, 401, 401, 403, 403, 403, 403]) && (await runsOf(RN)) === 0, JSON.stringify(codes));
+
+  section("R2. Run now: its refusals, a preview, the live run, a second click");
+  const post = (body) => LOADER.call(runNowRoute, { body });
+  const bad = [await post({}), await post({ tag: RN, mode: "demo" }), await post([RN]), await post({ tag: "not a tag!", mode: "live" })];
+  check("a bad body: 400 each (no tag, a mode that is not preview or live, not an object, not a tag)",
+    bad.every((r) => r.status === 400) && /mode must be preview or live/.test(bad[1].body.error), JSON.stringify(bad.map((r) => [r.status, r.body.error])));
+  await setSetting(CLIENT_RUNS_SETTING_KEY, { enabled: false });
+  const off = await post({ tag: RN, mode: "preview" });
+  await setSetting(CLIENT_RUNS_SETTING_KEY, { enabled: true });
+  T.worker = LOADER.heartbeat({ capabilities: ["company_runs", "pipeline_v2"] });
+  const old = await post({ tag: RN, mode: "preview" });
+  T.worker = LOADER.heartbeat({ online: false, capabilities: [...WORKER_CAPS] });
+  const offline = await post({ tag: RN, mode: "preview" });
+  T.worker = LOADER.heartbeat({ capabilities: [...WORKER_CAPS] });
+  const nope = await post({ tag: tag("NOPE2"), mode: "preview" });
+  check("lead runs off, the worker without lead runs or offline, not a client: refused with createClientRun's words and codes, nothing made",
+    off.status === 409 && off.body.code === "runs_off" && off.body.error === "Lead runs are off, so nothing was started. An admin can switch them on in the settings." &&
+      old.status === 409 && old.body.code === "worker_old" && offline.status === 409 && offline.body.code === "worker_offline" &&
+      nope.status === 404 && nope.body.code === "not_client" && (await runsOf(RN)) === 0, JSON.stringify([off.body, old.body.code, offline.body.code, nope.status]));
+  await setSetting("new_lead_batches", { usd_per_credit: null });
+  const noPrice = await post({ tag: RN, mode: "live" });
+  const pv = await post({ tag: RN, mode: "preview" });
+  const pvAgain = await post({ tag: RN, mode: "live" });
+  await setSetting("new_lead_batches", { usd_per_credit: 0.03 });
+  check("no price per credit: a live run is refused with the reason, a preview still starts (201)",
+    noPrice.status === 409 && noPrice.body.code === "no_price" && /price per credit isn't set/.test(noPrice.body.error) && pv.status === 201 && pv.body.created === true &&
+      pv.body.run.mode === "preview" && pv.body.run.status === "queued" && pv.body.run.open === true, JSON.stringify([noPrice.body, pv.status]));
+  check("... the run in the list's shape: its steps in the client's order, each named as the engine names it",
+    same(pv.body.run.steps.map((x) => x.step), [...CLIENT_RUN_STEPS]) && pv.body.run.steps.every((x) => x.label === STEP_LABELS[x.step]) && pv.body.run.tag === RN,
+    JSON.stringify(pv.body.run.steps.map((x) => x.label)));
+  check("a live click while the preview is still being planned: 409 already_open with the preview, saying so, nothing made",
+    pvAgain.status === 409 && pvAgain.body.code === "already_open" && pvAgain.body.run.id === pv.body.run.id && /preview .* is being planned/.test(pvAgain.body.error) && (await runsOf(RN)) === 1,
+    JSON.stringify(pvAgain.body));
+  const tx = createDemoTransport({ companiesPerPlace: 40 });
+  await advanceClientRun(pool, pv.body.run.id, await ctxFor(tx));
+  const live = await post({ tag: RN, mode: "live" });
+  const again = await post({ tag: RN, mode: "preview" });
+  check("once the preview is planned: the live run starts (201), queued, with A4's money", live.status === 201 && live.body.run.mode === "live" && live.body.run.status === "queued" &&
+    live.body.run.budget_credits === 333 && live.body.run.requested_by_name === null, JSON.stringify(live.body));
+  check("a second click (even for a preview) gets 409 already_open with the run going, and makes nothing",
+    again.status === 409 && again.body.code === "already_open" && again.body.run.id === live.body.run.id && again.body.run.mode === "live" &&
+      /already has a lead run going/.test(again.body.error) && (await runsOf(RN)) === 2, JSON.stringify(again.body));
+  const who = await one(`SELECT requested_by::text AS u, trigger FROM client_runs WHERE id = $1`, [live.body.run.id]);
+  check("who clicked comes from the session, the trigger is Run now", who.u === T.userId && who.trigger === "run_now");
+  check("an audit line for each run made, none for a refusal",
+    T.audits.length === 2 && T.audits.every((a) => a.action === "client_run" && a.performedBy === T.userId) && T.audits[0].details.includes(pv.body.run.id) &&
+      new RegExp(`^${RN}: live lead run queued with Run now \\(run ${live.body.run.id}\\)$`).test(T.audits[1].details), JSON.stringify(T.audits));
+
+  section("R3. The list: the run going, then history; Run now's state in words");
+  const l1 = await LOADER.call(list, { query: { client: RN } });
+  check("one client's: its live run going, its planned preview in history, each with its steps",
+    l1.status === 200 && l1.body.ready === true && l1.body.open.length === 1 && l1.body.open[0].id === live.body.run.id && l1.body.history.length === 1 &&
+      l1.body.history[0].id === pv.body.run.id && l1.body.history[0].status === "done" && l1.body.history[0].open === false && l1.body.history[0].steps.length === CLIENT_RUN_STEPS.length,
+    JSON.stringify({ open: l1.body.open?.map((r) => r.id), history: l1.body.history?.map((r) => [r.id, r.status]) }));
+  const st = l1.body.state;
+  check("the state: nothing in the way, the price and a run's credits, the worker with lead runs",
+    same(st.blockers, []) && st.liveBlocker === null && st.enabled === true && st.runNow === true && st.anyStep === true && st.price.usdPerCredit === 0.03 && st.price.credits === 333 &&
+      st.worker?.online === true && st.worker?.clientRuns === true, JSON.stringify(st));
+  const all1 = await LOADER.call(list, { query: { limit: "0" } });
+  const tags = all1.body.open.map((r) => r.tag);
+  check("every client's: the runs going only (limit 0), one per client at most, this one among them",
+    all1.status === 200 && all1.body.history.length === 0 && tags.includes(RN) && new Set(tags).size === tags.length && all1.body.open.every((r) => OPEN_STATUSES.includes(r.status)), JSON.stringify(tags));
+  await setSetting(CLIENT_RUNS_SETTING_KEY, { enabled: false });
+  await setSetting("new_lead_batches", { usd_per_credit: null });
+  T.worker = LOADER.heartbeat({ capabilities: ["company_runs"] });
+  const l2 = await LOADER.call(list, { query: { client: RN, limit: "1" } });
+  await setSetting(CLIENT_RUNS_SETTING_KEY, { enabled: true });
+  await setSetting("new_lead_batches", { usd_per_credit: 0.03 });
+  T.worker = LOADER.heartbeat({ capabilities: [...WORKER_CAPS] });
+  check("lead runs off, an old worker, no price: each said in plain words",
+    same(l2.body.state.blockers, ["Lead runs are off: no run can start until they are switched on.", "The worker running now doesn't do lead runs yet. Deploy the latest worker."]) &&
+      /price per credit isn't set/.test(l2.body.state.liveBlocker) && l2.body.state.price.credits === null, JSON.stringify(l2.body.state));
+  const badList = [
+    await LOADER.call(list, { query: { client: "not a tag!" } }),
+    await LOADER.call(list, { query: { limit: "500" } }),
+    await LOADER.call(list, { query: { limit: "2.5" } }),
+    await LOADER.call(list, { query: { before: "yesterday-ish" } }),
+  ];
+  check("a bad client, limit or before: 400 each", badList.every((r) => r.status === 400), JSON.stringify(badList.map((r) => r.status)));
+
+  section("R4. One run: everything its page shows");
+  const pvView = await LOADER.call(one1, { params: { id: pv.body.run.id } });
+  const pr = pvView.body.run;
+  check("a preview: its checks, each step with its plan in the client's order, the money it would get",
+    pvView.status === 200 && pr.mode === "preview" && pr.status === "done" && same(Object.keys(pr.checks ?? {}).sort(), ["balance", "campaigns", "price", "receive"]) &&
+      pr.stepViews.map((x) => x.step).join() === CLIENT_RUN_STEPS.join() && pr.stepViews.every((x) => x.plan && x.label === STEP_LABELS[x.step]) &&
+      pr.stepViews.find((x) => x.step === "people_aiark").plan.would === "start" && pr.budget?.ok === false && pr.engines.length === 0,
+    JSON.stringify({ checks: pr.checks, budget: pr.budget, would: pr.stepViews?.map((x) => x.plan?.would) }));
+  await advanceClientRun(pool, live.body.run.id, await ctxFor(tx));
+  const liveView = (await LOADER.call(one1, { params: { id: live.body.run.id } })).body.run;
+  const pa = liveView.stepViews.find((x) => x.step === "people_aiark");
+  check("a live run after a look: its steps going with their engines, held credits, its budget and its lines",
+    liveView.status === "running" && pa.status === "running" && pa.engine === "aiark_runs" && pa.engine_ids.length === 1 && liveView.held_credits > 0 &&
+      liveView.budget?.ok === true && liveView.budget.credits === 333 && liveView.budget.steps?.people_aiark === 68 && liveView.checks === null &&
+      liveView.issues.some((i) => i.code === "maps_not_connected" && i.owner === "you" && i.severity === "info" && i.state === "open"), JSON.stringify({ s: liveView.status, pa: pa?.status, held: liveView.held_credits }));
+  const eng = Object.fromEntries(liveView.engines.map((e) => [e.kind, e]));
+  check("... the engine runs it started, each with its step: the AI Ark tab pull (with its table) and the company pull",
+    eng.aiark_runs?.step === "people_aiark" && eng.aiark_runs.id === pa.engine_ids[0] && Boolean(eng.aiark_runs.table_id) && eng.aiark_runs.size > 0 &&
+      eng.aiark_company_runs?.step === "companies_aiark" && eng.aiark_company_runs.status === "queued", JSON.stringify(liveView.engines));
+  const r404 = await LOADER.call(one1, { params: { id: randomUUID() } });
+  const r400 = await LOADER.call(one1, { params: { id: "not-a-run" } });
+  check("no such run: 404; not a run id: 400", r404.status === 404 && r400.status === 400);
+  await cancelEngines(RN);
+
+  section("R5. Cancel: every engine stopped as its own tab stops it, the run closed, never reopened");
+  const cancel = (id) => LOADER.call(cancelRoute, { body: { id } });
+  const made = await post({ tag: RC, mode: "live" });
+  const runId = made.body.run.id;
+  await advanceClientRun(pool, runId, await ctxFor(tx));
+  const before = await stepsOf(runId);
+  const pull = await one(`SELECT * FROM aiark_runs WHERE client_tag = $1`, [RC]);
+  const cpull = await one(`SELECT * FROM aiark_company_runs WHERE client_tag = $1`, [RC]);
+  // What they spent so far, as if a slice or two had been worked.
+  await pool.query(`UPDATE aiark_runs SET credits_used = 4.5, pulled = 3 WHERE id = $1`, [pull.id]);
+  await pool.query(`UPDATE aiark_company_runs SET credits_used = 2.5 WHERE id = $1`, [cpull.id]);
+  check("the run going: both searches started, the rest waiting their turn", before.people_aiark.status === "running" && before.companies_aiark.status === "running" &&
+    before.push.status === "pending" && before.companies_linkedin.status === "pending" && pull?.status === "queued" && cpull?.status === "queued",
+    JSON.stringify(Object.fromEntries(Object.values(before).map((x) => [x.step, x.status]))));
+  T.audits.length = 0;
+  const c1 = await cancel(runId);
+  const after = await stepsOf(runId);
+  const closed = await runRow(runId);
+  const pullAfter = await one(`SELECT * FROM aiark_runs WHERE id = $1`, [pull.id]);
+  const cAfter = await one(`SELECT * FROM aiark_company_runs WHERE id = $1`, [cpull.id]);
+  check("200: the AI Ark tab pull and the company pull it started cancelled, as their own Cancel leaves them, and named",
+    c1.status === 200 && c1.body.cancelled === true && same(c1.body.stopped, { pulls: [pull.id], companyPulls: [cpull.id], peopleRuns: [] }) &&
+      pullAfter.status === "cancelled" && pullAfter.finished_at && cAfter.status === "cancelled" && cAfter.finished_at, JSON.stringify(c1.body));
+  check("... their sources counted now, as those routes count them",
+    (await one(`SELECT received, created FROM enrich_sources WHERE id = $1`, [pull.source_id]))?.received === 3, JSON.stringify(await one(`SELECT received, created FROM enrich_sources WHERE id = $1`, [pull.source_id])));
+  check("the running steps end with what their engines spent; those not started are cancelled before they started; a skipped one stays skipped",
+    after.people_aiark.status === "cancelled" && Number(after.people_aiark.credits_used) === 4.5 && /its search was told to stop/.test(after.people_aiark.reason) &&
+      after.companies_aiark.status === "cancelled" && Number(after.companies_aiark.credits_used) === 2.5 && Object.values(after).every((x) => Number(x.credits_held) === 0) &&
+      after.push.status === "cancelled" && /before it started/.test(after.push.reason) && after.companies_linkedin.status === "cancelled" &&
+      after.people_linkedin.status === before.people_linkedin.status && after.companies_maps.status === "cancelled" && /deliveries after this are not counted/.test(after.companies_maps.reason) &&
+      after.people_aiark.log.at(-1).text === after.people_aiark.reason, JSON.stringify(Object.fromEntries(Object.values(after).map((x) => [x.step, [x.status, x.reason]]))));
+  check("the run: cancelled and closed, nothing held, what it spent, who cancelled it in its note; counted once more",
+    closed.status === "cancelled" && closed.finished_at && Number(closed.held_credits) === 0 && Number(closed.used_credits) === 7 &&
+      closed.note === "Cancelled by a manager. 7 AI Ark credits spent." && closed.stop_reason === "Cancelled by a manager" && closed.tallied_at >= closed.finished_at &&
+      c1.body.run?.status === "cancelled" && c1.body.run.open === false, JSON.stringify({ s: closed.status, note: closed.note, used: closed.used_credits }));
+  // A count the worker began before the cancel (it read the step as running) writes after it: the credits stay those the cancel recorded.
+  await pool.query(`UPDATE aiark_runs SET credits_used = 6 WHERE id = $1`, [pull.id]);
+  await tallyRun(pool, runId, { steps: Object.values(before) });
+  const late = await stepsOf(runId);
+  check("a count begun before the cancel never changes the credits the cancel recorded (only a step still running is written)",
+    Number(late.people_aiark.credits_used) === 4.5 && late.people_aiark.status === "cancelled" && Number((await runRow(runId)).used_credits) === 7, JSON.stringify(late.people_aiark.credits_used));
+  check("an audit line naming the run", T.audits.length === 1 && T.audits[0].action === "client_run_cancel" && T.audits[0].performedBy === T.userId &&
+    T.audits[0].details === `${RC}: lead run ${runId} cancelled (2 searches told to stop)`, JSON.stringify(T.audits));
+  const c2 = await cancel(runId);
+  const c404 = await cancel(randomUUID());
+  const c400 = await cancel("nope");
+  check("a second cancel: 409, saying it is cancelled already; no such run 404; not an id 400",
+    c2.status === 409 && c2.body.error === "That lead run is not going: it is cancelled already." && c404.status === 404 && c400.status === 400, JSON.stringify([c2.body, c404.status, c400.status]));
+  const look = await advanceClientRun(pool, runId, await ctxFor(tx));
+  check("the worker never moves it again, and starts nothing", look === null && (await runRow(runId)).status === "cancelled" &&
+    same(await enginesOf(RC), { pulls: 1, companies: 1, people: 0 }) && (await stepsOf(runId)).push.status === "cancelled");
+  const fresh = await post({ tag: RC, mode: "preview" });
+  const cpv = await cancel(fresh.body.run?.id);
+  check("a new run can start once it is closed; a preview cancelled before it was planned says so, and is never planned",
+    fresh.status === 201 && cpv.status === 200 && (await runRow(fresh.body.run.id)).note === "Cancelled by a manager before the preview was planned. Nothing was started." &&
+      (await advanceClientRun(pool, fresh.body.run.id, await ctxFor(tx))) === null && (await stepsOf(fresh.body.run.id)).people_aiark.status === "cancelled", JSON.stringify(cpv.body));
+  const h1 = await LOADER.call(list, { query: { client: RC, limit: "1" } });
+  const h2 = await LOADER.call(list, { query: { client: RC, limit: "1", before: h1.body.next } });
+  check("history pages: newest first, one a page, the next page from `next`",
+    h1.body.history.length === 1 && h1.body.history[0].id === fresh.body.run.id && Boolean(h1.body.next) && h2.body.history.length === 1 && h2.body.history[0].id === runId && h2.body.next === null,
+    JSON.stringify([h1.body.history?.map((r) => r.id), h1.body.next, h2.body.history?.map((r) => r.id), h2.body.next]));
+
+  section("R6. A look under way when the cancel lands never reopens the run");
+  const { run: g } = await runNow(RG);
+  await advanceClientRun(pool, g.id, await ctxFor(tx));
+  // The cancel lands while the look counts the run (between its read of the run and its last write of the run's state).
+  await pool.query(`CREATE OR REPLACE FUNCTION crtest_cancel_mid_look() RETURNS trigger LANGUAGE plpgsql AS $f$
+    BEGIN
+      IF NEW.run_id = '${g.id}'::uuid AND NEW.status = OLD.status THEN
+        UPDATE client_runs SET status = 'cancelled', finished_at = now(), note = 'crtest: cancelled mid-look'
+         WHERE id = NEW.run_id AND status IN ('queued', 'running', 'waiting', 'finishing');
+      END IF;
+      RETURN NEW;
+    END $f$`);
+  await pool.query(`DROP TRIGGER IF EXISTS crtest_cancel_mid_look ON client_run_steps`);
+  await pool.query(`CREATE TRIGGER crtest_cancel_mid_look BEFORE UPDATE ON client_run_steps FOR EACH ROW EXECUTE FUNCTION crtest_cancel_mid_look()`);
+  let mid;
+  try {
+    await pool.query(`UPDATE client_runs SET tallied_at = NULL, next_check_at = now() WHERE id = $1`, [g.id]);
+    mid = await advanceClientRun(pool, g.id, await ctxFor(tx));
+  } finally {
+    await pool.query(`DROP TRIGGER IF EXISTS crtest_cancel_mid_look ON client_run_steps`);
+    await pool.query(`DROP FUNCTION IF EXISTS crtest_cancel_mid_look()`);
+  }
+  const gAfter = await runRow(g.id);
+  check("the look's own write of the run's state leaves it cancelled (only an open run is written)",
+    gAfter.status === "cancelled" && gAfter.note === "crtest: cancelled mid-look" && mid?.status === "cancelled", JSON.stringify({ status: gAfter.status, note: gAfter.note }));
+  await cancelEngines(RG);
+
+  section("R7. The run page's words");
+  const pl = words.stepLines("people_aiark", {
+    pulls: 2, pulled: 10, with_email: 6, added: 4, already_in_database: 3, bought_before: 2, already_leads: 1, excluded_by_keyword: 1, wrong_size: 0,
+    waiting_to_add: 2, adding: 0, add_failed: 1, no_email: 4, no_email_to_finders: 3, going: 0,
+  });
+  check("the AI Ark people search: found, already had (and why), left out by the rules, waiting, failed",
+    same(pl.found, ["10 people pulled from AI Ark, 6 with an email (2 pulls).", "4 new leads added to the database.", "4 people had no email at AI Ark: 3 went to our email finders."]) &&
+      same(pl.alreadyHad, ["3 people already in our database, so not bought (checked before each buy).", "2 people bought by an earlier pull, so not bought again.", "1 person was already a lead, so not added again."]) &&
+      same(pl.notUsed, ["1 person left out by the client's exclusion keywords."]) && same(pl.waiting, ["2 people waiting to be added as leads."]) && same(pl.failed, ["1 person could not be added."]),
+    JSON.stringify(pl));
+  const cl = words.stepLines("companies_aiark", {
+    parts: 2, pulled: 120, bought: 100, copied_free: 20, bought_before: 3, passing: 40, in_work: 5, errors: 2, going: 1,
+    outcomes: { "Outside the client's area": 30, "Not worked yet": 5, "General inbox already in the database": 4, "Has a general email": 9, "A made-up outcome": 1 },
+  });
+  check("a company search: the parts, copies and repeats, each outcome in its group (one this page doesn't know under found)",
+    cl.found[0] === "120 companies into the client's Companies table in 2 parts." && cl.alreadyHad.includes("20 companies bought by an earlier pull, copied free.") &&
+      cl.alreadyHad.some((x) => /3 companies we had already were paid for again/.test(x)) && cl.notUsed.includes("Outside the client's area: 30 companies.") &&
+      cl.alreadyHad.includes("General inbox already in the database: 4 companies.") && cl.found.includes("Has a general email: 9 companies.") && cl.found.includes("A made-up outcome: 1 company.") &&
+      cl.waiting.includes("5 companies not worked yet.") && cl.waiting.includes("A part of the pull is still going.") && same(cl.failed, ["2 companies stopped with an error (shown on the Clay tab)."]),
+    JSON.stringify(cl));
+  const missing = [...COMPANY_OUTCOMES, ...LISTED_OUTCOMES_V2].filter((o) => !words.knownOutcome(o));
+  check("every outcome the pipeline writes for a company has its group on the page", missing.length === 0, missing.join(", "));
+  const pu = words.stepLines("push", { handed_over: 2, batches: 1, sent: 2, new_leads: 1, reused_leads: 1, held: 2, dropped: 1, waiting: 0, skipped: 3, held_at_cap: 1, failed: 0 });
+  check("the push: into campaigns (new and reused), left out as already pushed, held back at the cap and otherwise",
+    same(pu.campaigns, ["2 new leads handed to the push in 1 push batch.", "2 leads in the client's campaigns (1 new, 1 reused)."]) && same(pu.alreadyHad, ["1 lead already in one of the client's pushes, so left out."]) &&
+      same(pu.failed, ["2 leads held back from the campaigns (see Needs attention).", "1 lead held at the campaign cap.", "2 leads skipped by the push."]), JSON.stringify(pu));
+  const dm = words.stepLines("decision_makers", { companies: 5, looked: 20, picked: 5, bought: 4, with_email: 3, good_emails: 2, copied_free: 1, companies_held_already: 2, in_work: 1 });
+  check("decision makers: searched, looked at, bought, good emails; copies and companies held already; still worked",
+    same(dm.found, ["5 companies searched.", "20 people looked at, 5 picked to buy.", "4 people bought, 3 with an email.", "2 good emails found."]) &&
+      same(dm.alreadyHad, ["1 person bought by an earlier run, copied free.", "2 companies skipped: someone usable is held there already."]) && same(dm.waiting, ["1 person still being worked (email checks and finders)."]), JSON.stringify(dm));
+  const empty = words.stepLines("general_emails", {});
+  check("nothing counted yet: nothing said", Object.values(empty).every((x) => x.length === 0) && Object.values(words.stepLines("companies_maps", null)).every((x) => x.length === 0));
+  const plan = words.planLines("people_aiark", { would: "start", searches: 2, size: 50, most_credits: 66, budget: 68, filters_from: "cleaning", notes: ["A made-up note."] });
+  check("a preview's plan in words", same(plan, [
+    "Up to 50 people from 2 searches, bought one at a time after the database check.", "Uses the standard filters for cleaning clients.", "At most 66 credits of its 68 credits.", "A made-up note.",
+  ]) && words.planLines("companies_aiark", { searches: 3, size: 2500, part_size: 1000, ledger_skips: null, most_credits: 320 })[0] === "Up to 2,500 companies from 3 searches in parts of 1,000.", JSON.stringify(plan));
+  const [runStatuses, stepStatuses] = statuses155();
+  check("every status 155 allows for a run and for a step has its words and its badge",
+    runStatuses?.length === 9 && stepStatuses?.length === 9 && same(Object.keys(words.RUN_STATUS_LABEL).sort(), runStatuses) && same(Object.keys(words.STEP_STATUS_LABEL).sort(), stepStatuses) &&
+      runStatuses.every((k) => words.RUN_STATUS_TONE[k] && words.RUN_STATUS_HINT[k]) && stepStatuses.every((k) => words.STEP_STATUS_TONE[k]), JSON.stringify([runStatuses, stepStatuses]));
+
+  section("R8. The wiring: the nav, the buttons, the routes' checks, the middleware");
+  const nav = source("src/components/layout/sidebar-nav.tsx");
+  check("the nav lists Lead runs for managers and up", /\{ title: "Lead runs", href: "\/leads\/runs", icon: Workflow, minRole: "manager" as UserRole/.test(nav));
+  const clients = source("src/app/(app)/clients/page.tsx");
+  const companies = source("src/app/(app)/leads/companies/page.tsx");
+  check("Run now on the client's row of the Clients page (managers and up) and on the Companies tab's card",
+    /<RunNowButton tag=\{c\.tag\}/.test(clients) && /canRefresh && \(\s*<TableCell/.test(clients) && /<LeadRunsCard key=\{`runs-\$\{tag\}`\} tag=\{tag\} \/>/.test(companies) &&
+      /<RunNowButton tag=\{tag\}/.test(source("src/components/client-runs/lead-runs-card.tsx")));
+  const handlers = ["src/app/api/client-runs/route.ts", "src/app/api/client-runs/[id]/route.ts", "src/app/api/client-runs/cancel/route.ts"].flatMap((f) =>
+    [...source(f).matchAll(/export async function (GET|POST)\([^)]*\)[^{]*\{\s*const auth = await requireRole\("([a-z]+)"\);\s*if \("error" in auth\) return auth\.error;/g)].map((m) => `${f.split("client-runs/")[1]}:${m[1]}:${m[2]}`)
+  );
+  check("each route handler checks the caller first, manager and up", same(handlers, ["route.ts:GET:manager", "route.ts:POST:manager", "[id]/route.ts:GET:manager", "cancel/route.ts:POST:manager"]), handlers.join(" "));
+  const matcher = /"(\/\(\(\?![^"]+)"/.exec(source("src/middleware.ts"))?.[1]?.replace(/\\\\/g, "\\");
+  const mw = new RegExp(`^${matcher}$`);
+  const id = randomUUID();
+  check("the pages and routes are under the session middleware (the worker's two are not)",
+    ["/api/client-runs", "/api/client-runs/cancel", `/api/client-runs/${id}`, "/leads/runs", `/leads/runs/${id}`].every((x) => mw.test(x)) &&
+      ["/api/client-runs/auto/push", "/api/client-runs/auto/campaigns"].every((x) => !mw.test(x)));
+  check("the pages exist", ["src/app/(app)/leads/runs/page.tsx", "src/app/(app)/leads/runs/[id]/page.tsx"].every((f) => /^"use client";/.test(source(f))));
+
+  section("R9. The run page's parts, rendered with these runs' own answers");
+  const React = await import(pathToFileURL(require.resolve("react")).href);
+  const { renderToStaticMarkup } = await import(pathToFileURL(require.resolve("react-dom/server")).href);
+  const parts = await LOADER.srcModule("components/client-runs/run-parts.tsx");
+  const sections = await LOADER.srcModule("components/client-runs/run-sections.tsx");
+  const html = (C, props) => renderToStaticMarkup(React.createElement(C, props));
+  const esc = (x) => String(x).replace(/&/g, "&amp;").replace(/'/g, "&#x27;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const planned = html(parts.PreviewPlan, { run: pr });
+  check("a preview: its checks, every step by name with what it would do",
+    planned.includes("Before buying") && CLIENT_RUN_STEPS.every((x) => planned.includes(esc(STEP_LABELS[x]))) && planned.includes("Would start") && planned.includes(esc("AI Ark's price per credit")),
+    planned.slice(0, 300));
+  const cancelled = (await LOADER.call(one1, { params: { id: runId } })).body.run;
+  const cards = cancelled.stepViews.map((x) => html(sections.StepCard, { run: cancelled, step: x, engines: cancelled.engines.filter((e) => e.step === x.step) })).join("");
+  check("a cancelled run: each step's card, its reason, what its engine spent, and a link to the engine's own page",
+    CLIENT_RUN_STEPS.every((x) => cards.includes(esc(STEP_LABELS[x]))) && cards.includes(esc(after.people_aiark.reason)) && cards.includes("4.5 credits spent of 68 credits") &&
+      cards.includes(`AI Ark pull ${pull.id.slice(0, 8)}: cancelled`) && cards.includes(`href="/leads/clay?t=${pull.table_id}"`) && cards.includes(`href="/leads/ai-ark?client=${RC}&amp;section=pull-companies"`) &&
+      cards.includes("What happened"), cards.slice(0, 300));
+  const money = html(parts.MoneyLine, { run: cancelled });
+  const issues = html(sections.Issues, { issues: liveView.issues, open: true });
+  const totals = html(sections.RunTotals, { run: cancelled });
+  check("its money, its needs-attention lines by who can fix them, what came out",
+    money.includes("Budget 333 credits ($10.00 at $0.03 a credit)") && money.includes("Spent 7 credits ($0.21)") && issues.includes("For you") &&
+      issues.includes(esc(liveView.issues.find((i) => i.code === "maps_not_connected").message)) && totals.includes("What came out"), JSON.stringify([money, issues.slice(0, 200)]));
+  check("a list row's steps as dots, each named on hover", html(parts.StepsStrip, { steps: cancelled.steps }).split("<span title=").length - 1 === CLIENT_RUN_STEPS.length);
+  T.audits.length = 0;
+}
+
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 let originalSettings = null;
@@ -1518,6 +1852,8 @@ async function cleanup() {
   await pool.query(`DELETE FROM worker_locks WHERE key = $1`, [LEASE_KEY]);
   await pool.query(`DROP TRIGGER IF EXISTS crtest_fail_step_start ON client_run_steps`);
   await pool.query(`DROP FUNCTION IF EXISTS crtest_fail_step_start()`);
+  await pool.query(`DROP TRIGGER IF EXISTS crtest_cancel_mid_look ON client_run_steps`);
+  await pool.query(`DROP FUNCTION IF EXISTS crtest_cancel_mid_look()`);
   await pool.query(`DELETE FROM client_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
   const tables = (await all(`SELECT id FROM enrich_tables WHERE starts_with(client_tag, $1)`, [PREFIX])).map((r) => r.id);
   await pool.query(`DELETE FROM enrich_memory WHERE starts_with(client_tag, $1) OR table_id = ANY($2::uuid[])`, [PREFIX, tables]);
@@ -1580,6 +1916,7 @@ try {
   await partP();
   await partM();
   await partN();
+  await partR();
   check("nothing tried to reach a network", refused === 0, `${refused} refused`);
 } catch (e) {
   failed++;

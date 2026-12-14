@@ -263,8 +263,11 @@ export async function tallyRun(db, runId, { run = null, steps = null } = {}) {
     const counts = await tallyStep(db, r, s);
     counted.push({ step: s.step, counts });
     const spent = s.status === "running" && Number.isFinite(Number(counts.credits)) ? Number(counts.credits) : null;
+    // The credits so far only while the step is still running as it is written: a step that ended meanwhile (a
+    // cancel, its engine's end) keeps the credits its end recorded.
     await db.query(
-      `UPDATE client_run_steps SET counts = $2, credits_used = CASE WHEN $3::numeric IS NULL THEN credits_used ELSE $3::numeric END WHERE id = $1`,
+      `UPDATE client_run_steps SET counts = $2, credits_used = CASE WHEN $3::numeric IS NULL OR status <> 'running' THEN credits_used ELSE $3::numeric END
+        WHERE id = $1`,
       [s.id, JSON.stringify(counts), spent]
     );
   }

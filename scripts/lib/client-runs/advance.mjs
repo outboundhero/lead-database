@@ -1351,21 +1351,23 @@ async function settleRun(pool, runId, ctx, { off = null } = {}) {
     );
     if ((pushDone && !w.n) || run.time_up) return closeRun(pool, run, ctx, { off, timeUp: !(pushDone && !w.n), inWork: w.n });
     await pool.query(
-      `UPDATE client_runs SET status = 'finishing', paid_done_at = coalesce(paid_done_at, now()), note = $2, next_check_at = now() + interval '1 minute' WHERE id = $1`,
-      [runId, openNote("finishing", steps)]
+      `UPDATE client_runs SET status = 'finishing', paid_done_at = coalesce(paid_done_at, now()), note = $2, next_check_at = now() + interval '1 minute'
+        WHERE id = $1 AND status = ANY($3::text[])`,
+      [runId, openNote("finishing", steps), [...OPEN_STATUSES]]
     );
     return readRun(pool, runId);
   }
   const going = steps.some((s) => s.status === "running" && !WATCHED.has(s.step));
   const waiting = steps.filter((s) => s.status === "waiting");
   const status = going || !waiting.length ? "running" : "waiting";
-  // Waiting only: looked at again when the first wait is over, never sooner than a minute.
+  // Waiting only: looked at again when the first wait is over, never sooner than a minute. A run cancelled
+  // while this look was under way (POST /api/client-runs/cancel) stays closed: only an open run is written.
   await pool.query(
     `UPDATE client_runs SET status = $2, note = $3, last_error = NULL, started_at = coalesce(started_at, now()),
             next_check_at = greatest(now() + interval '1 minute',
                                      CASE WHEN $4 THEN coalesce((SELECT min(next_try_at) FROM client_run_steps WHERE run_id = $1 AND status = 'waiting'), now()) ELSE now() END)
-      WHERE id = $1`,
-    [runId, status, openNote(status, steps), status === "waiting"]
+      WHERE id = $1 AND status = ANY($5::text[])`,
+    [runId, status, openNote(status, steps), status === "waiting", [...OPEN_STATUSES]]
   );
   return readRun(pool, runId);
 }

@@ -508,7 +508,17 @@ scripts/lib/client-runs/settings.mjs       - enrich_settings.client_runs read an
 scripts/lib/client-runs/link.mjs           - filters.client_run on an engine run, and the client run id its row writes stamp
 scripts/lib/aiark/start-company-pull.mjs   - The one company pull start (POST /api/companies/runs and, next, the worker's client runs)
 scripts/lib/aiark/linkedin-refusals.mjs    - The LinkedIn switch and "changed" refusal words, shared by the routes and the start
-scripts/test-client-runs.mjs               - Local checks for the above (settings, 155/156, the shared start, stamping)
+scripts/test-client-runs.mjs               - Local checks for client runs (steps 1-3: settings, 155/156, the engine, the routes and pages)
+scripts/lib/client-runs/advance.mjs        - Step 2: making a run (createClientRun) and the worker's look that moves runs on
+scripts/lib/client-runs/tally.mjs          - Step 2: what each step found, counted from the records that hold it
+scripts/lib/client-runs/cancel.mjs         - Step 3: cancelling a run (its engines stopped with their own tabs' statements)
+src/app/api/client-runs/route.ts           - Step 3: the runs going and history (GET), Run now (POST); manager and up
+src/app/api/client-runs/[id]/route.ts      - Step 3: one run, all of it, for its page
+src/app/api/client-runs/cancel/route.ts    - Step 3: cancel a run going
+src/lib/client-runs/server.ts              - Step 3: the routes' reads (the list, one run, Run now's state in words)
+src/lib/client-runs/words.ts               - Step 3: the pages' plain words for every status, count and plan
+src/app/(app)/leads/runs/                  - Step 3: the Lead runs page and a page per run
+src/components/client-runs/                - Step 3: Run now and its confirm, the Companies tab's card, the run page's parts
 ```
 
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
@@ -869,8 +879,8 @@ client's first day able to receive leads, for one client: it starts the engines
 that already do the work (the AI Ark tab's pull, the company pulls, the people
 runs) in the client's order, watches them and adds up what came out. It does
 no paid work itself. **This step adds the record, the settings and the
-plumbing only** (the worker's step is step 2, below; the routes and the pages
-come next). 155 and 156 are placeholder numbers, renumbered when pushed.
+plumbing only** (the worker's step is step 2, the routes and the pages step 3,
+below). 155 and 156 are placeholder numbers, renumbered when pushed.
 
 - **155** (server-only like everything since 148: RLS on, no policy, nothing
   granted to `anon` or `authenticated`, the identity sequences revoked too):
@@ -932,9 +942,9 @@ come next). 155 and 156 are placeholder numbers, renumbered when pushed.
 ### Client runs, step 2: the run engine (no migration, 2026-12-12)
 
 The worker side of a client run and the two things only the web app can do
-for it. **Still no route or page makes a run** (Run now, the run's page and
-the Lead runs page are the next step), and lead runs ship OFF (155), so
-nothing runs until an admin switches them on and someone clicks Run now.
+for it (Run now, the run's page and the Lead runs page are step 3, below).
+Lead runs ship OFF (155), so nothing runs until an admin switches them on and
+someone clicks Run now.
 
 - **Making a run** (`createClientRun`, `scripts/lib/client-runs/advance.mjs`,
   for the Run now route): inside the caller's transaction, under the client's
@@ -1063,6 +1073,104 @@ nothing runs until an admin switches them on and someone clicks Run now.
 - Deploy: no migration. Push, then the worker upload from a clean clone of
   that commit (the capability `client_runs`). Nothing runs while lead runs are
   off.
+
+### Client runs, step 3: the routes, the pages and Run now (no migration, 2026-12-12)
+
+What a person sees and clicks. Every route checks the caller first with
+`requireRole("manager")`, like the Companies, Clay and AI Ark tab routes, and
+sits under the session middleware (only the worker's `auto` pair is outside).
+Lead runs still ship OFF, and the settings sheet has no section for them yet:
+the `client_runs` row is switched on in the SQL editor (with a go). Until then
+Run now answers step 2's "Lead runs are off, so nothing was started. An admin
+can switch them on in the settings." (that switch is not on the sheet yet).
+
+- **`GET /api/client-runs?client=TAG&limit=30&before=…`**: the runs going (one
+  per client at most), then the closed ones, newest first, paged by `next` (an
+  exact `created_at` cursor, to the microsecond); `limit=0` reads the runs
+  going only (the Clients page's column). `state` says ahead of a click why
+  Run now can't start, in plain words: lead runs or Run now off, no step on,
+  the worker missing, offline or without `client_runs`; `liveBlocker` is A4's
+  price per credit not set (a preview still works). Without 155:
+  `{ ready: false }`.
+- **`POST /api/client-runs {tag, mode}`** (Run now, `preview` or `live`):
+  `createClientRun` in one transaction, the worker read through `workerState`
+  as everywhere else, who clicked from the session. 201 `{run, created}`. A
+  run already going (even a preview being planned) answers 409 with `code:
+  already_open` and that run, so the page opens it; every refusal is
+  createClientRun's 409/404 with its words and code, writing nothing. Audit
+  line `client_run`.
+- **`GET /api/client-runs/<id>`**: the run page's answer: the run, every step
+  (named by advance.mjs's `STEP_LABELS`, with its plan, counts, credits,
+  reasons and log), its needs-attention lines (open first), and the engine
+  runs it started (its AI Ark tab pulls with their tables, every part of its
+  company pulls through `filters.client_run`, its people runs, its push
+  batches). Counts only, as the worker tallied them: nothing is counted when
+  the page loads (`src/lib/client-runs/server.ts`).
+- **`POST /api/client-runs/cancel {id}`** (`cancelClientRun`,
+  `scripts/lib/client-runs/cancel.mjs`): the run's steps locked, then the run
+  (the worker's order). The engines it started are stopped with their own
+  tabs' statements: its AI Ark tab pulls (`/api/aiark/runs/cancel`'s), every
+  part of its company pulls under the client's pull lock
+  (`/api/companies/runs/cancel`'s), its people runs (`cancelPeopleRun`), their
+  sources counted as those routes count them. Running steps end `cancelled`
+  with the credits their engines spent so far; steps not started are
+  cancelled; nothing stays held; the run closes `cancelled` ("Cancelled by
+  NAME. 7 AI Ark credits spent.", NAME from user_profiles, else "a manager"),
+  then is counted once more (a failure keeps the last count). 409 when it is
+  not going, 404 when there is none. Audit line `client_run_cancel`. As on the
+  tabs, a call already on its way is still written to its engine (it is paid)
+  and shows on the engine's line; the run's own numbers are those at the
+  cancel. Leads added after it are not pushed by the run.
+- **The worker never reopens a cancelled run:** `settleRun`'s two writes of a
+  run's state write only an open run (advance.mjs), and a tally writes a
+  step's credits so far only while that step is still running as it is
+  written (tally.mjs). A test cancels a run in the middle of a look.
+- **The Lead runs page** (`/leads/runs`, in the nav for managers and up): the
+  runs going, then history (More), a client picker (`?client=`), and the state
+  in a banner. A row: the client, Preview or Live, its status (hover: what it
+  means), what started it and who, its note, its steps as dots, credits spent,
+  companies, new leads and leads in campaigns.
+- **A run's page** (`/leads/runs/<id>`): what started it and who, its times
+  and batch day, its note and money (the budget and its dollars at the price,
+  spent, held), Cancel while it is going, and on a planned preview "Start the
+  live run". A live run: What came out (its totals, frozen when it closes);
+  Needs attention, grouped For you / With our team / Waiting on a vendor, each
+  with what to do, a link, examples and whether it is checked again by itself
+  (cleared ones folded away); then a card per step in the client's order: its
+  state and reason, credits spent of its share, when it is checked again, its
+  last error, its counts in plain words grouped as What it found / Skipped: we
+  already had it / Left out by the client's rules / Into the client's
+  campaigns / Still waiting / Failed or held back
+  (`src/lib/client-runs/words.ts`, which names every count tally.mjs writes and
+  every company outcome), the engine runs it started with links (the pull's
+  table on the Clay tab, the AI Ark tab's sections, Exports) and What happened
+  (its log). A preview shows the checks before buying and each step's plan.
+  Read again every 10 s while the run is going.
+- **Run now** (`src/components/client-runs/run-now.tsx`): on the Clients
+  page's Lead run column (managers and up: a run going shows as its status,
+  linking to it) and on the Companies tab's Lead runs card
+  (`lead-runs-card.tsx`: the run going or the last one, why Run now can't
+  start, Run now, All runs). It opens a confirm that asks for a preview at
+  once (the worker plans it at its next look, within about a minute; read
+  every 2.5 s), shows the plan, the checks and the most the live run may
+  spend, then "Start the live run", which opens the new run's page. Without a
+  price per credit the button stays off and says why; a check that fails is
+  shown as "would buy nothing until this clears". The rules are the route's.
+- Not yet: the client_runs section of the settings sheet, the needs-attention
+  page across clients and its Retry / Mark fixed / Ignore (P7), the 1st/15th
+  and onboarding triggers (P8).
+- Tests: `scripts/test-client-runs.mjs` R1-R9 (212 checks in all, local, under
+  the lock): each route's 401/403 for no session and a viewer; Run now's
+  refusals, a preview with no price, the live run, `already_open` and the audit
+  lines; the list, its paging and the state's words; one run; a cancel end to
+  end (engines, sources, steps, run, audit, 409s, never reopened, even by a look
+  under way, and a preview cancelled before it was planned); the words for
+  every count, outcome, plan and status 155 allows; the nav, the buttons, each
+  handler's role check, the middleware; the page's parts server-rendered with
+  the runs' own answers.
+- Deploy: no migration. Push (the web), then the worker upload from a clean
+  clone of that commit (the two guards above) before lead runs are switched
+  on. Run now refuses until the worker has `client_runs`.
 
 ### Push throughput — what actually made it fast (2026-08-28)
 
