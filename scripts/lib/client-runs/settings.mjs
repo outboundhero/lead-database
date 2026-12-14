@@ -1,4 +1,4 @@
-// Client runs (P4): enrich_settings.client_runs (migration 155), read and
+// Client runs (P4): enrich_settings.client_runs (migration 156), read and
 // checked here on its own, as the new-lead batches' module reads its row; never
 // through scripts/lib/enrich/settings.mjs, which the push-worker imports.
 //
@@ -14,7 +14,7 @@
 // can't start (clientRunBudget says why); a preview still can. No spend cap
 // is added here.
 //
-// Ships off (155): enabled false, every trigger and step false, waves not set,
+// Ships off (156): enabled false, every trigger and step false, waves not set,
 // vendor prices empty. Plain JavaScript with no database access but
 // readClientRunSettings(): the worker, the routes and the tests share it.
 
@@ -27,7 +27,7 @@ export const CLIENT_RUNS_SETTING_KEY = "client_runs";
 export const CLIENT_RUN_TRIGGERS = Object.freeze(["run_now", "scheduled", "onboarding"]);
 
 /**
- * A run's steps, in the client's order (client_run_steps.step, 155). The first
+ * A run's steps, in the client's order (client_run_steps.step, 156). The first
  * seven can be switched off; general emails happen inside each company row and
  * are only watched.
  */
@@ -60,7 +60,7 @@ export const VENDOR_PRICE_KEYS = Object.freeze(["findymail", "prospeo", "anymail
 
 const allOff = (keys) => Object.freeze(Object.fromEntries(keys.map((k) => [k, false])));
 
-/** The setting as 155 seeds it. */
+/** The setting as 156 seeds it. */
 export const CLIENT_RUNS_DEFAULTS = Object.freeze({
   enabled: false,
   triggers: allOff(CLIENT_RUN_TRIGGERS),

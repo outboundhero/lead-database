@@ -79,7 +79,7 @@
 // would search from the top while today's lists can't leave out what is held
 // stops rather than pay again for companies already bought.
 //
-// Client runs (P4, migration 155): a pull a client run starts keeps the run in
+// Client runs (P4, migration 156): a pull a client run starts keeps the run in
 // filters.client_run (createCompanyRun's clientRun; its next parts copy it),
 // and every row it writes, or queues again when it takes over a LinkedIn
 // pull's row, carries the run's id in enrich_rows.client_run_id. A pull with

@@ -46,7 +46,7 @@ export async function POST(req: NextRequest) {
     const run = await withTx((c) => runSummary(c, id), { readOnly: true, timeoutMs: 8_000 }).catch(() => null);
     return NextResponse.json({ cancelled: true, run, stopped: out.stopped, notes: out.notes });
   } catch (err) {
-    if (notReady(err)) return NextResponse.json({ error: "Lead runs are not set up in this database yet (migration 155)." }, { status: 404 });
+    if (notReady(err)) return NextResponse.json({ error: "Lead runs are not set up in this database yet (migration 156)." }, { status: 404 });
     console.error("client-runs/cancel:", err);
     return NextResponse.json({ error: "Could not cancel the lead run" }, { status: 500 });
   }

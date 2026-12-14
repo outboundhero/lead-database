@@ -132,7 +132,7 @@
 // lists question_jobs; the web app starts no job without it. Ships off: no
 // job can start while the switch covers no client.
 //
-// Lead runs (P4, migration 155, scripts/lib/client-runs/): every 60 s, not
+// Lead runs (P4, migration 156, scripts/lib/client-runs/): every 60 s, not
 // awaited, with a busy flag and on a pool of its own (3 connections), the lead
 // runs step moves the open client runs on, under a lease row in worker_locks
 // ("client_runs") so one worker at a time does: each run's steps start the
@@ -142,7 +142,7 @@
 // pull's new leads (POST /api/client-runs/auto/campaigns and .../push, the
 // AIARK_AUTO_ADD_URL origin and AIARK_AUTO_ADD_KEY). The heartbeat lists
 // client_runs; Run now makes no run without it. Nothing happens while no run
-// is open, and none can be made while lead runs are off (155 ships them off).
+// is open, and none can be made while lead runs are off (156 ships them off).
 //
 // Env: DATABASE_URL (required). OPENAI_API_KEY: optional; without it, the
 // columns that need it show "Needs key" and the row waits.
@@ -664,7 +664,7 @@ async function heartbeat({ starting = false, stopping = false } = {}) {
     // builds URLs from (not a secret: the Clay tab checks it against the web's), and its last run or why it did
     // nothing at its last look.
     scraper_cards: { missing: cardsConfig(env).missing, origin: cardsConfig(env).origin, ...cardsState },
-    // Lead runs (155): the step's counters, whether this worker holds the lease, and its last error.
+    // Lead runs (156): the step's counters, whether this worker holds the lease, and its last error.
     client_runs: { ...clientRunsState },
     host: os.hostname(),
     pid: process.pid,
@@ -1054,7 +1054,7 @@ async function questionTick() {
   }
 }
 
-// ── Lead runs (migration 155) ───────────────────────────────────────────────
+// ── Lead runs (migration 156) ───────────────────────────────────────────────
 // A look every 60 s, not awaited, with a busy flag (scripts/lib/client-runs/advance.mjs).
 // Under the lease row (worker_locks "client_runs"), so one worker at a time moves the
 // open client runs on; its statements run on a pool of their own, so a run's start,
@@ -1078,7 +1078,7 @@ const clientRunsState = { looks: 0, moved: 0, failed: 0, leased: null, last_look
 let clientRunsBusy = false;
 let clientRunsInFlight = Promise.resolve();
 let clientRunsUnreadyLogged = false;
-// What a database without migration 155 answers: no client_runs table (42P01) or enrich_rows.client_run_id (42703).
+// What a database without migration 156 answers: no client_runs table (42P01) or enrich_rows.client_run_id (42703).
 const CLIENT_RUNS_UNREADY = new Set(["42P01", "42703"]);
 
 async function clientRunsStep() {
@@ -1095,7 +1095,7 @@ async function clientRunsStep() {
     clientRunsState.last_error = null;
   } catch (e) {
     if (CLIENT_RUNS_UNREADY.has(e?.code)) {
-      if (!clientRunsUnreadyLogged) log("lead runs are idle: migration 155 is not applied");
+      if (!clientRunsUnreadyLogged) log("lead runs are idle: migration 156 is not applied");
       clientRunsUnreadyLogged = true;
       return;
     }

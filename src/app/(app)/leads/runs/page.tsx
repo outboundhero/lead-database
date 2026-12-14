@@ -120,7 +120,7 @@ function LeadRuns() {
         </div>
       )}
       {data && !data.ready && (
-        <p className="rounded-2xl bg-[var(--warning)]/12 p-4 text-[13px]">Lead runs are not set up in this database yet (migration 155).</p>
+        <p className="rounded-2xl bg-[var(--warning)]/12 p-4 text-[13px]">Lead runs are not set up in this database yet (migration 156).</p>
       )}
 
       {state && (state.blockers.length > 0 || state.liveBlocker) && (

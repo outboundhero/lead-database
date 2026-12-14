@@ -43,7 +43,7 @@
 //
 // A run a client run started (filters.client_run, P4) stamps the client run's
 // id on the People rows and the company rows it writes
-// (enrich_rows.client_run_id, migration 155); any other run writes them as
+// (enrich_rows.client_run_id, migration 156); any other run writes them as
 // before.
 //
 // Plain JavaScript: the worker and the tests use it through people-runs.mjs,

@@ -967,7 +967,7 @@ async function partQdb(geo) {
 
 const C_GEO_IDS = 9_990_100_000; // invented cities committed for part C, removed at the end
 const created = { pulls: [], runs: [] };
-// Pulls and a run a client run starts (migration 155): their rows, and the rows they take over, carry it.
+// Pulls and a run a client run starts (migration 156): their rows, and the rows they take over, carry it.
 const LINKS = {
   copy: { id: randomUUID(), step: "companies_aiark" },
   page: { id: randomUUID(), step: "companies_aiark" },
@@ -1257,7 +1257,7 @@ async function partC() {
   await pool.query(`UPDATE enrich_rows SET run_status = 'done', claim_token = NULL WHERE table_id = $1`, [lcTable]);
   const beforeRows = await rowsOfTable(lcTable);
   const beforeKeys = beforeRows.map((r) => r.row_key);
-  check("a pull no client run started writes its rows with none (155)", beforeRows.length > 0 && (await stampsOf(beforeRows.map((r) => r.id))).every((x) => x === null));
+  check("a pull no client run started writes its rows with none (156)", beforeRows.length > 0 && (await stampsOf(beforeRows.map((r) => r.id))).every((x) => x === null));
   const lcAiReq = buildCompanyRequests({ targeting: { include_locations: [QV, B], exclude_locations: [], exclude_terms: ["quuxsheetterm"] }, filters: null, geo, cleaning: false });
   const lcAi = await newPull(T_PULL, { requests: lcAiReq.requests, size: 30, clientRun: LINKS.copy });
   await drivePull(lcAi.id, demoFor(tx));
@@ -1272,7 +1272,7 @@ async function partC() {
     JSON.stringify({ taken: lcAiRow.progress.taken_over, requeued: requeued.length, left: stillHq.length }));
   check("a company is never written twice", new Set(afterRows.map((r) => r.row_key)).size === afterRows.length && afterRows.length === beforeKeys.length + Number(lcAiRow.pulled));
   const newRows = afterRows.filter((r) => !beforeKeys.includes(r.row_key));
-  check("a pull a client run started: the rows it takes over and the rows it writes carry the client run (155)",
+  check("a pull a client run started: the rows it takes over and the rows it writes carry the client run (156)",
     requeued.length > 0 && newRows.length > 0 && (await stampsOf([...requeued, ...newRows].map((r) => r.id))).every((x) => x === LINKS.copy.id));
   // The bought page: a LinkedIn row the copy can't take (not in the registry) that AI Ark returns.
   const lxReq = buildCompanyRequests({ targeting: { include_locations: [Z], exclude_locations: [], exclude_terms: [] }, filters: CLEANING_DEFAULTS, geo, cleaning: true });
@@ -1290,7 +1290,7 @@ async function partC() {
   const lxRows = await rowsOfTable(lxTable);
   check("an AI Ark page returning a company a LinkedIn pull wrote clears hq_only and queues the row again; the company is written once",
     !("hq_only" in xCells) && !("linkedin_run" in xCells) && xState.run_status === "queued" && lxRows.filter((r) => r.row_key === `aiark:${xRec.id}`).length === 1, JSON.stringify({ keys: Object.keys(xCells).length, st: xState.run_status }));
-  check("... and, the pull started by a client run, the row it took over carries the run (155)", (await stampsOf([xRow.id]))[0] === LINKS.page.id);
+  check("... and, the pull started by a client run, the row it took over carries the run (156)", (await stampsOf([xRow.id]))[0] === LINKS.page.id);
   // A LinkedIn pull returning companies already there leaves them as they are.
   const lcAgain = await newPull(T_PULL, { requests: built.requests, size: 60, source: "linkedin", targeting: built.targeting, filters: { linkedin: linkedinRunFilters(eff) } });
   await drivePull(lcAgain.id, demoFor(createDemoTransport({ companiesPerPlace: 12, faults: { ignoreLists: true } })));
@@ -1484,7 +1484,7 @@ async function partC() {
   check("each written person's company is in the client's Companies table, one row per company", written.every((c) => coKeys.has(`aiark:${c.company_id}`)) && coKeys.size === coRows.length);
   const brought = await Promise.all(coRows.filter((r) => r.row_key !== `aiark:${n4.id}`).map(async (r) => ({ r, v: await cellsOf(r.id) })));
   check("a company brought in: the LinkedIn people label, judged on any office (no hq_only)", brought.length > 0 && brought.every(({ v }) => v.source === LINKEDIN_LABELS.personCompanies && !("hq_only" in v) && !("linkedin_run" in v)));
-  check("a run a client run started (155): the People rows it writes and the companies it brings in carry the run",
+  check("a run a client run started (156): the People rows it writes and the companies it brings in carry the run",
     (await stampsOf([...written.map((c) => c.row_id), ...brought.map(({ r }) => r.id)])).every((x) => x === LINKS.people.id) &&
       (await stampsOf([n4Row.id]))[0] === null, JSON.stringify(await stampsOf([...written.map((c) => c.row_id), ...brought.map(({ r }) => r.id)])));
   const n3Row = brought.find(({ r }) => r.row_key === `aiark:${n3.id}`);
@@ -1513,7 +1513,7 @@ async function partC() {
   const bCells = await cellsOf(b1.id);
   check("bringing a company in writes it once, with the LinkedIn people label and no hq_only; again reuses the row",
     b1.inserted && !b2.inserted && b1.id === b2.id && bCells.source === LINKEDIN_LABELS.personCompanies && !("hq_only" in bCells) && bCells.client_tag === T_PEOPLE);
-  check("... a run no client run started brings it in with none (155)", (await stampsOf([b1.id]))[0] === null);
+  check("... a run no client run started brings it in with none (156)", (await stampsOf([b1.id]))[0] === null);
 
   section("C8. found_by linkedin, D13's place, P#27 behind linkedin_profile_reads");
   const atN3 = peopleCells.filter(({ c }) => c.company_id === n3.id);

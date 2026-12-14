@@ -18,7 +18,7 @@ import type {
 import { stepLabel, stepWords } from "./words";
 
 // What the lead run routes read (/api/client-runs: the list, one run). The
-// tables are server-only (migration 155), so every read goes through the web
+// tables are server-only (migration 156), so every read goes through the web
 // app's own pg pool, inside the caller's transaction. Nothing here writes:
 // Run now is createClientRun (scripts/lib/client-runs/advance.mjs), cancel is
 // cancelClientRun (scripts/lib/client-runs/cancel.mjs). The worker names steps
@@ -371,7 +371,7 @@ export async function personName(c: PoolClient, userId: string): Promise<string 
   return rows[0]?.name ?? null;
 }
 
-/** A missing table or column: migration 155 is not applied here yet. */
+/** A missing table or column: migration 156 is not applied here yet. */
 export function notReady(e: unknown): boolean {
   const code = (e as { code?: string } | null)?.code;
   return code === "42P01" || code === "42703";

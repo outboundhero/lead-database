@@ -1,13 +1,13 @@
--- 156: a client run's rows by status (P4, step 1). Apply after 155.
+-- 157: a client run's rows by status (P4, step 1). Apply after 156.
 --
 -- The number is a placeholder: migrations are numbered when they are pushed.
 --
--- WHY. A client run's page counts the rows its engines wrote (155's
+-- WHY. A client run's page counts the rows its engines wrote (156's
 -- enrich_rows.client_run_id) by status: how many companies and people are
 -- still queued, being worked, done or in error. This index holds only the
 -- rows a client run wrote (client_run_id set), by run and status, so that
 -- count reads a run's own rows and nothing else. Rows written outside a run
--- (every row before 155, and every manual pull's) are not in it, so it starts
+-- (every row before 156, and every manual pull's) are not in it, so it starts
 -- empty and grows only with client runs. The index on the rows' source
 -- (enrich_rows_source_status_idx, migration 130) already exists and is not
 -- repeated here.

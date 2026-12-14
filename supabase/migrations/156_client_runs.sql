@@ -1,4 +1,4 @@
--- 155: client runs, the record (P4, step 1: the data and the plumbing). Ships OFF.
+-- 156: client runs, the record (P4, step 1: the data and the plumbing). Ships OFF.
 --
 -- The number is a placeholder: migrations are numbered when they are pushed.
 --
@@ -45,7 +45,7 @@
 -- enrich_rows.client_run_id: the client run whose engine wrote the row (a
 -- company pull's companies, a people run's people). Nullable, no default and
 -- no foreign key, so adding it changes the catalog only (enrich_rows is not
--- rewritten). Rows written outside a client run keep NULL. Its index is 156,
+-- rewritten). Rows written outside a client run keep NULL. Its index is 157,
 -- built CONCURRENTLY on its own.
 --
 -- enrich_settings 'client_runs', read by scripts/lib/client-runs/settings.mjs
@@ -73,7 +73,7 @@
 --
 -- Back-out (writes; only while no code reads these):
 --   DROP TABLE IF EXISTS client_run_issues, client_run_steps, client_runs;
---   ALTER TABLE enrich_rows DROP COLUMN IF EXISTS client_run_id;  (drop 156's index first)
+--   ALTER TABLE enrich_rows DROP COLUMN IF EXISTS client_run_id;  (drop 157's index first)
 --   DELETE FROM enrich_settings WHERE key = 'client_runs';
 
 BEGIN;
@@ -86,7 +86,7 @@ DO $$
 BEGIN
   IF to_regclass('public.enrich_rows') IS NULL OR to_regclass('public.enrich_settings') IS NULL
      OR to_regprocedure('public.update_updated_at_column()') IS NULL THEN
-    RAISE EXCEPTION '155 needs 001 (update_updated_at_column), 122 (enrich_rows) and 124 (enrich_settings) applied first';
+    RAISE EXCEPTION '156 needs 001 (update_updated_at_column), 122 (enrich_rows) and 124 (enrich_settings) applied first';
   END IF;
 END $$;
 
@@ -226,10 +226,10 @@ ALTER TABLE client_run_issues ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON client_runs, client_run_steps, client_run_issues FROM anon, authenticated;
 REVOKE ALL ON SEQUENCE client_run_steps_id_seq, client_run_issues_id_seq FROM anon, authenticated;
 
-COMMENT ON TABLE client_runs IS 'Client runs: one row per run of a client''s steps (Run now, a batch day, onboarding), preview or live (155).';
-COMMENT ON TABLE client_run_steps IS 'Client runs: one line per step of a run, with the engine runs it started, its counts and credits (155).';
-COMMENT ON TABLE client_run_issues IS 'Client runs: the needs-attention list, one line per run, step and kind of problem (155).';
-COMMENT ON COLUMN enrich_rows.client_run_id IS 'The client run whose engine wrote this row; NULL outside a client run (155).';
+COMMENT ON TABLE client_runs IS 'Client runs: one row per run of a client''s steps (Run now, a batch day, onboarding), preview or live (156).';
+COMMENT ON TABLE client_run_steps IS 'Client runs: one line per step of a run, with the engine runs it started, its counts and credits (156).';
+COMMENT ON TABLE client_run_issues IS 'Client runs: the needs-attention list, one line per run, step and kind of problem (156).';
+COMMENT ON COLUMN enrich_rows.client_run_id IS 'The client run whose engine wrote this row; NULL outside a client run (156).';
 
 COMMIT;
 

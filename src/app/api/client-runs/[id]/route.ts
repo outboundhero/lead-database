@@ -26,7 +26,7 @@ export async function GET(_req: NextRequest, { params }: Ctx) {
     if (!run) return NextResponse.json({ error: "No such lead run" }, { status: 404 });
     return NextResponse.json({ run }, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {
-    if (notReady(err)) return NextResponse.json({ error: "Lead runs are not set up in this database yet (migration 155)." }, { status: 404 });
+    if (notReady(err)) return NextResponse.json({ error: "Lead runs are not set up in this database yet (migration 156)." }, { status: 404 });
     console.error("client-runs/[id] GET:", err);
     return NextResponse.json({ error: "Could not load the lead run" }, { status: 500 });
   }

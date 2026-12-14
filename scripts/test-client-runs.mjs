@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Checks for client runs (P4, migrations 155 and 156): step 1, the record and
+// Checks for client runs (P4, migrations 156 and 157): step 1, the record and
 // the plumbing; step 2, the run engine; step 3, the routes and the pages; and
 // step 4's checks of what was not yet covered. LOCAL DATABASE ONLY: it makes
 // made-up clients (tags starting CRTEST_) with their rules, the made-up
@@ -14,7 +14,7 @@
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-client-runs.mjs
 //
-// Migrations 155 and 156 must be in the local database. Stop the enrichment
+// Migrations 156 and 157 must be in the local database. Stop the enrichment
 // worker first: it would race this script for the pulls.
 //
 // Nothing here reaches a network. AI Ark answers through the demo transport;
@@ -29,7 +29,7 @@
 //      the money read from the new-lead batches (A4) through its own module,
 //      the split, the client list, the triggers, the link an engine run keeps,
 //      the LinkedIn refusal words exactly as the routes always answered them
-//   B. migrations 155 and 156: server-only tables (RLS on, nothing for anon or
+//   B. migrations 156 and 157: server-only tables (RLS on, nothing for anon or
 //      authenticated), one open run per client, one scheduled run per client
 //      per batch day and mode, one onboarding run per client and mode, steps
 //      and issues, the column and its index, the settings row seeded off and
@@ -440,7 +440,7 @@ async function partA6() {
     fresh.online === true && same(fresh.capabilities, caps) && stale.online === false && stopping.online === false && (await enrichWorkerNow(db([]))) === null);
 }
 
-// ── B. Migrations 155 and 156 ───────────────────────────────────────────────
+// ── B. Migrations 156 and 157 ───────────────────────────────────────────────
 
 async function partB() {
   section("B1. Server-only tables, the column and its index");
@@ -470,16 +470,16 @@ async function partB() {
   const idx = await one(
     `SELECT i.indisvalid, i.indisready, pg_get_indexdef(i.indexrelid) AS def FROM pg_index i WHERE i.indexrelid = to_regclass('public.enrich_rows_client_run_idx')`
   );
-  check("156: the index on (client_run_id, run_status), only the rows a client run wrote, valid",
+  check("157: the index on (client_run_id, run_status), only the rows a client run wrote, valid",
     idx?.indisvalid === true && idx.indisready === true && /\(client_run_id, run_status\) WHERE \(client_run_id IS NOT NULL\)/.test(idx.def), JSON.stringify(idx));
 
   section("B2. The settings row: seeded off, as settings.mjs's defaults");
   const stored = await one(`SELECT value FROM enrich_settings WHERE key = $1`, [CLIENT_RUNS_SETTING_KEY]);
-  const seed = /\('client_runs', '([\s\S]*?)'::jsonb\)/.exec(source("supabase/migrations/155_client_runs.sql"))?.[1];
-  check("155's seed is exactly CLIENT_RUNS_DEFAULTS", Boolean(seed) && same(JSON.parse(seed), JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS))));
+  const seed = /\('client_runs', '([\s\S]*?)'::jsonb\)/.exec(source("supabase/migrations/156_client_runs.sql"))?.[1];
+  check("156's seed is exactly CLIENT_RUNS_DEFAULTS", Boolean(seed) && same(JSON.parse(seed), JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS))));
   check("the stored row reads as the defaults", Boolean(stored) && same(clientRunsFrom(stored.value), JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS))), JSON.stringify(stored?.value));
-  const steps155 = /step\s+text NOT NULL CHECK \(step IN \(([^)]*)\)\)/.exec(source("supabase/migrations/155_client_runs.sql"))?.[1];
-  check("155's steps are settings.mjs's, in the same order", (steps155 ?? "").replace(/[\s']/g, "") === CLIENT_RUN_STEPS.join(","), steps155);
+  const steps156 = /step\s+text NOT NULL CHECK \(step IN \(([^)]*)\)\)/.exec(source("supabase/migrations/156_client_runs.sql"))?.[1];
+  check("156's steps are settings.mjs's, in the same order", (steps156 ?? "").replace(/[\s']/g, "") === CLIENT_RUN_STEPS.join(","), steps156);
   const read = await readClientRunSettings(pool);
   const a4 = await one(`SELECT value FROM enrich_settings WHERE key = 'new_lead_batches'`);
   check("readClientRunSettings: both rows in one read, the batches' as their own module reads them",
@@ -1902,7 +1902,7 @@ async function partN() {
     /if \(Date\.now\(\) - lastClientRuns > CLIENT_RUNS_LOOK_MS\) \{\s*lastClientRuns = Date\.now\(\);[\s\S]{0,120}if \(!clientRunsBusy\) clientRunsInFlight = clientRunsStep\(\);/.test(ws) &&
       /async function clientRunsStep\(\) \{\s*if \(clientRunsBusy\) return;\s*clientRunsBusy = true;/.test(ws) && /const clientRunsPool = new pg\.Pool\(/.test(ws));
   check("a stopping worker waits for the look in flight, then gives the lease back", /await clientRunsInFlight;\s*await releaseLease\(clientRunsPool, CLIENT_RUNS_OWNER\)/.test(ws));
-  check("a database without 155 leaves it idle, said once", /CLIENT_RUNS_UNREADY = new Set\(\["42P01", "42703"\]\)/.test(ws));
+  check("a database without 156 leaves it idle, said once", /CLIENT_RUNS_UNREADY = new Set\(\["42P01", "42703"\]\)/.test(ws));
 
   section("N3. The worker's look: a look that fails keeps the run's error and tries it again in 5 minutes; the next look moves it on");
   await addReceiver(NW, [IL("Galena")]);
@@ -1939,9 +1939,9 @@ async function partN() {
 const RN = tag("RN"); // Run now through the route, the list and one run
 const RC = tag("RC"); // cancel
 const RG = tag("RG"); // a look under way when the cancel lands
-/** The statuses 155 allows: the runs' first, then the steps' (each CHECK (status IN (...)), in the file's order). */
-const statuses155 = () =>
-  [...source("supabase/migrations/155_client_runs.sql").matchAll(/CHECK \(status IN \(([^)]+)\)\)/g)].map((m) => [...m[1].matchAll(/'([a-z_]+)'/g)].map((x) => x[1]).sort());
+/** The statuses 156 allows: the runs' first, then the steps' (each CHECK (status IN (...)), in the file's order). */
+const statuses156 = () =>
+  [...source("supabase/migrations/156_client_runs.sql").matchAll(/CHECK \(status IN \(([^)]+)\)\)/g)].map((m) => [...m[1].matchAll(/'([a-z_]+)'/g)].map((x) => x[1]).sort());
 
 async function partR() {
   const T = LOADER.T;
@@ -2221,8 +2221,8 @@ async function partR() {
       words.stepWords("Running: {people_aiark}, {companies_linkedin}; waiting: {push}.") ===
         `Running: AI Ark people search, ${LINKEDIN_SHOWN} company search; waiting: Into the client's campaigns.` &&
       words.stepWords("{not_a_step} {constructor} {} {Push}") === "{not_a_step} {constructor} {} {Push}" && words.stepWords(null) === null);
-  const [runStatuses, stepStatuses] = statuses155();
-  check("every status 155 allows for a run and for a step has its words and its badge",
+  const [runStatuses, stepStatuses] = statuses156();
+  check("every status 156 allows for a run and for a step has its words and its badge",
     runStatuses?.length === 9 && stepStatuses?.length === 9 && same(Object.keys(words.RUN_STATUS_LABEL).sort(), runStatuses) && same(Object.keys(words.STEP_STATUS_LABEL).sort(), stepStatuses) &&
       runStatuses.every((k) => words.RUN_STATUS_TONE[k] && words.RUN_STATUS_HINT[k]) && stepStatuses.every((k) => words.STEP_STATUS_TONE[k]), JSON.stringify([runStatuses, stepStatuses]));
 
@@ -2349,7 +2349,7 @@ const ready = await one(
           AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'enrich_rows' AND column_name = 'client_run_id') AS ok`
 );
 if (!ready.ok) {
-  console.error("Refusing to run: migrations 155 and 156 are not in this database.");
+  console.error("Refusing to run: migrations 156 and 157 are not in this database.");
   await pool.end();
   process.exit(1);
 }

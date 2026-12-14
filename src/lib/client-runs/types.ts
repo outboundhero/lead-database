@@ -2,7 +2,7 @@
 // (/leads/runs, the Run now button on the Clients page and the Companies
 // tab). No imports: client components read it.
 //
-// A lead run is a client run (migration 155): one click (Run now), a batch day
+// A lead run is a client run (migration 156): one click (Run now), a batch day
 // or a client's first day able to receive leads, for one client. Its steps
 // start the engines that already do the work and count what came out
 // (scripts/lib/client-runs/advance.mjs and tally.mjs).
@@ -197,7 +197,7 @@ export interface LeadRunsState {
 
 /** GET /api/client-runs. */
 export interface RunsAnswer {
-  /** Migration 155 is applied here. */
+  /** Migration 156 is applied here. */
   ready: boolean;
   state: LeadRunsState | null;
   /** The runs going now, one per client at most, newest first. */

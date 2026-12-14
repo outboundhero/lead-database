@@ -57,7 +57,7 @@
 // take the same queue, claim, brakes and pause, with their own Look, pick and
 // Buy (linkedin-people.mjs, handed this file's helpers as KIT below).
 //
-// Client runs (P4, migration 155): a run a client run starts keeps it in
+// Client runs (P4, migration 156): a run a client run starts keeps it in
 // filters.client_run (createPeopleRun's clientRun), and every People row it
 // writes (and, for a LinkedIn run, every company row it brings in) carries the
 // run's id in enrich_rows.client_run_id. A run with no client run writes its

@@ -503,12 +503,12 @@ src/components/clay/question-variable-tab.tsx - The Client setup sheet's Questio
 src/components/exports/question-variable-row.tsx - The export popup's Question variable row (readiness, the write job, the Bison and copy checks)
 scripts/lib/push-question-var.mjs          - The push-worker's side of a batch's question variable: values, the install check, create and PATCH
 
-── Client runs (155 and 156, 2026-12-12; step 1: the record and the plumbing) ──
+── Client runs (156 and 157, 2026-12-12; step 1: the record and the plumbing) ──
 scripts/lib/client-runs/settings.mjs       - enrich_settings.client_runs read and its save checked; A4's money read through new-leads/settings.mjs
 scripts/lib/client-runs/link.mjs           - filters.client_run on an engine run, and the client run id its row writes stamp
 scripts/lib/aiark/start-company-pull.mjs   - The one company pull start (POST /api/companies/runs and, next, the worker's client runs)
 scripts/lib/aiark/linkedin-refusals.mjs    - The LinkedIn switch and "changed" refusal words, shared by the routes and the start
-scripts/test-client-runs.mjs               - Local checks for client runs (settings, 155/156, the engine, the routes and pages; see "Client runs (P4)")
+scripts/test-client-runs.mjs               - Local checks for client runs (settings, 156/157, the engine, the routes and pages; see "Client runs (P4)")
 scripts/lib/client-runs/advance.mjs        - Step 2: making a run (createClientRun) and the worker's look that moves runs on
 scripts/lib/client-runs/tally.mjs          - Step 2: what each step found, counted from the records that hold it
 scripts/lib/client-runs/cancel.mjs         - Step 3: cancelling a run (its engines stopped with their own tabs' statements)
@@ -877,7 +877,7 @@ job is step 5.**
 The map of the whole feature: read this first. The three step sections below
 say how each part was built, in detail.
 
-- **What a run is.** One record per run for one client (`client_runs`, 155),
+- **What a run is.** One record per run for one client (`client_runs`, 156),
   one line per step in the client's order (`client_run_steps`) and a
   needs-attention list (`client_run_issues`). A run does no paid work itself:
   each step starts the engine that already does that work (the AI Ark tab's
@@ -889,7 +889,7 @@ say how each part was built, in detail.
   **Run now** makes runs (`preview` or `live`); the 1st/15th and onboarding
   triggers are settings that nothing starts yet (P8). The enrich-worker's Lead
   runs step moves every open run on once a minute, under a lease row.
-- **The settings** (`enrich_settings.client_runs`, seeded OFF by 155, read and
+- **The settings** (`enrich_settings.client_runs`, seeded OFF by 156, read and
   checked by `scripts/lib/client-runs/settings.mjs`): `enabled`; `triggers`
   (`run_now`, `scheduled`, `onboarding`); `steps` (`people_aiark`,
   `people_linkedin`, `companies_aiark`, `companies_linkedin`,
@@ -977,10 +977,10 @@ say how each part was built, in detail.
   skipped because we already had it, what the client's rules left out, what
   went into campaigns, what is waiting and what failed.
 - **Deploy order** (each with a go, after big deliveries have drained):
-  1. 155 in the SQL editor. Adding its `enrich_rows` column waits at most 5 s
+  1. 156 in the SQL editor. Adding its `enrich_rows` column waits at most 5 s
      for the table's lock (`lock_timeout`): if it times out, run it again when
      the worker is quiet (it is idempotent).
-  2. 156 on its own: only its `CREATE INDEX CONCURRENTLY` in the editor, then
+  2. 157 on its own: only its `CREATE INDEX CONCURRENTLY` in the editor, then
      check `indisvalid` (its header says how).
   3. The push to main (the web app: the routes and the pages).
   4. The enrich-worker uploaded from a clean clone of that commit (`railway up
@@ -997,9 +997,12 @@ say how each part was built, in detail.
      on "Clay lists in AI Ark searches", `aiark_clay_lists`, shipped off) to be
      on for it; the code checks neither.
 
-  155 and 156 are placeholder numbers: renumber the two files, their headers,
-  the "155/156" wording in this file and `scripts/test-client-runs.mjs` (which
-  reads `supabase/migrations/155_client_runs.sql` by path) together.
+  156 and 157 are placeholder numbers (155 went to bounce recovery first):
+  renumber the two files, their headers and every "156/157" that means them
+  together: this file, `scripts/test-client-runs.mjs` (which reads
+  `supabase/migrations/156_client_runs.sql` by path), and the comments,
+  messages and check names across the code and the tests (the worker's idle
+  line and the "not set up" answers of the routes and the Lead runs page too).
 - **Not yet:** the settings sheet's section; the needs-attention page across
   clients with Retry, Mark fixed and Ignore, the second chances, and a step
   that needs a person checked again once it is fixed (P7); the 1st/15th and
@@ -1020,7 +1023,7 @@ say how each part was built, in detail.
   refused push, a worker look that fails, and a cancel with decision makers
   going.
 
-### Client runs, step 1: the record and the plumbing (migrations 155 and 156, 2026-12-12)
+### Client runs, step 1: the record and the plumbing (migrations 156 and 157, 2026-12-12)
 
 A client run will be one click (Run now), a batch day (the 1st and 15th) or a
 client's first day able to receive leads, for one client: it starts the engines
@@ -1028,9 +1031,9 @@ that already do the work (the AI Ark tab's pull, the company pulls, the people
 runs) in the client's order, watches them and adds up what came out. It does
 no paid work itself. **This step adds the record, the settings and the
 plumbing only** (the worker's step is step 2, the routes and the pages step 3,
-below). 155 and 156 are placeholder numbers, renumbered when pushed.
+below). 156 and 157 are placeholder numbers, renumbered when pushed.
 
-- **155** (server-only like everything since 148: RLS on, no policy, nothing
+- **156** (server-only like everything since 148: RLS on, no policy, nothing
   granted to `anon` or `authenticated`, the identity sequences revoked too):
   `client_runs` (trigger `run_now`/`scheduled`/`onboarding`, mode
   `preview`/`live`, status open `queued`/`running`/`waiting`/`finishing` or
@@ -1044,11 +1047,11 @@ below). 155 and 156 are placeholder numbers, renumbered when pushed.
   app path, never a full URL, at most 5 example ids). Unique indexes: one open
   run per client; one scheduled run per client per batch day and mode; one
   onboarding run per client and mode. A closed run needs `finished_at`.
-- **`enrich_rows.client_run_id`** (155): the client run whose engine wrote the
-  row. Nullable, no default, no foreign key (a catalog change only). **156** is
+- **`enrich_rows.client_run_id`** (156): the client run whose engine wrote the
+  row. Nullable, no default, no foreign key (a catalog change only). **157** is
   its index, `(client_run_id, run_status) WHERE client_run_id IS NOT NULL`,
   built `CONCURRENTLY` on its own in the SQL editor, as 142 was.
-- **The settings** (`enrich_settings.client_runs`, seeded OFF by 155, read by
+- **The settings** (`enrich_settings.client_runs`, seeded OFF by 156, read by
   `scripts/lib/client-runs/settings.mjs` on its own, never through
   `scripts/lib/enrich/settings.mjs`): `enabled`; each trigger and each step on
   or off (all off); `budget_split` 40/30/30 per cent for people, companies and
@@ -1078,12 +1081,12 @@ below). 155 and 156 are placeholder numbers, renumbered when pushed.
 - **The company pull's start is shared** (`scripts/lib/aiark/start-company-pull.mjs`,
   `startCompanyPull()`): see "Company pipeline" below.
 - Tests: `scripts/test-client-runs.mjs` (local, 60 checks: the settings and
-  their save, the money, the link, the refusal words, 155's tables, grants,
-  unique indexes and seed, 156's index, the shared start's refusals with their
+  their save, the money, the link, the refusal words, 156's tables, grants,
+  unique indexes and seed, 157's index, the shared start's refusals with their
   codes, a stamped pull to done and in parts, an unstamped one, the wiring);
   stamped runs in `test-people.mjs` (B2, B3, B7, B13) and `test-linkedin.mjs`
   (C3, C7).
-- Deploy: 155 in the SQL editor (with a go), then 156 alone, then the push,
+- Deploy: 156 in the SQL editor (with a go), then 157 alone, then the push,
   then the worker upload from a clean clone of that commit. Until the next
   steps nothing passes a link, so the code is safe before the SQL too.
 
@@ -1091,7 +1094,7 @@ below). 155 and 156 are placeholder numbers, renumbered when pushed.
 
 The worker side of a client run and the two things only the web app can do
 for it (Run now, the run's page and the Lead runs page are step 3, below).
-Lead runs ship OFF (155), so nothing runs until an admin switches them on and
+Lead runs ship OFF (156), so nothing runs until an admin switches them on and
 someone clicks Run now.
 
 - **Making a run** (`createClientRun`, `scripts/lib/client-runs/advance.mjs`,
@@ -1115,7 +1118,7 @@ someone clicks Run now.
   only when a run is due: an idle look writes nothing), so one worker at a time
   moves the open runs on (`advanceClientRuns`: at most 20 a look, oldest due
   first). The heartbeat lists `client_runs` with the step's
-  counters; without migration 155 it idles and says so once; a stopping worker
+  counters; without migration 156 it idles and says so once; a stopping worker
   waits for the look in flight, then gives the lease back.
 - **The lanes** (one run of each engine per client at a time, so lanes that
   don't share an engine go side by side): lane 1 the AI Ark people search (the
@@ -1243,7 +1246,7 @@ can switch them on in the settings." (that switch is not on the sheet yet).
   going only (the Clients page's column). `state` says ahead of a click why
   Run now can't start, in plain words: lead runs or Run now off, no step on,
   the worker missing, offline or without `client_runs`; `liveBlocker` is A4's
-  price per credit not set (a preview still works). Without 155:
+  price per credit not set (a preview still works). Without 156:
   `{ ready: false }`.
 - **`POST /api/client-runs {tag, mode}`** (Run now, `preview` or `live`):
   `createClientRun` in one transaction, the worker read through `workerState`
@@ -1329,7 +1332,7 @@ can switch them on in the settings." (that switch is not on the sheet yet).
   lines; the list, its paging and the state's words; one run; a cancel end to
   end (engines, sources, steps, run, audit, 409s, never reopened, even by a look
   under way, and a preview cancelled before it was planned); the words for
-  every count, outcome, plan and status 155 allows; the nav, the buttons, each
+  every count, outcome, plan and status 156 allows; the nav, the buttons, each
   handler's role check, the middleware; the page's parts server-rendered with
   the runs' own answers.
 - Deploy: no migration. Push (the web), then the worker upload from a clean

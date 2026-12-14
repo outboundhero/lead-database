@@ -5,7 +5,7 @@
 //
 // The engines read it back where they write rows (company-runs.mjs,
 // people-runs.mjs, linkedin-people.mjs) and stamp enrich_rows.client_run_id
-// (migration 155), so a run's companies and people are counted exactly. An
+// (migration 156), so a run's companies and people are counted exactly. An
 // engine run with no link writes its rows exactly as before.
 //
 // Plain JavaScript with no database access: the engines, the routes and the
