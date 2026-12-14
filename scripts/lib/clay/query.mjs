@@ -3,8 +3,8 @@
 // Pure: the caller reads the parts (linkedinSettingsFor, the geo names, the
 // held identifiers) and stores what comes out on the pull.
 //
-// Where the lists come from (the default decided 2026-12-14, CLAUDE.md "Clay
-// search"): the client's own Clay lists for the kind
+// Where the lists come from (the default decided 2026-12-14, CLAUDE.md
+// "LinkedIn pulls on Clay's search"): the client's own Clay lists for the kind
 // (client_linkedin_settings.clay_filters, read with clayFiltersOf), else the
 // standard lists (cleaning-filters.mjs). Never the AI Ark tab's saved filters:
 // those are AI Ark's. The places and the excluded keywords come from the one

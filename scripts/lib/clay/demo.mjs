@@ -38,6 +38,18 @@ export const DEMO_WORKSPACE = Object.freeze({ id: "demo", name: "Demo workspace 
 /** The made-up key owner GET /me and GET /credits/balance answer with: their email must never be kept. */
 export const DEMO_OWNER = Object.freeze({ id: "demo-user-1", name: "Demo Person", email: "demo.person@clay-demo.example" });
 
+/**
+ * The stand-in's allowance resets as a legacy paid plan's does: on the next
+ * 1 January (UTC) after `now`. So it is always ahead of the clock the engine
+ * reads, whatever today's date (an allowance whose reset has passed reads as
+ * not known, quota.mjs readClayQuota).
+ *
+ * @param {number} [now]
+ */
+export function nextYearStart(now = Date.now()) {
+  return new Date(Date.UTC(new Date(now).getUTCFullYear() + 1, 0, 1)).toISOString();
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const hash32 = (s) => createHash("sha256").update(String(s), "utf8").digest().readUInt32BE(0);
 
@@ -130,7 +142,7 @@ export function createClayDemoTransport({
   plan = "paid",
   periodLimit = 1_000_000,
   periodUsed = 0,
-  resetsAt = "2027-01-01T00:00:00.000Z",
+  resetsAt = nextYearStart(),
   matches = 250,
   searchLimit = null,
 } = {}) {

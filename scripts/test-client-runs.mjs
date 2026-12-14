@@ -1778,7 +1778,9 @@ async function partX() {
     await pool.query(`UPDATE client_runs SET status = 'cancelled', finished_at = now() WHERE id = $1`, [xp.id]);
 
     section("X4. No room above Clay's reserve: the Clay steps wait (clay_quota) in the reserve's words; with a little room, the step's size is cut to it");
-    await recordPeriodQuota(pool, { workspaceId: DEMO_WORKSPACE.id, demo: true, quota: periodQuotaOf({ limit: 1000, used: 850, remaining: 150, resets_at: "2027-01-01T00:00:00Z" }) });
+    // A reset far ahead: the step reads the allowance with the real clock, and one whose reset has passed reads as not known.
+    const farReset = "2099-01-01T00:00:00Z";
+    await recordPeriodQuota(pool, { workspaceId: DEMO_WORKSPACE.id, demo: true, quota: periodQuotaOf({ limit: 1000, used: 850, remaining: 150, resets_at: farReset }) });
     const { run: xq } = await runNow(XP);
     await advanceClientRun(pool, xq.id, await ctxFor(tx));
     let s4 = await stepsOf(xq.id);
@@ -1786,7 +1788,7 @@ async function partX() {
     check("150 of 1,000 left and 15% kept back: the people pull waits (clay_quota), saying no pull can start until there is room; a line for you; nothing started",
       s4.people_linkedin.status === "waiting" && s4.people_linkedin.reason_code === "clay_quota" && /^No Clay pull can start: 150 search results are left this period/.test(s4.people_linkedin.reason) &&
         i4.some((i) => i.code === "clay_quota" && i.owner === "you" && i.state === "open") && (await clayPullsOf(XP)) === 1, s4.people_linkedin.reason);
-    await recordPeriodQuota(pool, { workspaceId: DEMO_WORKSPACE.id, demo: true, quota: periodQuotaOf({ limit: 1000, used: 830, remaining: 170, resets_at: "2027-01-01T00:00:00Z" }) });
+    await recordPeriodQuota(pool, { workspaceId: DEMO_WORKSPACE.id, demo: true, quota: periodQuotaOf({ limit: 1000, used: 830, remaining: 170, resets_at: farReset }) });
     await dueNow(xq.id);
     await advanceClientRun(pool, xq.id, await ctxFor(tx));
     s4 = await stepsOf(xq.id);

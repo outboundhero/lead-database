@@ -170,6 +170,15 @@ for (const name of ["resolveMx", "resolve", "resolve4", "resolve6", "resolveAny"
   };
 }
 
+/**
+ * The reset of the made-up allowances the engine reads with the real clock (the
+ * stand-ins below, and what parts E and P record in clay_quota): far ahead, so no
+ * check depends on today's date. Checks on their own clock (NOW, or the rig's
+ * clock below, both 2026-12-14) keep 2027-01-01, the legacy plan's next reset.
+ */
+const RESET = "2099-01-01T00:00:00.000Z";
+const RESET_DAY = "1 January 2099";
+
 /** A clock the stand-in waits move on: waits cost no time, and each is recorded. */
 function clock(start = Date.parse("2026-12-14T12:00:00Z")) {
   const c = { t: start, waits: [], onWait: null };
@@ -182,9 +191,9 @@ function clock(start = Date.parse("2026-12-14T12:00:00Z")) {
   return c;
 }
 /** A client on a fresh stand-in, with its clock. */
-function rig({ plan = "paid", matches = 250, periodLimit = 1_000_000, periodUsed = 0, rps = 5, random = () => 0, resetsAt } = {}) {
+function rig({ plan = "paid", matches = 250, periodLimit = 1_000_000, periodUsed = 0, rps = 5, random = () => 0, resetsAt = RESET } = {}) {
   const clk = clock();
-  const tx = createClayDemoTransport({ key: KEY, plan, matches, periodLimit, periodUsed, ...(resetsAt ? { resetsAt } : {}) });
+  const tx = createClayDemoTransport({ key: KEY, plan, matches, periodLimit, periodUsed, resetsAt });
   const times = [];
   const timed = async (req) => {
     times.push(clk.t);
@@ -498,7 +507,7 @@ async function partB() {
     check("forward only: every record once, in order", new Set(ids).size === 230);
     check("each page's allowance as Clay said it, counting every result returned",
       pages[0].periodQuota?.used === 100 && pages[2].periodQuota?.used === 230 && pages[2].periodQuota?.remaining === 1_000_000 - 230 && state.period.used === 230 &&
-        pages[0].periodQuota?.resetsAt === "2027-01-01T00:00:00.000Z");
+        pages[0].periodQuota?.resetsAt === RESET);
     check("a companies record as the spec gives it", ["clay_company_id", "name", "size", "type", "domain", "country", "industry", "location", "description", "linkedin_url"].every((k) => k in pages[0].data[0]) &&
       pages[0].data[0].domain.endsWith(".example"));
     check("the call sent: limit and clamp_to_search_limit", same(state.calls.at(-1).body, { limit: 100, clamp_to_search_limit: true }));
@@ -1433,9 +1442,9 @@ function fakeCompany(i, over = {}) {
  * Faults (tx.state.faults) still apply first. `hooks.onRun` runs before a
  * run call is answered.
  */
-function scriptedRig({ pages = [], periodLimit = 1_000_000, periodUsed = 0 } = {}) {
+function scriptedRig({ pages = [], periodLimit = 1_000_000, periodUsed = 0, resetsAt = RESET } = {}) {
   const clk = clock();
-  const tx = createClayDemoTransport({ key: KEY, periodLimit, periodUsed, matches: 100_000 });
+  const tx = createClayDemoTransport({ key: KEY, periodLimit, periodUsed, matches: 100_000, resetsAt });
   const script = { pages: [...pages], asked: [], hooks: { onRun: null }, meWorkspace: "cltest-ws-me" };
   const transport = async (req) => {
     const path = new URL(req.url).pathname.replace(/^\/public\/v0/, "");
@@ -1558,10 +1567,10 @@ async function partE() {
   r = await eStart(E_TAGS.main);
   check("Clay paused after a 402: refused with Clay's words (clay_paused)", r.code === "clay_paused" && /Not enough data credits/.test(r.error), JSON.stringify(r));
   await clearClayPause(pool, { workspaceId: E_WS });
-  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 860, remaining: 140, resets_at: "2027-01-01T00:00:00Z" }) });
+  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 860, remaining: 140, resets_at: RESET }) });
   r = await eStart(E_TAGS.main, { size: 30 });
   check("a size past the reserve (15% of the period's results): refused with the largest allowed", r.code === "clay_quota" && r.largest === 0 && /No Clay pull can start/.test(r.error), JSON.stringify(r));
-  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 800, remaining: 200, resets_at: "2027-01-01T00:00:00Z" }) });
+  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 800, remaining: 200, resets_at: RESET }) });
   r = await eStart(E_TAGS.main, { size: 60 });
   check("... and with some room: the largest pull now (50)", r.code === "clay_quota" && r.largest === 50 && /The largest pull now is 50/.test(r.error), JSON.stringify(r));
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
@@ -1678,17 +1687,17 @@ async function partE() {
 
   const f2 = (await eStart(t, { size: 200 })).run;
   const p402 = scriptedRig({ pages: Array.from({ length: 4 }, (_, p) => Array.from({ length: 25 }, (_, i) => fakeCompany(2000 + p * 25 + i))) });
-  p402.state.faults.push({ on: "run", status: 402, message: "Your workspace has used its period result limit of 1,000,000 results. The limit resets at 2027-01-01T00:00:00Z." });
+  p402.state.faults.push({ on: "run", status: 402, message: `Your workspace has used its period result limit of 1,000,000 results. The limit resets at ${RESET}.` });
   await eSlice(f2.id, p402.clientFor);
   let pr = await eRun(f2.id);
   const pq = await readClayQuota(pool, { workspaceId: E_WS });
   check("a 402 naming the period's limit: Clay is paused until the reset, Clay's words kept, the free balance read with it (no email)",
-    pq?.pause?.paused === true && pq.paused_kind === "period" && pq.pause.until === "2027-01-01T00:00:00.000Z" && /period result limit/.test(pq.paused_message) &&
+    pq?.pause?.paused === true && pq.paused_kind === "period" && pq.pause.until === RESET && /period result limit/.test(pq.paused_message) &&
       pq.paused_credits?.balance === 4321 && !JSON.stringify(pq.paused_credits).includes("@"), JSON.stringify(pq?.pause));
   check("... the pull waits (not ended), saying why, and asks again later", pr.status === "running" && pr.claim_token === null && /402/.test(pr.progress.waiting?.why ?? "") &&
     Date.parse(pr.next_try_at) > Date.now() + 60_000 && pr.fetched === 0 && !pr.progress.inflight, JSON.stringify({ st: pr.status, w: pr.progress.waiting, n: pr.next_try_at }));
   r = await eStart(E_TAGS.other);
-  check("... and every new Clay pull of the workspace is refused while it lasts (clay_paused)", r.code === "clay_paused" && /until it resets on 1 January 2027/.test(r.error), JSON.stringify(r));
+  check("... and every new Clay pull of the workspace is refused while it lasts (clay_paused)", r.code === "clay_paused" && String(r.error).includes(`until it resets on ${RESET_DAY}`), JSON.stringify(r));
   const askedBefore = p402.script.asked.length;
   await eSlice(f2.id, p402.clientFor);
   pr = await eRun(f2.id);
@@ -1774,14 +1783,14 @@ async function partE() {
   section("E8. The reserve: a page asks only the room above 15% of the period's results, then the pull stops");
   const f8 = (await eStart(E_TAGS.dupe, { size: 100 })).run;
   const res = scriptedRig({ periodLimit: 1000, periodUsed: 840, pages: [Array.from({ length: 25 }, (_, i) => fakeCompany(5000 + i)), Array.from({ length: 25 }, (_, i) => fakeCompany(5025 + i))] });
-  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 840, remaining: 160, resets_at: "2027-01-01T00:00:00Z" }) });
+  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 840, remaining: 160, resets_at: RESET }) });
   await eSlice(f8.id, res.clientFor);
   let rr = await eRun(f8.id);
   check("160 left of 1,000, 150 kept back: the page asks 10", res.script.asked[0] === 10 && rr.fetched === 10 && rr.status === "running", JSON.stringify({ asked: res.script.asked, f: rr.fetched }));
   await eSlice(f8.id, res.clientFor);
   rr = await eRun(f8.id);
   check("... then none is left above the reserve: stopped, in plain words, nothing more asked",
-    rr.status === "stopped" && rr.stop_reason === "Stopped: pulling more would leave under 15% of Clay's search results for this period (it resets on 1 January 2027)." && res.script.asked.length === 1,
+    rr.status === "stopped" && rr.stop_reason === `Stopped: pulling more would leave under 15% of Clay's search results for this period (it resets on ${RESET_DAY}).` && res.script.asked.length === 1,
     JSON.stringify({ st: rr.status, sr: rr.stop_reason, asked: res.script.asked }));
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
 
