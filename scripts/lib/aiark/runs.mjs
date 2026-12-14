@@ -1721,6 +1721,9 @@ export async function advanceOneRun({ pool, env = process.env, log = () => {}, c
         const { rows: [nl] } = await pool.query(`SELECT value FROM enrich_settings WHERE key = $1`, [NEW_LEAD_SETTING_KEY]);
         const floor = newLeadBatchesFrom(nl?.value ?? null).min_balance;
         const balance = floor > 0 ? await ctx.client.credits().catch(() => null) : null;
+        // A failed read buys one more slice at most (the next slice reads again, and AI Ark's own out-of-credits
+        // answer still stops the pull), but say so, so reads that keep failing are seen.
+        if (floor > 0 && balance == null) log(`run ${run.id}: AI Ark balance not read, the lead runs' floor of ${fmt(floor)} not checked this slice`);
         if (balance != null && Number(balance) < floor) {
           await finish(ctx, { status: "stopped", stopReason: `AI Ark's balance (${fmt(balance)} credits) is under the lead runs' minimum of ${fmt(floor)}, so nothing more was bought.` });
           return run.id;
