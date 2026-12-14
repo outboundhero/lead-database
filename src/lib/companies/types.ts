@@ -179,6 +179,8 @@ export interface PipelineSettings {
    * people and company searches use their own Clay lists while nothing is saved on the AI Ark tab. Ships off.
    */
   aiark_clay_lists: { enabled: boolean; tags: string[] };
+  /** The Clay searches (migration 158), as settingsFrom reads them. Ships off, no client. */
+  clay_search: ClaySearchSettings;
   /** Promotion into leads (migration 126), as settingsFrom reads it. Ships off. Needs no fit score. */
   promotion: PromotionSettings;
   /** Overlap sharing (migration 134), as settingsFrom reads it. Ships off. */
@@ -193,6 +195,30 @@ export interface PipelineSettings {
   question_variables: QuestionVariablesSettings;
   /** New-lead batches (migration 153), as scripts/lib/new-leads/settings.mjs newLeadBatchesFrom reads them. Ships off. */
   new_lead_batches: NewLeadBatchesSettings;
+}
+
+/**
+ * The Clay searches (enrich_settings.clay_search, migration 158): "Find
+ * Companies from LinkedIn (Clay)" and "Find People from LinkedIn (Clay)". One
+ * switch with its client list (companies also need company pulls on for the
+ * client; people need people runs and company pulls), and how they ask Clay:
+ * results a page (Clay allows 500 a call on paid plans, 50 on Free and Trial),
+ * the most people kept at one company, the share of the workspace's period
+ * results a pull never goes under (15%: the one limit, no other cap), the lead
+ * runs' Clay step sizes, the longest query and the most held records left out
+ * inside one, and whether each person's company is fetched from Clay (1 result
+ * each) or built from their job (free). Ships off.
+ */
+export interface ClaySearchSettings {
+  enabled: boolean;
+  tags: string[];
+  page_size: number;
+  people_per_company: number;
+  reserve_pct: number;
+  run_sizes: { people: number; companies: number };
+  query_chars: number;
+  exclude_max: number;
+  people_company_lookup: boolean;
 }
 
 /**
@@ -390,6 +416,8 @@ export interface SettingsInput {
   linkedin_sources?: PipelineSettings["linkedin_sources"];
   /** Optional: left out, what is stored is kept; written only when it changes. */
   aiark_clay_lists?: PipelineSettings["aiark_clay_lists"];
+  /** Optional: left out (or a field of it left out), what is stored is kept; written only when it changes. */
+  clay_search?: ClaySearchSettings;
   /** Optional: left out, what is stored is kept; the rest of the promotion row is always kept as stored. */
   promotion?: PromotionInput;
   /** Optional: left out, what is stored is kept. */
@@ -471,6 +499,18 @@ export interface CompanyWorker {
   keys: Record<string, boolean>;
   /** The last Reoon balance the worker read for the pipeline's checks. */
   reoon: { daily: number | null; instant: number | null; readAt: string | null } | null;
+  /**
+   * Clay as the worker's heartbeat says it (info.clay, migration 158's searches): whether CLAY_API_KEY is set on
+   * it (never the key), the workspace the key belongs to (read once, free), its data credits (read every 15
+   * minutes, free) and why the last free read failed. Null from a worker older than the Clay work.
+   */
+  clay: {
+    key: boolean;
+    workspace: { id: string; name: string | null } | null;
+    credits: number | null;
+    creditsReadAt: string | null;
+    error: string | null;
+  } | null;
 }
 
 export interface CompanyCounts {

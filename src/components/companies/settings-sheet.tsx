@@ -13,6 +13,7 @@ import {
   EFFORTS,
   MODEL_STEPS,
   VENDOR_CAPS,
+  type ClaySearchSettings,
   type DatabaseBackfillSettings,
   type Effort,
   type ModelStep,
@@ -66,6 +67,12 @@ import { newLeadBudget, nextBatchDay } from "../../../scripts/lib/new-leads/sett
 // and its clients. A listed client's AI Ark searches use its own Clay lists
 // while nothing is saved on the AI Ark tab (the one list order); a client is
 // added after its counts are checked.
+// And the Clay searches (migration 158, shipped off): the switch for Find
+// Companies and Find People from LinkedIn (Clay), its clients, results a page,
+// people a company, the share of Clay's period results kept back, the lead
+// runs' Clay sizes, the longest query, the held records left out in a query,
+// and whether each person's company is fetched from Clay. The Clay key is
+// never here: it is set on the enrich-worker only.
 
 const NOT_SENT = "__not_sent"; // a Select item can't have an empty value
 
@@ -95,6 +102,7 @@ function toInput(v: PipelineSettings): SettingsInput {
     models,
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
     ...(v.aiark_clay_lists ? { aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] } } : {}),
+    ...(v.clay_search ? { clay_search: { ...v.clay_search, tags: [...v.clay_search.tags], run_sizes: { ...v.clay_search.run_sizes } } } : {}),
     promotion: { promote_to_leads: v.promotion.promote_to_leads, tags: [...v.promotion.tags], auto_push: v.promotion.auto_push },
     overlap_sharing: {
       ...v.overlap_sharing,
@@ -362,6 +370,10 @@ export function SettingsSheet({
   type ClayListsInput = NonNullable<SettingsInput["aiark_clay_lists"]>;
   const setClayLists = <K extends keyof ClayListsInput>(k: K, v: ClayListsInput[K]) =>
     setForm((f) => (f?.aiark_clay_lists ? { ...f, aiark_clay_lists: { ...f.aiark_clay_lists, [k]: v } } : f));
+  const setClaySearch = <K extends keyof ClaySearchSettings>(k: K, v: ClaySearchSettings[K]) =>
+    setForm((f) => (f?.clay_search ? { ...f, clay_search: { ...f.clay_search, [k]: v } } : f));
+  const setClaySize = (k: keyof ClaySearchSettings["run_sizes"], n: number) =>
+    setForm((f) => (f?.clay_search ? { ...f, clay_search: { ...f.clay_search, run_sizes: { ...f.clay_search.run_sizes, [k]: n } } } : f));
   const setPromotion = <K extends keyof PromotionInput>(k: K, v: PromotionInput[K]) =>
     setForm((f) => (f?.promotion ? { ...f, promotion: { ...f.promotion, [k]: v } } : f));
   const setSharing = <K extends keyof OverlapSharingSettings>(k: K, v: OverlapSharingSettings[K]) =>
@@ -417,6 +429,7 @@ export function SettingsSheet({
   const ps = form?.personalisation;
   const ls = form?.linkedin_sources;
   const cl = form?.aiark_clay_lists;
+  const cs = form?.clay_search;
   const pr = form?.promotion;
   const prView = state?.value.promotion;
   const os = form?.overlap_sharing;
@@ -573,6 +586,90 @@ export function SettingsSheet({
                     client&apos;s weekly top-up pulls use the same lists as its other AI Ark searches. Whichever lists are used, a client&apos;s
                     exclusion terms and the places from its sending rules always go, and for cleaning clients the standard keywords and the
                     competitors list too. A client with no Clay lists keeps the standard lists.
+                  </p>
+                </Section>
+              )}
+
+              {cs && (
+                <Section>
+                  <Switch
+                    label="Clay searches (Find Companies and Find People from LinkedIn)"
+                    hint={
+                      cs.enabled
+                        ? "On, for the clients listed below: Find Companies from LinkedIn (Clay) and Find People from LinkedIn (Clay) may run for them once the two searches are on the Clay tab and the Clay key is set on the worker. Every result Clay returns counts against the Clay workspace's search results, which everything in that workspace shares."
+                        : "Off: no Clay search starts. The two searches come to the Clay tab in a later step; this switch and its numbers are ready for them."
+                    }
+                    checked={cs.enabled}
+                    onChange={(v) => setClaySearch("enabled", v)}
+                  />
+                  <Clients label="Clay searches" tags={cs.tags} onChange={(t) => setClaySearch("tags", t)} />
+                  <div className="flex flex-wrap gap-3">
+                    <NumberField
+                      label="Results kept back (%)"
+                      hint="A Clay pull stops before it would leave less than this share of the workspace's search results for the period, 0 to 90. The only limit on Clay pulls."
+                      value={cs.reserve_pct}
+                      min={0}
+                      max={90}
+                      onChange={(n) => setClaySearch("reserve_pct", n)}
+                    />
+                    <NumberField
+                      label="Results a page"
+                      hint="Results one call to Clay asks for, 1 to 500. Clay allows 50 a call on its Free and Trial plans."
+                      value={cs.page_size}
+                      min={1}
+                      max={500}
+                      onChange={(n) => setClaySearch("page_size", n)}
+                    />
+                    <NumberField
+                      label="People a company"
+                      hint="The most people Find People keeps at one company, 1 to 100."
+                      value={cs.people_per_company}
+                      min={1}
+                      max={100}
+                      onChange={(n) => setClaySearch("people_per_company", n)}
+                    />
+                    <NumberField
+                      label="Lead runs: people"
+                      hint="Results a lead run's Find People step asks Clay for, 1 to 50,000."
+                      value={cs.run_sizes.people}
+                      min={1}
+                      max={50000}
+                      onChange={(n) => setClaySize("people", n)}
+                    />
+                    <NumberField
+                      label="Lead runs: companies"
+                      hint="Results a lead run's Find Companies step asks Clay for, 1 to 50,000."
+                      value={cs.run_sizes.companies}
+                      min={1}
+                      max={50000}
+                      onChange={(n) => setClaySize("companies", n)}
+                    />
+                    <NumberField
+                      label="Longest query"
+                      hint="Characters one Clay query may hold, 1,000 to 100,000. When a query is too long, the held records it leaves out go first, then excluded keywords move to the check after the pull."
+                      value={cs.query_chars}
+                      min={1000}
+                      max={100000}
+                      onChange={(n) => setClaySearch("query_chars", n)}
+                    />
+                    <NumberField
+                      label="Held records left out"
+                      hint="The most companies or people we already hold that one query leaves out, 0 to 1,000, and only as many as fit. The rest are skipped after the pull, and still count as Clay results."
+                      value={cs.exclude_max}
+                      min={0}
+                      max={1000}
+                      onChange={(n) => setClaySearch("exclude_max", n)}
+                    />
+                  </div>
+                  <Switch
+                    label="Fetch each person's company from Clay"
+                    hint="Off: a person's company row is built from their job, free. On: the company is fetched from Clay, 1 search result each."
+                    checked={cs.people_company_lookup}
+                    onChange={(v) => setClaySearch("people_company_lookup", v)}
+                  />
+                  <p className="text-[12px] leading-relaxed text-muted-foreground">
+                    Find Companies also needs company pulls on for the client; Find People needs people runs and company pulls on. Clay
+                    returns no emails, so every person goes to the email finders. The Clay key is set on the enrich-worker only, never here.
                   </p>
                 </Section>
               )}

@@ -1,0 +1,1050 @@
+#!/usr/bin/env node
+// Checks for the Clay searches, phase 1 (migration 158): the Clay client
+// (scripts/lib/clay/client.mjs), the allowance and its reserve
+// (scripts/lib/clay/quota.mjs), the refusals, the worker's free reads
+// (health.mjs), the clay_search setting and its save on the settings sheet,
+// and migration 158 itself.
+//
+// LOCAL DATABASE ONLY, under the shared local-database lock. It applies 158
+// (idempotent) and leaves it applied; it writes made-up clay_quota rows
+// (workspace ids starting cltest-) and removes them; it saves every
+// enrich_settings row the settings route reads and puts them back as they were.
+// Rows of clay_runs are only ever written inside transactions it rolls back.
+//
+//   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-clay.mjs
+//
+// Nothing here reaches a network and nothing calls Clay: every call goes to
+// the stand-in (scripts/lib/clay/demo.mjs); fetch is replaced and refuses
+// every address (the one check of the real transport sees its request
+// refused here), and DNS is refused. No key is read from the environment: the
+// key the checks use is made up at run time, and every console line is kept
+// and searched for it at the end.
+//
+//   A. no database: the setting (defaults = 158's seed, reading, the save's
+//      checks, the three switches), the allowance (period and search quotas,
+//      the reserve, a page's size, a Start's room, the run of failed pages,
+//      a 402's limit and reset, the pause), the refusals, the key's checks,
+//      the client for a mode
+//   B. the client on the stand-in: the key header and nothing else; a create
+//      and its errors; paging to the end (no more results, the query's
+//      limit); 429 waited out (Retry-After, then 2, 4, 8 s, the bounds, a stop
+//      that ends the wait); a server error or no answer on a run asked once
+//      more and counted as possibly charged, 3 such pages stopping a pull; a
+//      200 with no list; each 402 (per request asked again with 50, per
+//      search, the period, credits); 404, 400, 401, 403; one call at a time at
+//      its pace; the free reads keep no email; the key in no error, result,
+//      stats object or log line
+//   C. clay_quota: an answer's allowance kept, the last one kept when an
+//      answer has none, the pause after a 402 (until the reset, or until a
+//      person clears it), its message and credit balance (no email), cleared
+//   M. migration 158: the tables (server-only), their checks, the two widened
+//      checks (rebuilt from the live list: a kind added since is kept; a check
+//      of another shape stops it), the lane check unchanged, the setting row
+//      seeded off, the new column, applied twice
+//   S. the settings route: clay_search read off, saved for a made-up client
+//      with its audit line, refused when wrong, a field left out kept, a key
+//      the sheet doesn't know kept
+//   H. the worker's free reads: /me once, the balance every 15 minutes, a
+//      failure in plain words, no email; the worker's wiring
+//   Z. nothing reached a network, the key in no log line, the settings back
+
+import pg from "pg";
+import dns from "node:dns";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dropPaidKeys, localDatabaseUrl, routeLoader } from "./fixtures/test-support.mjs";
+import {
+  CLAY_BASE_URL, ClayError, clayFor, createClay, keyFingerprint, keyProblem, REQUEST_MAX, REQUEST_MAX_SMALL, resetClayClients, rpsOf,
+} from "./lib/clay/client.mjs";
+import { CLAY_DEMO_KEY, createClayDemoTransport, DEMO_OWNER, DEMO_WORKSPACE } from "./lib/clay/demo.mjs";
+import {
+  clearClayPause, dateIn, LOST_PAGES_MAX, lostPageStreak, pageAsk, pauseAfter402, pauseOf, pauseText, periodQuotaOf, PROBE_SIZE, quota402,
+  QUOTA_FRESH_MS, readClayQuota, recordClayPause, recordPeriodQuota, reserveOf, RESERVE_PCT, roomOf, searchQuotaOf, startRoom,
+} from "./lib/clay/quota.mjs";
+import { CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal } from "./lib/clay/refusals.mjs";
+import { CLAY_READ_EVERY_MS, createClayHealth } from "./lib/clay/health.mjs";
+import { CLAY_SEARCH_RANGES, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
+
+const url = localDatabaseUrl();
+dropPaidKeys();
+for (const k of ["CLAY_API_KEY", "CLAY_RPS", "CLAY_DEMO"]) delete process.env[k];
+
+// The made-up key the checks use: made at run time, never a real key, never printed.
+const KEY = `cltest-${randomUUID()}`;
+
+// ── Every console line, kept to be searched for the key ─────────────────────
+const lines = [];
+for (const name of ["log", "error", "warn", "info", "debug"]) {
+  const real = console[name].bind(console);
+  console[name] = (...args) => {
+    lines.push(args.map((a) => (typeof a === "string" ? a : a instanceof Error ? `${a.message}\n${a.stack}` : safeJson(a))).join(" "));
+    real(...args);
+  };
+}
+function safeJson(v) {
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return String(v);
+  }
+}
+
+let passed = 0;
+let failed = 0;
+function check(name, ok, detail = "") {
+  if (ok) passed++;
+  else failed++;
+  console.log(`${ok ? "  ok  " : "  FAIL"} ${name}${!ok && detail ? ` : ${String(detail).slice(0, 700)}` : ""}`);
+}
+const section = (s) => console.log(`\n${s}`);
+const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const sortKeys = (v) => (Array.isArray(v) ? v.map(sortKeys) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])])) : v);
+const same = (a, b) => JSON.stringify(sortKeys(a)) === JSON.stringify(sortKeys(b));
+/** The error a promise ends with (null when it resolves). */
+const failure = async (p) => {
+  try {
+    await p;
+    return null;
+  } catch (e) {
+    return e;
+  }
+};
+
+// ── No network ──────────────────────────────────────────────────────────────
+const net = { clay: [], other: 0, dns: 0 };
+globalThis.fetch = async (input, init = {}) => {
+  const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+  if (u.hostname === "api.clay.com") net.clay.push({ url: u.href, method: init.method, headers: { ...(init.headers ?? {}) }, body: init.body ?? null });
+  else net.other++;
+  throw Object.assign(new TypeError("fetch failed: test-clay allows no network"), { cause: { code: "ECONNREFUSED" } });
+};
+for (const name of ["resolveMx", "resolve", "resolve4", "resolve6", "resolveAny", "lookup"]) {
+  dns.promises[name] = async () => {
+    net.dns++;
+    throw Object.assign(new Error("DNS refused: test-clay allows no network"), { code: "ECONNREFUSED" });
+  };
+}
+
+/** A clock the stand-in waits move on: waits cost no time, and each is recorded. */
+function clock(start = Date.parse("2026-12-14T12:00:00Z")) {
+  const c = { t: start, waits: [], onWait: null };
+  c.now = () => c.t;
+  c.wait = async (ms) => {
+    c.waits.push(ms);
+    c.t += ms;
+    c.onWait?.(ms);
+  };
+  return c;
+}
+/** A client on a fresh stand-in, with its clock. */
+function rig({ plan = "paid", matches = 250, periodLimit = 1_000_000, periodUsed = 0, rps = 5, random = () => 0, resetsAt } = {}) {
+  const clk = clock();
+  const tx = createClayDemoTransport({ key: KEY, plan, matches, periodLimit, periodUsed, ...(resetsAt ? { resetsAt } : {}) });
+  const times = [];
+  const timed = async (req) => {
+    times.push(clk.t);
+    return tx(req);
+  };
+  const client = createClay({ key: KEY, transport: timed, rps, wait: clk.wait, now: clk.now, random });
+  return { clk, tx, state: tx.state, client, times };
+}
+const q = (s) => `select from companies where industry in ("Facilities Services") and locations.any(is_headquarters = true and city in ("${s}"))`;
+
+// ── A. No database ──────────────────────────────────────────────────────────
+
+function partA() {
+  section("A1. The clay_search setting as read (shipped off) and as 158 seeds it");
+  const D = SETTINGS_DEFAULTS.clay_search;
+  check("the defaults: off, no client, 100 a page, 13 a company, 15% kept back, lead runs 200 people and 500 companies, 8,000 characters, 200 held records, no company lookup",
+    same(D, { enabled: false, tags: [], page_size: 100, people_per_company: 13, reserve_pct: 15, run_sizes: { people: 200, companies: 500 },
+      query_chars: 8000, exclude_max: 200, people_company_lookup: false }), JSON.stringify(D));
+  check("... 158 seeds exactly these", same(seeded(), D), JSON.stringify(seeded()));
+  check("nothing stored, or something not a setting: the defaults", [undefined, null, [], "on", 5].every((x) => same(claySearchFrom(x), D)));
+  check("... and settingsFrom with no row reads it off: no client is on", same(settingsFrom([]).clay_search, D) && !settingsFrom([]).flagOn("clay_search", "CLTEST_A"));
+  const odd = claySearchFrom({
+    enabled: "true", tags: [" cltest_a ", "CLTEST_A", "*", 7, ""], page_size: 501, people_per_company: 0, reserve_pct: 91, run_sizes: { people: 0, companies: 50_001 },
+    query_chars: 999, exclude_max: 1001, people_company_lookup: "yes",
+  });
+  check("a value of the wrong type or out of range reads as its default; tags trimmed, upper case, once each",
+    same(odd, { ...D, tags: ["CLTEST_A"] }), JSON.stringify(odd));
+  const good = claySearchFrom({
+    enabled: true, tags: ["cltest_a"], page_size: 500, people_per_company: 1, reserve_pct: 0, run_sizes: { people: 1, companies: 50_000 },
+    query_chars: 100_000, exclude_max: 0, people_company_lookup: true,
+  });
+  check("the bounds themselves are kept", good.page_size === 500 && good.people_per_company === 1 && good.reserve_pct === 0 &&
+    same(good.run_sizes, { people: 1, companies: 50_000 }) && good.query_chars === 100_000 && good.exclude_max === 0 && good.people_company_lookup === true);
+
+  section("A2. The three switches");
+  check("clay_search, clay_companies and clay_people are known switches", ["clay_search", "clay_companies", "clay_people"].every((f) => FLAGS.includes(f)));
+  const on = (over) => settingsFrom([
+    { key: "company_pipeline", value: { enabled: true, tags: ["CLTEST_A", "CLTEST_B"] } },
+    { key: "people_pipeline", value: { enabled: true, tags: ["CLTEST_A"] } },
+    { key: "clay_search", value: { enabled: true, tags: ["CLTEST_A", "CLTEST_B", "CLTEST_C"] } },
+    ...over,
+  ]);
+  const s = on([]);
+  check("clay_search: on and listed", s.flagOn("clay_search", "cltest_a") && s.flagOn("clay_search", "CLTEST_C") && !s.flagOn("clay_search", "CLTEST_D"));
+  check("clay_companies needs company pulls for the client too", s.flagOn("clay_companies", "CLTEST_B") && !s.flagOn("clay_companies", "CLTEST_C"));
+  check("clay_people needs people runs and company pulls too", s.flagOn("clay_people", "CLTEST_A") && !s.flagOn("clay_people", "CLTEST_B") && !s.flagOn("clay_people", "CLTEST_C"));
+  const off = on([{ key: "clay_search", value: { enabled: false, tags: ["CLTEST_A"] } }]);
+  check("switched off: on for no client, whatever its list", !["clay_search", "clay_companies", "clay_people"].some((f) => off.flagOn(f, "CLTEST_A")));
+  const old = { ...s };
+  delete old.clay_search;
+  check("a settings object from before 158 (no clay_search): off, never a throw", !flagOn(old, "clay_search", "CLTEST_A") && !flagOn(old, "clay_people", "CLTEST_A"));
+
+  section("A3. The settings sheet's save of clay_search");
+  const full = { ...D, enabled: true, tags: ["cltest_a", " CLTEST_A "], run_sizes: { people: 150, companies: 400 } };
+  const c1 = cleanClaySearch(full, undefined);
+  check("a good save: tags upper case, once each, every number kept",
+    c1.value && same(c1.value, { ...D, enabled: true, tags: ["CLTEST_A"], run_sizes: { people: 150, companies: 400 } }), JSON.stringify(c1));
+  const kept = cleanClaySearch({ reserve_pct: 20 }, { ...D, enabled: true, tags: ["CLTEST_B"], page_size: 50 });
+  check("a field left out keeps its stored value", kept.value?.reserve_pct === 20 && kept.value.enabled === true && same(kept.value.tags, ["CLTEST_B"]) && kept.value.page_size === 50,
+    JSON.stringify(kept));
+  const half = cleanClaySearch({ run_sizes: { people: 300 } }, { ...D, run_sizes: { people: 10, companies: 20 } });
+  check("... a lead-run size left out too", same(half.value?.run_sizes, { people: 300, companies: 20 }), JSON.stringify(half));
+  const bad = cleanClaySearch({
+    enabled: "yes", tags: ["not a tag!"], page_size: 0, people_per_company: 101, reserve_pct: 91, run_sizes: { people: 1.5, companies: 0 },
+    query_chars: 500, exclude_max: -1, people_company_lookup: 1,
+  }, undefined);
+  check("every bad field is refused with its own reason (10), nothing replaced",
+    bad.value === null && bad.errors.length === 10 && ["Clay searches must be on or off", "is not a client tag", "results a page", "people a company",
+      "kept back", "a lead run's people", "a lead run's companies", "the longest query", "held records left out", "fetching each person's company"].every((w) => bad.errors.some((e) => e.includes(w))),
+    JSON.stringify(bad.errors));
+  check("not an object: refused", cleanClaySearch(null, undefined).value === null && cleanClaySearch([], undefined).errors.length === 1);
+  check("run sizes that aren't an object: refused", cleanClaySearch({ run_sizes: 5 }, undefined).value === null);
+  check("the ranges are the sheet's", same(CLAY_SEARCH_RANGES.page_size, { min: 1, max: 500 }) && same(CLAY_SEARCH_RANGES.reserve_pct, { min: 0, max: 90 }) &&
+    same(CLAY_SEARCH_RANGES.run_size, { min: 1, max: 50_000 }));
+
+  section("A4. The allowance: what an answer says, the reserve, a page's size");
+  const pq = periodQuotaOf({ limit: 1_000_000, used: 400_000, remaining: 600_000, resets_at: "2027-01-01T00:00:00Z", display_message: "1M a year" });
+  check("period_quota read: numbers, the reset as ISO, the message", same(pq, { limit: 1_000_000, used: 400_000, remaining: 600_000, resetsAt: "2027-01-01T00:00:00.000Z", message: "1M a year" }),
+    JSON.stringify(pq));
+  check("period_quota missing or not numbers: null (the last one read is kept)",
+    [undefined, null, {}, { limit: "1", used: 0, remaining: 0 }, { limit: 1, used: -1, remaining: 0 }, []].every((x) => periodQuotaOf(x) === null));
+  check("search_quota read, or null", same(searchQuotaOf({ limit: 50, used: 20, remaining: 30, upgrade_url: "https://clay-demo.example/u" }), { limit: 50, used: 20, remaining: 30 }) &&
+    searchQuotaOf({ limit: 50 }) === null);
+  check("15% of 1,000,000 kept back is 150,000; of 100 it is 15; rounded up", reserveOf(1_000_000) === 150_000 && reserveOf(100, 15) === 15 && reserveOf(7, 15) === 2 && RESERVE_PCT === 15);
+  check("the room: remaining less the reserve, never under 0; null when unknown",
+    roomOf(pq) === 450_000 && roomOf({ limit: 1000, remaining: 100 }) === 0 && roomOf({ limit: 1000, remaining: 160 }) === 10 && roomOf(null) === null && roomOf({ limit: 0, remaining: 0 }) === null);
+  check("... at another reserve", roomOf({ limit: 1000, remaining: 300 }, 25) === 50 && roomOf({ limit: 1000, remaining: 300 }, 0) === 300);
+  const NOW = Date.parse("2026-12-14T12:00:00Z");
+  const fresh = new Date(NOW - 5 * 60_000).toISOString();
+  const big = { limit: 1_000_000, remaining: 600_000, resetsAt: "2027-01-01T00:00:00Z" };
+  check("a page asks for the least of what is wanted, the page size and the most a call may ask for",
+    pageAsk({ want: 1000, pageSize: 100, quota: big, readAt: fresh, now: NOW }).ask === 100 && pageAsk({ want: 40, pageSize: 100, quota: big, readAt: fresh, now: NOW }).ask === 40 &&
+      pageAsk({ want: 1000, pageSize: 500, quota: big, readAt: fresh, requestMax: 50, now: NOW }).ask === 50);
+  check("... never more than the room above the reserve", pageAsk({ want: 100, pageSize: 100, quota: { limit: 1000, remaining: 180 }, readAt: fresh, now: NOW }).ask === 30);
+  const stop = pageAsk({ want: 100, pageSize: 100, quota: { limit: 1000, remaining: 150, resetsAt: "2027-01-01T00:00:00Z" }, readAt: fresh, now: NOW });
+  check("no room: the pull stops, saying 15% and when it resets", stop.ask === 0 && stop.stop?.code === "clay_reserve" &&
+    stop.stop.reason === "Stopped: pulling more would leave under 15% of Clay's search results for this period (it resets on 1 January 2027).", JSON.stringify(stop));
+  check("the allowance not read yet: a probe of 25 at most",
+    pageAsk({ want: 1000, pageSize: 100, now: NOW }).ask === PROBE_SIZE && pageAsk({ want: 1000, pageSize: 100, now: NOW }).probe === true && pageAsk({ want: 10, pageSize: 100, now: NOW }).ask === 10);
+  check("an allowance read over an hour ago: a probe again (others share it)",
+    pageAsk({ want: 1000, pageSize: 100, quota: big, readAt: new Date(NOW - QUOTA_FRESH_MS - 1).toISOString(), now: NOW }).ask === PROBE_SIZE);
+  check("this search's own allowance used up: stop; part of it left: no more than that",
+    pageAsk({ want: 100, pageSize: 100, quota: big, readAt: fresh, searchRemaining: 0, now: NOW }).stop?.code === "clay_search_spent" &&
+      pageAsk({ want: 100, pageSize: 100, quota: big, readAt: fresh, searchRemaining: 12, now: NOW }).ask === 12);
+  check("nothing more wanted: done", pageAsk({ want: 0, pageSize: 100, quota: big, readAt: fresh, now: NOW }).stop?.code === "done");
+
+  section("A5. A Start against the reserve");
+  check("a pull that fits starts; the largest is the room", same(startRoom({ size: 500, quota: big }), { ok: true, known: true, largest: 450_000, reason: null }));
+  const tooBig = startRoom({ size: 500, quota: { limit: 1_000_000, remaining: 150_400, resetsAt: "2027-01-01T00:00:00Z" } });
+  check("a pull that would go under 15% is refused, with the largest size allowed",
+    tooBig.ok === false && tooBig.largest === 400 &&
+      tooBig.reason === "A pull of 500 would leave under 15% of Clay's search results for this period (150,400 left, resetting on 1 January 2027). The largest pull now is 400.",
+    JSON.stringify(tooBig));
+  const none = startRoom({ size: 25, quota: { limit: 1_000_000, remaining: 90_000, resetsAt: "2027-01-01T00:00:00Z" } });
+  check("no room at all: refused, saying so", none.ok === false && none.largest === 0 && /No Clay pull can start: 90,000 search results are left this period/.test(none.reason ?? ""), none.reason);
+  check("the allowance not read yet: allowed (the first page probes)", same(startRoom({ size: 1000, quota: null }), { ok: true, known: false, largest: null, reason: null }));
+
+  section("A6. Failed pages in a row, and a 402's limit");
+  let streak = 0;
+  const seen = [];
+  for (const page of [{ possiblyCharged: 100 }, { possiblyCharged: 0 }, { possiblyCharged: 100 }, { failed: true }, { possiblyCharged: 50 }]) {
+    const r = lostPageStreak(streak, page);
+    streak = r.streak;
+    seen.push(`${r.streak}${r.stop ? "!" : ""}`);
+  }
+  check(`a failed page adds one, a clean page ends the run, ${LOST_PAGES_MAX} in a row stop the pull`, seen.join(",") === "1,0,1,2,3!", seen.join(","));
+  const kinds = [
+    ["This request would exceed your plan's per-request result limit of 50 results.", "per_request"],
+    ["Results per request may not exceed 50", "per_request"],
+    ["This request would exceed the per-search result limit of 50 results.", "per_search"],
+    ["Not enough data credits to run this search", "credits"],
+    ["The API key owner's monthly limit was reached", "credits"],
+    ["Your workspace has used its period result limit of 1,000,000 results. The limit resets at 2027-01-01T00:00:00.000Z.", "period"],
+    ["You have used 1,000,000 of 1,000,000 results per year.", "period"],
+    ["Something else went wrong", "unknown"],
+    [null, "unknown"],
+  ];
+  const got = kinds.map(([m, want]) => [quota402(m, { now: NOW }).kind, want]);
+  check("each 402's limit read from Clay's words", got.every(([a, b]) => a === b), JSON.stringify(got));
+  const period = quota402("Your workspace has used its period result limit. The limit resets at 2027-01-01T00:00:00Z.", { now: NOW });
+  check("the period's limit with its reset ahead: paused until then", period.until === "2027-01-01T00:00:00.000Z" && period.needsPerson === false, JSON.stringify(period));
+  const words = quota402("Period limit reached; it resets on January 1, 2027.", { now: NOW });
+  check("... a reset written in words", words.until === "2027-01-01T00:00:00.000Z", JSON.stringify(words));
+  const two = quota402("You have used your period result limit since 2026-01-01. It resets on 2027-01-01.", { now: NOW });
+  check("... a date already past in the message is not the reset: the first one ahead is", two.until === "2027-01-01T00:00:00.000Z", JSON.stringify(two));
+  const lastKnown = quota402("Your workspace has used its period result limit.", { lastResetsAt: "2027-01-01T00:00:00Z", now: NOW });
+  check("... with no date in it: the last reset read, while it is ahead", lastKnown.until === "2027-01-01T00:00:00.000Z", JSON.stringify(lastKnown));
+  const past = quota402("Your workspace has used its period result limit.", { lastResetsAt: "2026-01-01T00:00:00Z", now: NOW });
+  check("... a reset already past, or none known: until a person clears it", past.until === null && past.needsPerson === true &&
+    quota402("period limit reached", { now: NOW }).needsPerson === true);
+  check("per search, credits, per request and unknown: until a person clears it",
+    ["per_search", "credits", "per_request", "unknown"].every((k) => {
+      const m = kinds.find(([, w]) => w === k)[0];
+      const r = quota402(m, { lastResetsAt: "2027-01-01T00:00:00Z", now: NOW });
+      return r.kind === k && r.until === null && r.needsPerson === true;
+    }));
+  check("dates read from a message", dateIn("resets 2027-01-01") === "2027-01-01T00:00:00.000Z" && dateIn("at 2027-02-03T04:05:06+01:00") === "2027-02-03T03:05:06.000Z" &&
+    dateIn("on March 5th, 2027") === "2027-03-05T00:00:00.000Z" && dateIn("no date here") === null);
+
+  section("A7. The pause, and the refusals' words");
+  const p1 = pauseOf({ paused_at: "2026-12-14T10:00:00Z", paused_until: "2027-01-01T00:00:00Z", paused_kind: "period", paused_message: "Period limit reached." }, NOW);
+  check("a pause until the reset", p1.paused && p1.until === "2027-01-01T00:00:00.000Z" && !p1.needsPerson && p1.kind === "period");
+  check("... its words, with Clay's own", pauseText(p1) === `Clay pulls are paused until it resets on 1 January 2027: Clay said the period's search results ran out (402). Clay's words: "Period limit reached."`,
+    pauseText(p1));
+  const p2 = pauseOf({ paused_at: "2026-12-14T10:00:00Z", paused_until: null, paused_kind: "credits", paused_message: null }, NOW);
+  check("a pause until a person clears it", p2.paused && p2.needsPerson && p2.until === null &&
+    pauseText(p2) === "Clay pulls are paused until a person clears the pause: Clay said the workspace's credits or a usage limit ran out (402).", pauseText(p2));
+  check("a pause whose time has passed is over; no pause is no pause",
+    !pauseOf({ paused_at: "2026-12-01T00:00:00Z", paused_until: "2026-12-14T11:59:59Z", paused_kind: "period" }, NOW).paused && !pauseOf(null, NOW).paused && pauseText({ paused: false }) === null);
+
+  const S = (rows) => settingsFrom(rows);
+  const all = S([
+    { key: "company_pipeline", value: { enabled: true, tags: ["CLTEST_A"] } },
+    { key: "people_pipeline", value: { enabled: true, tags: ["CLTEST_A"] } },
+    { key: "clay_search", value: { enabled: true, tags: ["CLTEST_A"] } },
+  ]);
+  const ref = (rows, tag, kind) => claySwitchRefusal(S(rows), tag, kind)?.code ?? null;
+  check("switched on for the client: no refusal for either kind", claySwitchRefusal(all, "CLTEST_A", "companies") === null && claySwitchRefusal(all, "cltest_a", "people") === null);
+  check("each switch's refusal, in order",
+    ref([], "CLTEST_A", "people") === "people_off" &&
+      ref([{ key: "people_pipeline", value: { enabled: true, tags: [] } }], "CLTEST_A", "people") === "people_not_listed" &&
+      ref([{ key: "people_pipeline", value: { enabled: true, tags: ["CLTEST_A"] } }], "CLTEST_A", "people") === "pulls_off" &&
+      ref([], "CLTEST_A", "companies") === "pulls_off" &&
+      ref([{ key: "company_pipeline", value: { enabled: true, tags: [] } }], "CLTEST_A", "companies") === "not_listed" &&
+      ref([{ key: "company_pipeline", value: { enabled: true, tags: ["CLTEST_A"] } }], "CLTEST_A", "companies") === "clay_off" &&
+      ref([{ key: "company_pipeline", value: { enabled: true, tags: ["CLTEST_A"] } }, { key: "clay_search", value: { enabled: true, tags: [] } }], "CLTEST_A", "companies") === "clay_not_listed");
+  const offWords = claySwitchRefusal(S([{ key: "company_pipeline", value: { enabled: true, tags: ["CLTEST_A"] } }]), "CLTEST_A", "companies");
+  check("... in plain words", offWords?.error === "Clay searches are off, so nothing was started. An admin can switch them on in the settings.", offWords?.error);
+  const peopleNeedsCompanies = claySwitchRefusal(S([{ key: "people_pipeline", value: { enabled: true, tags: ["CLTEST_A"] } }]), "CLTEST_A", "people");
+  check("... Find People names why company pulls are needed", /each person's company is worked by the company pipeline/.test(peopleNeedsCompanies?.error ?? ""), peopleNeedsCompanies?.error);
+  const st = (o) => clayStateRefusal({ workerKey: true, workerCapable: true, size: 100, ...o })?.code ?? null;
+  check("Clay's own refusals, in order: an old worker, no key, a pause, the reserve",
+    st({ workerCapable: false, workerKey: false }) === "worker_clay" && st({ workerKey: false }) === "clay_key" && st({ pause: p2 }) === "clay_paused" &&
+      st({ quota: { limit: 1000, remaining: 200 } }) === "clay_quota" && st({ quota: { limit: 1000, remaining: 300 } }) === null && st({}) === null);
+  const keyWords = clayStateRefusal({ workerKey: false, workerCapable: true, size: 1 });
+  check("... the missing key says where it goes, never what it is", /CLAY_API_KEY on the enrich-worker/.test(keyWords?.error ?? "") && CLAY_SEARCH_CAPABILITY === "clay_search", keyWords?.error);
+  const quotaWords = clayStateRefusal({ workerKey: true, workerCapable: true, size: 100, quota: { limit: 1000, remaining: 200, resetsAt: "2027-01-01T00:00:00Z" } });
+  check("... the reserve's refusal gives the largest size allowed", quotaWords?.largest === 50 && /The largest pull now is 50\. Nothing was started\.$/.test(quotaWords.error), JSON.stringify(quotaWords));
+
+  section("A8. The key's checks, the pace, the client for a mode");
+  check("no key, a key with a space or a line break, and an overlong key are refused with words that hold no key",
+    keyProblem("") === "Needs CLAY_API_KEY (set on the enrich-worker only)" && keyProblem(undefined) !== null &&
+      /a line break/.test(keyProblem(`${KEY}\nX`) ?? "") && /a space/.test(keyProblem(`${KEY} X`) ?? "") && /longer/.test(keyProblem("k".repeat(513)) ?? "") &&
+      keyProblem(KEY) === null && !String(keyProblem(`${KEY}\n`)).includes(KEY));
+  const broken = (() => {
+    try {
+      createClay({ key: `${KEY}\nX` });
+      return null;
+    } catch (e) {
+      return e;
+    }
+  })();
+  check("a client is never made with such a key, and the refusal doesn't quote it", broken instanceof Error && !broken.message.includes(KEY), broken?.message);
+  check("calls a second: 1 by default, kept between 0.2 and 5", rpsOf(undefined) === 1 && rpsOf("2") === 2 && rpsOf("0") === 1 && rpsOf("abc") === 1 && rpsOf("99") === 5 && rpsOf("0.01") === 0.2);
+  resetClayClients();
+  const none2 = clayFor("live", { env: {} });
+  check("live with no key: no client, and why", none2.client === null && none2.why === "Needs CLAY_API_KEY (set on the enrich-worker only)");
+  check("demo without CLAY_DEMO=1: no client", clayFor("demo", { env: {} }).client === null && /CLAY_DEMO=1/.test(clayFor("demo", { env: {} }).why ?? ""));
+  check("another mode: no client", clayFor("preview", { env: { CLAY_API_KEY: KEY } }).client === null);
+  const liveA = clayFor("live", { env: { CLAY_API_KEY: ` ${KEY} ` } });
+  const liveB = clayFor("live", { env: { CLAY_API_KEY: KEY } });
+  const liveC = clayFor("live", { env: { CLAY_API_KEY: KEY, CLAY_RPS: "2" } });
+  check("live with a key: one client a process for that key and pace (they share one pace)", liveA.client !== null && liveA.client === liveB.client && liveC.client !== liveB.client);
+  check("... its stats carry no key", !safeJson(liveA.client.stats).includes(KEY) && liveA.client.stats.gap_ms === 1000 && liveC.client.stats.gap_ms === 500);
+  check("the cache tells keys apart by a fingerprint that is not the key", keyFingerprint(KEY) !== KEY && keyFingerprint(KEY).length === 12 && !KEY.includes(keyFingerprint(KEY)));
+  resetClayClients();
+}
+
+/** The clay_search value 158 seeds, read from the file. */
+function seeded() {
+  const m = /\('clay_search', '(\{[^']*\})'::jsonb\)/.exec(source("supabase/migrations/158_clay_search.sql"));
+  return m ? JSON.parse(m[1]) : null;
+}
+
+// ── B. The client on the stand-in ───────────────────────────────────────────
+
+async function partB() {
+  section("B1. The key goes in the clay-api-key header, and nowhere else");
+  const seenReqs = [];
+  const recorder = async (req) => {
+    seenReqs.push(req);
+    return createClayDemoTransport({ key: KEY })(req);
+  };
+  const c0 = createClay({ key: KEY, transport: recorder, wait: async () => {}, rps: 5 });
+  const made = await c0.create(q("Peoria"));
+  const r0 = seenReqs[0];
+  check("a create: POST to the base URL's /search/query-mode with the query as JSON",
+    r0?.method === "POST" && r0.url === `${CLAY_BASE_URL}/search/query-mode` && JSON.parse(r0.body).query === q("Peoria") && made.sourceType === "companies" && /^search_demo_/.test(made.searchId),
+    JSON.stringify({ url: r0?.url, made }));
+  check("the key is in the clay-api-key header (not Bearer), and not in the address or the body",
+    r0?.headers["clay-api-key"] === KEY && !("authorization" in (r0?.headers ?? {})) && !r0.url.includes(KEY) && !r0.body.includes(KEY));
+  // The real transport, against the fetch this test refuses: the same request goes out, and its failure names no key.
+  const real = createClay({ key: KEY, wait: async () => {}, rps: 5 });
+  const lost = await failure(real.me());
+  const sentReal = net.clay[0];
+  check("the real transport sends GET /me with the key in its header only, and its refusal holds no key",
+    sentReal?.url === `${CLAY_BASE_URL}/me` && sentReal.headers["clay-api-key"] === KEY && lost instanceof ClayError && lost.kind === "network" &&
+      lost.message === "Clay did not answer (ECONNREFUSED)." && !lost.message.includes(KEY) && net.clay.length === 2,
+    JSON.stringify({ n: net.clay.length, message: lost?.message }));
+  const wrong = createClay({ key: `${KEY}-wrong`, transport: createClayDemoTransport({ key: KEY }), wait: async () => {}, rps: 5 });
+  const e401 = await failure(wrong.create(q("Peoria")));
+  check("a key Clay refuses: 401 is a key error, in plain words", e401?.kind === "key" && e401.status === 401 && e401.message === "Clay refused the key (401): CLAY_API_KEY is missing, wrong or deleted.",
+    e401?.message);
+
+  section("B2. A create and its answers");
+  {
+    const { client, state, tx } = rig();
+    const before = state.calls.length;
+    const empty = await failure(client.create("   "));
+    check("an empty query: refused before anything is sent", empty?.kind === "bad_request" && state.calls.length === before);
+    tx.state.faults.push({ on: "create", status: 400, message: `Unknown field "colour" in the where clause` });
+    const e400 = await failure(client.create(q("Peoria")));
+    check("a 400: Clay's message kept and shown, nothing charged, not sent again",
+      e400?.kind === "bad_request" && e400.clayMessage === `Unknown field "colour" in the where clause` && e400.message.includes(`Clay said: "Unknown field`) &&
+        state.calls.filter((c) => c.path === "/search/query-mode").length === 1 && state.period.used === 0, JSON.stringify({ m: e400?.message, calls: state.calls.length }));
+    tx.state.faults.push({ on: "create", status: 503 });
+    const after503 = await client.create(q("Peoria"));
+    check("a server error on a create: asked once more after 2 s, then made", /^search_demo_/.test(after503.searchId) &&
+      state.calls.filter((c) => c.path === "/search/query-mode").length === 3);
+    tx.state.faults.push({ on: "create", status: 500 }, { on: "create", status: 502 });
+    const e5xx = await failure(client.create(q("Peoria")));
+    check("... twice: a server error, asked no third time", e5xx?.kind === "server" && e5xx.status === 502 && state.calls.filter((c) => c.path === "/search/query-mode").length === 5);
+    tx.state.faults.push({ on: "create", lost: true });
+    const afterLost = await client.create(q("Peoria"));
+    check("no answer on a create: asked once more", /^search_demo_/.test(afterLost.searchId));
+    tx.state.faults.push({ on: "create", status: 402, message: "Your workspace has used its period result limit. It resets at 2027-01-01T00:00:00Z." });
+    const e402 = await failure(client.create(q("Peoria")));
+    check("a 402 on a create: a quota error naming the period, until its reset", e402?.kind === "quota" && e402.quota?.kind === "period" && e402.quota.until === "2027-01-01T00:00:00.000Z");
+    tx.state.faults.push({ on: "create", status: 403, message: "No access" });
+    check("a 403: a key error", (await failure(client.create(q("Peoria"))))?.kind === "key");
+    tx.state.faults.push({ on: "create", status: 404, message: "Workspace not found" });
+    const e404 = await failure(client.create(q("Peoria")));
+    check("a 404 on a create: no workspace for the key (a key error)", e404?.kind === "key" && /no workspace/.test(e404.message));
+    const notSelect = await failure(client.create("count people"));
+    check("a query Clay refuses (not a select): a 400 with its words", notSelect?.kind === "bad_request" && /Only people and companies select queries/.test(notSelect.clayMessage ?? ""));
+  }
+
+  section("B3. Paging a search to its end");
+  {
+    const { client, state } = rig({ matches: 230 });
+    const { searchId } = await client.create(q("Springfield"));
+    const pages = [];
+    for (let i = 0; i < 10; i++) {
+      const p = await client.run(searchId, { limit: 100 });
+      pages.push(p);
+      if (!p.hasMore) break;
+    }
+    check("pages of 100, 100 and 30, then no more", pages.map((p) => p.data.length).join(",") === "100,100,30" && pages.at(-1)?.hasMore === false &&
+      pages.at(-1)?.exhaustionReason === "no_more_results", pages.map((p) => `${p.data.length}/${p.hasMore}/${p.exhaustionReason}`).join(" "));
+    const ids = pages.flatMap((p) => p.data.map((r) => r.clay_company_id));
+    check("forward only: every record once, in order", new Set(ids).size === 230);
+    check("each page's allowance as Clay said it, counting every result returned",
+      pages[0].periodQuota?.used === 100 && pages[2].periodQuota?.used === 230 && pages[2].periodQuota?.remaining === 1_000_000 - 230 && state.period.used === 230 &&
+        pages[0].periodQuota?.resetsAt === "2027-01-01T00:00:00.000Z");
+    check("a companies record as the spec gives it", ["clay_company_id", "name", "size", "type", "domain", "country", "industry", "location", "description", "linkedin_url"].every((k) => k in pages[0].data[0]) &&
+      pages[0].data[0].domain.endsWith(".example"));
+    check("the call sent: limit and clamp_to_search_limit", same(state.calls.at(-1).body, { limit: 100, clamp_to_search_limit: true }));
+    const limited = await client.create('select from people where experiences.any(is_current = true and job_title is_similar_to ("Office Manager")) limit 40');
+    const lp = await client.run(limited.searchId, { limit: 100 });
+    check("a query's own limit: 40, then Clay says query_limit", lp.data.length === 40 && lp.hasMore === false && lp.exhaustionReason === "query_limit" && lp.sourceType === "people");
+    check("a people record as the spec gives it: the matched current job, its company's domain",
+      lp.data[0].matched_experiences?.[0]?.title === "Office Manager" && lp.data[0].matched_experiences[0].is_current === true && /linkedin\.example\/in\//.test(lp.data[0].linkedin_url));
+    const badLimit = await failure(client.run(searchId, { limit: 501 }));
+    const zero = await failure(client.run(searchId, { limit: 0 }));
+    check(`a page of more than ${REQUEST_MAX} or of 0 is never sent`, badLimit instanceof RangeError && zero instanceof RangeError);
+    state.omitPeriodQuota = true;
+    const again = await client.create(q("Peoria"));
+    const np = await client.run(again.searchId, { limit: 10 });
+    check("an answer with no period_quota: null (the caller keeps the last one)", np.periodQuota === null && np.data.length === 10);
+  }
+
+  section("B4. Rate limits (429), waited out in place");
+  {
+    const { client, state, tx } = rig();
+    const { searchId } = await client.create(q("Peoria"));
+    const usedBefore = state.period.used;
+    tx.state.faults.push({ on: "run", status: 429, retryAfter: "3" });
+    const p = await client.run(searchId, { limit: 20 });
+    check("Retry-After 3: waited 3 s, then the same page asked again and answered", p.data.length === 20 && client.stats.waited_ms === 3000 && client.stats.rate_retries === 1 &&
+      state.period.used === usedBefore + 20, JSON.stringify(client.stats));
+    tx.state.faults.push({ on: "run", status: 429 }, { on: "run", status: 429 });
+    await client.run(searchId, { limit: 20 });
+    check("no Retry-After: 2 s, then 4 s", client.stats.waited_ms === 3000 + 2000 + 4000, String(client.stats.waited_ms));
+    tx.state.faults.push(...Array.from({ length: 4 }, () => ({ on: "run", status: 429 })));
+    const used = state.period.used;
+    const gaveUp = await failure(client.run(searchId, { limit: 20 }));
+    check("still limited after 3 waits (2, 4 and 8 s): given up as rate, nothing charged",
+      gaveUp?.kind === "rate" && gaveUp.status === 429 && gaveUp.possiblyCharged === 0 && state.period.used === used && client.stats.gave_up === 1 &&
+        client.stats.waited_ms === 9000 + 14000, JSON.stringify({ e: gaveUp?.message, s: client.stats }));
+    tx.state.faults.splice(0);
+    tx.state.faults.push({ on: "run", status: 429, retryAfter: "100" }, { on: "run", status: 429, retryAfter: "100" }, { on: "run", status: 429, retryAfter: "100" });
+    const capped = await failure(client.run(searchId, { limit: 20 }));
+    check("each wait at most 60 s and 2 minutes in all: Retry-After 100 waited as 60 twice, then given up", capped?.kind === "rate" && client.stats.waited_ms === 23000 + 120000,
+      String(client.stats.waited_ms));
+    tx.state.faults.splice(0);
+    const jitter = rig({ random: () => 0.999 });
+    const js = await jitter.client.create(q("Peoria"));
+    jitter.tx.state.faults.push({ on: "run", status: 429, retryAfter: "1" });
+    await jitter.client.run(js.searchId, { limit: 5 });
+    check("a little jitter is added to a wait (under half a second)", jitter.client.stats.waited_ms === 1499, String(jitter.client.stats.waited_ms));
+    // A stop during the wait: it ends at once, and nothing more is asked.
+    let stopNow = false;
+    const stopper = rig();
+    const ss = await stopper.client.create(q("Peoria"));
+    stopper.tx.state.faults.push({ on: "run", status: 429, retryAfter: "50" });
+    let waited = 0;
+    stopper.clk.onWait = (ms) => {
+      waited += ms;
+      if (waited >= 3000) stopNow = true;
+    };
+    const callsBefore = stopper.state.calls.length;
+    const halted = await failure(stopper.client.run(ss.searchId, { limit: 20, stop: () => stopNow }));
+    check("told to stop during a 50 s wait: it ends within a second of it, as stopped, and asks nothing more",
+      halted?.kind === "stopped" && waited <= 4000 && stopper.state.calls.length === callsBefore + 1 && halted.possiblyCharged === 0, JSON.stringify({ k: halted?.kind, waited }));
+    const pre = await failure(stopper.client.run(ss.searchId, { limit: 20, stop: () => true }));
+    check("told to stop before a call: nothing is sent", pre?.kind === "stopped" && stopper.state.calls.length === callsBefore + 1);
+  }
+
+  section("B5. A server error or no answer on a page: asked once more, counted as possibly charged");
+  {
+    const { client, state, tx } = rig();
+    const { searchId } = await client.create(q("Peoria"));
+    const first = await client.run(searchId, { limit: 50 });
+    tx.state.faults.push({ on: "run", status: 500, billed: true });
+    const usedBefore = state.period.used;
+    const p = await client.run(searchId, { limit: 50 });
+    const firstIds = first.data.map((r) => r.clay_company_id);
+    check("a 500 after billing: asked once more, the same page served (re-served), and the failed call counted as possibly charged",
+      p.data.length === 50 && p.possiblyCharged === 50 && p.lostAttempts === 1 && state.period.used === usedBefore + 100 &&
+        p.data[0].clay_company_id === Math.max(...firstIds) + 1, JSON.stringify({ pc: p.possiblyCharged, used: state.period.used - usedBefore }));
+    tx.state.faults.push({ on: "run", status: 500, billed: true }, { on: "run", status: 503 });
+    const twice = await failure(client.run(searchId, { limit: 50 }));
+    check("a server error twice: given up, both calls counted as possibly charged, no third call",
+      twice?.kind === "server" && twice.possiblyCharged === 100 && twice.lostAttempts === 2 && twice.status === 503, JSON.stringify({ k: twice?.kind, pc: twice?.possiblyCharged }));
+    tx.state.faults.push({ on: "run", lost: true, billed: true });
+    const back = await client.run(searchId, { limit: 50 });
+    check("no answer (Clay had counted it): asked once more and the page came", back.data.length === 50 && back.possiblyCharged === 50);
+    tx.state.faults.push({ on: "run", lost: true, advanced: true });
+    const before = await client.run(searchId, { limit: 10 });
+    check("no answer after Clay moved on: the retry gets the next page (the lost one is gone, as Clay's docs say)",
+      before.possiblyCharged === 10 && before.data.length === 10);
+    tx.state.faults.push({ on: "run", lost: true, billed: true }, { on: "run", lost: true, billed: true });
+    const gone = await failure(client.run(searchId, { limit: 20 }));
+    check("no answer twice: a network error, 40 possibly charged", gone?.kind === "network" && gone.possiblyCharged === 40 && /Clay did not answer/.test(gone.message));
+    tx.state.faults.push({ on: "run", status: 502 });
+    const sentBefore = state.calls.length;
+    // The worker is told to stop once the first call is out: no second call.
+    const stopping = await failure(client.run(searchId, { limit: 20, stop: () => state.calls.length > sentBefore }));
+    check("a stopping worker never asks again after a server error", stopping?.kind === "server" && stopping.possiblyCharged === 20 && stopping.lostAttempts === 1 &&
+      state.calls.length === sentBefore + 1, JSON.stringify({ k: stopping?.kind, n: state.calls.length - sentBefore }));
+    tx.state.faults.push({ on: "run", malformed: true });
+    const callsBefore = state.calls.length;
+    const odd = await failure(client.run(searchId, { limit: 20 }));
+    check("a 200 with no list of results: counted as possibly charged, never asked again",
+      odd?.kind === "server" && odd.possiblyCharged === 20 && state.calls.length === callsBefore + 1 && /counts as used/.test(odd.message));
+    let streak = 0;
+    const outcomes = [];
+    for (let i = 0; i < 3; i++) {
+      tx.state.faults.push({ on: "run", status: 500, billed: true }, { on: "run", status: 500 });
+      const e = await failure(client.run(searchId, { limit: 10 }));
+      const r = lostPageStreak(streak, { possiblyCharged: e?.possiblyCharged ?? 0, failed: true });
+      streak = r.streak;
+      outcomes.push(r.stop);
+    }
+    check(`${LOST_PAGES_MAX} such pages in a row stop the pull`, outcomes.join(",") === "false,false,true", outcomes.join(","));
+    check("the stats count them, with no key", client.stats.server_errors === 10 && client.stats.lost_answers === 4 && client.stats.possibly_charged === 350 &&
+      !safeJson(client.stats).includes(KEY), JSON.stringify(client.stats));
+  }
+
+  section("B6. Each 402");
+  {
+    const small = rig({ plan: "small" });
+    const { searchId } = await small.client.create(q("Peoria"));
+    const p = await small.client.run(searchId, { limit: 100 });
+    const runs = small.state.calls.filter((c) => /\/run$/.test(c.path));
+    check("per request (Free and Trial allow 50): asked once more with 50, and the answer says so",
+      p.data.length === 50 && p.asked === 50 && p.requestMax === REQUEST_MAX_SMALL && runs.length === 2 && runs[0].body.limit === 100 && runs[1].body.limit === 50 && p.possiblyCharged === 0,
+      JSON.stringify(runs.map((r) => r.body)));
+    check("... a search's own allowance comes back on that plan", same(p.searchQuota, { limit: 50, used: 50, remaining: 0 }) && p.hasMore === false);
+    small.tx.state.faults.push({ on: "run", status: 402, message: "This request would exceed your plan's per-request result limit of 25 results." });
+    const s2 = await small.client.create(q("Quincy"));
+    const e = await failure(small.client.run(s2.searchId, { limit: 50 }));
+    check("a per-request 402 when 50 or fewer were asked: not asked again, a quota error for a person", e?.kind === "quota" && e.quota?.kind === "per_request" && e.quota.needsPerson === true);
+    const perSearch = rig({ plan: "small" });
+    const s3 = await perSearch.client.create(q("Peoria"));
+    await perSearch.client.run(s3.searchId, { limit: 30 });
+    const clamped = await perSearch.client.run(s3.searchId, { limit: 50 });
+    check("clamped (the default): what is left of the search's allowance, not a refusal", clamped.data.length === 20 && clamped.searchQuota?.remaining === 0);
+    const s4 = await perSearch.client.create(q("Quincy"));
+    await perSearch.client.run(s4.searchId, { limit: 30 });
+    const notClamped = await failure(perSearch.client.run(s4.searchId, { limit: 50, clamp: false }));
+    check("not clamped: per search, a quota error for a person, Clay's words kept",
+      notClamped?.kind === "quota" && notClamped.quota?.kind === "per_search" && notClamped.quota.needsPerson && /per-search result limit of 50/.test(notClamped.clayMessage ?? ""));
+    const tight = rig({ periodLimit: 120, resetsAt: "2027-01-01T00:00:00.000Z" });
+    const s5 = await tight.client.create(q("Peoria"));
+    await tight.client.run(s5.searchId, { limit: 100 });
+    const ran = await failure(tight.client.run(s5.searchId, { limit: 100 }));
+    check("the period's allowance used up: a quota error naming the period, paused until its reset",
+      ran?.kind === "quota" && ran.quota?.kind === "period" && ran.quota.until === "2027-01-01T00:00:00.000Z" && ran.quota.needsPerson === false && ran.status === 402, JSON.stringify(ran?.quota));
+    tight.tx.state.faults.push({ on: "run", status: 402, message: "Not enough data credits for this workspace." });
+    const credits = await failure(tight.client.run(s5.searchId, { limit: 5 }));
+    check("credits or a usage limit: a quota error for a person", credits?.kind === "quota" && credits.quota?.kind === "credits" && credits.quota.until === null);
+  }
+
+  section("B7. 404, 400, 401 and 403 on a page");
+  {
+    const { client, tx, state } = rig();
+    const { searchId } = await client.create(q("Peoria"));
+    await client.run(searchId, { limit: 10 });
+    tx.expire(searchId);
+    const gone = await failure(client.run(searchId, { limit: 10 }));
+    check("an expired search: 404, an expired error (the engine makes it again)", gone?.kind === "expired" && gone.status === 404 && gone.possiblyCharged === 0 && !gone.retryable);
+    const unknown = await failure(client.run("search_nobody", { limit: 10 }));
+    check("an unknown search id: the same", unknown?.kind === "expired");
+    const noId = await failure(client.run("", { limit: 10 }));
+    check("no search id: expired, nothing sent", noId?.kind === "expired");
+    const s2 = await client.create(q("Quincy"));
+    tx.state.faults.push({ on: "run", status: 400, message: "x".repeat(900) });
+    const e400 = await failure(client.run(s2.searchId, { limit: 10 }));
+    check("a 400 on a page: bad_request, Clay's words cut to 500, nothing charged", e400?.kind === "bad_request" && e400.clayMessage?.length === 500 && e400.possiblyCharged === 0);
+    state.noAccess = true;
+    const e403 = await failure(client.run(s2.searchId, { limit: 10 }));
+    check("a 403: a key error naming the workspace", e403?.kind === "key" && e403.status === 403 && /no access to this workspace/.test(e403.message));
+    state.noAccess = false;
+    tx.state.faults.push({ on: "run", status: 401 });
+    const e401 = await failure(client.run(s2.searchId, { limit: 10 }));
+    check("a 401: a key error", e401?.kind === "key" && e401.status === 401);
+  }
+
+  section("B8. One call at a time, at its pace");
+  {
+    const clk = clock();
+    const tx = createClayDemoTransport({ key: KEY });
+    let inFlight = 0;
+    let most = 0;
+    const times = [];
+    const slow = async (req) => {
+      inFlight++;
+      most = Math.max(most, inFlight);
+      times.push(clk.t);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return tx(req);
+    };
+    const client = createClay({ key: KEY, transport: slow, rps: 1, wait: clk.wait, now: clk.now });
+    const { searchId } = await client.create(q("Peoria"));
+    await Promise.all([client.run(searchId, { limit: 10 }), client.run(searchId, { limit: 10 }), client.me(), client.credits()]);
+    const gaps = times.slice(1).map((t, i) => t - times[i]);
+    check("four calls at once go one at a time", most === 1, String(most));
+    check("... a second apart at 1 a second (CLAY_RPS)", gaps.every((g) => g >= 1000), gaps.join(","));
+  }
+
+  section("B9. The free reads keep no email or name of a person");
+  {
+    const { client } = rig();
+    const me = await client.me();
+    check("GET /me: the workspace's id and name only", same(me, { workspaceId: DEMO_WORKSPACE.id, workspaceName: DEMO_WORKSPACE.name }), JSON.stringify(me));
+    const cr = await client.credits();
+    check("GET /credits/balance: the balances only", same(cr, { balance: 4321, actionBalance: 100, userLimit: null, userBalance: null, message: "Made-up credit balance." }), JSON.stringify(cr));
+    const both = safeJson({ me, cr });
+    check("... neither holds the owner's email or name", !both.includes(DEMO_OWNER.email) && !both.includes(DEMO_OWNER.name));
+    const ref = await client.reference(["grammar", "people-fields", "../etc"]);
+    check("the reference: only section names are sent", same(ref.sections, ["grammar", "people-fields"]), JSON.stringify(ref));
+  }
+
+  section("B10. The key never leaves in words");
+  {
+    const { client, tx } = rig();
+    tx.state.faults.push({ on: "create", echoKey: true });
+    const e = await failure(client.create(q("Peoria")));
+    check("an answer that quotes the key: the key is replaced in Clay's words and in the error", e?.kind === "bad_request" && !e.message.includes(KEY) && !String(e.clayMessage).includes(KEY) &&
+      String(e.clayMessage).includes("[key]"), e?.message);
+    check("scrub() replaces it anywhere", client.scrub(`a ${KEY} b ${KEY}`) === "a [key] b [key]");
+    const demo = clayFor("demo", { env: { CLAY_DEMO: "1" } });
+    const dme = await demo.client.me();
+    check("the demo client (CLAY_DEMO=1) answers from the stand-in with its own made-up key", demo.demo === true && dme.workspaceId === DEMO_WORKSPACE.id && CLAY_DEMO_KEY !== KEY);
+    resetClayClients();
+  }
+}
+
+// ── C. clay_quota ───────────────────────────────────────────────────────────
+
+const pool = new pg.Pool({ connectionString: url, max: 4 });
+const one = async (sql, params) => (await pool.query(sql, params)).rows[0] ?? null;
+const all = async (sql, params) => (await pool.query(sql, params)).rows;
+const WS = "cltest-ws-1";
+const WS2 = "cltest-ws-2";
+
+async function partC() {
+  section("C. clay_quota: the allowance and the pause");
+  const NOW = Date.parse("2026-12-14T12:00:00Z");
+  await recordPeriodQuota(pool, { workspaceId: WS, workspaceName: "Made-up workspace", quota: periodQuotaOf({ limit: 1_000_000, used: 1_000, remaining: 999_000, resets_at: "2027-01-01T00:00:00Z", display_message: "A made-up allowance" }) });
+  const r1 = await readClayQuota(pool, { workspaceId: WS, now: NOW });
+  check("an answer's allowance is kept for the workspace, with when it was read",
+    same(r1?.quota, { limit: 1_000_000, used: 1_000, remaining: 999_000, resetsAt: "2027-01-01T00:00:00.000Z" }) && r1.workspace_name === "Made-up workspace" && r1.display_message === "A made-up allowance" &&
+      typeof r1.readAt === "string" && r1.pause.paused === false, JSON.stringify(r1));
+  await recordPeriodQuota(pool, { workspaceId: WS, quota: null, requestMax: 50 });
+  const r2 = await readClayQuota(pool, { workspaceId: WS, now: NOW });
+  check("an answer with no period_quota keeps the last allowance (and its name); the most a call may ask for is kept",
+    same(r2?.quota, r1.quota) && r2.workspace_name === "Made-up workspace" && r2.request_max === 50 && r2.readAt === r1.readAt, JSON.stringify(r2));
+  await recordPeriodQuota(pool, { workspaceId: WS, quota: periodQuotaOf({ limit: 1_000_000, used: 1_100, remaining: 998_900, resets_at: "2027-01-01T00:00:00Z" }) });
+  const r3 = await readClayQuota(pool, { workspaceId: WS, now: NOW });
+  check("the next answer replaces it; the request cap stays", r3?.quota?.remaining === 998_900 && r3.request_max === 50);
+  check("demo and live are kept apart", (await readClayQuota(pool, { workspaceId: WS, demo: true, now: NOW })) === null);
+  check("a workspace id that isn't one is refused", (await failure(recordPeriodQuota(pool, { workspaceId: "x y", quota: null }))) instanceof Error &&
+    (await readClayQuota(pool, { workspaceId: "'; DROP TABLE x; --" })) === null);
+
+  const message = "Your workspace has used its period result limit of 1,000,000 results. The limit resets at 2027-01-01T00:00:00Z.";
+  const p1 = await recordClayPause(pool, { workspaceId: WS, message, credits: { balance: 5000, actionBalance: null, userLimit: null, userBalance: null }, now: NOW });
+  const r4 = await readClayQuota(pool, { workspaceId: WS, now: NOW });
+  check("a 402 naming the period: paused until its reset, Clay's message kept, the credit balance with it (no email)",
+    p1.kind === "period" && r4?.pause.paused && r4.pause.until === "2027-01-01T00:00:00.000Z" && r4.paused_message === message && r4.paused_kind === "period" &&
+      r4.paused_credits?.balance === 5000 && !("email" in (r4.paused_credits ?? {})), JSON.stringify({ p1, pause: r4?.pause, credits: r4?.paused_credits }));
+  check("... over by itself once the reset has passed", (await readClayQuota(pool, { workspaceId: WS, now: Date.parse("2027-01-01T00:00:01Z") }))?.pause.paused === false);
+  const p2 = await recordClayPause(pool, { workspaceId: WS, message: "Your workspace has used its period result limit.", now: NOW });
+  check("a period 402 with no date: the last reset read (still ahead)", p2.until === "2027-01-01T00:00:00.000Z");
+  const p3 = await recordClayPause(pool, { workspaceId: WS, message: "Not enough data credits. " + "x".repeat(700), now: NOW });
+  const r5 = await readClayQuota(pool, { workspaceId: WS, now: NOW });
+  check("credits: paused until a person clears it; a long message cut to 500; the earlier balance kept",
+    p3.kind === "credits" && r5?.pause.paused && r5.pause.needsPerson && r5.paused_until === null && r5.paused_message.length === 500 && r5.paused_credits?.balance === 5000,
+    JSON.stringify({ p3, pause: r5?.pause }));
+  check("... in plain words", /^Clay pulls are paused until a person clears the pause: Clay said the workspace's credits or a usage limit ran out \(402\)\./.test(pauseText(r5.pause) ?? ""));
+  const cleared = await clearClayPause(pool, { workspaceId: WS, by: null });
+  const r6 = await readClayQuota(pool, { workspaceId: WS, now: NOW });
+  check("a person clears it: no pause, the message kept for the record, when it was cleared",
+    cleared === true && r6?.pause.paused === false && r6.paused_at === null && r6.paused_message === r5.paused_message && r6.cleared_at !== null && (await clearClayPause(pool, { workspaceId: WS })) === false);
+  const p4 = await recordClayPause(pool, { workspaceId: WS2, demo: true, message: "per-search result limit reached", now: NOW });
+  const r7 = await readClayQuota(pool, { workspaceId: WS2, demo: true, now: NOW });
+  check("a pause on a workspace never seen before makes its row; per search waits for a person", p4.kind === "per_search" && r7?.pause.needsPerson === true && r7.quota === null);
+  // What the engine does with a run's 402: the free balance read (no email kept), then the pause.
+  const { client: stand } = rig({ periodLimit: 10, resetsAt: "2027-01-01T00:00:00.000Z" });
+  const ss = await stand.create(q("Peoria"));
+  const e402 = await failure(stand.run(ss.searchId, { limit: 20 }));
+  const p5 = await pauseAfter402(pool, stand, { workspaceId: WS2, message: e402?.clayMessage, now: NOW });
+  const r8 = await readClayQuota(pool, { workspaceId: WS2, now: NOW });
+  check("a run's 402 paused through pauseAfter402: the period's reset from Clay's words, the free balance read with it, no email",
+    e402?.kind === "quota" && p5.kind === "period" && r8?.pause.until === "2027-01-01T00:00:00.000Z" && r8.paused_credits?.balance === 4321 &&
+      !safeJson(r8.paused_credits).includes("@"), JSON.stringify({ p5, credits: r8?.paused_credits }));
+  const failing = { credits: async () => { throw new ClayError("network", "Clay did not answer (ECONNRESET)."); } };
+  const p6 = await pauseAfter402(pool, failing, { workspaceId: WS, message: "Not enough data credits.", now: NOW });
+  check("... the balance unreadable: the pause is recorded anyway", p6.kind === "credits" && (await readClayQuota(pool, { workspaceId: WS, now: NOW }))?.pause.needsPerson === true);
+  const refused = await failure(pool.query(`UPDATE clay_quota SET paused_credits = '{"email": "someone@clay-demo.example"}'::jsonb WHERE workspace_id = $1`, [WS]));
+  const refused2 = await failure(pool.query(`UPDATE clay_quota SET paused_at = NULL, paused_kind = NULL, paused_until = now() WHERE workspace_id = $1`, [WS2]));
+  check("the table refuses an email in the credit balance, and a pause time with no pause", refused?.code === "23514" && refused2?.code === "23514");
+}
+
+// ── M. Migration 158 ────────────────────────────────────────────────────────
+
+async function partM() {
+  section("M1. 158 applied (again: nothing changes)");
+  const file = source("supabase/migrations/158_clay_search.sql");
+  const before = await one(`SELECT value, updated_at::text AS at FROM enrich_settings WHERE key = 'clay_search'`);
+  await pool.query(file);
+  const first = await one(`SELECT value, updated_at::text AS at FROM enrich_settings WHERE key = 'clay_search'`);
+  await pool.query(file);
+  const second = await one(`SELECT value, updated_at::text AS at FROM enrich_settings WHERE key = 'clay_search'`);
+  check("the clay_search row: as 158 seeds it (off, the defaults), or as someone saved it, kept", first &&
+    (before ? same(first.value, before.value) : same(first.value, seeded())), JSON.stringify(first?.value));
+  check("... and applied again it changes nothing", second && same(second.value, first.value) && second.at === first.at);
+  const tables = ["clay_runs", "clay_records", "clay_client_records", "clay_quota"];
+  const rls = await all(`SELECT relname, relrowsecurity FROM pg_class WHERE relname = ANY($1::text[]) AND relkind = 'r' ORDER BY relname`, [tables]);
+  check("the four tables, RLS on", rls.length === 4 && rls.every((r) => r.relrowsecurity), JSON.stringify(rls));
+  const open = await one(
+    `SELECT bool_or(has_table_privilege(r, t, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')) AS t,
+            bool_or(has_any_column_privilege(r, t, 'SELECT,INSERT,UPDATE,REFERENCES')) AS c,
+            (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid IN (SELECT to_regclass(x) FROM unnest($1::text[]) x)) AS policies
+       FROM unnest($1::text[]) t, unnest(ARRAY['anon', 'authenticated']) r`,
+    [tables]
+  );
+  check("... server-only: nothing for anon or authenticated, no policy", open?.t === false && open.c === false && open.policies === 0, JSON.stringify(open));
+  const seqs = await one(
+    `SELECT count(*)::int AS n FROM pg_class c JOIN pg_depend d ON d.objid = c.oid AND d.deptype IN ('a', 'i')
+      WHERE c.relkind = 'S' AND d.refobjid IN (SELECT to_regclass(x) FROM unnest($1::text[]) x)`,
+    [tables]
+  );
+  check("... no sequence to open (uuid and natural keys); 158 revokes any it ever owns", seqs?.n === 0 && /REVOKE ALL ON SEQUENCE %s FROM anon, authenticated/.test(file));
+  const defOf = async (rel, name) => (await one(`SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conrelid = $1::regclass AND conname = $2`, [rel, name]))?.d ?? "";
+  const kinds = await defOf("public.enrich_sources", "enrich_sources_kind_check");
+  check("enrich_sources takes 'clay', and every kind it took before (130's list)",
+    ["maps", "csv", "demo", "api", "ai_ark", "registry", "write_to", "linkedin", "upload", "clay"].every((k) => kinds.includes(`'${k}'`)), kinds);
+  const engines = await defOf("public.client_run_steps", "client_run_steps_engine_check");
+  check("client_run_steps takes the engine 'clay_runs', and the five of 156",
+    ["aiark_runs", "aiark_company_runs", "aiark_people_runs", "enrich_sources", "push_batches", "clay_runs"].every((e) => engines.includes(`'${e}'`)) && /engine IS NULL/.test(engines), engines);
+  check("the lane check is unchanged (1 to 4: the Clay steps need no new lane)", (await defOf("public.client_run_steps", "client_run_steps_lane_check")) === "CHECK (((lane IS NULL) OR ((lane >= 1) AND (lane <= 4))))");
+  check("the lane plan is written in 158 and in CLAUDE.md", /lane 3 {2}people_linkedin, then companies_linkedin/.test(file) && /lane 2 {2}companies_aiark, then decision_makers/.test(file) &&
+    /Lane plan for the Clay steps/.test(source("CLAUDE.md")));
+  const col = await one(`SELECT data_type FROM information_schema.columns WHERE table_name = 'client_linkedin_settings' AND column_name = 'clay_search'`);
+  check("client_linkedin_settings.clay_search: jsonb, an object or null", col?.data_type === "jsonb" &&
+    (await one(`SELECT count(*)::int AS n FROM pg_constraint WHERE conname = 'client_linkedin_settings_clay_search_object'`))?.n === 1);
+
+  section("M2. clay_runs' rules (rolled back)");
+  const c = await pool.connect();
+  try {
+    await c.query("BEGIN");
+    const codeOf = async (sql, params = []) => {
+      await c.query("SAVEPOINT x");
+      try {
+        await c.query(sql, params);
+        await c.query("RELEASE SAVEPOINT x");
+        return null;
+      } catch (e) {
+        await c.query("ROLLBACK TO SAVEPOINT x");
+        return e.code ?? "?";
+      }
+    };
+    const ins = (tag, kind, status = "queued", extra = "") =>
+      `INSERT INTO clay_runs (client_tag, kind, mode, status, size_requested${extra ? ", finished_at" : ""}) VALUES ('${tag}', '${kind}', 'demo', '${status}', 25${extra ? `, ${extra}` : ""})`;
+    check("a queued companies pull and a queued people pull of one client side by side", (await codeOf(ins("CLTEST_A", "companies"))) === null && (await codeOf(ins("CLTEST_A", "people"))) === null);
+    check("... a second open pull of the same kind is refused", (await codeOf(ins("CLTEST_A", "companies", "running"))) === "23505");
+    check("a closed pull needs its finish time", (await codeOf(ins("CLTEST_B", "companies", "done"))) === "23514" && (await codeOf(ins("CLTEST_B", "companies", "done", "now()"))) === null);
+    check("a kind, a mode, a status and a size out of the lists are refused",
+      (await codeOf(`INSERT INTO clay_runs (client_tag, kind, mode, size_requested) VALUES ('CLTEST_C', 'jobs', 'demo', 1)`)) === "23514" &&
+        (await codeOf(`INSERT INTO clay_runs (client_tag, kind, mode, size_requested) VALUES ('CLTEST_C', 'people', 'test', 1)`)) === "23514" &&
+        (await codeOf(`INSERT INTO clay_runs (client_tag, kind, mode, status, size_requested) VALUES ('CLTEST_C', 'people', 'live', 'waiting', 1)`)) === "23514" &&
+        (await codeOf(`INSERT INTO clay_runs (client_tag, kind, mode, size_requested) VALUES ('CLTEST_C', 'people', 'live', 50001)`)) === "23514" &&
+        (await codeOf(`INSERT INTO clay_runs (client_tag, kind, mode, size_requested) VALUES ('cltest_c', 'people', 'live', 5)`)) === "23514");
+    check("a lead run's pull is found by its link", (await codeOf(`INSERT INTO clay_runs (client_tag, kind, mode, size_requested, filters) VALUES ('CLTEST_D', 'people', 'demo', 5, $1)`,
+      [JSON.stringify({ client_run: { id: "00000000-0000-4000-8000-0000000000cc", step: "people_linkedin" } })])) === null &&
+      (await c.query(`SELECT count(*)::int AS n FROM clay_runs WHERE filters -> 'client_run' ->> 'id' = '00000000-0000-4000-8000-0000000000cc'`)).rows[0].n === 1);
+    const { rows: [cr] } = await c.query(`INSERT INTO client_runs (client_tag, trigger, mode) VALUES ('CLTEST_E', 'run_now', 'preview') RETURNING id`);
+    check("a lead run's Clay step may name the clay_runs engine in lane 3; another engine is refused",
+      (await codeOf(`INSERT INTO client_run_steps (run_id, step, position, lane, engine) VALUES ($1, 'people_linkedin', 2, 3, 'clay_runs')`, [cr.id])) === null &&
+        (await codeOf(`INSERT INTO client_run_steps (run_id, step, position, lane, engine) VALUES ($1, 'companies_linkedin', 4, 3, 'clay_people_runs')`, [cr.id])) === "23514" &&
+        (await codeOf(`INSERT INTO client_run_steps (run_id, step, position, lane, engine) VALUES ($1, 'companies_linkedin', 4, 5, 'clay_runs')`, [cr.id])) === "23514");
+    check("clay_records and clay_client_records keep one row per record (and client)",
+      (await codeOf(`INSERT INTO clay_records (kind, clay_id, record, domain) VALUES ('companies', '900000001', '{}', 'demo-company-1.clay-demo.example')`)) === null &&
+        (await codeOf(`INSERT INTO clay_records (kind, clay_id, record) VALUES ('companies', '900000001', '{}')`)) === "23505" &&
+        (await codeOf(`INSERT INTO clay_records (kind, clay_id, record, domain) VALUES ('companies', '900000002', '{}', 'Upper.Example')`)) === "23514" &&
+        (await codeOf(`INSERT INTO clay_client_records (client_tag, kind, clay_id, company_key) VALUES ('CLTEST_A', 'people', '700000001', 'demo-company-1.clay-demo.example')`)) === null &&
+        (await codeOf(`INSERT INTO clay_client_records (client_tag, kind, clay_id) VALUES ('CLTEST_A', 'people', '700000001')`)) === "23505");
+  } finally {
+    await c.query("ROLLBACK").catch(() => {});
+    c.release();
+  }
+
+  section("M3. The widened checks are rebuilt from the live list (rolled back)");
+  const block = (start, end) => {
+    const i = file.indexOf(start);
+    const j = file.indexOf(end, i + 1);
+    return i >= 0 && j > i ? file.slice(i, j) : "";
+  };
+  const kindBlock = block("-- ── enrich_sources kind 'clay'", "-- ── client_run_steps engine");
+  const engineBlock = block("-- ── client_run_steps engine", "-- ── The switch and its settings");
+  check("158's two blocks found", kindBlock.includes("DO $$") && engineBlock.includes("DO $$"));
+  const d = await pool.connect();
+  try {
+    await d.query("BEGIN");
+    await d.query("SET LOCAL lock_timeout = '5s'");
+    // A kind production gained since 130, and no 'clay' yet: the block keeps the one and adds the other.
+    const live = (await d.query(`SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conname = 'enrich_sources_kind_check'`)).rows[0].d;
+    const kindsNow = [...live.matchAll(/'([^']*)'/g)].map((m) => m[1]).filter((k) => k !== "clay");
+    const rows = (await d.query(`SELECT count(*)::int AS n FROM enrich_sources WHERE kind = 'clay'`)).rows[0].n;
+    await d.query(`ALTER TABLE enrich_sources DROP CONSTRAINT enrich_sources_kind_check`);
+    await d.query(`ALTER TABLE enrich_sources ADD CONSTRAINT enrich_sources_kind_check CHECK (kind IN (${[...kindsNow, "zz_cltest_kind"].map((k) => `'${k}'`).join(", ")})) NOT VALID`);
+    await d.query(kindBlock);
+    const after = (await d.query(`SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conname = 'enrich_sources_kind_check'`)).rows[0].d;
+    check("enrich_sources: a kind added since 130 is kept, and 'clay' added", after.includes("'zz_cltest_kind'") && after.includes("'clay'") && kindsNow.every((k) => after.includes(`'${k}'`)) && rows >= 0,
+      after);
+    await d.query("SAVEPOINT shape");
+    await d.query(`ALTER TABLE enrich_sources DROP CONSTRAINT enrich_sources_kind_check`);
+    await d.query(`ALTER TABLE enrich_sources ADD CONSTRAINT enrich_sources_kind_check CHECK (kind <> '') NOT VALID`);
+    const odd = await failure(d.query(kindBlock));
+    check("... a kind check of another shape stops 158 and changes nothing", /is not a list of kinds, so it is left alone/.test(odd?.message ?? ""), odd?.message);
+    await d.query("ROLLBACK TO SAVEPOINT shape");
+    // The engine check: an engine added since 156 is kept.
+    const eLive = (await d.query(`SELECT conname, pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conname = 'client_run_steps_engine_check'`)).rows[0];
+    const enginesNow = [...eLive.d.matchAll(/'([^']*)'/g)].map((m) => m[1]).filter((e) => e !== "clay_runs");
+    await d.query(`ALTER TABLE client_run_steps DROP CONSTRAINT client_run_steps_engine_check`);
+    await d.query(`ALTER TABLE client_run_steps ADD CONSTRAINT client_run_steps_engine_check CHECK (engine IS NULL OR engine IN (${[...enginesNow, "zz_cltest_engine"].map((e) => `'${e}'`).join(", ")})) NOT VALID`);
+    await d.query(engineBlock);
+    const eAfter = (await d.query(`SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conname = 'client_run_steps_engine_check'`)).rows[0].d;
+    check("client_run_steps: an engine added since 156 is kept, and 'clay_runs' added", eAfter.includes("'zz_cltest_engine'") && eAfter.includes("'clay_runs'") &&
+      enginesNow.every((e) => eAfter.includes(`'${e}'`)), eAfter);
+    await d.query("SAVEPOINT shape2");
+    await d.query(`ALTER TABLE client_run_steps DROP CONSTRAINT client_run_steps_engine_check`);
+    await d.query(`ALTER TABLE client_run_steps ADD CONSTRAINT client_run_steps_engine_check CHECK (engine IN ('aiark_runs', 'push_batches')) NOT VALID`);
+    const odd2 = await failure(d.query(engineBlock));
+    check("... an engine check of another shape (no step without an engine) stops 158", /left alone/.test(odd2?.message ?? ""), odd2?.message);
+    await d.query("ROLLBACK TO SAVEPOINT shape2");
+    await d.query("SAVEPOINT shape3");
+    await d.query(`ALTER TABLE client_run_steps DROP CONSTRAINT client_run_steps_engine_check`);
+    await d.query(`ALTER TABLE client_run_steps ADD CONSTRAINT client_run_steps_engine_check CHECK (engine = 'aiark_runs') NOT VALID`);
+    const odd3 = await failure(d.query(engineBlock));
+    check("... and so does one it can't find as a list", /should have one engine check, it has 0/.test(odd3?.message ?? ""), odd3?.message);
+    await d.query("ROLLBACK TO SAVEPOINT shape3");
+  } finally {
+    await d.query("ROLLBACK").catch(() => {});
+    d.release();
+  }
+  const kindsBack = await defOf("public.enrich_sources", "enrich_sources_kind_check");
+  check("... all of it rolled back: the checks as 158 left them", kindsBack === kinds && (await defOf("public.client_run_steps", "client_run_steps_engine_check")) === engines);
+}
+
+// ── S. The settings route ───────────────────────────────────────────────────
+
+const ROUTE_KEYS = [
+  "company_pipeline", "people_pipeline", "personalisation", "spend_caps", "models", "linkedin_sources", "promotion",
+  "overlap_sharing", "weekly_topup", "never_contact_inboxes", "database_backfill", "question_variables", "new_lead_batches",
+  "aiark_clay_lists", "clay_search",
+];
+let savedRows = null;
+
+async function partS() {
+  section("S. The settings route: clay_search on the sheet");
+  savedRows = await all(`SELECT key, value, updated_by FROM enrich_settings WHERE key = ANY($1::text[])`, [ROUTE_KEYS]);
+  const { T, route, srcModule, call } = routeLoader("71000000-0000-4000-8000-0000000000cc");
+  const settings = await route("companies/settings");
+  const { settingsInputOf } = await srcModule("lib/companies/server.ts");
+  const row = async () => (await one(`SELECT value FROM enrich_settings WHERE key = 'clay_search'`))?.value ?? null;
+  T.role = "manager";
+  check("managers can't read or save the settings (403)", (await call(settings.GET)).status === 403 && (await call(settings.PUT, { body: { version: "x" } })).status === 403);
+  T.role = "admin";
+  let now = await call(settings.GET);
+  check("an admin reads clay_search as stored (off, no client)", now.status === 200 && same(now.body.value.clay_search, claySearchFrom(await row())) &&
+    now.body.value.clay_search.enabled === false, JSON.stringify(now.body?.value?.clay_search));
+  const edit = (f = () => {}) => {
+    const x = structuredClone(settingsInputOf(now.body.value));
+    f(x);
+    return { version: now.body.version, ...x };
+  };
+  check("the sheet's body carries clay_search", same(settingsInputOf(now.body.value).clay_search, now.body.value.clay_search));
+  const r0 = await row();
+  const nothing = await call(settings.PUT, { body: edit() });
+  check("a save that changes nothing writes nothing", nothing.status === 200 && (nothing.body.changes ?? []).length === 0 && same(await row(), r0));
+  await pool.query(`UPDATE enrich_settings SET value = value || '{"note": "kept by the save"}'::jsonb WHERE key = 'clay_search'`);
+  now = await call(settings.GET);
+  const was = now.body.value.clay_search;
+  const want = { reserve: was.reserve_pct === 20 ? 25 : 20, people: was.run_sizes.people === 150 ? 160 : 150, companies: was.run_sizes.companies === 400 ? 410 : 400 };
+  T.audits = [];
+  const on = await call(settings.PUT, {
+    body: edit((x) => Object.assign(x.clay_search, { enabled: true, tags: ["cltest_a"], reserve_pct: want.reserve, run_sizes: { people: want.people, companies: want.companies } })),
+  });
+  const r1 = await row();
+  check("switched on for a made-up client: saved, a key the sheet doesn't know kept, read by flagOn",
+    on.status === 200 && r1.enabled === true && same(r1.tags, ["CLTEST_A"]) && r1.reserve_pct === want.reserve && same(r1.run_sizes, { people: want.people, companies: want.companies }) &&
+      r1.note === "kept by the save" && settingsFrom(await all(`SELECT key, value FROM enrich_settings`)).flagOn("clay_search", "CLTEST_A"),
+    JSON.stringify({ status: on.status, r1, errors: on.body?.errors }));
+  const fmt = (n) => n.toLocaleString("en-US");
+  check("... each change in the audit line",
+    ["Clay searches off to on", "Clay searches' clients no client to CLTEST_A", `Clay results kept back (per cent) ${was.reserve_pct} to ${want.reserve}`,
+      `a lead run's Clay people ${fmt(was.run_sizes.people)} to ${fmt(want.people)}`, `a lead run's Clay companies ${fmt(was.run_sizes.companies)} to ${fmt(want.companies)}`]
+      .every((w) => (on.body.changes ?? []).includes(w)) && T.audits.some((a) => a.action === "enrich_settings" && /Clay searches off to on/.test(a.details)),
+    JSON.stringify(on.body?.changes));
+  now = await call(settings.GET);
+  const bad = await call(settings.PUT, { body: edit((x) => Object.assign(x.clay_search, { page_size: 501, reserve_pct: -1, enabled: "yes" })) });
+  check("bad values: refused (400) with every reason, nothing written", bad.status === 400 && (bad.body.errors ?? []).length === 3 && same(await row(), r1), JSON.stringify(bad.body?.errors));
+  const left = await call(settings.PUT, { body: edit((x) => { delete x.clay_search; }) });
+  check("a save that leaves clay_search out keeps it as stored", left.status === 200 && (left.body.changes ?? []).length === 0 && same(await row(), r1));
+  now = await call(settings.GET);
+  const part = await call(settings.PUT, { body: edit((x) => { x.clay_search = { enabled: false }; }) });
+  const r2 = await row();
+  check("a field left out of clay_search keeps its stored value", part.status === 200 && r2.enabled === false && same(r2.tags, ["CLTEST_A"]) && r2.reserve_pct === want.reserve, JSON.stringify(r2));
+  T.role = null;
+}
+
+async function restoreSettings() {
+  if (!savedRows) return;
+  for (const r of savedRows) {
+    await pool.query(`UPDATE enrich_settings SET value = $2::jsonb, updated_by = $3 WHERE key = $1`, [r.key, JSON.stringify(r.value), r.updated_by]);
+  }
+}
+
+// ── H. The worker's free reads ──────────────────────────────────────────────
+
+async function partH() {
+  section("H1. The heartbeat's Clay: /me once, the balance every 15 minutes, no email");
+  const clk = clock();
+  const tx = createClayDemoTransport({ key: KEY });
+  const client = createClay({ key: KEY, transport: tx, rps: 5, wait: clk.wait, now: clk.now });
+  const asked = [];
+  const clientFor = (mode, { env }) => {
+    asked.push(mode);
+    return env.CLAY_API_KEY === KEY ? { client } : { client: null, why: "Needs CLAY_API_KEY (set on the enrich-worker only)" };
+  };
+  const none = createClayHealth({ env: {}, clientFor, now: clk.now });
+  await none.tick();
+  check("no key: nothing asked, the heartbeat says so", asked.length === 0 && tx.state.calls.length === 0 && same(none.info(), {
+    key: false, demo: false, workspace: null, workspace_read_at: null, credits: null, error: null, calls: null,
+  }), JSON.stringify(none.info()));
+  const h = createClayHealth({ env: { CLAY_API_KEY: KEY }, clientFor, now: clk.now });
+  await h.tick();
+  const i1 = h.info();
+  check("with a key: the workspace (read once) and the credit balance, free", same(i1.workspace, { id: DEMO_WORKSPACE.id, name: DEMO_WORKSPACE.name }) && i1.credits?.balance === 4321 &&
+    tx.state.calls.map((c) => c.path).join(",") === "/me,/credits/balance" && i1.key === true && i1.error === null, JSON.stringify(i1));
+  check("... no email, no person's name, no key anywhere in it", !safeJson(i1).includes(DEMO_OWNER.email) && !safeJson(i1).includes(DEMO_OWNER.name) && !safeJson(i1).includes(KEY));
+  clk.t += 60_000;
+  await h.tick();
+  check("a minute later: nothing asked again", tx.state.calls.length === 2);
+  clk.t += CLAY_READ_EVERY_MS;
+  await h.tick();
+  check("15 minutes later: the balance again, never /me again", tx.state.calls.map((c) => c.path).join(",") === "/me,/credits/balance,/credits/balance");
+  const bad = createClay({ key: `${KEY}-old`, transport: tx, rps: 5, wait: clk.wait, now: clk.now });
+  const h2 = createClayHealth({ env: { CLAY_API_KEY: KEY }, clientFor: () => ({ client: bad }), now: clk.now });
+  await h2.tick();
+  const i2 = h2.info();
+  check("a key Clay refuses: the reason in plain words, nothing kept", i2.workspace === null && i2.credits === null && i2.error === "Clay refused the key (401): CLAY_API_KEY is missing, wrong or deleted.",
+    JSON.stringify(i2));
+  const n = tx.state.calls.length;
+  await h2.tick();
+  check("... not asked again before 15 minutes", tx.state.calls.length === n);
+  const h3 = createClayHealth({ env: { CLAY_API_KEY: KEY }, clientFor: () => { throw new Error(`boom ${KEY}`); }, now: clk.now });
+  await h3.tick();
+  check("an unexpected failure never throws and never quotes the key", h3.info().error === "Clay could not be read (an unexpected error)." && !safeJson(h3.info()).includes(KEY));
+
+  section("H2. The worker's wiring");
+  const w = source("scripts/enrich-worker.mjs");
+  check("the heartbeat carries clay (key set or not, workspace, credits), never the key's value",
+    w.includes("clay: clayHealth.info(),") && w.includes(`"AIARK_API_KEY", "CLAY_API_KEY"].map((k) => \`\${k} \${env[k] ? "set" : "missing"}\`)`) && !/env\.CLAY_API_KEY\s*[},)]/.test(w.replace(/Boolean\(env\.CLAY_API_KEY\)/g, "")));
+  check("its reads run beside the rows on their own timer, and a stopping worker waits for the one in flight",
+    w.includes("clayHealthInFlight = clayHealthStep();") && w.includes("await clayHealthInFlight;") && w.includes("createClayHealth({ env, shouldStop: () => shuttingDown })"));
+  check("no Clay search capability yet (the searches come next)", !w.includes(`CAPABILITIES.push(CLAY_SEARCH_CAPABILITY)`) && !w.includes(`"clay_search"`));
+  const lib = (f) => source(`scripts/lib/clay/${f}`);
+  check("scripts/lib/clay writes no console line; only clayFor (client.mjs) and the health reads (whether it is set) read CLAY_API_KEY",
+    ["client.mjs", "quota.mjs", "demo.mjs", "refusals.mjs", "health.mjs"].every((f) => !/console\./.test(lib(f))) &&
+      ["quota.mjs", "demo.mjs", "refusals.mjs"].every((f) => !lib(f).includes("env.CLAY_API_KEY")) && lib("client.mjs").includes("env.CLAY_API_KEY"));
+  const support = source("scripts/fixtures/test-support.mjs");
+  check("every test drops CLAY_API_KEY from its environment", /"CLAY_API_KEY",/.test(support));
+}
+
+// ── Run ─────────────────────────────────────────────────────────────────────
+
+const t0 = Date.now();
+try {
+  const ready = await one(`SELECT to_regclass('public.client_run_steps') IS NOT NULL AND to_regclass('public.enrich_settings') IS NOT NULL AS ok`);
+  if (!ready.ok) throw new Error("this database lacks 124 or 156: apply them before 158");
+  partA();
+  await partB();
+  await partM();
+  await partC();
+  await partS();
+  await partH();
+} catch (e) {
+  failed++;
+  console.log(`  FAIL the run stopped: ${e?.stack ?? e}`);
+} finally {
+  await restoreSettings().catch((e) => console.log(`  FAIL putting the settings back: ${e?.message ?? e}`));
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id LIKE 'cltest-%'`).catch(() => {});
+  const back = savedRows ? await all(`SELECT key, value FROM enrich_settings WHERE key = ANY($1::text[])`, [savedRows.map((r) => r.key)]) : [];
+  check("Z. every settings row the route reads is back as it was", savedRows !== null && savedRows.every((r) => same(back.find((b) => b.key === r.key)?.value, r.value)));
+  check("Z. no made-up clay_quota row is left", (await one(`SELECT count(*)::int AS n FROM clay_quota WHERE workspace_id LIKE 'cltest-%'`).catch(() => ({ n: -1 })))?.n === 0);
+  check("Z. nothing reached a network: no address but Clay's was asked, and each Clay request was refused here", net.other === 0 && net.dns === 0 && net.clay.length === 2,
+    JSON.stringify({ other: net.other, dns: net.dns, clay: net.clay.length }));
+  check("Z. the made-up key is in no console line", lines.length > 50 && !lines.some((l) => l.includes(KEY)), String(lines.length));
+  await pool.end();
+  for (const p of globalThis.__crPools ?? []) await p.end().catch(() => {});
+}
+console.log(`\n${passed} passed, ${failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+process.exit(failed ? 1 : 0);

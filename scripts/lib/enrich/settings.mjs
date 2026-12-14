@@ -36,6 +36,17 @@
 // is the switch "Clay lists in AI Ark searches" with its client list: for a
 // listed client, the AI Ark searches use its own Clay lists when nothing is
 // saved on the AI Ark tab (the one list order, standard-filters.mjs).
+//
+// clay_search (migration 158, seeded off; a missing row reads as off) is the
+// switch for the two Clay searches, "Find Companies from LinkedIn (Clay)" and
+// "Find People from LinkedIn (Clay)", with its client list and how they ask
+// Clay: results a page, people a company, the share of the period's results
+// kept back (the one limit on them: no other cap), the lead runs' sizes, the
+// longest query, the held records left out in a query, and whether a person's
+// company is fetched from Clay. claySearchFrom() reads it, cleanClaySearch()
+// checks the settings sheet's edits. clay_companies needs company pulls on for
+// the client; clay_people needs people runs and company pulls (each person's
+// company row is worked by the company pipeline).
 
 import { createHash } from "node:crypto";
 
@@ -78,7 +89,7 @@ export const FLAGS = [
   "company_pipeline", "auto_buy", "promotion", "promotion_push", "fit_gate", "fit_scoring",
   "linkedin_sources", "linkedin_companies", "linkedin_people",
   "overlap_sharing", "share_push", "share_tag_writes", "weekly_topup", "topup_pull", "never_contact_inboxes",
-  "aiark_clay_lists",
+  "aiark_clay_lists", "clay_search", "clay_companies", "clay_people",
 ];
 
 /** A sharing pool's name (overlap_sharing.pools), as fn_client_pool_value() reads it (134). */
@@ -104,6 +115,26 @@ const SUFFIX_TEXT = /^[A-Z0-9_&-]{1,16}$/;
 
 /** LinkedIn people runs buy at most this many people a company (D-P4-6): the newest Clay template's limit. */
 export const PEOPLE_PER_COMPANY = 13;
+
+/**
+ * The Clay searches' numbers (enrich_settings.clay_search, migration 158):
+ * each one's range. A stored value out of range reads as its default; a save
+ * out of range is refused.
+ *   page_size           results one call to Clay asks for (Clay: 500 a call on paid plans, 50 on Free and Trial)
+ *   people_per_company  the most people Find People keeps at one company
+ *   reserve_pct         the share of the period's search results a pull never goes under
+ *   run_size            a lead run's Clay step (run_sizes.people and run_sizes.companies); a pull's size has the same bounds
+ *   query_chars         the longest query sent to Clay (8,000 until the pilot shows longer is safe)
+ *   exclude_max         held records left out inside a query (Clay documents 1,000 identifiers a list)
+ */
+export const CLAY_SEARCH_RANGES = Object.freeze({
+  page_size: Object.freeze({ min: 1, max: 500 }),
+  people_per_company: Object.freeze({ min: 1, max: 100 }),
+  reserve_pct: Object.freeze({ min: 0, max: 90 }),
+  run_size: Object.freeze({ min: 1, max: 50_000 }),
+  query_chars: Object.freeze({ min: 1_000, max: 100_000 }),
+  exclude_max: Object.freeze({ min: 0, max: 1_000 }),
+});
 
 /**
  * The paid email steps with a daily cap of calls (spend_caps.vendor_calls_per_day,
@@ -139,9 +170,9 @@ function frozen(v) {
 
 /**
  * What applies until the table says otherwise: the values migrations 124 to
- * 126, 128 and 134 to 136 seed (126's fit settings, 128's LinkedIn ones and
- * 134 to 136's sharing, top-up and never-contact ones included, so the shape
- * is the same before they are applied).
+ * 126, 128, 134 to 136 and 158 seed (126's fit settings, 128's LinkedIn ones,
+ * 134 to 136's sharing, top-up and never-contact ones and 158's Clay searches
+ * included, so the shape is the same before they are applied).
  */
 export const SETTINGS_DEFAULTS = frozen({
   company_pipeline: {
@@ -224,6 +255,22 @@ export const SETTINGS_DEFAULTS = frozen({
    * while nothing is saved on the AI Ark tab. No migration: a missing row reads as this.
    */
   aiark_clay_lists: { enabled: false, tags: [] },
+  /**
+   * The Clay searches (158): off, no client. Small sizes for lead runs (200 people, 500 companies), 100
+   * results a page, 15% of the period's results kept back, queries of at most 8,000 characters holding at
+   * most 200 held records (only as many as fit), each person's company built from their job (free).
+   */
+  clay_search: {
+    enabled: false,
+    tags: [],
+    page_size: 100,
+    people_per_company: PEOPLE_PER_COMPANY,
+    reserve_pct: 15,
+    run_sizes: { people: 200, companies: 500 },
+    query_chars: 8000,
+    exclude_max: 200,
+    people_company_lookup: false,
+  },
   /** The excluded keywords of a client with no LinkedIn row (D-P4-5): empty until the seed writes them. */
   linkedin_starter_keywords: { items: [], version: null, source: null, sha256: null, seeded_at: null },
   /**
@@ -628,6 +675,86 @@ export function scraperCardsFrom(v) {
 }
 
 /**
+ * @typedef {{ enabled: boolean, tags: string[], page_size: number, people_per_company: number, reserve_pct: number,
+ *             run_sizes: { people: number, companies: number }, query_chars: number, exclude_max: number,
+ *             people_company_lookup: boolean }} ClaySearch
+ */
+
+/**
+ * The Clay searches' setting as stored (migration 158), laid over the
+ * defaults field by field: a value of the wrong type or out of range reads as
+ * its default, and a missing row reads as off with no client.
+ *
+ * @param {unknown} v
+ * @returns {ClaySearch}
+ */
+export function claySearchFrom(v) {
+  const s = objectOr(v);
+  const d = SETTINGS_DEFAULTS.clay_search;
+  const R = CLAY_SEARCH_RANGES;
+  const sizes = objectOr(s.run_sizes);
+  return {
+    enabled: bool(s.enabled, d.enabled),
+    tags: tagsOf(s.tags),
+    page_size: whole(s.page_size, R.page_size.min, R.page_size.max, d.page_size),
+    people_per_company: whole(s.people_per_company, R.people_per_company.min, R.people_per_company.max, d.people_per_company),
+    reserve_pct: whole(s.reserve_pct, R.reserve_pct.min, R.reserve_pct.max, d.reserve_pct),
+    run_sizes: {
+      people: whole(sizes.people, R.run_size.min, R.run_size.max, d.run_sizes.people),
+      companies: whole(sizes.companies, R.run_size.min, R.run_size.max, d.run_sizes.companies),
+    },
+    query_chars: whole(s.query_chars, R.query_chars.min, R.query_chars.max, d.query_chars),
+    exclude_max: whole(s.exclude_max, R.exclude_max.min, R.exclude_max.max, d.exclude_max),
+    people_company_lookup: bool(s.people_company_lookup, d.people_company_lookup),
+  };
+}
+
+/**
+ * The settings sheet's edits of the Clay searches, checked for a save. A
+ * field left out keeps its stored value (so an older sheet changes nothing it
+ * doesn't show); a field sent must be valid, or the save is refused with its
+ * reason, never quietly replaced.
+ *
+ * @param {unknown} input
+ * @param {unknown} stored  the clay_search value as stored (or undefined before 158)
+ * @returns {{ value: ClaySearch | null, errors: string[] }}
+ */
+export function cleanClaySearch(input, stored) {
+  if (!isObject(input)) return { value: null, errors: ["Clay searches: must be the switch, its client list and its numbers."] };
+  const v = /** @type {Record<string, unknown>} */ (input);
+  const before = claySearchFrom(stored);
+  const errors = [];
+  const c = checks(errors);
+  const R = CLAY_SEARCH_RANGES;
+  const pick = (key, read) => (v[key] === undefined ? before[key] : read(v[key]));
+  let sizes = before.run_sizes;
+  if (v.run_sizes !== undefined) {
+    if (!isObject(v.run_sizes)) {
+      errors.push("Clay searches: the lead runs' sizes must be a number of people and a number of companies.");
+    } else {
+      const rs = /** @type {Record<string, unknown>} */ (v.run_sizes);
+      sizes = {
+        people: rs.people === undefined ? before.run_sizes.people : c.num(rs.people, R.run_size.min, R.run_size.max, "Clay searches: a lead run's people"),
+        companies: rs.companies === undefined ? before.run_sizes.companies : c.num(rs.companies, R.run_size.min, R.run_size.max, "Clay searches: a lead run's companies"),
+      };
+    }
+  }
+  /** @type {ClaySearch} */
+  const value = {
+    enabled: pick("enabled", (x) => c.flag(x, "Clay searches")),
+    tags: pick("tags", (x) => c.tags(x, "Clay searches")),
+    page_size: pick("page_size", (x) => c.num(x, R.page_size.min, R.page_size.max, "Clay searches: results a page")),
+    people_per_company: pick("people_per_company", (x) => c.num(x, R.people_per_company.min, R.people_per_company.max, "Clay searches: people a company")),
+    reserve_pct: pick("reserve_pct", (x) => c.num(x, R.reserve_pct.min, R.reserve_pct.max, "Clay searches: the share of results kept back (per cent)")),
+    run_sizes: sizes,
+    query_chars: pick("query_chars", (x) => c.num(x, R.query_chars.min, R.query_chars.max, "Clay searches: the longest query (characters)")),
+    exclude_max: pick("exclude_max", (x) => c.num(x, R.exclude_max.min, R.exclude_max.max, "Clay searches: held records left out in a query")),
+    people_company_lookup: pick("people_company_lookup", (x) => c.flag(x, "Clay searches: fetching each person's company from Clay")),
+  };
+  return errors.length ? { value: null, errors } : { value, errors };
+}
+
+/**
  * The starter list of excluded keywords (enrich_settings.linkedin_starter_keywords)
  * as the LinkedIn seed wrote it: the items trimmed, once each (case aside), at
  * most 120 characters each and 2,000 in all; anything malformed reads as not
@@ -811,6 +938,7 @@ function tracksOf(v) {
  *   fit_gate_refresh: { pending: boolean, since: string | null },
  *   linkedin_sources: { enabled: boolean, tags: string[], people_per_company: number },
  *   aiark_clay_lists: { enabled: boolean, tags: string[] },
+ *   clay_search: ClaySearch,
  *   linkedin_starter_keywords: { items: string[], version: number | null, source: string | null, sha256: string | null, seeded_at: string | null },
  *   overlap_sharing: OverlapSharing,
  *   weekly_topup: WeeklyTopup,
@@ -1011,6 +1139,7 @@ export function settingsFrom(rows) {
     fit_gate_refresh,
     linkedin_sources,
     aiark_clay_lists,
+    clay_search: claySearchFrom(byKey.get("clay_search")),
     linkedin_starter_keywords: starterFrom(byKey.get("linkedin_starter_keywords")),
     overlap_sharing,
     weekly_topup,
@@ -1053,6 +1182,10 @@ export function settingsFrom(rows) {
  *   never_contact_inboxes   enabled, and the filter loaded (inboxPatternOf; no client list)
  *   aiark_clay_lists        enabled, tag on aiark_clay_lists.tags: the client's AI Ark searches use its
  *                           own Clay lists while nothing is saved on the AI Ark tab (P3)
+ *   clay_search             enabled, tag on clay_search.tags (the Clay searches' one switch, 158)
+ *   clay_companies          company_pipeline and clay_search both on for the client (Find Companies from LinkedIn (Clay))
+ *   clay_people             people_pipeline, company_pipeline and clay_search all on for the client (Find People from
+ *                           LinkedIn (Clay): each person's company row is worked by the company pipeline)
  * An unknown name throws, so a typo can't read as "off" silently.
  *
  * @param {Omit<PipelineSettings, "flagOn"> | PipelineSettings} settings  settingsFrom()'s value
@@ -1128,6 +1261,13 @@ export function flagOn(settings, name, tag, ctx = {}) {
     case "aiark_clay_lists":
       // Fails closed on a settings object made before P3 (no aiark_clay_lists key).
       return Boolean(t) && s.aiark_clay_lists?.enabled === true && listed(s.aiark_clay_lists?.tags);
+    case "clay_search":
+      // Fails closed on a settings object made before 158 (no clay_search key).
+      return Boolean(t) && s.clay_search?.enabled === true && listed(s.clay_search?.tags);
+    case "clay_companies":
+      return flagOn(s, "company_pipeline", t) && flagOn(s, "clay_search", t);
+    case "clay_people":
+      return flagOn(s, "people_pipeline", t) && flagOn(s, "company_pipeline", t) && flagOn(s, "clay_search", t);
     default:
       throw new Error(`Unknown switch "${name}"`);
   }

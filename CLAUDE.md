@@ -313,6 +313,12 @@ SHARE_PUSH_URL                # optional, enrich-worker only: the push route's a
 TOPUP_RUN_MODE                # optional, topup-worker: "demo" makes the pulls it starts demo runs (local work only)
 PLACES_FEED_KEY               # Bearer key of GET /api/targeting/places, the places feed the GMaps scraper (gmaps-ui) reads:
                               #   web service only (no worker), the same value on gmaps-ui; 32+ chars, unset/short = every call 503
+CLAY_API_KEY                  # enrich-worker ONLY: the Clay searches' Public API key (migration 158), sent only in Clay's
+                              #   clay-api-key header; never on the web service, never logged or stored. Set it in the
+                              #   Railway dashboard, not with a CLI flag that ends up in shell history
+CLAY_RPS                      # optional, enrich-worker: Clay calls a second (default 1; Clay allows 300 a minute per
+                              #   workspace, shared with every key and the CLI)
+CLAY_DEMO                     # optional: "1" turns on demo Clay searches with made-up records (local work only)
 ```
 
 ⚠ **Env vars are per-service on Railway.** A var the crons have is not
@@ -933,6 +939,10 @@ say how each part was built, in detail.
   stopping at the first good email), sized by its credits, bought with no Buy
   click; (4) Google Maps, which a run can't start yet (P11): it counts the
   deliveries during the run and asks for the scrape (a needs-attention line).
+  When the two LinkedIn steps move to Clay (step 4 of the Clay work), the lanes
+  change as "Lane plan for the Clay steps" says (under "Clay search"): decision
+  makers follow the AI Ark company pull in lane 2, and lane 3 holds the two
+  Clay pulls. Not built yet: the code above is still the lanes in force.
 - **The money is A4's; no new cap.** Run now fixes the run's credits:
   `usd_per_client` ($100) at `usd_per_credit`, split 40/30/30 over the paid
   steps that are on (people, companies, decision makers; a share with no step
@@ -5257,6 +5267,196 @@ one order (`filtersFor` in `scripts/lib/aiark/standard-filters.mjs`, written onc
   the settings sheet with the switch); `test-linkedin.mjs` Q4, Q5 (read live) and Q7
   (LinkedIn's new order: a save first, the Clay lists second, the standard lists third;
   keywords and the competitors list with each).
+
+### Clay search: Find Companies and Find People from LinkedIn (Clay) (migration 158; phase 1, 2026-12-14)
+
+2026-12-14, the user: "lets build the linkedin pull from clay instead of ai ark build
+now". The LinkedIn pull moves from AI Ark ("LinkedIn (AI Ark data)", above) to Clay's
+own search, run from the Clay tab as two pulls: **Find Companies from LinkedIn (Clay)**
+and **Find People from LinkedIn (Clay)**. Five phases: (1) the Clay client and the
+settings, this section; (2) the two pulls on the Clay tab; (3) LinkedIn (AI Ark data)
+off the screens (migration 159); (4) the lead runs' two LinkedIn steps on Clay; (5) the
+docs and the tests. **Phase 1 searches nothing and spends nothing**: no route, no
+worker loop and no screen starts a Clay search yet. AI Ark's own pulls stay on the AI Ark
+tab.
+
+- **Clay's API** (developers.clay.com and its OpenAPI spec, read 2026-12-14; not yet
+  called with a live key: the pilot confirms each shape). Base
+  `https://api.clay.com/public/v0`; the key in the header `clay-api-key: <key>` (not
+  Bearer). `POST /search/query-mode {query}` makes a search and answers `{search_id,
+  source_type}` (free). `POST /search/query-mode/{id}/run {limit 1-500,
+  clamp_to_search_limit}` answers the next page: `{data, has_more, source_type,
+  exhaustion_reason (query_limit | no_more_results), period_quota?, search_quota?}`. A
+  search reads **forward only**: no cursor, a page can't be asked for again. `GET /me`
+  (the key's workspace) and `GET /credits/balance` (data credits) are free; both also
+  carry the key owner's email, which is never kept. 300 requests a minute per
+  workspace, shared by every key and by the Clay CLI another session uses.
+- **The client** (`scripts/lib/clay/client.mjs`: `createClay`, `clayFor(mode)`). One
+  call at a time per process, at most `CLAY_RPS` a second (default 1); `clayFor("live")`
+  keeps one live client a process, so every caller shares that pace. Answers, each a
+  `ClayError` whose `kind` the engine acts on:
+  - **429** (`rate`): waited out in place, Retry-After first, else 2, 4, 8 s, with a
+    little jitter; at most 60 s a wait, 3 waits and 2 minutes in all (`RATE_LIMIT_RETRY`
+    in `http.mjs`). Never charged. **Every wait ends at once when the caller's
+    `shouldStop()` turns true** (`stopped`), so a worker being stopped never sits out a
+    long wait.
+  - **400** (`bad_request`): Clay's message, nothing charged, not sent again.
+  - **401, 403** (`key`): the key is missing, wrong, deleted, or has no access.
+  - **402** (`quota`): Clay's message names the limit (`quota402`, below). One is handled
+    in place: a per-request 402 with more than 50 asked is asked once more with 50 (Free
+    and Trial allow 50 a request and 50 a search; paid plans 500 a request), and the
+    answer says `requestMax: 50`.
+  - **404** on a run (`expired`): the search expired or is unknown; phase 2 makes it
+    again. On a create: no workspace for the key (`key`).
+  - **5xx or no answer**: on a create, asked once more after 2 s (a create spends
+    nothing). On a run, asked once more **only because no data came back**, and the
+    failed call counts as **possibly charged** (`possiblyCharged`: a retry re-serves the
+    same page, and Clay may count it twice when the failure came after billing). A
+    stopping worker never asks again. **3 such pages in a row stop a pull**
+    (`lostPageStreak`, `LOST_PAGES_MAX`).
+  - **A 200 with no list of results**: the page was served and is gone: counted as
+    possibly charged, never asked again.
+- **The key** lives only in the enrich-worker's environment (`CLAY_API_KEY`), set in
+  the Railway dashboard (not with a CLI flag, which ends up in shell history); never on
+  the web service. If a local copy is ever needed: a file of mode 600 outside the repo
+  and outside `~/.config/clay` (the Clay CLI's own folder). It goes in the
+  `clay-api-key` header and nowhere else: never in a message, a log line, the heartbeat,
+  a stats object or the database. `keyProblem` refuses a key with a space or a line
+  break before any request (Node's fetch would quote the header in its own error); every
+  text built from an answer passes through the client's `scrub`, which replaces the key;
+  a network error never uses the error's own message. The live-client cache tells keys
+  apart by a 12-character sha256 fingerprint. The worker logs only "CLAY_API_KEY set" or
+  "missing". Tests make a key up at run time and search every console line for it.
+- **The allowance** (`scripts/lib/clay/quota.mjs`, table `clay_quota`). Clay counts
+  **results, not dollars**: every person or company a run returns counts once against
+  the workspace's period quota, including rows we then skip. Plans (Clay's docs): Free
+  100 per rolling 30 days; Trial 10,000; Paid 1,000,000 per rolling 30 days (ages out
+  daily at midnight UTC); legacy paid (Starter, Explorer, Pro) 1,000,000 a calendar
+  year, reset January 1 UTC (the 12-07 test search read "1M a year": most likely this);
+  Enterprise 10,000,000 per 30 days. `period_quota` comes back on run answers only and
+  is optional: each one is kept (`recordPeriodQuota`), and **an answer without one keeps
+  the last allowance read** (check issue 7c).
+  - **The reserve, the one limit (no other cap):** a pull never takes the workspace
+    under `clay_search.reserve_pct` (15) of the period's limit. Each page asks for no
+    more than the room above it (`pageAsk`); with no room the pull stops: "Stopped:
+    pulling more would leave under 15% of Clay's search results for this period (it
+    resets on …)". A Start for more than the room is refused with the largest size
+    allowed (`startRoom`). While the allowance is unknown, or last read over an hour ago
+    (others share it), a page asks for 25 at most, to learn it.
+  - **A 402** (`quota402`; the engine calls `pauseAfter402`, which reads the free credit
+    balance and calls `recordClayPause`): Clay's message is stored (at most 500
+    characters) and shown as Clay wrote it. **Only a 402 that names the period's limit
+    pauses until its reset** (the first date the message states that is still ahead,
+    else the last reset read while still ahead); any other (per search, credits or a
+    usage limit, a per-request one already asked again with 50, or words it can't read)
+    **pauses until a person clears it**. The credit balance read with it (data credits,
+    and the key owner's monthly limit; a failed read is left out) is kept beside the
+    pause (never an email), to tell which limit was hit. A pause covers every Clay pull
+    of the workspace. Until phase 2's screen has a button, an admin clears one in the
+    SQL editor (with a go):
+    ```sql
+    UPDATE clay_quota SET paused_at = NULL, paused_until = NULL, cleared_at = now()
+     WHERE workspace_id = '<id>' AND demo = false AND paused_at IS NOT NULL;
+    ```
+- **Refusals** (`scripts/lib/clay/refusals.mjs`, the words the routes will answer and
+  the lead runs will keep): `claySwitchRefusal` (company pulls for companies; people
+  runs and company pulls for people, since each person's company row is worked by the
+  company pipeline; then the Clay switch and its list: `pulls_off`, `not_listed`,
+  `people_off`, `people_not_listed`, `clay_off`, `clay_not_listed`) and
+  `clayStateRefusal` (`worker_clay`: the worker lacks the `clay_search` capability,
+  which phase 2's loop adds; `clay_key`: no key on the worker; `clay_paused`;
+  `clay_quota`: the reserve, with the largest size allowed).
+- **The worker's free reads** (`scripts/lib/clay/health.mjs`, a step every 60 s beside
+  the rows, not awaited, waited for at shutdown): with `CLAY_API_KEY` set, the key's
+  workspace once (`GET /me`, tried again every 15 minutes until it answers) and the data
+  credits every 15 minutes (`GET /credits/balance`), never on every heartbeat. The
+  heartbeat's `info.clay`: `key` (set or not), `demo`, `workspace {id, name}`, `credits
+  {balance, action_balance, user_limit, user_balance, read_at}`, `error` (the last
+  failed read in plain words) and the calls made. No email, no person's name, no key.
+  The Companies tab's `workerView` reads it as `clay`. Check after an upload:
+  `SELECT info->'clay' FROM enrich_worker_state ORDER BY last_seen DESC LIMIT 1;`
+- **The setting** (`enrich_settings.clay_search`, seeded off by 158; read by
+  `claySearchFrom` in `scripts/lib/enrich/settings.mjs`, saved through the settings
+  sheet's "Clay searches" block, checked by `cleanClaySearch`; a field left out keeps
+  its stored value, a key the sheet doesn't know is kept). Defaults, all editable:
+  `enabled` false, `tags` none; `page_size` 100 (1 to 500); `people_per_company` 13 (1
+  to 100); `reserve_pct` 15 (0 to 90); `run_sizes` people 200, companies 500 (1 to
+  50,000: small on purpose until the pilot); `query_chars` 8,000 (1,000 to 100,000:
+  raised only after the pilot runs the largest client's query); `exclude_max` 200 (0 to
+  1,000); `people_company_lookup` false (a person's company row is built from their job,
+  free; on: fetched from Clay at 1 result each). Switches: `clay_search` (on and
+  listed), `clay_companies` (with company pulls), `clay_people` (with people runs and
+  company pulls). The queries come from each client's Clay lists
+  (`client_linkedin_settings.clay_filters` with its places and keywords, through the one
+  list order), not the AI Ark tab's saved filters, unless a save exists (the order
+  above).
+- **Migration 158** (placeholder number; apply after 156, which it widens): `clay_runs`
+  (one row per pull, either kind, live or demo: status, size 1 to 50,000, its tables and
+  deliveries, the workspace, `queries` (one per role or place group, with its search id
+  and how far it was read), `filters` (with `client_run` when a lead run started it,
+  indexed), `progress` (the page in flight, the run of failed pages), the counters
+  `fetched`, `written`, `already_held`, `seen_before`, `over_room`, `skipped`,
+  `lost_results`, `company_lookups`, claim and retry fields; one open pull per client
+  and kind); `clay_records` (every record once per kind and Clay id: domain, LinkedIn key,
+  the record, first pull, times seen); `clay_client_records` (which client got which
+  record, with the dedupe keys `domain`, `linkedin_key`, `company_key`, `name_key`, the
+  row made, what the first pull did with it; the client's newest go into the next
+  query's exclusions); `clay_quota` (above). `enrich_sources` kind `'clay'` and
+  `client_run_steps` engine `'clay_runs'`: **each check is rebuilt from its live
+  definition** (read with `pg_get_constraintdef`, the new value added), so a value
+  production gained since is kept; a check of any other shape stops the migration and
+  changes nothing. `client_linkedin_settings.clay_search` (jsonb, an object or null):
+  each client's original Clay settings for when the seed can read the Clay copy (outside
+  the repo); null for every client, nothing reads it yet. Server-only (RLS on, no
+  policy, nothing for anon or authenticated, any sequence they own revoked too: none
+  today). Idempotent, with an end-state check that rolls everything back if the result
+  is not exactly that.
+- **Lane plan for the Clay steps** (decided now, built in phase 4; 158 needs no new
+  lane, so the lane check stays 1 to 4): lane 1 `people_aiark`, then `push` (as now);
+  lane 2 `companies_aiark`, then `decision_makers` (decision makers need AI Ark company
+  ids, so they wait for the AI Ark company pull and its rows' first pass only, counting
+  AI Ark rows, never for a Clay pull they can't use); lane 3 `people_linkedin`, then
+  `companies_linkedin` (both Clay pulls, engine `clay_runs`, in the client's order: they
+  share Clay's allowance, its pause and the one Clay loop, and spend no AI Ark credits,
+  so no AI Ark step waits on them and they wait on none); lane 4 `companies_maps` (as
+  now). Phase 4 also keeps `PAID_STEPS` for money and adds a separate list of the steps
+  that start an engine (the paid steps and the two Clay steps) where a step's start, the
+  run's end and the engine read use it, and adds `src/lib/client-runs/types.ts`'s engine
+  union.
+- **Left to the next phases** (the plan's check, issues 1 to 9): the query builder
+  (`fields.mjs` pinning Clay's value lists, `query.mjs`), which must decide what gives
+  way when a query is too long: held records left out only up to the room left, then
+  excluded keywords moved to the check after the pull, and a pull blocked only when the
+  filters alone don't fit (issue 1); Find People rows filling P#1 (the People table's
+  source object) from the matched current job, so the paid Current Employer step is
+  skipped, and the per-company room grouped by company domain, else company name (issue
+  2); the worker's Clay loop with `await` at shutdown, a Clay idle flag and a due check
+  in the drain, and uploads only when no Clay pull is mid-page (issue 3); the input keys
+  `clay_id`, `clay_run`, `person_clay_id` and `clay_run` passed to the keyword check
+  (issue 4); the lanes above (issue 5).
+- **Cost after a pull:** Clay returns no emails, so every Clay person goes to the email
+  finders: about 2.9 paid finder and checker calls a person, so roughly 8 per new
+  approved email (a loose estimate from 11-30 to 12-12). The pilot's go names that
+  spend: the finder and Enrichley calls for its people, and the company steps for its
+  new companies.
+- **Deploy order, phase 1** (each with a go; nothing is spent): 158 in the SQL editor
+  (after 156; renumber it at the push, with its header, `scripts/test-clay.mjs`, which
+  reads it by path, and the "158" in comments and words); the push (the web: the
+  settings sheet's block); you or the owner make a new Clay key in the chosen workspace
+  and save it as `CLAY_API_KEY` on the enrich-worker in the Railway dashboard; the
+  enrich-worker uploaded from a clean clone (`railway up --service enrich-worker
+  --environment production --detach`); its heartbeat then shows the key held and the
+  workspace (the query above).
+- **Tests:** `scripts/test-clay.mjs` (local database only, under the shared lock; the
+  stand-in `scripts/lib/clay/demo.mjs`, fetch and DNS refused, a key made up at run
+  time): the setting and its save, the switches, every answer above on the stand-in
+  (429 with and without Retry-After, the bounds, a stop ending a wait; a 5xx or no
+  answer before and after billing, twice, and while stopping; a 200 with no list; each
+  402; 404, 400, 401, 403), paging to its end, one call at a time at its pace, the
+  reserve, the pause and its clearing in `clay_quota`, 158 (server-only, applied twice,
+  each widened check rebuilt from the live list in rolled-back transactions, a check of
+  another shape refused), the route's save with its audit line, the worker's free reads,
+  and the key in no error, result, stats object or console line.
 
 ### Inbound URLs (migration 129)
 

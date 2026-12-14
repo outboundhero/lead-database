@@ -35,6 +35,8 @@ export const PAID_KEYS = [
   "FINDYMAIL_API_KEY", "PROSPEO_API_KEY", "ANYMAIL_FINDER_API_KEY", "ENRICHLEY_API_KEY", "ICYPEAS_API_KEY",
   // The share push's key and address (overlap sharing): no test asks a real web app to push.
   "SHARE_PUSH_KEY", "SHARE_PUSH_URL",
+  // The Clay searches' key (158): no test calls Clay; they use the stand-in (scripts/lib/clay/demo.mjs).
+  "CLAY_API_KEY",
 ];
 export function dropPaidKeys() {
   for (const k of PAID_KEYS) delete process.env[k];

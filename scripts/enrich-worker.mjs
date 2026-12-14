@@ -160,6 +160,13 @@
 // finished pull's people with an email go to the database with no button (this
 // app's /api/aiark/add/auto; the same key on the web service). The same pair
 // has the worker ask for uploads' found emails to be added (/api/uploads/found/auto).
+// CLAY_API_KEY — the Clay searches' key (migration 158), on this service only
+// (never the web's): it goes in Clay's clay-api-key header and nowhere else,
+// never in a log line, the heartbeat or the database. With it, the worker reads
+// the key's workspace once at the start and the free credit balance every 15
+// minutes, for the heartbeat (info.clay); nothing is searched or spent yet.
+// CLAY_RPS (1): Clay calls a second. CLAY_DEMO=1: demo Clay searches with
+// made-up records (local work only).
 // ENRICH_CONCURRENCY (6), ENRICH_POLL_MS (2000: the wait when nothing is
 // claimable), ENRICH_STALE_MIN (15), ENRICH_WORKER_ID ("enrich-worker"),
 // ENRICH_ONCE=1 (drain the queue, then exit).
@@ -204,6 +211,7 @@ import { SHARE_UNREADY } from "./lib/share/db.mjs";
 import { QUESTION_JOBS_CAPABILITY, questionStep } from "./lib/questions/jobs.mjs";
 import { cardsConfig, runScraperCards, safeText, SCRAPER_CARDS_CAPABILITY } from "./lib/enrich/scraper-cards.mjs";
 import { advanceClientRuns, CLIENT_RUNS_CAPABILITY, releaseLease } from "./lib/client-runs/advance.mjs";
+import { createClayHealth } from "./lib/clay/health.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
 
 const env = process.env;
@@ -666,6 +674,9 @@ async function heartbeat({ starting = false, stopping = false } = {}) {
     scraper_cards: { missing: cardsConfig(env).missing, origin: cardsConfig(env).origin, ...cardsState },
     // Lead runs (156): the step's counters, whether this worker holds the lease, and its last error.
     client_runs: { ...clientRunsState },
+    // Clay (158): CLAY_API_KEY set or not (never its value), the key's workspace (read once), its data credits (read
+    // every 15 minutes), why the last free read failed, and this process's Clay calls. Never the key owner's email.
+    clay: clayHealth.info(),
     host: os.hostname(),
     pid: process.pid,
     stopped: stopping,
@@ -1106,6 +1117,28 @@ async function clientRunsStep() {
   }
 }
 
+// ── Clay's free reads (migration 158) ───────────────────────────────────────
+// A look every 60 s, not awaited, with a busy flag (scripts/lib/clay/health.mjs).
+// With CLAY_API_KEY set: the key's workspace once (GET /me, tried again every
+// 15 minutes until it answers) and the data credit balance every 15 minutes
+// (GET /credits/balance), both free, for the heartbeat. Without it nothing is
+// asked. Nothing here searches or spends; a stopping worker ends its waits.
+
+const CLAY_HEALTH_LOOK_MS = 60_000;
+const clayHealth = createClayHealth({ env, shouldStop: () => shuttingDown });
+let clayHealthBusy = false;
+let clayHealthInFlight = Promise.resolve();
+
+async function clayHealthStep() {
+  if (clayHealthBusy) return;
+  clayHealthBusy = true;
+  try {
+    await clayHealth.tick(); // never throws; a failed read is in the heartbeat's info.clay.error
+  } finally {
+    clayHealthBusy = false;
+  }
+}
+
 // ── Template rows waiting on a key or a cap: queued again once it cleared ───
 
 let sweepBusy = false;
@@ -1258,7 +1291,7 @@ function untilWoken(seen, ms) {
 
 async function main() {
   log(`enrich-worker ${WORKER_ID}: concurrency ${CONCURRENCY}, keys: ` +
-    [...PROVIDER_KEYS, "AIARK_API_KEY"].map((k) => `${k} ${env[k] ? "set" : "missing"}`).join(", ") +
+    [...PROVIDER_KEYS, "AIARK_API_KEY", "CLAY_API_KEY"].map((k) => `${k} ${env[k] ? "set" : "missing"}`).join(", ") +
     (env.AIARK_DEMO === "1" ? ", AI Ark demo on" : "") + (ONCE ? " (drain and exit)" : ""));
   await heartbeat({ starting: true });
   lastBeat = Date.now();
@@ -1272,6 +1305,7 @@ async function main() {
   let lastQuestion = 0;
   let lastCards = 0;
   let lastClientRuns = 0;
+  let lastClayHealth = 0;
   while (!shuttingDown) {
     try {
       if (!questionBusy && Date.now() - lastQuestion > (questionState.idle ? QUESTION_IDLE_MS : 0)) {
@@ -1310,6 +1344,11 @@ async function main() {
         lastClientRuns = Date.now();
         // A look still busy keeps its own promise, so a stopping worker waits for it.
         if (!clientRunsBusy) clientRunsInFlight = clientRunsStep();
+      }
+      if (Date.now() - lastClayHealth > CLAY_HEALTH_LOOK_MS) {
+        lastClayHealth = Date.now();
+        // Its reads are free and rare (health.mjs decides when); a stopping worker waits for the one in flight.
+        if (!clayHealthBusy) clayHealthInFlight = clayHealthStep();
       }
       // The 60-second block and the heartbeat, beside the rows (not awaited): each starts when its time has come.
       if (!housekeepingBusy) housekeepingInFlight = housekeeping();
@@ -1358,6 +1397,8 @@ async function main() {
   await clientRunsInFlight;
   await releaseLease(clientRunsPool, CLIENT_RUNS_OWNER).catch(() => {});
   await clientRunsPool.end().catch(() => {});
+  // And Clay's free read in flight: told to stop, its waits end at once and it asks nothing more.
+  await clayHealthInFlight;
   // The 60-second block and the heartbeat in flight end first, so the stopping heartbeat is the last one written,
   // then their pool closes.
   await housekeepingInFlight;

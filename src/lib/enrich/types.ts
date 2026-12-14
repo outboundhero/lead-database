@@ -89,6 +89,17 @@ export interface WorkerState {
     upload_people?: { found_auto?: boolean } | null;
     /** The last Reoon balance the worker read for the company pipeline's checks. */
     reoon?: { daily?: number | null; instant?: number | null; read_at?: string | null } | null;
+    /**
+     * Clay's free reads (scripts/lib/clay/health.mjs, migration 158's searches): CLAY_API_KEY set or not (never its
+     * value), the key's workspace, the data credits and why the last read failed. Never an email.
+     */
+    clay?: {
+      key?: boolean;
+      demo?: boolean;
+      workspace?: { id?: string; name?: string | null } | null;
+      credits?: { balance?: number | null; read_at?: string | null } | null;
+      error?: string | null;
+    } | null;
   };
 }
 

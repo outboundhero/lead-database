@@ -59,6 +59,16 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     makes the row), the switch "Clay lists in AI Ark searches" and its client
 //     list: a listed client's AI Ark searches use its own Clay lists while
 //     nothing is saved on the AI Ark tab. Written only when it changes.
+//     Also optional, left out = kept as stored: clay_search (migration 158,
+//     seeded off; checked by scripts/lib/enrich/settings.mjs cleanClaySearch):
+//     the Clay searches' switch ("Find Companies / Find People from LinkedIn
+//     (Clay)"), its client list, results a page (1 to 500), people a company
+//     (1 to 100), the share of Clay's period results kept back (0 to 90 per
+//     cent), the lead runs' Clay sizes (people, companies: 1 to 50,000), the
+//     longest query (1,000 to 100,000 characters), the held records left out
+//     in a query (0 to 1,000) and whether each person's company is fetched from
+//     Clay. A field left out keeps its stored value; written only when it
+//     changes. No Clay key is read or sent here.
 
 export const dynamic = "force-dynamic";
 

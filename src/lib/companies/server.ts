@@ -6,6 +6,7 @@ import { companyPullFilters } from "../../../scripts/lib/aiark/start-company-pul
 import { standardFor } from "../../../scripts/lib/aiark/standard-filters.mjs";
 import { bareDomain } from "../../../scripts/lib/enrich/domain.mjs";
 import {
+  cleanClaySearch,
   cleanNeverContactInboxes,
   cleanOverlapSharing,
   cleanVendorCaps,
@@ -24,6 +25,7 @@ import {
   EFFORTS,
   MODEL_STEPS,
   VENDOR_CAPS,
+  type ClaySearchSettings,
   type CompaniesPage,
   type CompanyCountResult,
   type CompanyCounts,
@@ -187,12 +189,13 @@ export function companyPlanView(...args: Parameters<typeof companyPlan>): Compan
  * database_backfill: 138, read by scripts/lib/backfill/settings.mjs, since the
  * worker's settingsFrom does not know it; question_variables: 139, read by
  * scripts/lib/questions/settings.mjs, for the same reason; new_lead_batches:
- * 153, read by scripts/lib/new-leads/settings.mjs, for the same reason).
+ * 153, read by scripts/lib/new-leads/settings.mjs, for the same reason;
+ * clay_search: 158, the Clay searches' switch, seeded off).
  */
 const SETTING_KEYS = [
   "company_pipeline", "people_pipeline", "personalisation", "spend_caps", "models", "linkedin_sources", "promotion",
   "overlap_sharing", "weekly_topup", "never_contact_inboxes", "database_backfill", "question_variables", "new_lead_batches",
-  "aiark_clay_lists",
+  "aiark_clay_lists", "clay_search",
 ];
 /** The largest pull in the settings, the size of one part of a pull: aiark_company_runs.size_requested takes at most 10,000. */
 export const PULL_SIZE_LIMIT = 10_000;
@@ -229,6 +232,8 @@ export function normalizeSettings(rows: { key: string; value: unknown }[]): Pipe
     linkedin_sources: { enabled: s.linkedin_sources.enabled, tags: [...s.linkedin_sources.tags], people_per_company: s.linkedin_sources.people_per_company },
     // A missing row (before its first save) reads as switched off.
     aiark_clay_lists: { enabled: s.aiark_clay_lists.enabled, tags: [...s.aiark_clay_lists.tags] },
+    // The Clay searches (158): a missing row (before 158) reads as off with no client.
+    clay_search: { ...s.clay_search, tags: [...s.clay_search.tags], run_sizes: { ...s.clay_search.run_sizes } },
     // Promotion's switch and client list, the push into campaigns (140), and what the sheet says of it; min_fit_score
     // and batch_max stay server side.
     promotion: {
@@ -368,6 +373,8 @@ type SettingsRows = {
   linkedin_sources?: Record<string, unknown>;
   /** Only when the sheet sent it and it changes (P3: the row is made by its first save). */
   aiark_clay_lists?: Record<string, unknown>;
+  /** Only when the sheet sent it and it changes (158 seeds the row off). */
+  clay_search?: Record<string, unknown>;
   /** The four below: only when the sheet sent them and they change. */
   promotion?: Record<string, unknown>;
   overlap_sharing?: Record<string, unknown>;
@@ -396,6 +403,9 @@ const PEOPLE_PER_COMPANY_MAX = 100;
  * stored), and the row is written only when they change. So is
  * aiark_clay_lists (P3, "Clay lists in AI Ark searches": the switch and its
  * client list), written only when it changes; its first save makes its row.
+ * So is clay_search (158, the Clay searches: the switch, its client list and
+ * its numbers, checked by settings.mjs cleanClaySearch): a field left out
+ * keeps what is stored, and the row is written only when it changes.
  */
 export function cleanSettingsInput(
   input: unknown,
@@ -493,6 +503,14 @@ export function cleanSettingsInput(
       const cl = raw as Record<string, unknown>;
       clayLists = { enabled: bool(cl.enabled, "Clay lists in AI Ark searches"), tags: cleanTags(cl.tags, "Clay lists in AI Ark searches", errors) };
     }
+  }
+  // The Clay searches (158): the switch, its client list and its numbers, checked by settings.mjs against the row as
+  // stored (a field left out keeps its stored value). Left out (an older sheet): kept as stored, not written.
+  let claySearch: ClaySearchSettings | null = null;
+  if (body.clay_search !== undefined) {
+    const v = cleanClaySearch(body.clay_search, stored.clay_search);
+    if (v.value) claySearch = v.value as ClaySearchSettings;
+    else errors.push(...v.errors);
   }
   // Promotion into leads (126): the switch and its client list, as the other
   // pipeline switches, and the push of the leads it adds into the clients'
@@ -628,6 +646,22 @@ export function cleanSettingsInput(
     diff("Clay lists in AI Ark searches", a0.enabled, clayLists.enabled, said);
     diff("Clay lists in AI Ark searches' clients", a0.tags, clayLists.tags, listText);
     clayListsChanged = changes.length > beforeClayLists;
+  }
+  const beforeClaySearch = changes.length;
+  let claySearchChanged = false;
+  if (claySearch) {
+    const cs0 = current.clay_search;
+    diff("Clay searches", cs0.enabled, claySearch.enabled, said);
+    diff("Clay searches' clients", cs0.tags, claySearch.tags, listText);
+    diff("Clay results a page", cs0.page_size, claySearch.page_size, fmt);
+    diff("people a company (Clay)", cs0.people_per_company, claySearch.people_per_company);
+    diff("Clay results kept back (per cent)", cs0.reserve_pct, claySearch.reserve_pct);
+    diff("a lead run's Clay people", cs0.run_sizes.people, claySearch.run_sizes.people, fmt);
+    diff("a lead run's Clay companies", cs0.run_sizes.companies, claySearch.run_sizes.companies, fmt);
+    diff("longest Clay query (characters)", cs0.query_chars, claySearch.query_chars, fmt);
+    diff("held records left out in a Clay query", cs0.exclude_max, claySearch.exclude_max, fmt);
+    diff("fetching each person's company from Clay", cs0.people_company_lookup, claySearch.people_company_lookup, said);
+    claySearchChanged = changes.length > beforeClaySearch;
   }
   // The four rows below are written only when they change (a save of the
   // sheet that leaves them alone writes nothing to them).
@@ -767,6 +801,8 @@ export function cleanSettingsInput(
       models,
       ...(linkedin ? { linkedin_sources: { ...obj(stored.linkedin_sources), ...linkedin } } : {}),
       ...(clayLists && clayListsChanged ? { aiark_clay_lists: { ...obj(stored.aiark_clay_lists), ...clayLists } } : {}),
+      // Keys a later step adds to the row (anything the sheet doesn't edit) stay as stored.
+      ...(claySearch && claySearchChanged ? { clay_search: { ...obj(stored.clay_search), ...claySearch } } : {}),
       // The rest of the row (batch_max, require_question, source_label, min_fit_score) stays as stored.
       ...(promotion && promotionChanged ? { promotion: { ...obj(stored.promotion), ...promotion } } : {}),
       ...(sharing && sharingChanged ? { overlap_sharing: { ...obj(stored.overlap_sharing), ...sharing } } : {}),
@@ -818,6 +854,7 @@ export function settingsInputOf(v: PipelineSettings): SettingsInput {
     models,
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
     aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] },
+    clay_search: { ...v.clay_search, tags: [...v.clay_search.tags], run_sizes: { ...v.clay_search.run_sizes } },
     promotion: { promote_to_leads: v.promotion.promote_to_leads, tags: [...v.promotion.tags], auto_push: v.promotion.auto_push },
     overlap_sharing: {
       ...v.overlap_sharing,
@@ -864,6 +901,19 @@ export function workerView(w: WorkerState | null): CompanyWorker | null {
   const info = w.info ?? {};
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
   const r = info.reoon;
+  // Clay's free reads, as the worker's heartbeat carries them (scripts/lib/clay/health.mjs): never a key or an email.
+  const cl = obj(info.clay);
+  const ws = obj(cl.workspace);
+  const cr = obj(cl.credits);
+  const clay = typeof cl.key === "boolean"
+    ? {
+        key: cl.key,
+        workspace: typeof ws.id === "string" && ws.id ? { id: ws.id, name: typeof ws.name === "string" ? ws.name : null } : null,
+        credits: num(cr.balance),
+        creditsReadAt: typeof cr.read_at === "string" ? cr.read_at : null,
+        error: typeof cl.error === "string" ? cl.error : null,
+      }
+    : null;
   return {
     online: w.online,
     secondsAgo: w.seconds_ago,
@@ -875,6 +925,7 @@ export function workerView(w: WorkerState | null): CompanyWorker | null {
     reoon: r && typeof r === "object"
       ? { daily: num(r.daily), instant: num(r.instant), readAt: typeof r.read_at === "string" ? r.read_at : null }
       : null,
+    clay,
   };
 }
 
