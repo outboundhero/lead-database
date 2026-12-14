@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Checks for client runs (P4, migrations 155 and 156): step 1, the record and
-// the plumbing, and step 2, the run engine. LOCAL DATABASE ONLY: it makes
+// the plumbing; step 2, the run engine; step 3, the routes and the pages; and
+// step 4's checks of what was not yet covered. LOCAL DATABASE ONLY: it makes
 // made-up clients (tags starting CRTEST_) with their rules and the made-up
 // Clay originals as their own variant, demo AI Ark pulls, company pulls and
 // people runs with their tables and rows, client runs, made-up leads under
@@ -53,21 +54,38 @@
 //      their first pass and only at the run's own companies, the push of a
 //      demo pull skipped, the run closed with its numbers; two looks at once
 //      start one engine each; a step write that fails after its engine
-//      started takes the engine with it, and 3 such failures need our team
+//      started takes the engine with it, and 3 such failures need our team;
+//      what the page counts for the company outcomes, the Maps deliveries
+//      during the run and the general emails at the run's own companies
 //   J. full campaigns: nothing bought, a needs-attention line, then room and
-//      the steps start
+//      the steps start; no campaign named for the client (the same, then a
+//      campaign named); the campaign check unreachable or failing (a line for
+//      our team, asked again); a preview of a client whose campaigns are full
+//      (every paid step would wait, saying why)
 //   K. refusals through the run: no people filters (needs a person),
 //      switched off for the client (skipped, credits passed on), AI Ark under
 //      the floor, the batch's credits, another pull of the client going
+//   W. refusals while a run is going: the price per credit emptied and the
+//      receive rule broken after Run now (each waits with a line for you, then
+//      carries on by itself), a worker without company pulls (needs our team,
+//      its credits passed on), the client's own switches for Maps, decision
+//      makers and the push (skipped; the run still ends), lead runs switched
+//      off (nothing more starts; the run closes stopped)
+//   S. how a run ends: an engine that ends in an error and one that stops
+//      (the step so, a line naming who can fix it, the rest of its credits
+//      passed on), finishing while a row is still in work, closed past its
+//      days to finish
 //   L. the floor on a pull a client run started (runs.mjs), and none on a
 //      pull started by hand
 //   P. one person a company in the client's order, stopping at the first
-//      good email, sized by the budget, buying with no Buy click
+//      good email, sized by the budget, buying with no Buy click; the
+//      decision makers' numbers read from their people run
 //   M. the push of a run's AI Ark leads (src/lib/client-runs/push.ts) through
 //      its stand-in campaigns: one forced batch of the new leads, held and
 //      dropped ones, never twice; the campaign room check; the two routes'
-//      key; the worker's push step to done
-//   N. the worker: the lease, the Lead runs step and its capability
+//      key; the worker's push step, refused once (a line), then to done
+//   N. the worker: the lease, the Lead runs step and its capability; a look
+//      that moves a due run on, and one that fails (kept, tried again)
 //   R. step 3, the routes and pages: who may call each route; Run now
 //      (POST /api/client-runs) with its refusals, its 409 for a run already
 //      going and its audit line; the list (open runs, then history, paged) and
@@ -76,7 +94,8 @@
 //      with its own tab's statement, the steps and the run closed, nothing
 //      held, never reopened by the worker, even by a look under way when it
 //      lands; the run page's words for every count, plan and status; the nav,
-//      the buttons and the middleware
+//      the buttons and the middleware; a cancel while decision makers are
+//      going (their people run stopped with its own cancel)
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -101,7 +120,7 @@ import {
   advanceClientRun, advanceClientRuns, aiarkPullSize, CLIENT_RUNS_CAPABILITY, clientRunsWebConfig, companyChainBrake, companyPullSize, createClientRun,
   cycleDay, LEASE_KEY, lookContext, OPEN_STATUSES, PAID_STEPS, releaseLease, STEP_LABELS, STEP_LANES, stepBudgets, takeLease,
 } from "./lib/client-runs/advance.mjs";
-import { runTotals, tallyRun } from "./lib/client-runs/tally.mjs";
+import { runTotals, tallyRun, tallyStep } from "./lib/client-runs/tally.mjs";
 import { COMPANY_OUTCOMES, LISTED_OUTCOMES_V2 } from "./lib/enrich/company-template-v2.mjs";
 import { linkedinChangedText, linkedinSwitchRefusal } from "./lib/aiark/linkedin-refusals.mjs";
 import { companyPullFilters, enrichWorkerNow, startCompanyPull } from "./lib/aiark/start-company-pull.mjs";
@@ -651,7 +670,9 @@ async function partD() {
   section("D3. Nothing new writes leads");
   const files = [
     "scripts/lib/aiark/start-company-pull.mjs", "scripts/lib/aiark/linkedin-refusals.mjs", "scripts/lib/client-runs/settings.mjs", "scripts/lib/client-runs/link.mjs",
-    "scripts/lib/client-runs/advance.mjs", "scripts/lib/client-runs/tally.mjs", "src/lib/client-runs/push.ts",
+    "scripts/lib/client-runs/advance.mjs", "scripts/lib/client-runs/tally.mjs", "scripts/lib/client-runs/cancel.mjs", "src/lib/client-runs/push.ts",
+    "src/lib/client-runs/server.ts", "src/app/api/client-runs/route.ts", "src/app/api/client-runs/[id]/route.ts", "src/app/api/client-runs/cancel/route.ts",
+    "src/app/api/client-runs/auto/push/route.ts", "src/app/api/client-runs/auto/campaigns/route.ts",
   ];
   const writers = files.filter((f) => /\b(INSERT INTO|UPDATE|DELETE FROM)\s+leads\b|from\(["']leads["']\)/i.test(source(f)));
   check("no new module writes leads", writers.length === 0, writers.join(", "));
@@ -762,6 +783,15 @@ async function setSetting(key, patch) {
 async function putSetting(key, value) {
   await pool.query(`INSERT INTO enrich_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [key, JSON.stringify(value)]);
 }
+/** Adds clients to a setting's client list (company_pipeline, people_pipeline, promotion), keeping those already on it. */
+async function addToList(key, tags) {
+  await pool.query(`UPDATE enrich_settings SET value = jsonb_set(value, '{tags}', coalesce(value->'tags', '[]'::jsonb) || $2::jsonb) WHERE key = $1`, [
+    key,
+    JSON.stringify(tags),
+  ]);
+}
+/** A line of a step's log, on any step of the run (passOn writes it on the step that took the credits). */
+const logged = (steps, text) => Object.values(steps).some((s) => (Array.isArray(s.log) ? s.log : []).some((l) => l.text === text));
 /** Run now, the route's way: inside a transaction, committed. */
 const runNow = (t, mode = "live", over = {}) => inTx((c) => createClientRun(c, { tag: t, mode, requestedBy: USER, worker: workerIs(WORKER_RUNS), ...over }));
 /** Works a client's AI Ark tab pulls until none is going. */
@@ -798,6 +828,14 @@ const P = tag("P"); // one person a company
 const L = tag("L"); // the floor on a pull a client run started
 const L2 = tag("L2"); // no floor on a pull started by hand
 const M = tag("M"); // the push of a run's AI Ark leads
+const JN = tag("JN"); // no campaign named for the client; then a preview with full campaigns
+const JW = tag("JW"); // the campaign check can't be made
+const WR = tag("WR"); // the price per credit and the receive rule in the middle of a run
+const WC = tag("WC"); // a worker without company pulls
+const WS = tag("WS"); // the client's own switches: Maps, decision makers, the push
+const WO = tag("WO"); // lead runs switched off in the middle of a run
+const SE = tag("SE"); // engines that end in an error or stop; finishing and the time limit
+const NW = tag("NW"); // the worker's look: a due run moved on, a look that fails
 /** What the parts below made that the tags alone don't find, removed at the end. */
 const createdPersons = new Set();
 const createdLeads = [];
@@ -1045,6 +1083,10 @@ async function partH() {
     st.people_aiark.counts.pulled === pullDone.pulled && st.companies_maps.counts.deliveries === 0, JSON.stringify(t));
   check("the run's totals are its steps' counts added up (runTotals), frozen as it closed", same(t, runTotals(Object.values(st).map((s) => ({ step: s.step, counts: s.counts })))) && t.pushed === 0,
     JSON.stringify(t));
+  const co = st.companies_aiark.counts;
+  check("the company search's rows by what their first pass made of them: the 5 passing the client's rules, each outcome counted, none in work or in error",
+    co.passing === 5 && co.outcomes["No general email found"] === 5 && co.outcomes["Outside the client's area"] === co.rows - 5 &&
+      Object.values(co.outcomes).reduce((a, b) => a + b, 0) === co.rows && co.in_work === 0 && co.errors === 0, JSON.stringify(co));
   check("a closed run is never moved on again", (await advanceClientRun(pool, run.id, await ctxFor(tx))) === null);
 
   section("H6. Two looks at once start each engine once");
@@ -1092,6 +1134,41 @@ async function partH() {
     tries[2]?.status === "needs_person" && tries[2].code === "start_failed" && (await issuesOf(run3.id)).some((i) => i.code === "start_failed" && i.owner === "our_team") &&
       Number((await runRow(run3.id)).held_credits) === Number((await stepsOf(run3.id)).companies_aiark.credits_held), JSON.stringify(tries[2]));
   await cancelEngines(T1);
+
+  section("H8. What the run's page counts for Maps and for general emails (tallyStep, read from their records)");
+  const hRun = await runRow(run.id);
+  const hCompanies = rows[0].table_id;
+  const h2Companies = (await one(`SELECT id FROM enrich_tables WHERE client_tag = $1 AND template = 'companies_v2'`, [H2]))?.id ?? (await ensureTable(pool, H2, "companies")).id;
+  // Three made-up Maps deliveries: one into H's Companies table while the run was open, one after it closed, one into another client's table.
+  await pool.query(
+    `INSERT INTO enrich_sources (table_id, kind, label, received, created, duplicates, created_at)
+     SELECT x.table_id, 'maps', 'crtest delivery', x.received, x.created, x.duplicates,
+            CASE WHEN x.after THEN r.finished_at + interval '1 minute' ELSE r.started_at + (r.finished_at - r.started_at) / 2 END
+       FROM client_runs r,
+            (VALUES ($2::uuid, 7, 5, 2, false), ($2::uuid, 11, 11, 0, true), ($3::uuid, 13, 13, 0, false)) AS x(table_id, received, created, duplicates, after)
+      WHERE r.id = $1`,
+    [run.id, hCompanies, h2Companies]
+  );
+  const maps = await tallyStep(pool, hRun, { step: "companies_maps", engine_ids: [] });
+  check("Maps: the deliveries into the client's Companies table while the run was open (places, new rows, already in the table); not one after it closed, not another client's",
+    same(maps, { deliveries: 1, places: 7, new_rows: 5, already_in_table: 2 }), JSON.stringify(maps));
+  // General inboxes found at two of the run's companies' rows (one usable, one rejected) and at the company the run did not bring.
+  const inbox = (await ensureTable(pool, H, "inboxes")).id;
+  const inboxRow = async (k) => (await one(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, $2, 'done') RETURNING id`, [inbox, `crtest:inbox:${k}`])).id;
+  const [g1, g2, g3] = [await inboxRow(1), await inboxRow(2), await inboxRow(3)];
+  await pool.query(
+    `INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, email, verdict, usable, outcome)
+     VALUES ($1, $4, $6, $7, 'general', $8, 'approved', true, 'Approved email'),
+            ($2, $4, $6, $7, 'general', $9, 'rejected', false, 'Rejected by Reoon'),
+            ($3, $5, $6, $7, 'general', $10, 'approved', true, 'Approved email')`,
+    [g1, g2, g3, rows[0].id, other.id, inbox, H, `info@h1.${TEST_HOST}`, `office@h1.${TEST_HOST}`, `hello@other.${TEST_HOST}`]
+  );
+  const ge = await tallyStep(pool, hRun, { step: "general_emails", engine_ids: [] });
+  check("general emails: the inboxes found at the run's own companies and how many are usable; not one at a company the run didn't bring",
+    same(ge, { found: 2, usable: 1 }), JSON.stringify(ge));
+  check("... the run's totals add them up: Maps' new rows to its companies, usable inboxes to its good emails, rows already in the table to what we already had",
+    same(runTotals([{ step: "companies_aiark", counts: { pulled: 10, copied_free: 2, credits: 3 } }, { step: "companies_maps", counts: maps }, { step: "general_emails", counts: ge }]),
+      { credits: 3, people_pulled: 0, leads_added: 0, companies: 15, people_bought: 0, good_emails: 1, pushed: 0, held: 0, already_had: 4 }));
 }
 
 // ── J. Full campaigns ───────────────────────────────────────────────────────
@@ -1119,7 +1196,70 @@ async function partJ() {
   check("both engines start", st.people_aiark.status === "running" && st.companies_aiark.status === "running" && same(await enginesOf(J), { pulls: 1, companies: 1, people: 0 }));
   check("the line is marked fixed", iss.find((i) => i.code === "campaigns_full")?.state === "fixed");
   await cancelEngines(J);
-  webState.campaigns = () => ({ ok: true, code: "ok", reason: null, room: 40_000 });
+  const room = () => ({ ok: true, code: "ok", reason: null, room: 40_000 });
+  webState.campaigns = room;
+
+  section("J3. No campaign named for the client: nothing is bought, a line for you saying what to name; then a campaign, and the steps start");
+  await addReceiver(JN, [IL("Elgin")]);
+  await addToList("company_pipeline", [JN]);
+  await addToList("people_pipeline", [JN]);
+  const noCampaign = `${JN} has no live campaign named "${JN}: …" to push into, so nothing is bought.`;
+  webState.campaigns = (t) => (t === JN ? { ok: false, code: "no_campaign", reason: noCampaign } : room());
+  const charged = tx.state.charged;
+  const { run: jn } = await runNow(JN);
+  await advanceClientRun(pool, jn.id, await ctxFor(tx));
+  let sn = await stepsOf(jn.id);
+  let ino = await issuesOf(jn.id);
+  check("both paid steps wait with the campaigns' own reason, and no engine was started or charged",
+    ["people_aiark", "companies_aiark"].every((k) => sn[k].status === "waiting" && sn[k].reason_code === "no_campaign" && sn[k].reason === noCampaign) &&
+      same(await enginesOf(JN), { pulls: 0, companies: 0, people: 0 }) && tx.state.charged === charged, JSON.stringify([sn.people_aiark.status, sn.people_aiark.reason]));
+  check("a needs-attention line for you: name a campaign, checked again by itself; the run waits holding nothing",
+    ino.some((i) => i.code === "no_campaign" && i.owner === "you" && i.state === "open" && i.step === null && i.auto_retry === true && /^Name a campaign "/.test(i.fix ?? "")) &&
+      (await runRow(jn.id)).status === "waiting" && Number((await runRow(jn.id)).held_credits) === 0, JSON.stringify(ino.map((i) => [i.code, i.owner, i.fix])));
+  webState.campaigns = room;
+  await dueNow(jn.id);
+  await advanceClientRun(pool, jn.id, await ctxFor(tx));
+  sn = await stepsOf(jn.id);
+  ino = await issuesOf(jn.id);
+  check("a campaign named: both searches start by themselves, the line marked fixed",
+    sn.people_aiark.status === "running" && sn.companies_aiark.status === "running" && ino.find((i) => i.code === "no_campaign")?.state === "fixed");
+  await cancelEngines(JN);
+  await pool.query(`UPDATE client_runs SET status = 'cancelled', finished_at = now() WHERE id = $1`, [jn.id]);
+
+  section("J4. The campaign check can't be made: nothing is bought, a line for our team, asked again");
+  await addReceiver(JW, [IL("Waukegan")]);
+  const { run: jw } = await runNow(JW);
+  await advanceClientRun(pool, jw.id, await ctxFor(tx, { web: null }));
+  let sw = await stepsOf(jw.id);
+  let iw = (await issuesOf(jw.id)).find((i) => i.code === "campaign_check");
+  check("the worker without the web app's address: the people search waits, naming the two settings; a line for our team; nothing bought",
+    sw.people_aiark.status === "waiting" && sw.people_aiark.reason_code === "campaign_check" && /AIARK_AUTO_ADD_URL and AIARK_AUTO_ADD_KEY are not set/.test(sw.people_aiark.reason) &&
+      iw?.owner === "our_team" && iw.state === "open" && iw.message === sw.people_aiark.reason && same(await enginesOf(JW), { pulls: 0, companies: 0, people: 0 }),
+    JSON.stringify([sw.people_aiark.status, sw.people_aiark.reason]));
+  const down = { campaigns: async () => ({ ok: false, status: 500, body: null, why: "a made-up outage" }), push: web.push };
+  await dueNow(jw.id);
+  await advanceClientRun(pool, jw.id, await ctxFor(tx, { web: down }));
+  sw = await stepsOf(jw.id);
+  iw = (await issuesOf(jw.id)).find((i) => i.code === "campaign_check");
+  check("the web app answering an error: still waiting, saying what it answered and that it is asked again; the line says so too; nothing bought or held",
+    sw.people_aiark.status === "waiting" && /^The campaign check didn't answer \(500: a made-up outage\), so nothing is bought yet\. It is asked again\.$/.test(sw.people_aiark.reason) &&
+      iw?.message === sw.people_aiark.reason && iw.owner === "our_team" && same(await enginesOf(JW), { pulls: 0, companies: 0, people: 0 }) &&
+      Number((await runRow(jw.id)).held_credits) === 0, sw.people_aiark.reason);
+
+  section("J5. A preview of a client whose campaigns are full: every paid step would wait, saying why, and nothing starts");
+  const fullReason = `${JN}: Main holds 50,000 leads or more (the campaign cap), so nothing is bought.`;
+  webState.campaigns = (t) => (t === JN ? { ok: false, code: "full", reason: fullReason } : room());
+  const before = await enginesOf(JN);
+  const { run: jp } = await runNow(JN, "preview");
+  const pv = await advanceClientRun(pool, jp.id, await ctxFor(tx));
+  const sp = await stepsOf(jp.id);
+  check("planned and closed, nothing started; its campaign check failed with the campaigns' reason",
+    pv.status === "done" && pv.totals.preview.checks.campaigns.ok === false && pv.totals.preview.checks.campaigns.code === "campaigns_full" &&
+      pv.totals.preview.checks.campaigns.reason === fullReason && same(await enginesOf(JN), before), JSON.stringify(pv.totals.preview?.checks));
+  check("the paid steps it would start wait for that check, each still sized; the note says what has to clear",
+    ["people_aiark", "companies_aiark", "decision_makers"].every((k) => sp[k].plan.would === "wait" && sp[k].plan.reason === fullReason) && sp.people_aiark.plan.size > 0 &&
+      /^Preview: nothing was started\./.test(pv.note) && pv.note.includes(`once this clears: ${fullReason.replace(/\.$/, "")}`), pv.note);
+  webState.campaigns = room;
 }
 
 // ── K. Refusals through the run ─────────────────────────────────────────────
@@ -1169,6 +1309,158 @@ async function partK() {
     s2.companies_aiark.status === "waiting" && s2.companies_aiark.reason_code === "pull_active" && /already has a company pull going/.test(s2.companies_aiark.reason) &&
       s2.people_aiark.status === "running" && Boolean(manual.run), JSON.stringify([s2.companies_aiark.status, s2.companies_aiark.reason]));
   await cancelEngines(K2);
+}
+
+// ── W. Refusals while a run is going ────────────────────────────────────────
+
+async function partW() {
+  const tx = createDemoTransport({ companiesPerPlace: 40 });
+  const cf = demoClient(tx);
+  await addReceiver(WR, [IL("Aurora")]);
+  await addReceiver(WC, [IL("Naperville")]);
+  await addReceiver(WS, [IL("Champaign")]);
+  await addReceiver(WO, [IL("Urbana")]);
+  await addToList("company_pipeline", [WC, WO]);
+
+  section("W1. The price per credit and the receive rule, checked again before a paid step: each makes it wait with a line for you, then it carries on by itself");
+  const { run } = await runNow(WR);
+  await setSetting("new_lead_batches", { usd_per_credit: null });
+  await advanceClientRun(pool, run.id, await ctxFor(tx));
+  let s = (await stepsOf(run.id)).people_aiark;
+  let iss = await issuesOf(run.id);
+  check("AI Ark's price per credit emptied after Run now: the people search waits with the reason, a line for you saying where to set it, nothing bought",
+    s.status === "waiting" && s.reason_code === "no_price" && /price per credit isn't set/.test(s.reason) &&
+      iss.some((i) => i.code === "no_price" && i.owner === "you" && i.state === "open" && /New-lead batches/.test(i.fix ?? "")) && same(await enginesOf(WR), { pulls: 0, companies: 0, people: 0 }),
+    JSON.stringify([s.status, s.reason_code, s.reason]));
+  await setSetting("new_lead_batches", { usd_per_credit: 0.03 });
+  await pool.query(`UPDATE client_tags SET group_no = NULL WHERE tag = $1`, [WR]);
+  await dueNow(run.id);
+  await advanceClientRun(pool, run.id, await ctxFor(tx));
+  s = (await stepsOf(run.id)).people_aiark;
+  iss = await issuesOf(run.id);
+  check("the price set again, but the client can't receive leads now (no group): it waits, the price line marked fixed, a line for you linking to the Clients page",
+    s.status === "waiting" && s.reason_code === "cannot_receive" && s.reason === `${WR} can't receive leads now (no group), so nothing is bought until it can.` &&
+      iss.find((i) => i.code === "no_price")?.state === "fixed" && iss.some((i) => i.code === "cannot_receive" && i.owner === "you" && i.state === "open" && i.fix_link === "/clients") &&
+      same(await enginesOf(WR), { pulls: 0, companies: 0, people: 0 }) && Number((await runRow(run.id)).held_credits) === 0, JSON.stringify([s.status, s.reason]));
+  await pool.query(`UPDATE client_tags SET group_no = 1 WHERE tag = $1`, [WR]);
+  await dueNow(run.id);
+  await advanceClientRun(pool, run.id, await ctxFor(tx));
+  s = (await stepsOf(run.id)).people_aiark;
+  iss = await issuesOf(run.id);
+  check("able to receive again: the people search starts by itself, the line is marked fixed, nothing is left open",
+    s.status === "running" && (await enginesOf(WR)).pulls === 1 && iss.find((i) => i.code === "cannot_receive")?.state === "fixed" && (await runRow(run.id)).open_issues === 0,
+    JSON.stringify([s.status, s.reason, iss.map((i) => [i.code, i.state])]));
+  await cancelEngines(WR);
+
+  section("W2. A worker without company pulls: the company search needs our team, its credits pass on; the people search still starts");
+  const { run: wcRun } = await runNow(WC);
+  await advanceClientRun(pool, wcRun.id, await ctxFor(tx, { capabilities: WORKER_CAPS.filter((c) => c !== "company_runs") }));
+  const sc = await stepsOf(wcRun.id);
+  const ic = await issuesOf(wcRun.id);
+  check("the company search needs a person, in the start's own words, with a line for our team saying what to do; nothing of it started",
+    sc.companies_aiark.status === "needs_person" && sc.companies_aiark.reason_code === "worker_old" && /doesn't do company pulls yet/.test(sc.companies_aiark.reason) &&
+      ic.some((i) => i.code === "worker_old" && i.step === "companies_aiark" && i.owner === "our_team" && i.severity === "blocking" && i.fix === "Deploy the latest enrichment worker.") &&
+      (await enginesOf(WC)).companies === 0, JSON.stringify([sc.companies_aiark.status, sc.companies_aiark.reason]));
+  check("... its 50 credits passed to the next paid step still to start; the people search started",
+    logged(sc, "Took 50 credits the AI Ark company search left unused.") && sc.people_aiark.status === "running" && (await enginesOf(WC)).pulls === 1);
+  await cancelEngines(WC);
+
+  section("W3. The client's own switches: off company pulls (Maps), off the people runs' list (decision makers), the push off; the run still ends with what it found");
+  const pushes = webState.pushes.length;
+  const { run: wsRun } = await runNow(WS);
+  await advanceClientRun(pool, wsRun.id, await ctxFor(tx));
+  await dueNow(wsRun.id);
+  await advanceClientRun(pool, wsRun.id, await ctxFor(tx));
+  let ss = await stepsOf(wsRun.id);
+  check("Maps skipped (its places wait, held), decision makers skipped (not on the people runs' list), general emails skipped (no company search runs), each saying so",
+    ss.companies_maps.status === "skipped" && ss.companies_maps.reason === `Skipped: ${WS} is not on company pulls, so its Maps places wait, held.` &&
+      ss.decision_makers.status === "skipped" && ss.decision_makers.reason === `Skipped: ${WS} is not on the people runs' client list.` &&
+      ss.general_emails.status === "skipped" && ss.general_emails.reason === "Skipped: no company search runs in this run." &&
+      ss.people_aiark.status === "running" && ss.push.status === "pending", JSON.stringify(Object.fromEntries(Object.values(ss).map((x) => [x.step, [x.status, x.reason]]))));
+  await driveAiark(WS, cf);
+  await dueNow(wsRun.id);
+  const closedWs = await advanceClientRun(pool, wsRun.id, await ctxFor(tx));
+  ss = await stepsOf(wsRun.id);
+  check("the people search ended; the push is skipped, off for the client, so its leads stay in the database, and the web app is never asked",
+    ss.people_aiark.status === "done" && ss.push.status === "skipped" && ss.push.reason_code === "switched_off" && /the push into campaigns is off for/.test(ss.push.reason) &&
+      webState.pushes.length === pushes, JSON.stringify([ss.push.status, ss.push.reason]));
+  check("every step ended: the run closes done with what the search pulled",
+    closedWs.status === "done" && /^Done\. /.test(closedWs.note) && closedWs.totals.people_pulled > 0 && closedWs.totals.people_pulled === ss.people_aiark.counts.pulled, closedWs.note);
+
+  section("W4. Lead runs switched off in the middle of a run: nothing more starts, the searches going finish, the run closes stopped");
+  const { run: woRun } = await runNow(WO);
+  await advanceClientRun(pool, woRun.id, await ctxFor(tx));
+  try {
+    await setSetting(CLIENT_RUNS_SETTING_KEY, { enabled: false });
+    await dueNow(woRun.id);
+    const mid = await advanceClientRun(pool, woRun.id, await ctxFor(tx));
+    let so = await stepsOf(woRun.id);
+    const off = "Skipped: lead runs were switched off before this step started.";
+    check("the steps not started are skipped, saying so; the two searches going are left to finish; the run stays open",
+      ["companies_linkedin", "decision_makers", "push"].every((k) => so[k].status === "skipped" && so[k].reason === off) && so.people_aiark.status === "running" &&
+        so.companies_aiark.status === "running" && mid.status === "running" && same(await enginesOf(WO), { pulls: 1, companies: 1, people: 0 }),
+      JSON.stringify(Object.fromEntries(Object.values(so).map((x) => [x.step, x.status]))));
+    await driveAiark(WO, cf);
+    await driveClient(WO, cf);
+    // Their rows worked, as the worker leaves them.
+    await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE client_run_id = $1`, [woRun.id]);
+    await dueNow(woRun.id);
+    const end = await advanceClientRun(pool, woRun.id, await ctxFor(tx));
+    so = await stepsOf(woRun.id);
+    check("once they end, the run closes stopped, saying lead runs were switched off, with what was spent and nothing held",
+      end.status === "stopped" && /^Stopped: lead runs were switched off\. [\d,]+ AI Ark credits spent\.$/.test(end.note) && end.finished_at && Number(end.held_credits) === 0 &&
+        so.people_aiark.status === "done" && so.companies_aiark.status === "done" && so.companies_maps.status === "done" && Number(end.used_credits) > 0, end.note);
+  } finally {
+    await setSetting(CLIENT_RUNS_SETTING_KEY, { enabled: true });
+  }
+}
+
+// ── S. How a run ends ───────────────────────────────────────────────────────
+
+async function partS() {
+  const tx = createDemoTransport({ companiesPerPlace: 40 });
+  await addReceiver(SE, [IL("Decatur")]);
+  await addToList("company_pipeline", [SE]);
+  section("S1. An engine that ends in an error, one that stops: each step ends so, with a line naming who can fix it; what they spent is used, the rest passed on");
+  const { run } = await runNow(SE);
+  await advanceClientRun(pool, run.id, await ctxFor(tx));
+  const pull = await one(`SELECT id FROM aiark_runs WHERE client_tag = $1`, [SE]);
+  const cpull = await one(`SELECT id FROM aiark_company_runs WHERE client_tag = $1`, [SE]);
+  // A People row this run wrote, still in work (as one whose email finders are still going).
+  const people = (await ensureTable(pool, SE, "people")).id;
+  await pool.query(`INSERT INTO enrich_rows (table_id, row_key, run_status, client_run_id) VALUES ($1, 'crtest:still-in-work', 'queued', $2)`, [people, run.id]);
+  const floorStop = "AI Ark's balance (5,000 credits) is under the lead runs' minimum of 10,000, so nothing more was bought.";
+  await pool.query(`UPDATE aiark_runs SET status = 'stopped', stop_reason = $2, credits_used = 2, finished_at = now() WHERE id = $1`, [pull.id, floorStop]);
+  await pool.query(`UPDATE aiark_company_runs SET status = 'error', last_error = 'crtest: a made-up failure', credits_used = 3, finished_at = now() WHERE id = $1`, [cpull.id]);
+  await dueNow(run.id);
+  const r1 = await advanceClientRun(pool, run.id, await ctxFor(tx));
+  const st = await stepsOf(run.id);
+  const iss = await issuesOf(run.id);
+  check("the company search: error, with its engine's error, what it spent, nothing held; a line for our team",
+    st.companies_aiark.status === "error" && st.companies_aiark.reason === "It ended in an error: crtest: a made-up failure" && st.companies_aiark.last_error === "crtest: a made-up failure" &&
+      Number(st.companies_aiark.credits_used) === 3 && Number(st.companies_aiark.credits_held) === 0 &&
+      iss.some((i) => i.code === "engine_error" && i.step === "companies_aiark" && i.owner === "our_team" && i.severity === "partial" && i.message === st.companies_aiark.reason),
+    JSON.stringify([st.companies_aiark.status, st.companies_aiark.reason]));
+  check("the people search: stopped under the floor, with its reason, what it spent; a line for you (a top-up is yours)",
+    st.people_aiark.status === "stopped" && st.people_aiark.reason === `It stopped: ${floorStop}` && Number(st.people_aiark.credits_used) === 2 && Number(st.people_aiark.credits_held) === 0 &&
+      iss.some((i) => i.code === "engine_stopped" && i.step === "people_aiark" && i.owner === "you" && i.severity === "partial"), JSON.stringify([st.people_aiark.status, st.people_aiark.reason]));
+  check("the run: their 5 credits used, nothing held; the credits each left unused passed on",
+    Number(r1.used_credits) === 5 && Number(r1.held_credits) === 0 && logged(st, "Took 66 credits the AI Ark people search left unused.") &&
+      logged(st, "Took 47 credits the AI Ark company search left unused."), JSON.stringify({ used: r1.used_credits, held: r1.held_credits }));
+
+  section("S2. Every paid step ended but a row is still in work: finishing; past its days to finish it closes, saying what carries on");
+  check("finishing, naming what is still going; not closed", r1.status === "finishing" && /^Finishing: the paid steps are done; still going: /.test(r1.note) && r1.paid_done_at && !r1.finished_at,
+    `${r1.status}: ${r1.note}`);
+  const still = await advanceClientRun(pool, run.id, await ctxFor(tx));
+  check("a look inside its days to finish keeps it finishing", still.status === "finishing" && !still.finished_at);
+  await pool.query(`UPDATE client_runs SET paid_done_at = now() - interval '6 days' WHERE id = $1`, [run.id]);
+  const closed = await advanceClientRun(pool, run.id, await ctxFor(tx));
+  const st2 = await stepsOf(run.id);
+  check("past its 5 days: closed done, its note naming who has something to do, the row that carries on in the background and the credits",
+    closed.status === "done" && closed.finished_at &&
+      closed.note.startsWith("Done: 1 thing needs you; 1 thing with our team; 1 row still in work") && closed.note.includes("in the background") &&
+      closed.note.endsWith(" 5 AI Ark credits spent.") &&
+      st2.companies_maps.status === "done" && st2.general_emails.status === "done" && Number(closed.held_credits) === 0, closed.note);
 }
 
 // ── L. The floor on a pull a client run started (runs.mjs) ──────────────────
@@ -1338,6 +1630,14 @@ async function partP() {
   const stamps = await all(`SELECT DISTINCT client_run_id::text AS id FROM enrich_rows WHERE table_id = $1`, [tP.people]);
   check("every People row carries the client run", stamps.length === 1 && stamps[0].id === link.id, JSON.stringify(stamps));
   for (const x of await all(`SELECT person_id FROM aiark_people WHERE people_run_id = $1`, [run.id])) createdPersons.add(x.person_id);
+
+  section("P3. What a run's page shows for decision makers: read from their people run and the People rows it wrote (tallyStep)");
+  const dm = await tallyStep(pool, { id: link.id, client_tag: P }, { step: "decision_makers", engine_ids: [run.id] });
+  const peopleRows = (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE table_id = $1`, [tP.people])).n;
+  check("its companies, the people looked at, picked and bought, its credits, its People rows, and the 2 good emails (the first company's facility manager, the second's operations)",
+    dm.runs === 1 && dm.companies === 3 && dm.looked === Number(after.looked) && dm.picked === Number(after.picked) && dm.bought === Number(after.bought) &&
+      dm.credits === Math.round(Number(after.credits_used) * 100) / 100 && dm.people_rows === peopleRows && peopleRows > 0 && dm.good_emails === 2 && dm.in_work === 0 && dm.going === 0,
+    JSON.stringify(dm));
 }
 
 // ── M. The push of a run's AI Ark leads ─────────────────────────────────────
@@ -1449,21 +1749,35 @@ async function partM() {
     ["/api/client-runs/auto/campaigns", "/api/client-runs/auto/push", "/api/companies/promote/auto/push"].every((x) => !mw.test(x)) &&
       ["/api/client-runs", "/api/client-runs/run-now", "/leads/runs"].every((x) => mw.test(x)), matcher);
 
-  section("M4. The worker's push step: asks, lists what was held, ends once every add is handled");
-  webState.push = async (runId) => {
-    const r = await push.pushRunLeads(pool, { runId });
-    return { ok: r.status === 200, status: r.status, body: r.body, why: r.body.error ?? null };
-  };
+  section("M4. The worker's push step: refused once (a line), then asks again, lists what was held, ends once every add is handled");
   await pool.query(`UPDATE client_run_steps SET links = '{}'::jsonb WHERE run_id = $1 AND step = 'push'`, [crun.id]);
   // The batch made above is the one this ask would make: it is taken back so the step's own ask makes it again.
   await pool.query(`DELETE FROM push_batches WHERE client_tag = $1 AND id <> $2::uuid`, [M, prior.id]);
   await pool.query(`UPDATE client_runs SET next_check_at = now() WHERE id = $1`, [crun.id]);
   const ctx = await ctxFor(createDemoTransport({}));
+  // First the web app refuses, as the push route answers a client whose push is off.
+  const offWhy = `The push into campaigns is off for ${M}, so nothing was pushed.`;
+  webState.push = async () => ({ ok: false, status: 409, body: { error: offWhy }, why: offWhy });
+  const asks = webState.pushes.length;
+  await advanceClientRun(pool, crun.id, ctx);
+  const refusedStep = (await stepsOf(crun.id)).push;
+  const refusedLine = (await issuesOf(crun.id)).find((i) => i.code === "push_refused");
+  check("a push the web app refused: the step keeps going, the add not handled, a line for you with its words, asked again by itself",
+    webState.pushes.length === asks + 1 && refusedStep.status === "running" && !refusedStep.links?.push?.rounds && Boolean(refusedStep.links?.push_asked_at) &&
+      refusedLine?.owner === "you" && refusedLine.state === "open" && refusedLine.auto_retry === true && refusedLine.message.includes(offWhy) &&
+      (await one(`SELECT count(*)::int AS n FROM push_batches WHERE client_tag = $1`, [M])).n === 1, JSON.stringify([refusedStep.status, refusedStep.links, refusedLine?.message]));
+  // Its next ask, past the 2 minutes between asks.
+  await pool.query(`UPDATE client_run_steps SET links = links - 'push_asked_at' WHERE run_id = $1 AND step = 'push'`, [crun.id]);
+  webState.push = async (runId) => {
+    const r = await push.pushRunLeads(pool, { runId });
+    return { ok: r.status === 200, status: r.status, body: r.body, why: r.body.error ?? null };
+  };
   await advanceClientRun(pool, crun.id, ctx);
   const st = await stepsOf(crun.id);
   const iss = await issuesOf(crun.id);
-  check("asked once, pushed, the held leads listed as needing you, the push step done",
+  check("asked again, pushed, the refusal's line marked fixed, the held leads listed as needing you, the push step done",
     webState.pushes.includes(crun.id) && st.push.status === "done" && /2 new leads handed to the push in 1 push batch/.test(st.push.reason) &&
+      iss.find((i) => i.code === "push_refused")?.state === "fixed" &&
       iss.some((i) => i.code === "push_held" && i.owner === "you" && i.count === 2 && i.samples.length >= 1), JSON.stringify([st.push.status, st.push.reason, iss.map((i) => i.code)]));
   check("the run's numbers count the push", st.push.counts.handed_over === 2 && st.push.counts.batches === 1 && st.push.counts.held === 2 && st.push.counts.dropped === 1, JSON.stringify(st.push.counts));
   webState.push = null;
@@ -1509,6 +1823,35 @@ async function partN() {
       /async function clientRunsStep\(\) \{\s*if \(clientRunsBusy\) return;\s*clientRunsBusy = true;/.test(ws) && /const clientRunsPool = new pg\.Pool\(/.test(ws));
   check("a stopping worker waits for the look in flight, then gives the lease back", /await clientRunsInFlight;\s*await releaseLease\(clientRunsPool, CLIENT_RUNS_OWNER\)/.test(ws));
   check("a database without 155 leaves it idle, said once", /CLIENT_RUNS_UNREADY = new Set\(\["42P01", "42703"\]\)/.test(ws));
+
+  section("N3. The worker's look: a look that fails keeps the run's error and tries it again in 5 minutes; the next look moves it on");
+  await addReceiver(NW, [IL("Galena")]);
+  // Only this client's run is due.
+  await pool.query(`UPDATE client_runs SET next_check_at = now() + interval '1 hour' WHERE starts_with(client_tag, $1) AND status = ANY($2::text[])`, [PREFIX, [...OPEN_STATUSES]]);
+  const { run: nw } = await runNow(NW);
+  const owner = randomUUID();
+  const lookWith = (w) => ({ owner, web: w, engineMode: "demo", clientFor: demoClient(createDemoTransport({})), geo: async () => GEO, capabilities: WORKER_CAPS });
+  const broken = {
+    campaigns: async () => {
+      throw new Error("crtest: the campaign check broke");
+    },
+    push: web.push,
+  };
+  const bad = await advanceClientRuns(pool, lookWith(broken));
+  const nwBad = await one(`SELECT status, last_error, next_check_at > now() + interval '4 minutes' AS later FROM client_runs WHERE id = $1`, [nw.id]);
+  check("a look that fails: counted as failed, the run keeps its error and is looked at again in 5 minutes, nothing started",
+    bad.leased === true && bad.due === 1 && bad.moved === 0 && bad.failed === 1 && nwBad.status === "queued" && nwBad.last_error === "crtest: the campaign check broke" &&
+      nwBad.later === true && same(await enginesOf(NW), { pulls: 0, companies: 0, people: 0 }), JSON.stringify({ bad, nwBad }));
+  const early = await advanceClientRuns(pool, lookWith(web));
+  check("... and not before then", early.leased === null && early.due === 0 && (await runRow(nw.id)).status === "queued", JSON.stringify(early));
+  await pool.query(`UPDATE client_runs SET next_check_at = now() WHERE id = $1`, [nw.id]);
+  const good = await advanceClientRuns(pool, lookWith(web));
+  const nwGood = await runRow(nw.id);
+  await releaseLease(pool, owner);
+  check("the next look moves it on: its first step started, the error cleared, the lease given back",
+    good.leased === true && good.due === 1 && good.moved === 1 && good.failed === 0 && nwGood.status === "running" && nwGood.last_error === null &&
+      (await enginesOf(NW)).pulls === 1 && !(await one(`SELECT 1 FROM worker_locks WHERE key = $1`, [LEASE_KEY])), JSON.stringify(good));
+  await cancelEngines(NW);
 }
 
 // ── R. Step 3: the routes and the pages ─────────────────────────────────────
@@ -1829,6 +2172,37 @@ async function partR() {
     money.includes("Budget 333 credits ($10.00 at $0.03 a credit)") && money.includes("Spent 7 credits ($0.21)") && issues.includes("For you") &&
       issues.includes(esc(liveView.issues.find((i) => i.code === "maps_not_connected").message)) && totals.includes("What came out"), JSON.stringify([money, issues.slice(0, 200)]));
   check("a list row's steps as dots, each named on hover", html(parts.StepsStrip, { steps: cancelled.steps }).split("<span title=").length - 1 === CLIENT_RUN_STEPS.length);
+
+  section("R10. Cancel while decision makers are going: their people run stopped with its own cancel, the step ended with what it spent");
+  // A run of P's whose decision makers are going: a people run it started over P's company the earlier run didn't look at.
+  const pSettings = settingsFrom([
+    { key: "people_pipeline", value: { enabled: true, tags: [P], auto_buy: false, ids_per_search: 50, pages_per_search: 5, tries_per_track: 1, max_people_per_run: 300, recheck_days: 90, skip_company_when_held: true, min_balance: 500 } },
+    { key: "people_tracks", value: TRACKS_FIX },
+  ]);
+  const dmRun = await one(`INSERT INTO client_runs (client_tag, trigger, mode, status, requested_by, started_at) VALUES ($1, 'run_now', 'live', 'running', $2, now()) RETURNING *`, [P, USER]);
+  const dmPeople = await inTx((c) => createPeopleRun(c, {
+    tag: P, mode: "demo", settings: pSettings, ensureTables: testTables, clientRun: { id: dmRun.id, step: "decision_makers" }, budgetCredits: 60, onePerCompany: true, buyWithoutClick: true,
+  }));
+  const dmHold = peopleSpendCeiling(dmPeople);
+  await pool.query(
+    `INSERT INTO client_run_steps (run_id, step, position, lane, status, engine, engine_ids, budget_credits, credits_held, started_at)
+     VALUES ($1, 'decision_makers', 6, 3, 'running', 'aiark_people_runs', $2::jsonb, 60, $3, now())`,
+    [dmRun.id, JSON.stringify([dmPeople.id]), dmHold]
+  );
+  await pool.query(`UPDATE client_runs SET held_credits = $2 WHERE id = $1`, [dmRun.id, dmHold]);
+  // What it spent so far, as if a few people had been bought.
+  await pool.query(`UPDATE aiark_people_runs SET credits_used = 2 WHERE id = $1`, [dmPeople.id]);
+  T.audits.length = 0;
+  const cx = await cancel(dmRun.id);
+  const dmPeopleAfter = await one(`SELECT status, finished_at FROM aiark_people_runs WHERE id = $1`, [dmPeople.id]);
+  const dmStep = (await stepsOf(dmRun.id)).decision_makers;
+  const dmClosed = await runRow(dmRun.id);
+  check("200: the people run named and cancelled as its own Cancel leaves it",
+    cx.status === 200 && same(cx.body.stopped, { pulls: [], companyPulls: [], peopleRuns: [dmPeople.id] }) && dmPeopleAfter.status === "cancelled" && Boolean(dmPeopleAfter.finished_at), JSON.stringify(cx.body));
+  check("... the step cancelled with what its people run spent, nothing held; the run closed with it, its audit line counting one search",
+    dmStep.status === "cancelled" && Number(dmStep.credits_used) === 2 && Number(dmStep.credits_held) === 0 && /its search was told to stop/.test(dmStep.reason) &&
+      dmClosed.status === "cancelled" && Number(dmClosed.held_credits) === 0 && dmClosed.note === "Cancelled by a manager. 2 AI Ark credits spent." &&
+      T.audits.length === 1 && T.audits[0].details === `${P}: lead run ${dmRun.id} cancelled (1 search told to stop)`, JSON.stringify({ step: [dmStep.status, dmStep.reason], note: dmClosed.note, audits: T.audits }));
   T.audits.length = 0;
 }
 
@@ -1912,6 +2286,8 @@ try {
   await partH();
   await partJ();
   await partK();
+  await partW();
+  await partS();
   await partL();
   await partP();
   await partM();
