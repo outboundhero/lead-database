@@ -26,9 +26,14 @@ export const PLAN_HOURS = 24;
 export const RESUME_DAYS = 7;
 /** A campaign the trim touched this recently is not planned again (Bison's count may still trail it). */
 export const RECENT_MINUTES = 60;
-/** Bison's DELETE /api/campaigns/{id}/leads takes at most this many lead ids here. */
+/** Bison's DELETE /api/campaigns/{id}/leads takes at most this many lead ids here (removals are split into calls of at most this). */
 export const PER_CALL_MAX = 100;
-/** A picked contact waits at most this long for its DELETE (the window in which Bison could still email it). */
+/**
+ * A picked contact is removed within this long of the read that picked it (the
+ * window in which Bison could still email it), or not at all: a pick older than
+ * this when its DELETE would go (a 429 wait, retries, a slow page read) is
+ * dropped and its page read again. Picks are sent once they are half this old.
+ */
 export const FLUSH_AFTER_MS = 10_000;
 
 const BAD_LEAD_STATUSES = new Set(["bounced", "unsubscribed", "inactive"]);
@@ -111,11 +116,14 @@ export const trimTarget = ({ planned, removed, total, limit }) =>
  * Why a real run may not carry out this plan, or null when it may.
  *
  * @param {any} run  the campaign_cap_trim_runs row (or null)
- * @param {{ now: number, enabled: boolean, limit: number, feedOk: boolean }} p
+ * @param {{ now: number, enabled: boolean, limit: number, feedOk: boolean, kind?: "trim" | "swap" }} p
  * @returns {string | null}
  */
-export function confirmRefusal(run, { now, enabled, limit, feedOk }) {
+export function confirmRefusal(run, { now, enabled, limit, feedOk, kind = "trim" }) {
   if (!run) return "No such plan";
+  // A run of the other kind (migration 199's kind; none before it is a trim).
+  const runKind = run.kind ?? "trim";
+  if (runKind !== kind) return runKind === "swap" ? "That plan is a swap's: carry it out with --swap --confirm" : "That plan is a trim's: carry it out without --swap";
   if (run.finished_at) return "That plan is finished: make a new one";
   if (!enabled) {
     return "The cap is off. Switch it on first (enrich_settings.campaign_cap), so no push fills a trimmed campaign past the cap again";

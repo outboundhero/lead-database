@@ -2,23 +2,31 @@
 // statements behind scripts/campaign-refill.mjs (see its head for a run), kept
 // here so scripts/test-campaign-refill.mjs checks them one by one.
 //
-// What goes into a campaign with room, in this order (the team's spec,
-// 2026-12-02: "previously removed contacts first, then new ones"):
-//   1. contacts the trim took out of it (campaign_cap_backlog 'waiting'),
-//      oldest removal first;
-//   2. leads a push held back from it at the cap (a push item 'skipped' with
-//      CAP_REASON that is still the lead's latest item for the client: ours,
-//      and ReplyRouter's hard-reset import's), oldest first;
-//   3. only with "new_leads" on: new leads for the client, of the campaign's
-//      side (B2B/B2C install) and ESP bucket, by the client's rules, never sent
-//      to the client, not tried for it in the last RETRY_DAYS, not held.
-// A contact whose campaign is archived or finished goes to the client's one
-// live campaign of the same install and bucket instead; with none, or two, it
-// waits. New leads only ever go to a slot's single live campaign.
+// What goes into a campaign with room, in this order: new first (Spencer,
+// 2026-12-10, replacing the 2026-12-02 order "previously removed contacts
+// first, then new ones"; the swap, step 2b, needs it, or the refill would put
+// the reused contacts the swap took out straight back in front of new leads):
+//   1. new leads a push held back from it at the cap (a push item 'skipped'
+//      with CAP_REASON that is still the lead's latest item for the client,
+//      marked 'new' or in a new-lead push: heldIsNew), oldest first;
+//   2. only with "new_leads" on: new pulls never pushed to the client (A3's
+//      rule: not the Email Bison copy, in the database under 30 days);
+//   3. contacts the trim or the swap took out of it (campaign_cap_backlog
+//      'waiting', reason 'trimmed' or 'swapped'), oldest removal first;
+//   4. reused leads a push held back from it at the cap (ours, and
+//      ReplyRouter's hard-reset import's), oldest first;
+//   5. only with "new_leads" on: the client's other database leads.
+// New leads (2 and 5) are of the campaign's side (B2B/B2C install) and ESP
+// bucket, by the client's rules, never sent to the client, not tried for it in
+// the last RETRY_DAYS, not held. A contact whose campaign is archived or
+// finished goes to the client's one live campaign of the same install and
+// bucket instead; with none, or two, it waits. New leads only ever go to a
+// slot's single live campaign.
 
 import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
 import { CAP_REASON } from "./campaign-cap.mjs";
 import { isNurtureName } from "./campaign-cap-trim.mjs";
+import { NEW_LEAD_SOURCES, REFILL_SOURCE } from "./cap-push-sources.mjs";
 import { OUTLOOK_RE, SEG_PATTERNS, suggestBucketFromName } from "./esp-bucket.mjs";
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
 import { campaignTag, FINISHED_CAMPAIGN_STATUSES } from "./push-attach.mjs";
@@ -27,10 +35,18 @@ import { loadQuestionSettings, questionSwitchOn } from "./questions/settings.mjs
 /** The switch's enrich_settings key. */
 export const REFILL_SETTING_KEY = "campaign_refill";
 export const REFILL_SETTINGS_SQL = `SELECT value FROM enrich_settings WHERE key = '${REFILL_SETTING_KEY}'`;
-/** worker_locks key: one live refill at a time. */
+/**
+ * worker_locks key: one live refill at a time. The swap (step 2b) holds it
+ * too while it runs, so the swap and the refill never size a campaign's room
+ * at the same time.
+ */
 export const REFILL_LEASE_KEY = "campaign-refill";
-/** push_options.source of a refill's push batches. */
-export const REFILL_SOURCE = "refill";
+/** push_options.source of a refill's push batches (cap-push-sources.mjs, which the push route reads too). */
+export { REFILL_SOURCE };
+/** campaign_cap_backlog reasons the refill puts back: the trim's and the swap's. */
+export const BACKLOG_REASONS = Object.freeze(["trimmed", "swapped"]);
+/** A lead entered the database this many days ago or less is a new pull (A3's rule, migration 152). */
+export const NEW_PULL_DAYS = 30;
 /** The cycle days of the month (UTC) when the switch names none. */
 export const DEFAULT_DAYS = Object.freeze([1, 15]);
 /** Lead ids per push batch. */
@@ -268,33 +284,58 @@ export const CLIENTS_SQL =
     WHERE ct.tag IS NOT NULL AND btrim(ct.tag) <> '' AND ($1::text[] IS NULL OR upper(btrim(ct.tag)) = ANY ($1::text[]))
     ORDER BY 1`;
 
-/** A client's trimmed contacts waiting to go back, oldest removal first, with our lead id (found by address when the trim had none). */
+/**
+ * A client's contacts the trim or the swap took out, waiting to go back
+ * (reason one of $2, BACKLOG_REASONS: a reason added later is never put back by
+ * accident), oldest removal first, with our lead id (found by address when the
+ * trim had none).
+ */
 export const TRIMMED_SQL =
-  `SELECT b.id::text AS id, b.instance_url, b.campaign_id, b.bison_lead_id::text AS bison_lead_id, b.email,
+  `SELECT b.id::text AS id, b.instance_url, b.campaign_id, b.bison_lead_id::text AS bison_lead_id, b.email, b.reason,
           coalesce(b.lead_id, l.id)::text AS lead_id
      FROM campaign_cap_backlog b
      LEFT JOIN leads l ON b.lead_id IS NULL AND l.email = lower(b.email)
-    WHERE b.client_tag = $1 AND b.status = 'waiting'
+    WHERE b.client_tag = $1 AND b.status = 'waiting' AND b.reason = ANY ($2::text[])
     ORDER BY b.id`;
 
 /**
  * A client's leads held back at the cap, whose latest item for the client is
  * still that hold, and that a push would still take (the worker's base gate:
- * an address, not bounced, valid or unchecked); oldest first. $2 = CAP_REASON.
- * A hold in a bounce-recovery put-back (push_options.source REPUSH_SOURCE) is
- * never taken: that step settles its own holds, and the slot's one live
- * campaign could be the campaign the contact bounced in.
+ * an address, not bounced, valid or unchecked); oldest first, with the hold's
+ * A3 mark (origin) and its batch's source (src), so new leads go first. $2 =
+ * CAP_REASON. A hold in a bounce-recovery put-back (push_options.source
+ * REPUSH_SOURCE) is never taken: that step settles its own holds, and the
+ * slot's one live campaign could be the campaign the contact bounced in.
+ *
+ * Read batch by batch (2026-12-14): the client's batches, then each one's
+ * skipped items through idx_push_items_claim (batch_id, status), the LATERAL
+ * kept apart by OFFSET 0. The plain join it replaces planned as one parallel
+ * scan of the whole 263 MB index (its only condition status = 'skipped': the
+ * index's second column, and PostgreSQL 17 has no skip scan) and read about
+ * 0.86M skipped items of every client, for each client. Same rows.
  */
 export const HELD_SQL =
-  `SELECT x.lead_id, x.batch_id, x.target_campaigns, x.error, x.created_at FROM (
-     SELECT DISTINCT ON (i.lead_id) i.lead_id::text AS lead_id, i.batch_id::text AS batch_id, i.target_campaigns, i.error, b.created_at
-       FROM push_batches b JOIN push_items i ON i.batch_id = b.id JOIN leads l ON l.id = i.lead_id
-      WHERE b.client_tag = $1 AND i.status = 'skipped' AND strpos(coalesce(i.error, ''), $2) > 0 AND ${ELIGIBLE}
-        AND coalesce(b.push_options->>'source', '') <> '${REPUSH_SOURCE}'
-        AND NOT EXISTS (SELECT 1 FROM push_items i2 JOIN push_batches b2 ON b2.id = i2.batch_id
-                         WHERE i2.lead_id = i.lead_id AND b2.client_tag = $1 AND b2.id <> b.id AND b2.created_at >= b.created_at)
+  `WITH b AS (
+     SELECT pb.id, pb.created_at, coalesce(pb.push_options->>'source', '') AS src
+       FROM push_batches pb
+      WHERE pb.client_tag = $1 AND coalesce(pb.push_options->>'source', '') <> '${REPUSH_SOURCE}'
+   ), h AS (
+     SELECT DISTINCT ON (i.lead_id) i.lead_id, i.batch_id, i.target_campaigns, i.error, i.origin, b.src, b.created_at
+       FROM b CROSS JOIN LATERAL (
+              SELECT p.lead_id, p.batch_id, p.target_campaigns, p.error, p.origin
+                FROM push_items p WHERE p.batch_id = b.id AND p.status = 'skipped' OFFSET 0) i
+      WHERE strpos(coalesce(i.error, ''), $2) > 0
       ORDER BY i.lead_id, b.created_at DESC
-   ) x ORDER BY x.created_at, x.lead_id`;
+   )
+   SELECT h.lead_id::text AS lead_id, h.batch_id::text AS batch_id, h.target_campaigns, h.error, h.created_at, h.origin, h.src
+     FROM h JOIN leads l ON l.id = h.lead_id
+    WHERE ${ELIGIBLE}
+      AND NOT EXISTS (SELECT 1 FROM push_items i2 JOIN push_batches b2 ON b2.id = i2.batch_id
+                       WHERE i2.lead_id = h.lead_id AND b2.client_tag = $1 AND b2.id <> h.batch_id AND b2.created_at >= h.created_at)
+    ORDER BY h.created_at, h.lead_id`;
+
+/** Is a held lead (a row of HELD_SQL) a new lead? Marked new by A3, or held in a push that pushes only new leads. Pure. */
+export const heldIsNew = (h) => h?.origin === "new" || NEW_LEAD_SOURCES.includes(String(h?.src ?? ""));
 
 /**
  * What is already on its way to each campaign: the unfinished items of open
@@ -325,21 +366,32 @@ export const IN_FLIGHT_LEADS_SQL =
    ) s`;
 
 /**
+ * A3's "new pull" (migration 152): not the Email Bison copy, and its first
+ * 'created' history entry is under NEW_PULL_DAYS old. NULL when it has none.
+ */
+export const NEW_PULL_SQL =
+  `(lower(btrim(coalesce(l.source, ''))) <> 'email bison'
+    AND (SELECT min(h.created_at) FROM lead_history h WHERE h.lead_id = l.id AND h.event_type = 'created') >= now() - interval '${NEW_PULL_DAYS} days')`;
+
+/**
  * New leads for one client, side and bucket. conds: fn_lead_filter_conditions
  * of {applyClientTargeting, emailSide, esp exclude} (trusted SQL, as the push
  * worker's gather joins them). $1 tag, $2 bucket, $3 RETRY_DAYS, $4 CAP_REASON,
  * $5 the last id read (or null), $6 how many, $7 the question variable's id.
+ * fresh true: only new pulls (NEW_PULL_SQL), the refill's second lane; false:
+ * only the others, its last lane; unset: both.
  *
  * @param {string[]} conds
- * @param {{ withVar?: boolean }} [opts]
+ * @param {{ withVar?: boolean, fresh?: boolean }} [opts]
  */
-export function newLeadsSql(conds, { withVar = false } = {}) {
+export function newLeadsSql(conds, { withVar = false, fresh } = {}) {
   const where = conds.length ? conds.join(" AND ") : "TRUE";
+  const pull = fresh === true ? ` AND ${NEW_PULL_SQL}` : fresh === false ? ` AND NOT coalesce(${NEW_PULL_SQL}, false)` : "";
   return `WITH pend AS (
       SELECT DISTINCT t.id FROM push_batches pb CROSS JOIN LATERAL unnest(pb.selected_ids) AS t(id)
        WHERE pb.client_tag = $1 AND pb.status IN ('pending', 'scoring', 'gathering'))
     SELECT l.id::text AS id FROM leads l
-     WHERE ${where} AND ${ELIGIBLE} AND ${bucketSql("l.esp")} = $2
+     WHERE ${where} AND ${ELIGIBLE} AND ${bucketSql("l.esp")} = $2${pull}
        AND NOT EXISTS (SELECT 1 FROM push_items pi JOIN push_batches pb ON pb.id = pi.batch_id
                         WHERE pi.lead_id = l.id AND pb.client_tag = $1
                           AND (pi.status IN ('sent', 'pending', 'pushing')
@@ -373,6 +425,53 @@ export const RECONCILE_SQL =
      LEFT JOIN push_batches pb ON pb.id = b.refill_batch_id
      LEFT JOIN push_items pi ON pi.batch_id = b.refill_batch_id AND pi.lead_id = b.lead_id
     WHERE b.status = 'queued'`;
+
+/**
+ * Settles every contact queued back (by the refill, or the swap's undo) by its
+ * put-back's push item: restored, waiting again, dropped (queuedOutcome), or
+ * left queued while the push still has it. One transaction; each update fenced
+ * on status = 'queued', so two settles never clash. The refill's daily run and
+ * the swap's run both call it.
+ *
+ * @param {{ query: Function, connect: () => Promise<any> }} pool
+ * @returns {Promise<{ restored: number, waiting: number, dropped: number, open: number }>}
+ */
+export async function settleQueued(pool) {
+  const { rows } = await pool.query(RECONCILE_SQL);
+  const out = { restored: [], waiting: [], dropped: [] };
+  for (const r of rows) {
+    const o = queuedOutcome({ batchStatus: r.batch_status, item: r.item_status ? { status: r.item_status, error: r.item_error } : null });
+    if (o.status) out[o.status].push({ id: Number(r.id), why: o.why });
+  }
+  if (out.restored.length + out.waiting.length + out.dropped.length) {
+    const c = await pool.connect();
+    try {
+      await c.query("BEGIN");
+      await c.query("SET LOCAL statement_timeout = '120s'");
+      if (out.restored.length) {
+        await c.query(`UPDATE campaign_cap_backlog SET status = 'restored', restored_at = now(), restored_batch_id = refill_batch_id
+                        WHERE id = ANY ($1::bigint[]) AND status = 'queued'`, [out.restored.map((x) => x.id)]);
+      }
+      if (out.waiting.length) {
+        await c.query(`UPDATE campaign_cap_backlog SET status = 'waiting', refill_batch_id = NULL, queued_at = NULL
+                        WHERE id = ANY ($1::bigint[]) AND status = 'queued'`, [out.waiting.map((x) => x.id)]);
+      }
+      if (out.dropped.length) {
+        await c.query(`UPDATE campaign_cap_backlog b SET status = 'dropped', dropped_at = now(), dropped_why = x.why
+                         FROM jsonb_to_recordset($1::jsonb) AS x(id bigint, why text)
+                        WHERE b.id = x.id AND b.status = 'queued'`, [JSON.stringify(out.dropped)]);
+      }
+      await c.query("COMMIT");
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw e;
+    } finally {
+      c.release();
+    }
+  }
+  const settled = out.restored.length + out.waiting.length + out.dropped.length;
+  return { restored: out.restored.length, waiting: out.waiting.length, dropped: out.dropped.length, open: rows.length - settled };
+}
 
 /**
  * The question variable the client's pushes send (139), when its switch is on

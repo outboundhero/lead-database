@@ -20,6 +20,7 @@ import { gateEnabled, scoringStatusFor } from "../../../../../scripts/lib/enrich
 import { isSharePush } from "../../../../../scripts/lib/overlap-topup.mjs";
 import { PROMOTE_PUSH_SOURCE } from "../../../../../scripts/lib/enrich/promote-push.mjs";
 import { REPUSH_SOURCE } from "../../../../../scripts/lib/bounce-recovery-source.mjs";
+import { REFILL_SOURCE, RR_HARD_RESET_SOURCE, SWAP_SOURCE } from "../../../../../scripts/lib/cap-push-sources.mjs";
 import { loadQuestionSettings, questionSwitchOn } from "../../../../../scripts/lib/questions/settings.mjs";
 import { copyTag } from "../../../../../scripts/lib/questions/names.mjs";
 
@@ -301,7 +302,12 @@ export async function POST(request: NextRequest) {
   // recovery put-back (source "bounce_recovery", scripts/bounce-recovery-repush.mjs):
   // it puts back only contacts whose Bison "bounced" mark was cleared, each into
   // its own client's other campaign, and carries no email_side, so without this
-  // every put-back would make the client's next popup push answer 409.
+  // every put-back would make the client's next popup push answer 409. Nor do
+  // the 50K cap's batches, which carry no email_side either: the swap's new
+  // leads (source "swap"), the refill's put-backs and new leads (source
+  // "refill", the swap undo's put-backs too), and ReplyRouter's hard-reset
+  // import (source "reply-router-hard-reset", inserted complete), which made a
+  // reset client's popup pushes answer 409 for a day.
   let sharePushes: Array<{ id: string; status: string; created_at: string; total: number | null; source: string }> = [];
   if (clientTag && body.force !== true) {
     const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
@@ -313,7 +319,7 @@ export async function POST(request: NextRequest) {
             where client_tag = $1
               and status in ('pending', 'gathering', 'processing', 'complete', 'scoring')
               and created_at >= $2::timestamptz
-              and coalesce(push_options->>'source', '') ${shares ? "in ('share', 'topup')" : `not in ('share', 'topup', '${PROMOTE_PUSH_SOURCE}', '${REPUSH_SOURCE}')`}
+              and coalesce(push_options->>'source', '') ${shares ? "in ('share', 'topup')" : `not in ('share', 'topup', '${PROMOTE_PUSH_SOURCE}', '${REPUSH_SOURCE}', '${SWAP_SOURCE}', '${REFILL_SOURCE}', '${RR_HARD_RESET_SOURCE}')`}
             order by created_at desc
             limit $3`,
           [clientTag, since, limit]

@@ -720,6 +720,19 @@ async function partG(batchRoute) {
   const g5 = await call(batchRoute.POST, { body: { campaigns: [{ id: 9801, name: `${H}: Main`, instance_url: B2B2 }], selectedIds: [ctx.lb[1]], clientTag: H } });
   check("a recent bounce-recovery put-back of the client never clashes: the popup push goes through (no 409)", g5.status === 200, JSON.stringify(g5.body).slice(0, 300));
   check("a client with no share push gets the answer as before (no sharePushes key)", g5.status === 200 && !("sharePushes" in g5.body));
+  // The 50K cap's batches of H's (no email_side): the swap's new leads, the
+  // refill's put-backs, ReplyRouter's hard-reset import (inserted complete).
+  // H's own popup push from g5 is taken out of the way first.
+  await pool.query(`DELETE FROM push_batches WHERE id = $1`, [g5.body.batchId]);
+  for (const [src, status] of [["swap", "pending"], ["refill", "processing"], ["reply-router-hard-reset", "complete"]]) {
+    await pool.query(
+      `INSERT INTO push_batches (campaigns, client_tag, status, selected_ids, push_options, completed_at)
+       VALUES ($1::jsonb, $2, $3, $4::uuid[], $5::jsonb, CASE WHEN $3 = 'complete' THEN now() END)`,
+      [JSON.stringify([{ id: "9801", name: `${H}: Main`, instance_url: B2B2, side: "b2b" }]), H, status, [ctx.lb[2]], JSON.stringify({ source: src, kind: "new" })]);
+  }
+  const g6 = await call(batchRoute.POST, { body: { campaigns: [{ id: 9801, name: `${H}: Main`, instance_url: B2B2 }], selectedIds: [ctx.lb[1]], clientTag: H } });
+  check("recent swap, refill and ReplyRouter hard-reset batches of the client never clash: the popup push goes through (no 409)",
+    g6.status === 200 && typeof g6.body.batchId === "string", JSON.stringify(g6.body).slice(0, 300));
 }
 
 // ── R. The push worker ──────────────────────────────────────────────────────

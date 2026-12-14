@@ -272,6 +272,9 @@ function buildState() {
   for (const id of range(1701, 1715)) lead(I1, 107, id);
   camp(I1, 108, "Made-up campaign without a tag", "active");
   for (const id of range(1801, 1840)) lead(I1, 108, id);
+  // 1060's other campaign (sequence finished there): a campaign the install knows, not a Nurture one,
+  // so the trim's Nurture rule (an unknown campaign keeps a contact) lets 1060 go.
+  camp(I1, 9003, "XQ7A: Old sequence (Made-up)", "completed");
   camp(I1, 109, "XQ7A: Watchdog (Made-up)", "active");
   for (const id of range(1401, 1460)) lead(I1, 109, id);
   st.faults[`${I1}#109`] = { delete429: 1, retryAfter: 2 };
@@ -691,10 +694,11 @@ async function main() {
       await pool.query(`INSERT INTO client_tags (tag, b2b_instance, status, client_type, name) VALUES ($1, $2, 'Active', 'Cleaning', $3)`,
         [tag, inst, `Made-up xq7 client ${tag}`]);
     }
+    // Ours, and reused by our records (the Email Bison copy): the trim never takes a new lead out (D9).
     for (const id of [1060, 1052, MIXED]) {
       await pool.query(
-        `INSERT INTO leads (email, first_name, last_name, title, company, city, state, domain, country_code, location_status, email_type, validation_status)
-         VALUES ($1, 'Madeup', 'Xq7', 'Owner', 'Xq7 Co', 'Phoenix', 'AZ', $2, 'US', 'resolved', 'personal', 'valid')`,
+        `INSERT INTO leads (email, first_name, last_name, title, company, city, state, domain, country_code, location_status, email_type, validation_status, source)
+         VALUES ($1, 'Madeup', 'Xq7', 'Owner', 'Xq7 Co', 'Phoenix', 'AZ', $2, 'US', 'resolved', 'personal', 'valid', 'Email Bison')`,
         [emailOf(id), HOST]);
     }
     await partP();

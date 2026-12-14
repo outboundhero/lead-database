@@ -1002,7 +1002,8 @@ async function partE(ctx) {
   check("the route is under the path the middleware leaves to its Bearer key", PROMOTE_PUSH_PATH === "/api/companies/promote/auto/push" &&
     source("src/middleware.ts").includes("api/companies/promote/auto|"));
   check("the push route's 24-hour guard leaves automatic pushes out, as it leaves shares out",
-    source("src/app/api/bison/push-batch/route.ts").includes("`not in ('share', 'topup', '${PROMOTE_PUSH_SOURCE}', '${REPUSH_SOURCE}')`"));
+    source("src/app/api/bison/push-batch/route.ts").includes(
+      "`not in ('share', 'topup', '${PROMOTE_PUSH_SOURCE}', '${REPUSH_SOURCE}', '${SWAP_SOURCE}', '${REFILL_SOURCE}', '${RR_HARD_RESET_SOURCE}')`"));
 }
 
 // ── W. The worker ───────────────────────────────────────────────────────────

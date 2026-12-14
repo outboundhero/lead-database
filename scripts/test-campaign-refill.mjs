@@ -24,10 +24,13 @@
 //   P. the rules, one by one
 //   G. the guards: off, the cap off, no feed, the lease
 //   V. the preview: what it would queue, nothing queued
-//   L. a live cycle: put-backs in order (trimmed, then held), to the right
-//      campaign (an archived one's to its replacement), by room (in-flight
-//      pushes counted), the client's question variable, the fit gate, every
-//      line; the same day again; the next day (a reset ended); a finished cycle
+//   L. a live cycle: put-backs new first (held new leads, then trimmed and
+//      swapped, then held reused leads), to the right campaign (an archived
+//      one's to its replacement), by room (in-flight pushes counted), the
+//      client's question variable, the fit gate, every line; the same day
+//      again; the next day (a reset ended); a finished cycle. Before it: the
+//      batch-by-batch HELD_SQL gives the old join's rows, and the backlog is
+//      read by reason
 //   N. the next cycle with new leads: what settled since (restored, waiting,
 //      dropped), then new leads by side, bucket, rules, sent, retry window,
 //      Mimecast, suppression and a per-campaign limit
@@ -49,10 +52,26 @@ import { CAP_REASON } from "./lib/campaign-cap.mjs";
 import { espBucket } from "./lib/esp-bucket.mjs";
 import { copyTag } from "./lib/questions/names.mjs";
 import {
-  BATCH_MAX, DEFAULT_DAYS, DEFAULT_ESP_EXCLUDE, FINAL_LINE_STATUSES, REFILL_LEASE_KEY, RETRY_DAYS, TARGET_MARKET_COLUMNS,
-  batchCampaign, bucketSql, campaignSlots, chunks, cycleDate, heldTargets, listInstallCampaigns, putBackTarget, queuedOutcome,
-  refillPushOptions, refillSettings, roomOf, sidesOf,
+  BACKLOG_REASONS, BATCH_MAX, DEFAULT_DAYS, DEFAULT_ESP_EXCLUDE, FINAL_LINE_STATUSES, HELD_SQL, NEW_PULL_DAYS, NEW_PULL_SQL, REFILL_LEASE_KEY,
+  REFILL_SOURCE, RETRY_DAYS, TARGET_MARKET_COLUMNS, TRIMMED_SQL,
+  batchCampaign, bucketSql, campaignSlots, chunks, cycleDate, heldIsNew, heldTargets, listInstallCampaigns, newLeadsSql, putBackTarget,
+  queuedOutcome, refillPushOptions, refillSettings, roomOf, sidesOf,
 } from "./lib/campaign-refill.mjs";
+import { REPUSH_SOURCE } from "./lib/bounce-recovery-source.mjs";
+import { ELIGIBLE } from "./lib/enrich/fit-push.mjs";
+
+// HELD_SQL as it was before the batch-by-batch rewrite (2026-12-14): the plain
+// join, kept here so the test shows the rewrite returns the same rows.
+const OLD_HELD_SQL =
+  `SELECT x.lead_id, x.batch_id, x.target_campaigns, x.error, x.created_at FROM (
+     SELECT DISTINCT ON (i.lead_id) i.lead_id::text AS lead_id, i.batch_id::text AS batch_id, i.target_campaigns, i.error, b.created_at
+       FROM push_batches b JOIN push_items i ON i.batch_id = b.id JOIN leads l ON l.id = i.lead_id
+      WHERE b.client_tag = $1 AND i.status = 'skipped' AND strpos(coalesce(i.error, ''), $2) > 0 AND ${ELIGIBLE}
+        AND coalesce(b.push_options->>'source', '') <> '${REPUSH_SOURCE}'
+        AND NOT EXISTS (SELECT 1 FROM push_items i2 JOIN push_batches b2 ON b2.id = i2.batch_id
+                         WHERE i2.lead_id = i.lead_id AND b2.client_tag = $1 AND b2.id <> b.id AND b2.created_at >= b.created_at)
+      ORDER BY i.lead_id, b.created_at DESC
+   ) x ORDER BY x.created_at, x.lead_id`;
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -218,12 +237,12 @@ async function client(tag, { status = "Active", b2b = B2B, b2c = B2C, type = "Cl
     [tag, JSON.stringify(places)]);
 }
 /** A lead of ours, with a fixed id (so the order new leads are read in is known). */
-async function lead(n, { b2c = false, esp = "Google", state = "WY", validation = "valid", locationStatus = "resolved" } = {}) {
+async function lead(n, { b2c = false, esp = "Google", state = "WY", validation = "valid", locationStatus = "resolved", source = null } = {}) {
   await pool.query(
     `INSERT INTO leads (id, email, first_name, last_name, title, company, city, state, state_code, country_code, location_status, email_type,
-                        validation_status, esp)
-     VALUES ($1, $2, 'Madeup', 'Xq8', 'Owner', 'Xq8 Co ' || $3, 'Cheyenne', $4, $4, 'US', $5, 'personal', $6, $7)`,
-    [leadId(n), emailOf(n, b2c), String(n), state, locationStatus, validation, esp]);
+                        validation_status, esp, source)
+     VALUES ($1, $2, 'Madeup', 'Xq8', 'Owner', 'Xq8 Co ' || $3, 'Cheyenne', $4, $4, 'US', $5, 'personal', $6, $7, $8)`,
+    [leadId(n), emailOf(n, b2c), String(n), state, locationStatus, validation, esp, source]);
   return leadId(n);
 }
 async function batch(tag, campaigns, { status = "complete", daysAgo = 3, options = null, selected = null } = {}) {
@@ -376,6 +395,14 @@ async function partP() {
   check("batchCampaign: the bare install, a side, and a bucket only for new leads (a put-back is never routed elsewhere by ESP)",
     same(batchCampaign({ id: 5, name: "X", instance_url: "HTTPS://A.example/" }, { side: "b2b" }), { id: "5", name: "X", instance_url: "a.example", side: "b2b" }) &&
       batchCampaign({ id: 5, instance_url: "a" }, { side: "b2c", bucket: "seg" }).bucket === "seg");
+  check("heldIsNew: a hold marked new (A3), or in a promotion or swap push, is a new lead; any other is reused",
+    heldIsNew({ origin: "new", src: "" }) && heldIsNew({ origin: "reused", src: "promote" }) && heldIsNew({ origin: null, src: "swap" }) &&
+      !heldIsNew({ origin: "reused", src: "" }) && !heldIsNew({ origin: null, src: "refill" }) && !heldIsNew({ origin: null, src: "hard_reset" }) && !heldIsNew(null));
+  check("the backlog's reasons put back are the trim's and the swap's; the refill's source is the shared label",
+    same([...BACKLOG_REASONS], ["trimmed", "swapped"]) && REFILL_SOURCE === "refill" && NEW_PULL_DAYS === 30);
+  check("newLeadsSql: the new-pull lane takes only A3's new pulls, the last lane only the rest, unset both (as before)",
+    newLeadsSql([], { fresh: true }).includes(NEW_PULL_SQL) && newLeadsSql([], { fresh: false }).includes(`NOT coalesce(${NEW_PULL_SQL}, false)`) &&
+      !newLeadsSql([]).includes(NEW_PULL_SQL) && /'email bison'/.test(NEW_PULL_SQL) && /event_type = 'created'/.test(NEW_PULL_SQL));
   check("chunks: batches of at most 25,000", BATCH_MAX === 25_000 && chunks(Array.from({ length: 50_001 }, (_, i) => i)).map((c) => c.length).join() === "25000,25000,1" && chunks([]).length === 0);
   const filtersTs = readFileSync(fileURLToPath(new URL("../src/types/filters.ts", import.meta.url)), "utf8");
   const coreTs = readFileSync(fileURLToPath(new URL("../src/lib/bison/push-batch-core.ts", import.meta.url)), "utf8");
@@ -457,10 +484,12 @@ async function seed() {
   await trimmed("XQ8A", B2B, 501, 108);                                    // already on its way (below)
   for (const n of [109, 110]) await trimmed("XQ8A", B2B, 502, n);
   for (const n of [121, 122, 123, 125, 126]) await lead(n, { esp: n === 123 ? "Microsoft / Outlook" : "Google" });
+  await lead(127, { source: "Email Bison" });                              // the Email Bison copy: its hold is marked reused
   await lead(124, { b2c: true });
   const hb1 = await batch("XQ8A", [camp(B2B, 501), camp(B2B, 502), camp(B2B, 503), camp(B2B, 504)], { daysAgo: 3 });
   for (const n of [121, 122, 125]) await item(hb1, n, { status: "skipped", error: CAP_REASON, targets: [{ id: "501", instance_url: B2B }] });
   await item(hb1, 126, { status: "skipped", error: CAP_REASON, targets: [{ id: "504", instance_url: B2B }] });
+  await item(hb1, 127, { status: "skipped", error: CAP_REASON, targets: [{ id: "501", instance_url: B2B }] });
   await item(hb1, 123, { status: "skipped", error: `#502: ${CAP_REASON}; #503: Bison: the lead is bounced in this workspace`,
     targets: [{ id: "502", instance_url: B2B }, { id: "503", instance_url: B2B }] });
   const rrb = await batch("XQ8A", [camp(B2C, 601)], { daysAgo: 2, options: { source: "hard_reset", reset_id: 9 } });
@@ -524,11 +553,41 @@ async function partV() {
   const lines = run ? await linesOf(run.id) : new Map();
   check("V1: a preview with the switch off writes what it would queue, per campaign",
     v.status === 0 && run && run.finished_at && lines.get("XQ8A#501")?.status === "queued" && lines.get("XQ8A#501")?.trimmed === 6 &&
-      lines.get("XQ8A#501")?.held === 3 && lines.get("XQ8A#503")?.status === "full" && /would queue/.test(v.out), v.out);
+      lines.get("XQ8A#501")?.held === 4 && lines.get("XQ8A#503")?.status === "full" && /would queue/.test(v.out), v.out);
   check("... and queues nothing, marks nothing, takes no lease",
     (await all(`SELECT 1 FROM push_batches WHERE push_options->>'source' = 'refill' AND client_tag = ANY ($1)`, [TAGS])).length === 0 &&
       (await all(`SELECT 1 FROM campaign_cap_backlog WHERE client_tag = ANY ($1) AND status <> 'waiting'`, [TAGS])).length === 0 &&
       (await one(`SELECT count(*)::int AS n FROM worker_locks WHERE key = $1`, [REFILL_LEASE_KEY])).n === 0);
+}
+
+// ── H. The held leads and the backlog, as the refill reads them ──────────────
+
+async function partH() {
+  section("H. HELD_SQL batch by batch, and the backlog by reason");
+  const strip = (rows) => rows.map((r) => ({ lead_id: r.lead_id, batch_id: r.batch_id, target_campaigns: r.target_campaigns, error: r.error,
+    created_at: new Date(r.created_at).toISOString() }));
+  let alike = true;
+  const detail = [];
+  for (const tag of TAGS) {
+    const now = await all(HELD_SQL, [tag, CAP_REASON]);
+    const was = await all(OLD_HELD_SQL, [tag, CAP_REASON]);
+    if (!same(strip(now), strip(was))) { alike = false; detail.push([tag, strip(now).length, strip(was).length]); }
+  }
+  const a = await all(HELD_SQL, ["XQ8A", CAP_REASON]);
+  check("the rewritten HELD_SQL returns the old join's rows, in the same order, for every client of the test",
+    alike && a.length >= 6, JSON.stringify(detail));
+  const marks = Object.fromEntries(a.map((r) => [Number(r.lead_id.slice(-12)), heldIsNew(r) ? "new" : "reused"]));
+  check("... with each hold's A3 mark and its batch's source: a fresh pull's hold is new, the Email Bison copy's reused",
+    marks[121] === "new" && marks[126] === "new" && marks[127] === "reused" && a.every((r) => "origin" in r && "src" in r), JSON.stringify(marks));
+  const swapped = (await one(
+    `INSERT INTO campaign_cap_backlog (trim_id, client_tag, instance_url, campaign_id, bison_lead_id, email, lead_id, status, reason, removed_at)
+     VALUES ($1, 'XQ8A', $2, '501', 99999, $3, $4, 'waiting', 'swapped', now()) RETURNING id::text AS id`,
+    [await trimRow("XQ8A", B2B, 501), B2B, emailOf(108), leadId(108)])).id;
+  const both = (await all(TRIMMED_SQL, ["XQ8A", [...BACKLOG_REASONS]])).map((r) => r.id);
+  const trimmedOnly = (await all(TRIMMED_SQL, ["XQ8A", ["trimmed"]])).map((r) => r.id);
+  await pool.query(`DELETE FROM campaign_cap_backlog WHERE id = $1`, [swapped]);
+  check("TRIMMED_SQL reads the backlog by reason: a swapped contact is put back with the trimmed ones, and only the reasons named",
+    both.includes(swapped) && !trimmedOnly.includes(swapped) && both.length === trimmedOnly.length + 1);
 }
 
 // ── L. A live cycle ──────────────────────────────────────────────────────────
@@ -544,8 +603,8 @@ async function partL({ varId }) {
   check("L1: a live run for the cycle, open while some clients are busy (a reset, a push being gathered)",
     l1.status === 0 && run && run.finished_at === null && lines.get("XQ8B")?.status === "busy" && /hard reset running for XQ8B \(#81\)/.test(lines.get("XQ8B")?.why ?? "") &&
       lines.get("XQ8A#602")?.status === "busy" && /being gathered/.test(lines.get("XQ8A#602")?.why ?? ""), l1.out);
-  check("#501: one put-back batch, the trimmed first (oldest removal first, an archived campaign's included, one found by address), then the held (oldest first, an archived target's included)",
-    b501 && same(nsOf(b501), [101, 102, 103, 104, 105, 106, 121, 122, 126]), JSON.stringify(nsOf(b501)));
+  check("#501: one put-back batch, new first: the held new leads (oldest first, an archived target's included), then the trimmed (oldest removal first, an archived campaign's included, one found by address), then the held reused lead",
+    b501 && same(nsOf(b501), [121, 122, 126, 101, 102, 103, 104, 105, 106, 127]), JSON.stringify(nsOf(b501)));
   check("... left out: not in the lead database, already on its way, held then sent later",
     b501 && !nsOf(b501).some((n) => [107, 108, 125].includes(n)) &&
       sameJson(lines.get("XQ8A")?.waiting, { "trimmed: not in the lead database": 1, "trimmed: already on its way in another push": 1 }),
@@ -562,9 +621,10 @@ async function partL({ varId }) {
     rows501.length === 6 && rows501.every((r) => r.status === "queued" && r.refill_batch_id === b501?.id) &&
       rows501.find((r) => r.email === emailOf(106))?.lead_id === leadId(106));
   const b502 = a.find((b) => b.campaigns[0].id === "502");
-  check("#502: room 40 - 36 - 2 on their way = 2: both trimmed go, the held one waits (no room this cycle)",
-    b502 && same(nsOf(b502), [109, 110]) && lines.get("XQ8A#502")?.room === 2 && lines.get("XQ8A#502")?.in_flight === 2 &&
-      same(lines.get("XQ8A#502")?.waiting, { "no room this cycle": 1 }), JSON.stringify(lines.get("XQ8A#502")));
+  check("#502: room 40 - 36 - 2 on their way = 2: the held new lead first, then one trimmed; the other trimmed waits (no room this cycle)",
+    b502 && same(nsOf(b502), [123, 109]) && lines.get("XQ8A#502")?.room === 2 && lines.get("XQ8A#502")?.in_flight === 2 &&
+      same(lines.get("XQ8A#502")?.waiting, { "no room this cycle": 1 }) && lines.get("XQ8A#502")?.held === 1 && lines.get("XQ8A#502")?.trimmed === 1,
+    JSON.stringify([nsOf(b502), lines.get("XQ8A#502")]));
   const b601 = a.find((b) => b.campaigns[0].id === "601");
   check("#601 (B2C): ReplyRouter's capped reset lead goes back, to its B2C campaign; #503 full; nothing for the Nurture or archived campaign",
     b601 && same(nsOf(b601), [124]) && b601.campaigns[0].side === "b2c" && lines.get("XQ8A#503")?.status === "full" &&
@@ -623,6 +683,7 @@ async function partN() {
   await item(b501.id, 121, { status: "sent" });
   await item(b501.id, 122, { status: "pending" });
   await item(b501.id, 126, { status: "skipped", error: CAP_REASON, targets: [{ id: "501", instance_url: B2B }] });
+  await item(b501.id, 127, { status: "sent" });
   await pool.query(`UPDATE push_batches SET status = 'cancelled' WHERE id = $1`, [b502.id]);
 
   // New leads for XQ8A, all in Wyoming; the ones that must NOT go have lower ids, so a wrong pick would be first.
@@ -636,7 +697,7 @@ async function partN() {
   await lead(195, { validation: "invalid" });
   await lead(196, { state: "TX" });                                                 // outside the client's places
   await lead(197, { b2c: true });                                                   // B2C: #601
-  await lead(198, { esp: "Microsoft / Outlook" });                                  // #502's bucket (no room there)
+  await lead(198, { esp: "Microsoft / Outlook" });                                  // #502's bucket: a new pull, ahead of #502's trimmed contacts
   await lead(199, { locationStatus: "unsupported" });
   for (const n of [201, 202, 203, 204]) await lead(n);
   await lead(205);                                                                  // tried 40 days ago: may go again
@@ -655,14 +716,14 @@ async function partN() {
     settled.get(emailOf(101))?.status === "restored" && settled.get(emailOf(106))?.status === "restored" &&
       settled.get(emailOf(103))?.status === "dropped" && /bounced/.test(settled.get(emailOf(103))?.dropped_why ?? "") &&
       settled.get(emailOf(105))?.status === "dropped" && /left it out/.test(settled.get(emailOf(105))?.dropped_why ?? "") &&
-      settled.get(emailOf(104))?.status === "queued" && settled.get(emailOf(109))?.status === "queued" && settled.get(emailOf(110))?.status === "queued" &&
+      settled.get(emailOf(104))?.status === "queued" && settled.get(emailOf(109))?.status === "waiting" && settled.get(emailOf(110))?.status === "waiting" &&
       /1 back in|2 back in/.test(n1.out), n1.out);
   const run = await runOf("2027-01-01");
   const lines = run ? await linesOf(run.id) : new Map();
   const nb = (await refillBatches("XQ8A")).filter((b) => b.push_options?.cycle === "2027-01-01");
   const of = (cid, kind) => nb.find((b) => b.campaigns[0].id === cid && b.push_options?.kind === kind);
-  check("N1: #501 (room 40 - 20 - 2 on their way = 18): the trimmed contact held at the cap again, then the held lead held again, then at most 3 new leads, by id, of those that may go",
-    same(nsOf(of("501", "putback")), [102, 126]) && same(nsOf(of("501", "new")), [201, 202, 203]) && lines.get("XQ8A#501")?.room === 18 &&
+  check("N1: #501 (room 40 - 20 - 2 on their way = 18): new first: the held new lead held again, the new pulls (at most 3, by id, of those that may go), then the trimmed contact held at the cap again",
+    same(nsOf(of("501", "putback")), [126, 102]) && same(nsOf(of("501", "new")), [201, 202, 203]) && lines.get("XQ8A#501")?.room === 18 &&
       lines.get("XQ8A#501")?.new_leads === 3 && lines.get("XQ8A#501")?.held === 1,
     JSON.stringify([lines.get("XQ8A#501"), nb.map((b) => [b.campaigns[0].id, b.push_options?.kind, nsOf(b)])]));
   check("... a held lead sent since, or still on its way, is not put back again",
@@ -678,9 +739,12 @@ async function partN() {
       of("601", "new")?.campaigns[0].side === "b2c" && !of("601", "putback"),
     JSON.stringify([nsOf(of("503", "new")), nsOf(of("601", "new")), nsOf(of("601", "putback"))]));
   const t110 = await backlog(110);
-  check("... #502's cancelled put-back: its contacts were settled waiting, then queued again this cycle (room 2)",
-    lines.get("XQ8A#502")?.trimmed === 2 && t110?.status === "queued" && same(nsOf(of("502", "putback")), [109, 110]),
-    JSON.stringify([lines.get("XQ8A#502"), t110?.status]));
+  const t109 = await backlog(109);
+  check("... #502 (room 2) new first: its held new lead and a new pull (its Outlook bucket) take the room; the trimmed contacts its cancelled put-back left wait",
+    lines.get("XQ8A#502")?.trimmed === 0 && lines.get("XQ8A#502")?.held === 1 && lines.get("XQ8A#502")?.new_leads === 1 &&
+      same(lines.get("XQ8A#502")?.waiting, { "no room this cycle": 2 }) && t109?.status === "waiting" && t110?.status === "waiting" &&
+      same(nsOf(of("502", "putback")), [123]) && same(nsOf(of("502", "new")), [198]),
+    JSON.stringify([lines.get("XQ8A#502"), t109?.status, t110?.status, nsOf(of("502", "putback")), nsOf(of("502", "new"))]));
   check("the previous cycle's run stays finished; this one ran for XQ8A only (--client), so it does not finish the cycle for everyone",
     (await runOf("2026-12-15")).finished_at !== null && ![...lines.keys()].some((k) => !k.startsWith("XQ8A")) && run?.finished_at === null);
 }
@@ -702,8 +766,8 @@ async function partE() {
   const f = await refillBatches("XQ8F");
   const f701 = f.find((b) => b.campaigns[0].id === "701");
   const f702 = f.find((b) => b.campaigns[0].id === "702");
-  check("E1: the refill queues #701's trimmed contacts (sent to the client before) and its held lead, and #702's two (room 2)",
-    e1.status === 0 && same(nsOf(f701), [301, 302, 303, 304]) && same(nsOf(f702), [305, 306]) && (await runOf("2027-01-15"))?.finished_at === null, e1.out);
+  check("E1: the refill queues #701's held new lead first, then its trimmed contacts (sent to the client before), and #702's two (room 2)",
+    e1.status === 0 && same(nsOf(f701), [304, 301, 302, 303]) && same(nsOf(f702), [305, 306]) && (await runOf("2027-01-15"))?.finished_at === null, e1.out);
   editState((s) => { s.installs[E2E].campaigns["702"].total = 39; });            // one more contact got in meanwhile
   // The worker in once mode, until both batches are done (at most five runs).
   let w = { status: 0, out: "" };
@@ -752,8 +816,14 @@ async function partR() {
 
 async function main() {
   const reg = await one(`SELECT to_regclass('public.campaign_refill_runs') AS r, to_regclass('public.campaign_cap_backlog') AS b,
-                                to_regclass('public.lead_question_values') AS q`);
-  if (!reg?.r || !reg.b || !reg.q) { console.error("Refusing to run: migrations 145/146 (or 139) are not in the local database."); process.exit(1); }
+                                to_regclass('public.lead_question_values') AS q,
+                                EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'push_items' AND column_name = 'origin') AS o,
+                                EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'campaign_cap_backlog_reason_check'
+                                         AND pg_get_constraintdef(oid) LIKE '%swapped%') AS s`);
+  if (!reg?.r || !reg.b || !reg.q || !reg.o || !reg.s) {
+    console.error("Refusing to run: migrations 145/146 (or 139, 152, 199) are not in the local database.");
+    process.exit(1);
+  }
   const clash = await all(`SELECT tag FROM client_tags WHERE tag = ANY ($1) AND (name IS NULL OR name NOT LIKE 'Made-up xq8%')`, [TAGS]);
   const wy = await one(`SELECT count(*)::int AS n FROM leads WHERE state IN ('WY', 'Wyoming', 'VT', 'Vermont') AND email NOT LIKE 'xq8-%'`);
   const open = await one(`SELECT count(*)::int AS n FROM push_batches WHERE status IN ('pending', 'scoring', 'gathering', 'processing') AND (client_tag IS NULL OR NOT (client_tag = ANY ($1)))`, [TAGS]);
@@ -773,6 +843,7 @@ async function main() {
     const seeded = await seed();
     await partG();
     await partV();
+    await partH();
     await partL(seeded);
     await partN();
     await partE();

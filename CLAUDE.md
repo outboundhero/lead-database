@@ -1814,6 +1814,11 @@ services deploy from THIS repo. Single replica everywhere.
 | `validation-worker` | cron | `17 * * * *` | `npm run validation-worker` (added 2026-09-14) |
 | `topup-worker` | cron | hourly, for example `23 * * * *` | `npm run topup-worker` (new 2026-11-20, migration 135; the owner creates it, DATABASE_URL only) |
 | `backfill-worker` | cron | hourly, for example `41 * * * *` | `npm run backfill-worker` (new 2026-11-21, migration 138; the owner creates it later, DATABASE_URL only) |
+| `campaign-swap` | cron | `0 6 * * *` | `npm run campaign-swap` (new 2026-12-14, migration 199; not created yet: the owner creates it after the canary, with `DATABASE_URL`, `EMAILBISON_KEYS`, `REPLYROUTER_URL`, `HARD_RESET_FEED_KEY`) |
+
+`campaign-swap` runs the 50K swap (see "50K campaign cap, step 2b"): with
+`campaign_swap` off a firing logs one line and writes nothing. It needs the
+build command override below.
 
 `topup-worker` runs the weekly top-up and the never-contact inboxes sweep; with
 both switched off a firing writes nothing. Like every worker it needs the build
@@ -7879,6 +7884,12 @@ node scripts/campaign-cap-trim.mjs --status=<plan id>
   there); no reply and no interest in any campaign entry, and the lead's own
   reply count 0; not bounced, unsubscribed or inactive in the workspace. Bison's
   campaign lead list carries all of it per row (checked live 2026-12-04).
+  Since 2026-12-14 (D9, `trimKeepWhy` in scripts/lib/campaign-swap.mjs) it also
+  never takes a new lead by our records (an item of the client's marked `new`, a
+  promotion or swap push, or in the database under 30 days and not the Email
+  Bison copy: the walk meets those first) nor a contact in a Nurture campaign or
+  in one the install does not know (names read from the install). A contact we
+  don't hold may still go, as before.
 - **The real run (`--confirm`)** needs: the plan made in the last 24 hours (or
   already started: run it again within 7 days to carry on), the cap switch ON
   with the plan's limit (read again per campaign: switched off or a new limit
@@ -7888,7 +7899,11 @@ node scripts/campaign-cap-trim.mjs --status=<plan id>
   takes out at most the plan's excess and at most the live excess, walking
   Bison's lead list newest lead id first (`GET /api/campaigns/{id}/leads`,
   cursor `{"leads.id":N}`, 15 a page) and removing in calls of up to 100
-  (`DELETE /api/campaigns/{id}/leads`) within ~10 s of reading them.
+  (`DELETE /api/campaigns/{id}/leads`) within 10 s of reading them. Picks are
+  split into calls of at most `--per-call`, and a pick that would go later (a
+  429's wait, retries, a slow page read) is dropped and its page read again,
+  never removed late (fixed 2026-12-14: the old check ran only after the next
+  page read).
   - A listed contact someone else took out first (the 422 names it) is not
     recorded and counts toward the cap; near the end the live count is read once
     more, so others' removals never push a campaign under the cap.
@@ -7930,13 +7945,125 @@ node scripts/campaign-cap-trim.mjs --status=<plan id>
   a run that dies after a removal; Bison answering OK but keeping the contacts;
   a reset; the watchdog; `--status`.
 
+## 50K campaign cap, step 2b: the swap (migration 199, 2026-12-14)
+
+New leads held at the cap for a full campaign wait with no end date: nothing
+makes room. The swap does, once a day: per campaign where new leads wait, it
+takes out as many never-emailed reused contacts as there are new leads waiting
+(plus any excess over the cap), newest Bison contact first, records each as
+`swapped`, and queues the waiting new leads into that room as ONE ordinary push
+batch, so the push worker still checks every lead. It is a mode of the trim
+tool (its walk, write-ahead record, 429 handling and spot check); rules and
+statements in `scripts/lib/campaign-swap.mjs`. 199 is a placeholder number.
+
+```
+node scripts/campaign-cap-trim.mjs --swap --auto                       # the cron (npm run campaign-swap)
+node scripts/campaign-cap-trim.mjs --swap --dry-run [--tag=ABC,XYZ]    # a plan; removes nothing, works with the switch off
+node scripts/campaign-cap-trim.mjs --swap --confirm=<plan id> [--only=<install>#<id>] [--max=N]
+node scripts/campaign-cap-trim.mjs --swap --status[=<run id>]
+node scripts/campaign-cap-trim.mjs --swap-undo=<run id>
+```
+
+- **Switch:** `enrich_settings.campaign_swap`, seeded OFF by 199:
+  `{"enabled": false, "max_per_campaign": 5000, "max_per_day": 20000, "leave_out": [], "new_days": 30, "placed_days": 14}`.
+  Read again before every campaign (off, or a client put on `leave_out`, stops
+  or skips it mid-run). A `leave_out` that is not a list of tags turns it off
+  (the cron's run is then red). The hard-reset clients go on `leave_out` by hand
+  in the SQL editor (tags live in the database only) until ReplyRouter's reset
+  session says they are done; the reset feed is checked on top. Every swap that
+  removes needs the cap ON with the plan's limit and `REPLYROUTER_URL` +
+  `HARD_RESET_FEED_KEY` (refused without them).
+- **A waiting new lead** (`WAITING_NEW_SQL`, read batch by batch): an item of
+  the client's `skipped` with `CAP_REASON` for the campaign (not in a
+  bounce-recovery put-back), marked `new` by A3 or in a new-lead push (source
+  `promote`, which the client runs' push of AI Ark pull leads uses too, or
+  `swap`); still the lead's latest item for the client (a `batch cancelled` skip
+  in a swap batch aside); not on its way in an open push; and passing every check
+  a push makes: the base gate, the client's rules and never-contact (the worker's
+  per-client statement, with the fit gate's check while it applies),
+  ReplyRouter's lists while their check is on, a written question value when the
+  client's pushes send one. An archived campaign's leads go to the slot's one
+  live campaign (`putBackTarget`).
+- **How many leave:** need = live `total_leads` + new leads already on their way
+  (counted per lead, for the campaign each will really go to: its side and ESP
+  bucket) + waiting − the cap. Left alone this run, with why: busy (an open push
+  of any other kind names it: the worker serves older batches first), paused,
+  Bison's count still trailing the last removal (more than 100 above what that
+  removal should have left), worked by the trim or the swap in the last hour, or
+  a need over `max_per_campaign` (the cron calls it "needs the trim"; only a
+  person's `--confirm` of a dry run's plan takes that out). At most `max_per_day`
+  a UTC day (every swap of the day counted), and `--max`.
+- **Who may leave:** the trim's `pickVerdict`, then `swapKeepWhy`: ours (we hold
+  the lead), not new by our records (marked new, a new-lead push, or in the
+  database under `new_days` and not the Email Bison copy), in no Nurture campaign
+  and none the install's list does not know, a `sent` push item of the client's
+  with this campaign attached (so an ordinary export can never take it straight
+  back), not a bounce-recovery put-back, not put back into the campaign in the
+  last 30 days (backlog `restored`, or a refill / bounce-recovery put-back), not
+  placed in it by any push in the last `placed_days` (14: a fresh ReplyRouter
+  reset set, whose import is `complete` at once, is left to settle; also one
+  refill cycle; short enough that campaigns filled by the 11-18 and 11-20 loads
+  can make room), and no open backlog row for it there. One index-backed
+  statement a page (`ourRecordsSql`).
+- **The walk** is the trim's (newest first, write-ahead `removing` → `waiting`,
+  calls of at most 100, the 10 s read window, the spot check), with a page
+  budget: 100 pages in a row with nothing that may go, or 3,500 in all, ends it
+  `short`.
+- **The queue:** after the walk the count is read again (up to 3 times, a minute
+  apart, until it shows the removals); then, in ONE transaction under the
+  client's lock (`campaign-refill:<tag>`, the refill's and the bounce-recovery
+  put-back's), busy and in-flight are read again, and the waiting leads go in,
+  oldest hold first, up to the room, as one push batch: the campaign with its
+  side and no bucket, `push_options {source: 'swap', kind: 'new', run, trim_id,
+  force, skipAlreadySent}`, the client's rules and question variable, the fit
+  gate's status, one audit line. What the worker holds again waits for the next
+  run (need is worked out again from the live count, so a count that lagged
+  costs no extra removal).
+- **The swap and the refill never run at once:** a swap holds the trim's lease
+  (`campaign-cap-trim`) and the refill's (`campaign-refill`).
+- **Record (199):** `campaign_cap_trim_runs.kind = 'swap'` (+ `settings`,
+  `undone_at`/`undone_by`); a row per campaign in `campaign_cap_trims` (+
+  `waiting_new`, `in_flight`, `queued`, `batch_ids`, and `placed` / `held_again`
+  / `refused` once the batch is finished: each run settles the earlier ones);
+  each contact in `campaign_cap_backlog` with reason `swapped` (`trim_id` points
+  at the swap's campaign row). The refill puts them back after new leads.
+- **Undo:** `--swap-undo` cancels the run's swap batches still open and queues
+  the contacts it took out back as room allows, in the refill's put-back shape
+  (source `refill`, `swap_undo: <run>`); the next swap or refill settles them.
+  New leads already sent stay in. A removal itself cannot be undone in Bison;
+  every removed contact was never emailed there.
+- **The push route's 24-hour guard** leaves out `swap`, `refill` and
+  `reply-router-hard-reset` batches (no email_side), as it leaves out promotion's
+  (`scripts/lib/cap-push-sources.mjs`, plain, read by the route).
+- **Rollout** (each with a go): EXPLAIN the new statements on production; 199
+  in the SQL editor; the push; `--swap --dry-run` from this Mac (writes plan
+  rows); the switch on with `leave_out` = the hard-reset clients; a canary
+  (`--swap --confirm=<plan> --only=<install>#<id> --max=100`: read back the count,
+  two removed contacts, the batch's new leads); the rest; then the Railway cron.
+- **Tests:** `DATABASE_URL=<local> node scripts/test-campaign-swap.mjs` (local
+  database only, 144-146, 152, 155 and 199 applied, under the shared lock, no
+  other push batch open; made-up clients `SWQA` to `SWQG`, leads in West
+  Virginia; a made-up Bison on three installs that can make a removal wait past
+  the read window, let its count trail a removal, or change the database at a
+  given call; no network; about 45 s): every rule; the plan with every reason a
+  campaign is left alone and every keep reason; the guards and both leases;
+  exactly need, newest first, the record, a slow page read and a late 429 (picks
+  read again, never removed late), the batch and its shape,
+  leave_out and the switch changed mid-run, the page budget, the day's limit, a
+  person's confirm; `--status`; the undo; the trim's D9 rules; and end to end
+  through the real push worker (new leads in and marked new, a trailing count,
+  a lead held again, a busy push under the lock, the settle).
+
 ## 50K campaign cap, step 3: the refill on the 1st and 15th (migration 146, 2026-12-05)
 
 Tops each client's live main campaigns up to the cap twice a month, by
 queueing ordinary push batches (`push_options.source = 'refill'`), so the push
 worker still checks every lead: the client's rules, never-contact,
-ReplyRouter's lists, the fit gate and the cap itself. The team's spec
-(2026-12-02): "previously removed contacts first, then new ones".
+ReplyRouter's lists, the fit gate and the cap itself. New first since
+2026-12-14 (Spencer, 2026-12-10, replacing the 2026-12-02 "previously removed
+contacts first, then new ones"; shipped with the swap, step 2b, or the refill
+would put the reused contacts the swap took out straight back in front of new
+leads). It never runs while a swap does: the swap holds its lease.
 
 - **Runs as** the Railway cron service `campaign-refill`, daily (05:00 UTC
   suggested: its batches then clear before the team's own pushes queue behind
@@ -7962,16 +8089,27 @@ ReplyRouter's lists, the fit gate and the cap itself. The team's spec
   the push's reason; left out at gather (bounced, not valid) = `dropped`.
 - **Per client** that can receive (`fn_client_receive_block`), and per campaign:
   room = the cap − Bison's `total_leads` − what open pushes already bring it
-  (unfinished items, ids not gathered yet). Filled in this order:
-  1. contacts the trim took out of it (`campaign_cap_backlog` `waiting`), oldest
-     first, found by address when the trim had no lead id;
-  2. leads a push held back at the cap whose latest item for the client is
-     still that hold (ours, and ReplyRouter's hard-reset import's), oldest first;
-  3. with `new_leads` on, new leads of the campaign's side and ESP bucket:
-     `fn_lead_filter_conditions` with the client's rules (`applyClientTargeting`),
-     the side, Mimecast left out (the Leads page's default), the push's base
-     gate, never sent to the client, nothing tried for it in the last 30 days,
-     not held; by lead id, at most `max_new_per_campaign`.
+  (unfinished items, ids not gathered yet). Filled in this order (D8):
+  1. new leads a push held back at the cap whose latest item for the client is
+     still that hold (marked `new` by A3, or in a promotion or swap push:
+     `heldIsNew`), oldest first;
+  2. with `new_leads` on, new pulls never pushed to the client (A3's rule: not
+     the Email Bison copy, in the database under 30 days, `NEW_PULL_SQL`);
+  3. contacts the trim or the swap took out of it (`campaign_cap_backlog`
+     `waiting`, reason `trimmed` or `swapped` and no other: `TRIMMED_SQL` reads
+     the reasons it names), oldest first, found by address when the trim had no
+     lead id;
+  4. reused leads a push held back at the cap (ours, and ReplyRouter's
+     hard-reset import's), oldest first;
+  5. with `new_leads` on, the client's other database leads.
+  New leads (2 and 5) are of the campaign's side and ESP bucket:
+  `fn_lead_filter_conditions` with the client's rules (`applyClientTargeting`),
+  the side, Mimecast left out (the Leads page's default), the push's base gate,
+  never sent to the client, nothing tried for it in the last 30 days, not held;
+  by lead id, at most `max_new_per_campaign` for both lanes together. The held
+  leads are read batch by batch (`HELD_SQL`, 2026-12-14: the plain join it
+  replaced scanned the whole 263 MB claim index and about 0.86M skipped items of
+  every client, for each client; same rows).
 - **Where a contact goes back:** its own campaign while it is a live main
   campaign of the client; else (archived, finished) the client's one live
   campaign of the same install and ESP bucket; with none, or two, it waits.
@@ -7995,18 +8133,20 @@ ReplyRouter's lists, the fit gate and the cap itself. The team's spec
   refill mostly fills campaigns under the cap (new leads, once on) and puts back
   contacts only where room appears.
 - **Tests:** `node --env-file=.env.local scripts/test-campaign-refill.mjs`
-  (local database only, 145 and 146 applied, under the shared lock, no other
+  (local database only, 145, 146, 152 and 199 applied, under the shared lock, no other
   push batch open; made-up clients `XQ8A` to `XQ8G`, leads in Wyoming and
   Vermont, a made-up Bison on three installs keeping its state in a file, a
   made-up ReplyRouter feed; the cap is 40; no network; about 5 s): the rules one
   by one (the SQL bucket checked against `espBucket` in the database, the copied
-  constants against their TypeScript sources); the guards; a preview; a live
-  cycle (order, retargeting, room, in-flight, question variable, fit gate,
-  churned, ambiguous, busy, the same day again, the next day, a finished cycle);
-  the next cycle (settling, new leads by every rule, a per-campaign limit); and
-  end to end through the real push worker (a trimmed contact sent before goes
-  back in, a bounced one is refused, one is held at the cap again), settled by
-  the next run.
+  constants against their TypeScript sources); the guards; a preview; the
+  batch-by-batch `HELD_SQL` against the old join (same rows) and the backlog read
+  by reason; a live cycle (the new-first order, retargeting, room, in-flight,
+  question variable, fit gate, churned, ambiguous, busy, the same day again, the
+  next day, a finished cycle); the next cycle (settling, new pulls ahead of
+  trimmed contacts, new leads by every rule, a per-campaign limit); and end to
+  end through the real push worker (a trimmed contact sent before goes back in,
+  a bounced one is refused, one is held at the cap again), settled by the next
+  run.
 
 ## Known issues / TODO
 

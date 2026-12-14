@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 // campaign-refill.mjs: the 50K cap, step 3. Tops each client's live main
-// campaigns up to the cap on the 1st and 15th: first the contacts the trim
-// took out (step 2), then the leads a push held back at the cap (ours, and
-// ReplyRouter's hard-reset import's), then, only with "new_leads" on, new
-// leads for the client. It queues ordinary push batches, so the push worker
-// still checks every lead (the client's rules, never-contact, ReplyRouter's
-// lists, the fit gate, the cap). Migration 146; the rules are in
-// scripts/lib/campaign-refill.mjs.
+// campaigns up to the cap on the 1st and 15th, new first (Spencer, 2026-12-10):
+// the new leads a push held back at the cap, then (only with "new_leads" on)
+// new pulls never pushed to the client, then the contacts the trim (step 2) or
+// the swap (step 2b) took out, then the reused leads a push held back at the
+// cap (ours, and ReplyRouter's hard-reset import's), then (with "new_leads"
+// on) the client's other database leads. It queues ordinary push batches, so
+// the push worker still checks every lead (the client's rules, never-contact,
+// ReplyRouter's lists, the fit gate, the cap). Migration 146; the rules are in
+// scripts/lib/campaign-refill.mjs. It never runs while a swap does: the swap
+// holds this run's lease too.
 //
 //   node scripts/campaign-refill.mjs                     the daily run (Railway cron "campaign-refill")
 //   node scripts/campaign-refill.mjs --preview [--client=ABC,XYZ]
@@ -47,10 +50,10 @@ import dotenv from "dotenv";
 import { CAP_REASON, readCapSettings } from "./lib/campaign-cap.mjs";
 import { openResets, resetFeedConfig } from "./lib/campaign-cap-trim.mjs";
 import {
-  CLIENTS_SQL, FINAL_LINE_STATUSES, HELD_SQL, IN_FLIGHT_LEADS_SQL, IN_FLIGHT_SQL, NEW_CHUNK, RECONCILE_SQL, REFILL_LEASE_KEY,
+  BACKLOG_REASONS, CLIENTS_SQL, FINAL_LINE_STATUSES, HELD_SQL, IN_FLIGHT_LEADS_SQL, IN_FLIGHT_SQL, NEW_CHUNK, REFILL_LEASE_KEY,
   RETRY_DAYS, TARGET_MARKET_COLUMNS, TRIMMED_SQL, WRITTEN_SQL, DEFAULT_ESP_EXCLUDE,
-  batchCampaign, campaignKey, campaignSlots, chunks, cycleDate, heldTargets, insertBatchSql, listInstallCampaigns, newLeadsSql,
-  normInstall, putBackTarget, queuedOutcome, questionVariableOf, readRefillSettings, refillPushOptions, roomOf, sidesOf,
+  batchCampaign, campaignKey, campaignSlots, chunks, cycleDate, heldIsNew, heldTargets, insertBatchSql, listInstallCampaigns, newLeadsSql,
+  normInstall, putBackTarget, questionVariableOf, readRefillSettings, refillPushOptions, roomOf, settleQueued, sidesOf,
 } from "./lib/campaign-refill.mjs";
 import { scoringStatusFor } from "./lib/enrich/fit-push.mjs";
 import { suggestBucketFromName } from "./lib/esp-bucket.mjs";
@@ -115,33 +118,10 @@ const stopNow = (why) => { if (!stopping) { stopping = true; log(`stopping (${wh
 // ── Settling what earlier runs queued ────────────────────────────────────────
 
 async function reconcile() {
-  const { rows } = await q(RECONCILE_SQL);
-  const out = { restored: [], waiting: [], dropped: [] };
-  for (const r of rows) {
-    const o = queuedOutcome({ batchStatus: r.batch_status, item: r.item_status ? { status: r.item_status, error: r.item_error } : null });
-    if (o.status) out[o.status].push({ id: Number(r.id), why: o.why });
-  }
-  if (out.restored.length + out.waiting.length + out.dropped.length) {
-    await tx(async (c) => {
-      if (out.restored.length) {
-        await c.query(`UPDATE campaign_cap_backlog SET status = 'restored', restored_at = now(), restored_batch_id = refill_batch_id
-                        WHERE id = ANY ($1::bigint[]) AND status = 'queued'`, [out.restored.map((x) => x.id)]);
-      }
-      if (out.waiting.length) {
-        await c.query(`UPDATE campaign_cap_backlog SET status = 'waiting', refill_batch_id = NULL, queued_at = NULL
-                        WHERE id = ANY ($1::bigint[]) AND status = 'queued'`, [out.waiting.map((x) => x.id)]);
-      }
-      if (out.dropped.length) {
-        await c.query(`UPDATE campaign_cap_backlog b SET status = 'dropped', dropped_at = now(), dropped_why = x.why
-                         FROM jsonb_to_recordset($1::jsonb) AS x(id bigint, why text)
-                        WHERE b.id = x.id AND b.status = 'queued'`, [JSON.stringify(out.dropped)]);
-      }
-    });
-  }
-  const open = rows.length - out.restored.length - out.waiting.length - out.dropped.length;
-  if (rows.length) {
-    log(`trimmed contacts queued before: ${fmt(out.restored.length)} back in, ${fmt(out.waiting.length)} waiting again, ` +
-        `${fmt(out.dropped.length)} dropped, ${fmt(open)} still on their way`);
+  const out = await settleQueued(pool);
+  if (out.restored + out.waiting + out.dropped + out.open) {
+    log(`trimmed contacts queued before: ${fmt(out.restored)} back in, ${fmt(out.waiting)} waiting again, ` +
+        `${fmt(out.dropped)} dropped, ${fmt(out.open)} still on their way`);
   }
   return out;
 }
@@ -189,9 +169,9 @@ async function condsFor(tag, side) {
   return condsCache.get(k);
 }
 
-/** Up to `limit` new leads for a client's slot, never one already taken this run. */
-async function newLeads({ tag, side, bucket, limit, qv, used }) {
-  const sql = newLeadsSql(await condsFor(tag, side), { withVar: Boolean(qv) });
+/** Up to `limit` new leads for a client's slot, never one already taken this run. fresh: new pulls only (true) or the rest (false). */
+async function newLeads({ tag, side, bucket, limit, qv, used, fresh }) {
+  const sql = newLeadsSql(await condsFor(tag, side), { withVar: Boolean(qv), fresh });
   const out = [];
   let after = null;
   while (out.length < limit) {
@@ -234,7 +214,9 @@ async function refillClient(cl, ctx) {
   const campaigns = ctx.byTag.get(tag) ?? [];
   const slots = campaignSlots(campaigns, { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
   const qv = await questionVariableOf(pool, tag);
-  const [trimmed, held, flight] = [await read(TRIMMED_SQL, [tag]), await read(HELD_SQL, [tag, CAP_REASON]), await read(IN_FLIGHT_LEADS_SQL, [tag])];
+  const [trimmed, held, flight] = [
+    await read(TRIMMED_SQL, [tag, [...BACKLOG_REASONS]]), await read(HELD_SQL, [tag, CAP_REASON]), await read(IN_FLIGHT_LEADS_SQL, [tag]),
+  ];
   const inflight = new Set(flight.map((r) => r.lead_id));
   const lookup = { byKey: ctx.byKey, slots, sides, tag };
 
@@ -242,7 +224,7 @@ async function refillClient(cl, ctx) {
   const targets = new Map();
   const target = (c, side, slot = null) => {
     const k = campaignKey(c.instance_url, c.id);
-    if (!targets.has(k)) targets.set(k, { key: k, campaign: c, side, slot: null, trimmed: [], held: [], waiting: {} });
+    if (!targets.has(k)) targets.set(k, { key: k, campaign: c, side, slot: null, heldNew: [], trimmed: [], heldReused: [], waiting: {} });
     if (slot) targets.get(k).slot = slot;
     return targets.get(k);
   };
@@ -253,6 +235,18 @@ async function refillClient(cl, ctx) {
   }
   const clientWaiting = {};
   const used = new Set();
+  // New first: held new leads take their lead before anything else can.
+  const placeHeld = (h, lane) => {
+    if (used.has(h.lead_id)) return;
+    if (inflight.has(h.lead_id)) { addWait(clientWaiting, "held: already on its way in another push"); return; }
+    const [first] = heldTargets(h);
+    if (!first) { addWait(clientWaiting, "held: no campaign recorded"); return; }
+    const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, lookup);
+    if (t.why) { addWait(clientWaiting, `held: ${t.why}`); return; }
+    used.add(h.lead_id);
+    target(t.campaign, t.side)[lane].push(h);
+  };
+  for (const h of held) if (heldIsNew(h)) placeHeld(h, "heldNew");
   for (const r of trimmed) {
     if (!r.lead_id) { addWait(clientWaiting, "trimmed: not in the lead database"); continue; }
     if (inflight.has(r.lead_id)) { addWait(clientWaiting, "trimmed: already on its way in another push"); continue; }
@@ -262,16 +256,7 @@ async function refillClient(cl, ctx) {
     used.add(r.lead_id);
     target(t.campaign, t.side).trimmed.push(r);
   }
-  for (const h of held) {
-    if (used.has(h.lead_id)) continue;
-    if (inflight.has(h.lead_id)) { addWait(clientWaiting, "held: already on its way in another push"); continue; }
-    const [first] = heldTargets(h);
-    if (!first) { addWait(clientWaiting, "held: no campaign recorded"); continue; }
-    const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, lookup);
-    if (t.why) { addWait(clientWaiting, `held: ${t.why}`); continue; }
-    used.add(h.lead_id);
-    target(t.campaign, t.side).held.push(h);
-  }
+  for (const h of held) if (!heldIsNew(h)) placeHeld(h, "heldReused");
 
   for (const t of [...targets.values()].sort((a, b) => a.key.localeCompare(b.key))) {
     if (stopping) return;
@@ -289,32 +274,51 @@ async function refillClient(cl, ctx) {
     }
     const room = roomOf({ limit: ctx.limit, total, inFlight: fl.n });
     const waiting = { ...t.waiting };
+    let heldNewOk = t.heldNew;
     let trimmedOk = t.trimmed;
-    let heldOk = t.held;
+    let heldReusedOk = t.heldReused;
     if (qv) {
       // The client's pushes send its question variable: only leads with a written value go.
-      const ids = [...t.trimmed.map((r) => r.lead_id), ...t.held.map((h) => h.lead_id)];
+      const ids = [...t.heldNew, ...t.trimmed, ...t.heldReused].map((r) => r.lead_id);
       const written = new Set(ids.length ? (await read(WRITTEN_SQL, [qv.id, ids])).map((r) => r.lead_id) : []);
+      heldNewOk = t.heldNew.filter((h) => written.has(h.lead_id));
       trimmedOk = t.trimmed.filter((r) => written.has(r.lead_id));
-      heldOk = t.held.filter((h) => written.has(h.lead_id));
-      addWait(waiting, `${copyTag(qv.name)} not written yet`, ids.length - trimmedOk.length - heldOk.length);
+      heldReusedOk = t.heldReused.filter((h) => written.has(h.lead_id));
+      addWait(waiting, `${copyTag(qv.name)} not written yet`, ids.length - heldNewOk.length - trimmedOk.length - heldReusedOk.length);
     }
-    const pickT = trimmedOk.slice(0, room);
-    const pickH = heldOk.slice(0, room - pickT.length);
-    addWait(waiting, "no room this cycle", trimmedOk.length - pickT.length + heldOk.length - pickH.length);
-    let fresh = [];
-    const left = room - pickT.length - pickH.length;
-    if (ctx.settings.newLeads && t.slot && left > 0) {
-      fresh = await newLeads({ tag, side: t.side, bucket: t.slot.bucket, limit: Math.min(left, ctx.settings.maxNewPerCampaign ?? left), qv, used });
-      for (const id of fresh) used.add(id);
+    // New first (D8): held new leads, new pulls, then trimmed and swapped, then held reused, then other leads.
+    let left = room;
+    const pickHN = heldNewOk.slice(0, left);
+    left -= pickHN.length;
+    const maxNew = ctx.settings.maxNewPerCampaign;
+    const newOn = ctx.settings.newLeads && t.slot;
+    let freshNew = [];
+    if (newOn && left > 0) {
+      freshNew = await newLeads({ tag, side: t.side, bucket: t.slot.bucket, limit: Math.min(left, maxNew ?? left), qv, used, fresh: true });
+      for (const id of freshNew) used.add(id);
+      left -= freshNew.length;
     }
+    const pickT = trimmedOk.slice(0, left);
+    left -= pickT.length;
+    const pickHR = heldReusedOk.slice(0, left);
+    left -= pickHR.length;
+    addWait(waiting, "no room this cycle",
+      heldNewOk.length - pickHN.length + trimmedOk.length - pickT.length + heldReusedOk.length - pickHR.length);
+    let freshOther = [];
+    const otherMax = Math.min(left, maxNew == null ? left : maxNew - freshNew.length);
+    if (newOn && otherMax > 0) {
+      freshOther = await newLeads({ tag, side: t.side, bucket: t.slot.bucket, limit: otherMax, qv, used, fresh: false });
+      for (const id of freshOther) used.add(id);
+    }
+    const pickH = [...pickHN, ...pickHR];
+    const fresh = [...freshNew, ...freshOther];
     const line = { ...base, total, inFlight: fl.n, room, trimmed: pickT.length, held: pickH.length, newLeads: fresh.length, waiting };
     if (!pickT.length && !pickH.length && !fresh.length) {
       await writeLine(pool, ctx, { ...line, status: room > 0 ? "nothing" : "full" });
       continue;
     }
     if (PREVIEW) { await writeLine(pool, ctx, { ...line, status: "queued" }); continue; }
-    await queue({ ctx, tag, c, t, qv, pickT, pickH, fresh, line });
+    await queue({ ctx, tag, c, t, qv, pickHN, pickT, pickHR, fresh, line });
   }
 
   for (const s of ambiguous) {
@@ -338,7 +342,7 @@ async function refillClient(cl, ctx) {
 }
 
 /** One campaign's batches, the trimmed contacts marked queued and its line: one transaction, under the client's lock. */
-async function queue({ ctx, tag, c, t, qv, pickT, pickH, fresh, line }) {
+async function queue({ ctx, tag, c, t, qv, pickHN, pickT, pickHR, fresh, line }) {
   await tx(async (db) => {
     await db.query(`SELECT pg_advisory_xact_lock(hashtext('campaign-refill:' || $1))`, [tag]);
     const status = await scoringStatusFor(db, tag);
@@ -370,11 +374,13 @@ async function queue({ ctx, tag, c, t, qv, pickT, pickH, fresh, line }) {
         }
       }
     };
-    const putIds = [...new Set([...pickT.map((r) => r.lead_id), ...pickH.map((h) => h.lead_id)])];
+    const putIds = [...new Set([...pickHN, ...pickT, ...pickHR].map((r) => r.lead_id))];
     if (putIds.length) {
       await put("putback", putIds, batchCampaign(c, { side: t.side }), (part, inPart) => {
+        const hN = pickHN.filter((h) => inPart.has(h.lead_id)).length;
         const tN = pickT.filter((r) => inPart.has(r.lead_id)).length;
-        return `${plural(part.length, "lead")} put back (${fmt(tN)} trimmed, ${fmt(part.length - tN)} held at the cap)`;
+        return `${plural(part.length, "lead")} put back (${fmt(hN)} new held at the cap, ${fmt(tN)} trimmed or swapped, ` +
+               `${fmt(part.length - hN - tN)} reused held at the cap)`;
       });
     }
     if (fresh.length) {
@@ -397,7 +403,7 @@ async function run() {
       `INSERT INTO worker_locks (key, owner, locked_until) VALUES ($1, $2, now() + interval '30 minutes')
        ON CONFLICT (key) DO UPDATE SET owner = EXCLUDED.owner, locked_until = EXCLUDED.locked_until
          WHERE worker_locks.locked_until < now() RETURNING owner`, [REFILL_LEASE_KEY, LOCK_OWNER]);
-    if (!lock.length) { log("another refill run holds the lease, so this run exits"); return; }
+    if (!lock.length) { log("another refill run (or a swap) holds the lease, so this run exits"); return; }
     renew = setInterval(async () => {
       try {
         const { rowCount } = await q(`UPDATE worker_locks SET locked_until = now() + interval '30 minutes' WHERE key = $1 AND owner = $2`,
