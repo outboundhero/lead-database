@@ -217,6 +217,8 @@ import { advanceClientRuns, CLIENT_RUNS_CAPABILITY, releaseLease } from "./lib/c
 import { createClayHealth } from "./lib/clay/health.mjs";
 import { advanceOneClayRun, clayRunDue } from "./lib/clay/runs.mjs";
 import { CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";
+import { CLAY_ASKS_SETTLE_LIMIT, CLAY_ASKS_SETTLE_MS, settleClayAsks, settleLogLine } from "./lib/clay/asks.mjs";
+import { CLAY_LABELS } from "./lib/clay/labels.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
 
 const env = process.env;
@@ -1169,6 +1171,12 @@ async function clayHealthStep() {
 // each role's searches end, a refused query split, its companies' asks rows
 // kept), so the Find People sheet may start one (start.mjs refuses a run-2
 // pull until a heartbeat lists it).
+//
+// Run 2's companies settled: at most every 5 minutes, between slices, the loop
+// settles the companies whose round has ended once their people have been
+// worked (scripts/lib/clay/asks.mjs settleClayAsks: found, or every role
+// asked), so their days before being asked again count from then. It asks
+// Clay nothing and writes nothing but those asks rows (no row is queued).
 
 CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);
 CAPABILITIES.push(CLAY_AT_COMPANIES_CAPABILITY);
@@ -1181,8 +1189,32 @@ const clayPool = new pg.Pool({
   query_timeout: 70_000,
 });
 clayPool.on("error", (e) => log(`Clay pool idle-client error: ${e.message}`)); // never crash the loop
-/** For the heartbeat (info.clay.loop): slices worked, the pull last worked, whether the loop is idle, its last error. */
-const clayState = { slices: 0, active: null, idle: true, last_error: null };
+/**
+ * For the heartbeat (info.clay.loop): slices worked, the pull last worked, whether the loop is idle, its last error;
+ * asks: run 2's companies settled since the worker started, the last sweep and its error.
+ */
+const clayState = { slices: 0, active: null, idle: true, last_error: null, asks: { settled: 0, last_look: null, last_error: null } };
+let lastAsksSettle = 0;
+let asksUnreadyLogged = false;
+
+/** Run 2's companies whose round has ended, settled (never throws: a failure is logged and tried at the next sweep). */
+async function settleAsks() {
+  try {
+    const r = await settleClayAsks(clayPool, { limit: CLAY_ASKS_SETTLE_LIMIT });
+    if (!r.ready) {
+      if (!asksUnreadyLogged) log("Clay run 2's companies are not settled: migration 161 is not applied");
+      asksUnreadyLogged = true;
+      return;
+    }
+    asksUnreadyLogged = false;
+    clayState.asks = { settled: clayState.asks.settled + r.settled, last_look: new Date().toISOString(), last_error: null };
+    const line = settleLogLine(r, CLAY_LABELS.peopleAtCompanies);
+    if (line) log(line);
+  } catch (e) {
+    clayState.asks = { ...clayState.asks, last_error: String(e?.message ?? e).slice(0, 300) };
+    log(`Clay run 2's companies: ${e.message}`);
+  }
+}
 
 async function clayLoop() {
   while (!shuttingDown) {
@@ -1194,6 +1226,10 @@ async function clayLoop() {
     } catch (e) {
       clayState.last_error = String(e?.message ?? e).slice(0, 300);
       log(`Clay loop error: ${e.message}`);
+    }
+    if (!shuttingDown && Date.now() - lastAsksSettle > CLAY_ASKS_SETTLE_MS) {
+      lastAsksSettle = Date.now();
+      await settleAsks();
     }
     clayState.active = worked;
     clayState.idle = !worked;

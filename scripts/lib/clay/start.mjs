@@ -695,9 +695,9 @@ export async function atCompaniesPlan(db, { tag, settings, people, demo = false,
 /**
  * How many of the companies a run-2 Start is about to ask changed since they were read, each asks row locked (FOR
  * UPDATE, in row order) so nothing changes it until the Start commits: one read as resuming its round must still be
- * asking, and one read as starting a round must have no asks row or a settled one. Only the sweep that settles asks
- * (a later step) changes a row between the read and here; a Start's own writes are serialized by the client's Clay
- * lock.
+ * asking, and one read as starting a round must have no asks row or a settled one. Only the worker's sweep that settles
+ * asks (asks.mjs settleClayAsks, which skips a row locked here) changes a row between the read and here; a Start's own
+ * writes are serialized by the client's Clay lock.
  *
  * @param {Db} db
  * @param {{ companies: import("./companies.mjs").AtCompany[], asked: number[], demo: boolean }} p

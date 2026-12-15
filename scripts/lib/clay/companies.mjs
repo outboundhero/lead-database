@@ -32,7 +32,8 @@
 //              Clay pull is asking about it (its asks row's last pull).
 //   recent     its asks row (clay_company_asks, this mode's: a demo ask never
 //              blocks a live one) settled within recheckDays, or has had every
-//              role of its round asked and is not settled yet.
+//              role of its round asked and is not settled yet (the worker's
+//              sweep, asks.mjs, settles it once its people have been worked).
 //   blocked    its host can't be asked (hostProblem: not a domain, an IP, a
 //              directory or link page, a website builder, or a subdomain: a
 //              host that is not its own registrable domain, by the public

@@ -22,7 +22,12 @@
 // Part P9 makes made-up clients (CLTEST_AT...) with their tables and rows, a
 // client run, AI Ark people runs, Clay pulls and asks rows, and removes them;
 // its 20,000 rows live in one transaction that is rolled back (its ANALYZE
-// leaves only the planner's row estimates, which autovacuum puts right).
+// leaves only the planner's row estimates, which autovacuum puts right), and
+// part P11's plan check runs inside it.
+// Part P11 makes made-up clients (CLTEST_R4...) with their tables, company and
+// People rows, contacts, Clay pulls and asks rows, and removes them (eCleanup);
+// its sweeps are kept to those clients (settleClayAsks' tags), so no other
+// asks row in the database is ever settled by a check.
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-clay.mjs
 //
@@ -69,7 +74,8 @@
 //      their defaults, saved with their audit line, refused out of range
 //   H. the worker's free reads: /me once, the balance every 15 minutes, a
 //      failure in plain words, no email; the worker's wiring (the Clay loop,
-//      waited for at shutdown, counted in the drain, the clay_search capability)
+//      waited for at shutdown, counted in the drain, the clay_search capability,
+//      run 2's companies settled from the Clay loop at most every 5 minutes)
 //   Q. no database: the query builder (every value one of Clay's, the places on
 //      the head office, the lists in use, what gives way when a query is too
 //      long: the held domains, then the keywords, never the filters; places
@@ -146,7 +152,27 @@
 //      back), the host checks; then 20,000 company rows in one transaction,
 //      rolled back: EXPLAIN reads enrich_cells only by its primary key and
 //      enrich_cells_filter_idx (no Seq Scan on enrich_cells or leads), and
-//      past its timeout the read answers null ("not counted")
+//      past its timeout the read answers null ("not counted"); and P9f, run
+//      2's sweep (asks.mjs) on those rows: no Seq Scan on enrich_cells,
+//      enrich_rows or enrich_contacts, 500 settled within its time limit
+//   P11. run 2's companies settled by the worker's sweep (asks.mjs; made-up
+//      clients CLTEST_R4..., after P9, so P9e's read meets the asks table as
+//      before): once a company's last pull has ended and nobody under it is
+//      being worked (held, queued, running or waiting), found when someone
+//      there is usable or waits for Enrichley (from any source; found_row_id
+//      names them), else all_roles when every role of its round was asked; a
+//      role left with nobody usable stays asking for the next pull; an open
+//      pull's companies, a settled one and a row a Start holds (skipped, never
+//      waited for) left alone; only the companies that settle count towards
+//      the limit; nothing but asks rows written (no AI Ark company row queued
+//      again: the AI Ark rows' own AI searches keep today's rule); before 161,
+//      nothing; the days before a settled company is asked again
+//      (recheck_days); the companies judged again once locked (a person
+//      queued or found meanwhile counts); through the engine, a round carried
+//      on at its next role by a later pull, settled by the sweep once its
+//      person was worked, asked again only after its days (the setting's, read
+//      at each Start: 90, then 30), and a Start the sweep overtakes refused
+//      (409 companies_changed)
 //   Z. nothing reached a network, the key in no log line, the settings back,
 //      nothing made left
 
@@ -192,6 +218,9 @@ import { ensurePipelineTables } from "./lib/enrich/templates.mjs";
 import {
   AT_COMPANIES_REASONS, AT_COMPANIES_SQL, AT_COMPANIES_TIMEOUT_MS, atCompaniesCounts, atCompaniesFor, atCompaniesRead, hostProblem, WEBSITE_BUILDERS,
 } from "./lib/clay/companies.mjs";
+import {
+  CLAY_ASKS_LOCK_SQL, CLAY_ASKS_SETTLE_LIMIT, CLAY_ASKS_SETTLE_MS, CLAY_ASKS_SETTLE_SQL, PEOPLE_IN_WORK, settleClayAsks, settleLogLine,
+} from "./lib/clay/asks.mjs";
 import { PEOPLE_COLUMNS, PEOPLE_FOUND_BY, PEOPLE_INPUT_KEYS, PEOPLE_INPUTS, sourceObject } from "./lib/enrich/people-template.mjs";
 import { SCREENED_ROW, UPLOAD_AREA_GATED, UPLOAD_NEVER, UPLOAD_SPEND_GATE } from "./lib/enrich/upload-people.mjs";
 import { releaseHeldPeopleRows } from "./lib/enrich/held.mjs";
@@ -1493,8 +1522,20 @@ async function partH() {
       w.indexOf("await clays;") < w.indexOf("await pool.end();"));
   check("a draining worker (ENRICH_ONCE) exits only once the Clay loop is idle and no Clay pull is due", w.includes("questionState.idle && clayState.idle &&") &&
     w.includes("!(await clayRunDue(clayPool))) break;"));
+  const clayLoopSrc = /\nasync function clayLoop\(\) \{[\s\S]*?\n\}\n/.exec(w)?.[0] ?? "";
+  const housekeepingSrc = /\nasync function housekeeping\(\) \{[\s\S]*?\n\}\n/.exec(w)?.[0] ?? "";
+  check("run 2's companies are settled from the Clay loop, between slices, at most every 5 minutes and 500 a sweep, for every client, on the Clay pool (asks.mjs)",
+    w.includes(`import { CLAY_ASKS_SETTLE_LIMIT, CLAY_ASKS_SETTLE_MS, settleClayAsks, settleLogLine } from "./lib/clay/asks.mjs";`) &&
+      w.includes("const r = await settleClayAsks(clayPool, { limit: CLAY_ASKS_SETTLE_LIMIT });") && CLAY_ASKS_SETTLE_MS === 5 * 60_000 && CLAY_ASKS_SETTLE_LIMIT === 500 &&
+      clayLoopSrc.includes("if (!shuttingDown && Date.now() - lastAsksSettle > CLAY_ASKS_SETTLE_MS) {\n      lastAsksSettle = Date.now();\n      await settleAsks();\n    }") &&
+      clayLoopSrc.indexOf("await settleAsks();") > clayLoopSrc.indexOf("advanceOneClayRun({ pool: clayPool, env, log, shouldStop: () => shuttingDown })"),
+    clayLoopSrc.slice(0, 400));
+  check("... never in the 60-second block; a failure is logged and kept for the heartbeat (info.clay.loop.asks), the loop goes on; before 161 it says so once",
+    housekeepingSrc.length > 0 && !/settle/i.test(housekeepingSrc) && w.includes("clayState.asks = { ...clayState.asks, last_error: String(e?.message ?? e).slice(0, 300) };") &&
+      w.includes(`log("Clay run 2's companies are not settled: migration 161 is not applied");`) && w.includes("asks: { settled: 0, last_look: null, last_error: null } };"));
   const lib = (f) => source(`scripts/lib/clay/${f}`);
-  const CLAY_LIB = ["client.mjs", "quota.mjs", "demo.mjs", "refusals.mjs", "health.mjs", "fields.mjs", "query.mjs", "map.mjs", "labels.mjs", "runs.mjs", "start.mjs"];
+  const CLAY_LIB = ["client.mjs", "quota.mjs", "demo.mjs", "refusals.mjs", "health.mjs", "fields.mjs", "query.mjs", "map.mjs", "labels.mjs", "runs.mjs", "start.mjs",
+    "companies.mjs", "asks.mjs"];
   check("scripts/lib/clay writes no console line; only clayFor (client.mjs) and the health reads (whether it is set) read CLAY_API_KEY",
     CLAY_LIB.every((f) => !/console\./.test(lib(f))) &&
       CLAY_LIB.filter((f) => f !== "client.mjs" && f !== "health.mjs").every((f) => !/env\.CLAY_API_KEY/.test(lib(f))) && lib("client.mjs").includes("env.CLAY_API_KEY"));
@@ -4056,6 +4097,394 @@ async function partP10() {
     JSON.stringify({ d: brief(dl2), made: gl2.creates().map(listed) }));
 }
 
+// ── P11. Run 2's companies settled (scripts/lib/clay/asks.mjs settleClayAsks) ─
+// Made-up clients (tags CLTEST_R4...) with pClient's people lists (two roles),
+// their pipeline tables made by ensurePipelineTables, company rows as r2Company
+// makes them, People rows under them with their contacts (enrich_contacts) as
+// the worker leaves them once worked, asks rows as the engine leaves them, and
+// Clay pulls open and ended; then run 2 through the engine on the stand-in, the
+// sweep and the next Starts. Every sweep here is kept to these clients (tags),
+// so no other asks row in the database is settled by a check. All of it is
+// removed at the end (eCleanup).
+
+const R4_TAGS = { main: `${CL}R4A`, open: `${CL}R4B`, flow: `${CL}R4C` };
+eMade.tags.push(...Object.values(R4_TAGS));
+const R4_ALL = Object.values(R4_TAGS);
+/** The role keys P11's seeded asks rows hold (any two the asks rows' check takes; the flow reads its pull's own). */
+const R4_ROLES = ["facility_office", "ceo"];
+
+/** A Clay people pull of a client as run 2 makes one: open (queued or running) or ended (its finish stamped). */
+const r4Pull = async (tag, status) =>
+  (await one(
+    `INSERT INTO clay_runs (client_tag, kind, mode, size_requested, status, filters, finished_at)
+     VALUES ($1, 'people', 'live', 10, $2::text, '{"phase": "at_companies"}'::jsonb, CASE WHEN $2::text IN ('queued', 'running') THEN NULL ELSE now() END)
+     RETURNING id`,
+    [tag, status]
+  )).id;
+
+/** A People row as the worker leaves it once worked: done, with its contact (usable, or its verdict and outcome). */
+async function r4Worked(tables, tag, personRow, companyRow, { usable = false, verdict = usable ? "approved" : "unchecked", outcome = usable ? "Approved email" : "No email yet" } = {}) {
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = $1`, [personRow]);
+  await pool.query(
+    `INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, verdict, usable, outcome) VALUES ($1, $2, $3, $4, 'person', $5, $6, $7)`,
+    [personRow, companyRow, tables.people, tag, verdict, usable, outcome]
+  );
+}
+
+/**
+ * A People row under a company row: worked (done, with its contact) unless `status` says it is still being worked
+ * (held, queued, running or waiting: no contact yet).
+ */
+async function r4Person(tables, tag, companyRow, key, { status = "done", foundBy = "clay", ...contact } = {}) {
+  const id = await pRow(tables.people, `cltest-r4:${key}`, { company_row: String(companyRow), client_tag: tag, found_by: foundBy }, { status });
+  if (status === "done") await r4Worked(tables, tag, id, companyRow, contact);
+  return id;
+}
+
+/** An asks row as the engine leaves it: asking (or settled), the roles of its round asked, its person, the pull that asked last. */
+const r4Ask = (tag, rowId, domain, { demo = false, done = [], total = 2, found = null, run = null, state = "asking", why = null, settledAt = null, refused = null } = {}) =>
+  pool.query(
+    `INSERT INTO clay_company_asks (company_row_id, demo, client_tag, domain, roles_done, roles_total, state, settled_why, settled_at, found_row_id, last_run_id,
+                                    round_started_at, last_asked_at, refused)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now() - interval '20 days', now() - interval '1 day', $12)`,
+    [rowId, demo, tag, domain, done, total, state, why, settledAt, found, run, refused]
+  );
+const r4AskOf = (rowId, demo = false) => one(`SELECT * FROM clay_company_asks WHERE company_row_id = $1 AND demo = $2`, [rowId, demo]);
+/** An asks row in brief, for the checks' details. */
+const r4Brief = (a) => a && { r: Number(a.company_row_id), demo: a.demo, s: a.state, w: a.settled_why, d: a.roles_done, f: a.found_row_id === null ? null : Number(a.found_row_id) };
+
+async function partP11() {
+  for (const t of R4_ALL) await pClient(t);
+  const switches = (over = {}) => eSwitches({ tags: [...ALL_TAGS(), ...R2_ALL, ...R3_ALL, ...R4_ALL], ...over, extra: { page_size: 25, ...(over.extra ?? {}) } });
+  await switches();
+  await pPeople({ tags: [...P_TAGS, ...R2_ALL, ...R3_ALL, ...R4_ALL] });
+  /** A sweep of the P11 clients only. */
+  const sweep = (opts = {}) => settleClayAsks(pool, { tags: R4_ALL, ...opts });
+  const [R1, R2] = R4_ROLES;
+  const M = R4_TAGS.main;
+  const O = R4_TAGS.open;
+  const mt = await inTx(pool, (c) => ensurePipelineTables(c, M));
+  const ot = await inTx(pool, (c) => ensurePipelineTables(c, O));
+  const md = (n) => r3Domain(M, n);
+  /** @type {Record<number, number>} M's company rows by number */
+  const c = {};
+  for (let n = 1; n <= 13; n++) c[n] = await r2Company(mt, M, 400 + n, { domain: md(n) });
+  // The twelfth is an AI Ark company row (an aiark_id): settled as any other, never queued again.
+  await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, 'aiark_id', $2, 'done', '"cltest-r4a-aiark-12"'::jsonb)`,
+    [c[12], mt.companies]);
+  const ended = await r4Pull(M, "done");
+  const cancelled = await r4Pull(M, "cancelled");
+  const errored = await r4Pull(M, "error");
+  const p1 = await r4Person(mt, M, c[1], "p1", { usable: true });
+  const p2 = await r4Person(mt, M, c[2], "p2", { verdict: "enrichley", outcome: "Waiting for Enrichley" });
+  const p3 = await r4Person(mt, M, c[3], "p3");
+  /** @type {Record<number, string>} the People row's run_status under the fifth to the eighth, each still being worked */
+  const busy = { 5: "held", 6: "queued", 7: "running", 8: "waiting" };
+  /** @type {Record<number, number>} */
+  const pw = {};
+  for (const [n, status] of Object.entries(busy)) pw[Number(n)] = await r4Person(mt, M, c[Number(n)], `p${n}`, { status });
+  const q9u = await r4Person(mt, M, c[9], "q9u", { usable: true, foundBy: "aiark" });
+  const q9w = await r4Person(mt, M, c[9], "q9w", { status: "queued", foundBy: "aiark" });
+  const p10 = await r4Person(mt, M, c[10], "p10");
+  const q11 = await r4Person(mt, M, c[11], "q11", { usable: true, foundBy: "aiark" });
+  const refusedAt = new Date(Date.now() - 10 * 864e5).toISOString();
+  await r4Ask(M, c[1], md(1), { done: [R1], found: p1, run: ended });
+  await r4Ask(M, c[1], md(1), { demo: true, run: ended }); // a demo pull's ask of the same company: its own row, settled on its own
+  await r4Ask(M, c[2], md(2), { done: [R1, R2], found: p2, run: ended });
+  await r4Ask(M, c[3], md(3), { done: [R1, R2], found: p3, run: cancelled });
+  await r4Ask(M, c[4], md(4), { done: [R1, R2], run: errored });
+  for (const n of [5, 6, 7, 8]) await r4Ask(M, c[n], md(n), { done: [R1, R2], found: pw[n], run: ended });
+  await r4Ask(M, c[9], md(9), { done: [R1], run: ended });
+  await r4Ask(M, c[10], md(10), { done: [R1], found: p10, run: ended });
+  await r4Ask(M, c[11], md(11), { done: [R1], run: ended });
+  await r4Ask(M, c[12], md(12), { done: [R1, R2], run: ended });
+  await r4Ask(M, c[13], md(13), { state: "settled", why: "refused", settledAt: refusedAt, refused: "Invalid company domain", run: ended });
+  // The other client's pull is still open: its company is its engine's.
+  const open = await r4Pull(O, "running");
+  const o1 = await r2Company(ot, O, 401, { domain: r3Domain(O, 1) });
+  const po1 = await r4Person(ot, O, o1, "po1");
+  await r4Ask(O, o1, r3Domain(O, 1), { done: [R1, R2], found: po1, run: open });
+  const tables = [mt.companies, mt.people, ot.companies, ot.people];
+  const rowsNow = () => all(`SELECT id, run_status, updated_at FROM enrich_rows WHERE table_id = ANY($1::uuid[]) ORDER BY id`, [tables]);
+  const rowsBefore = await rowsNow();
+  const aiarkBefore = await one(
+    `SELECT (SELECT count(*) FROM aiark_people_run_companies WHERE company_row_id = $1)::int AS entries, (SELECT people_settled_at FROM enrich_companies WHERE row_id = $1) AS settled`,
+    [c[12]]
+  );
+
+  section("P11a. The sweep: a company whose round has ended settles found (someone usable there, from any source) or all_roles (every role asked, nobody usable), once its last pull has ended and nobody under it is being worked");
+  // A Start (or a page) holding the fourth company's asks row while the sweep runs: skipped, never waited for.
+  const holder = await pool.connect();
+  let s1 = null;
+  let took = 0;
+  try {
+    await holder.query("BEGIN");
+    await holder.query(`SELECT 1 FROM clay_company_asks WHERE company_row_id = $1 AND demo = false FOR UPDATE`, [c[4]]);
+    const t0s = Date.now();
+    s1 = await sweep();
+    took = Date.now() - t0s;
+  } finally {
+    await holder.query("ROLLBACK").catch(() => {});
+    holder.release();
+  }
+  const got = (r) => (r?.companies ?? []).map((x) => [x.row_id, x.demo, x.why, x.found_row_id]);
+  check("settled: the first (its round's person usable) live and demo, the second (waiting for Enrichley), the eleventh (usable from another source) found; the third (its person no usable email, its pull cancelled) and the twelfth (nobody) all_roles; lowest row first",
+    s1?.ready === true && same(got(s1), [
+      [c[1], false, "found", p1], [c[1], true, "found", p1], [c[2], false, "found", p2], [c[3], false, "all_roles", p3], [c[11], false, "found", q11], [c[12], false, "all_roles", null],
+    ]) && s1.settled === 6 && s1.found === 4 && s1.all_roles === 2,
+    JSON.stringify(s1));
+  const a = {};
+  for (let n = 1; n <= 13; n++) a[n] = await r4AskOf(c[n]);
+  const oneDayMs = 864e5;
+  check("... each settled with its reason and when (the days before it is asked again count from now), its roles as they were; found_row_id the person that made it found, else the round's own",
+    [1, 2, 3, 11, 12].every((n) => a[n]?.state === "settled" && a[n].settled_at !== null && Math.abs(Date.now() - new Date(a[n].settled_at).getTime()) < oneDayMs) &&
+      a[1].settled_why === "found" && Number(a[1].found_row_id) === p1 && same(a[1].roles_done, [R1]) && a[2].settled_why === "found" && Number(a[2].found_row_id) === p2 &&
+      a[3].settled_why === "all_roles" && Number(a[3].found_row_id) === p3 && a[11].settled_why === "found" && Number(a[11].found_row_id) === q11 && same(a[11].roles_done, [R1]) &&
+      a[12].settled_why === "all_roles" && a[12].found_row_id === null && (await r4AskOf(c[1], true))?.settled_why === "found",
+    JSON.stringify([1, 2, 3, 11, 12].map((n) => r4Brief(a[n]))));
+  check("left asking: the fourth (a Start held its row: skipped, the sweep never waited), the fifth to the eighth (their person held, queued, running, waiting), the ninth (someone usable, someone else still queued), the tenth (a role left, its person no usable email)",
+    [4, 5, 6, 7, 8, 9, 10].every((n) => a[n]?.state === "asking" && a[n].settled_why === null && a[n].settled_at === null) && took < 5_000 &&
+      same(PEOPLE_IN_WORK, ["held", "queued", "running", "waiting"]),
+    JSON.stringify({ took, left: [4, 5, 6, 7, 8, 9, 10].map((n) => r4Brief(a[n])) }));
+  const ao1 = await r4AskOf(o1);
+  check("... the other client's company left too: every role asked, its person worked, but its pull still open (its engine's); a settled one (refused 10 days ago) untouched",
+    ao1?.state === "asking" && a[13]?.state === "settled" && a[13].settled_why === "refused" && new Date(a[13].settled_at).toISOString() === refusedAt &&
+      a[13].refused === "Invalid company domain",
+    JSON.stringify({ o1: r4Brief(ao1), c13: r4Brief(a[13]) }));
+  const rowsAfter = await rowsNow();
+  const aiarkAfter = await one(
+    `SELECT (SELECT count(*) FROM aiark_people_run_companies WHERE company_row_id = $1)::int AS entries, (SELECT people_settled_at FROM enrich_companies WHERE row_id = $1) AS settled`,
+    [c[12]]
+  );
+  const pa = source("scripts/lib/enrich/pipeline-actions.mjs");
+  check("nothing but asks rows written: no company or People row queued again or touched (the AI Ark company row, the twelfth, as it was: no AI Ark entry, no people settled)",
+    rowsBefore.length > 20 && same(rowsAfter, rowsBefore) && same(aiarkAfter, aiarkBefore) && aiarkAfter.entries === 0 && aiarkAfter.settled === null,
+    JSON.stringify({ before: rowsBefore.length, after: rowsAfter.length, aiarkAfter }));
+  check("... the AI Ark company rows' own AI searches keep today's rule: people_at_company waits for the AI Ark people source alone and reads no asks row (the one-button build's change)",
+    pa.includes(`export const PEOPLE_SOURCES = Object.freeze(["ai_ark"]);`) && !pa.includes("clay_company_asks") && !/UPDATE enrich_rows|INSERT INTO enrich_rows/.test(source("scripts/lib/clay/asks.mjs")));
+  check("its log line names how many settled, how, and for which clients",
+    settleLogLine(s1, CLAY_LABELS.peopleAtCompanies) === `Find People from LinkedIn (Clay): at its companies: 6 companies settled, 4 found, 2 asked every role (${M} 6)` &&
+      settleLogLine({ ready: true, settled: 0, found: 0, all_roles: 0, companies: [] }, CLAY_LABELS.peopleAtCompanies) === null);
+  const s2 = await sweep();
+  const s3 = await sweep();
+  check("the next sweep settles the fourth (its row no longer held: all_roles); the one after settles nothing",
+    same(got(s2), [[c[4], false, "all_roles", null]]) && s3.settled === 0 && s3.companies.length === 0, JSON.stringify({ s2, s3 }));
+
+  section("P11b. Once its people have been worked: settled at the next sweep; the open pull's company once its pull has ended");
+  await r4Worked(mt, M, pw[5], c[5], { usable: true });
+  await r4Worked(mt, M, pw[6], c[6]);
+  await r4Worked(mt, M, q9w, c[9]);
+  await pool.query(`UPDATE clay_runs SET status = 'done', finished_at = now() WHERE id = $1`, [open]);
+  const s4 = await sweep();
+  check("the fifth found (its person usable), the sixth all_roles (its person kept), the ninth found (the usable one, not the one still queued before), the other client's all_roles; the seventh and eighth still being worked, the tenth still a role left",
+    same(got(s4), [[c[5], false, "found", pw[5]], [c[6], false, "all_roles", pw[6]], [c[9], false, "found", q9u], [o1, false, "all_roles", po1]].sort((x, y) => Number(x[0]) - Number(y[0]))) &&
+      (await r4AskOf(c[7]))?.state === "asking" && (await r4AskOf(c[8]))?.state === "asking" && (await r4AskOf(c[10]))?.state === "asking",
+    JSON.stringify(s4));
+  const next10 = await atCompaniesRead(pool, { tag: M, roles: R4_ROLES });
+  check("... the tenth, a role left and nobody usable, is the one company the next pull would ask, carrying its round on at its next role",
+    same(next10?.companies.map((x) => [x.row_id, x.resuming, x.role, x.roles_done]), [[c[10], true, R2, [R1]]]) && next10?.counts.recent === 5 && next10.counts.goodLead === 5 &&
+      next10.counts.inWork === 2,
+    JSON.stringify({ companies: next10?.companies, counts: next10?.counts }));
+
+  section("P11c. The limit: only the companies that settle count towards it, lowest row first, so one still being worked never holds the rest back");
+  /** @type {Record<number, number>} */
+  const e = {};
+  for (const n of [14, 15, 16]) {
+    e[n] = await r2Company(mt, M, 400 + n, { domain: md(n) });
+    await r4Ask(M, e[n], md(n), { done: [R1, R2], run: ended });
+  }
+  const l1 = await sweep({ limit: 1 });
+  const l2 = await sweep({ limit: 1 });
+  const l3 = await sweep();
+  check("limit 1: the fourteenth (the seventh and eighth, lower rows still being worked, take no room); then the fifteenth; then the sixteenth",
+    same(got(l1), [[e[14], false, "all_roles", null]]) && same(got(l2), [[e[15], false, "all_roles", null]]) && same(got(l3), [[e[16], false, "all_roles", null]]) &&
+      (await sweep({ limit: 0 })).settled === 0,
+    JSON.stringify({ l1: got(l1), l2: got(l2), l3: got(l3) }));
+
+  section("P11d. The days before a settled company is asked again (clay_search.at_companies.recheck_days): counted from when it settled");
+  await pool.query(`UPDATE clay_company_asks SET settled_at = now() - interval '100 days' WHERE company_row_id = ANY($1::bigint[]) AND demo = false`, [[c[3], c[13]]]);
+  const back = await atCompaniesRead(pool, { tag: M, roles: R4_ROLES, recheckDays: 90 });
+  const now0 = await atCompaniesRead(pool, { tag: M, roles: R4_ROLES, recheckDays: 0 });
+  const byRow = (r) => Object.fromEntries((r?.companies ?? []).map((x) => [x.row_id, [x.resuming, x.role]]));
+  check("settled 100 days ago (past 90): the third (all_roles) and the thirteenth (refused) come back to begin a new round at the first role; those settled lately don't; the found ones stay out with their usable person",
+    same(byRow(back), { [c[3]]: [false, R1], [c[10]]: [true, R2], [c[13]]: [false, R1] }) && back?.counts.recent === 6 && back.counts.goodLead === 5,
+    JSON.stringify({ companies: back?.companies, counts: back?.counts }));
+  check("... with 0 days, every company settled all_roles is back at once (none recent), the found ones still out with their usable person",
+    now0?.counts.recent === 0 && now0.counts.goodLead === 5 && [c[4], c[6], c[12], e[14], e[15], e[16]].every((id) => byRow(now0)[id]?.[0] === false),
+    JSON.stringify(now0?.counts));
+
+  section("P11e. Judged again: what another session commits between the lock and the settle is what the settle reads");
+  for (const n of [17, 18]) {
+    e[n] = await r2Company(mt, M, 400 + n, { domain: md(n) });
+    await r4Ask(M, e[n], md(n), { done: [R1, R2], run: ended });
+  }
+  /** @type {any} */
+  let lockedNow = null;
+  /** @type {Record<number, number>} */
+  const late = {};
+  const j1 = await sweep({
+    onLocked: async (keys) => {
+      lockedNow = keys;
+      late[17] = await r4Person(mt, M, e[17], "late17", { status: "queued" });
+      late[18] = await r4Person(mt, M, e[18], "late18", { usable: true });
+    },
+  });
+  check("both locked with nobody under them; a person queued under one and a usable one written under the other meanwhile: the first left asking (in work now), the second settled found with that person, not all_roles",
+    same(lockedNow, [{ row_id: e[17], demo: false }, { row_id: e[18], demo: false }]) && same(got(j1), [[e[18], false, "found", late[18]]]) &&
+      (await r4AskOf(e[17]))?.state === "asking",
+    JSON.stringify({ lockedNow, j1 }));
+  await r4Worked(mt, M, late[17], e[17]);
+  const j2 = await sweep();
+  check("... once that person has been worked (no usable email), the next sweep settles the first all_roles", same(got(j2), [[e[17], false, "all_roles", null]]),
+    JSON.stringify(j2));
+
+  section("P11f. Through the engine: a round carried on at its next role by a later pull, settled by the sweep once its person has been worked, asked again only after its days");
+  const F = R4_TAGS.flow;
+  const ft = await inTx(pool, (cl) => ensurePipelineTables(cl, F));
+  const fd = (n) => r3Domain(F, n);
+  /** @type {Record<number, number>} */
+  const f = {};
+  for (const n of [1, 2, 3]) f[n] = await r2Company(ft, F, 400 + n, { domain: fd(n), company: demoCompanyName(fd(n)) });
+  const personAtRow = (rowId) =>
+    one(
+      `SELECT r.id, r.run_status FROM enrich_rows r JOIN enrich_cells x ON x.row_id = r.id AND x.column_key = 'company_row' AND x.value #>> '{}' = $2
+        WHERE r.table_id = $1 AND starts_with(r.row_key, 'clay:') ORDER BY r.id LIMIT 1`,
+      [ft.people, String(rowId)]
+    );
+  const rf1 = (await r2Start(F, { size: 40 })).run;
+  const [fr1, fr2] = (rf1?.filters?.parts?.roles ?? []).map((r) => r.role);
+  const g1 = r3Rig();
+  g1.state.atByDomain = { [fd(1)]: "name", [fd(3)]: "name" };
+  const d1 = await eDrive(rf1.id, g1.clientFor);
+  const [pf1, pf3] = [await personAtRow(f[1]), await personAtRow(f[3])];
+  const f1a = await r4AskOf(f[1]);
+  check("the first pull: someone written at the first and third companies (held, waiting for the people release), the second asked both roles and settled all_roles by the engine; the first and third still asking at their first role",
+    d1.status === "done" && pf1?.run_status === "held" && pf3?.run_status === "held" && (await r4AskOf(f[2]))?.settled_why === "all_roles" &&
+      same(f1a?.roles_done, [fr1]) && f1a.state === "asking" && Number(f1a.found_row_id) === Number(pf1.id) && (await r4AskOf(f[3]))?.state === "asking",
+    JSON.stringify({ d: d1.status, pf1, pf3, f1: r4Brief(f1a) }));
+  const sf1 = await sweep();
+  check("... the sweep leaves both: their people are held, still to be worked", sf1.settled === 0, JSON.stringify(sf1));
+  await r4Worked(ft, F, Number(pf1.id), f[1]);
+  await r4Worked(ft, F, Number(pf3.id), f[3], { usable: true });
+  const sf2 = await sweep();
+  check("worked: the third (its person usable) settled found; the first (its person no usable email, a role left) left asking for the next pull",
+    same(got(sf2), [[f[3], false, "found", Number(pf3.id)]]) && (await r4AskOf(f[1]))?.state === "asking", JSON.stringify(sf2));
+  const rf2 = (await r2Start(F, { size: 40 })).run;
+  check("the next Start asks only the first company, at its second role (its round carried on); the second settled lately and the third with its usable person are left",
+    same(rf2?.queries?.map((q) => [q.role, q.rows]), [[fr2, [f[1]]]]) && (await r4AskOf(f[1]))?.last_run_id === rf2.id,
+    JSON.stringify(rf2?.queries?.map((q) => ({ role: q.role, rows: q.rows })) ?? rf2));
+  const d2 = await eDrive(rf2.id, r3Rig().clientFor);
+  const f1b = await r4AskOf(f[1]);
+  check("... nobody there at its second role: every role asked, but its round wrote someone, so the engine leaves it asking (whether anyone usable is there is the sweep's)",
+    d2.status === "done" && f1b?.state === "asking" && same(f1b.roles_done, [fr1, fr2]) && Number(f1b.found_row_id) === Number(pf1.id),
+    JSON.stringify({ d: d2.status, f1: r4Brief(f1b) }));
+  const sf3 = await sweep();
+  check("... the sweep then settles it all_roles, its round's person kept", same(got(sf3), [[f[1], false, "all_roles", Number(pf1.id)]]), JSON.stringify(sf3));
+  const rf3 = await r2Start(F, { size: 40 });
+  check("a Start now finds nothing to ask (each company settled lately or with someone usable), in words, nothing written",
+    rf3.code === "no_companies" && rf3.status === 409 && (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE client_tag = $1 AND status IN ('queued', 'running')`, [F]))?.n === 0,
+    JSON.stringify(rf3));
+  await pool.query(`UPDATE clay_company_asks SET settled_at = now() - interval '100 days' WHERE company_row_id = $1 AND demo = false`, [f[1]]);
+  await pool.query(`UPDATE clay_company_asks SET settled_at = now() - interval '40 days' WHERE company_row_id = $1 AND demo = false`, [f[2]]);
+  const rf4 = (await r2Start(F, { size: 40 })).run;
+  const f1c = await r4AskOf(f[1]);
+  const f2c = await r4AskOf(f[2]);
+  check("100 days on: the first company begins a new round at the first role (its roles, its person and its round's start begun again); the second, settled 40 days ago, is left (the setting's 90 days)",
+    same(rf4?.queries?.map((q) => [q.role, q.rows]), [[fr1, [f[1]]]]) && f1c?.state === "asking" && f1c.roles_done.length === 0 && f1c.found_row_id === null &&
+      f1c.last_run_id === rf4.id && Math.abs(Date.now() - new Date(f1c.round_started_at).getTime()) < oneDayMs &&
+      f2c?.state === "settled" && f2c.settled_why === "all_roles" && f2c.last_run_id === rf1.id,
+    JSON.stringify({ q: rf4?.queries?.map((q) => ({ role: q.role, rows: q.rows })), f1: r4Brief(f1c), f2: r4Brief(f2c) }));
+  if (rf4) await cancelClayRun(pool, { id: rf4.id });
+  // The days are the setting's (clay_search.at_companies.recheck_days), read at each Start: at 30, the second is back.
+  await switches({ extra: { at_companies: { recheck_days: 30 } } });
+  const rf5 = await r2Start(F, { size: 40 });
+  await switches({ extra: { at_companies: {} } });
+  const f2d = await r4AskOf(f[2]);
+  check("... with the days set to 30, the next Start asks the second again too, a new round at the first role, after the first (its round carried on from the cancelled pull)",
+    same(rf5.run?.queries?.map((q) => [q.role, q.rows]), [[fr1, [f[1], f[2]]]]) && rf5.run.filters?.recheck_days === 30 && f2d?.state === "asking" &&
+      f2d.settled_why === null && f2d.settled_at === null && f2d.roles_done.length === 0 && f2d.last_run_id === rf5.run.id &&
+      Math.abs(Date.now() - new Date(f2d.round_started_at).getTime()) < oneDayMs,
+    JSON.stringify({ q: rf5.run?.queries?.map((q) => ({ role: q.role, rows: q.rows })) ?? rf5, f2: r4Brief(f2d) }));
+  if (rf5.run) await cancelClayRun(pool, { id: rf5.run.id });
+  // A Start and the sweep at once: between the Start's read and its lock, the first company's person turns usable and
+  // the worker's sweep (its own transaction) settles it found.
+  const runsBefore = (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE client_tag = $1`, [F])).n;
+  /** @type {any} */
+  let raced = null;
+  const rf6 = await r2Start(F, {
+    size: 40,
+    onCompaniesRead: async () => {
+      await pool.query(`UPDATE enrich_contacts SET usable = true, verdict = 'approved', outcome = 'Approved email' WHERE row_id = $1`, [Number(pf1.id)]);
+      raced = await sweep();
+    },
+  });
+  const f2e = await r4AskOf(f[2]);
+  check("a Start the sweep overtakes (the first company, read as carrying on its round, settled found before the Start locked it): refused (409 companies_changed), nothing written",
+    rf6.status === 409 && rf6.code === "companies_changed" && same(got(raced), [[f[1], false, "found", Number(pf1.id)]]) &&
+      (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE client_tag = $1`, [F])).n === runsBefore && f2e?.state === "asking" &&
+      f2e.last_run_id === rf5.run?.id,
+    JSON.stringify({ rf6, raced, f2: r4Brief(f2e) }));
+
+  section("P11g. Its guards: a pool only, the tags a list, the hook a function, and before 161 nothing");
+  const cl = await pool.connect();
+  let notPool = null;
+  try {
+    notPool = await failure(settleClayAsks(cl));
+  } finally {
+    cl.release();
+  }
+  const badTags = await failure(settleClayAsks(pool, { tags: "CLTEST_R4A" }));
+  const badHook = await failure(settleClayAsks(pool, { tags: R4_ALL, onLocked: /** @type {any} */ ("later") }));
+  const missing = {
+    totalCount: 0,
+    connect: async () => ({
+      query: async (sql) => {
+        if (/clay_company_asks/.test(sql)) throw Object.assign(new Error('relation "clay_company_asks" does not exist'), { code: "42P01" });
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  };
+  const before161 = await settleClayAsks(missing);
+  check("a client (not a pool), tags that are not a list and a hook that is not a function are refused in words; before 161 (no asks table) nothing is settled and it says so (ready false), never throwing",
+    /needs a pool/.test(notPool?.message ?? "") && /tags must be a list/.test(badTags?.message ?? "") && /onLocked must be a function/.test(badHook?.message ?? "") &&
+      before161.ready === false && before161.settled === 0,
+    JSON.stringify({ notPool: notPool?.message, badTags: badTags?.message, badHook: badHook?.message, before161 }));
+}
+
+/**
+ * P11's plan check, inside P9e's transaction (its 20,000 company rows and 3,000 People rows, rolled back with it): each
+ * company row an asks row (asking, its last pull ended; every other one with every role asked), then the sweep's two
+ * statements EXPLAINed and run on that client.
+ */
+async function p11BigPlan(c, tag) {
+  section("P9f. Run 2's sweep (asks.mjs, part P11) on these 20,000 company rows: its plan (the same transaction, rolled back)");
+  await c.query(
+    `INSERT INTO clay_company_asks (company_row_id, demo, client_tag, domain, roles_done, roles_total, state, last_run_id)
+     SELECT e.row_id, false, $1, e.domain, CASE WHEN e.row_id % 2 = 0 THEN ARRAY['facility_office', 'ceo'] ELSE ARRAY['facility_office'] END, 2, 'asking', NULL
+       FROM enrich_companies e WHERE e.client_tag = $1`,
+    [tag]
+  );
+  await c.query("ANALYZE clay_company_asks");
+  const plans = [];
+  for (const [sql, params] of [[CLAY_ASKS_LOCK_SQL, [500, [tag]]], [CLAY_ASKS_LOCK_SQL, [500, null]], [CLAY_ASKS_SETTLE_SQL, [JSON.stringify([{ row_id: 1, demo: false }])]]]) {
+    const { rows: [ex] } = await c.query(`EXPLAIN (FORMAT JSON) ${sql}`, params);
+    plans.push(planNodes(ex["QUERY PLAN"][0].Plan));
+  }
+  const seq = plans.flat().filter((x) => x["Node Type"] === "Seq Scan" && ["enrich_cells", "enrich_rows", "enrich_contacts", "leads"].includes(x["Relation Name"]));
+  const cellIdx = new Set(plans.flat().filter((x) => /^enrich_cells_/.test(x["Index Name"] ?? "")).map((x) => x["Index Name"]));
+  check("EXPLAIN (a client's sweep, every client's, and the settle): no Seq Scan on enrich_cells, enrich_rows, enrich_contacts or leads; enrich_cells only by its primary key",
+    seq.length === 0 && same([...cellIdx], ["enrich_cells_pkey"]),
+    JSON.stringify({ seq: seq.map((x) => ({ rel: x["Relation Name"], filter: x.Filter })), cellIdx: [...cellIdx] }));
+  const t0 = Date.now();
+  const { rows: locked } = await c.query(CLAY_ASKS_LOCK_SQL, [CLAY_ASKS_SETTLE_LIMIT, [tag]]);
+  const { rows: settledBig } = await c.query(CLAY_ASKS_SETTLE_SQL, [JSON.stringify(locked.map((r) => ({ row_id: Number(r.company_row_id), demo: r.demo })))]);
+  const ms = Date.now() - t0;
+  check(`... run on those 20,000 asks rows: ${CLAY_ASKS_SETTLE_LIMIT} locked and settled, each all_roles or found, in well under its 30 s`,
+    locked.length === CLAY_ASKS_SETTLE_LIMIT && settledBig.length === CLAY_ASKS_SETTLE_LIMIT && settledBig.every((r) => ["all_roles", "found"].includes(r.settled_why)) && ms < 15_000,
+    JSON.stringify({ locked: locked.length, settled: settledBig.length, ms }));
+}
+
 // ── P9. Run 2's companies (scripts/lib/clay/companies.mjs): seeded rows, no Clay ─
 // Made-up clients (tags CLTEST_AT...). Their Companies (pipeline), People
 // (pipeline) and AI Ark tab tables are made by hand (the rule reads no column
@@ -4458,6 +4887,8 @@ async function partP9() {
     const tmo = (await c.query("SHOW statement_timeout")).rows[0].statement_timeout;
     check("past its timeout: null, \"not counted\" (never \"none ready\"), and the caller's transaction goes on with its own timeout",
       late === null && lateList === null && still === 20_500 && tmo === "2min", JSON.stringify({ late, still, tmo }));
+    // Part P11's plan check: the sweep on these rows, in this transaction (rolled back with them).
+    await p11BigPlan(c, B);
   } finally {
     await c.query("ROLLBACK").catch(() => {});
     c.release();
@@ -4593,6 +5024,7 @@ try {
   await partR2();
   await partP10();
   await partP9();
+  await partP11();
   await eRestore();
   await partS();
   await partH();

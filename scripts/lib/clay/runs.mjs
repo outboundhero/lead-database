@@ -84,9 +84,11 @@
 // rest wait for the next pull, which carries each on where this one left
 // off. The pull finishes only when nothing is appended, its words naming the
 // role reached (progress.at: the roles, companies asked, found, settled and
-// refused, splits, the companies left waiting). The AI Ark company rows'
-// re-queue when a company settles, and the sweep that settles "found", are a
-// later step's.
+// refused, splits, the companies left waiting). A company whose round wrote
+// someone is never settled here: once its pull has ended and its people have
+// been worked, the worker's sweep (asks.mjs settleClayAsks) settles it "found"
+// (someone usable there) or, every role asked, "all_roles". No AI Ark company
+// row is queued again when a company settles (the one-button build's).
 //
 // What Clay answers (client.mjs) and what the pull does:
 //   429 (still limited after the waits) or no answer / 5xx: the pull backs
