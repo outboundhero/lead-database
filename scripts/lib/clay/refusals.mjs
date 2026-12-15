@@ -18,8 +18,9 @@
 //     the Clay tab's Find People sheet (start.mjs, who "companies"): a worker
 //     whose heartbeat doesn't list clay_at_companies (atCompaniesWorkerRefusal),
 //     and no company to ask about, or none counted in time
-//     (atCompaniesNoneRefusal). The switches, the pause and the reserve are run
-//     1's, above.
+//     (atCompaniesNoneRefusal, whose reasons the Find People sheet also lists
+//     beside the companies that qualify: atCompaniesLeftOut). The switches,
+//     the pause and the reserve are run 1's, above.
 //
 // Plain JavaScript: the routes, the worker and the tests share it.
 
@@ -140,21 +141,37 @@ export function atCompaniesNoneRefusal(tag, counts, { recheckDays = 90 } = {}) {
       error: `There is no company to ask Clay about, so nothing was started: none of ${t}'s companies passes its rules with its office inside its area yet.`,
     };
   }
-  /** @type {Array<[number, string, string]>} how many, the words for one, the words for more */
-  const reasons = [
-    [counts.firstPass, "is still in its first pass", "are still in their first pass"],
-    [counts.noDomain, "has no website domain", "have no website domain"],
-    [counts.goodLead, "already has a good person lead", "already have a good person lead"],
-    [counts.inWork, "has someone still being worked", "have someone still being worked"],
-    [counts.overlap, "is in another run", "are in another run"],
-    [counts.recent, `was asked in the last ${fmt(recheckDays)} days, or has had every role asked`, `were asked in the last ${fmt(recheckDays)} days, or have had every role asked`],
-    [counts.blocked, "has a web address Clay can't be asked about, or one of the client's excluded keywords", "have a web address Clay can't be asked about, or one of the client's excluded keywords"],
-    [counts.shared, "shares its domain with another of the client's companies", "share their domain with another of the client's companies"],
-  ];
-  const why = reasons.filter(([n]) => Number(n) > 0).map(([n, one, more]) => `${fmt(n)} ${Number(n) === 1 ? one : more}`);
+  const why = atCompaniesLeftOut(counts, { recheckDays }).map((r) => r.words);
   const of = counts.passing === 1 ? `the one company of ${t}'s that passes its rules` : `${t}'s ${fmt(counts.passing)} companies that pass its rules`;
   return {
     code: "no_companies",
     error: `There is no company to ask Clay about, so nothing was started: of ${of}, ${why.length ? why.join(", ") : "none is ready"}.`,
   };
+}
+
+/**
+ * Why a client's companies that pass its rules are left out of run 2, in companies.mjs's order (AT_COMPANIES_REASONS),
+ * each reason that leaves any out with how many and its words ("638 have no website domain"): the words a refusal for
+ * no company joins (atCompaniesNoneRefusal) and the Find People sheet lists, the largest first, beside the companies
+ * that qualify now (src/lib/clay/server.ts).
+ *
+ * @param {import("./companies.mjs").AtCompaniesCounts} counts
+ * @param {{ recheckDays?: number }} [opts]  recheckDays: clay_search.at_companies.recheck_days, named in the words
+ * @returns {Array<{ reason: string, count: number, words: string }>}
+ */
+export function atCompaniesLeftOut(counts, { recheckDays = 90 } = {}) {
+  /** @type {Array<[string, number, string, string]>} the reason, how many, the words for one, the words for more */
+  const reasons = [
+    ["firstPass", counts.firstPass, "is still in its first pass", "are still in their first pass"],
+    ["noDomain", counts.noDomain, "has no website domain", "have no website domain"],
+    ["goodLead", counts.goodLead, "already has a good person lead", "already have a good person lead"],
+    ["inWork", counts.inWork, "has someone still being worked", "have someone still being worked"],
+    ["overlap", counts.overlap, "is in another run", "are in another run"],
+    ["recent", counts.recent, `was asked in the last ${fmt(recheckDays)} days, or has had every role asked`, `were asked in the last ${fmt(recheckDays)} days, or have had every role asked`],
+    ["blocked", counts.blocked, "has a web address Clay can't be asked about, or one of the client's excluded keywords", "have a web address Clay can't be asked about, or one of the client's excluded keywords"],
+    ["shared", counts.shared, "shares its domain with another of the client's companies", "share their domain with another of the client's companies"],
+  ];
+  return reasons
+    .filter(([, n]) => Number(n) > 0)
+    .map(([reason, n, one, more]) => ({ reason, count: Number(n), words: `${fmt(n)} ${Number(n) === 1 ? one : more}` }));
 }

@@ -11,7 +11,11 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
 import { Card, fmt } from "@/components/companies/pull-panel";
 import { LinkedinSettingsCard } from "@/components/aiark/linkedin-settings-card";
-import type { ClayKind, ClayMode, ClayQuotaView, ClayRunView, ClayRunsPoll, ClaySearchSetup } from "@/lib/clay/types";
+import {
+  atAskLines, atSizeWords, day, isAtCompanies, isOpen, isRun2, lastAtWords, pauseWords, qualifyWords, runChip, runLabel, runParts, runPct, startBody,
+  startConfirm, startRefusal, TITLE_MODE, WHO_CHOICES, WHO_DEFAULT, whoHint,
+} from "@/lib/clay/sheet";
+import type { ClayAtCompaniesView, ClayKind, ClayMode, ClayQuotaView, ClayRunView, ClayRunsPoll, ClaySearchSetup, ClayWho } from "@/lib/clay/types";
 
 // The Clay searches panel of a client on the Clay tab (migration 158): "Find
 // Companies from LinkedIn (Clay)", into the client's Companies (pipeline)
@@ -25,6 +29,14 @@ import type { ClayKind, ClayMode, ClayQuotaView, ClayRunView, ClayRunsPoll, Clay
 // search, edited and saved here (the places and keywords card, as
 // variant="clay": it was the AI Ark tab's LinkedIn (AI Ark data) card until
 // that left the screens on 2026-12-14); a save reads the plan again.
+// Find People has a choice of who to look for (src/lib/clay/sheet.ts): "People
+// in the client's places" (run 1, today's pull and the default, unchanged) or
+// "People at its companies with no good lead yet" (run 2, "Find People from
+// LinkedIn (Clay): at its companies": the client's own companies that qualify
+// now, why the others are left out, the size as the most Clay results it may
+// use, what Clay will be asked and why it can't start). Both start from the
+// same route under the same rules; the pulls list says which each one was,
+// run 2's with its own counts.
 // Read when it opens and polled only while it is open: every 5 s while a pull
 // is going, else every 20 s; a hung request is given up after 30 s.
 
@@ -32,7 +44,7 @@ const ABOUT: Record<ClayKind, string> = {
   companies:
     "Companies from Clay's search, with their head office in the client's places, into its Companies table, where the pipeline finds their websites and general emails.",
   people:
-    "People from Clay's search who live in the client's places, into its People table: each gets a company row and the database check, and the email finders look for the rest. Clay returns no emails.",
+    "People from Clay's search, into the client's People table: those who live in its places, or those at its own companies with no good lead yet. Each goes under a company row and gets the database check, and the email finders look for the rest. Clay returns no emails.",
 };
 
 const STATUS: Record<string, { label: string; cls: string }> = {
@@ -43,11 +55,7 @@ const STATUS: Record<string, { label: string; cls: string }> = {
   error: { label: "Failed", cls: "bg-destructive/12 text-destructive" },
   cancelled: { label: "Cancelled", cls: "bg-muted text-muted-foreground" },
 };
-const isOpen = (r: ClayRunView) => r.status === "queued" || r.status === "running";
 
-/** A date for people, in UTC: "1 January 2027". */
-const day = (iso: string | null | undefined) =>
-  iso ? new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }) : "an unknown date";
 /** How long ago, in plain words. */
 function ago(iso: string | null | undefined) {
   if (!iso) return "never";
@@ -138,6 +146,8 @@ function Body({ kind, tag, onChanged }: { kind: ClayKind; tag: string; onChanged
   const [runs, setRuns] = useState<ClayRunView[]>([]);
   const [quota, setQuota] = useState<ClaySearchSetup["quota"] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Find People only: who a pull looks for, today's pull unless a manager picks run 2 (each time the sheet opens).
+  const [who, setWho] = useState<ClayWho>(WHO_DEFAULT);
   const q = `tag=${encodeURIComponent(tag)}&kind=${kind}`;
 
   const load = useCallback(async () => {
@@ -178,7 +188,8 @@ function Body({ kind, tag, onChanged }: { kind: ClayKind; tag: string; onChanged
 
   const cancel = async (run: ClayRunView) => {
     const what = run.kind === "people" ? "person" : "company";
-    if (!window.confirm(`Cancel this Clay pull? Nothing more is asked of Clay. A page Clay already answered is still written, and every ${what} pulled so far stays in the client's table and is still worked.`)) return;
+    const resume = isAtCompanies(run) ? " The companies it had not finished asking carry on in the next pull at its companies." : "";
+    if (!window.confirm(`Cancel this Clay pull? Nothing more is asked of Clay. A page Clay already answered is still written, and every ${what} pulled so far stays in the client's table and is still worked.${resume}`)) return;
     try {
       const res = await fetch("/api/clay/search/runs/cancel", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: run.id }) });
       const j = await res.json().catch(() => ({}));
@@ -217,10 +228,15 @@ function Body({ kind, tag, onChanged }: { kind: ClayKind; tag: string; onChanged
     );
   }
 
+  const run2 = isRun2(setup, who);
   return (
     <div className="flex flex-col gap-4 px-4 pb-8">
+      {setup.kind === "people" && <WhoPicker tag={tag} who={who} onPick={setWho} />}
+      {/* keyed: each choice starts at its own size and mode */}
       <PullCard
+        key={who}
         setup={setup}
+        who={who}
         quota={quota ?? setup.quota}
         runs={runs}
         onStarted={(run) => {
@@ -230,9 +246,35 @@ function Body({ kind, tag, onChanged }: { kind: ClayKind; tag: string; onChanged
         onReload={load}
       />
       <RunsCard tag={tag} runs={runs} onCancel={cancel} />
-      <PlanCard setup={setup} />
+      {run2 ? <AtCompaniesCards setup={setup} /> : <PlanCard setup={setup} />}
       {/* What the search's places and excluded keywords come from (client_linkedin_settings, through the one resolver). */}
       <LinkedinSettingsCard tag={tag} kind={kind} variant="clay" onSaved={() => load()} />
+    </div>
+  );
+}
+
+// ── Who to look for (Find People only) ──────────────────────────────────────
+
+/** The choice between today's pull (people in the client's places) and run 2 (people at its companies with no good lead yet). */
+function WhoPicker({ tag, who, onPick }: { tag: string; who: ClayWho; onPick: (who: ClayWho) => void }) {
+  return (
+    <div role="radiogroup" aria-label="Who to look for" className="grid gap-2 sm:grid-cols-2">
+      {WHO_CHOICES.map((c) => (
+        <button
+          key={c.who}
+          type="button"
+          role="radio"
+          aria-checked={who === c.who}
+          onClick={() => onPick(c.who)}
+          className={cn(
+            "rounded-2xl p-3 text-left transition-colors",
+            who === c.who ? "bg-primary/10 ring-2 ring-primary" : "bg-card shadow-ios hover:bg-accent"
+          )}
+        >
+          <span className="block text-[13.5px] font-semibold">{c.label}</span>
+          <span className="mt-0.5 block text-[12px] text-muted-foreground">{whoHint(c.who, tag)}</span>
+        </button>
+      ))}
     </div>
   );
 }
@@ -266,50 +308,51 @@ function QuotaLine({ quota, size }: { quota: ClayQuotaView | null; size: number 
 
 function PullCard({
   setup,
+  who,
   quota,
   runs,
   onStarted,
   onReload,
 }: {
   setup: ClaySearchSetup;
+  /** Find People's choice (Find Companies: always places). */
+  who: ClayWho;
   quota: ClaySearchSetup["quota"];
   runs: ClayRunView[];
   onStarted: (run: ClayRunView) => void;
   onReload: () => void;
 }) {
   const modes = setup.modes;
+  const run2 = isRun2(setup, who);
+  const at = run2 ? setup.atCompanies : null;
+  const sizes = at ? at.sizes : setup.sizes;
   const [mode, setMode] = useState<ClayMode>(modes.live.ready || !modes.demo.ready ? "live" : "demo");
-  const [size, setSize] = useState<number>(setup.sizes.default);
-  const [custom, setCustom] = useState<string>(String(setup.sizes.default));
+  const [size, setSize] = useState<number>(sizes.default);
+  const [custom, setCustom] = useState<string>(String(sizes.default));
   const [starting, setStarting] = useState(false);
   const [clearing, setClearing] = useState(false);
   const q = mode === "demo" ? quota.demo : quota.live;
-  const open = runs.find(isOpen) ?? null;
-  const last = runs.find((r) => !isOpen(r)) ?? null;
-  const tooBig = q?.known && q.largest != null && size > q.largest;
-  const why =
-    setup.blocked?.error ??
-    (!modes[mode].ready ? modes[mode].why : null) ??
-    (q?.pause ? pauseWords(q.pause) : null) ??
-    (setup.planError ? `The plan could not be read: ${setup.planError}` : null) ??
-    (setup.plan?.blockers.length ? setup.plan.blockers.join(" ") : null) ??
-    (open ? "A pull for this client is going. Cancel it or let it finish first." : null) ??
-    (!Number.isInteger(size) || size < 1 || size > setup.sizes.max ? `The size is a whole number from 1 to ${fmt(setup.sizes.max)}.` : null) ??
-    (tooBig ? `A pull of ${fmt(size)} would leave under ${q?.reservePct}% of Clay's search results for this period. The largest pull now is ${fmt(q?.largest)}.` : null);
+  // The last pull of the choice shown (Find Companies: its last pull, as before).
+  const last = runs.find((r) => !isOpen(r) && isAtCompanies(r) === run2) ?? null;
+  // The first reason a Start can't go, in plain words: the switches, the worker, Clay's pause and reserve for both
+  // choices; run 1's plan blockers, or run 2's own (src/lib/clay/sheet.ts).
+  const why = startRefusal({ setup, who, mode, size, quota: q, runs });
+  // Run 2: what a pull of this size asks about and would likely use.
+  const sizeWords = at ? atSizeWords(at, size) : null;
 
   const start = async () => {
-    const what = setup.kind === "companies" ? "companies" : "people";
-    if (!window.confirm(`Pull up to ${fmt(size)} ${what} for ${setup.tag} from Clay${mode === "demo" ? " (made up)" : ""}? It uses up to ${fmt(size)} of Clay's search results, counted whether or not the client already has them.`)) return;
+    if (!window.confirm(startConfirm({ setup, who, mode, size }))) return;
     setStarting(true);
     try {
       const res = await fetch("/api/clay/search/runs", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ tag: setup.tag, kind: setup.kind, mode, size, version: setup.plan?.version }),
+        body: JSON.stringify(startBody({ setup, who, mode, size })),
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        if (j.changed) onReload();
+        // The plan changed, or (run 2) its companies did since the sheet read them: read the sheet again.
+        if (j.changed || j.code === "companies_changed" || j.code === "no_companies") onReload();
         throw new Error(j.error ?? "Could not start the pull");
       }
       toast.success(`Pull of up to ${fmt(size)} queued`, { description: "The worker reads Clay a page at a time; the progress shows below." });
@@ -354,12 +397,21 @@ function PullCard({
       }
     >
       <div className="space-y-3 text-[13px]">
-        <p className="text-muted-foreground">
-          Clay doesn&apos;t count matches before a pull. A pull reads results until it has your size or Clay has no more, and every result counts against
-          the workspace&apos;s search results, even one the client already has (those are left out of the table).
-          {setup.kind === "people" &&
-            " Clay returns no emails: each new person goes through the database check, and the email finders look for the rest (paid per call)."}
-        </p>
+        {run2 ? (
+          <p className="text-muted-foreground">
+            Clay is asked about {setup.tag}&apos;s own companies by their web address, one role at a time, for one person a company. The size is the most
+            Clay results the pull may use: Clay counts a result only when it returns someone, so a company where it finds nobody costs nothing, and a pull
+            asks about at most as many companies as its size. Measured on a pilot client, that came to about one result for every four companies asked.
+            Each new person goes under the company asked about and through the database check, and the email finders look for the rest (paid per call).
+          </p>
+        ) : (
+          <p className="text-muted-foreground">
+            Clay doesn&apos;t count matches before a pull. A pull reads results until it has your size or Clay has no more, and every result counts against
+            the workspace&apos;s search results, even one the client already has (those are left out of the table).
+            {setup.kind === "people" &&
+              " Clay returns no emails: each new person goes through the database check, and the email finders look for the rest (paid per call)."}
+          </p>
+        )}
         {q?.pause && (
           <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--warning)]/12 px-3 py-2 text-[12.5px] text-[var(--warning)]">
             <span className="min-w-0 flex-1">{pauseWords(q.pause)}</span>
@@ -399,8 +451,13 @@ function PullCard({
             }}
             className="h-8 w-28 rounded-full text-[12.5px] tabular-nums"
           />
-          <span className="text-[12px] text-muted-foreground">results (the settings&apos; size for lead runs is {fmt(setup.sizes.default)})</span>
+          {at ? (
+            <span className="text-[12px] text-muted-foreground">Clay results at most (the settings&apos; size for run 2 is {fmt(at.sizes.default)})</span>
+          ) : (
+            <span className="text-[12px] text-muted-foreground">results (the settings&apos; size for lead runs is {fmt(setup.sizes.default)})</span>
+          )}
         </div>
+        {sizeWords && <p className="text-[12.5px] text-muted-foreground">{sizeWords}</p>}
         {modes.demo.ready && (
           <div className="flex items-center gap-2">
             <span className="w-16 shrink-0 text-muted-foreground">From</span>
@@ -416,7 +473,8 @@ function PullCard({
           </div>
         )}
         <QuotaLine quota={q} size={size} />
-        {last && (
+        {last && isAtCompanies(last) && <p className="text-[12.5px] text-muted-foreground">{lastAtWords(last)}</p>}
+        {last && !isAtCompanies(last) && (
           <p className="text-[12.5px] text-muted-foreground">
             Last pull ({day(last.finished_at ?? last.created_at)}): read {fmt(last.fetched)} of {fmt(last.size_requested)}, {fmt(last.written)} new,{" "}
             {fmt(last.already_held)} already in the table, {fmt(last.seen_before)} from an earlier Clay pull
@@ -440,11 +498,6 @@ function PullCard({
   );
 }
 
-function pauseWords(p: NonNullable<ClayQuotaView["pause"]>) {
-  const when = p.until ? `until it resets on ${day(p.until)}` : "until a person clears the pause";
-  return `Clay pulls are paused ${when}: Clay said a limit was reached (402).${p.message ? ` Clay's words: "${p.message}"` : ""}`;
-}
-
 // ── The pulls ───────────────────────────────────────────────────────────────
 
 function RunsCard({ tag, runs, onCancel }: { tag: string; runs: ClayRunView[]; onCancel: (run: ClayRunView) => void }) {
@@ -463,21 +516,17 @@ function RunsCard({ tag, runs, onCancel }: { tag: string; runs: ClayRunView[]; o
   );
 }
 
+/**
+ * One pull: its status, size, who it looked for (Find People: in its places or at its companies, its own label on
+ * hover), when and by whom, its progress and its counts (run 2's own: the companies asked, the people found, those
+ * written, those at another company), and Cancel while it is open.
+ */
 function RunRow({ run, onCancel }: { run: ClayRunView; onCancel: () => void }) {
   const st = STATUS[run.status] ?? { label: run.status, cls: "bg-muted text-muted-foreground" };
-  const used = run.fetched + run.lost_results;
-  const pct = run.size_requested ? Math.min(100, Math.round((used / run.size_requested) * 100)) : 0;
+  const pct = runPct(run);
   const when = new Date(run.started_at ?? run.created_at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-  const parts = [
-    `${fmt(run.fetched)} of ${fmt(run.size_requested)} read`,
-    `${fmt(run.written)} new`,
-    run.already_held ? `${fmt(run.already_held)} already in the table` : "",
-    run.seen_before ? `${fmt(run.seen_before)} from an earlier Clay pull` : "",
-    run.over_room ? `${fmt(run.over_room)} past the people a company` : "",
-    run.skipped ? `${fmt(run.skipped)} skipped` : "",
-    run.lost_results ? `${fmt(run.lost_results)} possibly used by answers that were lost` : "",
-    run.queries > 1 ? `query ${fmt(Math.min(run.query_at + 1, run.queries))} of ${fmt(run.queries)}` : "",
-  ].filter(Boolean);
+  const parts = runParts(run);
+  const chip = runChip(run);
   return (
     <div className="py-3 first:pt-0 last:pb-0">
       <div className="flex flex-wrap items-center gap-2">
@@ -487,6 +536,17 @@ function RunRow({ run, onCancel }: { run: ClayRunView; onCancel: () => void }) {
         </span>
         <span className="text-[13px] font-medium">
           Up to {fmt(run.size_requested)}
+          {chip && (
+            <span
+              title={runLabel(run)}
+              className={cn(
+                "ml-1 rounded-full px-1.5 text-[12px]",
+                isAtCompanies(run) ? "bg-primary/12 text-primary" : "bg-muted text-muted-foreground"
+              )}
+            >
+              {chip}
+            </span>
+          )}
           {run.mode === "demo" && <span className="ml-1 rounded-full bg-muted px-1.5 text-[12px] text-muted-foreground">demo</span>}
         </span>
         <span className="text-[12px] text-muted-foreground">
@@ -532,12 +592,6 @@ function Line({ label, children }: { label: string; children: React.ReactNode })
 }
 
 const listWords = (xs: string[], none = "none") => (xs.length ? xs.join(", ") : none);
-
-const TITLE_MODE: Record<string, string> = {
-  SMART: "matched by meaning (Clay's smart match)",
-  WORD: "matched as whole words",
-  STRICT: "matched exactly",
-};
 
 function PlanCard({ setup }: { setup: ClaySearchSetup }) {
   const [shown, setShown] = useState<number | null>(null);
@@ -631,6 +685,96 @@ function PlanCard({ setup }: { setup: ClaySearchSetup }) {
             )}
           </div>
         ))}
+      </div>
+    </Card>
+  );
+}
+
+// ── Run 2: its companies, and what Clay will be asked ───────────────────────
+
+/** Run 2's cards (who "companies"): the client's companies that qualify now and why the others are left out, then what Clay will be asked. */
+function AtCompaniesCards({ setup }: { setup: ClaySearchSetup }) {
+  const at = setup.atCompanies;
+  if (!at) {
+    return (
+      <Card title="What Clay will be asked">
+        <p className="text-[13px] text-muted-foreground">{setup.atCompaniesError ?? setup.planError ?? "Not read yet."}</p>
+      </Card>
+    );
+  }
+  return (
+    <>
+      <QualifyCard tag={setup.tag} at={at} />
+      <AtPlanCard setup={setup} at={at} />
+    </>
+  );
+}
+
+/** How many of the client's companies qualify now (companies.mjs), and the main reasons the others are left out. */
+function QualifyCard({ tag, at }: { tag: string; at: ClayAtCompaniesView }) {
+  const q = qualifyWords(at, tag);
+  return (
+    <Card title="Its companies" sub={`${tag}'s companies that pass its rules with their office inside its area, as read when the sheet loaded.`}>
+      {q ? (
+        <div className="space-y-1.5 text-[12.5px]">
+          <p className="text-[13px]">{q.head}</p>
+          {q.leftOut.length > 0 && <Line label="Left out">{q.leftOut.join("; ")}</Line>}
+        </div>
+      ) : (
+        <p className="text-[13px] text-muted-foreground">Not counted in time. Read again in a minute.</p>
+      )}
+    </Card>
+  );
+}
+
+/** What Clay will be asked for run 2: the roles in order, each query (100 companies), where the people live (the state guard), the first query. */
+function AtPlanCard({ setup, at }: { setup: ClaySearchSetup; at: ClayAtCompaniesView }) {
+  const [shown, setShown] = useState(false);
+  const roleOf = (role: string) => at.roles.find((r) => r.role === role)?.label ?? role;
+  const s = at.sample;
+  return (
+    <Card
+      title="What Clay will be asked"
+      sub={
+        setup.plan?.listsFrom === "standard"
+          ? `People at ${setup.tag}'s companies, by the standard lists: ${setup.tag} has no Clay search lists of its own for people.`
+          : `People at ${setup.tag}'s companies, by its own Clay search lists for people (not the AI Ark tab's saved filters).`
+      }
+    >
+      <div className="space-y-1.5 text-[12.5px]">
+        {atAskLines(at).map((l, i) => (
+          <Line key={i} label={l.label}>
+            {l.text}
+          </Line>
+        ))}
+        {at.notSent.length > 0 && (
+          <Line label="Not sent">
+            {at.notSent
+              .slice(0, 40)
+              .map((n) => `${n.value} (${n.why})`)
+              .join("; ")}
+            {at.notSent.length > 40 ? `; and ${fmt(at.notSent.length - 40)} more` : ""}
+          </Line>
+        )}
+        {at.blockers.map((b) => (
+          <p key={b} className="text-[var(--warning)]">
+            {b}
+          </p>
+        ))}
+        {at.notes.map((n) => (
+          <p key={n} className="text-muted-foreground">
+            {n}
+          </p>
+        ))}
+        {s && (
+          <div className="pt-1">
+            <button type="button" className="flex items-center gap-1 text-[12.5px] font-medium text-primary" onClick={() => setShown(!shown)}>
+              {shown ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+              Show the first query ({roleOf(s.role)}, {fmt(s.companies)} {s.companies === 1 ? "company" : "companies"}, {fmt(s.chars)} of {fmt(at.queryChars)} characters)
+            </button>
+            {shown && <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-muted p-3 font-mono text-[11.5px]">{s.text}</pre>}
+          </div>
+        )}
       </div>
     </Card>
   );

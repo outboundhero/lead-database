@@ -8,10 +8,10 @@ import { placeText } from "../../../scripts/lib/aiark/linkedin-settings.mjs";
 import { geoFor } from "../../../scripts/lib/enrich/client-checks.mjs";
 import { settingsFrom } from "../../../scripts/lib/enrich/settings.mjs";
 import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";
-import { atCompaniesWorkerRefusal, claySwitchRefusal } from "../../../scripts/lib/clay/refusals.mjs";
+import { atCompaniesLeftOut, atCompaniesWorkerRefusal, claySwitchRefusal } from "../../../scripts/lib/clay/refusals.mjs";
 import {
-  atCompaniesPlan, CLAY_KINDS_BUILT, CLAY_SIZE_MAX, CLAY_SIZE_PRESETS, clayPlan, clayQuotaView, clayRunsFor, clayTableOf, clayWorkerView, modeRefusal,
-  workspaceFor, type AtCompaniesPlan, type WorkerNow,
+  atCompaniesFirst, atCompaniesPlan, CLAY_KINDS_BUILT, CLAY_SIZE_MAX, CLAY_SIZE_PRESETS, clayPlan, clayQuotaView, clayRunsFor, clayTableOf, clayWorkerView,
+  modeRefusal, workspaceFor, type AtCompaniesPlan, type WorkerNow,
 } from "../../../scripts/lib/clay/start.mjs";
 
 // The Clay tab's Clay searches panel, server side (migration 158): what its
@@ -20,8 +20,10 @@ import {
 // key). Plain reads, run inside the routes' read-only transactions. For Find
 // People it also reads run 2 ("Find People from LinkedIn (Clay): at its
 // companies", the sheet's who "companies"): its version, the client's
-// companies counted by why each is left out, what a pull of the offered size
-// would ask, its sample query and why it can't start.
+// companies counted by why each is left out (with the words for each reason),
+// what a pull of the offered size would ask and the most one pull could ask
+// at any size, the state guard, its sample query and why it can't start. Each
+// pull listed carries run 2's own counts (start.mjs CLAY_RUN_FIELDS' at).
 
 export const isClayKind = (v: unknown): v is ClayKind => v === "companies" || v === "people";
 
@@ -55,19 +57,29 @@ export async function clayRuns(c: PoolClient, tag: string, kind: ClayKind): Prom
   return (await clayRunsFor(c, { tag, kind })) as ClayRunView[];
 }
 
-/** Run 2's plan as the Find People sheet shows it (at the offered size, with the sample query's held addresses). */
+/** A Start's refusal in the words shown before anything is asked: nothing was started, so that part goes. */
+const beforeStart = (s: string) => s.replace(/, so nothing was started(?=[.:])/g, "");
+
+/**
+ * Run 2's plan as the Find People sheet shows it (at the offered size, with the sample query's held addresses), and
+ * the most companies one pull could ask now at any size (atCompaniesFirst at the largest size, pure: the sheet's
+ * estimate for the size typed is the smaller of the two).
+ */
 function atCompaniesView(a: AtCompaniesPlan, worker: ReturnType<typeof clayWorkerView>): ClayAtCompaniesView {
   const w = atCompaniesWorkerRefusal(worker.atCompanies);
   const first = a.queries[0] ?? null;
+  const askedMost = a.refusal || !a.companies.length ? 0 : atCompaniesFirst({ parts: a.parts, companies: a.companies, size: CLAY_SIZE_MAX }).asked.length;
   return {
     label: CLAY_LABELS.peopleAtCompanies,
     version: a.version,
     counts: a.counts,
+    leftOut: a.counts ? atCompaniesLeftOut(a.counts, { recheckDays: a.recheckDays }) : [],
     sizes: { default: a.size, max: CLAY_SIZE_MAX },
     asked: a.asked.length,
     waiting: a.waiting.length,
     firstQueries: a.queries.length,
     queriesNeeded: a.queriesNeeded,
+    askedMost,
     roles: a.parts.roles.map((r) => ({ role: r.role, label: r.label, titles: [...r.titles] })),
     titleMode: a.parts.titleMode,
     excludeTitles: a.parts.excludeTitles,
@@ -75,15 +87,16 @@ function atCompaniesView(a: AtCompaniesPlan, worker: ReturnType<typeof clayWorke
     typesOut: a.parts.typesOut,
     sizeTop: a.parts.sizeTop,
     places: a.parts.places.map((p) => (p.states ? `${p.states.join(", ")} (${p.country})` : p.country)),
+    stateGuard: a.parts.stateGuard,
     countriesFrom: a.parts.countriesFrom,
     recheckDays: a.recheckDays,
     batchIds: a.parts.batchIds,
     queryChars: a.parts.queryChars,
     sample: first ? { text: first.text, chars: first.chars, role: first.role, companies: first.rows.length, held: first.held, keywords: first.keywords } : null,
     notSent: a.parts.notSent,
-    blockers: a.blockers,
+    blockers: a.blockers.map(beforeStart),
     notes: a.notes,
-    worker: { ready: !w, why: w ? w.error.replace(/, so nothing was started\./, ".") : null },
+    worker: { ready: !w, why: w ? beforeStart(w.error) : null },
   };
 }
 

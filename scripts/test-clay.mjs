@@ -128,6 +128,16 @@
 //      size, the 100 queries); the version (a title moves it, a new company
 //      never does); the routes (the panel's run 2, a Start, the poll, the
 //      audit line, a page that sends no who)
+//   P8c. the Find People sheet's choice (src/lib/clay/sheet.ts) on the
+//      routes' own answers: the companies that qualify and why the others
+//      are left out (atCompaniesLeftOut, the refusal's words, before a Start
+//      too); the body each choice sends, sent as it is (run 2 who companies
+//      with its own version, run 1 who places as before); the refusals in
+//      plain words (a pull of the other kind going, a worker that doesn't run
+//      run 2, the switches, Clay's pause and its reserve); each pull listed
+//      with its own label and counts (start.mjs CLAY_RUN_FIELDS' at: the
+//      companies asked, the people found, those written, those at another
+//      company), also in P2b while one goes and in P7c after its page
 //   P10. run 2's engine on the stand-in (made-up clients CLTEST_R3...): role
 //      by role, the next role appended before the pull finishes, only where
 //      nobody was matched back in the pass and nobody usable or in work is
@@ -193,7 +203,7 @@ import {
   QUOTA_FRESH_MS, readClayQuota, recordClayPause, recordPeriodQuota, reserveOf, RESERVE_PCT, roomOf, searchQuotaOf, startRoom,
 } from "./lib/clay/quota.mjs";
 import {
-  atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal,
+  atCompaniesLeftOut, atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal,
 } from "./lib/clay/refusals.mjs";
 import { CLAY_READ_EVERY_MS, createClayHealth } from "./lib/clay/health.mjs";
 import { CLAY_SEARCH_RANGES, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
@@ -1539,7 +1549,7 @@ async function partH() {
   check("scripts/lib/clay writes no console line; only clayFor (client.mjs) and the health reads (whether it is set) read CLAY_API_KEY",
     CLAY_LIB.every((f) => !/console\./.test(lib(f))) &&
       CLAY_LIB.filter((f) => f !== "client.mjs" && f !== "health.mjs").every((f) => !/env\.CLAY_API_KEY/.test(lib(f))) && lib("client.mjs").includes("env.CLAY_API_KEY"));
-  const web = ["src/lib/clay/server.ts", "src/lib/clay/types.ts", "src/app/api/clay/search/setup/route.ts", "src/app/api/clay/search/runs/route.ts",
+  const web = ["src/lib/clay/server.ts", "src/lib/clay/types.ts", "src/lib/clay/sheet.ts", "src/app/api/clay/search/setup/route.ts", "src/app/api/clay/search/runs/route.ts",
     "src/app/api/clay/search/runs/cancel/route.ts", "src/app/api/clay/search/pause/clear/route.ts", "src/components/clay/clay-search-sheet.tsx"];
   check("the web never reads a Clay key or asks Clay (every Clay call is the worker's)", web.every((f) => !/env\.CLAY_API_KEY|clayFor\(|createClay\(|api\.clay\.com/.test(source(f))));
   check("every new Clay route checks the caller's role itself", web.filter((f) => f.endsWith("route.ts")).every((f) => /await requireRole\("(manager|admin)"\)/.test(source(f))) &&
@@ -3007,13 +3017,16 @@ async function partP7c(tag) {
   const plan = await inTx(pool, (c) => clayPlan(c, { tag, kind: "people", settings: S }));
   const tg = await one(`SELECT countries, include_locations FROM client_targeting WHERE client_tag = $1`, [tag]);
   const parts = atCompaniesParts(plan.plan, tg, (await geoFor(pool)).geo, S, { tag, effective: plan.effective });
-  /** A people pull of the client's (its tables and deliveries made), its queries and filters then made run 2's for `rows`. */
+  /**
+   * A people pull of the client's (its tables and deliveries made), its queries and filters then made run 2's for `rows`,
+   * with the companies it asks about as a Start writes them (createClayRun's filters.companies).
+   */
   const atPull = async (rows, made = null) => {
     const run = made ?? (await pStart(tag, { size: 40 })).run;
     const q = atCompaniesQueries({ parts, role: parts.roles[0].role, rows });
     const filters = atCompaniesRunFilters({ effective: plan.effective, plan: plan.plan, parts, version: plan.version, recheckDays: 90, queries: q.queries });
     await pool.query(`UPDATE clay_runs SET queries = $2, filters = $3 WHERE id = $1`,
-      [run.id, JSON.stringify(q.queries.map((x) => ({ ...x, search_id: null }))), JSON.stringify(filters)]);
+      [run.id, JSON.stringify(q.queries.map((x) => ({ ...x, search_id: null }))), JSON.stringify({ ...filters, companies: { asked: rows.length, waiting: 0, counts: null } })]);
     return eRun(run.id);
   };
   const first = (await pStart(tag, { size: 40 })).run;
@@ -3069,6 +3082,17 @@ async function partP7c(tag) {
       r2.progress.skipped_why?.other_company === 4 && r2.progress.skipped_why?.no_company === 0 && Number(r2.progress.companies_made ?? 0) === 0 &&
       same(r2.progress.matched, { domain: 4, registrable: 1, name: 2, past_job: 2, tie: 1, none: 1 }),
     JSON.stringify({ st: r2.status, f: r2.fetched, w: r2.written, o: r2.over_room, s: r2.skipped, p: r2.progress }));
+  // The Find People sheet's list (the poll's fields, start.mjs CLAY_RUN_FIELDS' at, in src/lib/clay/sheet.ts's words).
+  const sheet = await sheetWords();
+  const listed = (await clayRunsFor(pool, { tag, kind: "people" })).find((x) => x.id === run.id);
+  check("the sheet lists it as run 2, with its own label and counts: 8 companies asked, 11 people found, 6 written, 4 at another company (not written), 1 past the room, nothing else skipped",
+    listed?.phase === "at_companies" && sheet.runChip(listed) === "At its companies" && sheet.runLabel(listed) === CLAY_LABELS.peopleAtCompanies &&
+      listed.at?.companies === 8 && listed.at.other_company === 4 && listed.at.found === 0 && listed.at.refused === 0 && listed.at.roles === parts.roles.length &&
+      listed.at.role?.key === parts.roles[0].role && listed.at.role.label === parts.roles[0].label && listed.at.role.at === 1 &&
+      same(sheet.runParts(listed), ["Asked about 8 companies", "11 people found", "6 written", "4 at another company (not written)", "1 past the people a company"]) &&
+      sheet.runPct(listed) === 100 &&
+      sheet.lastAtWords(listed).includes("): asked about 8 companies, 11 people found, 6 written, 4 at another company (not written), 1 past the people a company. Every role asked:"),
+    JSON.stringify({ at: listed?.at, parts: listed ? sheet.runParts(listed) : null, last: listed ? sheet.lastAtWords(listed) : null }));
   const rowOf = async (i) => one(`SELECT id, run_status, source_id FROM enrich_rows WHERE table_id = $1 AND row_key = $2`, [run.table_id, `clay:${770_000_000 + i}`]);
   /** @type {Record<number, any>} */
   const w = {};
@@ -3223,6 +3247,25 @@ async function r2Company(tables, tag, n, over = {}) {
   return id;
 }
 
+/** The worker's heartbeat as the routes read it: online, holding the Clay key, run 2's capability unless `caps` says otherwise. */
+const r2Heartbeat = (caps = ["company_runs", "pipeline_v2", "clay_search", CLAY_AT_COMPANIES_CAPABILITY]) => ({
+  id: "routes-test", online: true, seconds_ago: 2, info: { capabilities: caps, clay: { key: true, demo: false, workspace: { id: E_WS, name: "Made-up workspace" } } },
+});
+/** A client's Find People sheet as a manager reads it (GET /api/clay/search/setup, the worker r2Heartbeat's); the routes' stand-ins put back after. */
+async function r2Sheet(tag, caps) {
+  const { T: RT, route, call } = loader();
+  const setup = await route("clay/search/setup");
+  const was = { worker: RT.worker, role: RT.role };
+  RT.worker = r2Heartbeat(caps);
+  RT.role = "manager";
+  try {
+    return await call(setup.GET, { query: { tag, kind: "people" } });
+  } finally {
+    RT.worker = was.worker;
+    RT.role = was.role;
+  }
+}
+
 /** A person as Clay returns one for run 2: the matched job's company by name only (no company_domain, no is_current). */
 const r2Person = (i, company) => ({
   ...fakePerson(i),
@@ -3298,6 +3341,21 @@ async function partR2() {
     r.code === "no_companies" && r.error ===
       "There is no company to ask Clay about, so nothing was started: of CLTEST_R2A's 4 companies that pass its rules, 1 has no website domain, 1 already has a good person lead, 1 has someone still being worked, 1 was asked in the last 90 days, or has had every role asked.",
     JSON.stringify(r));
+  // The Find People sheet before anyone clicks (GET /api/clay/search/setup, src/lib/clay/sheet.ts's words).
+  const sheet = await sheetWords();
+  const none = (await r2Sheet(T)).body;
+  const noneWords =
+    "There is no company to ask Clay about: of CLTEST_R2A's 4 companies that pass its rules, 1 has no website domain, 1 already has a good person lead, 1 has someone still being worked, 1 was asked in the last 90 days, or has had every role asked.";
+  const leftWords = ["1 has no website domain", "1 already has a good person lead", "1 has someone still being worked", "1 was asked in the last 90 days, or has had every role asked"];
+  const noneRefusal = (who) => sheet.startRefusal({ setup: none, who, mode: "live", size: 25, quota: none.quota.live, runs: none.runs });
+  check("... the Find People sheet shows it before a Start: none of the 4 qualifies, each reason with how many in the refusal's words (atCompaniesLeftOut), run 2 refused in those words less \"so nothing was started\", run 1 not",
+    none.atCompanies?.counts?.ready === 0 && none.atCompanies.counts.passing === 4 && none.atCompanies.askedMost === 0 &&
+      same(none.atCompanies.leftOut.map((x) => x.reason), ["noDomain", "goodLead", "inWork", "recent"]) && same(none.atCompanies.leftOut.map((x) => x.words), leftWords) &&
+      same(atCompaniesLeftOut(none.atCompanies.counts, { recheckDays: 90 }).map((x) => x.words), leftWords) && same(none.atCompanies.blockers, [noneWords]) &&
+      noneRefusal("companies") === noneWords && noneRefusal("places") === null &&
+      same(sheet.qualifyWords(none.atCompanies, T), { head: "0 of CLTEST_R2A's 4 companies that pass its rules qualify now.", leftOut: leftWords }) &&
+      sheet.atSizeWords(none.atCompanies, 25) === null,
+    JSON.stringify({ at: none.atCompanies && { counts: none.atCompanies.counts, leftOut: none.atCompanies.leftOut, blockers: none.atCompanies.blockers }, r: [noneRefusal("companies"), noneRefusal("places")] }));
   check("... the words for one company, and several of one reason",
     atCompaniesNoneRefusal("cltest_x", { passing: 1, firstPass: 0, noDomain: 0, goodLead: 0, inWork: 0, overlap: 0, recent: 0, blocked: 0, shared: 1, ready: 0, resuming: 0 }).error ===
       "There is no company to ask Clay about, so nothing was started: of the one company of CLTEST_X's that passes its rules, 1 shares its domain with another of the client's companies." &&
@@ -3400,6 +3458,13 @@ async function partR2() {
     same(m6?.roles_done, [roles[0]]) && Number(m6.found_row_id) === Number(p901?.id) && m6.state === "asking" && m6.last_asked_at !== null &&
       m5?.roles_done.length === 0 && m5.last_asked_at === null && m7?.roles_done.length === 0 && ran.progress?.at?.asked === 1 && ran.progress.at.found === 1,
     JSON.stringify({ m5, m6, m7, at: ran.progress?.at }));
+  const going = (await clayRunsFor(pool, { tag: T, kind: "people" })).find((x) => x.id === run.id);
+  check("... and the Find People sheet lists it while it goes: asking about the 3 companies its Start wrote, at the client's first role, someone new found at 1, 1 person found and written",
+    sheet.isOpen(going ?? {}) && going.at?.companies === 3 && going.at.found === 1 && going.at.roles === roles.length && going.at.role?.key === roles[0] &&
+      going.at.role.at === 1 && going.at.role.label === planned.parts.roles[0].label && going.at.other_company === 0 &&
+      same(sheet.runParts(going), ["Asking about 3 companies", `role 1 of ${roles.length} (${planned.parts.roles[0].label})`, "1 person found", "1 written"]) &&
+      sheet.runChip(going) === "At its companies",
+    JSON.stringify({ st: going?.status, at: going?.at, parts: going ? sheet.runParts(going) : null }));
   await cancelClayRun(pool, { id: run.id });
 
   section("P2c. The next Start: a round carried on at its next role, a settled one begun again, a recent one left");
@@ -3516,6 +3581,8 @@ async function partR2() {
       same(a.places, ["Illinois (United States)"]) && a.recheckDays === 90 && a.batchIds === 100 && a.queryChars === 12000 && a.worker.ready === true &&
       s.body.worker.atCompanies === true && a.blockers.length === 0 && s.body.atCompaniesError === null && !safeJson(s.body).includes(KEY),
     JSON.stringify({ st: s.status, a: a ? { ...a, sample: a.sample ? { ...a.sample, text: a.sample.text.slice(0, 200) } : null } : null, err: s.body?.atCompaniesError }).slice(0, 900));
+  check("... and what the Find People sheet shows of it: the state guard on, the most companies one pull can ask now (3, at any size), none left out",
+    a?.stateGuard === true && a.askedMost === 3 && same(a.leftOut, []), JSON.stringify({ guard: a?.stateGuard, most: a?.askedMost, leftOut: a?.leftOut }));
   const sCo = await call(setup.GET, { query: { tag: C, kind: "companies" } });
   check("... the companies panel has no run 2", sCo.status === 200 && sCo.body.atCompanies === null && sCo.body.atCompaniesError === null);
   RT.worker = heartbeat(["company_runs", "pipeline_v2", "clay_search"]);
@@ -3551,6 +3618,106 @@ async function partR2() {
     plain.status === 201 && plain.body.run?.phase === null && RT.audits.some((x) => x.details.includes(`live ${CLAY_LABELS.people} pull of up to 25 results queued`) && !x.details.includes("asking about")),
     JSON.stringify({ st: plain.status, b: plain.body?.error, audits: RT.audits }));
   await cancelClayRun(pool, { id: plain.body.run?.id });
+
+  section("P8c. The Find People sheet's choice (src/lib/clay/sheet.ts) on the routes' own answers: what qualifies, the body a Start sends, the refusals, each pull's label and counts");
+  // Two more of the route client's companies, each left out: no domain, and a lead held there.
+  await r2Company(tablesC, C, 4, { domain: null });
+  await r2Company(tablesC, C, 5, { held: 1 });
+  const s2 = await call(setup.GET, { query: { tag: C, kind: "people" } });
+  const a2 = s2.body?.atCompanies;
+  const q2 = a2 ? sheet.qualifyWords(a2, C) : null;
+  check("the companies that qualify now (3 of the 5 that pass its rules) and why the other two are left out, in the refusal's words; what a size asks",
+    a2?.counts?.passing === 5 && a2.counts.ready === 3 && a2.askedMost === 3 &&
+      same(a2.leftOut, [{ reason: "noDomain", count: 1, words: "1 has no website domain" }, { reason: "goodLead", count: 1, words: "1 already has a good person lead" }]) &&
+      Boolean(q2?.head.startsWith(`3 of ${C}'s 5 companies that pass its rules qualify now`)) && same(q2?.leftOut, ["1 has no website domain", "1 already has a good person lead"]) &&
+      sheet.atSizeWords(a2, 2) ===
+        "A pull of 2 asks Clay about up to 2 companies of the 3 that qualify now (the other one waits for a later pull). At the pilot client's one result for every four companies asked, it would use about 1 result, never more than 2.",
+    JSON.stringify({ counts: a2?.counts, leftOut: a2?.leftOut, q2, size: a2 ? sheet.atSizeWords(a2, 2) : null }));
+  // The size the settings offer run 2 (clay_search.at_companies.run_size) below the companies that qualify, then the
+  // state guard off; the setting put back after each.
+  const atWas = (await one(`SELECT value -> 'at_companies' AS v FROM enrich_settings WHERE key = 'clay_search'`))?.v ?? null;
+  const atSetting = async (over) => {
+    if (over) {
+      await pool.query(`UPDATE enrich_settings SET value = jsonb_set(value, '{at_companies}', $1::jsonb) WHERE key = 'clay_search'`, [JSON.stringify({ ...(atWas ?? {}), ...over })]);
+    } else if (atWas === null) await pool.query(`UPDATE enrich_settings SET value = value - 'at_companies' WHERE key = 'clay_search'`);
+    else await pool.query(`UPDATE enrich_settings SET value = jsonb_set(value, '{at_companies}', $1::jsonb) WHERE key = 'clay_search'`, [JSON.stringify(atWas)]);
+  };
+  await atSetting({ run_size: 2 });
+  const sSmall = await call(setup.GET, { query: { tag: C, kind: "people" } });
+  await atSetting({ state_guard: false });
+  const sNoGuard = await call(setup.GET, { query: { tag: C, kind: "people" } });
+  await atSetting(null);
+  const aSmall = sSmall.body?.atCompanies;
+  const aNoGuard = sNoGuard.body?.atCompanies;
+  check("the size the settings offer run 2 (2) below the 3 that qualify: a pull of it asks 2 (one waits), while the most one pull can ask at any size is still 3; the version as it was",
+    aSmall?.sizes.default === 2 && aSmall.asked === 2 && aSmall.waiting === 1 && aSmall.askedMost === 3 && aSmall.version === a2?.version &&
+      sheet.atCompaniesAt(aSmall, 2).companies === 2 && sheet.atCompaniesAt(aSmall, 25).companies === 3,
+    JSON.stringify({ sizes: aSmall?.sizes, asked: aSmall?.asked, waiting: aSmall?.waiting, most: aSmall?.askedMost, same: aSmall?.version === a2?.version }));
+  check("... the state guard off (the Clay searches settings): the sheet says so, the people may live anywhere in the client's country, and the version moves",
+    a2?.stateGuard === true && same(a2.places, ["Illinois (United States)"]) && aNoGuard?.stateGuard === false && same(aNoGuard.places, ["United States"]) &&
+      aNoGuard.version !== a2.version && /The state guard is off/.test(sheet.atAskLines(aNoGuard).find((l) => l.label === "Living in")?.text ?? ""),
+    JSON.stringify({ guard: aNoGuard?.stateGuard, places: aNoGuard?.places }));
+  const body2 = sheet.startBody({ setup: s2.body, who: "companies", mode: "live", size: 25 });
+  const body1 = sheet.startBody({ setup: s2.body, who: "places", mode: "live", size: 25 });
+  const refusal = (setupNow, who, runsNow = setupNow.runs, size = 25) =>
+    sheet.startRefusal({ setup: setupNow, who, mode: "live", size, quota: setupNow.quota.live, runs: runsNow });
+  check("the body a Start sends: run 2 with who companies and its own version, run 1 with who places and the plan's, Find Companies as before (no who); nothing in the way of either",
+    same(body2, { tag: C, kind: "people", mode: "live", size: 25, version: a2?.version, who: "companies" }) &&
+      same(body1, { tag: C, kind: "people", mode: "live", size: 25, version: s2.body.plan?.version, who: "places" }) &&
+      same(sheet.startBody({ setup: sCo.body, who: "companies", mode: "live", size: 25 }), { tag: C, kind: "companies", mode: "live", size: 25, version: sCo.body.plan?.version }) &&
+      refusal(s2.body, "companies") === null && refusal(s2.body, "places") === null,
+    JSON.stringify({ body2, body1, r: [refusal(s2.body, "companies"), refusal(s2.body, "places")] }));
+  RT.audits = [];
+  const sent2 = await call(runs.POST, { body: body2 });
+  const poll2 = await call(runs.GET, { query: { tag: C, kind: "people" } });
+  const open2 = poll2.body.runs.find((x) => x.id === sent2.body.run?.id);
+  check("the sheet's run-2 body, sent as it is: run 2 started (201, its audit line), listed at its companies with its own counts (asking about 3 companies, nobody found yet)",
+    sent2.status === 201 && sent2.body.run?.phase === "at_companies" &&
+      RT.audits.some((x) => x.details.includes(`${C}: live ${CLAY_LABELS.peopleAtCompanies} pull of up to 25 results queued, 1 query asking about 3 companies`)) &&
+      open2?.at?.companies === 3 && open2.at.role === null && open2.at.other_company === 0 && sheet.runChip(open2) === "At its companies" &&
+      sheet.runLabel(open2) === CLAY_LABELS.peopleAtCompanies && same(sheet.runParts(open2), ["Asking about 3 companies", "0 people found", "0 written"]) && sheet.runPct(open2) === 0,
+    JSON.stringify({ st: sent2.status, b: sent2.body?.error, at: open2?.at, parts: open2 ? sheet.runParts(open2) : null }));
+  const both = await call(runs.POST, { body: body1 });
+  check("while it goes: run 2 refused in run 1's words for a pull going, run 1 refused naming the pull at its companies (one Find People pull at a time), as the route refuses it",
+    refusal(s2.body, "companies", poll2.body.runs) === "A pull for this client is going. Cancel it or let it finish first." &&
+      refusal(s2.body, "places", poll2.body.runs) === "A Find People pull at its companies is going for this client, and only one runs at a time. Cancel it or let it finish first." &&
+      both.status === 409 && both.body.code === "pull_active",
+    JSON.stringify({ r: [refusal(s2.body, "companies", poll2.body.runs), refusal(s2.body, "places", poll2.body.runs)], both: both.body }));
+  await cancelClayRun(pool, { id: sent2.body.run?.id });
+  RT.audits = [];
+  const sent1 = await call(runs.POST, { body: body1 });
+  const poll1 = await call(runs.GET, { query: { tag: C, kind: "people" } });
+  const open1 = poll1.body.runs.find((x) => x.id === sent1.body.run?.id);
+  const words1 = ["0 of 25 read", "0 new", ...((open1?.queries ?? 0) > 1 ? [`query 1 of ${open1.queries}`] : [])];
+  check("the sheet's run-1 body (who places), sent as it is: run 1 as before (201, no phase, its audit line), listed in its places in its words as they were; run 2 then refused naming it",
+    sent1.status === 201 && open1?.phase === null && open1.at === null && sheet.runChip(open1) === "In its places" && sheet.runLabel(open1) === CLAY_LABELS.people &&
+      same(sheet.runParts(open1), words1) && RT.audits.some((x) => x.details.includes(`live ${CLAY_LABELS.people} pull of up to 25 results queued`) && !x.details.includes("asking about")) &&
+      refusal(s2.body, "places", poll1.body.runs) === "A pull for this client is going. Cancel it or let it finish first." &&
+      refusal(s2.body, "companies", poll1.body.runs) === "A Find People pull in its places is going for this client, and only one runs at a time. Cancel it or let it finish first.",
+    JSON.stringify({ st: sent1.status, b: sent1.body?.error, phase: open1?.phase, at: open1?.at, parts: open1 ? sheet.runParts(open1) : null }));
+  await cancelClayRun(pool, { id: sent1.body.run?.id });
+  // The refusals both choices share, from what the routes read: a worker that doesn't run run 2, the switches, Clay's pause, its reserve.
+  RT.worker = heartbeat(["company_runs", "pipeline_v2", "clay_search"]);
+  const sOld2 = await call(setup.GET, { query: { tag: C, kind: "people" } });
+  RT.worker = heartbeat(["company_runs", "pipeline_v2", "clay_search", CLAY_AT_COMPANIES_CAPABILITY]);
+  await switches({ clay: false });
+  const sOff = await call(setup.GET, { query: { tag: C, kind: "people" } });
+  await switches();
+  await recordClayPause(pool, { workspaceId: E_WS, message: "Not enough data credits." });
+  const sPaused = await call(setup.GET, { query: { tag: C, kind: "people" } });
+  await clearClayPause(pool, { workspaceId: E_WS });
+  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 800, remaining: 200, resets_at: RESET }) });
+  const sRoom = await call(setup.GET, { query: { tag: C, kind: "people" } });
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+  const whyOld = sOld2.body.atCompanies?.worker.why ?? "";
+  check("a worker that doesn't run run 2: the sheet refuses run 2 in the worker's words (nothing said of a Start), and run 1 not at all",
+    refusal(sOld2.body, "companies") === whyOld && /Deploy the latest worker first/.test(whyOld) && !/nothing was started/.test(whyOld) && refusal(sOld2.body, "places") === null,
+    JSON.stringify([refusal(sOld2.body, "companies"), refusal(sOld2.body, "places")]));
+  check("the switches, Clay's pause and its reserve refuse both choices alike, in run 1's words (Clay's own words kept, the largest pull named)",
+    sOff.body.blocked?.code === "clay_off" && ["companies", "places"].every((w) => refusal(sOff.body, w) === sOff.body.blocked.error) &&
+      ["companies", "places"].every((w) => /^Clay pulls are paused until/.test(refusal(sPaused.body, w) ?? "") && (refusal(sPaused.body, w) ?? "").includes(`Clay's words: "Not enough data credits."`)) &&
+      ["companies", "places"].every((w) => refusal(sRoom.body, w, sRoom.body.runs, 60) === "A pull of 60 would leave under 15% of Clay's search results for this period. The largest pull now is 50."),
+    JSON.stringify({ off: [refusal(sOff.body, "companies"), sOff.body.blocked], paused: refusal(sPaused.body, "companies"), room: refusal(sRoom.body, "companies", sRoom.body.runs, 60) }));
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
   RT.role = null;
 }
@@ -4924,6 +5091,8 @@ async function eRestore() {
 // ── R. The Clay tab's routes: setup, runs (poll and start), cancel, pause ───
 
 let RL = null;
+/** The Find People sheet's words (src/lib/clay/sheet.ts), loaded through the routes' TypeScript loader. */
+const sheetWords = () => loader().srcModule("lib/clay/sheet.ts");
 /** The routes' loader, registered once for the run. */
 const loader = () => (RL ??= routeLoader("71000000-0000-4000-8000-0000000000cc"));
 

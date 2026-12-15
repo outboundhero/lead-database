@@ -23,6 +23,14 @@
 //      only under that flag (its code kept, so it can come back), the screens that named
 //      it no longer do, its places and keywords edited on the Clay tab's search panel,
 //      and migration 159 switching it off with its client list kept
+//   I. the Find People from LinkedIn (Clay) sheet's choice (src/lib/clay/sheet.ts, run
+//      for real, and the sheet's use of it): "People in the client's places" (run 1,
+//      the default, its words, body and refusals as before) or "People at its companies
+//      with no good lead yet" (run 2): the body a Start sends (who, its own version),
+//      every refusal in plain words and in order (run 1's never run 2's, and the other
+//      way round), the companies that qualify and why the others are left out, what a
+//      size asks and would likely use, what Clay will be asked, and each pull listed with
+//      its own label and counts
 //
 // Placeholder tags only: the repo is public.
 //
@@ -45,6 +53,16 @@ async function loadTs(p) {
   const js = ts.transpileModule(source(p), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
   return import(`data:text/javascript,${encodeURIComponent(js)}`);
 }
+/** A TypeScript module whose only imports left once types are dropped are the repo's own .mjs modules, those imports made absolute. */
+async function loadTsWithMjs(p) {
+  const at = new URL(`../${p}`, import.meta.url);
+  const js = ts.transpileModule(source(p), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText.replace(
+    /from "(\.\.?\/[^"]+\.mjs)"/g,
+    (_, rel) => `from ${JSON.stringify(new URL(rel, at).href)}`
+  );
+  return import(`data:text/javascript,${encodeURIComponent(js)}`);
+}
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /** Every .ts and .tsx file under a folder of the repo, as [path, text]. */
 function filesUnder(dir) {
   const out = [];
@@ -316,6 +334,197 @@ check("migration 159: data only, the switch off and nothing else (its clients ke
   m159.includes("SET value = jsonb_set(value, '{enabled}', 'false'::jsonb, true), updated_by = NULL") && m159.includes("WHERE key = 'linkedin_sources';") &&
     m159.includes("IF before -> 'enabled' IS DISTINCT FROM 'false'::jsonb THEN") && m159.includes("(after - 'enabled') IS DISTINCT FROM (before - 'enabled')") &&
     !/\b(DELETE|DROP|TRUNCATE|ALTER|CREATE)\b/.test(m159.replace(/--[^\n]*/g, "")) && /^BEGIN;$/m.test(m159) && /^COMMIT;$/m.test(m159));
+
+// ── I. The Find People sheet's choice: run 2 ────────────────────────────────
+
+section("I. The Find People sheet's choice: People in the client's places (run 1, as before) or People at its companies with no good lead yet (run 2)");
+const S = await loadTsWithMjs("src/lib/clay/sheet.ts");
+const SHEET_WORDS = "src/lib/clay/sheet.ts";
+const sheetWords = source(SHEET_WORDS);
+const TG = "TESTA";
+const quotaOk = {
+  workspace: "ws-test", name: null, known: true, limit: 1000, used: 0, remaining: 1000, resetsAt: null, readAt: null, message: null, reservePct: 15, largest: 850,
+  requestMax: null, pause: null,
+};
+const atView = {
+  label: CLAY_LABELS.peopleAtCompanies, version: "v1|at:abc",
+  counts: { passing: 10, firstPass: 1, noDomain: 2, goodLead: 3, inWork: 0, overlap: 0, recent: 0, blocked: 1, shared: 1, ready: 2, resuming: 1 },
+  leftOut: [
+    { reason: "firstPass", count: 1, words: "1 is still in its first pass" },
+    { reason: "noDomain", count: 2, words: "2 have no website domain" },
+    { reason: "goodLead", count: 3, words: "3 already have a good person lead" },
+    { reason: "blocked", count: 1, words: "1 has a web address Clay can't be asked about, or one of the client's excluded keywords" },
+    { reason: "shared", count: 1, words: "1 shares its domain with another of the client's companies" },
+  ],
+  sizes: { default: 200, max: 50000 }, asked: 2, waiting: 0, firstQueries: 1, queriesNeeded: 2, askedMost: 2,
+  roles: [{ role: "facility_office", label: "Facilities and office", titles: ["Facilities Manager", "Office Manager"] }, { role: "ceo", label: "Owner or CEO", titles: ["Owner"] }],
+  titleMode: "SMART", excludeTitles: ["Intern"], seniority: [], typesOut: ["Government Agency"], sizeTop: 500, places: ["Illinois (United States)"], stateGuard: true,
+  countriesFrom: "targeting", recheckDays: 90, batchIds: 100, queryChars: 12000, sample: null, notSent: [], blockers: [], notes: [], worker: { ready: true, why: null },
+};
+/** A Find People sheet's setup as the route answers it (the parts the sheet's words read), all clear unless told. */
+const setupOf = (over = {}) => ({
+  tag: TG, kind: "people", built: true, label: CLAY_LABELS.people, blocked: null,
+  worker: { online: true, pipeline: true, capable: true, atCompanies: true, key: true, demo: false, workspace: null },
+  modes: { live: { ready: true, why: null }, demo: { ready: false, why: "Demo Clay pulls are off on the worker (CLAY_DEMO=1 turns them on)." } },
+  quota: { live: quotaOk, demo: null }, sizes: { default: 500, presets: [25, 100, 500, 1000], max: 50000 },
+  plan: { version: "v1", blockers: [] }, planError: null, atCompanies: atView, atCompaniesError: null, runs: [], table: null, canClearPause: false, ...over,
+});
+/** A pull as the poll lists it. */
+const runOf = (over = {}) => ({
+  id: "run-1", client_tag: TG, kind: "people", mode: "live", status: "done", size_requested: 40, table_id: null, workspace_id: null, fetched: 0, written: 0,
+  already_held: 0, seen_before: 0, over_room: 0, skipped: 0, lost_results: 0, attempts: 0, next_try_at: "2026-12-16T10:00:00.000Z", stop_reason: null,
+  last_error: null, created_at: "2026-12-16T10:00:00.000Z", started_at: null, finished_at: "2026-12-16T11:00:00.000Z", queries: 1, query_at: 0, waiting: null,
+  phase: null, at: null, created_by_name: null, ...over,
+});
+const refuse = (who, over = {}, { quota = quotaOk, runs = [], size = 25, mode = "live" } = {}) =>
+  S.startRefusal({ setup: setupOf(over), who, mode, size, quota, runs });
+const OLD_GOING = "A pull for this client is going. Cancel it or let it finish first.";
+
+check("the choice: People in the client's places first (the default: today's pull), then People at its companies with no good lead yet; only Find People has it",
+  same(S.WHO_CHOICES, [{ who: "places", label: "People in the client's places" }, { who: "companies", label: "People at its companies with no good lead yet" }]) &&
+    S.WHO_DEFAULT === "places" && S.isRun2({ kind: "people" }, "companies") && !S.isRun2({ kind: "people" }, "places") && !S.isRun2({ kind: "companies" }, "companies") &&
+    S.whoHint("companies", TG).includes(`${TG}'s own companies`) && S.whoHint("places", TG).startsWith(`Today's pull: people who live in ${TG}'s places`));
+check("the body a Start sends: run 2 who companies with run 2's own version; run 1 who places with the plan's; Find Companies as before (no who, even if asked)",
+  same(S.startBody({ setup: setupOf(), who: "companies", mode: "live", size: 25 }), { tag: TG, kind: "people", mode: "live", size: 25, version: "v1|at:abc", who: "companies" }) &&
+    same(S.startBody({ setup: setupOf(), who: "places", mode: "demo", size: 30 }), { tag: TG, kind: "people", mode: "demo", size: 30, version: "v1", who: "places" }) &&
+    same(S.startBody({ setup: setupOf({ kind: "companies", atCompanies: null }), who: "companies", mode: "live", size: 25 }), { tag: TG, kind: "companies", mode: "live", size: 25, version: "v1" }) &&
+    S.startBody({ setup: setupOf({ atCompanies: null }), who: "companies", mode: "live", size: 25 }).version === undefined);
+check("the question before a Start: run 1's and Find Companies' word for word as before; run 2's names the companies, the size as results at most and the pilot's rate",
+  S.startConfirm({ setup: setupOf(), who: "places", mode: "live", size: 25 }) ===
+    `Pull up to 25 people for ${TG} from Clay? It uses up to 25 of Clay's search results, counted whether or not the client already has them.` &&
+    S.startConfirm({ setup: setupOf({ kind: "companies" }), who: "places", mode: "demo", size: 1000 }) ===
+      `Pull up to 1,000 companies for ${TG} from Clay (made up)? It uses up to 1,000 of Clay's search results, counted whether or not the client already has them.` &&
+    S.startConfirm({ setup: setupOf(), who: "companies", mode: "live", size: 200 }) ===
+      `Ask Clay for people at ${TG}'s companies with no good lead yet: up to 2 companies, one person a company? It may use up to 200 of Clay's search results, one for each person Clay returns, counted whether or not the client already has them (about 1 at the pilot client's one for every four companies asked).`);
+
+// Every refusal, first reason first: the shared ones, then each choice's own, then a pull going, the size, the reserve.
+const pause = { until: "2027-01-01T00:00:00.000Z", needsPerson: false, kind: "period", message: "Out of results.", since: null };
+const PAUSED = `Clay pulls are paused until it resets on 1 January 2027: Clay said a limit was reached (402). Clay's words: "Out of results."`;
+check("nothing in the way: neither choice is refused", refuse("places") === null && refuse("companies") === null);
+check("the switches, the mode, Clay's pause and the plan not read refuse both choices, in that order and in run 1's words",
+  ["places", "companies"].every((w) =>
+    refuse(w, { blocked: { code: "clay_off", error: "Clay searches are off, so nothing was started. An admin can switch them on in the settings." } }, { quota: { ...quotaOk, pause } }) ===
+      "Clay searches are off, so nothing was started. An admin can switch them on in the settings." &&
+      refuse(w, {}, { mode: "demo" }) === "Demo Clay pulls are off on the worker (CLAY_DEMO=1 turns them on)." &&
+      refuse(w, { planError: "boom" }, { quota: { ...quotaOk, pause } }) === PAUSED && refuse(w, { planError: "boom" }) === "The plan could not be read: boom"));
+check("run 1's plan blockers refuse run 1 only; run 2's own (its plan not read, the worker, its blockers) refuse run 2 only",
+  refuse("places", { plan: { version: "v1", blockers: ["No places.", "Add some."] } }) === "No places. Add some." && refuse("companies", { plan: { version: "v1", blockers: ["No places."] } }) === null &&
+    refuse("companies", { atCompanies: null, atCompaniesError: "timeout" }) === "People at its companies could not be read: timeout" &&
+    refuse("companies", { atCompanies: null }) === "People at its companies could not be read." &&
+    refuse("companies", { atCompanies: { ...atView, worker: { ready: false, why: "The worker that is running can't look for people at a client's own companies yet (Find People from LinkedIn (Clay): at its companies). Deploy the latest worker first." } } }) ===
+      "The worker that is running can't look for people at a client's own companies yet (Find People from LinkedIn (Clay): at its companies). Deploy the latest worker first." &&
+    refuse("companies", { atCompanies: { ...atView, blockers: ["There is no company to ask Clay about: of TESTA's 3 companies that pass its rules, 3 have no website domain."] } }) ===
+      "There is no company to ask Clay about: of TESTA's 3 companies that pass its rules, 3 have no website domain." &&
+    ["places"].every((w) => refuse(w, { atCompanies: null, atCompaniesError: "timeout" }) === null && refuse(w, { atCompanies: { ...atView, worker: { ready: false, why: "x" }, blockers: ["y"] } }) === null));
+const going1 = [runOf({ status: "running" })];
+const going2 = [runOf({ status: "queued", phase: "at_companies" })];
+check("a Find People pull going: the chosen kind's in run 1's words, the other kind named (one runs at a time); a choice's own reason comes first",
+  refuse("places", {}, { runs: going1 }) === OLD_GOING && refuse("companies", {}, { runs: going2 }) === OLD_GOING &&
+    refuse("companies", {}, { runs: going1 }) === "A Find People pull in its places is going for this client, and only one runs at a time. Cancel it or let it finish first." &&
+    refuse("places", {}, { runs: going2 }) === "A Find People pull at its companies is going for this client, and only one runs at a time. Cancel it or let it finish first." &&
+    refuse("places", { plan: { version: "v1", blockers: ["No places."] } }, { runs: going1 }) === "No places." &&
+    refuse("companies", { atCompanies: { ...atView, blockers: ["None."] } }, { runs: going1 }) === "None." &&
+    refuse("places", { kind: "companies" }, { runs: [runOf({ kind: "companies", status: "running" })] }) === OLD_GOING);
+check("the size (1 to 50,000) and the reserve, for both, as run 1's",
+  ["places", "companies"].every((w) =>
+    refuse(w, {}, { size: 0 }) === "The size is a whole number from 1 to 50,000." && refuse(w, {}, { size: 50001 }) === "The size is a whole number from 1 to 50,000." &&
+      refuse(w, {}, { size: 2.5 }) === "The size is a whole number from 1 to 50,000." &&
+      refuse(w, {}, { quota: { ...quotaOk, largest: 10 } }) === "A pull of 25 would leave under 15% of Clay's search results for this period. The largest pull now is 10." &&
+      refuse(w, {}, { quota: { ...quotaOk, known: false, largest: 10 } }) === null));
+
+check("run 2's size: at most its size in companies and as many as one pull holds, the rest later, about one result for every four companies asked, never over the size",
+  same(S.atCompaniesAt({ counts: { ready: 1105 }, askedMost: 1105 }, 200), { companies: 200, later: 905, likely: 50 }) &&
+    same(S.atCompaniesAt({ counts: { ready: 1105 }, askedMost: 1105 }, 5000), { companies: 1105, later: 0, likely: 277 }) &&
+    same(S.atCompaniesAt({ counts: { ready: 1105 }, askedMost: 100 }, 5000), { companies: 100, later: 1005, likely: 25 }) &&
+    same(S.atCompaniesAt({ counts: { ready: 3 }, askedMost: 3 }, 1), { companies: 1, later: 2, likely: 1 }) && S.COMPANIES_PER_RESULT === 4 &&
+    S.atSizeWords({ counts: { ready: 1105 }, askedMost: 1105 }, 200) ===
+      "A pull of 200 asks Clay about up to 200 companies of the 1,105 that qualify now (the other 905 wait for a later pull). At the pilot client's one result for every four companies asked, it would use about 50 results, never more than 200." &&
+    S.atSizeWords({ counts: { ready: 3 }, askedMost: 3 }, 25) ===
+      "A pull of 25 asks Clay about up to 3 companies of the 3 that qualify now. At the pilot client's one result for every four companies asked, it would use about 1 result, never more than 25." &&
+    S.atSizeWords({ counts: null, askedMost: 0 }, 200) === null && S.atSizeWords({ counts: { ready: 0 }, askedMost: 0 }, 200) === null &&
+    S.atSizeWords({ counts: { ready: 3 }, askedMost: 3 }, 0) === null);
+const qw = S.qualifyWords(atView, TG);
+check("the companies that qualify now, and the main reasons the others are left out: the largest first, four at most, the rest summed",
+  qw?.head === `2 of ${TG}'s 10 companies that pass its rules qualify now, 1 of them carrying on a round at their next role.` &&
+    same(qw.leftOut, ["3 already have a good person lead", "2 have no website domain", "1 is still in its first pass",
+      "1 has a web address Clay can't be asked about, or one of the client's excluded keywords", "1 for one other reason"]) &&
+    S.qualifyWords({ ...atView, counts: null }, TG) === null &&
+    S.qualifyWords({ counts: { ...atView.counts, passing: 0, ready: 0 }, leftOut: [] }, TG)?.head === `None of ${TG}'s companies passes its rules with its office inside its area yet.` &&
+    S.qualifyWords({ counts: { ...atView.counts, passing: 1, ready: 1, resuming: 0 }, leftOut: [] }, TG)?.head === `1 of ${TG}'s 1 company that passes its rules qualifies now.`,
+  JSON.stringify(qw));
+const ask = S.atAskLines(atView);
+const askOf = (label, lines = ask) => lines.find((l) => l.label === label)?.text;
+check("what Clay will be asked: the roles in order with their titles, 100 companies a query inside the job's block, where the people live with the state guard, the rest of the block",
+  same(ask.map((l) => l.label), ["Roles, in order", "Titles: Facilities and office", "Titles: Owner or CEO", "Each query", "Living in", "Titles left out", "Company types left out", "Employer's size", "Asked again"]) &&
+    askOf("Roles, in order") === "1. Facilities and office; 2. Owner or CEO" &&
+    askOf("Titles: Facilities and office") === "Facilities Manager, Office Manager (matched by meaning (Clay's smart match))" &&
+    askOf("Each query").startsWith("At most 100 companies, by their web address, inside the job Clay looks for, beside the role's titles; one person a company.") &&
+    askOf("Living in") === "Illinois (United States). The state guard is on: each country is kept to the client's own states, unless its places hold the whole country." &&
+    askOf("Living in", S.atAskLines({ ...atView, stateGuard: false })).endsWith("The state guard is off (the Clay searches settings): every state of these countries counts.") &&
+    askOf("Company types left out") === "Government Agency" && askOf("Employer's size") === "At most 500 employees, or size not known" &&
+    askOf("Employer's size", S.atAskLines({ ...atView, sizeTop: null })) === "any" && askOf("Asked again") === "90 days after a company's round ends" &&
+    askOf("Titles: Anyone senior", S.atAskLines({ ...atView, roles: [{ role: "all", label: "Anyone senior", titles: [] }] })) === "any title, by seniority",
+  JSON.stringify(ask));
+
+// The pulls: each with its own label and counts.
+const r1 = runOf({ fetched: 30, written: 10, already_held: 5, seen_before: 4, over_room: 3, skipped: 2, lost_results: 1, queries: 3, query_at: 1, status: "running" });
+const r2done = runOf({
+  phase: "at_companies", fetched: 11, written: 6, over_room: 1, skipped: 6, stop_reason: "Every role asked.",
+  at: { companies: 8, found: 5, settled: 2, refused: 2, other_company: 4, roles: 2, role: { key: "ceo", label: "Owner or CEO", at: 2 } },
+});
+const r2going = runOf({
+  phase: "at_companies", status: "running", fetched: 1, queries: 4, query_at: 1,
+  at: { companies: 1, found: 0, settled: 0, refused: 0, other_company: 0, roles: 2, role: { key: "ceo", label: "Owner or CEO", at: 2 } },
+});
+check("each pull's label: run 2 its own (at its companies), run 1 in its places, Find Companies none beside its kind's",
+  S.runChip(r2done) === "At its companies" && S.runLabel(r2done) === CLAY_LABELS.peopleAtCompanies && S.runChip(r1) === "In its places" && S.runLabel(r1) === CLAY_LABELS.people &&
+    S.runChip(runOf({ kind: "companies" })) === null && S.runLabel(runOf({ kind: "companies" })) === CLAY_LABELS.companies);
+check("run 1's counts word for word as before (Find Companies' too)",
+  same(S.runParts(r1), ["30 of 40 read", "10 new", "5 already in the table", "4 from an earlier Clay pull", "3 past the people a company", "2 skipped",
+    "1 possibly used by answers that were lost", "query 2 of 3"]) && same(S.runParts(runOf()), ["0 of 40 read", "0 new"]) &&
+    same(S.runParts(runOf({ kind: "companies", fetched: 3, written: 2, skipped: 1 })), ["3 of 40 read", "2 new", "1 skipped"]),
+  JSON.stringify(S.runParts(r1)));
+check("run 2's own counts: the companies asked, the people found, those written, those at another company (not written), then the rest (its skipped less those), the web addresses Clay refused",
+  same(S.runParts(r2done), ["Asked about 8 companies", "11 people found", "6 written", "4 at another company (not written)", "1 past the people a company", "2 skipped",
+    "2 web addresses Clay refused"]) &&
+    same(S.runParts(r2going), ["Asking about 1 company", "role 2 of 2 (Owner or CEO)", "1 person found", "0 written", "query 2 of 4"]) &&
+    same(S.runParts(runOf({ phase: "at_companies" })), ["0 people found", "0 written"]),
+  JSON.stringify([S.runParts(r2done), S.runParts(r2going)]));
+check("the bar: run 1 by the results used of its size; run 2 by its queries read, full once done",
+  S.runPct(r1) === 78 && S.runPct(r2going) === 25 && S.runPct(r2done) === 100 && S.runPct(runOf({ phase: "at_companies", status: "error", queries: 0 })) === 0 &&
+    S.runPct(runOf({ phase: "at_companies", status: "cancelled", queries: 2, query_at: 1 })) === 50);
+check("the last pull at its companies in a line beside the Start, with its finish words",
+  S.lastAtWords(r2done) ===
+    "Last pull at its companies (16 December 2026): asked about 8 companies, 11 people found, 6 written, 4 at another company (not written), 1 past the people a company, 2 skipped, 2 web addresses Clay refused. Every role asked.");
+check("src/lib/clay/sheet.ts imports nothing but types and the Clay labels (constants), so the sheet and the tests read it",
+  same(sheetWords.match(/^import .*$/gm), ['import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";',
+    'import type { ClayAtCompaniesView, ClayMode, ClayQuotaView, ClayRunView, ClaySearchSetup, ClayWho } from "./types";']));
+
+// The sheet itself draws the choice and uses these words.
+check("the sheet: the choice only for Find People (radios, today's pull the default each time it opens), the Pull card keyed by it",
+  claySheet.includes("{setup.kind === \"people\" && <WhoPicker tag={tag} who={who} onPick={setWho} />}") &&
+    claySheet.includes("const [who, setWho] = useState<ClayWho>(WHO_DEFAULT);") && claySheet.includes('role="radiogroup" aria-label="Who to look for"') &&
+    claySheet.includes('role="radio"') && claySheet.includes("aria-checked={who === c.who}") && claySheet.includes("{WHO_CHOICES.map((c) => (") &&
+    /<PullCard\s+key=\{who\}\s+setup=\{setup\}\s+who=\{who\}/.test(claySheet));
+check("... a Start sends startBody's body to its route, asks startConfirm's question, and is held by startRefusal's first reason",
+  claySheet.includes("body: JSON.stringify(startBody({ setup, who, mode, size })),") && claySheet.includes("if (!window.confirm(startConfirm({ setup, who, mode, size }))) return;") &&
+    claySheet.includes("const why = startRefusal({ setup, who, mode, size, quota: q, runs });") &&
+    claySheet.includes('<Button size="sm" disabled={Boolean(why) || starting} onClick={start} title={why ?? undefined}>') &&
+    claySheet.includes('if (j.changed || j.code === "companies_changed" || j.code === "no_companies") onReload();') &&
+    !/body: JSON\.stringify\(\{ tag: setup\.tag/.test(claySheet));
+check("... run 2: its size as Clay results at most, the size's words, its companies and what Clay will be asked; run 1's cards and words as before",
+  claySheet.includes("const sizes = at ? at.sizes : setup.sizes;") && claySheet.includes("const sizeWords = at ? atSizeWords(at, size) : null;") &&
+    claySheet.includes("Clay results at most (the settings&apos; size for run 2 is {fmt(at.sizes.default)})") &&
+    /\{run2 \? \(?\s*<AtCompaniesCards setup=\{setup\} \/>\s*\)? : \(?\s*<PlanCard setup=\{setup\} \/>\s*\)?\}/.test(claySheet) &&
+    claySheet.includes("const q = qualifyWords(at, tag);") && claySheet.includes("{atAskLines(at).map((l, i) => (") &&
+    claySheet.includes("Clay doesn&apos;t count matches before a pull. A pull reads results until it has your size or Clay has no more") &&
+    claySheet.includes("results (the settings&apos; size for lead runs is {fmt(setup.sizes.default)})") &&
+    claySheet.includes("Measured on a pilot client, that came to about one result for every four companies asked."));
+check("... each pull listed with its own label (a chip, its full label on hover) and its counts, the bar and the last pull of the choice shown",
+  claySheet.includes("const parts = runParts(run);") && claySheet.includes("const pct = runPct(run);") && claySheet.includes("const chip = runChip(run);") &&
+    claySheet.includes("title={runLabel(run)}") && claySheet.includes("const last = runs.find((r) => !isOpen(r) && isAtCompanies(r) === run2) ?? null;") &&
+    claySheet.includes("{last && isAtCompanies(last) && <p className=\"text-[12.5px] text-muted-foreground\">{lastAtWords(last)}</p>}") &&
+    !claySheet.includes("const isOpen =") && !claySheet.includes("function pauseWords("));
 
 console.log(`\n${count.passed} passed, ${count.failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
 process.exit(count.failed ? 1 : 0);

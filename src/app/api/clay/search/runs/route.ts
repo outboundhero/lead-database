@@ -9,7 +9,9 @@ import { CLAY_LABELS } from "../../../../../../scripts/lib/clay/labels.mjs";
 
 // GET  /api/clay/search/runs?tag=ABC&kind=companies: the client's 10 newest
 //      Clay pulls of the kind and the workspace's search results left. The
-//      panel polls this.
+//      panel polls this. A run-2 pull carries its own counts (at: the
+//      companies it asks about, someone new found, the people at another
+//      company, the role it is on), which the Find People sheet lists it with.
 // POST /api/clay/search/runs {tag, kind, mode, size, version}: queues a Clay
 //      pull (migration 158): "Find Companies from LinkedIn (Clay)" (kind
 //      companies) or "Find People from LinkedIn (Clay)" (kind people). The

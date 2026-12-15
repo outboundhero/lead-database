@@ -972,14 +972,39 @@ export async function clayQuotaView(db, { workspaceId, demo, pct }) {
   };
 }
 
+/** A whole number a pull keeps at a jsonb path of one of its columns, 0 when it keeps none there. */
+const runCount = (/** @type {string} */ col, /** @type {string} */ path) =>
+  `CASE WHEN jsonb_typeof(r.${col} #> '${path}') = 'number' THEN (r.${col} #>> '${path}')::numeric::int ELSE 0 END`;
+/** A run-2 pull's roles, in the order it asks them (filters.parts.roles), or none. */
+const RUN_ROLES = `CASE WHEN jsonb_typeof(r.filters #> '{parts,roles}') = 'array' THEN r.filters #> '{parts,roles}' ELSE '[]'::jsonb END`;
+/**
+ * Run 2's own counts, as the Find People sheet lists its pulls (null for any other pull): the companies it asks about
+ * (filters.companies.asked, written at its Start; null when it has none), the companies someone new was written under,
+ * those settled with every role asked and nobody written, and the web addresses Clay refused (progress.at, counted in
+ * the page statements), the people Clay returned at none of the companies asked about (progress.skipped_why.
+ * other_company: not written, each still a result), the client's roles it asks, and the role it is on (its key, its
+ * label and its place in that order, from 1). Small numbers only: nothing here grows with the pull.
+ */
+const AT_RUN_FIELD = `CASE WHEN r.kind = 'people' AND r.filters ->> 'phase' = 'at_companies' THEN jsonb_build_object(
+    'companies', CASE WHEN jsonb_typeof(r.filters #> '{companies,asked}') = 'number' THEN (r.filters #>> '{companies,asked}')::numeric::int END,
+    'found', ${runCount("progress", "{at,found}")},
+    'settled', ${runCount("progress", "{at,settled}")},
+    'refused', ${runCount("progress", "{at,refused}")},
+    'other_company', ${runCount("progress", "{skipped_why,other_company}")},
+    'roles', jsonb_array_length(${RUN_ROLES}),
+    'role', (SELECT jsonb_build_object('key', e.v ->> 'role', 'label', e.v ->> 'label', 'at', e.n)
+               FROM jsonb_array_elements(${RUN_ROLES}) WITH ORDINALITY AS e(v, n)
+              WHERE e.v ->> 'role' = r.progress #>> '{at,role}' LIMIT 1)) END`;
+
 /**
  * The fields a pull is listed with (clay_runs r, user_profiles up). phase: "at_companies" for run 2 ("Find People
- * from LinkedIn (Clay): at its companies"), else null.
+ * from LinkedIn (Clay): at its companies"), else null; at: run 2's own counts (AT_RUN_FIELD), else null.
  */
 export const CLAY_RUN_FIELDS = `r.id, r.client_tag, r.kind, r.mode, r.status, r.size_requested, r.table_id, r.workspace_id,
   r.fetched, r.written, r.already_held, r.seen_before, r.over_room, r.skipped, r.lost_results, r.attempts, r.next_try_at,
   r.stop_reason, r.last_error, r.created_at, r.started_at, r.finished_at, jsonb_array_length(r.queries) AS queries,
   coalesce((r.progress ->> 'query')::int, 0) AS query_at, r.progress -> 'waiting' AS waiting, r.filters ->> 'phase' AS phase,
+  ${AT_RUN_FIELD} AS at,
   up.full_name AS created_by_name`;
 
 /**

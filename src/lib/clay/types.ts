@@ -3,6 +3,9 @@
 // (Clay)" and "Find People from LinkedIn (Clay)". Clay counts results, not
 // dollars, and has no count before a pull, so the panel shows the size to
 // pull, the results left in the workspace's period, the progress and Cancel.
+// Find People's two choices (who): people in the client's places (run 1) and
+// people at its companies with no good lead yet (run 2, atCompanies), each
+// pull listed with its own label and counts (src/lib/clay/sheet.ts).
 
 export type ClayKind = "companies" | "people";
 export type ClayMode = "live" | "demo";
@@ -46,7 +49,29 @@ export interface ClayRunView {
   waiting: { why?: string; since?: string } | null;
   /** "at_companies": run 2, Find People from LinkedIn (Clay): at its companies (people at the client's own companies); null: run 1 or companies. */
   phase: "at_companies" | null;
+  /** Run 2's own counts (start.mjs CLAY_RUN_FIELDS), or null for any other pull. */
+  at: ClayRunAtView | null;
   created_by_name: string | null;
+}
+
+/**
+ * A run-2 pull's own counts, as the Find People sheet lists it. Its people found are `fetched` (each one a result) and
+ * its people written `written`, as for any pull.
+ */
+export interface ClayRunAtView {
+  /** The companies it asks about (written at its Start), or null when its pull has none. */
+  companies: number | null;
+  /** Companies someone new was written under (a round's first person). */
+  found: number;
+  /** Companies settled with every role asked and nobody written. */
+  settled: number;
+  /** Web addresses Clay refused, each settled with Clay's words. */
+  refused: number;
+  /** People Clay returned at none of the companies asked about: not written, each still a result. */
+  other_company: number;
+  /** The client's roles it asks, in order, and the one it is on (its place in that order, from 1), or null before its first page. */
+  roles: number;
+  role: { key: string; label: string | null; at: number } | null;
 }
 
 /** The workspace's search results as last read (shared with every key and the Clay CLI), the reserve and the pause. */
@@ -169,6 +194,8 @@ export interface ClayAtCompaniesView {
   version: string;
   /** Null: not counted in time (never read as none). */
   counts: ClayAtCompaniesCounts | null;
+  /** Why the others that pass its rules are left out, in companies.mjs's order: each reason that leaves any out, with how many and its words. */
+  leftOut: Array<{ reason: string; count: number; words: string }>;
   /** The size offered (clay_search.at_companies.run_size, else the people pulls' own) and the most a pull may be. */
   sizes: { default: number; max: number };
   /** At the default size: the companies a pull would ask, those left for a later pull, its first queries and those every role needs. */
@@ -176,6 +203,8 @@ export interface ClayAtCompaniesView {
   waiting: number;
   firstQueries: number;
   queriesNeeded: number;
+  /** The most companies one pull can ask about now, whatever its size (the 100 queries it holds, with room for every role still to ask). */
+  askedMost: number;
   roles: Array<{ role: string; label: string; titles: string[] }>;
   titleMode: "SMART" | "WORD" | "STRICT";
   excludeTitles: string[];
@@ -185,6 +214,8 @@ export interface ClayAtCompaniesView {
   sizeTop: number | null;
   /** Where the people may live, in words ("Illinois (United States)"). */
   places: string[];
+  /** The state guard: each country kept to the client's own states (unless its places hold the whole country); off, every state of them. */
+  stateGuard: boolean;
   countriesFrom: "targeting" | "places" | null;
   recheckDays: number;
   batchIds: number;
@@ -192,6 +223,7 @@ export interface ClayAtCompaniesView {
   /** The first query as it would be sent (the first role a company is asked, its first batch). */
   sample: { text: string; chars: number; role: string; companies: number; held: number; keywords: number } | null;
   notSent: Array<{ field: string; value: string; why: string }>;
+  /** Why a Start would be refused now, in the words a Start answers, less its "so nothing was started" (nothing was asked yet). */
   blockers: string[];
   notes: string[];
   /** Whether the worker runs run 2 (its heartbeat lists clay_at_companies). */

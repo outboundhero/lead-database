@@ -14,6 +14,14 @@ import { claySetup, isClayKind } from "@/lib/clay/server";
 // addresses left out, and each query's exact text),
 // the workspace's search results left and when they reset, the sizes, and the
 // 10 newest pulls. Clay has no count before a pull, so there is none here.
+// For people it also carries run 2 (atCompanies), the Find People sheet's
+// other choice, "People at its companies with no good lead yet": its version
+// (what its Start sends back), the client's companies that qualify now and
+// why the others are left out (each reason with how many, in the words a
+// Start's refusal uses), the size offered, what a pull of it asks and the
+// most one pull could ask, the roles in order, the companies a query, where
+// the people may live and the state guard, its first query, and why it can't
+// start; read in a savepoint of its own, so run 1's panel never depends on it.
 // Read-only; nothing is asked of Clay (the worker holds the only key). Manager
 // and up, as the pulls themselves.
 
