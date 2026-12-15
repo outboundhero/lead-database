@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // The 50K cap, step 2b: the swap (scripts/campaign-cap-trim.mjs --swap, its
-// rules in scripts/lib/campaign-swap.mjs, migration 199), run end to end
+// rules in scripts/lib/campaign-swap.mjs, migration 160), run end to end
 // against a made-up Bison and a made-up ReplyRouter hard-reset feed, its new
 // leads' batches pushed by the real push worker; and the trim's two new rules
 // (D9: never a new lead, never a Nurture member).
 //
-// LOCAL DATABASE ONLY, with 145, 146, 152, 155 and 199 applied: made-up
+// LOCAL DATABASE ONLY, with 145, 146, 152, 155 and 160 applied: made-up
 // clients SWQA to SWQG (named "Made-up swq ..."), made-up leads
 // (swq-…@swq.example.test, and swq-… at one freemail domain), all in West
 // Virginia, which no other local lead may be in; made-up pushes, trims, swaps
@@ -1016,7 +1016,7 @@ async function main() {
                                 EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'campaign_cap_trim_runs' AND column_name = 'kind') AS k,
                                 EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_push_item_origin') AS o`);
   if (!reg?.b || !reg.r || !reg.rp || !reg.rr || !reg.k || !reg.o) {
-    console.error("Refusing to run: migrations 144, 145, 146, 152, 155 and 199 must be in the local database.");
+    console.error("Refusing to run: migrations 144, 145, 146, 152, 155 and 160 must be in the local database.");
     process.exit(1);
   }
   const clash = await all(`SELECT tag FROM client_tags WHERE tag = ANY ($1) AND (name IS NULL OR name NOT LIKE 'Made-up swq%')`, [TAGS]);

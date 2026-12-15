@@ -1,5 +1,5 @@
--- 199 (a placeholder number: renumber it, and every "199" that means it, at
--- push time): the 50K cap, step 2b. The swap: when new leads wait at the cap
+-- 160 (written as the placeholder 199, renumbered at push time, 2026-12-15):
+-- the 50K cap, step 2b. The swap: when new leads wait at the cap
 -- for a full campaign, never-emailed reused contacts are taken out of it to
 -- make room, and the waiting new leads are queued into it.
 --
@@ -41,7 +41,7 @@ DO $$
 BEGIN
   IF to_regclass('public.campaign_cap_backlog') IS NULL OR to_regclass('public.campaign_refill_runs') IS NULL
      OR to_regclass('public.enrich_settings') IS NULL THEN
-    RAISE EXCEPTION '199 needs 124 (enrich_settings), 145 (campaign_cap_backlog) and 146 (campaign_refill_runs) applied first';
+    RAISE EXCEPTION '160 needs 124 (enrich_settings), 145 (campaign_cap_backlog) and 146 (campaign_refill_runs) applied first';
   END IF;
 END $$;
 
@@ -76,10 +76,10 @@ ALTER TABLE campaign_cap_backlog ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON campaign_cap_trim_runs, campaign_cap_trims, campaign_cap_backlog FROM anon, authenticated;
 REVOKE ALL ON SEQUENCE campaign_cap_trims_id_seq, campaign_cap_backlog_id_seq FROM anon, authenticated;
 
-COMMENT ON COLUMN campaign_cap_trim_runs.kind IS 'trim (step 2) or swap (step 2b: room for new leads waiting at the cap) (199)';
-COMMENT ON COLUMN campaign_cap_trims.waiting_new IS 'a swap: new leads waiting at the cap for this campaign, after every check a push makes (199)';
-COMMENT ON COLUMN campaign_cap_trims.batch_ids IS 'a swap: the push batch of new leads it queued into the room it made (199)';
-COMMENT ON COLUMN campaign_cap_backlog.reason IS 'trimmed (the trim took it out over the cap) or swapped (the swap took it out for a new lead) (145, 199)';
+COMMENT ON COLUMN campaign_cap_trim_runs.kind IS 'trim (step 2) or swap (step 2b: room for new leads waiting at the cap) (160)';
+COMMENT ON COLUMN campaign_cap_trims.waiting_new IS 'a swap: new leads waiting at the cap for this campaign, after every check a push makes (160)';
+COMMENT ON COLUMN campaign_cap_trims.batch_ids IS 'a swap: the push batch of new leads it queued into the room it made (160)';
+COMMENT ON COLUMN campaign_cap_backlog.reason IS 'trimmed (the trim took it out over the cap) or swapped (the swap took it out for a new lead) (145, 160)';
 
 COMMIT;
 

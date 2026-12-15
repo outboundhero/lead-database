@@ -821,7 +821,7 @@ async function main() {
                                 EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'campaign_cap_backlog_reason_check'
                                          AND pg_get_constraintdef(oid) LIKE '%swapped%') AS s`);
   if (!reg?.r || !reg.b || !reg.q || !reg.o || !reg.s) {
-    console.error("Refusing to run: migrations 145/146 (or 139, 152, 199) are not in the local database.");
+    console.error("Refusing to run: migrations 145/146 (or 139, 152, 160) are not in the local database.");
     process.exit(1);
   }
   const clash = await all(`SELECT tag FROM client_tags WHERE tag = ANY ($1) AND (name IS NULL OR name NOT LIKE 'Made-up xq8%')`, [TAGS]);

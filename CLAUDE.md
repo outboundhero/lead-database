@@ -1890,7 +1890,7 @@ services deploy from THIS repo. Single replica everywhere.
 | `validation-worker` | cron | `17 * * * *` | `npm run validation-worker` (added 2026-09-14) |
 | `topup-worker` | cron | hourly, for example `23 * * * *` | `npm run topup-worker` (new 2026-11-20, migration 135; the owner creates it, DATABASE_URL only) |
 | `backfill-worker` | cron | hourly, for example `41 * * * *` | `npm run backfill-worker` (new 2026-11-21, migration 138; the owner creates it later, DATABASE_URL only) |
-| `campaign-swap` | cron | `0 6 * * *` | `npm run campaign-swap` (new 2026-12-14, migration 199; not created yet: the owner creates it after the canary, with `DATABASE_URL`, `EMAILBISON_KEYS`, `REPLYROUTER_URL`, `HARD_RESET_FEED_KEY`) |
+| `campaign-swap` | cron | `0 6 * * *` | `npm run campaign-swap` (new 2026-12-14, migration 160; not created yet: the owner creates it after the canary, with `DATABASE_URL`, `EMAILBISON_KEYS`, `REPLYROUTER_URL`, `HARD_RESET_FEED_KEY`) |
 
 `campaign-swap` runs the 50K swap (see "50K campaign cap, step 2b"): with
 `campaign_swap` off a firing logs one line and writes nothing. It needs the
@@ -8021,7 +8021,7 @@ node scripts/campaign-cap-trim.mjs --status=<plan id>
   a run that dies after a removal; Bison answering OK but keeping the contacts;
   a reset; the watchdog; `--status`.
 
-## 50K campaign cap, step 2b: the swap (migration 199, 2026-12-14)
+## 50K campaign cap, step 2b: the swap (migration 160, 2026-12-14)
 
 New leads held at the cap for a full campaign wait with no end date: nothing
 makes room. The swap does, once a day: per campaign where new leads wait, it
@@ -8030,7 +8030,7 @@ takes out as many never-emailed reused contacts as there are new leads waiting
 `swapped`, and queues the waiting new leads into that room as ONE ordinary push
 batch, so the push worker still checks every lead. It is a mode of the trim
 tool (its walk, write-ahead record, 429 handling and spot check); rules and
-statements in `scripts/lib/campaign-swap.mjs`. 199 is a placeholder number.
+statements in `scripts/lib/campaign-swap.mjs`. Migration 160.
 
 ```
 node scripts/campaign-cap-trim.mjs --swap --auto                       # the cron (npm run campaign-swap)
@@ -8040,7 +8040,7 @@ node scripts/campaign-cap-trim.mjs --swap --status[=<run id>]
 node scripts/campaign-cap-trim.mjs --swap-undo=<run id>
 ```
 
-- **Switch:** `enrich_settings.campaign_swap`, seeded OFF by 199:
+- **Switch:** `enrich_settings.campaign_swap`, seeded OFF by 160:
   `{"enabled": false, "max_per_campaign": 5000, "max_per_day": 20000, "leave_out": [], "new_days": 30, "placed_days": 14}`.
   Read again before every campaign (off, or a client put on `leave_out`, stops
   or skips it mid-run). A `leave_out` that is not a list of tags turns it off
@@ -8097,7 +8097,7 @@ node scripts/campaign-cap-trim.mjs --swap-undo=<run id>
   costs no extra removal).
 - **The swap and the refill never run at once:** a swap holds the trim's lease
   (`campaign-cap-trim`) and the refill's (`campaign-refill`).
-- **Record (199):** `campaign_cap_trim_runs.kind = 'swap'` (+ `settings`,
+- **Record (160):** `campaign_cap_trim_runs.kind = 'swap'` (+ `settings`,
   `undone_at`/`undone_by`); a row per campaign in `campaign_cap_trims` (+
   `waiting_new`, `in_flight`, `queued`, `batch_ids`, and `placed` / `held_again`
   / `refused` once the batch is finished: each run settles the earlier ones);
@@ -8111,13 +8111,13 @@ node scripts/campaign-cap-trim.mjs --swap-undo=<run id>
 - **The push route's 24-hour guard** leaves out `swap`, `refill` and
   `reply-router-hard-reset` batches (no email_side), as it leaves out promotion's
   (`scripts/lib/cap-push-sources.mjs`, plain, read by the route).
-- **Rollout** (each with a go): EXPLAIN the new statements on production; 199
+- **Rollout** (each with a go): EXPLAIN the new statements on production; 160
   in the SQL editor; the push; `--swap --dry-run` from this Mac (writes plan
   rows); the switch on with `leave_out` = the hard-reset clients; a canary
   (`--swap --confirm=<plan> --only=<install>#<id> --max=100`: read back the count,
   two removed contacts, the batch's new leads); the rest; then the Railway cron.
 - **Tests:** `DATABASE_URL=<local> node scripts/test-campaign-swap.mjs` (local
-  database only, 144-146, 152, 155 and 199 applied, under the shared lock, no
+  database only, 144-146, 152, 155 and 160 applied, under the shared lock, no
   other push batch open; made-up clients `SWQA` to `SWQG`, leads in West
   Virginia; a made-up Bison on three installs that can make a removal wait past
   the read window, let its count trail a removal, or change the database at a
@@ -8209,7 +8209,7 @@ leads). It never runs while a swap does: the swap holds its lease.
   refill mostly fills campaigns under the cap (new leads, once on) and puts back
   contacts only where room appears.
 - **Tests:** `node --env-file=.env.local scripts/test-campaign-refill.mjs`
-  (local database only, 145, 146, 152 and 199 applied, under the shared lock, no other
+  (local database only, 145, 146, 152 and 160 applied, under the shared lock, no other
   push batch open; made-up clients `XQ8A` to `XQ8G`, leads in Wyoming and
   Vermont, a made-up Bison on three installs keeping its state in a file, a
   made-up ReplyRouter feed; the cap is 40; no network; about 5 s): the rules one

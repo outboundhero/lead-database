@@ -44,7 +44,7 @@
 //             campaigns of the plan.
 // --status    The plan and where each campaign stands. Reads only.
 //
-// THE SWAP (--swap: step 2b, migration 199, the rules in scripts/lib/campaign-swap.mjs)
+// THE SWAP (--swap: step 2b, migration 160, the rules in scripts/lib/campaign-swap.mjs)
 // makes room for new leads waiting at the cap: per campaign where they wait, it
 // takes out as many never-emailed reused contacts as there are new leads waiting
 // (plus any excess over the cap), with the trim's walk and every swap rule,

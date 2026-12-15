@@ -121,7 +121,7 @@ export const trimTarget = ({ planned, removed, total, limit }) =>
  */
 export function confirmRefusal(run, { now, enabled, limit, feedOk, kind = "trim" }) {
   if (!run) return "No such plan";
-  // A run of the other kind (migration 199's kind; none before it is a trim).
+  // A run of the other kind (migration 160's kind; none before it is a trim).
   const runKind = run.kind ?? "trim";
   if (runKind !== kind) return runKind === "swap" ? "That plan is a swap's: carry it out with --swap --confirm" : "That plan is a trim's: carry it out without --swap";
   if (run.finished_at) return "That plan is finished: make a new one";
