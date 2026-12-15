@@ -77,7 +77,12 @@
 //      batch_ids (100, at most 500), run 2's own longest query (12,000; run 1
 //      keeps 8,000), at most 1,000 inline identifiers, the queries left; the
 //      held addresses give way, then the keywords, never the companies; blocked
-//      in words), and its pull's filters
+//      in words), and its pull's filters; Q6b, a run-2 person matched back to
+//      the company asked about (the domain, the registrable domain, then the
+//      name as normalize-company-name reads it, the only one Clay sends; a tie
+//      refused; a current job only: one Clay doesn't mark counts when the query
+//      asked for it, never one with an end date or marked not current), and the
+//      People row's overrides (D13: the office written, the matched job in P#1)
 //   E. Find Companies from LinkedIn (Clay) on the stand-in: a Start's
 //      refusals, the tables made with the Clay inputs, slices (the probe, the
 //      size left, the allowance kept), the dedupe after each page, every answer
@@ -90,7 +95,13 @@
 //      clearing a pause, with their audit lines
 //   P. Find People from LinkedIn (Clay) on the stand-in; P7b, run 2's held
 //      addresses (heldPeopleAt: the batch's companies' people first) and a
-//      run-2 pull's keywords read by rule_match (its clay_runs row rolled back)
+//      run-2 pull's keywords read by rule_match (its clay_runs row rolled back);
+//      P7c, run 2's pages through the engine (a made-up client CLTEST_PE4):
+//      each person under the company row asked about, its office the written
+//      place, other_company counted (past_job, tie, none) and not written, the
+//      tiers counted, no company row built, the record keyed by the company
+//      asked about; a later run 1 writing a person first seen as other_company,
+//      past the room or with no company (fix 6); the stand-in's own run 2
 //   P9. run 2's companies (companies.mjs, made-up clients CLTEST_AT..., no
 //      Clay): each rule leaves its seeded row out under its own reason, the
 //      counts are the list, the order (resuming first), a demo ask never
@@ -128,11 +139,11 @@ import {
 } from "./lib/clay/query.mjs";
 import { normalizeCompanyName } from "./lib/enrich/clay-tools.mjs";
 import {
-  clayCompanyInputs, clayPersonInputs, companyKey, currentJob, headOfficeOf, linkedinKey, linkedinUrlOf, nameKey, personCompanyInputs, personCompanyRowKey,
-  personPlaceOf, personSourceObject,
+  asksCurrentJob, clayCompanyInputs, clayPersonInputs, companyKey, companyNameWords, currentJob, headOfficeOf, isCurrentJob, linkedinKey, linkedinUrlOf,
+  MATCH_MISSES, MATCH_TIERS, matchedJobAt, nameKey, officePlaceOf, personCompanyInputs, personCompanyRowKey, personPlaceOf, personSourceObject,
 } from "./lib/clay/map.mjs";
 import { CLAY_FOUND_BY, CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
-import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue } from "./lib/clay/runs.mjs";
+import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue, REWEIGHED_OUTCOMES } from "./lib/clay/runs.mjs";
 import {
   atCompaniesRunFilters, cancelClayRun, CLAY_SIZE_MAX, clayPlan, clayRunsFor, heldDomains, heldPeople, heldPeopleAt, startClayPull,
 } from "./lib/clay/start.mjs";
@@ -885,7 +896,7 @@ async function partB() {
     check("the variants a test sets (all name): every company has its person, under its own name", named.data.length === 11 && named.data.every((p, i) => job(p).company === demoCompanyName(domains[i])));
     state.atVariants = ["past_job"];
     const past = await ask(queryOf());
-    check("... past_job (never in Clay's answer to is_current = true; for the current-job check to come): the job has an end month",
+    check("... past_job (never in Clay's answer to is_current = true; for the current-job check, P7c): the job has an end month",
       past.data.length === 11 && past.data.every((p) => job(p).end_date === "2024-06" && !("is_current" in job(p))));
     state.atVariants = DEMO_AT_VARIANTS;
     // Clay's 1,000 inline identifiers: run 2's longest query (30,000), 500 companies, held addresses up to the rest.
@@ -1934,6 +1945,117 @@ function partQ() {
       nameKey("Avery  ABBOTT", "madeup-fac.cltest.example") === "avery abbott|madeup-fac.cltest.example" && nameKey("", "x") === null && nameKey("A", null) === null &&
       linkedinUrlOf("linkedin.example/in/x") === "https://www.linkedin.example/in/x");
 
+  section("Q6b. Run 2: a person matched back to the company asked about (matchedJobAt: the domain, the registrable domain, then the name, as Clay sends it; a current job only), and the People row's overrides (D13)");
+  // A batch of four made-up companies; the last two have the same name once normalized ("Inc." is the one suffix cut).
+  const q6Batch = [
+    { row_id: 501, domain: "cltest-q6b-a.example", name: "Alpha Facilities LLC" },
+    { row_id: 502, domain: "cltest-q6b-b.example", name: "Bravo Cleaning" },
+    { row_id: 503, domain: "cltest-q6b-c.example", name: "Charlie Services" },
+    { row_id: 504, domain: "cltest-q6b-d.example", name: "Charlie Services Inc." },
+  ];
+  // A job as Clay's schema allows it (company_domain and is_current), and one as the pilot probe saw Clay send every
+  // job (neither: the company's name, title, where, a start month and an empty end date).
+  const q6Job = (over = {}) => ({ company: "Unlisted Employer", title: "Facilities Manager", location: "Springfield, Illinois", start_date: "2020-01", end_date: null, is_current: true, ...over });
+  const clayJob = (company, over = {}) => ({ company, title: "Facilities Manager", location: "Springfield, Illinois", start_date: "2021-03", end_date: "", ...over });
+  const asked = { askedCurrent: true };
+  const q6At = (jobs, opts = asked) => matchedJobAt({ ...person, matched_experiences: jobs }, q6Batch, opts);
+  const placed = (m, rowId, tier) => m.target?.row_id === rowId && m.tier === tier && m.why === null;
+  const byDomain = q6At([q6Job({ company: "Bravo Cleaning Ltd", company_domain: "cltest-q6b-b.example" })]);
+  check("the domain tier, kept for a domain Clay sends: a current job at a batch domain (its name aside); a domain as Clay may write it (scheme, www., upper case) is the same domain",
+    placed(byDomain, 502, "domain") && same(byDomain.job, { company: "Bravo Cleaning Ltd", title: "Facilities Manager", location: "Springfield, Illinois", domain: "cltest-q6b-b.example" }) &&
+      byDomain.jobDomain === "cltest-q6b-b.example" && placed(q6At([q6Job({ company: "Someone", company_domain: "HTTPS://www.CLTEST-Q6B-B.example/about" })]), 502, "domain"),
+    JSON.stringify(byDomain));
+  const sub = q6At([q6Job({ company: "Alpha", company_domain: "us.cltest-q6b-a.example" })]);
+  check("the registrable tier: a job at us.<domain> is at <domain> (tldts); P#1's job takes the batch company's domain, jobDomain keeps Clay's",
+    placed(sub, 501, "registrable") && sub.job.domain === "cltest-q6b-a.example" && sub.jobDomain === "us.cltest-q6b-a.example", JSON.stringify(sub));
+  const byName = q6At([clayJob("ALPHA FACILITIES")]);
+  const suffixed = q6At([clayJob("Alpha Facilities, L.L.C.")]);
+  const clayOwn = q6At([q6Job({ company: "Alpha Facilities", company_domain: "alphafacilities-clay.example" })]);
+  check("the name tier, the one Clay's real answer allows (no company_domain, no is_current): Clay's normalize-company-name and the words, any case; also for a job at Clay's own domain for the company",
+    placed(byName, 501, "name") && byName.job.company === "ALPHA FACILITIES" && byName.job.domain === "cltest-q6b-a.example" && byName.jobDomain === null &&
+      placed(suffixed, 501, "name") && placed(clayOwn, 501, "name") && companyNameWords("Alpha Facilities LLC") === "alpha facilities" &&
+      companyNameWords("ALPHA FACILITIES") === "alpha facilities" && companyNameWords("Alpha Facilities, L.L.C.") === "alpha facilities" &&
+      companyNameWords("") === "" && companyNameWords(null) === "",
+    JSON.stringify({ byName, suffixed, clayOwn }));
+  check("... Clay's quirks kept: one suffix cut, so \"Delta Co, LLC\" (\"delta co\") is not \"Delta Co\" (\"delta\"), and nothing found by name there",
+    companyNameWords("Delta Co, LLC") === "delta co" && companyNameWords("Delta Co") === "delta" && normalizeCompanyName("Delta Co, LLC").normalized_name === "Delta Co" &&
+      matchedJobAt({ matched_experiences: [clayJob("Delta Co, LLC")] }, [{ row_id: 7, domain: "cltest-q6b-delta.example", name: "Delta Co" }], asked).why === "none");
+  const noCo = q6At([q6Job({ company: "", company_domain: "cltest-q6b-b.example" })]);
+  check("... a job with no company name: P#1 takes the batch company's name", placed(noCo, 502, "domain") && noCo.job.company === "Bravo Cleaning", JSON.stringify(noCo.job));
+  const tie = q6At([clayJob("Charlie Services")]);
+  check("a tie refused: two batch companies with the same name (\"Charlie Services\" and \"Charlie Services Inc.\") place nobody",
+    tie.target === null && tie.why === "tie" && tie.job === null && tie.tier === null && companyNameWords("Charlie Services Inc.") === companyNameWords("Charlie Services"),
+    JSON.stringify(tie));
+  const twoJobs = q6At([q6Job({ company_domain: "cltest-q6b-a.example" }), q6Job({ company_domain: "cltest-q6b-b.example" })]);
+  const twoNames = q6At([clayJob("Alpha Facilities"), clayJob("Bravo Cleaning")]);
+  const domainFirst = q6At([q6Job({ company: "Alpha Facilities", company_domain: "cltest-q6b-c.example" })]);
+  check("... two current jobs at two batch companies: a tie, by domain or by name; a tier that places the person wins over the looser ones (a job at c's domain named like a's is c's)",
+    twoJobs.why === "tie" && twoNames.why === "tie" && placed(domainFirst, 503, "domain"), JSON.stringify({ twoJobs, twoNames, domainFirst }));
+  const noMatch = q6At([q6Job({ company: "Side Job Co", company_domain: "side-job.cltest-other.example" })]);
+  check("no match: a job at none of the batch's domains whose name matches no batch company; none for no job, an empty batch or no record",
+    noMatch.target === null && noMatch.why === "none" && q6At([]).why === "none" && matchedJobAt(person, [], asked).why === "none" && matchedJobAt(null, q6Batch, asked).why === "none" &&
+      q6At([clayJob("Bravo Cleaning Services")]).why === "none",
+    JSON.stringify(noMatch));
+  // The current job (the check's issue 5, then the probe: Clay sends no is_current, the T3 query asks for it).
+  check("a job Clay doesn't mark current, with no end date: current when the query asked for the current job (as every run-2 query does), not otherwise",
+    placed(q6At([clayJob("Bravo Cleaning")]), 502, "name") && q6At([clayJob("Bravo Cleaning")], {}).why === "past_job" &&
+      q6At([clayJob("Bravo Cleaning", { end_date: null })], { askedCurrent: false }).why === "past_job" && placed(q6At([q6Job({ company_domain: "cltest-q6b-b.example" })], {}), 502, "domain") &&
+      isCurrentJob({ end_date: "" }, asked) && isCurrentJob({}, asked) && !isCurrentJob({}) && !isCurrentJob({ end_date: null }, { askedCurrent: false }));
+  const pastOnly = q6At([q6Job({ company: "Bravo Cleaning", company_domain: "cltest-q6b-b.example", is_current: false, end_date: "2022-05" }),
+    q6Job({ company: "Side Job Co", company_domain: "side-job.cltest-other.example" })]);
+  check("a past job at a batch company is not a match: the current job is elsewhere, so nobody is placed, past_job",
+    pastOnly.target === null && pastOnly.why === "past_job", JSON.stringify(pastOnly));
+  check("... never a job marked not current (end date or not), nor one with an end date (Clay's shape, or even marked current), whatever the query asked",
+    q6At([q6Job({ company_domain: "cltest-q6b-b.example", is_current: false, end_date: null })]).why === "past_job" &&
+      q6At([clayJob("Bravo Cleaning", { end_date: "2024-06" })]).why === "past_job" &&
+      q6At([q6Job({ company_domain: "cltest-q6b-b.example", is_current: true, end_date: "2023-01" })]).why === "past_job" &&
+      q6At([q6Job({ company_domain: "cltest-q6b-b.example", is_current: "false", end_date: null })]).why === "past_job" &&
+      !isCurrentJob({ is_current: true, end_date: "2020-01" }, asked) && !isCurrentJob({ is_current: false }, asked) && isCurrentJob({ is_current: true }) &&
+      !isCurrentJob(null, asked) && !isCurrentJob("x", asked));
+  const curAndPast = q6At([q6Job({ company_domain: "cltest-q6b-a.example", is_current: false, end_date: "2019-01" }), clayJob("Bravo Cleaning")]);
+  check("... a current job at one batch company and a past one at another: the current one, no tie", placed(curAndPast, 502, "name"), JSON.stringify(curAndPast));
+  check("... a batch row with no domain, or given twice, is left out (one company, no tie with itself)",
+    placed(matchedJobAt({ matched_experiences: [q6Job({ company_domain: "cltest-q6b-b.example" })] }, [...q6Batch, { row_id: 502, domain: "cltest-q6b-b.example" }, { row_id: 509, domain: "" }]), 502, "domain") &&
+      matchedJobAt({ matched_experiences: [clayJob("Nodomain Co")] }, [{ row_id: 9, domain: null, name: "Nodomain Co" }], asked).why === "none" &&
+      same(MATCH_TIERS, ["domain", "registrable", "name"]) && same(MATCH_MISSES, ["past_job", "tie", "none"]));
+  check("asksCurrentJob: a run-2 query (T3) asks for the current job in the job's block; a query with no is_current = true does not",
+    fiveAt.queries.length > 0 && fiveAt.queries.every((x) => asksCurrentJob(x.text) && asksCurrentJob(x.base)) &&
+      !asksCurrentJob('select from people\nwhere experiences.any(\n    company.domain in ("a.example")\n  )\nlimit 1 by clay_company_id') &&
+      !asksCurrentJob("is_current = false") && !asksCurrentJob(null) && !asksCurrentJob(undefined));
+
+  // The People row of a person placed at a company by name, as Clay sends them, who lives in Chicago, outside the
+  // client's city.
+  const chicago = { ...person, location: { name: "Chicago, Illinois, United States", city: "Chicago", state_or_province: "Illinois" },
+    matched_experiences: [clayJob("Alpha Facilities", { title: "Office Manager" })] };
+  const cm = matchedJobAt(chicago, q6Batch, asked);
+  const officeCell = { inside: true, hq: true, office: { street: null, city: "Springfield", state: "IL", state_name: "Illinois", country: "US", country_name: "United States", postal_code: null }, why: "made up", offices_inside: 1 };
+  const atPlace = officePlaceOf(officeCell);
+  check("the written place: the office cell's city and its state's name (the code when the name is missing); none when the cell doesn't say inside",
+    same(atPlace, { city: "Springfield", state: "Illinois" }) && same(officePlaceOf(JSON.stringify(officeCell)), atPlace) &&
+      same(officePlaceOf({ inside: true, office: { city: "Springfield", state: "IL" } }), { city: "Springfield", state: "IL" }) &&
+      officePlaceOf({ ...officeCell, inside: false }) === null && officePlaceOf({ inside: true, office: null }) === null && officePlaceOf(null) === null &&
+      officePlaceOf("not json") === null && officePlaceOf({ inside: true, office: { city: "", state: "" } }) === null && officePlaceOf({ inside: "true", office: officeCell.office }) === null);
+  const atIn = clayPersonInputs(chicago, {
+    runId: pRunId, clientTag: "CLTEST_QP", track: "facility_office", rank: 0, source: CLAY_LABELS.peopleAtCompanies, job: cm.job, written: atPlace,
+    website: `https://${cm.target?.domain}`,
+  });
+  const atSo = atIn.find_people_from_linkedin_company_url;
+  check("run 2's People row: the written place is the office (Springfield), the person's own place stays in person_* (Chicago), the website is the asked company's",
+    placed(cm, 501, "name") && atIn.written_city === "Springfield" && atIn.written_state === "Illinois" && atIn.person_city === "Chicago" && atIn.person_state === "Illinois" &&
+      atIn.person_country === "United States" && atIn.company_website === "https://cltest-q6b-a.example" && atIn.source === CLAY_LABELS.peopleAtCompanies,
+    JSON.stringify(atIn));
+  check("... P#1's place stays the person's own; its job is the matched one at the asked company (title, Clay's name for it, the company's domain)",
+    atSo.location_name === "Chicago, Illinois, United States" && atSo.latest_experience_title === "Office Manager" && atSo.latest_experience_company === "Alpha Facilities" &&
+      atSo.domain === "cltest-q6b-a.example" && atSo.url === person.linkedin_url && Object.keys(atIn).every((k) => PEOPLE_INPUT_KEYS.includes(k)), JSON.stringify(atSo));
+  check("... the office's place left out (null): the person's own place written, as run 1's",
+    clayPersonInputs(chicago, { runId: pRunId, clientTag: "CLTEST_QP", job: cm.job, written: null, website: "https://cltest-q6b-a.example" }).written_city === "Chicago");
+  check("... with no overrides, the People row is run 1's as before (P#1 from the current job, the person's own place written)",
+    same(clayPersonInputs(person, { runId: pRunId, clientTag: "CLTEST_QP", track: "facility_office", rank: 0 }), pin) &&
+      same(personSourceObject(person, { job: undefined }), so) && personSourceObject(person, { job: null }).latest_experience_title === "");
+  check("the run-2 label starts with the people label: isClaySource holds, isLinkedinSource does not (an AI Ark pull never clears a Clay row's judgement)",
+    CLAY_LABELS.peopleAtCompanies === "Find People from LinkedIn (Clay): at its companies" && CLAY_LABELS.peopleAtCompanies.startsWith(CLAY_LABELS.people) &&
+      isClaySource(CLAY_LABELS.peopleAtCompanies) && !isLinkedinSource(CLAY_LABELS.peopleAtCompanies) && same(REWEIGHED_OUTCOMES, ["over_room", "other_company", "skipped"]));
+
   section("Q7. The People template on a Clay row: the pull's keywords, the domain for the database check, the spend gate");
   const pcol = (k) => PEOPLE_COLUMNS.find((c) => c.key === k);
   check("rule_match passes clay_run, so the Clay pull's excluded keywords are checked on the person's company", pcol("rule_match")?.inputs?.clay_run === "{{clay_run}}");
@@ -2400,7 +2522,8 @@ async function partE() {
 // them only (put back at the end). People records are made up (linkedin.example
 // addresses, .cltest.example domains).
 
-const P_TAGS = [`${CL}PE1`, `${CL}PE2`, `${CL}PE3`];
+// PE4: part P7c's run-2 pages.
+const P_TAGS = [`${CL}PE1`, `${CL}PE2`, `${CL}PE3`, `${CL}PE4`];
 eMade.tags.push(...P_TAGS);
 const ALL_TAGS = () => [...Object.values(E_TAGS), ...P_TAGS];
 
@@ -2459,7 +2582,7 @@ async function pRow(tableId, rowKey, cells, { status = "done" } = {}) {
 const pRaw = async (rowId) => Object.fromEntries((await all(`SELECT column_key, value FROM enrich_cells WHERE row_id = $1`, [rowId])).map((c) => [c.column_key, c.value]));
 
 async function partP() {
-  const [T1, T2, T3] = P_TAGS;
+  const [T1, T2, T3, T4] = P_TAGS;
   for (const t of P_TAGS) await pClient(t);
   await eSwitches({ tags: ALL_TAGS(), extra: { page_size: 25 } });
 
@@ -2725,6 +2848,8 @@ async function partP() {
     resetClientChecks();
   }
 
+  await partP7c(T4);
+
   section("P8. The routes for people: the panel's plan by role, a Start, the poll");
   const { T, route, call } = loader();
   const setup = await route("clay/search/setup");
@@ -2754,6 +2879,192 @@ async function partP() {
   await cancelClayRun(pool, { id: st.body.run.id });
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
   T.role = null;
+}
+
+/**
+ * P7c: run 2's pages through the engine, for a made-up people client (`tag`). Until a run-2 pull can be started
+ * (a later step of the build), one is made from a people pull: its queries made run 2's for a batch of the client's own
+ * company rows (atCompaniesQueries, the first role) and its filters run 2's (atCompaniesRunFilters). Each row's office
+ * cell is the company pipeline's own answer (client_office). Pages are scripted, then the stand-in answers run 2 itself
+ * in Clay's real shape (no company_domain, no is_current).
+ */
+async function partP7c(tag) {
+  section("P7c. Run 2's pages: each person matched back to a company asked about and written under it (its office the written place), other_company counted and not written");
+  const S = settingsFrom(await all(`SELECT key, value FROM enrich_settings`));
+  const plan = await inTx(pool, (c) => clayPlan(c, { tag, kind: "people", settings: S }));
+  const tg = await one(`SELECT countries, include_locations FROM client_targeting WHERE client_tag = $1`, [tag]);
+  const parts = atCompaniesParts(plan.plan, tg, (await geoFor(pool)).geo, S, { tag, effective: plan.effective });
+  /** A people pull of the client's (its tables and deliveries made), its queries and filters then made run 2's for `rows`. */
+  const atPull = async (rows, made = null) => {
+    const run = made ?? (await pStart(tag, { size: 40 })).run;
+    const q = atCompaniesQueries({ parts, role: parts.roles[0].role, rows });
+    const filters = atCompaniesRunFilters({ effective: plan.effective, plan: plan.plan, parts, version: plan.version, recheckDays: 90, queries: q.queries });
+    await pool.query(`UPDATE clay_runs SET queries = $2, filters = $3 WHERE id = $1`,
+      [run.id, JSON.stringify(q.queries.map((x) => ({ ...x, search_id: null }))), JSON.stringify(filters)]);
+    return eRun(run.id);
+  };
+  const first = (await pStart(tag, { size: 40 })).run;
+  const coTable = first.companies_table_id;
+  const officeIn = (city) => ({ street: "1 Made-up Street", city, state: "Illinois", country: "United States", postal_code: "", hq: true });
+  /** A company row of the client's, as the company pipeline leaves it (done), with its office cell as client_office answers it. */
+  const target = async (key, name, city = "Springfield") => {
+    const domain = `cltest-r2${key}.example`;
+    const offices = JSON.stringify([officeIn(city)]);
+    const office = await COMPANY_ACTIONS.client_office.run({ inputs: { offices }, table: { client_tag: tag }, row: null, db: pool });
+    const id = await pRow(coTable, `cltest-r2:${key}`, { company: name, domain, website: `https://${domain}`, offices, client_tag: tag, office: office.value });
+    return { row_id: id, domain, name, inside: office.value?.inside === true };
+  };
+  const tA = await target("a", "Rtwo Alpha Facilities LLC");
+  const tB = await target("b", "Rtwo Bravo Cleaning");
+  const tC = await target("c", "Rtwo Charlie Services Inc.");
+  const tD = await target("d", "Rtwo Delta Facilities");
+  const tE = await target("e", "Rtwo Echo Group");
+  const tF = await target("f", "Rtwo Foxtrot", "Peoria"); // its office outside the client's area (Springfield only)
+  const tG = await target("g", "Rtwo Golf Partners");
+  const tH = await target("h", "Rtwo Golf Partners LLC"); // the same name as G once normalized
+  const batch = [tA, tB, tC, tD, tE, tF, tG, tH];
+  const run = await atPull(batch.map((t) => ({ row_id: t.row_id, domain: t.domain })), first);
+  check("the pull made run 2's: one query of the first role asking about the 8 rows by domain in the job's block, beside is_current = true (T3), its filters phase at_companies; the offices as client_office answers them",
+    run.filters.phase === "at_companies" && run.queries.length === 1 && same(run.queries[0].rows, batch.map((t) => t.row_id)) &&
+      run.queries[0].text.includes(`experiences.any(\n    is_current = true\n    and company.domain in ("${tA.domain}", `) && asksCurrentJob(run.queries[0].text) &&
+      batch.every((t) => t.inside === (t !== tF)),
+    JSON.stringify({ phase: run.filters.phase, n: run.queries.length, inside: batch.map((t) => t.inside), text: run.queries[0]?.text.slice(0, 300) }));
+
+  // Clay's schema allows company_domain and is_current on a matched job (fakePerson's), but the probe saw neither on
+  // any person: clayShape is a job as Clay really sends it.
+  const clayShape = (company, over = {}) => ({ company, title: "Facilities Manager", location: "Springfield, Illinois", start_date: "2021-03", end_date: "", ...over });
+  const job = (company, domain, over = {}) => ({ company, title: "Facilities Manager", location: "Springfield, Illinois", start_date: "2020-01", end_date: null, company_domain: domain, is_current: true, ...over });
+  const g = scriptedRig({
+    pages: [[
+      fakePerson(901, { company: "Rtwo Alpha", domain: tA.domain }), // the domain tier: under A
+      fakePerson(902, { company: "Rtwo Alpha", domain: tA.domain }), // ... a second at A: past the room (one a company)
+      fakePerson(903, { company: "Rtwo Bravo", domain: `us.${tB.domain}` }), // the registrable tier: under B
+      fakePerson(904, { matched_experiences: [clayShape("RTWO CHARLIE SERVICES")], location: { name: "Chicago, Illinois, United States", city: "Chicago", state_or_province: "Illinois" } }), // Clay's shape, by name: C
+      fakePerson(905, { company: "Rtwo Side Job", domain: "side-r2.cltest-other.example" }), // at none of them: other_company (none)
+      fakePerson(906, { matched_experiences: [job("Rtwo Delta", tD.domain, { start_date: "2015-01", end_date: "2019-06", is_current: false }), job("Rtwo Elsewhere", "elsewhere-r2.cltest-other.example")] }), // a job they left at D: past_job
+      fakePerson(907, { company: "Rtwo Echo", domain: tE.domain, location: { name: "Toronto, Ontario, Canada", city: "Toronto", state_or_province: "Ontario" } }), // under E, living abroad
+      fakePerson(908, { company: "Rtwo Foxtrot", domain: tF.domain, location: { name: "Decatur, Illinois, United States", city: "Decatur", state_or_province: "Illinois" } }), // F's office outside
+      fakePerson(909, { matched_experiences: [clayShape("Rtwo Golf Partners")] }), // G and H by name: a tie, other_company
+      fakePerson(911, { matched_experiences: [clayShape("Rtwo Delta Facilities, LLC")] }), // Clay's shape: D by name (one suffix cut); no is_current, current as the query asked
+      fakePerson(912, { matched_experiences: [clayShape("Rtwo Echo Group", { end_date: "2024-06" })] }), // an end month: a job they left at E, past_job
+    ]],
+  });
+  await eSlice(run.id, g.clientFor);
+  const r2 = await eRun(run.id);
+  check("one page: 11 read, 6 written, 1 past the room (one a company), 4 skipped as other_company (two past jobs, a tie, none); the tiers counted; no company row built; the pull done",
+    r2.status === "done" && r2.fetched === 11 && r2.written === 6 && r2.over_room === 1 && r2.skipped === 4 && r2.seen_before === 0 && r2.already_held === 0 &&
+      r2.progress.skipped_why?.other_company === 4 && r2.progress.skipped_why?.no_company === 0 && Number(r2.progress.companies_made ?? 0) === 0 &&
+      same(r2.progress.matched, { domain: 4, registrable: 1, name: 2, past_job: 2, tie: 1, none: 1 }),
+    JSON.stringify({ st: r2.status, f: r2.fetched, w: r2.written, o: r2.over_room, s: r2.skipped, p: r2.progress }));
+  const rowOf = async (i) => one(`SELECT id, run_status, source_id FROM enrich_rows WHERE table_id = $1 AND row_key = $2`, [run.table_id, `clay:${770_000_000 + i}`]);
+  /** @type {Record<number, any>} */
+  const w = {};
+  for (const i of [901, 903, 904, 907, 908, 911]) {
+    const r = await rowOf(i);
+    w[i] = r ? { ...r, c: await pRaw(r.id) } : null;
+  }
+  check("run-2 people land under the row asked about (company_row), held, in the pull's delivery, with the run-2 label and the pull",
+    w[901]?.c.company_row === String(tA.row_id) && w[903]?.c.company_row === String(tB.row_id) && w[904]?.c.company_row === String(tC.row_id) &&
+      w[907]?.c.company_row === String(tE.row_id) && w[908]?.c.company_row === String(tF.row_id) && w[911]?.c.company_row === String(tD.row_id) &&
+      Object.values(w).every((x) => x?.run_status === "held" && x.source_id === run.source_id && x.c.source === CLAY_LABELS.peopleAtCompanies && x.c.found_by === "clay" &&
+        x.c.clay_run === run.id),
+    JSON.stringify(Object.fromEntries(Object.entries(w).map(([k, x]) => [k, x && { row: x.c.company_row, st: x.run_status, src: x.c.source }]))));
+  check("... written at the office (Springfield, Illinois), their own place kept in person_* (Chicago; Toronto, Canada) and in P#1",
+    w[901]?.c.written_city === "Springfield" && w[901]?.c.written_state === "Illinois" && w[904]?.c.written_city === "Springfield" && w[904]?.c.written_state === "Illinois" &&
+      w[904]?.c.person_city === "Chicago" && w[904]?.c.find_people_from_linkedin_company_url.location_name === "Chicago, Illinois, United States" &&
+      w[907]?.c.written_city === "Springfield" && w[907]?.c.written_state === "Illinois" && w[907]?.c.person_country === "Canada" && w[907]?.c.person_state === "Ontario" &&
+      w[911]?.c.written_city === "Springfield" && w[911]?.c.written_state === "Illinois",
+    JSON.stringify({ 904: w[904]?.c, 907: { wc: w[907]?.c.written_city, pc: w[907]?.c.person_country } }));
+  const so = (i) => w[i]?.c.find_people_from_linkedin_company_url ?? {};
+  check("... P#1's job and the website are the asked company's (B's domain, not Clay's us. one; by name, Clay's name for the job with the row's domain)",
+    so(903).domain === tB.domain && w[903]?.c.company_website === `https://${tB.domain}` && so(903).latest_experience_company === "Rtwo Bravo" &&
+      so(904).domain === tC.domain && so(904).latest_experience_company === "RTWO CHARLIE SERVICES" && w[904]?.c.company_website === `https://${tC.domain}` &&
+      so(911).domain === tD.domain && so(911).latest_experience_company === "Rtwo Delta Facilities, LLC" && so(911).latest_experience_title === "Facilities Manager" &&
+      w[911]?.c.company_website === `https://${tD.domain}`,
+    JSON.stringify({ 903: so(903), 904: so(904), 911: so(911) }));
+  check("... a row whose office is no longer inside (F, in Peoria): the person's own place written, so in_area judges where they live",
+    w[908]?.c.written_city === "Decatur" && w[908]?.c.written_state === "Illinois" && w[908]?.c.company_row === String(tF.row_id), JSON.stringify(w[908]?.c));
+  const notWritten = await all(`SELECT row_key FROM enrich_rows WHERE table_id = $1 AND row_key = ANY($2::text[])`, [run.table_id, [902, 905, 906, 909, 912].map((i) => `clay:${770_000_000 + i}`)]);
+  const builtRows = (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE table_id = $1 AND (source_id = $2 OR starts_with(row_key, 'clay-co:'))`, [coTable, run.company_source_id])).n;
+  check("other_company and past the room are not written; no clay-co company row is built", notWritten.length === 0 && builtRows === 0, JSON.stringify({ notWritten, builtRows }));
+  const recs = await all(`SELECT clay_id, outcome, row_id, domain, company_key, name_key FROM clay_client_records WHERE client_tag = $1 AND kind = 'people' ORDER BY clay_id`, [tag]);
+  const rec = (i) => recs.find((x) => x.clay_id === String(770_000_000 + i));
+  check("which client got which person: the asked company's domain and company key on a run-2 record (B's, not Clay's us. one; D's by name); other_company with the person's own job's",
+    rec(901)?.outcome === "written" && rec(901).domain === tA.domain && rec(901).row_id === String(w[901]?.id) && rec(902)?.outcome === "over_room" && rec(902).domain === tA.domain &&
+      rec(903)?.outcome === "written" && rec(903).domain === tB.domain && rec(903).company_key === tB.domain && rec(903).name_key === `person903 cltest|${tB.domain}` &&
+      rec(904)?.domain === tC.domain && rec(911)?.domain === tD.domain && rec(911).company_key === tD.domain &&
+      rec(905)?.outcome === "other_company" && rec(905).domain === "side-r2.cltest-other.example" && rec(905).row_id === null &&
+      rec(906)?.outcome === "other_company" && rec(906).domain === "elsewhere-r2.cltest-other.example" && rec(909)?.outcome === "other_company" &&
+      rec(909).domain === null && rec(909).company_key === "name:rtwo golf partners" && rec(912)?.outcome === "other_company" && rec(912).company_key === "name:rtwo echo group" &&
+      recs.length === 11,
+    JSON.stringify(recs));
+  const atB = await heldPeopleAt(pool, { tag, peopleTableId: run.table_id, domains: [tB.domain], limit: 3 });
+  const atD = await heldPeopleAt(pool, { tag, peopleTableId: run.table_id, rowIds: [tD.row_id], limit: 1 });
+  check("... so heldPeopleAt finds a run-2 person by the asked company's domain, and under its row (the next query of B or D leaves them out first)",
+    atB[0] === "https://www.linkedin.example/in/cltest-person-903" && same(atD, ["https://www.linkedin.example/in/cltest-person-911"]), JSON.stringify({ atB, atD }));
+  check("the engine's log names the run-2 label", eLogs.some((l) => l.startsWith(`${CLAY_LABELS.peopleAtCompanies} pull ${run.id.slice(0, 8)} (${tag}): done`)),
+    JSON.stringify(eLogs.slice(-3)));
+
+  section("P7c (2). Weighed again (fix 6): a later run 1 writes a person first seen as other_company, past the room or with no company; the record takes the written row's keys");
+  const r1 = (await pStart(tag, { size: 40 })).run;
+  const g1 = scriptedRig({
+    pages: [
+      [
+        fakePerson(905, { company: "Rtwo Side Job", domain: "side-r2.cltest-other.example" }), // other_company in run 2: written now, at their own company
+        fakePerson(902, { company: "Rtwo Newjob", domain: "newjob-r2.cltest-other.example" }), // past the room in run 2, at a new job now: written there
+        fakePerson(910, { matched_experiences: [] }), // no company: skipped
+        fakePerson(901, { company: "Rtwo Alpha", domain: tA.domain }), // written by run 2: seen before
+      ],
+      [fakePerson(910, { company: "Rtwo Late Co", domain: "late-r2.cltest-other.example" })], // the same person, with a company now: written
+    ],
+  });
+  const d1 = await eDrive(r1.id, g1.clientFor);
+  check("run 1: the other_company person, the one past the room and the one with no company before are written; the run-2 person seen before",
+    d1.status === "done" && !d1.filters.phase && d1.written === 3 && d1.seen_before === 1 && d1.skipped === 1 && d1.over_room === 0 && d1.already_held === 0 &&
+      d1.progress.skipped_why?.no_company === 1 && !("other_company" in (d1.progress.skipped_why ?? {})) && !d1.progress.matched && d1.progress.companies_made === 3,
+    JSON.stringify({ st: d1.status, w: d1.written, sb: d1.seen_before, s: d1.skipped, o: d1.over_room, h: d1.already_held, p: d1.progress }));
+  const recs1 = await all(`SELECT clay_id, outcome, row_id, domain, company_key, name_key FROM clay_client_records WHERE client_tag = $1 AND kind = 'people' ORDER BY clay_id`, [tag]);
+  const rec1 = (i) => recs1.find((x) => x.clay_id === String(770_000_000 + i));
+  const p905 = await rowOf(905);
+  check("... their records now say written, with the row; one written now takes the keys of the row it was written as (902: its new job, not A's)",
+    rec1(905)?.outcome === "written" && rec1(905).row_id === String(p905?.id) && rec1(905).domain === "side-r2.cltest-other.example" &&
+      rec1(902)?.outcome === "written" && rec1(902).domain === "newjob-r2.cltest-other.example" && rec1(902).company_key === "newjob-r2.cltest-other.example" &&
+      rec1(902).name_key === "person902 cltest|newjob-r2.cltest-other.example" && rec1(910)?.outcome === "written" && rec1(910).domain === "late-r2.cltest-other.example" &&
+      rec1(901)?.outcome === "written" && rec1(901).domain === tA.domain && rec1(901).row_id === String(w[901]?.id) && rec1(912)?.outcome === "other_company",
+    JSON.stringify(recs1.filter((x) => ["770000901", "770000902", "770000905", "770000910", "770000912"].includes(x.clay_id))));
+  const p905c = p905 ? await pRaw(p905.id) : {};
+  check("... the run-1 way: under a company row built from their job, their own place written, the people label",
+    p905c.source === CLAY_LABELS.people && p905c.written_city === "Springfield" &&
+      (await one(`SELECT row_key FROM enrich_rows WHERE id = $1`, [Number(p905c.company_row)]))?.row_key === "clay-co:side-r2.cltest-other.example",
+    JSON.stringify(p905c));
+
+  section("P7c (3). The stand-in's own run 2 through the engine, in Clay's real shape (no company_domain, no is_current): each variant matched back by name, or not");
+  /** @type {Array<{ row_id: number, domain: string, name: string, inside: boolean }>} */
+  const sv = [];
+  for (const k of ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"]) sv.push(await target(k, demoCompanyName(`cltest-r2${k}.example`)));
+  const run3 = await atPull(sv.map((t) => ({ row_id: t.row_id, domain: t.domain })));
+  const clk = clock();
+  const tx = createClayDemoTransport({ key: KEY, matches: 250, resetsAt: RESET });
+  tx.state.atVariants = ["name", "name_variant", "other_name", "abroad", "out_of_state", "past_job", "nobody", "name"];
+  const standIn = createClay({ key: KEY, transport: tx, rps: 5, wait: clk.wait, now: clk.now });
+  const d3 = await eDrive(run3.id, () => ({ client: standIn }));
+  const w3 = await all(`SELECT r.id, c.value #>> '{}' AS company_row FROM enrich_rows r JOIN enrich_cells c ON c.row_id = r.id AND c.column_key = 'company_row'
+                         WHERE r.table_id = $1 AND r.source_id = $2 ORDER BY r.id`, [run3.table_id, run3.source_id]);
+  check("7 people for 8 companies (one has nobody): by its name, by Clay's \", LLC\" spelling, abroad, out of state and the last written under their company; Clay's own name and a job with an end month other_company",
+    d3.status === "done" && d3.fetched === 7 && d3.written === 5 && d3.skipped === 2 && d3.progress.skipped_why?.other_company === 2 &&
+      same(d3.progress.matched, { domain: 0, registrable: 0, name: 5, past_job: 1, tie: 0, none: 1 }) &&
+      same(w3.map((x) => x.company_row), [sv[0], sv[1], sv[3], sv[4], sv[7]].map((t) => String(t.row_id))),
+    JSON.stringify({ st: d3.status, f: d3.fetched, w: d3.written, s: d3.skipped, m: d3.progress.matched, rows: w3 }));
+  const at3 = async (t) => {
+    const r = w3.find((x) => x.company_row === String(t.row_id));
+    return r ? pRaw(r.id) : {};
+  };
+  const abroad = await at3(sv[3]);
+  const away = await at3(sv[4]);
+  check("... the one abroad and the one out of state written at the office (Springfield, Illinois), their own place kept (Canada; Ohio), so in_area still reads their country",
+    abroad.written_city === "Springfield" && abroad.written_state === "Illinois" && abroad.person_country === "Canada" &&
+      away.written_city === "Springfield" && away.written_state === "Illinois" && away.person_state === "Ohio" && away.person_country === "United States",
+    JSON.stringify({ abroad, away }));
 }
 
 // ── P9. Run 2's companies (scripts/lib/clay/companies.mjs): seeded rows, no Clay ─

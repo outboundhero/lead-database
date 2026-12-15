@@ -20,7 +20,12 @@
 //      record (Current Employer never runs with it filled), the database check
 //      before any finder (the row's own domain while its company row is not
 //      worked), the finders for a new person, the spend gate (outside the area,
-//      the pull's keyword) and the company row built from the job
+//      the pull's keyword) and the company row built from the job; L2, run 2's
+//      rows ("at its companies", written as the Clay engine writes them): a
+//      person living outside the client's cities, at a company whose office is
+//      inside, is Inside by the office (D13); the database check comes before
+//      the finders, and one already a lead gets no finder call; one living in
+//      another country is Outside
 //   D. projections and listing
 //   E. the email finders and Enrichley, by their keys
 //   F. personalisation, switched off and on
@@ -36,7 +41,7 @@ import { companyInputs, SOURCE_BOUGHT } from "./lib/enrich/company-template.mjs"
 import { sourceObject } from "./lib/enrich/people-template.mjs";
 import { contactSummary } from "./lib/enrich/project-contacts.mjs";
 import { resetClientChecks } from "./lib/enrich/client-checks.mjs";
-import { requeueRowsForHeldKeys, requeueWaitingTemplateRows, resetCompanyActions } from "./lib/enrich/company-actions.mjs";
+import { COMPANY_ACTIONS, requeueRowsForHeldKeys, requeueWaitingTemplateRows, resetCompanyActions } from "./lib/enrich/company-actions.mjs";
 import { absentKeyNote, OPTIONAL_KEYS } from "./lib/enrich/pipeline-actions.mjs";
 import { linkedinLink } from "./lib/enrich/email-vendors.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
@@ -44,7 +49,8 @@ import { settingsFrom } from "./lib/enrich/settings.mjs";
 import { evaluate, makeContext } from "./lib/enrich/formula.mjs";
 import { companyOutcomeFormula, COMPANY_OUTCOMES } from "./lib/enrich/company-template-v2.mjs";
 import { jsonbSafe, jsonbText } from "./lib/enrich/jsonb.mjs";
-import { clayCompanyInputs, clayPersonInputs, personCompanyInputs, personSourceObject } from "./lib/clay/map.mjs";
+import { clayCompanyInputs, clayPersonInputs, matchedJobAt, officePlaceOf, personCompanyInputs, personSourceObject } from "./lib/clay/map.mjs";
+import { CLAY_LABELS } from "./lib/clay/labels.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -1010,6 +1016,102 @@ async function partL() {
   check("the company row built from a person's job: inside by the place Clay gave for the person (worded as Clay's, no head office claimed), the pull's keywords checked",
     office?.value?.inside === true && office.value.hq === false && /A place Clay gave for one of its people/.test(office.note ?? "") &&
       /Clay pull's 1 excluded keywords/.test(cw.cell("rule_match")?.note ?? ""), JSON.stringify({ office, rule: cw.cell("rule_match") }));
+
+  section("L2. Run 2's rows (Find People from LinkedIn (Clay): at its companies): judged by the office of the company asked about (D13); the database check before the finders");
+  // A run-2 pull (as scripts/lib/clay/runs.mjs keeps it): phase at_companies, its keywords' whole union.
+  const pull2 = randomUUID();
+  await pool.query(
+    `INSERT INTO clay_runs (id, client_tag, kind, mode, status, size_requested, table_id, companies_table_id, filters, finished_at)
+     VALUES ($1, $2, 'people', 'demo', 'done', 25, $3, $4, $5, now())`,
+    [pull2, P, tables[P].people, tables[P].companies, JSON.stringify({ phase: "at_companies", keywords: { union: ["pvclaypeopleword"] } })]
+  );
+  // The company asked about: one of the client's rows its pipeline judged inside (its office cell as client_office
+  // answers it: Springfield, the client's one city), its domain worked out. Run 2 asks only about such rows.
+  const r2Domain = dom("clayrtwo");
+  const r2Name = `Clay Rtwo Facilities ${RUN}`;
+  const r2Offices = JSON.stringify([{ ...SPRINGFIELD, hq: true }]);
+  const r2Office = await COMPANY_ACTIONS.client_office.run({ inputs: { offices: r2Offices }, table: { client_tag: P }, row: null, db: pool });
+  const { rows: [r2Row] } = await pool.query(
+    `INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) VALUES ($1, $2, '', 'done') RETURNING id`, [tables[P].companies, `pvtest-rtwo:${RUN}`]
+  );
+  const r2Cells = { company: r2Name, domain: r2Domain, website: `https://${r2Domain}`, offices: r2Offices, client_tag: P, office: r2Office.value, in_area: true, use_domain: r2Domain };
+  for (const [k, v] of Object.entries(r2Cells)) {
+    await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, $2, $3, 'done', $4::jsonb)`, [r2Row.id, k, tables[P].companies, JSON.stringify(v)]);
+  }
+  // A person Clay found there, in Clay's real shape (the pilot probe): the job's company by its name only (here with a
+  // ", LLC" Clay may add), no company_domain, no is_current.
+  const r2Person = (first, last, location) => ({
+    clay_profile_id: `pvr2${RUN}${first}`.replace(/[^A-Za-z0-9]/g, ""),
+    name: `${first} ${last}`, first_name: first, last_name: last,
+    linkedin_url: `https://linkedin.${HOST}/in/${first.toLowerCase()}-rtwo-${RUN}`,
+    location,
+    matched_experiences: [{ company: `${r2Name}, LLC`, title: "Facilities Manager", location: "Springfield, Illinois", start_date: "2021-03", end_date: "" }],
+  });
+  /** Its People row as the Clay engine writes a run-2 person (runs.mjs sortPeople: matchedJobAt, then the overrides). */
+  const addRunTwoPerson = async (rec) => {
+    const m = matchedJobAt(rec, [{ row_id: Number(r2Row.id), domain: r2Domain, name: r2Name }], { askedCurrent: true });
+    const inputs = {
+      ...clayPersonInputs(rec, {
+        runId: pull2, clientTag: P, track: "facility_office", rank: 0, source: CLAY_LABELS.peopleAtCompanies, job: m.job, written: officePlaceOf(r2Office.value),
+        website: `https://${r2Domain}`,
+      }),
+      company_row: String(m.target?.row_id ?? ""),
+    };
+    const { rows: [r] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text) VALUES ($1, $2, '') RETURNING id`, [tables[P].people, `clay:${inputs.person_clay_id}`]);
+    for (const [k, v] of Object.entries(inputs)) {
+      await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, $2, $3, 'done', $4::jsonb)`, [r.id, k, tables[P].people, JSON.stringify(v)]);
+    }
+    return { rowId: Number(r.id), m, inputs };
+  };
+  const chicago = { name: "Chicago, Illinois, United States", city: "Chicago", state_or_province: "Illinois" };
+  check("the company asked about is inside by its office (Springfield), as client_office answers it, and Clay's person is matched back to it by name",
+    r2Office.value?.inside === true && officePlaceOf(r2Office.value)?.city === "Springfield" &&
+      matchedJobAt(r2Person("Any", "One", chicago), [{ row_id: Number(r2Row.id), domain: r2Domain, name: r2Name }], { askedCurrent: true }).tier === "name",
+    JSON.stringify(r2Office.value));
+
+  // The order the People table works a row in: the database check, then safe_to_run (which reads it), then the finders
+  // (each run only when safe_to_run is true).
+  const pcols = await all(`SELECT key, position, run_if FROM enrich_columns WHERE table_id = $1`, [tables[P].people]);
+  const pc = (k) => pcols.find((c) => c.key === k);
+  const finders = ["find_work_email_findymail", "find_work_email_prospeo", "find_work_email_anymail_finder"];
+  check("the People table's order: the database check (P#4), then safe_to_run (P#5, which reads it), then each finder, only when safe_to_run is true",
+    pc("in_database")?.position < pc("safe_to_run")?.position && finders.every((k) => pc(k) && pc("safe_to_run").position < pc(k).position && String(pc(k).run_if ?? "").includes("{{safe_to_run}} === true")),
+    JSON.stringify(pcols.filter((c) => ["in_database", "safe_to_run", ...finders].includes(c.key)).map((c) => [c.key, c.position, String(c.run_if ?? "").slice(0, 160)])));
+
+  net.vendors.findymail.set("Lena Livesfar", `lena@${r2Domain}`);
+  const beforeL = finderCalls();
+  const lena = await addRunTwoPerson(r2Person("Lena", "Livesfar", chicago));
+  const l1 = await work(lena.rowId, { env, settings: SL });
+  check("a run-2 person living in Chicago (outside the client's one city), at the company asked about: written at its office, so Inside the client's area (D13)",
+    lena.inputs.written_city === "Springfield" && lena.inputs.written_state === "Illinois" && lena.inputs.person_city === "Chicago" && l1.values.in_area === true &&
+      l1.values.city === "Springfield" && l1.values.person_city === "Chicago" && lena.inputs.source === CLAY_LABELS.peopleAtCompanies && lena.inputs.company_row === String(r2Row.id),
+    JSON.stringify({ area: l1.values.in_area, cell: l1.cell("in_area"), city: l1.values.city, inputs: { ...lena.inputs, find_people_from_linkedin_company_url: undefined } }));
+  const lReq = net.requests.filter((x) => x.vendor === "findymail").at(-1);
+  check("... the database check first (it looked for their likely addresses at the asked company's domain and found nobody), then the finders: Findymail by name there, Approved email",
+    l1.cell("in_database")?.status === "empty" && /Nothing in the lead database or its copy of Email Bison matches their likely addresses/.test(l1.cell("in_database")?.note ?? "") &&
+      l1.values.safe_to_run === true && finderCalls() > beforeL && lReq?.body?.name === "Lena Livesfar" && lReq.body.domain === r2Domain &&
+      l1.values.use_work_email === `lena@${r2Domain}` && l1.values.person_outcome === "Approved email",
+    JSON.stringify({ db: l1.cell("in_database"), safe: l1.values.safe_to_run, req: lReq?.body, outcome: l1.values.person_outcome }));
+
+  // Already a lead: held under another company name, so only the likely address at the asked company's domain finds him.
+  await lead(`hal.heldlead@${r2Domain}`, { company: `Another Rtwo Name ${RUN}`, email_type: "personal", state: "IL", first_name: "Hal", last_name: "Heldlead", title: "Facilities Manager" });
+  net.vendors.findymail.set("Hal Heldlead", `hal.heldlead@${r2Domain}`);
+  const beforeH = finderCalls();
+  const hal = await addRunTwoPerson(r2Person("Hal", "Heldlead", chicago));
+  const h2 = await work(hal.rowId, { env, settings: SL });
+  check("a run-2 person already in the lead database: the database check finds their likely address at the asked company's domain; no finder call",
+    h2.values.in_database?.lead_id && h2.values.in_database?.matched_on === "likely address" && h2.values.safe_to_run === false &&
+      h2.values.person_outcome === "Already in the database" && finderCalls() === beforeH && h2.values.in_area === true,
+    JSON.stringify({ db: h2.values.in_database, safe: h2.values.safe_to_run, outcome: h2.values.person_outcome, calls: finderCalls() - beforeH }));
+
+  net.vendors.findymail.set("Tove Torontoan", `tove@${r2Domain}`);
+  const beforeT = finderCalls();
+  const tove = await addRunTwoPerson(r2Person("Tove", "Torontoan", { name: "Toronto, Ontario, Canada", city: "Toronto", state_or_province: "Ontario" }));
+  const t2 = await work(tove.rowId, { env, settings: SL });
+  check("a run-2 person living in another country (Canada), at the same company: written at its office, still Outside the client's area by their own country; no finder call",
+    tove.inputs.written_city === "Springfield" && tove.inputs.person_country === "Canada" && t2.values.in_area === false &&
+      t2.values.person_outcome === "Outside the client's area" && finderCalls() === beforeT && t2.cell("find_work_email_findymail")?.note === "Run condition not met",
+    JSON.stringify({ area: t2.values.in_area, cell: t2.cell("in_area"), outcome: t2.values.person_outcome, calls: finderCalls() - beforeT }));
 }
 
 async function partF() {

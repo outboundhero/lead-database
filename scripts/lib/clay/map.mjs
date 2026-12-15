@@ -34,7 +34,9 @@
 // matched_experiences [{company, title, location, start_date, end_date,
 // company_domain, is_current}]: only the jobs the query matched (the query asks
 // for the current one inside experiences.any(is_current = true ...)). No
-// clay_company_id, no company LinkedIn address, no email, no seniority.
+// clay_company_id, no company LinkedIn address, no email, no seniority. The
+// pilot probe of 2026-12-15 saw neither company_domain nor is_current on any
+// of its 39 people: Clay names the job's company by name only.
 //
 // Its People (pipeline) row (key clay:<clay_profile_id>, held until the people
 // release queues it), Find People from LinkedIn (Clay):
@@ -60,11 +62,38 @@
 // of them counts: no hq_only), source "Find People from LinkedIn (Clay): their
 // company", client_tag, clay_run (the pull's keywords are checked on it too).
 //
+// Run 2, "Find People from LinkedIn (Clay): at its companies" (query.mjs
+// atCompaniesQueries): a query asks about a batch of the client's own company
+// rows by their domains (T3: inside the job's block, with is_current = true),
+// and each person is matched back to one of them (matchedJobAt) before
+// anything is written: by the job's domain or its registrable domain when Clay
+// sends one, else (as the probe saw every time) by the company's name, as our
+// exact copy of Clay's normalize-company-name reads it, and only when exactly
+// one company of the batch matches. A job Clay sends with no is_current is
+// current when the query asked for the current job (the probe: Clay sends none);
+// one marked not current, or with an end date, never is. The person goes under
+// that row, with no company row built, and their People row differs from run
+// 1's in four inputs only (clayPersonInputs' overrides; D13, as AI Ark's
+// LinkedIn people runs wrote theirs: aiark/linkedin-people.mjs linkedinCells):
+//   written_city, written_state  the row's office inside the client's area (its
+//                office cell, officePlaceOf: its city and its state's name), so
+//                in_area judges the office and the lead gets its place; the
+//                person's own place when the cell no longer says the office is
+//                inside
+//   P#1's job    the matched job at that row: its title and company, and the
+//                row's domain (P#1's place stays the person's own)
+//   company_website  https://<the row's domain>
+//   source       Find People from LinkedIn (Clay): at its companies
+// person_city, person_state and person_country stay the person's own, so
+// someone living in another country is still Outside the client's area.
+//
 // Plain JavaScript: the worker and the tests share it.
 
+import { getDomain } from "tldts";
 import { clip } from "./client.mjs";
 import { isClayPersonCountry } from "./fields.mjs";
 import { CLAY_FOUND_BY, CLAY_LABELS } from "./labels.mjs";
+import { normalizeCompanyName } from "../enrich/clay-tools.mjs";
 import { bareDomain } from "../enrich/domain.mjs";
 
 /** The most characters of a company's description kept, as AI Ark's rows keep. */
@@ -236,14 +265,17 @@ export function personPlaceOf(record) {
  * The person source object (P#1's place, the find_people_from_linkedin_company_url
  * input) from a Clay person record, in the shape sourceObject()
  * (people-template.mjs) gives an AI Ark person: every field text, "" when
- * Clay has none. The title and company are the current matched job's.
+ * Clay has none. The title, company and domain are the current matched job's,
+ * or `job`'s when given (run 2: the job matched at the company asked about,
+ * with that company's domain); the place is always the person's own.
  *
  * @param {Record<string, any> | null | undefined} record
+ * @param {{ job?: { company: string, title: string, domain: string | null } | null }} [opts]
  * @returns {import("../enrich/people-template.mjs").PersonSource}
  */
-export function personSourceObject(record) {
+export function personSourceObject(record, { job: given = undefined } = {}) {
   const r = record ?? {};
-  const job = currentJob(r);
+  const job = given === undefined ? currentJob(r) : given;
   const place = personPlaceOf(r);
   return {
     name: text(r.name) || [text(r.first_name), text(r.last_name)].filter(Boolean).join(" "),
@@ -281,20 +313,31 @@ function namesOf(r) {
  * company_row (the engine adds the company row's id): the source object as a
  * JSON object, every other value text (empty ones left out).
  *
+ * Run 2 gives three overrides (D13): `job`, the job P#1 holds instead of the
+ * current matched job (matchedJobAt's, at the company asked about); `written`,
+ * the written city and state instead of the person's own (the company's office
+ * inside the client's area, officePlaceOf; null keeps the person's own);
+ * `website`, company_website instead of the job's domain. person_city,
+ * person_state, person_country and P#1's place stay the person's own.
+ *
  * @param {Record<string, any>} record
- * @param {{ runId: string, clientTag: string, track?: string | null, rank?: number | null, source?: string }} opts
+ * @param {{ runId: string, clientTag: string, track?: string | null, rank?: number | null, source?: string,
+ *           job?: { company: string, title: string, domain: string | null } | null, written?: { city: string, state: string } | null,
+ *           website?: string | null }} opts
  * @returns {Record<string, any>}
  */
-export function clayPersonInputs(record, { runId, clientTag, track = null, rank = null, source = CLAY_LABELS.people }) {
+export function clayPersonInputs(record, {
+  runId, clientTag, track = null, rank = null, source = CLAY_LABELS.people, job = undefined, written = null, website = null,
+}) {
   const r = record ?? {};
-  const so = sane(personSourceObject(r));
+  const so = sane(personSourceObject(r, { job }));
   const place = personPlaceOf(r);
   const { first, last } = namesOf(r);
   const out = {
     client_tag: text(clientTag),
-    company_website: so.domain ? `https://${so.domain}` : "",
-    written_city: place.city,
-    written_state: place.state,
+    company_website: website != null ? text(website) : so.domain ? `https://${so.domain}` : "",
+    written_city: written ? text(written.city) : place.city,
+    written_state: written ? text(written.state) : place.state,
     found_by: CLAY_FOUND_BY,
     stage: "found",
     track: text(track),
@@ -359,3 +402,169 @@ export function personCompanyInputs(record, { runId, clientTag }) {
 
 /** The key of the company row built from a person's job: clay-co: and its company key (its domain, else name:<its name>). */
 export const personCompanyRowKey = (companyKeyValue) => `clay-co:${companyKeyValue}`;
+
+// ── Run 2: a person matched back to the company asked about ─────────────────
+
+/**
+ * @typedef {{ row_id: number, domain: string, name?: string | null }} AtTarget
+ *   a company a run-2 query asked about: its Companies (pipeline) row, the domain Clay was sent, its name
+ * @typedef {{ company: string, title: string, location: string, domain: string | null }} ClayJob
+ */
+
+/** The tiers a run-2 person is matched back by, in the order tried (fix 9). */
+export const MATCH_TIERS = Object.freeze(["domain", "registrable", "name"]);
+/**
+ * Why a run-2 person matched none of the batch's companies (other_company): a job at one of them that is not current
+ * (past_job), two or more of them (tie), or none of them (none).
+ */
+export const MATCH_MISSES = Object.freeze(["past_job", "tie", "none"]);
+
+/**
+ * Does a query ask Clay for the current job (is_current = true)? Every run-2
+ * query does, inside the job's block beside its company list (T3, query.mjs
+ * atText), so a job Clay answers it with is the current one even when Clay
+ * leaves is_current out, as the probe saw it do for every person.
+ *
+ * @param {unknown} query  the query's text
+ */
+export const asksCurrentJob = (query) => typeof query === "string" && /\bis_current\s*=\s*true\b/.test(query);
+
+/**
+ * Is a matched experience a job the person has now? Never one with an end
+ * date, nor one Clay marks anything but current (is_current false); one Clay
+ * marks current is; one Clay doesn't mark (is_current missing, as the pilot
+ * probe saw on every person) is current only when the query asked for the
+ * current job (`askedCurrent`: asksCurrentJob of its text), so Clay matched it
+ * as current.
+ *
+ * @param {Record<string, any> | null | undefined} job
+ * @param {{ askedCurrent?: boolean }} [opts]
+ */
+export function isCurrentJob(job, { askedCurrent = false } = {}) {
+  if (!job || typeof job !== "object") return false;
+  if (text(job.end_date)) return false;
+  if (job.is_current === true) return true;
+  return job.is_current == null && askedCurrent === true;
+}
+
+/**
+ * A company name as the name tier compares it: Clay's normalize-company-name
+ * (clay-tools.mjs, our exact copy: one suffix cut, its quirks kept), then its
+ * words, lower case, one space apart. "" for no name.
+ *
+ * @param {unknown} name
+ */
+export function companyNameWords(name) {
+  const n = text(name);
+  return n ? nameWords(normalizeCompanyName(n).normalized_name) : "";
+}
+
+/** A bare domain's registrable domain (the public suffix list, tldts), or null. */
+const registrableOf = (domain) => (domain ? getDomain(domain) ?? null : null);
+
+/**
+ * The company a run-2 person was found at, and the job that places them there
+ * (fix 9; the check's issue 5 and the pilot probe on the current job). Clay's
+ * matched experiences are tried against the batch the query asked about, tier
+ * by tier, the first that places them wins:
+ *   domain       the job's company_domain is a batch company's domain;
+ *   registrable  its registrable domain is a batch company's (a job at
+ *                us.<domain>);
+ *   name         its company name is a batch company's, both by
+ *                companyNameWords (Clay's normalize-company-name, our exact
+ *                copy): the only tier the probe saw, as Clay sent no
+ *                company_domain for anyone.
+ * Only a current job counts (isCurrentJob: `askedCurrent` when the query asked
+ * for it, so a job Clay doesn't mark is current; never one with an end date or
+ * marked not current), and a tier places the person only when exactly one
+ * batch company matches it, over all of their current jobs: two or more is a
+ * tie, refused (a looser tier never settles it). A person no current job
+ * places is not written (other_company), why: past_job (a job at a batch
+ * company that is not current: never written at a company they left), tie, or
+ * none.
+ *
+ * The job returned is what P#1 holds: the matched job's title and company (the
+ * batch company's name when Clay gives none) and the batch company's domain;
+ * jobDomain is the job's own as Clay gave it (null when Clay sent none). A
+ * batch company with no usable domain, or a row id given twice, is left out of
+ * the batch.
+ *
+ * @param {Record<string, any> | null | undefined} record
+ * @param {AtTarget[]} batch
+ * @param {{ askedCurrent?: boolean }} [opts]  askedCurrent: the query asked for the current job (asksCurrentJob)
+ * @returns {{ target: AtTarget, job: ClayJob, tier: "domain" | "registrable" | "name", jobDomain: string | null, why: null }
+ *   | { target: null, job: null, tier: null, jobDomain: null, why: "past_job" | "tie" | "none" }}
+ */
+export function matchedJobAt(record, batch, { askedCurrent = false } = {}) {
+  /** @param {"past_job" | "tie" | "none"} why */
+  const miss = (why) => ({ target: null, job: null, tier: null, jobDomain: null, why });
+  const jobs = (Array.isArray(record?.matched_experiences) ? record.matched_experiences : []).filter((j) => j && typeof j === "object");
+  const ids = new Set();
+  /** @type {Array<{ t: AtTarget, domain: string, reg: string | null, words: string }>} */
+  const targets = [];
+  for (const t of Array.isArray(batch) ? batch : []) {
+    const id = Number(t?.row_id);
+    const domain = bareDomain(t?.domain);
+    if (!Number.isSafeInteger(id) || id <= 0 || ids.has(id) || !domain) continue;
+    ids.add(id);
+    targets.push({ t, domain, reg: registrableOf(domain), words: companyNameWords(t.name) });
+  }
+  if (!targets.length || !jobs.length) return miss("none");
+  const factsOf = (/** @type {Record<string, any>} */ j) => {
+    const domain = bareDomain(j.company_domain);
+    return { j, domain, reg: registrableOf(domain), words: companyNameWords(j.company) };
+  };
+  /** @type {Record<string, (f: ReturnType<typeof factsOf>, t: (typeof targets)[number]) => boolean>} */
+  const meets = {
+    domain: (f, t) => Boolean(f.domain) && f.domain === t.domain,
+    registrable: (f, t) => Boolean(f.reg && t.reg) && f.reg === t.reg,
+    name: (f, t) => Boolean(f.words && t.words) && f.words === t.words,
+  };
+  const now = (/** @type {Record<string, any>} */ j) => isCurrentJob(j, { askedCurrent });
+  const current = jobs.filter(now).map(factsOf);
+  for (const tier of MATCH_TIERS) {
+    /** @type {Map<number, ReturnType<typeof factsOf>>} a batch company (its index) -> the first current job there */
+    const hits = new Map();
+    for (const f of current) targets.forEach((t, i) => {
+      if (!hits.has(i) && meets[tier](f, t)) hits.set(i, f);
+    });
+    if (hits.size > 1) return miss("tie");
+    if (hits.size === 1) {
+      const [[i, f]] = [...hits];
+      const t = targets[i];
+      return {
+        target: t.t, tier: /** @type {"domain" | "registrable" | "name"} */ (tier), jobDomain: f.domain, why: null,
+        job: { company: text(f.j.company) || text(t.t.name), title: text(f.j.title), location: text(f.j.location), domain: t.domain },
+      };
+    }
+  }
+  const left = jobs.filter((j) => !now(j)).map(factsOf);
+  return miss(left.some((f) => targets.some((t) => MATCH_TIERS.some((tier) => meets[tier](f, t)))) ? "past_job" : "none");
+}
+
+/**
+ * Where a run-2 person is written (D13): the company's office inside the
+ * client's area, from its office cell (client_office, company-actions.mjs:
+ * { inside, office: { city, state, state_name, country, ... } }): its city, and
+ * its state's name as the lead database has it (a code two countries share,
+ * such as WA, is never read as the other country's), else the state code.
+ * Null when the cell does not say the office is inside: the person keeps
+ * their own place.
+ *
+ * @param {unknown} value  the office cell's value (an object, or its JSON text)
+ * @returns {{ city: string, state: string } | null}
+ */
+export function officePlaceOf(value) {
+  let v = value;
+  if (typeof v === "string") {
+    try {
+      v = JSON.parse(v);
+    } catch {
+      return null;
+    }
+  }
+  if (!v || typeof v !== "object" || v.inside !== true || !v.office || typeof v.office !== "object") return null;
+  const city = text(v.office.city);
+  const state = text(v.office.state_name) || text(v.office.state);
+  return city || state ? { city, state } : null;
+}

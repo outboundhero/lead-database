@@ -14,6 +14,10 @@ export const CLAY_LABELS = Object.freeze({
   // A Find People pull's company rows: the company each person works at, built from their job (free) when the
   // client's Companies table has no row with its domain yet. Starts with the people label, so isClaySource holds.
   peopleCompanies: "Find People from LinkedIn (Clay): their company",
+  // Run 2's People rows: people Clay found at the client's own companies that have no good lead yet, each written
+  // under the company row it was asked about (companies.mjs, query.mjs atCompaniesQueries, runs.mjs). Starts with the
+  // people label, so isClaySource holds.
+  peopleAtCompanies: "Find People from LinkedIn (Clay): at its companies",
   projection: "LinkedIn (Clay)", // enrich_companies.source of a Clay row (the Companies tab's source)
 });
 
