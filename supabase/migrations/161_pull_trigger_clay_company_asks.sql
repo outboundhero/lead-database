@@ -20,7 +20,11 @@
 --
 -- clay_company_asks: one row per company row (and demo) that run 2 ("Find
 --   People from LinkedIn (Clay): at its companies") has asked Clay about,
---   kept until a new round starts. Nothing writes it yet.
+--   kept until a new round starts. A run-2 Start writes a row for each company
+--   it asks; the worker's engine marks the roles asked in each page's
+--   statement and settles all_roles or refused there; the worker's sweep
+--   settles the rest once their people are worked (scripts/lib/clay/start.mjs,
+--   runs.mjs, asks.mjs).
 --   company_row_id    the client's Companies row (enrich_rows.id); no foreign
 --                     key, as enrich_rows.client_run_id
 --   demo              asked by a demo pull (the stand-in): never blocks a live ask

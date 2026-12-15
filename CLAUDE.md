@@ -536,24 +536,28 @@ src/app/api/targeting/places/route.ts      - GET: every client's places and term
 src/lib/targeting/places-feed.ts           - The feed: one read of client_targeting, one geo lookup for every ref_id, each client's version, terms and terms_version
 scripts/test-places-feed.mjs               - Local checks for the feed (the key, the shape, ref_id, the version, the terms, read only, the middleware)
 
-── LinkedIn pulls on Clay's search (158 and 159, 2026-12-14; see the section of that name) ──
+── LinkedIn pulls on Clay's search (158 and 159, 2026-12-14; run 2 with 161, 2026-12-15; see the section of that name) ──
 scripts/lib/clay/client.mjs                - Clay's client: the key in its header only, one call at a time, every answer sorted (429, 402, 404, 5xx)
 scripts/lib/clay/quota.mjs                 - The allowance, the 15% reserve, a 402's pause, and clay_quota
 scripts/lib/clay/fields.mjs                - Clay's own values, pinned: industries, sizes, company types, countries, seniority
-scripts/lib/clay/query.mjs                 - The queries from a client's Clay lists, places and keywords, and what gives way when one is too long
-scripts/lib/clay/start.mjs                 - startClayPull: every check, then the tables, the delivery and the queued pull (the Clay tab and lead runs)
-scripts/lib/clay/runs.mjs                  - The engine: one page a slice, written in one statement, the dedupe, every answer acted on
-scripts/lib/clay/map.mjs                   - A Clay record as a Companies or People row's inputs (P#1 for a person)
-scripts/lib/clay/labels.mjs                - The two pulls' names (CLAY_LABELS)
+scripts/lib/clay/query.mjs                 - The queries from a client's Clay lists, places and keywords, and what gives way when one is too long (run 2's T3 queries too)
+scripts/lib/clay/start.mjs                 - startClayPull: every check, then the tables, the delivery and the queued pull (the Clay tab and lead runs; run 2's plan and Start)
+scripts/lib/clay/runs.mjs                  - The engine: one page a slice, written in one statement, the dedupe, every answer acted on (run 2 role by role)
+scripts/lib/clay/map.mjs                   - A Clay record as a Companies or People row's inputs (P#1 for a person); run 2's match back (matchedJobAt)
+scripts/lib/clay/companies.mjs             - Run 2's companies: which of a client's Companies rows qualify, and why the others are left out (read only)
+scripts/lib/clay/asks.mjs                  - Run 2's companies settled by the worker's sweep (found, all_roles), so the days before a new round count from then
+scripts/lib/clay/labels.mjs                - The pulls' names (CLAY_LABELS), run 2's too
 scripts/lib/clay/refusals.mjs              - Why a pull can't start, in the words the routes and the lead runs share
 scripts/lib/clay/health.mjs                - The worker's free reads of Clay for its heartbeat (info.clay)
 scripts/lib/clay/demo.mjs                  - The stand-in Clay for the tests and CLAY_DEMO=1 (made-up records)
 src/app/api/clay/search/                   - setup, runs (GET to poll, POST to start), runs/cancel, pause/clear (admins)
 src/lib/clay/server.ts                     - The Clay routes' reads (types.ts: what the panel reads)
-src/components/clay/clay-search-sheet.tsx  - The Clay tab's search panel, for both pulls
+src/lib/clay/sheet.ts                      - The Find People sheet's choice (run 1 or run 2): its words, refusals, estimate and each pull's counts
+src/components/clay/clay-search-sheet.tsx  - The Clay tab's search panel, for both pulls (Find People's choice of run 1 or run 2)
 scripts/test-clay.mjs                      - Local checks for all of it (the stand-in, the local database, the shared lock)
 supabase/migrations/158_clay_search.sql    - The Clay tables, the two widened checks, the setting seeded off (placeholder number)
 supabase/migrations/159_linkedin_sources_off.sql - LinkedIn (AI Ark data) switched off, run after the pilot (placeholder number)
+supabase/migrations/161_pull_trigger_clay_company_asks.sql - Run 2's clay_company_asks; the 'pull' trigger and maps_runs for the one-button build (placeholder number)
 ```
 
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
@@ -1002,7 +1006,9 @@ say how each part was built, in detail.
   runs step moves every open run on once a minute, under a lease row.
 - **The settings** (`enrich_settings.client_runs`, seeded OFF by 156, read and
   checked by `scripts/lib/client-runs/settings.mjs`): `enabled`; `triggers`
-  (`run_now`, `scheduled`, `onboarding`); `steps` (`people_aiark`,
+  (`run_now`, `scheduled`, `onboarding`; 161 adds `pull` and the `pull` block for the
+  one-button build, which nothing starts yet: see "Left out until the one-button build"
+  under "LinkedIn pulls on Clay's search"); `steps` (`people_aiark`,
   `people_linkedin`, `companies_aiark`, `companies_linkedin`,
   `companies_maps`, `decision_makers`, `push`; general emails are always
   watched); `budget_split` and `pass_unused`; `time_limits.finishing_days` and
@@ -1170,8 +1176,8 @@ below). 156 and 157 are placeholder numbers, renumbered when pushed.
 
 - **156** (server-only like everything since 148: RLS on, no policy, nothing
   granted to `anon` or `authenticated`, the identity sequences revoked too):
-  `client_runs` (trigger `run_now`/`scheduled`/`onboarding`, mode
-  `preview`/`live`, status open `queued`/`running`/`waiting`/`finishing` or
+  `client_runs` (trigger `run_now`/`scheduled`/`onboarding`, and `pull` since 161,
+  mode `preview`/`live`, status open `queued`/`running`/`waiting`/`finishing` or
   closed `done`/`stopped`/`error`/`cancelled`/`skipped`, `cycle_date`, who
   clicked, the settings and budget it started with, credits held and used,
   frozen totals); `client_run_steps` (one line per step: `people_aiark`,
@@ -3559,7 +3565,9 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   (Clay)**, from the "Find companies (Clay)" button on a client's Companies (pipeline)
   table, and **Find People from LinkedIn (Clay)**, from the "Find people (Clay)" button
   on its People (pipeline) table; both also from its "no tables yet" view or
-  `?client=TAG&clay=companies|people` (see "LinkedIn pulls on Clay's search").
+  `?client=TAG&clay=companies|people` (see "LinkedIn pulls on Clay's search"). Find
+  People's sheet asks who to look for: people in the client's places (run 1, the
+  default) or people at its companies with no good lead yet (run 2, since 2026-12-15).
 - **AI Ark tab** (`/leads/ai-ark`): once a client is picked, three sections
   (`?section=`, `src/lib/aiark/sections.ts`, since 2026-12-12): **Pull people** (this
   bullet, the default), **Pull companies** and **Find people** (see "Pulls on the AI Ark
@@ -5468,12 +5476,16 @@ Clay tab, and a lead run's two LinkedIn steps start the same pulls. AI Ark's own
 stay on the AI Ark tab. **All five phases are built, and everything ships off:** no
 client is on the Clay searches, lead runs and their Clay steps are off, and no Clay key
 is set. Nothing has asked Clay with a live key yet, so the shapes of Clay's answers
-below come from its docs and OpenAPI spec until the pilot confirms them.
+below come from its docs and OpenAPI spec until the pilot confirms them. (The probe of
+2026-12-15 asked Clay's search for real, through the Clay CLI and never the key, for run 2,
+the company-matched Find People pull: what it saw of Clay's people answers is in run 2's
+part.)
 
-This part is the map. The four parts after it say how each piece works: "The Clay
+This part is the map. The five parts after it say how each piece works: "The Clay
 client, the allowance and the setting", "Find Companies from LinkedIn (Clay)", "Find
-People from LinkedIn (Clay)", and "LinkedIn (AI Ark data) off the screens, and the lead
-runs' two LinkedIn steps on Clay".
+People from LinkedIn (Clay)" (run 1), "Find People from LinkedIn (Clay): at its
+companies" (run 2, the company-matched run, 2026-12-15, migration 161), and "LinkedIn (AI
+Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay".
 
 - **What runs where.**
   - *The web app* (`lead-database`) holds no Clay key and never asks Clay. It draws the
@@ -5661,7 +5673,8 @@ runs' two LinkedIn steps on Clay".
      steps for the rows they bring.
 - **Unconfirmed until the pilot:**
   - the shapes of Clay's answers (the people record's `is_current` and `company_domain`
-    are optional);
+    are optional; the probe of 2026-12-15 saw neither on any of the 39 people its run-2
+    queries returned);
   - whether Clay's validator accepts our queries, and the longest it takes;
   - the company location's format and the city spelling (a row the office check can't
     read is "Can't tell", and is never listed);
@@ -5679,7 +5692,10 @@ runs' two LinkedIn steps on Clay".
   - the seed filling `client_linkedin_settings.clay_search`, each client's original Clay
     settings (null for everyone, and nothing reads it);
   - the lead runs' P7 time limits, so a Clay step waiting on a pause that a person must
-    clear keeps its run open until someone clears it.
+    clear keeps its run open until someone clears it;
+  - the one-button build (the AI Ark page's one Pull: the `pull` trigger, lead runs
+    doing run 2, the first-pass wait, the AI Ark rows' hold, the Maps pull): see "Left
+    out until the one-button build" in run 2's part.
 - **Questions for the client:** the two labels, and what a Clay lead's source should
   say; whether people searches stay inside their companies or search the whole area;
   whether a company must match both the industries and the "keywords to find"; and how
@@ -5998,7 +6014,8 @@ needs company pulls and the Clay searches switched on, and the client on both li
 - **The routes** (each checks the caller's role itself; nothing on the web holds a Clay
   key or asks Clay): `GET /api/clay/search/setup?tag=&kind=companies` (manager; the
   panel), `GET /api/clay/search/runs` (manager; the poll), `POST /api/clay/search/runs
-  {tag, kind, mode, size, version}` (manager; audit `clay_search_run`), `POST
+  {tag, kind, mode, size, version}` (manager; audit `clay_search_run`; a people pull's
+  `who`, places or companies, picks run 1 or run 2: see run 2's part), `POST
   /api/clay/search/runs/cancel {id}` (manager; audit `clay_search_cancel`), `POST
   /api/clay/search/pause/clear {mode}` (admin; ends the workspace's pause, Clay's words
   kept, the waiting pulls looked at again now; audit `clay_search_pause_clear`). Kind
@@ -6023,7 +6040,9 @@ or `?client=TAG&clay=people`). Clay returns no emails: each new person gets a co
 row and the database check, and the email finders look for the rest. Ships off: it
 needs people runs, company pulls and the Clay searches switched on, and the client on
 all three lists (`claySwitchRefusal`: `people_off`, `people_not_listed`, then the
-companies checks).
+companies checks). Since 2026-12-15 the sheet first asks who to look for: this part is
+run 1, "People in the client's places" (the default); "People at its companies with no
+good lead yet" is run 2, in the next part.
 
 - **The lists** (the default, for the user to change): the client's own Clay lists for
   people (`client_linkedin_settings.clay_filters` of kind people: titles, the title
@@ -6069,8 +6088,9 @@ companies checks).
 - **The page** (`runs.mjs sortPeople` and its one-statement write): each person, the
   first that applies: `skipped` (no Clay id, twice on the page, or no job with a company
   name or domain: `progress.skipped_why`); `seen_before` (an earlier Clay pull of the
-  client got them; from this pull, `already_held`; one that was past the room then is
-  weighed again); `already_held` (in the client's People table from any source by
+  client got them; from this pull, `already_held`; one that was not written then, past
+  the room, with no company or at another company than run 2 asked about, is weighed
+  again); `already_held` (in the client's People table from any source by
   LinkedIn address, the source object's, the worked-out one or an upload's, or by name at
   the same company: its domain, else its name; or twice on the page under another id);
   `over_room` (people a company, less the People rows the client's table holds at that
@@ -6131,6 +6151,307 @@ companies checks).
   finders for a new one, the gate for one outside the area and one the pull's keyword
   excludes, the company row built from the job); `test-upload-enrich`/`test-upload-people`
   pin the widened gate; `test-tab-split.mjs` A (the Clay tab's two Clay pulls).
+
+#### Find People from LinkedIn (Clay): at its companies (run 2, 2026-12-15; migration 161)
+
+2026-12-15, the user's priority: ship the company-matched Clay people run now, as an option on
+the Clay tab's Find People sheet, ahead of the bigger one-button build (see "Left out until the
+one-button build" below). **Run 2** asks Clay's people search for the people working now at the
+client's **own** Companies (pipeline) rows that qualify (they pass its rules and their office is
+inside its area) and still have no good person lead: by the companies' web addresses, one role
+at a time in the client's order, **one person a company a pull**. Each person found is written
+under the company row asked about and judged for the area by that company's office (D13). Run 1,
+"People in the client's places", is the Find People pull of the part above and stays the
+default. **Nothing starts run 2 by itself:** only a manager's Start on the sheet, under run 1's
+rules (the Clay searches on with the client listed, company pulls, people runs; Clay's 15%
+reserve and its pause; one Find People pull a client at a time). Lead runs are unchanged: their
+Clay step starts run 1 only. It is built on what the probe of 2026-12-15 saw of real Clay (a
+throwaway script outside the repo that asked Clay's search through the Clay CLI, never the key,
+about a pilot client's companies: 39 results, the database read only); where the design and the
+probe differed, the probe won.
+
+- **Starting one: the sheet.** On the Clay tab, a client's "Find people (Clay)" (or
+  `?client=TAG&clay=people`) opens the Find People sheet, which now asks **who to look for**:
+  "People in the client's places" (run 1, picked each time the sheet opens) or "People at its
+  companies with no good lead yet" (run 2; `src/lib/clay/sheet.ts` holds the words,
+  `clay-search-sheet.tsx` draws them). With run 2 picked, the sheet shows:
+  - its companies: how many qualify now of those that pass the client's rules, how many of them
+    carry on a round, and the main reasons the others are left out, the largest first (four,
+    the rest summed);
+  - the size: the most Clay results the pull may use (1 to 50,000), offered at
+    `clay_search.at_companies.run_size` (200; at 0, `run_sizes.people`). A pull asks about at
+    most as many companies as its size; under the size the sheet says how many a pull of that
+    size asks (the rest wait for a later pull) and about how many results it would use at the
+    pilot client's rate, one for every four companies asked, never more than the size;
+  - "What Clay will be asked": the query's parts (below, with the state guard on or off), the
+    days before a company is asked again, what is not sent, the notes and the first query;
+  - why it can't start, the first reason in plain words (the Start stays off until then).
+
+  Start asks first, naming the companies and the most results the pull may use, then sends
+  `POST /api/clay/search/runs {tag, kind: "people", mode, size, version, who: "companies"}`
+  with run 2's own version (the setup's `atCompanies.version`). Manager and up; the audit line
+  (`clay_search_run`) names run 2 and the companies it asks about. A body with no `who` starts
+  run 1, as before; `who` "companies" is for Find People only.
+- **Its refusals** (`start.mjs startClayPull` with who "companies", `refusals.mjs`; each in plain
+  words, with nothing written): run 1's checks (the switches, the worker and the key, the
+  originals, Clay's pause, the reserve with the largest size allowed); **the worker's heartbeat
+  must list `clay_at_companies`** (an older worker: "Deploy the latest worker first"); run 2's
+  own blockers: no job titles or seniority, no country (neither the rules' countries nor the
+  places'), or no keywords of the client's own with the starter list not loaded; no company
+  that qualifies (409 `no_companies`, each reason with how many); its companies not counted
+  within the read's 5 s (503 `not_counted`, never read as none); a Find People pull of either
+  kind going for the client (one open people pull a client, the `clay_runs_one_open` index; the
+  words name the other kind); a stale version (409 `changed`); and a company the worker's sweep
+  settled between the sheet's read and the Start's lock (409 `companies_changed`). After a
+  refusal about its companies the sheet reads itself again. Run 1's blockers (no places,
+  queries too long) never block run 2: a client with no places gets run 2 when its rules name a
+  country.
+- **The pulls list.** Each Find People pull carries a chip, "In its places" or "At its
+  companies". A run-2 pull shows the companies asked, the role it is on while it goes, the
+  people found (each one a Clay result), those written, those at another company (not
+  written), the rest as run 1 has them and the web addresses Clay refused; its bar fills by the
+  queries read. Cancelling one says its unfinished companies carry on in the next pull.
+- **The company rule** (`scripts/lib/clay/companies.mjs`, `atCompaniesFor` and
+  `atCompaniesCounts`, both from one read, so the counts always match the list: one read-only
+  statement through `enrich_cells`' primary key and `enrich_cells_filter_idx`, never a scan,
+  under a 5 s timeout of its own). A Companies row passes when its summary passes the client's rules (the Master
+  Filter), it is not never-contact, its outcome is neither Error nor Waiting for a key, and its
+  office is inside the area (`in_area`). A passing row is then left out under the first of these
+  that applies, and asked about only when none does:
+  1. its first pass is not done (queued, running, held or waiting, or the database check has not
+     answered): asked by a later pull, never waited for;
+  2. it has no domain;
+  3. it has a good person lead: someone the database check counted (`held_people`), a People row
+     under it with a usable email or waiting for Enrichley, a People row at its domain with
+     "Approved email", "Already in the database" or "Waiting for Enrichley", or an AI Ark tab
+     person at its domain "Ready to add" or "Already in the database" (a general inbox we hold
+     doesn't count: this is about people);
+  4. someone under it is still being worked (held, queued, running or waiting);
+  5. another run has it: an open lead run's stamp on its row, an open AI Ark people run, or an
+     open Clay pull asking about it;
+  6. it was asked recently: settled within `recheck_days` (90), or every role of its round asked
+     and not settled yet;
+  7. its web address can't be asked about (not a domain, an IP, a directory or link page, a
+     website builder, or a subdomain: a host that is not its own registrable domain), or its
+     name, industry or description holds one of the pull's excluded keywords;
+  8. its registrable domain is held by two or more of the client's Companies rows (a parent, a
+     franchise or a portal; every row counts, qualifying or not).
+
+  The rest are ready: those carrying on a round first, then the lowest row id. Domains are
+  compared by registrable domain (`tldts`).
+- **The query: T3, and why** (`query.mjs atCompaniesParts` and `atCompaniesQueries`; the parts
+  are kept on the pull, `filters.parts`, so every role is asked from the same):
+  ```
+  select from people
+  where ((location_country = "United States" and location_state in ("California", "Washington")) or (location_country = "Canada"))
+    and experiences.any(
+      is_current = true
+      and company.domain in ("a.example", "b.example", ...)
+      and job_title is_similar_to ("Facilities Manager", ...)
+      and not (job_title contains ("intern", ...))
+      and seniority in (...)
+      and (company.company_type is_null or company.company_type not_in ("Government Agency"))
+      and (company.company_size is_null or company.company_size in ("1", "2-10", "11-50", "51-200"))
+    )
+    and (headline is_null or not (headline contains (...)))
+    and (about is_null or not (about contains (...)))
+    and clay.exclude_people_identifiers(("https://www.linkedin.com/in/...", ...))
+  limit 1 by clay_company_id
+  ```
+  - **Why T3:** the companies sit in the same `experiences.any` as the role's titles and
+    `is_current = true`, so the person holds the title now at a company asked about. The
+    design's first form, T1 (one `clay.filter_to_companies((...))` at the top level), lets the
+    title match any other job: in the probe, 14 of the 29 people it returned held the title at
+    none of the companies asked about (side jobs, other employers). Clay took T3.
+  - Each company is sent by its **registrable domain** (`tldts`): in the probe a subdomain host
+    found nobody.
+  - Compared with run 1 it leaves out the person's city, the client's industries, its keywords
+    to find and the employer keyword exclusions: these companies already passed its rules, and
+    every keyword is still checked after the pull (`rule_match` reads the pull's keyword union,
+    which `atCompaniesRunFilters` keeps).
+  - **Only Government Agency is left out; Self Employed is allowed** (on a run-2 person that
+    label would be the asked company's own; the probe's test of leaving it out too was too small
+    to tell).
+  - The size cap is Clay's `company_size` buckets from 1 up to the top of the client's sizes,
+    never its lower end, and keeps a company with no size.
+  - The held addresses left out are the people the client holds at the query's own companies
+    first (`start.mjs heldPeopleAt`: the People rows under them, then Clay records at their
+    domains), then this pull's own, then the newest.
+  - When a query is too long, the held addresses give way first, then the headline and about
+    keywords; never the companies, the role's block or the place guard. A role whose block
+    leaves no room for even one company blocks run 2, in words.
+- **100 companies a query, and Clay's 1,000 identifiers.** Clay took a query of 1,000 inline
+  identifiers and refused 1,001 ("Maximum 1000 inline identifiers allowed."), so a run-2 query
+  holds **at most 1,000 in all, its companies and its held addresses together**
+  (`AT_INLINE_IDS_MAX`; the held addresses at most `exclude_max`, 200, and only what the
+  companies leave). A query asks about **100 companies** (`at_companies.batch_ids`, at most 500;
+  a stored value over 500 reads as 100): in the probe, more companies a query left more people
+  at none of them. Run 2's own longest query is **12,000 characters**
+  (`at_companies.query_chars`, 1,000 to 30,000; the probe saw 31,979 taken); run 1 keeps
+  `query_chars` (8,000). The companies take at most 60% of the room the rest of a query leaves
+  (80%, then all of it, only while the batches of every role still to ask don't fit the queries
+  left). A pull holds at most 100 queries, with room kept for every role still to ask, and asks
+  about at most as many companies as its size; the rest wait for a later pull, with a note.
+- **The state guard** (`at_companies.state_guard`, on). Where the person lives, per country as
+  run 1's places are built: the client's countries (`client_targeting.countries` in Clay's
+  names, else its places' countries), each kept to the client's own states (`location_state`; a
+  city's place counts as its state), or whole where its places hold the whole country or the
+  client has no places at all. A country of the rules that none of its places is in is not
+  sent, with why. In the probe, without the guard every extra person (2 of 2) lived out of
+  state. Off, only the countries are sent (and the version moves). Where the person lives never
+  places them; the company's office does (below).
+- **Clay sends no `company_domain` and no `is_current`: the match back by name**
+  (`map.mjs matchedJobAt`). None of the probe's 39 people carried
+  `matched_experiences[].company_domain` or `is_current`. Each person is matched back to the
+  query's companies tier by tier: the job's domain, its registrable domain, then **the company
+  name as our exact copy of Clay's normalize-company-name reads it** (`clay-tools.mjs`),
+  compared as lower-case words: the only tier the probe saw used. A tier places the person only
+  when exactly one company of the query matches, over all of their current jobs: two or more is
+  a tie, refused, and a looser tier never settles it. A job counts as current when Clay marks it
+  so, or when Clay leaves `is_current` out and the query asked for `is_current = true`
+  (`asksCurrentJob`: every run-2 query does); never one with an end date or marked not current.
+  - A person placed nowhere is `other_company`: counted in skipped (`progress.matched` holds
+    why, `past_job`, `tie` or `none`, beside the tiers that placed the others), never written,
+    and weighed again when a later pull returns them, as one past the room is.
+  - A person placed is written under that row. No company row is built. `written_city` and
+    `written_state` are its office inside the area (its office cell; the state's name), so
+    `in_area` judges the office (D13); a cell that no longer says inside leaves the person's own.
+    `person_city`, `person_state` and `person_country` stay their own, so someone living abroad
+    is still Outside. P#1 holds the matched job (its title and company, the row's domain);
+    `company_website` is `https://<the row's domain>`; the source is "Find People from LinkedIn
+    (Clay): at its companies" (it starts with the people label, so `isClaySource` holds). The
+    record keeps the row's domain and company key, so later queries leave the person out.
+  - Then the row goes as any Clay person's: held for the people release, the database check
+    first, and the finders only for someone inside the area and clear of the rules.
+- **One person a company a pull; the roles carried on across pulls** (`clay_company_asks`, 161:
+  one row per company row and mode, so a demo ask never blocks a live one, holding the roles of
+  its round asked, asking or settled (found, all_roles or refused, and when), the person found,
+  the last pull to ask, and Clay's words for a refused web address).
+  - A Start asks each ready company its own next role (a new round: the client's first), and
+    writes each company's asks row in the same transaction as the pull: asking, this pull the
+    last to ask, a settled round begun again or a round in progress carried on. The rows are
+    locked first and checked against the read.
+  - The roles go in the client's order: facility and office, operations, owner or CEO, the
+    other titles. Each query keeps `limit 1 by clay_company_id`, and a company's room is one
+    person, counting who the People table already holds there with a usable email or still in
+    work.
+  - Each page's own statement (fenced on the claim, and on this pull's rows still asking) marks
+    a company's role asked once its search has ended with nobody more (a search Clay cut short,
+    at its own allowance or a limit it names, marks only the companies that returned someone),
+    or once it returned someone there; keeps the person written as `found_row_id`; and settles
+    `all_roles` when the last role is asked with nobody written in the round.
+  - When every query has been read, the companies still open (their role marked, still asking,
+    nobody matched back in this pull, nobody under the row usable or still being worked) are
+    asked their next role, appended as a new pass within the 100 queries and the results left.
+    The pull finishes when nothing more is appended. A company where Clay returned someone is
+    not asked again in the same pull: one person a company a pull.
+  - A pull can end part way (its size, the 100 queries, the reserve, a cancel). The next Start
+    asks each company still asking its own next role, those first, so a round never asks a role
+    twice. A person written there who ends with no usable email leaves the company open for its
+    next role.
+  - **The sweep** (`scripts/lib/clay/asks.mjs settleClayAsks`): the worker's Clay loop, between
+    slices and at most every 5 minutes, settles a company still asking once its last pull has
+    ended and nobody under it is held, queued, running or waiting: `found` (someone there has a
+    usable email or waits for Enrichley, from any source) or `all_roles` (every role of its round
+    asked, nobody usable). At most 500 a sweep, lowest row first; each statement 30 s; a row a
+    Start or a page holds is skipped (`FOR UPDATE SKIP LOCKED`), never waited for. It asks Clay
+    nothing and writes nothing but asks rows (the heartbeat's `info.clay.loop.asks`). The engine
+    settles `refused` itself (below).
+  - **The 90-day recheck:** a settled company (found, all_roles or refused) is left out for
+    `recheck_days` (90, 0 to 365) from `settled_at`, so from when its round really ended; then
+    its next Start begins a new round at the first role. A company with every role asked but not
+    settled yet counts as asked recently until the sweep settles it.
+- **A refused query** (`runs.mjs`). A 400, 409 or 422 when a run-2 search is made, or on its
+  first page (nothing came back, nothing was charged), splits its companies in two inside the
+  query's entry (a queue, so the 100 queries never grow, and a search is free to make), down to
+  one company. One refused alone, once Clay has taken a query of the same role, is its web
+  address: settled `refused` with Clay's words and listed on the pull. Before Clay has taken
+  any query of the role, the first such company is held as a suspect and the next one tried; a
+  second refusal means Clay refuses the query itself, and the pull ends in error with Clay's
+  words, nothing settled. More than 10 lone refusals in one pull also end it in error. A 400 on
+  a later page ends it in error, as run 1's does. A 404 makes the search again from run 2's own
+  base, its companies kept and the people at them left out first. The other stops are run 1's:
+  the size, the reserve, the pause after a 402, three lost pages in a row, a cancel and the
+  switches.
+- **The settings** (`clay_search.at_companies`, 161, not seeded: a missing key reads as these
+  defaults, each field on its own): `run_size` 200 (0 to 50,000), `recheck_days` 90 (0 to 365),
+  `batch_ids` 100 (1 to 500), `query_chars` 12,000 (1,000 to 30,000), `state_guard` true. The
+  settings route reads, saves and audits them (admins), and a settings sheet save sends them
+  back as it read them, but the sheet has no fields for them yet: an admin changes one in the
+  SQL editor, with a go, for example
+  ```sql
+  UPDATE enrich_settings
+     SET value = jsonb_set(value, '{at_companies}', coalesce(value->'at_companies', '{}'::jsonb) || '{"recheck_days": 60}'::jsonb)
+   WHERE key = 'clay_search';
+  ```
+  `run_size` is meant as run 2's size in a lead run; until lead runs make a run 2 it is only the
+  size the sheet offers. Run 2's version (what the sheet sends back) moves with what its queries
+  are built from (the titles, the places, the guard, its numbers) and `recheck_days`, never
+  with the company list.
+- **What it costs.** Clay counts a result only for each person it returns, so a company where it
+  finds nobody costs nothing, and a pull uses at most its size. On the pilot client's sample,
+  asking companies every role used about 0.24 results a company (one for every four), and 13 of
+  160 companies gave someone new (8%). Each person written then costs what a run-1 person does:
+  the database check first, then, only inside the area and clear of the rules, about 2.9 paid
+  finder and checker calls ("The costs that follow a pull"). No AI Ark credits, and no company
+  rows, so no company steps.
+- **Left out until the one-button build** (designed, not built: the AI Ark page's one Pull):
+  - *The `pull` trigger.* 161 lets `client_runs.trigger` take `pull`, and the settings read
+    `client_runs.triggers.pull` (on unless set false: a pull would never read the lead runs'
+    master switch) and `client_runs.pull` (size 500; presets 100, 250, 500, 1,000 and 2,500;
+    the split 20/20/30/30 over AI Ark companies, Clay companies, run 1 and run 2, `pullSizes`;
+    `first_pass_hours` 6). Nothing makes a `pull` run: Run now still makes `run_now` runs only,
+    and the AI Ark page has no one-click Pull. `maps_runs` (161, for the Maps pull button and the
+    scraper app's C5 contract) is written by nothing.
+  - *Lead runs.* Their `people_linkedin` step starts run 1 only (it sends no `who`),
+    `decision_makers` is as it was, and nothing reads `at_companies.run_size` for them.
+  - *The first-pass wait.* Run 2 never waits for new company rows' first pass
+    (`first_pass_hours`): a company still in its first pass is left out, counted, and asked by
+    a later pull.
+  - *The AI Ark rows' hold.* The design holds an AI Ark company row's own AI decision-maker
+    searches (C#41, C#56) until run 2 has asked about the company (a `clay` source in
+    `people_at_company`, and the row queued again when its ask settles). Not built: they still
+    wait for the AI Ark people source alone, exactly as before run 2, and nothing is queued
+    again when an ask settles.
+  - Also: the settings sheet's fields for `at_companies`, and the Clay tab keeps its Find
+    buttons.
+- **Migration 161** (`supabase/migrations/161_pull_trigger_clay_company_asks.sql`; a placeholder
+  number, since 160 is held by other work: at the push rename it with its header, the two tests
+  that read it by path (`test-client-runs.mjs`, `test-clay.mjs`) and every "161" in comments,
+  words and this file). Apply after 156 and 158. One transaction (`lock_timeout` 5 s): the
+  `client_runs` trigger check rebuilt from its live definition plus `pull` (a check of another
+  shape stops the file with nothing changed); `clay_company_asks` (above: keyed
+  `(company_row_id, demo)`, no foreign key, indexed by client, demo, state and `settled_at`);
+  and `maps_runs`. Both tables are server-only (RLS on, no policy, nothing for anon or
+  authenticated), and no setting is seeded. Safe to run twice; it ends with a check that rolls
+  everything back unless the end state holds. Back-out only while no code reads them (`DROP
+  TABLE IF EXISTS clay_company_asks, maps_runs;`).
+- **Deploy order** (each step with a go; nothing starts until a manager clicks):
+  1. Renumber 161 (above).
+  2. **161** in the SQL editor, before the push. Without it run 2's part of the sheet can't be
+     read (run 1's is untouched: run 2 is read in a savepoint of its own), and the worker's
+     sweep logs once that 161 is missing and does nothing.
+  3. **The push** to main; the web deploys by itself (the workflow): the sheet's choice. Every
+     run-2 Start is refused ("Deploy the latest worker first") until the worker lists
+     `clay_at_companies`.
+  4. **The enrich-worker upload** from a clean clone of that commit, once no Clay pull is
+     mid-page (`SELECT count(*) FROM clay_runs WHERE claim_token IS NOT NULL AND claimed_at >
+     now() - interval '10 minutes';` reads 0). Its heartbeat must then list
+     `clay_at_companies` (`SELECT info->'capabilities', info->'clay'->'loop'->'asks' FROM
+     enrich_worker_state ORDER BY last_seen DESC LIMIT 1;`).
+  5. **The first run-2 pull**: a manager's Start on a pilot client's sheet, with a go naming
+     the spend: at most its size in Clay results (about one for every four companies asked, as
+     measured), then the finder and Enrichley calls for each person written.
+- **Tests** (local database only, under the shared lock; Clay's stand-in answers a run-2 query
+  in Clay's real shape, with no `company_domain` and no `is_current`, and refuses more than
+  1,000 inline identifiers; nothing calls Clay): `scripts/test-clay.mjs` Q5b (the query), Q6b
+  (the match back), B11 (the stand-in), P9 (the company rule, and its plan on 20,000 rows), P7b
+  and P7c (the held people, the pages), P1b, P2b to P2f, P8b and P8c (the Start, its refusals,
+  the routes and the sheet's words), P10 (the engine), P11 (the sweep), M5 (161's table), A1,
+  A3 and S (the settings) and H2 (the worker's wiring); `test-pipeline-v2.mjs` L2 (a run-2
+  person Inside by the office, the database check before the finders); `test-tab-split.mjs` I
+  (the sheet's words, run for real); `test-client-runs.mjs` A7 to A9 and B5 to B7 (the pull's
+  settings and 161).
 
 #### LinkedIn (AI Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay (phases 3 and 4, 2026-12-14; migration 159)
 

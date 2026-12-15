@@ -51,9 +51,10 @@
 // "Find People from LinkedIn (Clay): at its companies": its size in a lead
 // run, the days before a company is asked about again, the companies in one
 // query, its own longest query (run 1 keeps query_chars) and whether its
-// query keeps to the client's own states. Only query.mjs's run-2 builder
-// reads any of them yet (the companies a query, the longest query and the
-// state guard), and nothing but the tests calls it.
+// query keeps to the client's own states. A run-2 pull, started from the Clay
+// tab's Find People sheet, reads them all (start.mjs, query.mjs,
+// companies.mjs); lead runs make no run 2 yet, so run_size is only the size
+// the sheet offers run 2 at.
 
 import { createHash } from "node:crypto";
 
@@ -134,7 +135,8 @@ export const PEOPLE_PER_COMPANY = 13;
  *   query_chars         the longest query sent to Clay (8,000 until the pilot shows longer is safe)
  *   exclude_max         held records left out inside a query (Clay documents 1,000 identifiers a list)
  *   at_companies        run 2, "Find People from LinkedIn (Clay): at its companies" (161):
- *     run_size          its size in a lead run (0: lead runs make no run 2)
+ *     run_size          its size in a lead run (0: lead runs make no run 2), once lead runs make one; until then only
+ *                       the size the Find People sheet offers run 2 at (0: run_sizes.people's)
  *     recheck_days      the days, from when a company settles, before run 2 asks about it again
  *     batch_ids         the most company domains in one run-2 query (company.domain in, inside the job's block).
  *                       At most 500: Clay refuses a query of more than 1,000 inline identifiers, and the companies
