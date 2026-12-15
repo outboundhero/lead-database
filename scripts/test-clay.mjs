@@ -16,6 +16,8 @@
 // Parts E and R make made-up clients (tags starting CLTEST_), their tables,
 // Clay pulls, rows and records, switch company pulls and the Clay searches on
 // for those clients only, and remove all of it and put the switches back.
+// Part P1b-P8b makes made-up clients (CLTEST_R2...) with their tables, company
+// and People rows, Clay pulls and asks rows, and removes them (eCleanup).
 // Part P9 makes made-up clients (CLTEST_AT...) with their tables and rows, a
 // client run, AI Ark people runs, Clay pulls and asks rows, and removes them;
 // its 20,000 rows live in one transaction that is rolled back (its ANALYZE
@@ -102,6 +104,21 @@
 //      tiers counted, no company row built, the record keyed by the company
 //      asked about; a later run 1 writing a person first seen as other_company,
 //      past the room or with no company (fix 6); the stand-in's own run 2
+//   P1b-P8b. run 2 started from the Find People sheet (who companies;
+//      made-up clients CLTEST_R2...): a Start's refusals in plain words with
+//      nothing written (who, the switches, one people pull at a time, the
+//      worker and clay_at_companies, Clay's pause and reserve, no company
+//      ready with each reason counted, not counted in time, no country, the
+//      version; a client with no places still gets run 2); a Start: the pull
+//      (its own label, no second delivery, run 2's filters and version, the
+//      first role's queries with the companies' people left out first) and
+//      its companies' asks rows in one transaction (rolled back with it); the
+//      engine writing a person under the row asked about; the next Start
+//      carrying a round on at its next role and beginning a settled one again;
+//      a company settled between the read and the lock; how many it asks (the
+//      size, the 100 queries); the version (a title moves it, a new company
+//      never does); the routes (the panel's run 2, a Start, the poll, the
+//      audit line, a page that sends no who)
 //   P9. run 2's companies (companies.mjs, made-up clients CLTEST_AT..., no
 //      Clay): each rule leaves its seeded row out under its own reason, the
 //      counts are the list, the order (resuming first), a demo ask never
@@ -128,7 +145,9 @@ import {
   clearClayPause, dateIn, LOST_PAGES_MAX, lostPageStreak, pageAsk, pauseAfter402, pauseOf, pauseText, periodQuotaOf, PROBE_SIZE, quota402,
   QUOTA_FRESH_MS, readClayQuota, recordClayPause, recordPeriodQuota, reserveOf, RESERVE_PCT, roomOf, searchQuotaOf, startRoom,
 } from "./lib/clay/quota.mjs";
-import { CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal } from "./lib/clay/refusals.mjs";
+import {
+  atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal,
+} from "./lib/clay/refusals.mjs";
 import { CLAY_READ_EVERY_MS, createClayHealth } from "./lib/clay/health.mjs";
 import { CLAY_SEARCH_RANGES, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
 import { CLAY_COMPANY_SIZES, CLAY_COMPANY_TYPES, CLAY_INDUSTRIES, clayIndustriesFor, clayIndustry, claySeniority, isClayCountry, sizeParts } from "./lib/clay/fields.mjs";
@@ -145,8 +164,10 @@ import {
 import { CLAY_FOUND_BY, CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
 import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue, REWEIGHED_OUTCOMES } from "./lib/clay/runs.mjs";
 import {
-  atCompaniesRunFilters, cancelClayRun, CLAY_SIZE_MAX, clayPlan, clayRunsFor, heldDomains, heldPeople, heldPeopleAt, startClayPull,
+  atCompaniesDefaultSize, atCompaniesFirst, atCompaniesPlan, atCompaniesRunFilters, atCompaniesVersion, cancelClayRun, CLAY_SIZE_MAX, CLAY_WHO, clayPlan,
+  clayRunsFor, heldDomains, heldPeople, heldPeopleAt, startClayPull,
 } from "./lib/clay/start.mjs";
+import { ensurePipelineTables } from "./lib/enrich/templates.mjs";
 import {
   AT_COMPANIES_REASONS, AT_COMPANIES_SQL, AT_COMPANIES_TIMEOUT_MS, atCompaniesCounts, atCompaniesFor, atCompaniesRead, hostProblem, WEBSITE_BUILDERS,
 } from "./lib/clay/companies.mjs";
@@ -2882,9 +2903,10 @@ async function partP() {
 }
 
 /**
- * P7c: run 2's pages through the engine, for a made-up people client (`tag`). Until a run-2 pull can be started
- * (a later step of the build), one is made from a people pull: its queries made run 2's for a batch of the client's own
- * company rows (atCompaniesQueries, the first role) and its filters run 2's (atCompaniesRunFilters). Each row's office
+ * P7c: run 2's pages through the engine, for a made-up people client (`tag`). The pull is made from a people pull, so
+ * each batch is exactly the rows a check names (P2b starts one as the Find People sheet does): its queries made run 2's
+ * for a batch of the client's own company rows (atCompaniesQueries, the first role) and its filters run 2's
+ * (atCompaniesRunFilters). Each row's office
  * cell is the company pipeline's own answer (client_office). Pages are scripted, then the stand-in answers run 2 itself
  * in Clay's real shape (no company_domain, no is_current).
  */
@@ -3065,6 +3087,374 @@ async function partP7c(tag) {
     abroad.written_city === "Springfield" && abroad.written_state === "Illinois" && abroad.person_country === "Canada" &&
       away.written_city === "Springfield" && away.written_state === "Illinois" && away.person_state === "Ohio" && away.person_country === "United States",
     JSON.stringify({ abroad, away }));
+}
+
+// ── P1b-P8b. Run 2 started from the Find People sheet (who "companies") ────
+// Made-up clients (tags CLTEST_R2...) with pClient's people lists, their
+// pipeline tables made by ensurePipelineTables, and company rows as the company
+// pipeline leaves them (a summary that passes, in_area, held_people, a domain),
+// people under some of them, and asks rows. All of it is removed at the end
+// (eCleanup, which removes the made-up clients' asks rows too).
+
+const R2_TAGS = { main: `${CL}R2A`, noplace: `${CL}R2B`, route: `${CL}R2C` };
+eMade.tags.push(...Object.values(R2_TAGS));
+const R2_ALL = Object.values(R2_TAGS);
+
+/** The worker as a run-2 Start reads it: eWorker's, and it runs run 2 (clay_at_companies). */
+const r2Worker = (over = {}) => eWorker({ capabilities: ["company_runs", "pipeline_v2", "clay_search", CLAY_AT_COMPANIES_CAPABILITY], ...over });
+const r2Start = (tag, opts = {}) =>
+  inTx(pool, (c) => startClayPull(c, { tag, kind: "people", who: "companies", mode: "live", size: 40, createdBy: null, worker: r2Worker(), ...opts }));
+/** What a client's Starts wrote: its pulls, their deliveries, its asks rows. */
+const r2Written = (tag) =>
+  one(
+    `SELECT (SELECT count(*) FROM clay_runs WHERE client_tag = $1)::int AS runs,
+            (SELECT count(*) FROM enrich_sources s JOIN enrich_tables t ON t.id = s.table_id WHERE t.client_tag = $1 AND s.kind = 'clay')::int AS sources,
+            (SELECT count(*) FROM clay_company_asks WHERE client_tag = $1)::int AS asks`,
+    [tag]
+  );
+const r2Ask = (rowId) => one(`SELECT * FROM clay_company_asks WHERE company_row_id = $1 AND demo = false`, [rowId]);
+const r2Domain = (n) => `cltest-r2-${n}.example`;
+
+/**
+ * A company row of a client's Companies (pipeline) table as the pipeline leaves one run 2 asks about: done, its summary
+ * passing, in_area, held_people counted 0, a domain, a name (each overridable; domain null: none).
+ */
+async function r2Company(tables, tag, n, over = {}) {
+  const o = { status: "done", passes: true, inArea: true, held: 0, domain: r2Domain(n), company: `Madeup Rtwo Firm ${n}`, ...over };
+  const id = await pRow(tables.companies, `cltest-r2:${n}`, {
+    company: o.company, domain: o.domain ?? "", in_area: o.inArea, held_people: { count: o.held }, description: "A made-up firm.", client_tag: tag,
+  }, { status: o.status });
+  await pool.query(
+    `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, domain, industry, passes, never_contact, outcome)
+     VALUES ($1, $2, $3, 'Google Maps', $4, $5, 'Widget Making', $6, false, 'No general email found')`,
+    [id, tables.companies, tag, o.company, o.domain, o.passes]
+  );
+  return id;
+}
+
+/** A person as Clay returns one for run 2: the matched job's company by name only (no company_domain, no is_current). */
+const r2Person = (i, company) => ({
+  ...fakePerson(i),
+  matched_experiences: [{ company, title: "Facilities Manager", location: "Springfield, Illinois", start_date: "2020-01", end_date: null }],
+});
+
+async function partR2() {
+  const T = R2_TAGS.main;
+  for (const t of R2_ALL) await pClient(t, t === R2_TAGS.noplace ? { places: [] } : {});
+  const switches = (over = {}) => eSwitches({ tags: [...ALL_TAGS(), ...R2_ALL], ...over, extra: { page_size: 25, ...(over.extra ?? {}) } });
+  await switches();
+  await pPeople({ tags: [...P_TAGS, ...R2_ALL] });
+  const tables = await inTx(pool, (c) => ensurePipelineTables(c, T));
+  const settingsNow = async () => settingsFrom(await all(`SELECT key, value FROM enrich_settings`));
+  /** Run 2's plan for a client, as a Start reads it (no held addresses), with the people plan it came from. */
+  const r2Plan = (tag, opts = {}) =>
+    inTx(pool, async (c) => {
+      const settings = await settingsNow();
+      const people = await clayPlan(c, { tag, kind: "people", settings });
+      return { people, at: await atCompaniesPlan(c, { tag, settings, people, held: "none", ...opts }) };
+    });
+
+  section("P1b. Run 2 (who companies, the Find People sheet's choice): a Start's refusals, each in plain words, nothing written");
+  check("who is places (run 1, the default) or companies (run 2)", same(CLAY_WHO, ["places", "companies"]));
+  // A run 1 going first: run 2 is refused while any people pull of the client is open.
+  const run1 = (await pStart(T, { size: 25 })).run;
+  let r = await r2Start(T);
+  check("a Find People pull (run 1) going: refused (pull_active), naming it", r.code === "pull_active" && r.status === 409 &&
+    /already has a Find People from LinkedIn \(Clay\) pull going/.test(r.error), JSON.stringify(r));
+  await cancelClayRun(pool, { id: run1.id });
+  const before = await r2Written(T);
+  r = await r2Start(T, { who: "elsewhere" });
+  const rKind = await r2Start(T, { kind: "companies" });
+  check("who must be places or companies, and companies is for Find People only (400 who)",
+    r.status === 400 && r.code === "who" && rKind.status === 400 && rKind.code === "who" && /Only Find People from LinkedIn \(Clay\)/.test(rKind.error), JSON.stringify([r, rKind]));
+  await pPeople({ enabled: false, tags: [...P_TAGS, ...R2_ALL] });
+  r = await r2Start(T);
+  await pPeople({ tags: [...P_TAGS, ...R2_ALL] });
+  await switches({ clay: false });
+  const rOff = await r2Start(T);
+  await switches();
+  check("the switches as run 1's: people runs off (people_off), the Clay searches off (clay_off)", r.code === "people_off" && rOff.code === "clay_off", JSON.stringify([r, rOff]));
+  r = await r2Start(T, { worker: r2Worker({ online: false }) });
+  const rOld = await r2Start(T, { worker: eWorker() });
+  check("the worker off: refused (worker_offline); one that doesn't list clay_at_companies: refused (409 worker_at_companies), in plain words",
+    r.code === "worker_offline" && rOld.status === 409 && rOld.code === "worker_at_companies" && /can't look for people at a client's own companies yet/.test(rOld.error) &&
+      /Deploy the latest worker first/.test(rOld.error) && rOld.error === atCompaniesWorkerRefusal(false)?.error && atCompaniesWorkerRefusal(true) === null, JSON.stringify([r, rOld]));
+  await recordClayPause(pool, { workspaceId: E_WS, message: "Not enough data credits." });
+  r = await r2Start(T);
+  await clearClayPause(pool, { workspaceId: E_WS });
+  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 800, remaining: 200, resets_at: RESET }) });
+  const rRoom = await r2Start(T, { size: 60 });
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+  check("Clay paused after a 402 (clay_paused, Clay's words) and Clay's reserve (clay_quota, the largest allowed: 50), as run 1's",
+    r.code === "clay_paused" && /Not enough data credits/.test(r.error) && rRoom.code === "clay_quota" && rRoom.largest === 50, JSON.stringify([r, rRoom]));
+  r = await r2Start(T);
+  check("no company passes the client's rules yet: refused (409 no_companies), in plain words",
+    r.status === 409 && r.code === "no_companies" && r.error === "There is no company to ask Clay about, so nothing was started: none of CLTEST_R2A's companies passes its rules with its office inside its area yet.",
+    JSON.stringify(r));
+  // Four companies that pass, each left out: a lead held there, no domain, someone being worked, asked 10 days ago.
+  await r2Company(tables, T, 1, { held: 1 });
+  await r2Company(tables, T, 2, { domain: null });
+  const busy = await r2Company(tables, T, 3);
+  await pRow(tables.people, "cltest-r2p:busy", { company_row: String(busy), client_tag: T }, { status: "held" });
+  const recent = await r2Company(tables, T, 4);
+  await pool.query(
+    `INSERT INTO clay_company_asks (company_row_id, demo, client_tag, domain, roles_done, roles_total, state, settled_why, settled_at)
+     VALUES ($1, false, $2, $3, '{}', 2, 'settled', 'all_roles', now() - interval '10 days')`,
+    [recent, T, r2Domain(4)]
+  );
+  r = await r2Start(T);
+  check("... every company that passes left out: refused (no_companies), each reason with how many",
+    r.code === "no_companies" && r.error ===
+      "There is no company to ask Clay about, so nothing was started: of CLTEST_R2A's 4 companies that pass its rules, 1 has no website domain, 1 already has a good person lead, 1 has someone still being worked, 1 was asked in the last 90 days, or has had every role asked.",
+    JSON.stringify(r));
+  check("... the words for one company, and several of one reason",
+    atCompaniesNoneRefusal("cltest_x", { passing: 1, firstPass: 0, noDomain: 0, goodLead: 0, inWork: 0, overlap: 0, recent: 0, blocked: 0, shared: 1, ready: 0, resuming: 0 }).error ===
+      "There is no company to ask Clay about, so nothing was started: of the one company of CLTEST_X's that passes its rules, 1 shares its domain with another of the client's companies." &&
+      atCompaniesNoneRefusal("CLTEST_X", { passing: 3, firstPass: 3, noDomain: 0, goodLead: 0, inWork: 0, overlap: 0, recent: 0, blocked: 0, shared: 0, ready: 0, resuming: 0 }).error.endsWith(
+        "of CLTEST_X's 3 companies that pass its rules, 3 are still in their first pass."));
+  // Not counted in time: another session holds clay_company_asks, so the read waits past its own limit and answers null.
+  const locker = await pool.connect();
+  try {
+    await locker.query("BEGIN");
+    await locker.query("LOCK TABLE clay_company_asks IN ACCESS EXCLUSIVE MODE");
+    r = await r2Start(T, { atCompaniesTimeoutMs: 300 });
+  } finally {
+    await locker.query("ROLLBACK").catch(() => {});
+    locker.release();
+  }
+  check("the companies not counted within the read's own limit: refused (503 not_counted), never read as none",
+    r.status === 503 && r.code === "not_counted" && /could not be counted in time/.test(r.error), JSON.stringify(r));
+  r = await r2Start(T, { version: "an old version" });
+  check("a version other than the page's: 409 changed", r.code === "changed" && r.changed === true, JSON.stringify(r));
+  // A client with no places: run 1 is blocked, run 2 is not (its countries come from the rules); with no country, it is.
+  const B = R2_TAGS.noplace;
+  const tablesB = await inTx(pool, (c) => ensurePipelineTables(c, B));
+  const bRow = await r2Company(tablesB, B, 1);
+  const b1 = await pStart(B);
+  const bPlan = (await r2Plan(B)).at;
+  await pool.query(`UPDATE client_targeting SET countries = '{}' WHERE client_tag = $1`, [B]);
+  const b2 = await r2Start(B);
+  await pool.query(`UPDATE client_targeting SET countries = '{US}' WHERE client_tag = $1`, [B]);
+  check("a client with no places: run 1 blocked (no places), run 2 not (the whole of its rules' country, its one company asked); rules naming no country: run 2 blocked (400), with why",
+    b1.code === "blocked" && /no places/.test(b1.error) && bPlan.refusal === null && same(bPlan.parts.places, [{ country: "United States", states: null }]) &&
+      same(bPlan.asked, [bRow]) && b2.status === 400 && b2.code === "blocked" && /name no country/.test(b2.error), JSON.stringify({ b1, bPlan: bPlan.refusal, b2 }));
+  check("... none of them wrote anything (no pull, delivery or asks row beyond the one made here)",
+    same(await r2Written(T), { ...before, asks: before.asks + 1 }) && same(await r2Written(B), { runs: 0, sources: 0, asks: 0 }),
+    JSON.stringify([before, await r2Written(T), await r2Written(B)]));
+  const bStart = await r2Start(B);
+  check("... and the client with no places starts run 2: its one company asked, anywhere in its rules' country",
+    bStart.run?.status === "queued" && bStart.run.filters.phase === "at_companies" && same(bStart.run.queries.map((q) => q.rows), [[bRow]]) &&
+      bStart.run.queries[0].text.includes(`\nwhere location_country = "United States"\n  and experiences.any(`) && (await r2Ask(bRow))?.last_run_id === bStart.run.id,
+    JSON.stringify(bStart.run ? bStart.run.queries.map((q) => q.text.slice(0, 120)) : bStart));
+  await cancelClayRun(pool, { id: bStart.run?.id });
+
+  section("P2b. A run-2 Start: the pull, its first queries and its companies' asks rows, written together");
+  const ready = [];
+  for (const n of [5, 6, 7, 8, 9]) ready.push(await r2Company(tables, T, n));
+  // A person who finished at the third (no usable email: still no good lead), left out first in its query.
+  const held7 = await pRow(tables.people, "cltest-r2p:held7", {
+    find_people_from_linkedin_company_url: { name: "Held Seven", url: "https://www.linkedin.example/in/cltest-r2-held7/" }, company_row: String(ready[2]), client_tag: T, found_by: "clay",
+  });
+  await pool.query(
+    `INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, usable, outcome) VALUES ($1, $2, $3, $4, 'person', false, 'No email yet')`,
+    [held7, ready[2], tables.people, T]
+  );
+  const { at: planned } = await r2Plan(T, { size: 3 });
+  const roles = planned.parts.roles.map((x) => x.role);
+  check("the client's roles, in order (at least two, so a round can carry on)", roles.length >= 2 && planned.refusal === null, JSON.stringify({ roles, refusal: planned.refusal }));
+  const started = await r2Start(T, { size: 3, version: planned.version });
+  const run = started.run;
+  const firstQ = run?.queries?.[0];
+  check("queued: a people pull, phase at_companies, run 2's version, its People and Companies tables, no second delivery (it builds no company row)",
+    run?.status === "queued" && run.kind === "people" && run.size_requested === 3 && run.filters.phase === "at_companies" && run.filters.version === planned.version &&
+      run.filters.version.startsWith(`${(await r2Plan(T)).people.version}|at:`) && run.table_id === tables.people && run.companies_table_id === tables.companies &&
+      run.company_source_id === null, JSON.stringify(started).slice(0, 600));
+  const src = await one(`SELECT table_id, kind, label, meta FROM enrich_sources WHERE id = $1`, [run.source_id]);
+  check("its delivery: on the People table, labelled Find People from LinkedIn (Clay): at its companies",
+    src?.table_id === tables.people && src.kind === "clay" && src.label === CLAY_LABELS.peopleAtCompanies && src.meta.clay_run_id === run.id && src.meta.phase === "at_companies",
+    JSON.stringify(src));
+  check("one query: the first role, batch 1, the 3 lowest rows of the 5 ready by their domains in the job's block (T3), the held person at the third left out first",
+    run.queries.length === 1 && firstQ.role === roles[0] && firstQ.batch === 1 && same(firstQ.rows, ready.slice(0, 3)) && same(firstQ.domains, [5, 6, 7].map(r2Domain)) &&
+      firstQ.text.includes(`experiences.any(\n    is_current = true\n    and company.domain in ("${r2Domain(5)}", "${r2Domain(6)}", "${r2Domain(7)}")\n`) &&
+      /\n  and clay\.exclude_people_identifiers\(\("https:\/\/www\.linkedin\.example\/in\/cltest-r2-held7"/.test(firstQ.text) && firstQ.held >= 1 &&
+      !firstQ.base.includes("exclude_people_identifiers") && firstQ.search_id === null && /\nlimit 1 by clay_company_id/.test(firstQ.text),
+    JSON.stringify(firstQ ? { ...firstQ, text: firstQ.text.slice(0, 300) } : null));
+  check("its filters: run 2's (the keyword union rule_match reads, recheck_days, batch_ids, the parts), the companies it asks (3) and leaves (2), and a note on those",
+    run.filters.keywords.union.includes(E_KEYWORD) && run.filters.recheck_days === 90 && run.filters.batch_ids === 100 && run.filters.parts?.template === "T3" &&
+      run.filters.people_per_company === 1 && same(run.filters.companies, { asked: 3, waiting: 2, counts: { ...planned.counts } }) && planned.counts.ready === 5 &&
+      planned.counts.passing === 9 && run.filters.notes.some((n) => n.startsWith("2 more ready companies wait for a later pull")), JSON.stringify(run.filters.companies));
+  const asks = await all(`SELECT * FROM clay_company_asks WHERE client_tag = $1 AND last_run_id = $2 ORDER BY company_row_id`, [T, run.id]);
+  check("an asks row for each company asked: asking, this pull the last to ask, no role asked yet, the client's roles to ask, the domain sent; none for those left",
+    asks.length === 3 && same(asks.map((a) => Number(a.company_row_id)), ready.slice(0, 3)) &&
+      asks.every((a, i) => a.state === "asking" && a.demo === false && a.domain === r2Domain(5 + i) && a.roles_done.length === 0 && a.roles_total === roles.length &&
+        a.settled_why === null && Date.now() - Date.parse(a.round_started_at) < 60_000) &&
+      !(await r2Ask(ready[3])) && !(await r2Ask(ready[4])), JSON.stringify(asks));
+  const counted = await atCompaniesCounts(pool, { tag: T, roles });
+  r = await r2Start(T, { size: 3 });
+  const r1b = await pStart(T, { size: 25 });
+  check("while it is open: its companies are in another run (overlap), and another run 2 or a run 1 is refused (pull_active), naming run 2",
+    counted?.overlap === 3 && counted.ready === 2 && r.code === "pull_active" && /already has a Find People from LinkedIn \(Clay\): at its companies pull going/.test(r.error) &&
+      r1b.code === "pull_active" && /at its companies pull going/.test(r1b.error), JSON.stringify({ counted, r, r1b }));
+  // The engine reads the pull the Start made: a person at the second company (by its name) goes under its row.
+  const g = scriptedRig({ pages: [[r2Person(901, "Madeup Rtwo Firm 6")]] });
+  await eSlice(run.id, g.clientFor);
+  const ran = await eRun(run.id);
+  const p901 = await one(`SELECT id FROM enrich_rows WHERE table_id = $1 AND row_key = 'clay:770000901'`, [tables.people]);
+  check("the engine works it: the person Clay returns at the second company asked about is written under that row (matched by name)",
+    ran.fetched === 1 && ran.written === 1 && ran.progress?.matched?.name === 1 && p901 && (await pRaw(p901.id)).company_row === String(ready[1]),
+    JSON.stringify({ st: ran.status, f: ran.fetched, w: ran.written, m: ran.progress?.matched }));
+  await cancelClayRun(pool, { id: run.id });
+
+  section("P2c. The next Start: a round carried on at its next role, a settled one begun again, a recent one left");
+  // As the engine will mark it: the first role asked at the first company (nobody found). The second now has someone
+  // being worked (the person just written); the third is still asking with no role marked.
+  await pool.query(`UPDATE clay_company_asks SET roles_done = $2, last_asked_at = now() WHERE company_row_id = $1 AND demo = false`, [ready[0], [roles[0]]]);
+  const first0 = await r2Ask(ready[0]);
+  const old = await r2Company(tables, T, 10);
+  await pool.query(
+    `INSERT INTO clay_company_asks (company_row_id, demo, client_tag, domain, roles_done, roles_total, state, settled_why, settled_at, found_row_id, refused, round_started_at)
+     VALUES ($1, false, $2, $3, $4, $5, 'settled', 'all_roles', now() - interval '120 days', 424242, 'made-up words', now() - interval '130 days')`,
+    [old, T, r2Domain(10), roles, roles.length]
+  );
+  const next = (await r2Start(T, { size: 40 })).run;
+  const qOf = (rowId) => next?.queries?.find((q) => q.rows.includes(rowId)) ?? null;
+  const a0 = await r2Ask(ready[0]);
+  const aOld = await r2Ask(old);
+  check("the queries: the company carrying on its round asked its next role first; the others (one carrying on with no role marked, two new, one begun again) the first role, lowest row first",
+    next?.queries.length === 2 && qOf(ready[0])?.role === roles[1] && same(qOf(ready[0])?.rows, [ready[0]]) && next.queries[0].role === roles[1] &&
+      qOf(ready[2])?.role === roles[0] && same(qOf(ready[2])?.rows, [ready[2], ready[3], ready[4], old]) && !qOf(ready[1]) && !qOf(recent),
+    JSON.stringify(next?.queries?.map((q) => ({ role: q.role, rows: q.rows }))));
+  check("... its asks rows: the round carried on keeps its roles asked and its start, this pull now the last to ask",
+    a0?.state === "asking" && same(a0.roles_done, [roles[0]]) && a0.round_started_at.getTime() === first0.round_started_at.getTime() && a0.last_run_id === next.id &&
+      a0.roles_total === roles.length, JSON.stringify(a0));
+  check("... the settled one begun again: no role asked, nothing found or refused, not settled, its round started now",
+    aOld?.state === "asking" && aOld.roles_done.length === 0 && aOld.settled_why === null && aOld.settled_at === null && aOld.found_row_id === null && aOld.refused === null &&
+      Date.now() - aOld.round_started_at.getTime() < 60_000 && aOld.last_run_id === next.id && aOld.roles_total === roles.length, JSON.stringify(aOld));
+  check("... the one asked 10 days ago is left as it was", (await r2Ask(recent))?.state === "settled" && (await r2Ask(recent)).last_run_id === null);
+  await cancelClayRun(pool, { id: next.id });
+
+  section("P2d. Nothing written when it can't start: a company settled between the read and the lock, and a Start rolled back with its transaction");
+  const was = await r2Written(T);
+  r = await r2Start(T, {
+    size: 40,
+    onCompaniesRead: async () => {
+      await pool.query(`UPDATE clay_company_asks SET state = 'settled', settled_why = 'found', settled_at = now() WHERE company_row_id = $1 AND demo = false`, [ready[0]]);
+    },
+  });
+  check("a company carrying on its round settled by another session meanwhile: refused (409 companies_changed), in plain words, nothing written",
+    r.status === 409 && r.code === "companies_changed" && /One of CLTEST_R2A's companies this pull would ask about was settled while it was being made/.test(r.error) &&
+      same(await r2Written(T), was), JSON.stringify(r));
+  await pool.query(`UPDATE clay_company_asks SET state = 'asking', settled_why = NULL, settled_at = NULL WHERE company_row_id = $1 AND demo = false`, [ready[0]]);
+  const askedBefore = await all(`SELECT company_row_id, last_run_id FROM clay_company_asks WHERE client_tag = $1 ORDER BY 1`, [T]);
+  const failed = await failure(inTx(pool, async (c) => {
+    const s = await startClayPull(c, { tag: T, kind: "people", who: "companies", mode: "live", size: 40, worker: r2Worker() });
+    throw Object.assign(new Error("rolled back on purpose"), { started: s });
+  }));
+  check("a Start whose transaction rolls back: its pull, delivery and asks rows go with it",
+    failed?.message === "rolled back on purpose" && failed.started?.run?.id && !(await eRun(failed.started.run.id)) && same(await r2Written(T), was) &&
+      same(await all(`SELECT company_row_id, last_run_id FROM clay_company_asks WHERE client_tag = $1 ORDER BY 1`, [T]), askedBefore),
+    JSON.stringify({ msg: failed?.message, started: failed?.started?.code ?? failed?.started?.run?.id }));
+
+  section("P2e. How many it asks (pure): the size, and the 100 queries a pull holds with every role still to ask");
+  const fake = (n, from = 0, over = {}) =>
+    Array.from({ length: n }, (_, i) => ({ row_id: 5000 + from + i, domain: `cltest-r2-many${from + i}.example`, company: null, resuming: false, roles_done: [], role: roles[0], ...over }));
+  const one1 = { ...planned.parts, batchIds: 1 };
+  const capped = atCompaniesFirst({ parts: one1, companies: fake(120), size: 1000 });
+  const most = Math.floor(100 / roles.length);
+  check("one company a query and every role still to ask: as many as 100 queries hold (the rest wait, with a note)",
+    capped.asked.length === most && capped.queries.length === most && capped.queriesNeeded === most * roles.length && capped.waiting.length === 120 - most &&
+      capped.notes.some((n) => n.startsWith(`${120 - most} more ready companies wait for a later pull`)) && capped.blockers.length === 0,
+    JSON.stringify({ a: capped.asked.length, q: capped.queries.length, n: capped.queriesNeeded, w: capped.waiting.length }));
+  const sized = atCompaniesFirst({ parts: planned.parts, companies: fake(120), size: 7 });
+  check("... and never more companies than the size", sized.asked.length === 7 && sized.waiting.length === 113 && sized.queries.length === 1 && same(sized.asked, fake(7).map((c) => c.row_id)));
+  const later = fake(10, 500, { resuming: true, roles_done: [roles[0]], role: roles[1] });
+  const mixed = atCompaniesFirst({ parts: one1, companies: [...later, ...fake(120)], size: 1000 });
+  const restMost = Math.floor((100 - 10 * (roles.length - 1)) / roles.length);
+  check("... a round carried on takes its room first (its roles still to ask), the new ones the rest",
+    mixed.queries.slice(0, 10).every((q) => q.role === roles[1]) && mixed.asked.length === 10 + restMost && mixed.queriesNeeded <= 100 && mixed.queries.length === 10 + restMost,
+    JSON.stringify({ a: mixed.asked.length, q: mixed.queries.length, n: mixed.queriesNeeded }));
+  check("the size offered: at_companies.run_size, or the people pulls' own when it is 0",
+    atCompaniesDefaultSize(await settingsNow()) === 200 &&
+      atCompaniesDefaultSize({ clay_search: { at_companies: { run_size: 0 }, run_sizes: { people: 123 } } }) === 123);
+
+  section("P2f. The version: a title moves it, a new company never does; run 1's moves with neither run-2 setting");
+  const v1 = await r2Plan(T);
+  await r2Company(tables, T, 11);
+  const v2 = await r2Plan(T);
+  await pool.query(
+    `UPDATE client_linkedin_settings SET clay_filters = jsonb_set(clay_filters, '{titles}', $2::jsonb) WHERE client_tag = $1 AND kind = 'people'`,
+    [T, JSON.stringify(["Facilities Manager", "Office Manager", "Owner", "Building Manager"])]
+  );
+  const v3 = await r2Plan(T);
+  await switches({ extra: { at_companies: { recheck_days: 30 } } });
+  const v4 = await r2Plan(T);
+  await switches({ extra: { at_companies: { recheck_days: 90 } } });
+  check("a new company: the same version (the company list is never in it); a title: a new one; recheck_days: a new run-2 version, run 1's as it was",
+    v1.at.version === v2.at.version && v2.at.counts.ready === v1.at.counts.ready + 1 && v3.at.version !== v2.at.version && v3.people.version !== v2.people.version &&
+      v4.at.version !== v3.at.version && v4.people.version === v3.people.version && v1.at.version === atCompaniesVersion(v1.people.version, v1.at.parts, 90),
+    JSON.stringify([v1.at.version, v2.at.version, v3.at.version, v4.at.version]));
+  r = await r2Start(T, { version: v1.at.version });
+  check("a Start with the version from before the title change: 409 changed, nothing written", r.code === "changed" && r.changed === true && same(await r2Written(T), was),
+    JSON.stringify(r));
+
+  section("P8b. The routes: run 2 on the Find People sheet (who companies)");
+  const { T: RT, route, call } = loader();
+  const setup = await route("clay/search/setup");
+  const runs = await route("clay/search/runs");
+  const C = R2_TAGS.route;
+  const tablesC = await inTx(pool, (c) => ensurePipelineTables(c, C));
+  for (const n of [1, 2, 3]) await r2Company(tablesC, C, n);
+  const heartbeat = (caps) => ({
+    id: "routes-test", online: true, seconds_ago: 2, info: { capabilities: caps, clay: { key: true, demo: false, workspace: { id: E_WS, name: "Made-up workspace" } } },
+  });
+  RT.worker = heartbeat(["company_runs", "pipeline_v2", "clay_search", CLAY_AT_COMPANIES_CAPABILITY]);
+  RT.role = "manager";
+  const s = await call(setup.GET, { query: { tag: C, kind: "people" } });
+  const a = s.body?.atCompanies;
+  check("the people panel reads run 2: its label and version, the companies counted (3 ready), the size offered (200), what it would ask, its sample query (T3), the worker ready",
+    s.status === 200 && a?.label === CLAY_LABELS.peopleAtCompanies && a.version.startsWith(`${s.body.plan.version}|at:`) && a.counts?.ready === 3 && a.counts.passing === 3 &&
+      a.sizes.default === 200 && a.sizes.max === 50000 && a.asked === 3 && a.waiting === 0 && a.firstQueries === 1 && a.queriesNeeded === a.roles.length &&
+      a.sample?.companies === 3 && a.sample.text.includes(`company.domain in ("${r2Domain(1)}", "${r2Domain(2)}", "${r2Domain(3)}")`) && a.sample.role === a.roles[0]?.role &&
+      same(a.places, ["Illinois (United States)"]) && a.recheckDays === 90 && a.batchIds === 100 && a.queryChars === 12000 && a.worker.ready === true &&
+      s.body.worker.atCompanies === true && a.blockers.length === 0 && s.body.atCompaniesError === null && !safeJson(s.body).includes(KEY),
+    JSON.stringify({ st: s.status, a: a ? { ...a, sample: a.sample ? { ...a.sample, text: a.sample.text.slice(0, 200) } : null } : null, err: s.body?.atCompaniesError }).slice(0, 900));
+  const sCo = await call(setup.GET, { query: { tag: C, kind: "companies" } });
+  check("... the companies panel has no run 2", sCo.status === 200 && sCo.body.atCompanies === null && sCo.body.atCompaniesError === null);
+  RT.worker = heartbeat(["company_runs", "pipeline_v2", "clay_search"]);
+  const sOld = await call(setup.GET, { query: { tag: C, kind: "people" } });
+  const oldPost = await call(runs.POST, { body: { tag: C, kind: "people", who: "companies", mode: "live", size: 25, version: a?.version } });
+  check("a worker that doesn't run run 2: the panel says why, and a Start is refused (409 worker_at_companies)",
+    sOld.body.worker.atCompanies === false && sOld.body.atCompanies?.worker.ready === false && /Deploy the latest worker first/.test(sOld.body.atCompanies.worker.why ?? "") &&
+      !/nothing was started/.test(sOld.body.atCompanies.worker.why ?? "") && oldPost.status === 409 && oldPost.body.code === "worker_at_companies", JSON.stringify({ w: sOld.body.atCompanies?.worker, p: oldPost.body }));
+  RT.worker = heartbeat(["company_runs", "pipeline_v2", "clay_search", CLAY_AT_COMPANIES_CAPABILITY]);
+  const badWho = await call(runs.POST, { body: { tag: C, kind: "people", who: "everyone", mode: "live", size: 25, version: a?.version } });
+  const coWho = await call(runs.POST, { body: { tag: C, kind: "companies", who: "companies", mode: "live", size: 25, version: a?.version } });
+  const wrongV = await call(runs.POST, { body: { tag: C, kind: "people", who: "companies", mode: "live", size: 25, version: s.body.plan?.version } });
+  check("who other than places or companies, or companies for Find Companies: 400; run 1's version sent for run 2: 409 changed",
+    badWho.status === 400 && /who must be places/.test(badWho.body.error) && coWho.status === 400 && /Only Find People/.test(coWho.body.error) &&
+      wrongV.status === 409 && wrongV.body.changed === true, JSON.stringify([badWho.body, coWho.body, wrongV.body]));
+  RT.audits = [];
+  const st = await call(runs.POST, { body: { tag: C, kind: "people", who: "companies", mode: "live", size: 25, version: a?.version } });
+  check("a run-2 Start: 201, its pull listed as run 2 (phase at_companies), the audit line naming run 2 and the companies it asks about",
+    st.status === 201 && st.body.run?.phase === "at_companies" && st.body.run.kind === "people" && st.body.run.size_requested === 25 &&
+      RT.audits.some((x) => x.action === "clay_search_run" && x.details.includes(`${C}: live ${CLAY_LABELS.peopleAtCompanies} pull of up to 25 results queued, 1 query asking about 3 companies`)),
+    JSON.stringify({ st: st.status, run: st.body.run ? { phase: st.body.run.phase } : st.body, audits: RT.audits }));
+  const again = await call(runs.POST, { body: { tag: C, kind: "people", who: "companies", mode: "live", size: 25, version: a?.version } });
+  const run1R = await call(runs.POST, { body: { tag: C, kind: "people", mode: "live", size: 25, version: s.body.plan?.version } });
+  check("while it is going: another run 2 and a run 1 are refused (409 pull_active), naming run 2",
+    again.status === 409 && again.body.code === "pull_active" && /at its companies pull going/.test(again.body.error) && run1R.status === 409 && run1R.body.code === "pull_active",
+    JSON.stringify([again.body, run1R.body]));
+  const poll = await call(runs.GET, { query: { tag: C, kind: "people" } });
+  check("the poll lists it as run 2", poll.status === 200 && poll.body.runs[0]?.id === st.body.run.id && poll.body.runs[0].phase === "at_companies");
+  await cancelClayRun(pool, { id: st.body.run.id });
+  RT.audits = [];
+  const plain = await call(runs.POST, { body: { tag: C, kind: "people", mode: "live", size: 25, version: s.body.plan?.version } });
+  check("a Start with no who (a page from before): run 1 as before (phase none, its audit line run 1's)",
+    plain.status === 201 && plain.body.run?.phase === null && RT.audits.some((x) => x.details.includes(`live ${CLAY_LABELS.people} pull of up to 25 results queued`) && !x.details.includes("asking about")),
+    JSON.stringify({ st: plain.status, b: plain.body?.error, audits: RT.audits }));
+  await cancelClayRun(pool, { id: plain.body.run?.id });
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+  RT.role = null;
 }
 
 // ── P9. Run 2's companies (scripts/lib/clay/companies.mjs): seeded rows, no Clay ─
@@ -3484,6 +3874,7 @@ async function eCleanup() {
   const runIds = (await all(`SELECT id FROM clay_runs WHERE client_tag = ANY($1::text[])`, [tags])).map((x) => x.id);
   await pool.query(`DELETE FROM clay_client_records WHERE client_tag = ANY($1::text[])`, [tags]);
   await pool.query(`DELETE FROM clay_records WHERE first_run_id = ANY($1::uuid[])`, [runIds]);
+  await pool.query(`DELETE FROM clay_company_asks WHERE client_tag = ANY($1::text[])`, [tags]);
   await pool.query(`DELETE FROM clay_runs WHERE client_tag = ANY($1::text[])`, [tags]);
   await pool.query(`DELETE FROM enrich_memory WHERE client_tag = ANY($1::text[]) OR table_id = ANY($2::uuid[])`, [tags, tables]);
   await pool.query(`DELETE FROM enrich_tables WHERE id = ANY($1::uuid[])`, [tables]);
@@ -3600,6 +3991,7 @@ try {
   await partE();
   await partR();
   await partP();
+  await partR2();
   await partP9();
   await eRestore();
   await partS();

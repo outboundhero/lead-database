@@ -14,6 +14,12 @@
 //     run Clay searches, Clay paused after a 402, and the reserve of the
 //     period's results. In a lead run the first two need our team, the last
 //     two make the step wait.
+//   Run 2, "Find People from LinkedIn (Clay): at its companies", started from
+//     the Clay tab's Find People sheet (start.mjs, who "companies"): a worker
+//     whose heartbeat doesn't list clay_at_companies (atCompaniesWorkerRefusal),
+//     and no company to ask about, or none counted in time
+//     (atCompaniesNoneRefusal). The switches, the pause and the reserve are run
+//     1's, above.
 //
 // Plain JavaScript: the routes, the worker and the tests share it.
 
@@ -22,6 +28,15 @@ import { pauseText, RESERVE_PCT, startRoom } from "./quota.mjs";
 
 /** The enrich-worker's capability for Clay searches (its heartbeat lists it once the Clay loop is in, phase 2). */
 export const CLAY_SEARCH_CAPABILITY = "clay_search";
+
+/**
+ * The enrich-worker's capability for run 2 ("Find People from LinkedIn (Clay): at its companies", 161): its heartbeat
+ * lists it once its Clay loop works a run-2 pull's roles one after another. A run-2 pull is refused until then, so no
+ * older worker ever reads one.
+ */
+export const CLAY_AT_COMPANIES_CAPABILITY = "clay_at_companies";
+
+const fmt = (/** @type {number} */ n) => Number(n).toLocaleString("en-US");
 
 /**
  * Why a Clay search of this kind can't run for the client now, or null.
@@ -82,4 +97,64 @@ export function clayStateRefusal({ workerKey, workerCapable, pause = null, quota
   const room = startRoom({ size, quota, pct });
   if (!room.ok) return { code: "clay_quota", error: `${room.reason} Nothing was started.`, largest: room.largest };
   return null;
+}
+
+/**
+ * Why the worker can't run a run-2 pull ("Find People from LinkedIn (Clay): at its companies"), or null: its heartbeat
+ * must list clay_at_companies. Checked after the worker's other checks (start.mjs modeRefusal), so a worker that is
+ * off, or can't do Clay searches at all, is named as such first.
+ *
+ * @param {boolean} capable  the heartbeat lists CLAY_AT_COMPANIES_CAPABILITY (start.mjs clayWorkerView's atCompanies)
+ * @returns {{ code: "worker_at_companies", error: string } | null}
+ */
+export function atCompaniesWorkerRefusal(capable) {
+  if (capable === true) return null;
+  return {
+    code: "worker_at_companies",
+    error: "The worker that is running can't look for people at a client's own companies yet (Find People from LinkedIn (Clay): at its companies), so nothing was started. Deploy the latest worker first.",
+  };
+}
+
+/**
+ * Why run 2 has no company to ask Clay about, in plain words: none of the client's companies passes its rules with its
+ * office inside its area, or every one that does is left out, each reason with how many (companies.mjs
+ * atCompaniesCounts, in its order); or, when the companies could not be counted within the read's own time limit,
+ * that (never read as "none").
+ *
+ * @param {string} tag
+ * @param {import("./companies.mjs").AtCompaniesCounts | null} counts
+ * @param {{ recheckDays?: number }} [opts]  recheckDays: clay_search.at_companies.recheck_days, named in the words
+ * @returns {{ code: "no_companies" | "not_counted", error: string }}
+ */
+export function atCompaniesNoneRefusal(tag, counts, { recheckDays = 90 } = {}) {
+  const t = normTag(tag);
+  if (!counts) {
+    return {
+      code: "not_counted",
+      error: `${t}'s companies could not be counted in time, so nothing was started. Try again in a minute.`,
+    };
+  }
+  if (!counts.passing) {
+    return {
+      code: "no_companies",
+      error: `There is no company to ask Clay about, so nothing was started: none of ${t}'s companies passes its rules with its office inside its area yet.`,
+    };
+  }
+  /** @type {Array<[number, string, string]>} how many, the words for one, the words for more */
+  const reasons = [
+    [counts.firstPass, "is still in its first pass", "are still in their first pass"],
+    [counts.noDomain, "has no website domain", "have no website domain"],
+    [counts.goodLead, "already has a good person lead", "already have a good person lead"],
+    [counts.inWork, "has someone still being worked", "have someone still being worked"],
+    [counts.overlap, "is in another run", "are in another run"],
+    [counts.recent, `was asked in the last ${fmt(recheckDays)} days, or has had every role asked`, `were asked in the last ${fmt(recheckDays)} days, or have had every role asked`],
+    [counts.blocked, "has a web address Clay can't be asked about, or one of the client's excluded keywords", "have a web address Clay can't be asked about, or one of the client's excluded keywords"],
+    [counts.shared, "shares its domain with another of the client's companies", "share their domain with another of the client's companies"],
+  ];
+  const why = reasons.filter(([n]) => Number(n) > 0).map(([n, one, more]) => `${fmt(n)} ${Number(n) === 1 ? one : more}`);
+  const of = counts.passing === 1 ? `the one company of ${t}'s that passes its rules` : `${t}'s ${fmt(counts.passing)} companies that pass its rules`;
+  return {
+    code: "no_companies",
+    error: `There is no company to ask Clay about, so nothing was started: of ${of}, ${why.length ? why.join(", ") : "none is ready"}.`,
+  };
 }

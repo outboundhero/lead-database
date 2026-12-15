@@ -30,26 +30,67 @@
 // the Companies table for the company rows built from their jobs) and the
 // queued clay_runs row.
 //
+// A Find People pull looks for one of two kinds of people (`who`), chosen on
+// the Clay tab's Find People sheet:
+//   places     run 1, the pull as it has always been: people who live in the
+//              client's places, by title (the default: a lead run's Clay step
+//              and a page that sends no `who` start this one);
+//   companies  run 2, "Find People from LinkedIn (Clay): at its companies":
+//              people at the client's own companies that pass its rules, sit
+//              inside its area, have a domain Clay can take and no good person
+//              lead yet, and are not asked recently, in work or in another run
+//              (companies.mjs). Run 1's blockers don't apply (no places is no
+//              reason); run 2's do: its parts (query.mjs atCompaniesParts: no
+//              titles or seniority, no country, the starter keywords), no
+//              company to ask about (or none counted in time), and a worker
+//              whose heartbeat doesn't list clay_at_companies. The switches,
+//              one open people pull per client (run 1 or run 2), the worker,
+//              Clay's pause and its reserve are run 1's. Its version is the
+//              people plan's and its own parts' (atCompaniesVersion): a title
+//              change moves it, a new company never does. The pull asks each
+//              company its own next role (a new round: the client's first
+//              role) for at most `size` companies, with room kept in the 100
+//              queries a pull holds for every role still to come; the later
+//              roles are the worker's to add as each role's searches end, so
+//              no run-2 pull starts until the worker's heartbeat lists
+//              clay_at_companies. In the same transaction it writes the
+//              companies' asks rows (clay_company_asks, 161): asking, this
+//              pull the last to ask, a new round started where one had
+//              settled, a round in progress carried on.
+//
 // Plain JavaScript: the Next.js routes and the worker share it. Every query
 // runs on the caller's client, inside the caller's transaction.
 
+import { createHash } from "node:crypto";
 import { linkedinSettingsFor } from "../aiark/linkedin-settings.mjs";
-import { clientInfo, WORKER_ONLINE_WITHIN_S } from "../aiark/start-run.mjs";
+import { clientInfo, targetingOf, WORKER_ONLINE_WITHIN_S } from "../aiark/start-run.mjs";
 import { CLIENT_RUN_FILTER_KEY, clientRunLink } from "../client-runs/link.mjs";
 import { geoFor } from "../enrich/client-checks.mjs";
 import { originalsSummary } from "../enrich/compile-original.mjs";
-import { settingsFrom } from "../enrich/settings.mjs";
+import { normTag, settingsFrom } from "../enrich/settings.mjs";
 import { ensurePipelineTables, hasRetiredV1, lockPipelineTables, variantFor } from "../enrich/templates.mjs";
+import { AT_COMPANIES_TIMEOUT_MS, atCompaniesRead } from "./companies.mjs";
 import { DEMO_WORKSPACE } from "./demo.mjs";
 import { CLAY_LABELS } from "./labels.mjs";
 import { linkedinKey, linkedinUrlOf } from "./map.mjs";
-import { companyQueryPlan, notCovered, peopleQueryPlan } from "./query.mjs";
+import {
+  AT_INLINE_IDS_MAX, atCompaniesParts, atCompaniesQueries, companyQueryPlan, notCovered, PEOPLE_EXCLUDE_FN, peopleQueryPlan, QUERIES_MAX, withHeld,
+} from "./query.mjs";
 import { readClayQuota, roomOf, workspaceIdOf } from "./quota.mjs";
-import { CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal } from "./refusals.mjs";
+import {
+  atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal,
+} from "./refusals.mjs";
 
 /** The two kinds of Clay pull, both built. */
 export const CLAY_KINDS = Object.freeze(["companies", "people"]);
 export const CLAY_KINDS_BUILT = Object.freeze(["companies", "people"]);
+/**
+ * Who a Find People from LinkedIn (Clay) pull looks for: "places", run 1 (people who live in the client's places, by
+ * title: the pull as it has always been, and the default), or "companies", run 2 ("Find People from LinkedIn (Clay):
+ * at its companies": people at the client's own companies that have no good person lead yet). Companies pulls are
+ * "places" only.
+ */
+export const CLAY_WHO = Object.freeze(["places", "companies"]);
 /** A pull reads 1 to 50,000 results (clay_runs.size_requested). No other cap: the reserve is the one limit. */
 export const CLAY_SIZE_MAX = 50_000;
 /** The sizes the Clay tab offers beside its own number. */
@@ -88,8 +129,9 @@ export async function clayWorkerNow(db) {
 
 /**
  * What the worker can do for Clay pulls, read from its heartbeat: online,
- * its capabilities, whether it holds CLAY_API_KEY (never the key) or runs
- * demo pulls, and the key's workspace (read once, free).
+ * its capabilities (atCompanies: it works run 2's roles, clay_at_companies),
+ * whether it holds CLAY_API_KEY (never the key) or runs demo pulls, and the
+ * key's workspace (read once, free).
  *
  * @param {WorkerNow | null} w
  */
@@ -100,6 +142,7 @@ export function clayWorkerView(w) {
     online: Boolean(w?.online),
     pipeline: can("pipeline_v2"),
     capable: can(CLAY_SEARCH_CAPABILITY),
+    atCompanies: can(CLAY_AT_COMPANIES_CAPABILITY),
     key: w?.clay?.key === true,
     demo: w?.clay?.demo === true,
     workspace: ws && typeof ws.id === "string" && workspaceIdOf(ws.id) ? { id: ws.id, name: typeof ws.name === "string" ? ws.name : null } : null,
@@ -404,7 +447,7 @@ export function clayRunFilters({ effective, plan, version, link = null, tracks =
  * notes, and one person a company. Its keywords record says how many standard
  * keywords went into every one of `queries` (the person's headline and about)
  * and how many of the union no sent one covers: all of them are checked after
- * the pull. Pure; nothing calls it until a run-2 pull can start.
+ * the pull. Pure; createClayRun keeps it on a run-2 pull.
  *
  * @param {{ effective: any, plan: any, parts: import("./query.mjs").AtCompaniesParts, version: string, link?: any, tracks?: any,
  *           recheckDays?: number, queries?: Array<{ keywords?: number }> }} p
@@ -444,6 +487,252 @@ export function atCompaniesRunFilters({ effective, plan, parts, version, link = 
   };
 }
 
+// ── Run 2: Find People from LinkedIn (Clay): at its companies ───────────────
+
+/**
+ * The size a run-2 pull is offered at on the Find People sheet: clay_search.at_companies.run_size, or, when that is 0
+ * (no run 2 in a lead run), the people pulls' own (run_sizes.people). The most Clay results the pull may use.
+ *
+ * @param {ReturnType<typeof settingsFrom>} settings
+ */
+export function atCompaniesDefaultSize(settings) {
+  const cs = settings.clay_search;
+  return cs.at_companies.run_size >= 1 ? cs.at_companies.run_size : cs.run_sizes.people;
+}
+
+/**
+ * Run 2's version: the people plan's (clayPlanVersion: the lists, places, keywords, rules and query settings) followed
+ * by a hash of what run 2's queries are built from (atCompaniesParts: the roles and their titles, the title match, the
+ * titles left out, seniority, the company types left out, the size cap, the standard keywords, where the people live,
+ * run 2's longest query, companies a query and held addresses a query), recheck_days and batch_ids. Never the company
+ * list, which is read again at the Start: a new company never changes it, a title change always does.
+ *
+ * @param {string} peopleVersion  clayPlan's version for people
+ * @param {import("./query.mjs").AtCompaniesParts} parts
+ * @param {number} recheckDays  clay_search.at_companies.recheck_days
+ */
+export function atCompaniesVersion(peopleVersion, parts, recheckDays) {
+  const h = createHash("sha256").update(JSON.stringify({ parts, recheck_days: recheckDays, batch_ids: parts.batchIds })).digest("hex").slice(0, 16);
+  return `${peopleVersion}|at:${h}`;
+}
+
+/** atCompaniesQueries' notes on companies left for the next pull: replaced by one note for the pull as a whole. */
+const WAITS_NOTE = /\bwaits? for the next pull\b/;
+
+/**
+ * Run 2's first queries for the companies given (companies.mjs atCompaniesFor's, in its order: those resuming a round
+ * first, then the lowest row id), with no held address yet (atCompaniesHeld adds them). Each company is asked its own
+ * next role (a new round: the client's first role), so the companies are grouped by that role, the groups in the order
+ * of their first company, and each group's batches are atCompaniesQueries' for that role: room is kept for every role
+ * still to come after it (the worker adds those as each role's searches end) in the queries a pull holds
+ * (QUERIES_MAX), and at most `size` companies are asked in all (a query gives at most one person a company: limit 1 by
+ * clay_company_id). The rest wait for a later pull. A group that can't be asked (a role too long to ask, no room left)
+ * waits, with its reason a note; when nothing is asked at all, the reasons are the blockers. Pure.
+ *
+ * @param {{ parts: import("./query.mjs").AtCompaniesParts, companies: import("./companies.mjs").AtCompany[], size: number }} p
+ * @returns {{ queries: import("./query.mjs").AtCompaniesQuery[], asked: number[], waiting: number[],
+ *             left: Array<{ row_id: number, domain: string, why: string }>, blockers: string[], notes: string[], queriesNeeded: number }}
+ *   asked: the companies in the queries, in their order; waiting: those for a later pull; left: those that can't be
+ *   asked (atCompaniesQueries' reasons); queriesNeeded: the queries the asked companies need over every role to come
+ */
+export function atCompaniesFirst({ parts, companies, size }) {
+  const order = parts.roles.map((r) => r.role);
+  /** @type {Map<string, import("./companies.mjs").AtCompany[]>} */
+  const groups = new Map();
+  /** @type {Array<{ row_id: number, domain: string, why: string }>} */
+  const left = [];
+  for (const c of Array.isArray(companies) ? companies : []) {
+    const done = Array.isArray(c.roles_done) ? c.roles_done : [];
+    const role = c.role && order.includes(c.role) ? c.role : order.find((r) => !done.includes(r)) ?? null;
+    if (!role) {
+      left.push({ row_id: c.row_id, domain: c.domain, why: "its round has asked every role already" });
+      continue;
+    }
+    const g = groups.get(role);
+    if (g) g.push(c);
+    else groups.set(role, [c]);
+  }
+  /** @type {import("./query.mjs").AtCompaniesQuery[]} */
+  const queries = [];
+  /** @type {number[]} */
+  const asked = [];
+  /** @type {number[]} */
+  const waiting = [];
+  /** @type {string[]} */
+  const blocked = [];
+  /** @type {string[]} */
+  const notes = [];
+  const sizeMax = Math.max(0, Math.floor(Number(size) || 0));
+  let room = QUERIES_MAX;
+  let most = sizeMax;
+  let needed = 0;
+  for (const [role, rows] of groups) {
+    if (room < 1 || most < 1) {
+      waiting.push(...rows.map((c) => c.row_id));
+      continue;
+    }
+    const res = atCompaniesQueries({ parts, role, rows, queriesLeft: room, size: most });
+    queries.push(...res.queries);
+    asked.push(...res.asked);
+    waiting.push(...res.waiting);
+    left.push(...res.left);
+    for (const b of res.blockers) if (!blocked.includes(b)) blocked.push(b);
+    for (const n of res.notes) if (!WAITS_NOTE.test(n) && !notes.includes(n)) notes.push(n);
+    room -= res.queriesNeeded;
+    most -= res.asked.length;
+    needed += res.queriesNeeded;
+  }
+  if (!queries.length) return { queries, asked, waiting, left, blockers: blocked, notes, queriesNeeded: 0 };
+  for (const b of blocked) notes.push(`Some of the client's companies wait for a later pull: ${b}`);
+  if (waiting.length) {
+    notes.push(
+      `${fmt(waiting.length)} more ready ${waiting.length === 1 ? "company waits" : "companies wait"} for a later pull: a pull asks at most as many companies as its size (${fmt(sizeMax)}), and only as many as its ${fmt(QUERIES_MAX)} queries hold with every role still to ask.`
+    );
+  }
+  return { queries, asked, waiting, left, blockers: [], notes, queriesNeeded: needed };
+}
+
+/**
+ * Run 2's queries with their held addresses: each query's batch leaves out the people the client already holds at its
+ * companies first (heldPeopleAt: under the batch's rows, then at its domains, then the newest the client holds), as
+ * many as fit in run 2's longest query and in Clay's 1,000 inline identifiers less the batch's companies (withHeld on
+ * the query's base, which never touches the company list). Only the first `only` queries (null: every one); the rest
+ * are given back as they are. Read only.
+ *
+ * @param {Db} db
+ * @param {{ tag: string, peopleTableId: string | null, demo?: boolean, parts: import("./query.mjs").AtCompaniesParts,
+ *           queries: import("./query.mjs").AtCompaniesQuery[], only?: number | null }} p
+ * @returns {Promise<import("./query.mjs").AtCompaniesQuery[]>}
+ */
+export async function atCompaniesHeld(db, { tag, peopleTableId, demo = false, parts, queries, only = null }) {
+  /** @type {import("./query.mjs").AtCompaniesQuery[]} */
+  const out = [];
+  for (const [i, q] of queries.entries()) {
+    if (only !== null && i >= only) {
+      out.push(q);
+      continue;
+    }
+    const max = Math.max(0, Math.min(parts.excludeMax, AT_INLINE_IDS_MAX - q.domains.length));
+    const held = max ? await heldPeopleAt(db, { tag, peopleTableId, rowIds: q.rows, domains: q.domains, limit: max, demo }) : [];
+    const h = withHeld(q.base, held, { limit: parts.queryChars, max, fn: PEOPLE_EXCLUDE_FN });
+    out.push({ ...q, text: h.text, chars: h.text.length, held: h.held });
+  }
+  return out;
+}
+
+/**
+ * @typedef {{
+ *   parts: import("./query.mjs").AtCompaniesParts, version: string, size: number, recheckDays: number,
+ *   counts: import("./companies.mjs").AtCompaniesCounts | null, companies: import("./companies.mjs").AtCompany[],
+ *   queries: import("./query.mjs").AtCompaniesQuery[], asked: number[], waiting: number[], left: Array<{ row_id: number, domain: string, why: string }>,
+ *   queriesNeeded: number, blockers: string[], notes: string[], refusal: { status: number, error: string, code: string } | null,
+ * }} AtCompaniesPlan
+ *   Run 2's plan for a client at a size: what its queries are built from (parts), its version, the companies counted
+ *   (null: not counted in time) and ready, the first queries and the companies they ask (the rest wait), and why it
+ *   can't start (blockers, and refusal: the Start's answer for them)
+ */
+
+/**
+ * Run 2's plan for a client ("Find People from LinkedIn (Clay): at its companies"), read only: its parts from the
+ * people plan (clayPlan's, given as `people`) and the client's rules (atCompaniesParts: the roles and titles, where the
+ * people live, the size cap), its version (atCompaniesVersion), the client's companies (companies.mjs atCompaniesRead:
+ * the counts by why each is left out, and the ready ones in order), and the first queries a pull of `size` results
+ * would make (atCompaniesFirst), with the held addresses of the first query only (`held` "sample": the sheet's sample
+ * query), of every query ("all": a Start) or of none. Blocked, in this order: run 2's parts (400 blocked), the
+ * companies not counted in time (503 not_counted), no company ready (409 no_companies, the counts in words), none of
+ * the ready ones can be asked (atCompaniesQueries' reasons).
+ *
+ * @param {Db} db
+ * @param {{ tag: string, settings: ReturnType<typeof settingsFrom>, people: { effective: any, plan: any, tableId: string | null, version: string },
+ *           demo?: boolean, geo?: any, size?: number | null, held?: "sample" | "all" | "none", clientRunId?: string | null, timeoutMs?: number }} p
+ *   size: the pull's size (null: atCompaniesDefaultSize); clientRunId: the client run asking (its own rows are never
+ *   another run's); timeoutMs: the companies read's own time limit (5 s)
+ * @returns {Promise<AtCompaniesPlan>}
+ */
+export async function atCompaniesPlan(db, { tag, settings, people, demo = false, geo = null, size = null, held = "sample", clientRunId = null,
+  timeoutMs = AT_COMPANIES_TIMEOUT_MS }) {
+  const t = normTag(tag);
+  const at = settings.clay_search.at_companies;
+  const g = geo ?? (await geoFor(db)).geo;
+  const parts = atCompaniesParts(people.plan, await targetingOf(db, t), g, settings, { tag: t, effective: people.effective });
+  const version = atCompaniesVersion(people.version, parts, at.recheck_days);
+  const most = Number.isInteger(size) && /** @type {number} */ (size) >= 1 ? /** @type {number} */ (size) : atCompaniesDefaultSize(settings);
+  const read = await atCompaniesRead(db, {
+    tag: t, demo, recheckDays: at.recheck_days, runId: clientRunId, keywords: people.plan.keywords?.union ?? [], roles: parts.roles.map((r) => r.role), timeoutMs,
+  });
+  /** @type {AtCompaniesPlan} */
+  const out = {
+    parts, version, size: most, recheckDays: at.recheck_days, counts: read?.counts ?? null, companies: read?.companies ?? [], queries: [], asked: [], waiting: [],
+    left: [], queriesNeeded: 0, blockers: [], notes: [...parts.notes], refusal: null,
+  };
+  if (parts.blockers.length) return { ...out, blockers: [...parts.blockers], refusal: { status: 400, error: parts.blockers.join(" "), code: "blocked" } };
+  if (!read || !read.companies.length) {
+    const r = atCompaniesNoneRefusal(t, read?.counts ?? null, { recheckDays: at.recheck_days });
+    return { ...out, blockers: [r.error], refusal: { status: r.code === "not_counted" ? 503 : 409, error: r.error, code: r.code } };
+  }
+  const first = atCompaniesFirst({ parts, companies: read.companies, size: most });
+  if (!first.queries.length) {
+    const why = first.blockers.length
+      ? first.blockers.join(" ")
+      : `There is no company to ask Clay about, so nothing was started: none of ${t}'s ${fmt(read.companies.length)} ready ${read.companies.length === 1 ? "company" : "companies"} can be asked (${first.left
+          .slice(0, 3)
+          .map((l) => `${l.domain || `row ${l.row_id}`}: ${l.why}`)
+          .join("; ")}${first.left.length > 3 ? `; and ${fmt(first.left.length - 3)} more` : ""}).`;
+    return {
+      ...out, left: first.left, waiting: first.waiting, blockers: [why],
+      refusal: first.blockers.length ? { status: 400, error: why, code: "blocked" } : { status: 409, error: why, code: "no_companies" },
+    };
+  }
+  const queries = held === "none"
+    ? first.queries
+    : await atCompaniesHeld(db, { tag: t, peopleTableId: people.tableId, demo, parts, queries: first.queries, only: held === "sample" ? 1 : null });
+  return {
+    ...out, queries, asked: first.asked, waiting: first.waiting, left: first.left, queriesNeeded: first.queriesNeeded, notes: [...parts.notes, ...first.notes],
+  };
+}
+
+/**
+ * How many of the companies a run-2 Start is about to ask changed since they were read, each asks row locked (FOR
+ * UPDATE, in row order) so nothing changes it until the Start commits: one read as resuming its round must still be
+ * asking, and one read as starting a round must have no asks row or a settled one. Only the sweep that settles asks
+ * (a later step) changes a row between the read and here; a Start's own writes are serialized by the client's Clay
+ * lock.
+ *
+ * @param {Db} db
+ * @param {{ companies: import("./companies.mjs").AtCompany[], asked: number[], demo: boolean }} p
+ */
+async function atCompaniesMoved(db, { companies, asked, demo }) {
+  if (!asked.length) return 0;
+  const resuming = new Map(companies.map((c) => [c.row_id, c.resuming]));
+  const { rows } = await db.query(
+    `SELECT company_row_id, state FROM clay_company_asks WHERE company_row_id = ANY($1::bigint[]) AND demo = $2 ORDER BY company_row_id FOR UPDATE`,
+    [asked, demo]
+  );
+  const state = new Map(rows.map((r) => [Number(r.company_row_id), r.state]));
+  return asked.filter((id) => (resuming.get(id) ? state.get(id) !== "asking" : state.get(id) === "asking")).length;
+}
+
+/**
+ * A run-2 pull's asks rows (clay_company_asks, 161), written with the pull: one for each company its first queries
+ * ask, keyed by its Companies row (and demo), with the domain sent, state asking and this pull the last to ask. A
+ * company whose round had settled starts a new one (no role asked, nothing found or refused, the round started now); a
+ * round in progress is carried on (its roles asked, what it found and when it began kept). roles_total is the roles
+ * asked so far and those the client has now that are still to ask, so the round ends exactly when the last of them is
+ * asked. $1 the rows (row_id, domain, total), $2 demo, $3 the client, $4 the pull.
+ */
+const ASKS_START_SQL = `
+  INSERT INTO clay_company_asks AS a (company_row_id, demo, client_tag, domain, roles_done, roles_total, state, last_run_id, round_started_at)
+  SELECT x.row_id, $2::boolean, $3, x.domain, '{}'::text[], x.total, 'asking', $4::uuid, now()
+    FROM jsonb_to_recordset($1::jsonb) AS x(row_id bigint, domain text, total smallint)
+  ON CONFLICT (company_row_id, demo) DO UPDATE
+    SET client_tag = EXCLUDED.client_tag, domain = EXCLUDED.domain, last_run_id = EXCLUDED.last_run_id, roles_total = EXCLUDED.roles_total,
+        roles_done = CASE WHEN a.state = 'settled' THEN '{}'::text[] ELSE a.roles_done END,
+        found_row_id = CASE WHEN a.state = 'settled' THEN NULL ELSE a.found_row_id END,
+        refused = CASE WHEN a.state = 'settled' THEN NULL ELSE a.refused END,
+        round_started_at = CASE WHEN a.state = 'settled' THEN now() ELSE a.round_started_at END,
+        state = 'asking', settled_why = NULL, settled_at = NULL
+  RETURNING a.company_row_id`;
+
 /**
  * Makes or updates the client's three pipeline tables, then the pull's
  * delivery (enrich_sources kind 'clay') and its queued clay_runs row. A people
@@ -451,13 +740,29 @@ export function atCompaniesRunFilters({ effective, plan, parts, version, link = 
  * the company rows built from their jobs into the Companies table
  * (companies_table_id, company_source_id). Inside the caller's transaction.
  *
+ * A run-2 pull (`atCompanies`, atCompaniesPlan's with every query's held
+ * addresses): its delivery is labelled "Find People from LinkedIn (Clay): at
+ * its companies"; it has no second delivery, since it builds no company row
+ * (each person goes under the company row asked about, which companies_table_id
+ * names); its queries are the plan's first ones, each with its role, batch,
+ * rows and domains; its filters are run 2's (atCompaniesRunFilters, so the
+ * keyword union every row's rule_match reads is kept), with the plan's notes
+ * and how many companies it asks and leaves for later; and the asks rows of the
+ * companies it asks are written in the same transaction (ASKS_START_SQL).
+ *
  * @param {Db} db
  * @param {{ tag: string, kind: "companies" | "people", mode: "live" | "demo", size: number, plan: any, effective: any, version: string,
- *           workspaceId: string | null, createdBy?: string | null, clientRun?: { id: string, step: string } | null, tracks?: any }} p
- *   tracks: the people tracks (settings.people_tracks), kept on a people pull for its rows' track and rank
+ *           workspaceId: string | null, createdBy?: string | null, clientRun?: { id: string, step: string } | null, tracks?: any,
+ *           atCompanies?: AtCompaniesPlan | null }} p
+ *   tracks: the people tracks (settings.people_tracks), kept on a people pull for its rows' track and rank;
+ *   atCompanies: run 2's plan (people only), its version the one given
  */
-export async function createClayRun(db, { tag, kind, mode, size, plan, effective, version, workspaceId, createdBy = null, clientRun = null, tracks = null }) {
+export async function createClayRun(db, { tag, kind, mode, size, plan, effective, version, workspaceId, createdBy = null, clientRun = null, tracks = null,
+  atCompanies = null }) {
   if (!CLAY_KINDS.includes(kind)) throw new Error("kind must be companies or people");
+  const at = kind === "people" ? atCompanies : null;
+  if (atCompanies && !at) throw new Error("Only a people pull looks for people at the client's companies");
+  if (at && !at.queries.length) throw new Error("A run-2 pull needs its first queries");
   const link = clientRunLink(clientRun);
   await lockPipelineTables(db, tag);
   // Compiled now, so the tables have the Clay inputs (clay_id and clay_run; person_clay_id and clay_run) before the
@@ -465,28 +770,58 @@ export async function createClayRun(db, { tag, kind, mode, size, plan, effective
   const tables = await ensurePipelineTables(db, tag);
   const { rows: [{ id }] } = await db.query(`SELECT gen_random_uuid() AS id`);
   const madeUp = mode === "demo" ? (kind === "people" ? " (made-up people)" : " (made-up companies)") : "";
-  const meta = JSON.stringify({ clay_run_id: id, mode, size });
+  const meta = JSON.stringify({ clay_run_id: id, mode, size, ...(at ? { phase: "at_companies" } : {}) });
   const tableId = kind === "people" ? tables.people : tables.companies;
   const { rows: [source] } = await db.query(
     `INSERT INTO enrich_sources (table_id, kind, label, meta, created_by) VALUES ($1, 'clay', $2, $3, $4) RETURNING id`,
-    [tableId, `${CLAY_LABELS[kind]}${madeUp}`, meta, createdBy]
+    [tableId, `${at ? CLAY_LABELS.peopleAtCompanies : CLAY_LABELS[kind]}${madeUp}`, meta, createdBy]
   );
-  const companySource = kind === "people"
+  const companySource = kind === "people" && !at
     ? (await db.query(
         `INSERT INTO enrich_sources (table_id, kind, label, meta, created_by) VALUES ($1, 'clay', $2, $3, $4) RETURNING id`,
         [tables.companies, `${CLAY_LABELS.peopleCompanies}${madeUp}`, meta, createdBy]
       )).rows[0]
     : null;
-  const queries = plan.queries.map((q) => ({
-    text: q.text, base: q.base, places: q.places, keywords: q.keywords, held: q.held, search_id: null, ...(q.role ? { role: q.role, titles: q.titles } : {}),
-  }));
+  const queries = at
+    ? at.queries.map((q) => ({
+        text: q.text, base: q.base, places: q.places, keywords: q.keywords, held: q.held, search_id: null, role: q.role, titles: q.titles, batch: q.batch,
+        rows: q.rows, domains: q.domains,
+      }))
+    : plan.queries.map((q) => ({
+        text: q.text, base: q.base, places: q.places, keywords: q.keywords, held: q.held, search_id: null, ...(q.role ? { role: q.role, titles: q.titles } : {}),
+      }));
+  const filters = at
+    ? {
+        ...atCompaniesRunFilters({ effective, plan, parts: at.parts, version, link, tracks, recheckDays: at.recheckDays, queries: at.queries }),
+        notes: at.notes,
+        companies: { asked: at.asked.length, waiting: at.waiting.length, counts: at.counts },
+      }
+    : clayRunFilters({ effective, plan, version, link, tracks: kind === "people" ? tracks : null });
   const { rows: [run] } = await db.query(
     `INSERT INTO clay_runs (id, client_tag, kind, mode, size_requested, table_id, companies_table_id, source_id, company_source_id, workspace_id,
                             queries, filters, created_by)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
     [id, tag, kind, mode, size, tableId, kind === "people" ? tables.companies : null, source.id, companySource?.id ?? null, workspaceId,
-      JSON.stringify(queries), JSON.stringify(clayRunFilters({ effective, plan, version, link, tracks: kind === "people" ? tracks : null })), createdBy]
+      JSON.stringify(queries), JSON.stringify(filters), createdBy]
   );
+  if (at) {
+    // Each company asked, once, with the domain sent: a round's roles are the ones asked so far and the client's
+    // others still to ask (a new round: all of them).
+    const order = at.parts.roles.map((r) => r.role);
+    const byRow = new Map(at.companies.map((c) => [c.row_id, c]));
+    /** @type {Map<number, { row_id: number, domain: string, total: number }>} */
+    const asks = new Map();
+    for (const q of at.queries) {
+      q.rows.forEach((rowId, i) => {
+        const c = byRow.get(rowId);
+        const done = c?.resuming && Array.isArray(c.roles_done) ? c.roles_done : [];
+        const total = done.length + order.filter((r) => !done.includes(r)).length;
+        if (!asks.has(rowId)) asks.set(rowId, { row_id: rowId, domain: q.domains[i], total: Math.min(20, Math.max(1, total)) });
+      });
+    }
+    const { rowCount } = await db.query(ASKS_START_SQL, [JSON.stringify([...asks.values()]), mode === "demo", normTag(tag), id]);
+    if (rowCount !== asks.size) throw new Error(`A run-2 pull's asks rows: ${rowCount} of ${asks.size} written`);
+  }
   return run;
 }
 
@@ -494,18 +829,36 @@ export async function createClayRun(db, { tag, kind, mode, size, plan, effective
  * Starts a client's Clay pull, or says why not. `db` is a client inside the
  * caller's transaction; nothing is written unless a pull is queued.
  *
+ * A Find People pull looks for `who`: "places" (run 1, the default) or
+ * "companies" (run 2, "Find People from LinkedIn (Clay): at its companies";
+ * see the head of this file). One people pull a client is open at a time,
+ * whichever it is.
+ *
  * @param {Db} db
  * @param {{ tag: string, kind: string, mode: string, size: number, version?: string | null, createdBy?: string | null,
- *           clientRun?: { id: string, step: string } | null, worker?: (db: Db) => Promise<WorkerNow | null>, geo?: any }} opts
- *   version: the plan's version the page loaded (null: not checked, the worker's lead runs read the current rows)
+ *           clientRun?: { id: string, step: string } | null, worker?: (db: Db) => Promise<WorkerNow | null>, geo?: any, who?: string,
+ *           atCompaniesTimeoutMs?: number, onCompaniesRead?: ((db: Db) => Promise<void>) | null }} opts
+ *   version: the plan's version the page loaded (null: not checked, the worker's lead runs read the current rows); who:
+ *   run 2's version is atCompaniesVersion's; atCompaniesTimeoutMs and onCompaniesRead: for the tests (the companies
+ *   read's own time limit; a step between the read and the lock)
  * @returns {Promise<{ run: Record<string, any> } | { status: number, error: string, code: string, changed?: true, largest?: number | null }>}
  */
 export async function startClayPull(db, opts) {
-  const { tag, kind, mode, size, version = null, createdBy = null, clientRun = null, worker = clayWorkerNow, geo = null } = opts;
+  const {
+    tag, kind, mode, size, version = null, createdBy = null, clientRun = null, worker = clayWorkerNow, geo = null, who = "places",
+    atCompaniesTimeoutMs = AT_COMPANIES_TIMEOUT_MS, onCompaniesRead = null,
+  } = opts;
   if (!CLAY_KINDS.includes(kind)) return { status: 400, error: "kind must be companies or people", code: "kind" };
   if (!CLAY_KINDS_BUILT.includes(kind)) {
     return { status: 409, error: `${CLAY_LABELS[kind]} is not built yet, so nothing was started.`, code: "not_built" };
   }
+  if (!CLAY_WHO.includes(who)) {
+    return { status: 400, error: "who must be places (people living in the client's places) or companies (people at its own companies)", code: "who" };
+  }
+  if (who === "companies" && kind !== "people") {
+    return { status: 400, error: "Only Find People from LinkedIn (Clay) can look at the client's own companies (who companies).", code: "who" };
+  }
+  const run2 = who === "companies";
   if (mode !== "live" && mode !== "demo") return { status: 400, error: "mode must be live or demo", code: "mode" };
   if (!Number.isInteger(size) || size < 1 || size > CLAY_SIZE_MAX) {
     return { status: 400, error: `size must be a whole number from 1 to ${fmt(CLAY_SIZE_MAX)}`, code: "size" };
@@ -515,16 +868,22 @@ export async function startClayPull(db, opts) {
   const settings = settingsFrom(settingRows);
   const sw = claySwitchRefusal(settings, tag, kind, "started");
   if (sw) return { status: 409, error: sw.error, code: sw.code };
+  // One open pull per client and kind: for people, run 1 and run 2 alike (the open one is named).
   const { rows: open } = await db.query(
-    `SELECT id FROM clay_runs WHERE client_tag = $1 AND kind = $2 AND status IN ('queued', 'running') LIMIT 1`,
+    `SELECT id, filters ->> 'phase' AS phase FROM clay_runs WHERE client_tag = $1 AND kind = $2 AND status IN ('queued', 'running') LIMIT 1`,
     [tag, kind]
   );
   if (open.length) {
-    return { status: 409, error: `${tag} already has a ${CLAY_LABELS[kind]} pull going. Cancel it or let it finish first.`, code: "pull_active" };
+    const going = kind === "people" && open[0].phase === "at_companies" ? CLAY_LABELS.peopleAtCompanies : CLAY_LABELS[kind];
+    return { status: 409, error: `${tag} already has a ${going} pull going. Cancel it or let it finish first.`, code: "pull_active" };
   }
   const view = clayWorkerView(await worker(db));
   const m = modeRefusal(mode, view);
   if (m) return m;
+  if (run2) {
+    const w = atCompaniesWorkerRefusal(view.atCompanies);
+    if (w) return { status: 409, error: w.error, code: w.code };
+  }
   if (await hasRetiredV1(db, tag)) {
     return {
       status: 409,
@@ -545,10 +904,37 @@ export async function startClayPull(db, opts) {
     pct: settings.clay_search.reserve_pct,
   });
   if (state) return { status: 409, error: state.error, code: state.code, ...(state.code === "clay_quota" ? { largest: state.largest ?? null } : {}) };
-  const { effective, plan, version: now } = await clayPlan(db, { tag, kind, settings, demo: mode === "demo", geo });
-  if (version !== null && version !== now) {
-    return { status: 409, error: `${tag}'s Clay search changed since this page loaded it (its lists, places, keywords, rules or the query settings), so nothing was started.`, changed: true, code: "changed" };
+  const changed = () => ({
+    status: 409, error: `${tag}'s Clay search changed since this page loaded it (its lists, places, keywords, rules or the query settings), so nothing was started.`,
+    changed: /** @type {true} */ (true), code: "changed",
+  });
+  const people = await clayPlan(db, { tag, kind, settings, demo: mode === "demo", geo });
+  const { effective, plan, version: now } = people;
+  if (run2) {
+    // Run 2: its own version, blockers and companies (run 1's blockers don't apply), then the held addresses of every
+    // query, the companies' asks rows locked and checked, and the pull with its asks rows.
+    const at = await atCompaniesPlan(db, {
+      tag, settings, people, demo: mode === "demo", geo, size, held: "none", clientRunId: clientRun?.id ?? null, timeoutMs: atCompaniesTimeoutMs,
+    });
+    if (version !== null && version !== at.version) return changed();
+    if (at.refusal) return at.refusal;
+    if (onCompaniesRead) await onCompaniesRead(db);
+    const moved = await atCompaniesMoved(db, { companies: at.companies, asked: at.asked, demo: mode === "demo" });
+    if (moved) {
+      return {
+        status: 409,
+        error: `${moved === 1 ? "One" : fmt(moved)} of ${tag}'s companies this pull would ask about ${moved === 1 ? "was" : "were"} settled while it was being made, so nothing was started. Start it again.`,
+        code: "companies_changed",
+      };
+    }
+    const queries = await atCompaniesHeld(db, { tag, peopleTableId: people.tableId, demo: mode === "demo", parts: at.parts, queries: at.queries });
+    const run = await createClayRun(db, {
+      tag, kind, mode, size, plan, effective, version: at.version, workspaceId, createdBy, clientRun, tracks: settings.people_tracks ?? null,
+      atCompanies: { ...at, queries },
+    });
+    return { run };
   }
+  if (version !== null && version !== now) return changed();
   if (plan.blockers.length) return { status: 400, error: plan.blockers.join(" "), code: "blocked" };
   if (!plan.queries.length) return { status: 400, error: "There is nothing to ask Clay, so nothing was started.", code: "blocked" };
   const run = await createClayRun(db, { tag, kind, mode, size, plan, effective, version: now, workspaceId, createdBy, clientRun, tracks: settings.people_tracks ?? null });
@@ -585,11 +971,15 @@ export async function clayQuotaView(db, { workspaceId, demo, pct }) {
   };
 }
 
-/** The fields a pull is listed with (clay_runs r, user_profiles up). */
+/**
+ * The fields a pull is listed with (clay_runs r, user_profiles up). phase: "at_companies" for run 2 ("Find People
+ * from LinkedIn (Clay): at its companies"), else null.
+ */
 export const CLAY_RUN_FIELDS = `r.id, r.client_tag, r.kind, r.mode, r.status, r.size_requested, r.table_id, r.workspace_id,
   r.fetched, r.written, r.already_held, r.seen_before, r.over_room, r.skipped, r.lost_results, r.attempts, r.next_try_at,
   r.stop_reason, r.last_error, r.created_at, r.started_at, r.finished_at, jsonb_array_length(r.queries) AS queries,
-  coalesce((r.progress ->> 'query')::int, 0) AS query_at, r.progress -> 'waiting' AS waiting, up.full_name AS created_by_name`;
+  coalesce((r.progress ->> 'query')::int, 0) AS query_at, r.progress -> 'waiting' AS waiting, r.filters ->> 'phase' AS phase,
+  up.full_name AS created_by_name`;
 
 /**
  * A client's newest pulls of a kind.

@@ -44,6 +44,8 @@ export interface ClayRunView {
   query_at: number;
   /** Why the pull waits (Clay paused after a 402), or null. */
   waiting: { why?: string; since?: string } | null;
+  /** "at_companies": run 2, Find People from LinkedIn (Clay): at its companies (people at the client's own companies); null: run 1 or companies. */
+  phase: "at_companies" | null;
   created_by_name: string | null;
 }
 
@@ -130,6 +132,72 @@ export interface ClayModeView {
   why: string | null;
 }
 
+/** Which people a Find People from LinkedIn (Clay) pull looks for: in the client's places (run 1) or at its own companies (run 2). */
+export type ClayWho = "places" | "companies";
+
+/** The client's companies that pass its rules (companies.mjs): each left out under the first reason that applies, or ready. */
+export interface ClayAtCompaniesCounts {
+  passing: number;
+  /** Still in their first pass (queued, running, held or waiting, or the database check has not answered). */
+  firstPass: number;
+  noDomain: number;
+  /** A good person lead already (a lead held there, a usable or Enrichley person, or one approved at its domain). */
+  goodLead: number;
+  /** Someone under it still being worked. */
+  inWork: number;
+  /** In another open run (a lead run, an AI Ark people run, or a Clay pull asking about it). */
+  overlap: number;
+  /** Settled within the days before a company is asked again, or every role of its round asked. */
+  recent: number;
+  /** A web address Clay can't be asked about, or one of the client's excluded keywords. */
+  blocked: number;
+  /** Its domain held by another of the client's companies. */
+  shared: number;
+  ready: number;
+  /** Of the ready: those carrying on a round (asked again at their next role). */
+  resuming: number;
+}
+
+/**
+ * Run 2, "Find People from LinkedIn (Clay): at its companies" (who "companies" on the Find People sheet): people at
+ * the client's own companies that pass its rules, sit inside its area and have no good person lead yet, one person a
+ * company, the client's roles in order (the next role only where nobody was found). Find People only.
+ */
+export interface ClayAtCompaniesView {
+  label: string;
+  /** Run 2's version: sent back with a Start (who "companies"). A title change moves it; a new company never does. */
+  version: string;
+  /** Null: not counted in time (never read as none). */
+  counts: ClayAtCompaniesCounts | null;
+  /** The size offered (clay_search.at_companies.run_size, else the people pulls' own) and the most a pull may be. */
+  sizes: { default: number; max: number };
+  /** At the default size: the companies a pull would ask, those left for a later pull, its first queries and those every role needs. */
+  asked: number;
+  waiting: number;
+  firstQueries: number;
+  queriesNeeded: number;
+  roles: Array<{ role: string; label: string; titles: string[] }>;
+  titleMode: "SMART" | "WORD" | "STRICT";
+  excludeTitles: string[];
+  seniority: string[];
+  typesOut: string[];
+  /** The most employees a company may have (the top of the client's sizes), or null for any size. */
+  sizeTop: number | null;
+  /** Where the people may live, in words ("Illinois (United States)"). */
+  places: string[];
+  countriesFrom: "targeting" | "places" | null;
+  recheckDays: number;
+  batchIds: number;
+  queryChars: number;
+  /** The first query as it would be sent (the first role a company is asked, its first batch). */
+  sample: { text: string; chars: number; role: string; companies: number; held: number; keywords: number } | null;
+  notSent: Array<{ field: string; value: string; why: string }>;
+  blockers: string[];
+  notes: string[];
+  /** Whether the worker runs run 2 (its heartbeat lists clay_at_companies). */
+  worker: ClayModeView;
+}
+
 /** GET /api/clay/search/setup: everything the panel shows for a client and kind. */
 export interface ClaySearchSetup {
   tag: string;
@@ -139,12 +207,24 @@ export interface ClaySearchSetup {
   label: string;
   /** Why the switches keep a pull from starting (company pulls, the Clay searches, the client on both), or null. */
   blocked: { code: string; error: string } | null;
-  worker: { online: boolean; pipeline: boolean; capable: boolean; key: boolean; demo: boolean; workspace: { id: string; name: string | null } | null };
+  worker: {
+    online: boolean;
+    pipeline: boolean;
+    capable: boolean;
+    /** It runs run 2 (Find People from LinkedIn (Clay): at its companies). */
+    atCompanies: boolean;
+    key: boolean;
+    demo: boolean;
+    workspace: { id: string; name: string | null } | null;
+  };
   modes: { live: ClayModeView; demo: ClayModeView };
   quota: { live: ClayQuotaView | null; demo: ClayQuotaView | null };
   sizes: { default: number; presets: number[]; max: number };
   plan: ClayPlanView | null;
   planError: string | null;
+  /** Find People only: run 2 (who "companies"), or null (companies, or it could not be read: atCompaniesError). */
+  atCompanies: ClayAtCompaniesView | null;
+  atCompaniesError: string | null;
   runs: ClayRunView[];
   /** The client's table this kind writes into (Companies, or People for people), once it has one. */
   table: string | null;

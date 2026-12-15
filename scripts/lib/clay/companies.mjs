@@ -1,9 +1,9 @@
 // Run 2's companies: which of a client's Companies (pipeline) rows "Find
 // People from LinkedIn (Clay): at its companies" asks Clay about, and how many
 // are left out and why. Read only: nothing here writes, so the probe can
-// import it by path on a read-only session. Nothing calls it yet: the start of
-// a run-2 pull, the AI Ark page's plan and the lead runs' gate come with later
-// steps of the build.
+// import it by path on a read-only session. A run-2 Start and the Find People
+// sheet's plan read it (start.mjs atCompaniesPlan, who "companies" on the Clay
+// tab); the AI Ark page's plan and the lead runs' gate are not built.
 //
 // A company row is counted (passing) when its summary (enrich_companies, in
 // the client's companies_v2 table) passes the client's rules (passes: the

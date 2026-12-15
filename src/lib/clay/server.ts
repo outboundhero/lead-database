@@ -1,21 +1,27 @@
 import type { PoolClient } from "pg";
 import { workerState } from "@/lib/enrich/queries";
 import { hasPermission, type UserRole } from "@/types/auth";
-import type { ClayKind, ClayModeView, ClayPeoplePlanView, ClayPlanView, ClayQueryView, ClayQuotaView, ClayRunView, ClaySearchSetup } from "@/lib/clay/types";
+import type {
+  ClayAtCompaniesView, ClayKind, ClayModeView, ClayPeoplePlanView, ClayPlanView, ClayQueryView, ClayQuotaView, ClayRunView, ClaySearchSetup,
+} from "@/lib/clay/types";
 import { placeText } from "../../../scripts/lib/aiark/linkedin-settings.mjs";
 import { geoFor } from "../../../scripts/lib/enrich/client-checks.mjs";
 import { settingsFrom } from "../../../scripts/lib/enrich/settings.mjs";
 import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";
-import { claySwitchRefusal } from "../../../scripts/lib/clay/refusals.mjs";
+import { atCompaniesWorkerRefusal, claySwitchRefusal } from "../../../scripts/lib/clay/refusals.mjs";
 import {
-  CLAY_KINDS_BUILT, CLAY_SIZE_MAX, CLAY_SIZE_PRESETS, clayPlan, clayQuotaView, clayRunsFor, clayTableOf, clayWorkerView, modeRefusal,
-  workspaceFor, type WorkerNow,
+  atCompaniesPlan, CLAY_KINDS_BUILT, CLAY_SIZE_MAX, CLAY_SIZE_PRESETS, clayPlan, clayQuotaView, clayRunsFor, clayTableOf, clayWorkerView, modeRefusal,
+  workspaceFor, type AtCompaniesPlan, type WorkerNow,
 } from "../../../scripts/lib/clay/start.mjs";
 
 // The Clay tab's Clay searches panel, server side (migration 158): what its
 // routes read, in one place. Nothing here holds or reads a Clay key: the
 // worker does every Clay call, and its heartbeat says what it holds (never the
-// key). Plain reads, run inside the routes' read-only transactions.
+// key). Plain reads, run inside the routes' read-only transactions. For Find
+// People it also reads run 2 ("Find People from LinkedIn (Clay): at its
+// companies", the sheet's who "companies"): its version, the client's
+// companies counted by why each is left out, what a pull of the offered size
+// would ask, its sample query and why it can't start.
 
 export const isClayKind = (v: unknown): v is ClayKind => v === "companies" || v === "people";
 
@@ -49,6 +55,38 @@ export async function clayRuns(c: PoolClient, tag: string, kind: ClayKind): Prom
   return (await clayRunsFor(c, { tag, kind })) as ClayRunView[];
 }
 
+/** Run 2's plan as the Find People sheet shows it (at the offered size, with the sample query's held addresses). */
+function atCompaniesView(a: AtCompaniesPlan, worker: ReturnType<typeof clayWorkerView>): ClayAtCompaniesView {
+  const w = atCompaniesWorkerRefusal(worker.atCompanies);
+  const first = a.queries[0] ?? null;
+  return {
+    label: CLAY_LABELS.peopleAtCompanies,
+    version: a.version,
+    counts: a.counts,
+    sizes: { default: a.size, max: CLAY_SIZE_MAX },
+    asked: a.asked.length,
+    waiting: a.waiting.length,
+    firstQueries: a.queries.length,
+    queriesNeeded: a.queriesNeeded,
+    roles: a.parts.roles.map((r) => ({ role: r.role, label: r.label, titles: [...r.titles] })),
+    titleMode: a.parts.titleMode,
+    excludeTitles: a.parts.excludeTitles,
+    seniority: a.parts.seniority,
+    typesOut: a.parts.typesOut,
+    sizeTop: a.parts.sizeTop,
+    places: a.parts.places.map((p) => (p.states ? `${p.states.join(", ")} (${p.country})` : p.country)),
+    countriesFrom: a.parts.countriesFrom,
+    recheckDays: a.recheckDays,
+    batchIds: a.parts.batchIds,
+    queryChars: a.parts.queryChars,
+    sample: first ? { text: first.text, chars: first.chars, role: first.role, companies: first.rows.length, held: first.held, keywords: first.keywords } : null,
+    notSent: a.parts.notSent,
+    blockers: a.blockers,
+    notes: a.notes,
+    worker: { ready: !w, why: w ? w.error.replace(/, so nothing was started\./, ".") : null },
+  };
+}
+
 /**
  * Everything the panel shows for a client and kind: the switches, the
  * worker, the modes, the allowance, the plan (what Clay will be asked), the
@@ -62,10 +100,24 @@ export async function claySetup(c: PoolClient, { tag, kind, role }: { tag: strin
   const blocked = claySwitchRefusal(settings, tag, kind, "started");
   let plan: ClayPlanView | null = null;
   let planError: string | null = null;
+  let atCompanies: ClayAtCompaniesView | null = null;
+  let atCompaniesError: string | null = null;
   if (built) {
     try {
       const { geo } = await geoFor(c);
       const p = await clayPlan(c, { tag, kind, settings, demo: false, geo });
+      if (kind === "people") {
+        // Run 2 from the same people plan, in a savepoint of its own: a failure there (a statement included) leaves run 1's
+        // plan and the rest of the panel as they are.
+        await c.query("SAVEPOINT clay_at_view");
+        try {
+          atCompanies = atCompaniesView(await atCompaniesPlan(c, { tag, settings, people: p, demo: false, geo, held: "sample" }), view);
+          await c.query("RELEASE SAVEPOINT clay_at_view");
+        } catch (e) {
+          await c.query("ROLLBACK TO SAVEPOINT clay_at_view").catch(() => {});
+          atCompaniesError = e instanceof Error ? e.message.slice(0, 300) : "Run 2's plan could not be read";
+        }
+      }
       const search = p.effective.search ?? { notSearched: [] };
       const sent = p.plan.sent as ClayPlanView["sent"] & Partial<ClayPeoplePlanView>;
       plan = {
@@ -108,6 +160,8 @@ export async function claySetup(c: PoolClient, { tag, kind, role }: { tag: strin
     sizes: { default: kind === "people" ? cs.run_sizes.people : cs.run_sizes.companies, presets: [...CLAY_SIZE_PRESETS], max: CLAY_SIZE_MAX },
     plan,
     planError,
+    atCompanies,
+    atCompaniesError,
     runs: await clayRuns(c, tag, kind),
     table: await clayTableOf(c, tag, kind),
     canClearPause: hasPermission(role, "admin"),
