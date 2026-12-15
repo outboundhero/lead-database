@@ -555,9 +555,9 @@ src/lib/clay/server.ts                     - The Clay routes' reads (types.ts: w
 src/lib/clay/sheet.ts                      - The Find People sheet's choice (run 1 or run 2): its words, refusals, estimate and each pull's counts
 src/components/clay/clay-search-sheet.tsx  - The Clay tab's search panel, for both pulls (Find People's choice of run 1 or run 2)
 scripts/test-clay.mjs                      - Local checks for all of it (the stand-in, the local database, the shared lock)
-supabase/migrations/158_clay_search.sql    - The Clay tables, the two widened checks, the setting seeded off (placeholder number)
-supabase/migrations/159_linkedin_sources_off.sql - LinkedIn (AI Ark data) switched off, run after the pilot (placeholder number)
-supabase/migrations/161_pull_trigger_clay_company_asks.sql - Run 2's clay_company_asks; the 'pull' trigger and maps_runs for the one-button build (placeholder number)
+supabase/migrations/158_clay_search.sql    - The Clay tables, the two widened checks, the setting seeded off
+supabase/migrations/159_linkedin_sources_off.sql - LinkedIn (AI Ark data) switched off, run after the pilot
+supabase/migrations/161_pull_trigger_clay_company_asks.sql - Run 2's clay_company_asks; the 'pull' trigger and maps_runs for the one-button build
 ```
 
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
@@ -5626,10 +5626,8 @@ Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay".
     general-email AI searches with their Reoon checks, and the decision-maker AI
     searches, whose people then go to the email finders too.
   - Prices per call are not in the repo, so these are counts of calls, not dollars.
-- **Deploy order.** Each step needs a go. First renumber the placeholders: 158 and 159
-  take the next two free numbers on main. Change each file's name and header, the tests
-  that read them by path (`test-clay.mjs`, `test-tab-split.mjs`), and every "158" or
-  "159" in comments and words.
+- **Deploy order.** Each step needs a go. (158 and 159 kept their numbers: both were free
+  on main at the push.)
   1. **Migration 158** in the SQL editor, after 156. It adds the Clay tables, widens the
      two checks (`enrich_sources` kind and `client_run_steps` engine) and seeds the
      setting off. Each widening takes a brief lock (`lock_timeout` 5 s). If it times
@@ -5836,7 +5834,7 @@ setting and migration 158. By itself it searches nothing and spends nothing.
   (`client_linkedin_settings.clay_filters`, with its places and keywords from the one
   resolver), else the standard lists: never the AI Ark tab's saved filters (those are
   AI Ark's).
-- **Migration 158** (placeholder number; apply after 156, which it widens): `clay_runs`
+- **Migration 158** (apply after 156, which it widens): `clay_runs`
   (one row per pull, either kind, live or demo: status, size 1 to 50,000, its tables and
   deliveries, the workspace, `queries` (one per role or place group, with its search id
   and how far it was read), `filters` (with `client_run` when a lead run started it,
@@ -6415,10 +6413,8 @@ probe differed, the probe won.
     again when an ask settles.
   - Also: the settings sheet's fields for `at_companies`, and the Clay tab keeps its Find
     buttons.
-- **Migration 161** (`supabase/migrations/161_pull_trigger_clay_company_asks.sql`; a placeholder
-  number, since 160 is held by other work: at the push rename it with its header, the two tests
-  that read it by path (`test-client-runs.mjs`, `test-clay.mjs`) and every "161" in comments,
-  words and this file). Apply after 156 and 158. One transaction (`lock_timeout` 5 s): the
+- **Migration 161** (`supabase/migrations/161_pull_trigger_clay_company_asks.sql`; the number
+  is final, since 160 went to the campaign swap). Apply after 156 and 158. One transaction (`lock_timeout` 5 s): the
   `client_runs` trigger check rebuilt from its live definition plus `pull` (a check of another
   shape stops the file with nothing changed); `clay_company_asks` (above: keyed
   `(company_row_id, demo)`, no foreign key, indexed by client, demo, state and `settled_at`);
@@ -6427,19 +6423,18 @@ probe differed, the probe won.
   everything back unless the end state holds. Back-out only while no code reads them (`DROP
   TABLE IF EXISTS clay_company_asks, maps_runs;`).
 - **Deploy order** (each step with a go; nothing starts until a manager clicks):
-  1. Renumber 161 (above).
-  2. **161** in the SQL editor, before the push. Without it run 2's part of the sheet can't be
+  1. **161** in the SQL editor, before the push. Without it run 2's part of the sheet can't be
      read (run 1's is untouched: run 2 is read in a savepoint of its own), and the worker's
      sweep logs once that 161 is missing and does nothing.
-  3. **The push** to main; the web deploys by itself (the workflow): the sheet's choice. Every
+  2. **The push** to main; the web deploys by itself (the workflow): the sheet's choice. Every
      run-2 Start is refused ("Deploy the latest worker first") until the worker lists
      `clay_at_companies`.
-  4. **The enrich-worker upload** from a clean clone of that commit, once no Clay pull is
+  3. **The enrich-worker upload** from a clean clone of that commit, once no Clay pull is
      mid-page (`SELECT count(*) FROM clay_runs WHERE claim_token IS NOT NULL AND claimed_at >
      now() - interval '10 minutes';` reads 0). Its heartbeat must then list
      `clay_at_companies` (`SELECT info->'capabilities', info->'clay'->'loop'->'asks' FROM
      enrich_worker_state ORDER BY last_seen DESC LIMIT 1;`).
-  5. **The first run-2 pull**: a manager's Start on a pilot client's sheet, with a go naming
+  4. **The first run-2 pull**: a manager's Start on a pilot client's sheet, with a go naming
      the spend: at most its size in Clay results (about one for every four companies asked, as
      measured), then the finder and Enrichley calls for each person written.
 - **Tests** (local database only, under the shared lock; Clay's stand-in answers a run-2 query
@@ -6485,16 +6480,15 @@ lead runs and the Clay searches are off, and 159 is run only after the Clay pilo
   data) switch's pill, the AI Ark request's preview); with the places not searched (outside
   the client's sending rules, which Clay's query leaves out too). A save reads the panel's
   plan again, so a Start sends the new version.
-- **Migration 159** (`159_linkedin_sources_off.sql`, placeholder number; data only; needs
+- **Migration 159** (`159_linkedin_sources_off.sql`; data only; needs
   128, not 158; run after the pilot, with a go): `linkedin_sources.enabled` false and nothing
   else (its clients, people a company, any other key and `updated_by` cleared as a
   migration's), in one transaction with `lock_timeout` 5 s, ending with a check that rolls it
   back unless it reads off with every other key as before. Safe twice (a switch already off is
   not rewritten); a missing row, or a value that isn't an object, reads as off already and is
   left as it is. Undo (with a go): `UPDATE enrich_settings SET value = jsonb_set(value,
-  '{enabled}', 'true') WHERE key = 'linkedin_sources'`. Applied to the local database only
-  (twice; it was off there already). Renumber it at the push with its header and the tests
-  that read it by path (`test-clay.mjs` M4, `test-tab-split.mjs` H).
+  '{enabled}', 'true') WHERE key = 'linkedin_sources'`. Applied in production on 2026-12-14
+  (and twice locally, where it was off already).
 - **The lead runs' two LinkedIn steps on Clay (phase 4):** `people_linkedin` is Find People
   from LinkedIn (Clay) and `companies_linkedin` Find Companies from LinkedIn (Clay), engine
   `clay_runs` (158 added it to the engine check), in lane 3 in the client's order (the lane

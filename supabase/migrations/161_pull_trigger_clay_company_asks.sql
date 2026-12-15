@@ -2,11 +2,8 @@
 -- the trigger 'pull'), the companies run 2 has asked Clay about, and the Maps
 -- pulls the page will ask the scraper app for. Nothing starts by itself.
 --
--- The number is a placeholder: 160 is held by other work, and migrations are
--- numbered when they are pushed. At the push, rename this file and change its
--- header, the tests that read it by path (scripts/test-client-runs.mjs and
--- scripts/test-clay.mjs) and every "161" in comments. Apply after 156 (client
--- runs) and 158 (Clay searches), in the SQL editor, before the push.
+-- 161 is its final number (160 went to the campaign swap). Apply after 156
+-- (client runs) and 158 (Clay searches), in the SQL editor, before the push.
 --
 -- What it adds:
 --
