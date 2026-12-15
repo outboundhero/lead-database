@@ -29,6 +29,31 @@
 // `state.omitPeriodQuota` leaves period_quota out of run answers (it is
 // optional in Clay's spec).
 //
+// Run 2 ("Find People from LinkedIn (Clay): at its companies", query.mjs
+// atCompaniesQueries): a people query that lists companies, by
+// clay.filter_to_companies(("a", ...)) at the top (T1) or company.domain in
+// ("a", ...) in the job's block (T3), finds at most one person at each listed
+// company (limit 1 by clay_company_id), in the list's order, each with the
+// query's first title. What each company gives is `state.atVariants`
+// (DEMO_AT_VARIANTS unless a test sets it), taken in turn down the list:
+//   exact         the job at the listed domain (the company named by
+//                 demoCompanyName)
+//   subdomain     company_domain a subdomain of it (us.<domain>): only its
+//                 registrable domain matches
+//   name_only     no company_domain, the company's name only
+//   no_domain     no company_domain, and a name no listed company has
+//   side_job      the job that matched is a side job at another domain
+//   abroad        the job at the listed domain, the person living in another
+//                 country
+//   out_of_state  the job at the listed domain, the person living in another
+//                 state
+//   nobody        nobody there
+// The same company and title always give the same person. A person the query
+// leaves out (clay.exclude_people_identifiers) is not given: the company gives
+// its next person instead (it has DEMO_AT_PEOPLE for each title), or nobody
+// once every one of them is left out, as Clay would. The stand-in reads no
+// other condition of the query (the place, the size, the keywords).
+//
 // Plain JavaScript; it imports nothing of the client, so the client can import it.
 
 import { createHash } from "node:crypto";
@@ -120,6 +145,112 @@ function makePerson(search, i) {
   };
 }
 
+/** What the person at each company a run-2 query lists looks like, in turn down the list (`state.atVariants`). */
+export const DEMO_AT_VARIANTS = Object.freeze([
+  "exact", "subdomain", "exact", "name_only", "exact", "no_domain", "exact", "side_job", "exact", "abroad", "exact", "out_of_state", "exact", "nobody",
+]);
+/** Every variant the stand-in knows. */
+const AT_VARIANTS = new Set(["exact", "subdomain", "name_only", "no_domain", "side_job", "abroad", "out_of_state", "nobody"]);
+/** The people the stand-in has at a listed company for one title: the first not left out is the one given. */
+export const DEMO_AT_PEOPLE = 3;
+
+/** The made-up name the stand-in gives the company at a domain: its first label's words, capitalized ("made-up-co-7.x.example": "Made Up Co 7"). */
+export function demoCompanyName(domain) {
+  const words = String(domain ?? "").toLowerCase().split(".")[0].split(/[^a-z0-9]+/).filter(Boolean);
+  return words.length ? words.map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") : "Demo Company";
+}
+
+/** The made-up number of the k-th person (from 0) the stand-in has at a listed company for a title. */
+const atNumber = (domain, title, k) => hash32(k ? `${domain}|${title}|${k}` : `${domain}|${title}`) % 1_000_000;
+/** That person's LinkedIn address. */
+export const demoAtPersonUrl = (n) => `https://linkedin.example/in/demo-at-person-${n}`;
+/** A LinkedIn address as a key: lower case, no scheme, no www., nothing after the path, no trailing slash. */
+const urlKey = (u) => String(u ?? "").trim().toLowerCase().replace(/^[a-z]+:\/\//, "").replace(/^www\./, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+
+/**
+ * The quoted values of a list in a query (the first match of `re`, its list the first group: a call's fn((...)), or
+ * an in (...)), in order and once each, lower case; null when it has none.
+ */
+function listedIn(query, re) {
+  const m = re.exec(query);
+  if (!m) return null;
+  const out = [];
+  for (const v of m[1].matchAll(/"([^"]*)"/g)) {
+    const d = v[1].trim().toLowerCase();
+    if (d && !out.includes(d)) out.push(d);
+  }
+  return out.length ? out : null;
+}
+
+/**
+ * The companies a people query lists: clay.filter_to_companies(("a", ...)) at the top, else company.domain in ("a",
+ * ...) in the job's block. Null when it lists none (run 1's queries).
+ */
+const listedCompanies = (query) =>
+  listedIn(query, /clay\.filter_to_companies\(\(([^()]*)\)\)/i) ?? listedIn(query, /company\.domain\s+in\s+\(([^()]*)\)/i);
+
+/** The LinkedIn addresses a people query leaves out (clay.exclude_people_identifiers), as keys. */
+const leftOutPeople = (query) => new Set((listedIn(query, /clay\.exclude_people_identifiers\(\(([^()]*)\)\)/i) ?? []).map(urlKey));
+
+/**
+ * A run-2 query's companies that have someone, in the list's order: each listed company's variant in turn (`turns`),
+ * and the first of its people for the title the query does not leave out (none: nobody there).
+ */
+function atSlots(query, title, turns) {
+  const listed = listedCompanies(query);
+  if (!listed) return null;
+  const out = leftOutPeople(query);
+  /** @type {Array<{ domain: string, variant: string, n: number }>} */
+  const slots = [];
+  listed.forEach((domain, i) => {
+    const variant = turns[i % turns.length];
+    if (variant === "nobody") return;
+    for (let k = 0; k < DEMO_AT_PEOPLE; k++) {
+      const n = atNumber(domain, title, k);
+      if (!out.has(urlKey(demoAtPersonUrl(n)))) {
+        slots.push({ domain, variant, n });
+        return;
+      }
+    }
+  });
+  return slots;
+}
+
+/** A person at a listed company (run 2): `slot` is the company, what it gives (a DEMO_AT_VARIANTS name) and who. */
+function makeAtPerson(search, slot) {
+  const { domain, variant, n } = slot;
+  const title = search.title ?? "Facilities Manager";
+  const first = FIRST[n % FIRST.length];
+  const last = LAST[Math.floor(n / FIRST.length) % LAST.length];
+  const here = search.place;
+  const place = variant === "abroad"
+    ? (here.country === "Canada" ? { city: "Springfield", state: "Illinois", country: "United States" } : { city: "Toronto", state: "Ontario", country: "Canada" })
+    : variant === "out_of_state"
+      ? { city: "Elsewhere", state: here.state === "Ohio" ? "Nevada" : "Ohio", country: here.country }
+      : here;
+  /** @type {Record<string, unknown>} */
+  const job = { company: demoCompanyName(domain), title, location: `${place.city}, ${place.state}`, start_date: "2021-03-01", end_date: null, company_domain: domain, is_current: true };
+  if (variant === "subdomain") job.company_domain = `us.${domain}`;
+  if (variant === "name_only") delete job.company_domain;
+  if (variant === "no_domain") {
+    delete job.company_domain;
+    job.company = `Unlisted Employer ${n}`;
+  }
+  if (variant === "side_job") {
+    job.company = `Side Job Co ${n}`;
+    job.company_domain = `side-job-${n}.clay-demo.example`;
+  }
+  return {
+    clay_profile_id: 720_000_000 + n,
+    name: `${first} ${last}`,
+    first_name: first,
+    last_name: last,
+    linkedin_url: demoAtPersonUrl(n),
+    location: { name: `${place.city}, ${place.state}, ${place.country}`, city: place.city, state_or_province: place.state },
+    matched_experiences: [job],
+  };
+}
+
 const json = (status, body, headers = {}) => ({
   status,
   headers: new Headers({ "content-type": "application/json", ...headers }),
@@ -154,9 +285,14 @@ export function createClayDemoTransport({
     matches,
     noAccess: false,
     omitPeriodQuota: false,
+    /** What each company a run-2 query lists gives, in turn down the list (DEMO_AT_VARIANTS' names). @type {readonly string[]} */
+    atVariants: DEMO_AT_VARIANTS,
     /** @type {Array<Record<string, any>>} */
     faults: [],
-    /** @type {Map<string, { id: string, query: string, kind: "people" | "companies", seed: number, total: number, limited: boolean, served: number, title: string | null, industry: string | null, place: { city: string, state: string, country: string }, expired: boolean }>} */
+    /**
+     * slots: a run-2 query's companies that have someone, in its list's order, with who (null for any other query).
+     * @type {Map<string, { id: string, query: string, kind: "people" | "companies", seed: number, total: number, limited: boolean, served: number, title: string | null, industry: string | null, place: { city: string, state: string, country: string }, expired: boolean, slots: Array<{ domain: string, variant: string, n: number }> | null }>}
+     */
     searches: new Map(),
     /** @type {Array<{ method: string, path: string, body: any, keyOk: boolean }>} */
     calls: [],
@@ -203,7 +339,7 @@ export function createClayDemoTransport({
   }
 
   function page(search, n, { advance = true } = {}) {
-    const make = search.kind === "people" ? makePerson : makeCompany;
+    const make = search.slots ? (s, i) => makeAtPerson(s, s.slots[i]) : search.kind === "people" ? makePerson : makeCompany;
     const data = Array.from({ length: n }, (_, i) => make(search, search.served + i));
     state.period.used += n;
     if (advance) search.served += n;
@@ -275,18 +411,25 @@ export function createClayDemoTransport({
       if (/\bcount\s*\(/i.test(query)) return json(400, { message: "Count queries are not supported" });
       const lim = /\blimit\s+(\d+)\s*$/i.exec(query);
       const id = `search_demo_${++state.made}`;
+      const title = firstValue(query, "job_title");
+      // A run-2 query: at most one person at each listed company, as its variant in turn says (none for "nobody"), the
+      // first of its people the query doesn't leave out. Any other query: `matches` records, as before.
+      const variants = (Array.isArray(state.atVariants) ? state.atVariants : []).filter((v) => AT_VARIANTS.has(v));
+      const slots = kind === "people" ? atSlots(query, title ?? "Facilities Manager", variants.length ? variants : DEMO_AT_VARIANTS) : null;
+      const found = slots ? Math.min(slots.length, state.matches) : state.matches;
       state.searches.set(id, {
         id,
         query,
         kind,
         seed: hash32(query) % 500_000,
-        total: lim ? Math.min(Number(lim[1]), state.matches) : state.matches,
-        limited: Boolean(lim) && Number(lim[1]) <= state.matches,
+        total: lim ? Math.min(Number(lim[1]), found) : found,
+        limited: Boolean(lim) && Number(lim[1]) <= found,
         served: 0,
-        title: firstValue(query, "job_title"),
+        title,
         industry: firstValue(query, "industry"),
         place: placeOf(query),
         expired: false,
+        slots,
       });
       return json(200, { search_id: id, source_type: kind });
     }

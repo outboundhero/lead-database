@@ -43,7 +43,7 @@ import { ensurePipelineTables, hasRetiredV1, lockPipelineTables, variantFor } fr
 import { DEMO_WORKSPACE } from "./demo.mjs";
 import { CLAY_LABELS } from "./labels.mjs";
 import { linkedinKey, linkedinUrlOf } from "./map.mjs";
-import { companyQueryPlan, peopleQueryPlan } from "./query.mjs";
+import { companyQueryPlan, notCovered, peopleQueryPlan } from "./query.mjs";
 import { readClayQuota, roomOf, workspaceIdOf } from "./quota.mjs";
 import { CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal } from "./refusals.mjs";
 
@@ -245,6 +245,86 @@ export async function heldPeople(db, { tag, tableId, demo, limit, runId = null }
 }
 
 /**
+ * The People rows under some company rows, newest first, with their LinkedIn
+ * addresses: those that finished their pass, through their contact
+ * (enrich_contacts' company index: the worker writes one for every People row
+ * that finishes with a company row, an upload's aside), and those still in
+ * work (held, queued, running or waiting: enrich_rows' status index, then each
+ * one's company_row cell by the primary key). Never a read of the whole
+ * table's cells. $1 the People table, $2 the company rows (bigint), $3 the
+ * same as text (the company_row input), $4 the most address cells read.
+ */
+const PEOPLE_AT_ROWS_SQL = `
+  SELECT u.row_id, CASE WHEN jsonb_typeof(x.value) = 'object' THEN x.value ->> 'url' ELSE x.value #>> '{}' END AS url
+    FROM (SELECT k.row_id FROM enrich_contacts k
+           WHERE k.company_row_id = ANY($2::bigint[]) AND k.kind = 'person' AND k.table_id = $1
+          UNION
+          SELECT p.id FROM enrich_rows p
+           WHERE p.table_id = $1 AND p.run_status IN ('held', 'queued', 'running', 'waiting')
+             AND (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = p.id AND c.column_key = 'company_row' AND c.status = 'done') = ANY($3::text[])) u
+    JOIN enrich_cells x ON x.row_id = u.row_id AND x.status = 'done'
+         AND x.column_key IN ('find_people_from_linkedin_company_url', 'person_linkedin_url', 'written_person_linkedin_url')
+   ORDER BY u.row_id DESC, x.column_key
+   LIMIT $4`;
+
+/**
+ * The LinkedIn addresses a run-2 batch leaves out ("Find People from LinkedIn
+ * (Clay): at its companies", query.mjs atCompaniesQueries), as a people
+ * query's exclusion identifiers, in this order: the people the client's People
+ * table holds under the batch's company rows (their company_row input; any
+ * source, finished or in work, newest row first), then those earlier Clay
+ * pulls returned at the batch's domains (a run-2 record keeps its target's
+ * domain), then this pull's own (when `runId` is given), then heldPeople's
+ * usual order (the People table's newest rows, then earlier Clay pulls'), each
+ * once, at most `limit`. So the people already at a batch's companies are the
+ * first left out, and the room the query has left goes to them first. Read
+ * only, by indexes, in the caller's transaction.
+ *
+ * @param {Db} db
+ * @param {{ tag: string, peopleTableId: string | null, rowIds?: Array<number | string>, domains?: string[], runId?: string | null,
+ *           limit: number, demo?: boolean }} p
+ *   rowIds: the batch's Companies rows; domains: their domains; runId: the pull asking (its own people come third);
+ *   demo: a demo pull's records, else a live pull's
+ * @returns {Promise<string[]>}
+ */
+export async function heldPeopleAt(db, { tag, peopleTableId, rowIds = [], domains = [], runId = null, limit, demo = false }) {
+  const n = Math.max(0, Math.floor(Number(limit) || 0));
+  if (!n) return [];
+  const ids = [...new Set((Array.isArray(rowIds) ? rowIds : []).map(Number).filter((x) => Number.isSafeInteger(x) && x > 0))];
+  const doms = [...new Set((Array.isArray(domains) ? domains : []).map((d) => (typeof d === "string" ? d.trim().toLowerCase() : "")).filter(Boolean))];
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  const add = (/** @type {string | null} */ key) => {
+    if (key && !seen.has(key) && out.length < n) {
+      seen.add(key);
+      out.push(/** @type {string} */ (linkedinUrlOf(key)));
+    }
+  };
+  // The people under these company rows.
+  if (peopleTableId && ids.length) {
+    const { rows } = await db.query(PEOPLE_AT_ROWS_SQL, [peopleTableId, ids, ids.map(String), n * 3]);
+    for (const r of rows) add(linkedinKey(r.url));
+  }
+  // Earlier Clay pulls' people at these domains (clay_client_records_domain_idx).
+  if (doms.length && out.length < n) {
+    const { rows } = await db.query(
+      `SELECT linkedin_key FROM clay_client_records
+        WHERE client_tag = $1 AND kind = 'people' AND demo = $2 AND domain = ANY($3::text[]) AND linkedin_key IS NOT NULL
+        ORDER BY last_seen_at DESC
+        LIMIT $4`,
+      [tag, demo, doms, n]
+    );
+    for (const r of rows) add(r.linkedin_key);
+  }
+  // Then this pull's own, then the newest the client holds (heldPeople's order).
+  if (out.length < n) {
+    for (const url of await heldPeople(db, { tag, tableId: peopleTableId, demo, limit: n, runId })) add(linkedinKey(url));
+  }
+  return out;
+}
+
+/**
  * The version a Start sends back: the client's own LinkedIn places and
  * keywords (or the rules and the starter list it has none of), its rules
  * (its places are narrowed to them), the Clay lists in use, and the query's
@@ -308,6 +388,59 @@ export function clayRunFilters({ effective, plan, version, link = null, tracks =
     exclude_max: plan.excludeMax,
     ...(plan.perCompany ? { people_per_company: plan.perCompany, tracks } : {}),
     ...(link ? { [CLIENT_RUN_FILTER_KEY]: link } : {}),
+  };
+}
+
+/**
+ * What a run-2 pull ("Find People from LinkedIn (Clay): at its companies")
+ * keeps in clay_runs.filters (check issue 7): everything clayRunFilters keeps
+ * for the people plan it came from, so the keyword union every row's
+ * rule_match reads after the pull (filters.keywords.union through its
+ * clay_run), where the lists came from, the version and the client run that
+ * started it stay as a people pull keeps them; then run 2's own: the phase,
+ * what its queries are built from (parts, so each role's queries are built
+ * from the same), the countries and states its people may live in,
+ * recheck_days and batch_ids, what it sends (sent), could not send and its
+ * notes, and one person a company. Its keywords record says how many standard
+ * keywords went into every one of `queries` (the person's headline and about)
+ * and how many of the union no sent one covers: all of them are checked after
+ * the pull. Pure; nothing calls it until a run-2 pull can start.
+ *
+ * @param {{ effective: any, plan: any, parts: import("./query.mjs").AtCompaniesParts, version: string, link?: any, tracks?: any,
+ *           recheckDays?: number, queries?: Array<{ keywords?: number }> }} p
+ *   plan: the people plan (peopleQueryPlan's) the parts came from; recheckDays: clay_search.at_companies.recheck_days;
+ *   queries: the pull's run-2 queries so far (atCompaniesQueries')
+ */
+export function atCompaniesRunFilters({ effective, plan, parts, version, link = null, tracks = null, recheckDays = 90, queries = [] }) {
+  const days = Number(recheckDays);
+  const union = Array.isArray(plan?.keywords?.union) ? plan.keywords.union : [];
+  const counts = (Array.isArray(queries) ? queries : []).map((q) => Math.max(0, Math.floor(Number(q?.keywords) || 0)));
+  const inEvery = parts.standard.slice(0, counts.length ? Math.min(...counts) : 0);
+  return {
+    ...clayRunFilters({ effective, plan, version, link, tracks }),
+    keywords: { union, in_every_query: inEvery.length, cut: notCovered(union, inEvery).length },
+    phase: "at_companies",
+    sent: {
+      template: parts.template,
+      roles: parts.roles.map((r) => ({ role: r.role, label: r.label, titles: r.titles.length })),
+      titleMode: parts.titleMode,
+      excludeTitles: parts.excludeTitles,
+      seniority: parts.seniority,
+      typesOut: parts.typesOut,
+      sizeTop: parts.sizeTop,
+      places: parts.places,
+      perCompany: parts.perCompany,
+    },
+    not_sent: parts.notSent.slice(0, 500),
+    notes: parts.notes,
+    query_chars: parts.queryChars,
+    exclude_max: parts.excludeMax,
+    people_per_company: parts.perCompany,
+    recheck_days: Number.isInteger(days) && days >= 0 && days <= 365 ? days : 90,
+    batch_ids: parts.batchIds,
+    parts,
+    countries: parts.countries,
+    states: parts.places.flatMap((p) => p.states ?? []),
   };
 }
 

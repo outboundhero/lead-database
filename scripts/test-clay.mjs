@@ -44,7 +44,8 @@
 //      200 with no list; each 402 (per request asked again with 50, per
 //      search, the period, credits); 404, 400, 401, 403; one call at a time at
 //      its pace; the free reads keep no email; the key in no error, result,
-//      stats object or log line
+//      stats object or log line; B11, the stand-in's run 2 (one person at each
+//      listed company, as its variant says; a person left out not given)
 //   C. clay_quota: an answer's allowance kept, the last one kept when an
 //      answer has none, the pause after a 402 (until the reset, or until a
 //      person clears it), its message and credit balance (no email), cleared
@@ -66,7 +67,12 @@
 //      the head office, the lists in use, what gives way when a query is too
 //      long: the held domains, then the keywords, never the filters; places
 //      split into queries; blocked only when one place's filters don't fit),
-//      and a Clay company record as a Companies row
+//      and a Clay company record as a Companies row; Q5b, run 2's parts and
+//      queries (the company filter at the top level, the place guard per
+//      country, the size cap by Clay's buckets, Government Agency only, each
+//      company once a role, batches within batch_ids, the longest query and
+//      the queries left; the held addresses give way, then the keywords, never
+//      the companies; blocked in words), and its pull's filters
 //   E. Find Companies from LinkedIn (Clay) on the stand-in: a Start's
 //      refusals, the tables made with the Clay inputs, slices (the probe, the
 //      size left, the allowance kept), the dedupe after each page, every answer
@@ -77,6 +83,9 @@
 //      office, the projection)
 //   R. the routes: roles, the panel's plan, a Start, the poll, a Cancel,
 //      clearing a pause, with their audit lines
+//   P. Find People from LinkedIn (Clay) on the stand-in; P7b, run 2's held
+//      addresses (heldPeopleAt: the batch's companies' people first) and a
+//      run-2 pull's keywords read by rule_match (its clay_runs row rolled back)
 //   P9. run 2's companies (companies.mjs, made-up clients CLTEST_AT..., no
 //      Clay): each rule leaves its seeded row out under its own reason, the
 //      counts are the list, the order (resuming first), a demo ask never
@@ -96,7 +105,7 @@ import { dropPaidKeys, inTx, localDatabaseUrl, routeLoader, seedFixtureVariant }
 import {
   CLAY_BASE_URL, ClayError, clayFor, createClay, keyFingerprint, keyProblem, REQUEST_MAX, REQUEST_MAX_SMALL, resetClayClients, rpsOf,
 } from "./lib/clay/client.mjs";
-import { CLAY_DEMO_KEY, createClayDemoTransport, DEMO_OWNER, DEMO_WORKSPACE } from "./lib/clay/demo.mjs";
+import { CLAY_DEMO_KEY, createClayDemoTransport, DEMO_AT_PEOPLE, DEMO_AT_VARIANTS, DEMO_OWNER, DEMO_WORKSPACE, demoCompanyName } from "./lib/clay/demo.mjs";
 import {
   clearClayPause, dateIn, LOST_PAGES_MAX, lostPageStreak, pageAsk, pauseAfter402, pauseOf, pauseText, periodQuotaOf, PROBE_SIZE, quota402,
   QUOTA_FRESH_MS, readClayQuota, recordClayPause, recordPeriodQuota, reserveOf, RESERVE_PCT, roomOf, searchQuotaOf, startRoom,
@@ -106,7 +115,8 @@ import { CLAY_READ_EVERY_MS, createClayHealth } from "./lib/clay/health.mjs";
 import { CLAY_SEARCH_RANGES, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
 import { CLAY_COMPANY_SIZES, CLAY_COMPANY_TYPES, CLAY_INDUSTRIES, clayIndustriesFor, clayIndustry, claySeniority, isClayCountry, sizeParts } from "./lib/clay/fields.mjs";
 import {
-  clayListsOf, clayValue, companyQueryPlan, keywordsToSend, notCovered, PEOPLE_EXCLUDE_FN, peopleQueryPlan, placeUnits, QUERIES_MAX, withHeld, wordTitles,
+  AT_COMPANIES_FILTER_FN, atCompaniesParts, atCompaniesQueries, clayListsOf, clayValue, companyQueryPlan, keywordsToSend, notCovered, packCompanies,
+  PEOPLE_EXCLUDE_FN, peopleQueryPlan, placeUnits, QUERIES_MAX, sizeTopOf, withHeld, wordTitles,
 } from "./lib/clay/query.mjs";
 import {
   clayCompanyInputs, clayPersonInputs, companyKey, currentJob, headOfficeOf, linkedinKey, linkedinUrlOf, nameKey, personCompanyInputs, personCompanyRowKey,
@@ -114,7 +124,9 @@ import {
 } from "./lib/clay/map.mjs";
 import { CLAY_FOUND_BY, CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
 import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue } from "./lib/clay/runs.mjs";
-import { cancelClayRun, CLAY_SIZE_MAX, clayPlan, clayRunsFor, heldDomains, heldPeople, startClayPull } from "./lib/clay/start.mjs";
+import {
+  atCompaniesRunFilters, cancelClayRun, CLAY_SIZE_MAX, clayPlan, clayRunsFor, heldDomains, heldPeople, heldPeopleAt, startClayPull,
+} from "./lib/clay/start.mjs";
 import {
   AT_COMPANIES_REASONS, AT_COMPANIES_SQL, AT_COMPANIES_TIMEOUT_MS, atCompaniesCounts, atCompaniesFor, atCompaniesRead, hostProblem, WEBSITE_BUILDERS,
 } from "./lib/clay/companies.mjs";
@@ -125,7 +137,7 @@ import { keywordsFor } from "./lib/aiark/linkedin-settings.mjs";
 import { isLinkedinSource } from "./lib/aiark/linkedin-labels.mjs";
 import { linkedinSwitchRefusal } from "./lib/aiark/linkedin-refusals.mjs";
 import { COMPANY_ACTIONS } from "./lib/enrich/company-actions.mjs";
-import { CLIENT_ACTIONS, resetClientChecks } from "./lib/enrich/client-checks.mjs";
+import { CLIENT_ACTIONS, geoFor, resetClientChecks } from "./lib/enrich/client-checks.mjs";
 import { companySummaryV2 } from "./lib/enrich/project-company.mjs";
 import { COMPANY_CLAY_INPUT_KEYS, COMPANY_INPUT_KEYS_V2 } from "./lib/enrich/company-template-v2.mjs";
 
@@ -781,6 +793,63 @@ async function partB() {
     const dme = await demo.client.me();
     check("the demo client (CLAY_DEMO=1) answers from the stand-in with its own made-up key", demo.demo === true && dme.workspaceId === DEMO_WORKSPACE.id && CLAY_DEMO_KEY !== KEY);
     resetClayClients();
+  }
+
+  section("B11. The stand-in's run 2: at most one person at each listed company, as its variant says; a person the query leaves out is not given");
+  {
+    const { client, state } = rig();
+    const atPlan = {
+      sent: { roles: [{ role: "facility_office", label: "facility and office", titles: ["Facilities Manager"] }], titleMode: "SMART", excludeTitles: [], seniority: [] },
+      lists: { value: { employee_bands: [{ start: 1, end: 200 }] } }, keywords: { standard: ["Remote"] }, queryChars: 8000, excludeMax: 200,
+    };
+    const atParts = (template = "T1") =>
+      atCompaniesParts(atPlan, { countries: ["US"], include_locations: [SPRINGFIELD_IL] }, QGEO, { clay_search: { at_companies: {} } }, { tag: "CLTEST_B", template });
+    const domains = Array.from({ length: 15 }, (_, i) => `cltest-b${i + 1}.example`);
+    const rows = domains.map((domain, i) => ({ row_id: 7001 + i, domain }));
+    const queryOf = (held = [], template = "T1") => atCompaniesQueries({ parts: atParts(template), rows, held }).queries[0].text;
+    const ask = async (text) => {
+      const made = await client.create(text);
+      return client.run(made.searchId, { limit: 100 });
+    };
+    const page = await ask(queryOf());
+    const people = page.data;
+    const job = (p) => p.matched_experiences?.[0] ?? {};
+    // DEMO_AT_VARIANTS in turn: exact, subdomain, exact, name_only, exact, no_domain, exact, side_job, exact, abroad, exact, out_of_state, exact, nobody, exact.
+    const at = (i) => people[i < 13 ? i : i - 1];
+    check("a T1 query of 15 companies: 14 people (the 14th company has nobody), one a company, in the list's order, each in the job the query asked, then no more",
+      DEMO_AT_VARIANTS.length === 14 && people.length === 14 && page.hasMore === false && page.exhaustionReason === "no_more_results" && new Set(people.map((p) => p.linkedin_url)).size === 14 &&
+        people.every((p) => job(p).title === "Facilities Manager" && job(p).is_current === true && /^https:\/\/linkedin\.example\/in\/demo-at-person-\d+$/.test(p.linkedin_url)),
+      JSON.stringify({ n: people.length, more: page.hasMore }));
+    check("... each variant: the listed domain, a subdomain of it, the name only, no domain and another name, a side job, abroad, out of state",
+      job(at(0)).company_domain === domains[0] && job(at(0)).company === demoCompanyName(domains[0]) && job(at(1)).company_domain === `us.${domains[1]}` &&
+        !("company_domain" in job(at(3))) && job(at(3)).company === demoCompanyName(domains[3]) && !("company_domain" in job(at(5))) && !domains.map(demoCompanyName).includes(job(at(5)).company) &&
+        !domains.includes(job(at(7)).company_domain) && /\.clay-demo\.example$/.test(job(at(7)).company_domain) && at(9).location.name.endsWith(", Canada") &&
+        at(11).location.state_or_province !== "Illinois" && at(11).location.name.endsWith(", United States") && at(0).location.state_or_province === "Illinois" &&
+        !people.some((p) => job(p).company_domain === domains[13] || job(p).company === demoCompanyName(domains[13])) && job(at(14)).company_domain === domains[14],
+      JSON.stringify(people.map((p) => [job(p).company, job(p).company_domain ?? null, p.location.name])));
+    const again = await ask(queryOf());
+    check("the same companies and title give the same people", same(again.data.map((p) => p.linkedin_url), people.map((p) => p.linkedin_url)));
+    const t3 = await ask(queryOf([], "T3"));
+    check("a T3 query (company.domain in the job's block) lists the same companies: the same people", same(t3.data.map((p) => p.linkedin_url), people.map((p) => p.linkedin_url)));
+    // The first company's people, left out one by one (as heldPeopleAt would send them, https://www.).
+    const out = [];
+    const firstAt = [];
+    for (let k = 0; k <= DEMO_AT_PEOPLE; k++) {
+      const res = await ask(queryOf(out));
+      const p0 = res.data.find((p) => job(p).company_domain === domains[0]);
+      firstAt.push(p0?.linkedin_url ?? null);
+      if (p0) out.push(p0.linkedin_url.replace("https://", "https://www."));
+      if (k === 1) check("a person the query leaves out is not given: the company gives its next person, the others the same people",
+        p0 && p0.linkedin_url !== people[0].linkedin_url && same(res.data.slice(1).map((p) => p.linkedin_url), people.slice(1).map((p) => p.linkedin_url)), JSON.stringify(firstAt));
+    }
+    check(`... and once its ${DEMO_AT_PEOPLE} people are all left out, nobody there`, firstAt.slice(0, DEMO_AT_PEOPLE).every(Boolean) && new Set(firstAt.slice(0, DEMO_AT_PEOPLE)).size === DEMO_AT_PEOPLE &&
+      firstAt[DEMO_AT_PEOPLE] === null, JSON.stringify(firstAt));
+    state.atVariants = ["exact"];
+    const exact = await ask(queryOf());
+    check("the variants a test sets (all exact): every company has its person at the listed domain", exact.data.length === 15 && exact.data.every((p, i) => job(p).company_domain === domains[i]));
+    const run1 = await ask('select from people where (location_country = "United States" and location_state = "Illinois") and experiences.any(is_current = true and job_title is_similar_to ("Office Manager")) limit 30');
+    check("a query that lists no companies (run 1's) is as before: the stand-in's own people, as many as asked", run1.data.length === 30 &&
+      run1.data.every((p) => /\/in\/demo-person-\d+$/.test(p.linkedin_url)));
   }
 }
 
@@ -1511,6 +1580,210 @@ function partQ() {
     peopleQueryPlan({ effective: pEff(), geo: QGEO, tracks, held: [] }).basesHash === pp.basesHash && peopleQueryPlan({ effective: pEff(), geo: QGEO, tracks: null, held }).basesHash !== pp.basesHash);
   check("placeUnits for people: a person's countries (location_country), with why for one Clay doesn't list",
     placeUnits([{ country: "US", state: "IL" }], QGEO, { person: true }).units.length === 1 && placeUnits([{ country: "ZZ" }], QGEO, { person: true }).notSent.length === 1);
+
+  section("Q5b. Run 2, Find People from LinkedIn (Clay): at its companies: its parts from the people plan and the rules, and its queries");
+  // The client's rules: its countries (US, Canada), its places (a city in California, Washington, the whole of Canada).
+  const atTarget = (over = {}) => ({
+    countries: ["US", "CA"], include_locations: [{ country: "US", state: "CA", city: "San Diego" }, { country: "US", state: "WA" }, { country: "CA" }], ...over,
+  });
+  const atSet = (at = {}, cs = {}) => ({ clay_search: { query_chars: 8000, exclude_max: 200, ...cs, at_companies: { run_size: 200, recheck_days: 90, batch_ids: 200, state_guard: true, ...at } } });
+  const atTag = "CLTEST_QP";
+  const atOf = (plan = pp, targeting = atTarget(), settings = atSet(), opts = {}) => atCompaniesParts(plan, targeting, QGEO, settings, { tag: atTag, effective: pEff(), ...opts });
+  const parts = atOf();
+  const atRows = (n, from = 1) => Array.from({ length: n }, (_, i) => ({ row_id: 5000 + from + i, domain: `cltest-q${from + i}.example` }));
+  const idsOf = (n, from = 1) => atRows(n, from).map((r) => r.row_id);
+  const listIn = (text) => (/clay\.filter_to_companies\(\(([^()]*)\)\)/.exec(text)?.[1].match(/"[^"]+"/g) ?? []).map((v) => v.slice(1, -1));
+  const ROLES = ["facility_office", "operations", "ceo", "other"];
+  check("the parts: run 1's roles and titles in its order, its title match, titles left out and seniority, Government Agency only, the top of its sizes, its standard keywords, one person a company",
+    same(parts.roles.map((r) => [r.role, r.titles]), pp.sent.roles.map((r) => [r.role, r.titles])) && parts.titleMode === "SMART" && same(parts.excludeTitles, ["intern"]) &&
+      same(parts.seniority, ["Owner", "Board Member"]) && same(parts.typesOut, ["Government Agency"]) && parts.sizeTop === 200 && parts.standard.length > 10 &&
+      same(parts.standard, pp.keywords.standard) && parts.standard[0] === "Remote" && parts.perCompany === 1 && parts.queryChars === 8000 && parts.batchIds === 200 &&
+      parts.excludeMax === 200 && parts.template === "T1" && parts.blockers.length === 0 && parts.notes.length >= 4,
+    JSON.stringify({ ...parts, standard: parts.standard.length, notes: parts.notes.length }).slice(0, 600));
+  check("where its people live (check issue 7, a client of two countries): its rules' countries in Clay's names, the US kept to its own states (a city's place counts as its state), Canada whole",
+    parts.countriesFrom === "targeting" && same(parts.countries, ["United States", "Canada"]) &&
+      same(parts.places, [{ country: "United States", states: ["California", "Washington"] }, { country: "Canada", states: null }]) && parts.stateGuard === true, JSON.stringify(parts.places));
+
+  const fiveAt = atCompaniesQueries({ parts, rows: atRows(5), held: ["https://www.linkedin.example/in/held-a"] });
+  const qt = fiveAt.queries[0]?.text ?? "";
+  const head = qt.slice(0, qt.indexOf("\n  and (headline"));
+  check("one query a role, in run 1's order, each company once a role; each query starts with the company filter, once, at the top level",
+    fiveAt.blockers.length === 0 && same(fiveAt.queries.map((q) => q.role), ROLES) && same(fiveAt.asked, idsOf(5)) && fiveAt.waiting.length === 0 && fiveAt.queriesNeeded === 4 &&
+      fiveAt.queries.every((q) => q.text.startsWith(`select from people\nwhere ${AT_COMPANIES_FILTER_FN}(("cltest-q1.example", "cltest-q2.example", "cltest-q3.example", "cltest-q4.example", "cltest-q5.example"))\n  and `) &&
+        (q.text.match(/clay\.filter_to_companies\(/g) ?? []).length === 1 && q.text.indexOf("clay.filter_to_companies(") < q.text.indexOf("experiences.any(") &&
+        same(q.rows, idsOf(5)) && same(q.domains, atRows(5).map((r) => r.domain)) && q.batch === 1),
+    JSON.stringify({ b: fiveAt.blockers, roles: fiveAt.queries.map((q) => q.role) }));
+  check("the place guard, per country as run 1's places: the US and its own states, or the whole of Canada",
+    qt.includes(`\n  and ((location_country = "United States" and location_state in ("California", "Washington")) or (location_country = "Canada"))\n`), qt.slice(0, 400));
+  check("the role's block: the current job, its titles as run 1 matches them, titles left out, seniority, Government Agency only (Self Employed kept), the size cap keeping a company with no size",
+    qt.includes(`\n  and experiences.any(\n    is_current = true\n    and job_title is_similar_to ("Facilities Manager", "Office Manager (General)")\n    and not (job_title contains ("intern"))\n    and seniority in ("Owner", "Board Member")\n` +
+      `    and (company.company_type is_null or company.company_type not_in ("Government Agency"))\n    and (company.company_size is_null or company.company_size in ("1", "2-10", "11-50", "51-200"))\n  )\n`) &&
+      !qt.includes("Self Employed"), qt.slice(0, 900));
+  check("nothing more about the employer or the place: no industry, description, company name, city or keyword to find",
+    head.length > 0 && !/industry|description|company_name|location_city|city in|estimated_employee_count/.test(head), head);
+  check("the standard keywords on the headline and about (as run 1 sends them), the held addresses, then one person a company",
+    qt.includes(`\n  and (headline is_null or not (headline contains ("Remote", `) && qt.includes(`\n  and (about is_null or not (about contains ("Remote", `) &&
+      qt.endsWith(`\n  and clay.exclude_people_identifiers(("https://www.linkedin.example/in/held-a"))\nlimit 1 by clay_company_id`) &&
+      fiveAt.queries.every((q) => q.held === 1 && q.keywords === parts.standard.length && q.base === q.text.replace(`\n  and clay.exclude_people_identifiers(("https://www.linkedin.example/in/held-a"))`, "")),
+    qt.slice(-300));
+  check("each query tagged: its role, its batch, its rows and domains, its base (no held address), its length, its titles and where its people live",
+    fiveAt.queries.every((q) => q.chars === q.text.length && q.titles === parts.roles.find((r) => r.role === q.role).titles.length && same(q.places, ["California, Washington (United States)", "Canada"]) &&
+      q.base.length < q.text.length && listIn(q.base).length === 5));
+
+  // Where the people live.
+  const fromPlaces = atOf(pp, atTarget({ countries: [] }));
+  const noCountry = atOf(pp, { countries: [], include_locations: [] });
+  const noCountryQ = atCompaniesQueries({ parts: noCountry, rows: atRows(3) });
+  check("countries: its rules' countries; none there, its places' countries; neither, run 2 is blocked in words and asks nothing",
+    fromPlaces.countriesFrom === "places" && same(fromPlaces.countries, ["United States", "Canada"]) && fromPlaces.blockers.length === 0 &&
+      /rules name no country Clay can be asked for/.test(noCountry.blockers.join(" ")) && noCountryQ.queries.length === 0 &&
+      same(noCountryQ.blockers, noCountry.blockers) && same(noCountryQ.waiting, idsOf(3)), JSON.stringify({ f: fromPlaces.countries, b: noCountry.blockers }));
+  const oddCountries = atOf(pp, atTarget({ countries: ["US", "ZZ", "CA"], include_locations: [{ country: "US", state: "WA" }, { country: "US", state: "QQ" }] }));
+  check("a country Clay can't be asked for, a state the lead database doesn't know, and a country none of its places is in: not sent, each with why",
+    same(oddCountries.places, [{ country: "United States", states: ["Washington"] }]) &&
+      oddCountries.notSent.some((n) => n.field === "countries" && n.value === "ZZ" && /not a supported country/.test(n.why)) &&
+      oddCountries.notSent.some((n) => n.field === "places" && /QQ is not a state of United States/.test(n.why)) &&
+      oddCountries.notSent.some((n) => n.field === "countries" && n.value === "Canada" && /none of CLTEST_QP's places is in Canada/.test(n.why)), JSON.stringify(oddCountries.notSent));
+  const usOnly = atCompaniesQueries({ parts: atOf(pp, atTarget({ countries: ["US"] })), rows: atRows(2) }).queries[0].text;
+  const wholeQ = atCompaniesQueries({ parts: atOf(pp, atTarget({ include_locations: [{ country: "US" }, { country: "US", state: "WA" }, { country: "CA" }] })), rows: atRows(2) }).queries[0].text;
+  const guardOff = atOf(pp, atTarget(), atSet({ state_guard: false }));
+  check("one country: location_state in its own states (full names); a country its places hold whole: no location_state; the state guard off: every state",
+    usOnly.includes(`\n  and (location_country = "United States" and location_state in ("California", "Washington"))\n`) &&
+      wholeQ.includes(`\n  and location_country in ("United States", "Canada")\n`) && !wholeQ.includes("location_state") &&
+      same(guardOff.places, [{ country: "United States", states: null }, { country: "Canada", states: null }]) && guardOff.notes.some((n) => /state guard is off/.test(n)),
+    JSON.stringify({ us: usOnly.slice(0, 260), whole: wholeQ.slice(0, 260) }));
+  const nowhereParts = atOf(nowhere, { countries: ["US"], include_locations: [] }, atSet(), { effective: pEff({ include: [] }) });
+  const nowhereQ = atCompaniesQueries({ parts: nowhereParts, rows: atRows(3) });
+  check("a client with no places (run 1 blocked: it would reach people everywhere): run 2 still runs, its people anywhere in its rules' countries",
+    nowhere.blockers.length > 0 && nowhereParts.blockers.length === 0 && nowhereQ.queries.length === 4 &&
+      nowhereQ.queries[0].text.includes(`\n  and location_country = "United States"\n`) && !nowhereQ.queries[0].text.includes("location_state"), JSON.stringify(nowhereParts.blockers));
+
+  // The size cap (check issue 7): Clay's size buckets, the client's top, never its lower end.
+  const capOf = (bands) => {
+    const sized = atOf({ ...pp, lists: { ...pp.lists, value: { ...pp.lists.value, employee_bands: bands } } });
+    return { top: sized.sizeTop, text: atCompaniesQueries({ parts: sized, rows: atRows(2) }).queries[0].text };
+  };
+  const edge = capOf([{ start: 51, end: 200 }]);
+  const inside = capOf([{ start: 8, end: 6800 }]);
+  const gaps = capOf([{ start: 1, end: 10 }, { start: 201, end: 500 }]);
+  const open = capOf([{ start: 201 }]);
+  check("the size cap: a top on a bucket's edge is Clay's buckets from 1 (never the client's lower end), a company with no size kept",
+    edge.top === 200 && edge.text.includes(`\n    and (company.company_size is_null or company.company_size in ("1", "2-10", "11-50", "51-200"))\n  )`) &&
+      gaps.text.includes(`and (company.company_size is_null or company.company_size in ("1", "2-10", "11-50", "51-200", "201-500"))\n`), JSON.stringify({ edge: edge.top, gaps: gaps.top }));
+  check("... a top inside a bucket: the buckets under it whole, that bucket by its employee count only where Clay has one; never the count alone",
+    inside.top === 6800 &&
+      inside.text.includes(`(company.company_size is_null or company.company_size in ("1", "2-10", "11-50", "51-200", "201-500", "501-1,000", "1,001-5,000") or ` +
+        `(company.company_size = "5,001-10,000" and (company.estimated_employee_count is_null or company.estimated_employee_count <= 6800)))`) &&
+      [edge, inside, gaps].every((x) => !/company_size is_null or company\.estimated_employee_count/.test(x.text)), inside.text.slice(0, 900));
+  check("... no upper end, or no sizes: no size condition at all; the top is the largest band's end",
+    open.top === null && !open.text.includes("company_size") && sizeTopOf([]) === null && sizeTopOf([{ start: 1, end: 50 }, { start: 51, end: 200 }]) === 200 &&
+      sizeTopOf([{ start: 8, end: 6800 }, { start: 7000 }]) === null);
+
+  // Batches.
+  const manyAt = atCompaniesQueries({ parts, rows: atRows(450) });
+  const roleRows = (res, role) => res.queries.filter((q) => q.role === role).flatMap((q) => q.rows);
+  check("450 companies: each role's batches hold every company once, in order, numbered from 1; the roles in run 1's order",
+    manyAt.blockers.length === 0 && ROLES.every((r) => same(roleRows(manyAt, r), idsOf(450))) && same([...new Set(manyAt.queries.map((q) => q.role))], ROLES) &&
+      ROLES.every((r) => manyAt.queries.filter((q) => q.role === r).every((q, i) => q.batch === i + 1)) && manyAt.queries.length === manyAt.queriesNeeded,
+    JSON.stringify(manyAt.queries.map((q) => [q.role, q.batch, q.rows.length])));
+  check("every query at most the longest (8,000 characters) and batch_ids (200) companies, its list all of its rows; the list kept to 60% of the room",
+    manyAt.queries.every((q) => q.chars <= 8000 && q.rows.length <= 200 && same(listIn(q.text), q.domains)) && manyAt.share === 0.6,
+    JSON.stringify(manyAt.queries.map((q) => [q.chars, q.rows.length])));
+  const seven = atCompaniesQueries({ parts: atOf(pp, atTarget(), atSet({ batch_ids: 7 })), rows: atRows(30) });
+  check("batch_ids from the setting (7): no query holds more than 7 companies, every company still asked once a role",
+    seven.queries.length === 20 && seven.queries.every((q) => q.rows.length <= 7) && ROLES.every((r) => same(roleRows(seven, r), idsOf(30))), String(seven.queries.length));
+
+  // What gives way: the held addresses, then the keywords, never the companies.
+  const heldMany = Array.from({ length: 300 }, (_, i) => `https://www.linkedin.example/in/cltest-held-${i}`);
+  const roomyAt = atCompaniesQueries({ parts, rows: atRows(10), held: heldMany });
+  const midAt = atCompaniesQueries({ parts, rows: atRows(10), held: heldMany, queryChars: 4500 });
+  const tightAt = atCompaniesQueries({ parts, rows: atRows(10), held: heldMany, queryChars: 3000 });
+  const shapes = (res) => res.queries.map((q) => [q.chars, q.keywords, q.held, q.rows.length]);
+  const allTen = (res) => res.queries.length === 4 && res.queries.every((q) => same(listIn(q.text), atRows(10).map((r) => r.domain)));
+  check("held addresses: as many as fit, never over exclude_max (200)", allTen(roomyAt) && roomyAt.queries.every((q) => q.held > 50 && q.held <= 200 && q.chars <= 8000), JSON.stringify(shapes(roomyAt)));
+  check("a shorter longest query: the held addresses give way first, every keyword still in, every company still in",
+    allTen(midAt) && midAt.queries.every((q, i) => q.held < roomyAt.queries[i].held && q.held > 0 && q.keywords === parts.standard.length && q.chars <= 4500), JSON.stringify(shapes(midAt)));
+  check("... shorter still: no held address, fewer keywords (said so; all are checked after the pull), every company still in",
+    allTen(tightAt) && tightAt.queries.every((q) => q.held === 0 && q.keywords < parts.standard.length && q.keywords > 0 && q.chars <= 3000) &&
+      tightAt.notes.some((n) => /standard keywords did not fit beside the companies/.test(n) && /checked after the pull/.test(n)), JSON.stringify(shapes(tightAt)));
+
+  // The regression: a role too long for even one company blocks, and no query ever lacks the filter.
+  const longRole = atOf({ ...pp, sent: { ...pp.sent, roles: [...pp.sent.roles.slice(0, 3), { role: "other", label: "other titles",
+    titles: Array.from({ length: 400 }, (_, i) => `Made-up Very Long Role Title Number ${i}`) }] } });
+  const longQ = atCompaniesQueries({ parts: longRole, rows: atRows(3) });
+  check("a role whose block is longer than the longest query with even one company: run 2 blocked, in words naming the role, and no query made",
+    longQ.queries.length === 0 && longQ.blockers.length === 1 && /The filters alone for the role "other titles" are longer than Clay's longest query \(8,000 characters\) with even one company/.test(longQ.blockers[0]) &&
+      same(longQ.waiting, idsOf(3)), longQ.blockers.join(" ").slice(0, 300));
+  const b0 = fiveAt.queries[0].base;
+  const unchanged = withHeld(b0, ["https://www.linkedin.example/in/x"], { limit: b0.length, max: 5, fn: PEOPLE_EXCLUDE_FN });
+  const everyQuery = [fiveAt, manyAt, seven, roomyAt, midAt, tightAt, nowhereQ].flatMap((x) => x.queries);
+  check("... why withHeld never packs the companies: given no room it hands the query back unchanged; every run-2 query holds its company list",
+    unchanged.text === b0 && unchanged.held === 0 && everyQuery.length > 50 &&
+      everyQuery.every((q) => listIn(q.text).length >= 1 && same(listIn(q.base), q.domains) && q.text.startsWith(`select from people\nwhere ${AT_COMPANIES_FILTER_FN}((`)));
+
+  // The queries left, the size.
+  const fit = atCompaniesQueries({ parts, rows: atRows(450), queriesLeft: 6 });
+  check("6 queries left for 4 roles: the most companies whose batches for every role fit (one a role, the list grown to 80% to hold more), the rest wait, said so",
+    fit.queries.length === 4 && fit.queriesNeeded <= 6 && fit.asked.length === 200 && fit.waiting.length === 250 && fit.share === 0.8 &&
+      fit.notes.some((n) => /250 companies wait for the next pull/.test(n)) && fit.queries.every((q) => q.rows.length === 200 && q.chars <= 8000),
+    JSON.stringify({ q: fit.queries.length, need: fit.queriesNeeded, asked: fit.asked.length, share: fit.share, notes: fit.notes }));
+  const fromOps = atCompaniesQueries({ parts, role: "operations", rows: atRows(450), queriesLeft: 6 });
+  check("... given a role (operations): its queries only, the room counting it and the roles after it (3), so two batches each fit",
+    fromOps.queries.every((q) => q.role === "operations") && fromOps.queries.length === 2 && fromOps.queriesNeeded === 6 && fromOps.asked.length === 400,
+    JSON.stringify({ q: fromOps.queries.map((q) => [q.role, q.rows.length]), need: fromOps.queriesNeeded }));
+  const noRoom = atCompaniesQueries({ parts, rows: atRows(10), queriesLeft: 3 });
+  check("fewer queries left than roles to ask: blocked in words, nothing asked", noRoom.queries.length === 0 && /no room for run 2's queries/.test(noRoom.blockers.join(" ")) &&
+    same(noRoom.waiting, idsOf(10)), JSON.stringify(noRoom.blockers));
+  const sized = atCompaniesQueries({ parts, rows: atRows(30), size: 12 });
+  check("the size (12): at most 12 companies asked, the rest past it wait for the next pull, said so",
+    same(sized.asked, idsOf(12)) && same(sized.waiting, idsOf(18, 13)) && sized.notes.some((n) => /18 more companies are past the pull's size \(12\)/.test(n)));
+
+  // Rows, resuming, the template, the blockers.
+  const oddRows = atCompaniesQueries({ parts, rows: [{ row_id: 0, domain: "a.cltest.example" }, { row_id: 7, domain: "https://www.b.cltest.example/" }, { row_id: 8, domain: "C.Cltest.Example" },
+    { row_id: 9, domain: "c.cltest.example" }, { row_id: 8, domain: "d.cltest.example" }] });
+  check("a row that is not one, a web address that is not a bare domain, a company listed twice: left out, each with why; a domain sent in lower case",
+    same(oddRows.asked, [8]) && same(oddRows.queries[0].domains, ["c.cltest.example"]) && same(oddRows.left.map((x) => [x.row_id, x.why]), [
+      [0, "not a Companies row"], [7, "not a domain Clay's company filter can take"], [9, "listed twice"], [8, "listed twice"],
+    ]), JSON.stringify(oddRows.left));
+  const resumeRows = [{ row_id: 11, domain: "r1.cltest.example", roles_done: ["facility_office"] }, { row_id: 12, domain: "r2.cltest.example", role: "ceo", roles_done: ["facility_office", "operations"] },
+    { row_id: 13, domain: "r3.cltest.example" }, { row_id: 14, domain: "r4.cltest.example", roles_done: ROLES }];
+  const resumed = atCompaniesQueries({ parts, rows: resumeRows });
+  check("the plan's estimate: a resuming company from its next role on (its own, else the first its round lacks), a new one from the first, one whose round asked every role left out",
+    same(roleRows(resumed, "facility_office"), [13]) && same(roleRows(resumed, "operations"), [11, 13]) && same(roleRows(resumed, "ceo"), [11, 12, 13]) &&
+      same(roleRows(resumed, "other"), [11, 12, 13]) && same(resumed.left.map((x) => [x.row_id, x.why]), [[14, "its round has asked every role already"]]) && resumed.queriesNeeded === 4,
+    JSON.stringify(resumed.queries.map((q) => [q.role, q.rows])));
+  const atOps = atCompaniesQueries({ parts, role: "operations", rows: [{ row_id: 11, domain: "r1.cltest.example", roles_done: ["facility_office", "operations"] },
+    { row_id: 12, domain: "r2.cltest.example", roles_done: ["facility_office"] }, { row_id: 13, domain: "r3.cltest.example" }] });
+  check("given a role: a company whose round asked it already is left out, with why; a role the client no longer has: blocked in words",
+    same(atOps.asked, [12, 13]) && same(atOps.left.map((x) => [x.row_id, x.why]), [[11, `its round has asked the role "operations" already`]]) &&
+      /Run 2 has no role "regional" now/.test(atCompaniesQueries({ parts, role: "regional", rows: atRows(2) }).blockers.join(" ")), JSON.stringify(atOps.left));
+  const t3 = atCompaniesQueries({ parts: atOf(pp, atTarget(), atSet(), { template: "T3" }), rows: atRows(3) }).queries[0].text;
+  check("T3 (only if the probe chooses it): the list goes inside the job's block as company.domain in (...), no filter_to_companies, the rest unchanged",
+    !t3.includes("filter_to_companies") && t3.includes(`\n  and experiences.any(\n    is_current = true\n    and company.domain in ("cltest-q1.example", "cltest-q2.example", "cltest-q3.example")\n    and job_title is_similar_to (`) &&
+      t3.endsWith("\nlimit 1 by clay_company_id") && t3.includes(`(location_country = "United States" and location_state in ("California", "Washington"))`), t3.slice(0, 500));
+  const noTitles = atOf({ ...pp, sent: { ...pp.sent, roles: [], seniority: [] } });
+  const seniorityOnly = atOf({ ...pp, sent: { ...pp.sent, roles: [] } });
+  const seniorityQ = atCompaniesQueries({ parts: seniorityOnly, rows: atRows(2) });
+  const noStarter = atOf(pp, atTarget(), atSet(), { effective: { ...pEff(), row: null, starter: { loaded: false, items: 0 } } });
+  check("blocked in words: no titles and no seniority (it would reach everyone at its companies); no row of its own while the starter keywords are not loaded; seniority alone is asked",
+    /no job titles or seniority Clay can be asked for, so run 2 would reach everyone/.test(noTitles.blockers.join(" ")) &&
+      /starter keyword list is not loaded yet, so run 2 would leave out nothing/.test(noStarter.blockers.join(" ")) && seniorityOnly.blockers.length === 0 &&
+      same(seniorityQ.queries.map((q) => q.role), ["all"]) && !seniorityQ.queries[0].text.includes("job_title is_similar_to") && seniorityQ.queries[0].text.includes(`seniority in ("Owner", "Board Member")`),
+    JSON.stringify({ a: noTitles.blockers, b: noStarter.blockers }));
+  const packed = packCompanies(['"a1.example"', '"a2.example"', '"a3.example"', `"${"x".repeat(60)}.example"`, '"a5.example"', `"${"y".repeat(130)}.example"`],
+    { fixed: 100, cap: 30, limit: 200, batchIds: 2 });
+  check("packCompanies: at most batch_ids a batch and the cap's characters; a domain longer than the cap alone in its batch; one too long for the query never in one",
+    same(packed, { batchOf: [0, 0, 1, 2, 3, -1], batches: 4, tooLong: [5] }), JSON.stringify(packed));
+  const link = { id: "11111111-2222-4333-8444-555555555557", step: "people_linkedin" };
+  const rf = atCompaniesRunFilters({ effective: pEff(), plan: pp, parts, version: "v-cltest", link, tracks, recheckDays: 90, queries: fiveAt.queries });
+  check("a run-2 pull's filters keep what a people pull keeps (check issue 7): the whole keyword union rule_match reads after the pull, where the lists came from, the version, the client run",
+    same(rf.keywords.union, pp.keywords.union) && rf.keywords.union.includes("made-up own term") && rf.keywords.in_every_query === parts.standard.length && rf.lists_from === "clay" &&
+      rf.lists_version === pp.lists.version && rf.places_from === "row" && rf.version === "v-cltest" && same(rf.client_run, link) && rf.tracks === tracks,
+    JSON.stringify({ ...rf, parts: undefined, sent: undefined, not_sent: undefined, notes: undefined, keywords: { ...rf.keywords, union: rf.keywords.union.length } }));
+  check("... then run 2's own: the phase, its parts, one person a company, the days before a company is asked again, the companies a query, its countries and states",
+    rf.phase === "at_companies" && same(rf.parts, parts) && rf.people_per_company === 1 && rf.recheck_days === 90 && rf.batch_ids === 200 && rf.query_chars === 8000 &&
+      same(rf.countries, ["United States", "Canada"]) && same(rf.states, ["California", "Washington"]) && rf.sent.template === "T1" && same(rf.sent.typesOut, ["Government Agency"]) &&
+      atCompaniesRunFilters({ effective: pEff(), plan: pp, parts, version: "v", recheckDays: 400 }).recheck_days === 90);
 
   section("Q6. A Clay person as a People row: the source object (P#1), the inputs, their company row");
   const person = {
@@ -2265,6 +2538,85 @@ async function partP() {
   check("a people pull a lead run started stamps its People rows and the company rows it built with the run's id",
     stamped.length === 2 && stamped.every((x) => x.client_run_id === link.id) && stampRun.filters.client_run?.id === link.id, JSON.stringify(stamped));
   await cancelClayRun(pool, { id: stampRun.id });
+
+  section("P7b. Run 2: heldPeopleAt (a batch's left-out addresses, its companies' people first), and rule_match reading a run-2 pull's keywords");
+  // Three company rows of T1's; under the first, two people who finished (each with its contact); under the second, one
+  // still held (no contact yet); under the third, one who finished. Clay records at the second's domain (live, and a
+  // demo one), and one of the pull asking (atRun).
+  const atCo = (key) => pRow(run.companies_table_id, `cltest-at:${key}`, { company: `At Co ${key}`, domain: `at-${key}.cltest.example`, client_tag: T1 });
+  const [coA, coB, coC] = [await atCo("a"), await atCo("b"), await atCo("c")];
+  const atPerson = (key, companyRow, { status = "done", cell = "find_people_from_linkedin_company_url" } = {}) => {
+    const url = `https://www.linkedin.example/in/cltest-at-${key}/`;
+    return pRow(run.table_id, `cltest-at:${key}`, { [cell]: cell === "find_people_from_linkedin_company_url" ? { name: `At ${key}`, url } : url, company_row: String(companyRow), client_tag: T1, found_by: "clay" }, { status });
+  };
+  const pA1 = await atPerson("a1", coA);
+  const pA2 = await atPerson("a2", coA);
+  const pC1 = await atPerson("c1", coC);
+  for (const [pid, cid] of [[pA1, coA], [pA2, coA], [pC1, coC]]) {
+    await pool.query(`INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, usable, outcome) VALUES ($1, $2, $3, $4, 'person', false, 'No email yet')`, [pid, cid, run.table_id, T1]);
+  }
+  await atPerson("b1", coB, { status: "held", cell: "person_linkedin_url" });
+  const atRun = randomUUID();
+  const atRec = (id, domain, { demo = false, lastRun = null, minsAgo = 0 } = {}) =>
+    pool.query(
+      `INSERT INTO clay_client_records (client_tag, kind, clay_id, demo, last_run_id, outcome, domain, linkedin_key, last_seen_at)
+       VALUES ($1, 'people', $2, $3, $4, 'written', $5, $6, now() - make_interval(mins => $7::int))`,
+      [T1, id, demo, lastRun, domain, `linkedin.example/in/${id}`, minsAgo]
+    );
+  await atRec("cltest-at-rec-b", "at-b.cltest.example", { minsAgo: 5 });
+  await atRec("cltest-at-rec-demo", "at-b.cltest.example", { demo: true });
+  await atRec("cltest-at-own", "elsewhere.cltest.example", { lastRun: atRun, minsAgo: 600 });
+  const u = (k) => `https://www.linkedin.example/in/${k}`;
+  const batchAt = { tag: T1, peopleTableId: run.table_id, rowIds: [coA, coB], domains: ["at-a.cltest.example", "AT-B.cltest.example "], runId: atRun };
+  const hpa = await heldPeopleAt(pool, { ...batchAt, limit: 30 });
+  const c1At = hpa.indexOf(u("cltest-at-c1"));
+  check("heldPeopleAt: the batch's companies' people first, newest row first (finished, through their contact, or still held), then Clay records at its domains, then this pull's own, then the newest the client holds",
+    same(hpa.slice(0, 5), [u("cltest-at-b1"), u("cltest-at-a2"), u("cltest-at-a1"), u("cltest-at-rec-b"), u("cltest-at-own")]) && hpa.length > 5 && hpa.length <= 30 &&
+      new Set(hpa).size === hpa.length && (c1At === -1 || c1At >= 5) && hpa.every((x) => x.startsWith("https://www.linkedin.example/in/")),
+    JSON.stringify(hpa.slice(0, 8)));
+  check("... never a demo pull's record for a live pull (and the other way round), at most the limit, nothing when the limit is 0",
+    !hpa.includes(u("cltest-at-rec-demo")) && same(await heldPeopleAt(pool, { ...batchAt, limit: 2 }), [u("cltest-at-b1"), u("cltest-at-a2")]) &&
+      (await heldPeopleAt(pool, { ...batchAt, limit: 0 })).length === 0 &&
+      (await heldPeopleAt(pool, { ...batchAt, demo: true, limit: 30 })).includes(u("cltest-at-rec-demo")) &&
+      !(await heldPeopleAt(pool, { ...batchAt, demo: true, limit: 30 })).includes(u("cltest-at-rec-b")));
+  check("... with no company rows or domains: heldPeople's own order (this pull's own first)",
+    same(await heldPeopleAt(pool, { tag: T1, peopleTableId: run.table_id, runId: atRun, limit: 6 }), await heldPeople(pool, { tag: T1, tableId: run.table_id, demo: false, limit: 6, runId: atRun })) &&
+      (await heldPeopleAt(pool, { tag: T1, peopleTableId: run.table_id, runId: atRun, limit: 6 }))[0] === u("cltest-at-own"));
+
+  // A run-2 pull of T1's: its parts from its people plan and rules, its filters through clayRunFilters (check issue 7).
+  const S7 = settingsFrom(await all(`SELECT key, value FROM enrich_settings`));
+  const p7 = await inTx(pool, (c) => clayPlan(c, { tag: T1, kind: "people", settings: S7 }));
+  const tg7 = await one(`SELECT countries, include_locations FROM client_targeting WHERE client_tag = $1`, [T1]);
+  const parts7 = atCompaniesParts(p7.plan, tg7, (await geoFor(pool)).geo, S7, { tag: T1, effective: p7.effective });
+  const q7 = atCompaniesQueries({ parts: parts7, rows: [{ row_id: coA, domain: "at-a.cltest.example" }, { row_id: coB, domain: "at-b.cltest.example" }] });
+  const filters7 = atCompaniesRunFilters({ effective: p7.effective, plan: p7.plan, parts: parts7, version: p7.version, recheckDays: S7.clay_search.at_companies.recheck_days, queries: q7.queries });
+  check("T1's run 2: its rules' country kept to its own state (Illinois), one query a role; its filters keep the pull's keyword union (its own keyword with the rest), the lists and the version",
+    same(parts7.places, [{ country: "United States", states: ["Illinois"] }]) && parts7.blockers.length === 0 && q7.queries.length === parts7.roles.length &&
+      q7.queries.every((q) => q.text.includes(`(location_country = "United States" and location_state in ("Illinois"))`)) && filters7.keywords.union.includes(E_KEYWORD) &&
+      same(filters7.keywords.union, p7.plan.keywords.union) && filters7.version === p7.version && filters7.lists_from === "clay" && filters7.phase === "at_companies" &&
+      filters7.recheck_days === 90, JSON.stringify({ places: parts7.places, b: parts7.blockers, n: q7.queries.length }));
+  const c7 = await pool.connect();
+  try {
+    await c7.query("BEGIN");
+    const { rows: [pull7] } = await c7.query(
+      `INSERT INTO clay_runs (client_tag, kind, mode, status, size_requested, table_id, companies_table_id, filters, finished_at)
+       VALUES ($1, 'people', 'demo', 'done', 10, $2, $3, $4, now()) RETURNING id`,
+      [T1, run.table_id, run.companies_table_id, JSON.stringify(filters7)]
+    );
+    resetClientChecks();
+    const ex7 = (inputs) => CLIENT_ACTIONS.client_exclusions.run({
+      inputs: { company: "At Co a", industry: "Facilities Services", description: "", clay_run: pull7.id, ...inputs }, table: { client_tag: T1 }, row: null, db: c7,
+    });
+    const hit7 = await ex7({ description: `We are a ${E_KEYWORD} business.` });
+    const clear7 = await ex7({ description: "A made-up firm." });
+    check("a run-2 row's rule_match reads its pull's keywords (filters.keywords.union through its clay_run): the client's own keyword is caught after the pull, the rest clear",
+      hit7.status === "done" && hit7.display === `Excluded keyword "${E_KEYWORD}" in the company description` && /Clay pull's excluded keyword/.test(hit7.note) &&
+        clear7.status === "empty" && /Clay pull's \d+ excluded keywords/.test(clear7.note), JSON.stringify({ hit7, clear7 }));
+  } finally {
+    await c7.query("ROLLBACK").catch(() => {});
+    c7.release();
+    resetClientChecks();
+  }
 
   section("P8. The routes for people: the panel's plan by role, a Start, the poll");
   const { T, route, call } = loader();
