@@ -374,7 +374,7 @@ async function rowsOver(db, sql, parts, args) {
   const out = [];
   for (const part of parts) {
     const { rows } = await db.query(sql, args(part));
-    out.push(...rows);
+    for (const r of rows) out.push(r); // no spread: a part can return more rows than a call takes arguments
   }
   return out;
 }
@@ -573,7 +573,7 @@ export async function drawSample(db, { tag, campaign, batches, now = Date.now(),
       }
     }
     const rows = [];
-    for (const [b, leadIds] of perBatch) rows.push(...(await rowsOver(db, PAIR_ITEMS_SQL, chunks(leadIds, LEAD_CHUNK), (p) => [b, p])));
+    for (const [b, leadIds] of perBatch) for (const r of await rowsOver(db, PAIR_ITEMS_SQL, chunks(leadIds, LEAD_CHUNK), (p) => [b, p])) rows.push(r);
     const hit = new Set(rows.filter((r) => placedIn(r).some((t) => t.key === campaign)).map((r) => r.lead_id));
     const cand = ids.filter((id) => hit.has(id));
     if (!cand.length) continue;

@@ -177,7 +177,7 @@ async function report() {
       for (const rec of byLead.get(id) ?? []) {
         if (rec.group !== "new") continue;
         recs.push(rec);
-        newList.push(...newUnits(id, rec, leads.get(id) ?? null, batches));
+        for (const u of newUnits(id, rec, leads.get(id) ?? null, batches)) newList.push(u);
       }
     }
   }
