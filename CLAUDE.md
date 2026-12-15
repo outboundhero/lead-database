@@ -446,6 +446,7 @@ src/components/aiark/linkedin-lists.tsx    - Every list a LinkedIn (AI Ark data)
 src/components/aiark/linkedin-settings-card.tsx - Each client's own places and keywords: the Clay tab's search panel (variant="clay"); the AI Ark tab's card off the screens (LINKEDIN_ON_SCREENS)
 scripts/lib/enrich/email-verdict.mjs       - Who found or approved a promoted address: the lead's validation status and source
 scripts/lib/enrich/pull-no-email.mjs       - AI Ark pulls' people with no email: copied into the People table, found addresses handed back
+scripts/lib/enrich/new-client-lists.mjs    - The worker's sweep: a new Active client joins the five pipeline client lists (2026-12-16)
 scripts/clay-fetch-tables.mjs              - Reads clients' Clay tables, read only, for the originals loads (its files hold keys: 0700/0600)
 scripts/lib/enrich/seed-originals.mjs      - Loads originals: exact layout, by name, the default refresh, personalisation overlays; redacts keys
 src/app/api/uploads/bounces/route.ts       — CSV bounce import (NEW)
@@ -2331,6 +2332,9 @@ sheet":
   prints the clients it would add and remove and every status, type, name and
   group it would change. Tests: `scripts/test-onboarding-roster.mjs` and
   `scripts/test-churn-dates.mjs` (local database, rolled back).
+- A client the sync writes as Active (or that becomes Active) joins the five pipeline
+  client lists within 15 minutes, through the enrich-worker's sweep (2026-12-16; see
+  "New clients join the pipeline lists"); the sync itself is unchanged.
 
 What the old roster (Client Tracker + Sheet1) got wrong, found 2026-12-04: it
 split every `&`, so a joined tag became two made-up halves that no other platform
@@ -4168,6 +4172,9 @@ approved emails to `leads`, behind its own switch (no fit score needed since
 Phases 2 and 3 of the restart run the original Clay tables' columns, compiled from
 the Clay CLI's exports, instead of steps of our own. Every paid or send switch
 ships **off** and covers no client until its tag is on the switch's list (D46).
+One exception, by the owner's decision of 2026-12-16: new Active clients join the five
+pipeline client lists by themselves (on while its row is missing); see "New clients
+join the pipeline lists".
 The Clay build of 2026-11-21 (Clay's two tools as exact copies, G#19 and the table
 examples, promotion of finder-found and Enrichley-approved addresses, AI Ark pulls'
 people with no email to the finders, clients' own originals by name) ships off the
@@ -6917,6 +6924,156 @@ tags: [], hold_tags: [] }`).
   access to the tables, the route (admin only, Apply refusals, lists alone, audit
   lines) and the intake answering the job's Test without noting it. No network: `fetch`
   refuses every address.
+
+### New clients join the pipeline lists (2026-12-16, no migration)
+
+Every new Active client joins the five pipeline client lists by itself: `enrich_settings`
+`company_pipeline`, `people_pipeline`, `personalisation`, `promotion` and `clay_search`, each
+at `value.tags`. These are the settings sheet's "Company pulls: clients", "People runs:
+clients", "Personalisation: clients", "Promotion into leads: clients" and "Clay searches:
+clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mjs`
+`sweepNewClients()`), every 15 minutes.
+
+- **Why:** a client the roster sync added (the `client-sync` cron,
+  `scripts/sync-clients-from-sheet.mjs`, and "Sync with sheet") joined no list, so its pulls
+  were refused ("X is not on the company pipeline's client list, so nothing was started. An
+  admin adds it in the settings.") until an admin edited five fields. On 2026-12-16 four
+  Active clients were missing from all five lists and were added by hand.
+- **The owner's decision, 2026-12-16:** "give the go for auto-adding new clients"; "all the
+  leads should go to campaign if there is space; this is universal". Promotion is included,
+  so a joined client's approved contacts are promoted and, with `promotion.auto_push` on,
+  pushed into its campaigns.
+- ⚠ **D46's one exception:** every other paid or send switch ships off and covers no client;
+  this one is **ON while its row is missing**. It never switches a list on (each list keeps
+  its own `enabled`) and never changes anything of a list's row but `tags`.
+- **Who joins:**
+  - a `client_tags` row whose status is Active or Healthy (`lower(btrim(status))`, the same
+    test as the Clients page, `fn_client_receive_block_of` and `isActiveStatus`);
+  - whose tag the settings sheet takes (`^[A-Z0-9][A-Z0-9_&-]{0,63}$` after trim and upper
+    case). Any other tag would make every later sheet save fail with "is not a client tag",
+    so it is never added, and the log says so once;
+  - that the sweep has not handled before.
+
+  A client that is not Active is not marked, so one that becomes Active later (or is
+  un-churned on the Clients page, which writes Healthy) joins then. A handled client is never
+  added again, so an admin's removal sticks, across churn and back too. A client is appended
+  at the end of each list it is missing from, and only there: an entry in another case or
+  with spaces counts as present. A client deleted from the roster stays where it is; a tag
+  renamed in the roster is a new client.
+- **The memory**, `enrich_settings.new_client_lists`. It is not on the settings sheet (not in
+  `SETTING_KEYS`), so a sheet save never reads or writes it:
+
+  | Key | Meaning |
+  |---|---|
+  | `enabled` | false: the sweep does nothing at all. Absent, or the whole row missing: on |
+  | `lists` | which lists a new client joins (some of the five, each once; absent: all five) |
+  | `max_per_sweep` | 1 to 500 (absent: 20); more clients needing to join at once and none joins |
+  | `seen` | every client handled (joined, found on every list already, or Active at the first run); never added again. Absent: the next sweep is a first run |
+  | `baseline_at`, `baseline_unlisted` | when the first run counted who was there, and the Active clients then not on every list (left as they were) |
+  | `last_joined_at` | the last sweep that added anyone (the audit rows say who and where) |
+
+  With a value it can't read (enabled not true or false, lists empty or unknown,
+  max_per_sweep out of range, seen not a list) the sweep does nothing, logged once. A key it
+  doesn't know is kept.
+- **The first run** records every Active client as handled and adds nobody ("from now on").
+  One audit row and one log line; `baseline_unlisted` names any Active client then not on
+  every list. With no Active client it waits, so an empty roster is never the start.
+  Dropping `seen`, or deleting the row, starts again from now.
+- **A sweep** (run by the enrich-worker every 15 minutes, the first at once; never in a
+  draining run, `ENRICH_ONCE`, which only the test suites use):
+  - one transaction, `lock_timeout` 5 s, `statement_timeout` 15 s;
+  - the setting row and the five list rows locked in key order (`ORDER BY key FOR UPDATE`),
+    as the sheet's save locks them, so the two never deadlock, and read under the lock, so a
+    save that went through while it waited is what it sees;
+  - each new client appended only where missing, at the end, in SQL from the locked row; the
+    statement checks that nothing but `tags` changed and that no list passes 2,000 clients,
+    else nothing is written;
+  - marked handled; one audit row (`action` `enrich_settings`, `performed_by` null), "Pipeline
+    settings: new clients joined the pipeline lists automatically: A, B (company pulls,
+    people runs, personalisation, promotion, Clay searches)"; one log line ("new client
+    lists: ...").
+
+  The list rows' `updated_at` moves, so a settings sheet loaded before a join answers 409 on
+  save: reload it and save again (a stale sheet can't drop the client). A lock wait over 5 s
+  gives up quietly and tries again a minute later. A client already on every list is only
+  marked. After a join the worker's 30 s settings cache is cleared, so its own steps see the
+  new lists at once; its held Maps and People rows are released at the next housekeeping
+  minute (the database checks those switches itself).
+- **Holds** (nothing is written, logged once, on the heartbeat):
+  - more than `max_per_sweep` (20) clients needing to join at once (a broken roster sync
+    flipping statuses, a tag re-split): none joins. It ends when the roster is fixed, when
+    `max_per_sweep` is raised (they then join together, one audit row), or when some are
+    marked handled. Joining 20 at a time instead would let a broken sync drain every
+    non-Active client (147 in production on 2026-12-16, none of them in `seen`) into the paid
+    and send lists, 20 every 15 minutes;
+  - a list in `lists` that is missing, not `{tags: [...]}`, or would pass 2,000: nobody joins
+    until it is fixed (never made or repaired here), so a handled client is always on every
+    list;
+  - an unreadable setting: nothing is done.
+- **What joining does** (intended): held Maps rows are released and worked; pulls, people
+  runs and Clay searches can be started; promotion promotes and, with `auto_push`, pushes.
+  All within the daily caps, and only while each list's own switch is on. Personalisation
+  still needs the client's own originals unless shared text is allowed.
+- **SQL** (by hand; `TAG` is the client's tag):
+
+  ```sql
+  -- Switch it off (works with or without the row):
+  INSERT INTO enrich_settings (key, value) VALUES ('new_client_lists', '{"enabled": false}') ON CONFLICT (key) DO UPDATE SET value = enrich_settings.value || '{"enabled": false}';
+  -- On again (a row the line above made before any sweep has no seen, so its first sweep is a first run):
+  UPDATE enrich_settings SET value = value || '{"enabled": true}' WHERE key = 'new_client_lists';
+  -- Its state:
+  SELECT value->'enabled' AS enabled, value->'lists' AS lists, value->'max_per_sweep' AS max_per_sweep, jsonb_array_length(value->'seen') AS seen, value->>'baseline_at' AS baseline_at, value->'baseline_unlisted' AS baseline_unlisted, value->>'last_joined_at' AS last_joined_at, updated_at FROM enrich_settings WHERE key = 'new_client_lists';
+  -- The worker's side, and whether the deployed worker has the sweep:
+  SELECT info->'new_client_lists' AS sweep, info->'capabilities' ? 'new_client_lists' AS deployed FROM enrich_worker_state ORDER BY last_seen DESC LIMIT 1;
+  -- Who joined, and where:
+  SELECT created_at, details FROM audit_logs WHERE action = 'enrich_settings' AND performed_by IS NULL AND details LIKE 'Pipeline settings: new clients%' ORDER BY created_at DESC LIMIT 50;
+  -- Let a held batch join (then set it back to 20):
+  UPDATE enrich_settings SET value = value || '{"max_per_sweep": 60}' WHERE key = 'new_client_lists';
+  -- Keep one client off before it joins (after the first run: the row has seen):
+  UPDATE enrich_settings SET value = jsonb_set(value, '{seen}', (value->'seen') || '["TAG"]') WHERE key = 'new_client_lists';
+  -- Have a handled client added again, to every list it is missing from (after the first run):
+  UPDATE enrich_settings SET value = jsonb_set(value, '{seen}', coalesce((SELECT jsonb_agg(t ORDER BY t) FROM jsonb_array_elements_text(value->'seen') t WHERE t <> 'TAG'), '[]')) WHERE key = 'new_client_lists';
+  -- Leave a list out (putting it back covers later clients only):
+  UPDATE enrich_settings SET value = value || '{"lists": ["company_pipeline", "people_pipeline", "personalisation", "clay_search"]}' WHERE key = 'new_client_lists';
+  -- Start again from now (the next sweep is a first run):
+  UPDATE enrich_settings SET value = value - 'seen' WHERE key = 'new_client_lists';
+  ```
+
+  To undo a join, take the client off on the settings sheet: the sweep won't put it back.
+  ⚠ Hand SQL or a migration that changes several of these rows must lock them in key order
+  first (`SELECT key FROM enrich_settings WHERE key = ANY(...) ORDER BY key FOR UPDATE`), as
+  the 2026-12-16 hand fix did, or switch the sweep off for the duration: in another order it
+  can deadlock with a sweep, and Postgres aborts one of the two.
+- **Heartbeat:** the capability `new_client_lists`, and `info.new_client_lists`: `last_look`
+  (the last sweep's outcome: baseline, joined, seen, nothing, no_clients, off, bad_setting,
+  held, lists_unusable, locked, raced, unready or error; null before the first and in a
+  draining run), `last_run` (`at`, `outcome`, `added`, `held`, `marked_seen`, `unfit`,
+  `unusable`, `why`), `added` (since the start), `held` (now) and `last_error`.
+- **Deploy:** no migration, and the client-sync cron and the web are unchanged (the web's
+  only edit is a comment). Push, then upload the enrich-worker from a clean clone of that
+  commit (`RAILWAY_TOKEN=<project token> railway up --service enrich-worker --environment
+  production --detach`), once no Clay pull is mid-page (the `clay_runs` check above). After
+  the upload:
+  - the heartbeat lists `new_client_lists`; `last_look` reads baseline, then nothing;
+  - the row holds the Active clients in `seen` (91 on 2026-12-16) and `baseline_unlisted` `[]`
+    (anyone listed there: add them by hand, or take them out of `seen` and the next sweep
+    adds them);
+  - there is one "first run" audit row.
+
+  To ship it off instead, run the switch-off statement before the upload.
+- **Tests:** stop the worker, then, under the shared lock, `node --env-file=.env.local
+  scripts/test-new-client-lists.mjs` (local database only; made-up `NCLTEST_*` clients and a
+  setting key of its own, `new_client_lists_ncltest`, every sweep scoped to its clients;
+  the lists, the sheet's rows and the roster put back). It covers reading the setting, the
+  tag format against the sheet's (three copies), the plan, the texts and log lines, Active
+  by the same test as `isActiveStatus`, the first run (and one waiting for a client), a join
+  (only `tags` changed, the cache cleared), a removal that sticks, a partial join, a client
+  already everywhere, the hold and raising it, a narrowed `lists`, off and bad settings,
+  unusable and full lists, `seen` by hand, a lock wait, the sheet's save locking against a
+  sweep both ways (no deadlock, no lost update), two sweeps and two first runs at once, a
+  failure before COMMIT, the settings route (a stale sheet answers 409; a removal sticks),
+  the worker's wiring and every SQL statement above. `scripts/test-companies.mjs` checks
+  that a draining worker never sweeps.
 
 ### Upload no-email rows (migration 130)
 

@@ -191,6 +191,10 @@ export function companyPlanView(...args: Parameters<typeof companyPlan>): Compan
  * scripts/lib/questions/settings.mjs, for the same reason; new_lead_batches:
  * 153, read by scripts/lib/new-leads/settings.mjs, for the same reason;
  * clay_search: 158, the Clay searches' switch, seeded off).
+ * new_client_lists (2026-12-16, scripts/lib/enrich/new-client-lists.mjs: the
+ * worker's sweep that puts new Active clients on five of these rows' client
+ * lists) is deliberately not one of them: the sheet never reads or writes it,
+ * and its seen writes would otherwise make every open sheet stale.
  */
 const SETTING_KEYS = [
   "company_pipeline", "people_pipeline", "personalisation", "spend_caps", "models", "linkedin_sources", "promotion",
@@ -210,6 +214,12 @@ const PRICED_STEPS: ModelStep[] = ["companys_website", "email_extraction_claygen
  * invalid value takes its default, and a model the models row holds as null or
  * invalid is unset. The worker reads them with a 30 s cache; here a saved
  * switch must apply at once. A missing row reads as its default (switched off).
+ * With lock (the save), the rows are locked in key order: the worker's
+ * new-client sweep (scripts/lib/enrich/new-client-lists.mjs) locks
+ * company_pipeline, people_pipeline, personalisation, promotion and clay_search
+ * with the same ORDER BY key FOR UPDATE, so the two never deadlock. Keep that
+ * order, and keep new_client_lists out of SETTING_KEYS (its seen writes would
+ * make every open sheet stale).
  */
 export async function readPipelineSettings(c: PoolClient, { lock = false } = {}): Promise<SettingsState> {
   const { rows } = await c.query<{ key: string; value: unknown; version: string }>(

@@ -1753,6 +1753,14 @@ async function realWorker() {
   await pool.query(`UPDATE enrich_tables SET is_paused = true WHERE starts_with(client_tag, $1) AND NOT (id = ANY($2::uuid[]))`, [PREFIX, Object.values(pipelineTables[W])]);
   const env = { ...process.env, ENRICH_ONCE: "1", ENRICH_POLL_MS: "200", ENRICH_WORKER_ID: WORKER_ID };
   for (const k of PAID_KEYS) delete env[k];
+  // The new-client sweep (2026-12-16) is on while its row is missing, so a draining worker must never run it here:
+  // the suites share the local database's pipeline lists.
+  const listsState = () => one(
+    `SELECT (SELECT count(*)::int FROM enrich_settings WHERE key = 'new_client_lists') AS rows,
+            (SELECT jsonb_object_agg(key, updated_at::text) FROM enrich_settings
+              WHERE key IN ('company_pipeline', 'people_pipeline', 'personalisation', 'promotion', 'clay_search')) AS at`
+  );
+  const listsBefore = await listsState();
   const worker = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(WORKER_PRELOAD)}`, fileURLToPath(new URL("./enrich-worker.mjs", import.meta.url))], {
     env, encoding: "utf8", timeout: 180_000,
   });
@@ -1769,6 +1777,11 @@ async function realWorker() {
       beat.info.keys?.ENRICH_REOON_API_KEY === false && "reoon" in beat.info &&
       beat.info.aiark?.company_slices === 0 && beat.info.optional_keys?.FINDYMAIL_API_KEY === false && typeof beat.info.originals?.default?.total === "number" && typeof beat.info.spend_today?.reoon_checks === "number",
     JSON.stringify(beat?.info ?? null).slice(0, 400));
+  const listsAfter = await listsState();
+  check("a draining worker (ENRICH_ONCE) never sweeps the new client lists: no setting row made, no list changed; its heartbeat lists new_client_lists with no sweep",
+    listsAfter.rows === listsBefore.rows && JSON.stringify(listsAfter.at) === JSON.stringify(listsBefore.at) &&
+      beat?.info?.capabilities?.includes("new_client_lists") && beat.info.new_client_lists?.last_look === null,
+    JSON.stringify({ listsBefore, listsAfter, sweep: beat?.info?.new_client_lists ?? null }));
 }
 
 // ── D. The tab's data ───────────────────────────────────────────────────────

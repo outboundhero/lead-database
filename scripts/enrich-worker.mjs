@@ -146,6 +146,14 @@
 // client_runs; Run now makes no run without it. Nothing happens while no run
 // is open, and none can be made while lead runs are off (156 ships them off).
 //
+// New clients join the pipeline lists (2026-12-16, no migration, scripts/lib/enrich/new-client-lists.mjs): every 15
+// minutes (the first sweep at once, a minute later after a lock wait), not awaited, with a busy flag and on a pool of
+// its own (1 connection), an Active client never handled before joins the five pipeline client lists (company pulls,
+// people runs, personalisation, promotion, Clay searches) in one transaction that locks the settings rows in key order,
+// as the settings sheet's save does. On while enrich_settings.new_client_lists is missing (the owner's decision, D46's
+// one exception); its first sweep only records every Active client. Never in a draining run (ENRICH_ONCE). The
+// heartbeat lists new_client_lists.
+//
 // Env: DATABASE_URL (required). OPENAI_API_KEY: optional; without it, the
 // columns that need it show "Needs key" and the row waits.
 // FINDYMAIL_API_KEY, PROSPEO_API_KEY, ANYMAIL_FINDER_API_KEY, ENRICHLEY_API_KEY:
@@ -213,6 +221,9 @@ import { newShareMemory, SHARE_EVERY_MS, shareRefusals, shareRound } from "./lib
 import { SHARE_UNREADY } from "./lib/share/db.mjs";
 import { QUESTION_JOBS_CAPABILITY, questionStep } from "./lib/questions/jobs.mjs";
 import { cardsConfig, runScraperCards, safeText, SCRAPER_CARDS_CAPABILITY } from "./lib/enrich/scraper-cards.mjs";
+import {
+  NEW_CLIENT_LISTS_CAPABILITY, NEW_CLIENTS_EVERY_MS, NEW_CLIENTS_RETRY_MS, newClientsLogLines, sweepNewClients,
+} from "./lib/enrich/new-client-lists.mjs";
 import { advanceClientRuns, CLIENT_RUNS_CAPABILITY, releaseLease } from "./lib/client-runs/advance.mjs";
 import { createClayHealth } from "./lib/clay/health.mjs";
 import { advanceOneClayRun, clayRunDue } from "./lib/clay/runs.mjs";
@@ -680,6 +691,10 @@ async function heartbeat({ starting = false, stopping = false } = {}) {
     // builds URLs from (not a secret: the Clay tab checks it against the web's), and its last run or why it did
     // nothing at its last look.
     scraper_cards: { missing: cardsConfig(env).missing, origin: cardsConfig(env).origin, ...cardsState },
+    // New clients joining the pipeline lists (2026-12-16): the last sweep's outcome (baseline, joined, seen, nothing,
+    // no_clients, off, bad_setting, held, lists_unusable, locked, raced, unready or error; null before the first, and
+    // always in a draining run), what it did, clients added since the start, held now, the last error.
+    new_client_lists: { ...newClientsState },
     // Lead runs (156): the step's counters, whether this worker holds the lease, and its last error.
     client_runs: { ...clientRunsState },
     // Clay (158): CLAY_API_KEY set or not (never its value), the key's workspace (read once), its data credits (read
@@ -1016,6 +1031,81 @@ async function cardsStep() {
     log(`scraper cards: ${safeText(e?.message ?? e)}`);
   } finally {
     cardsBusy = false;
+  }
+}
+
+// ── New clients join the pipeline lists (2026-12-16, no migration) ──────────
+// Every 15 minutes (the first sweep at once, a minute later after a lock wait),
+// not awaited, with a busy flag and on a pool of its own (1 connection)
+// (scripts/lib/enrich/new-client-lists.mjs): an Active client never handled
+// before joins the five pipeline client lists (company pulls, people runs,
+// personalisation, promotion, Clay searches), only where it is missing, in one
+// transaction that locks the settings rows in key order, as the settings
+// sheet's save does. On while enrich_settings.new_client_lists is missing (the
+// owner's decision, D46's one exception); its first sweep only records every
+// Active client. Never in a draining run (ENRICH_ONCE): the test suites spawn
+// this worker with ENRICH_ONCE against the shared local database, so a
+// draining worker never sweeps.
+
+CAPABILITIES.push(NEW_CLIENT_LISTS_CAPABILITY);
+const newClientsPool = new pg.Pool({
+  connectionString: env.DATABASE_URL,
+  max: 1,
+  keepAlive: true,
+  connectionTimeoutMillis: 30_000,
+  idleTimeoutMillis: 30_000,
+  query_timeout: 70_000,
+});
+newClientsPool.on("error", (e) => log(`new client lists pool idle-client error: ${e.message}`)); // never crash the loop
+/**
+ * For the heartbeat (info.new_client_lists): the last sweep's outcome (last_look) and what it did (last_run), clients
+ * added since the start, held at the last sweep, the last error.
+ */
+const newClientsState = { last_run: null, last_look: null, added: 0, held: 0, last_error: null };
+let newClientsBusy = false;
+let newClientsInFlight = Promise.resolve();
+let newClientsDueAt = 0; // the first sweep at once
+let newClientsLocked = 0; // lock waits in a row
+/** A standing note (off, held, a list unusable, a tag that can't be added, a bad setting) is logged once, until it changes or clears. */
+const newClientsSaid = new Map();
+
+async function newClientsStep() {
+  if (newClientsBusy) return;
+  newClientsBusy = true;
+  let wait = NEW_CLIENTS_EVERY_MS;
+  try {
+    const r = await sweepNewClients(newClientsPool); // no scope, the real key
+    newClientsState.last_look = r.outcome;
+    newClientsState.last_error = null;
+    if (r.outcome === "locked" || r.outcome === "raced") {
+      // Quiet: another session held the settings rows past 5 s, or another worker made the first run. Tried again in a minute.
+      wait = NEW_CLIENTS_RETRY_MS;
+      if (r.outcome === "locked" && ++newClientsLocked === 10) {
+        log("new client lists: the settings rows have been locked by another session for about 10 minutes; trying again every minute");
+      }
+      return;
+    }
+    newClientsLocked = 0;
+    newClientsState.last_run = {
+      at: new Date().toISOString(), outcome: r.outcome, added: r.added.map((a) => a.tag), held: r.held.slice(0, 50),
+      marked_seen: r.marked_seen.length, unfit: r.unfit.slice(0, 20), unusable: r.unusable, why: r.why,
+    };
+    newClientsState.added += r.added.length;
+    newClientsState.held = r.held.length;
+    const lines = newClientsLogLines(r);
+    for (const kind of [...newClientsSaid.keys()]) if (!lines.some((l) => l.kind === kind)) newClientsSaid.delete(kind);
+    for (const { kind, line, once } of lines) {
+      if (!once || newClientsSaid.get(kind) !== line) log(line);
+      if (once) newClientsSaid.set(kind, line);
+    }
+  } catch (e) {
+    newClientsLocked = 0;
+    newClientsState.last_look = "error";
+    newClientsState.last_error = String(e?.message ?? e).slice(0, 300);
+    log(`new client lists: ${e?.message ?? e}`);
+  } finally {
+    newClientsDueAt = Date.now() + wait; // 15 minutes after any finish (errors included); a minute after locked or raced
+    newClientsBusy = false;
   }
 }
 
@@ -1439,6 +1529,9 @@ async function main() {
         // A run still busy keeps its own promise, so a stopping worker waits for it.
         if (!cardsBusy) cardsInFlight = cardsStep();
       }
+      // New clients join the pipeline lists: every 15 minutes, a minute after a lock wait; never while draining (ENRICH_ONCE:
+      // the suites' spawned workers must not touch the shared lists). A sweep still busy keeps its own promise.
+      if (!ONCE && !newClientsBusy && Date.now() >= newClientsDueAt) newClientsInFlight = newClientsStep();
       if (Date.now() - lastClientRuns > CLIENT_RUNS_LOOK_MS) {
         lastClientRuns = Date.now();
         // A look still busy keeps its own promise, so a stopping worker waits for it.
@@ -1496,6 +1589,9 @@ async function main() {
   // And the scraper cards run in flight: told to stop, it ends after the client it is on.
   await cardsInFlight;
   await cardsPool.end().catch(() => {});
+  // And the new client lists sweep in flight: one short transaction.
+  await newClientsInFlight;
+  await newClientsPool.end().catch(() => {});
   // And the lead runs look in flight: told to stop, it ends after the run it is on; then the lease is given back.
   await clientRunsInFlight;
   await releaseLease(clientRunsPool, CLIENT_RUNS_OWNER).catch(() => {});
