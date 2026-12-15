@@ -19,6 +19,12 @@
 //
 // Run it only AFTER that client's removals are done, so a lead is never in both
 // campaigns at once.
+//
+// Per-provider ESP routing (TASK-5B Step 2): a template whose campaigns carry
+// an ESP bucket but no routing stamp is refused (see the check where the
+// template is read), and the run ends with exit code 1. Such a template
+// predates that routing. A template with routing stamps (commit B on) is
+// copied as it is, and one with no bucket as before.
 import { Client } from "pg";
 import { scoringStatusFor } from "./lib/enrich/fit-push.mjs";
 
@@ -152,6 +158,7 @@ const rows = await q(`
 if (!rows.length) { console.log("nothing to re-push"); await db.end(); process.exit(0); }
 
 let queued = 0;
+const refused: string[] = [];
 for (const r of rows) {
   const ids: string[] = r.lead_ids;
   // The campaigns for the side this lead SHOULD be on — taken from the client's
@@ -163,7 +170,7 @@ for (const r of rows) {
   // has no campaigns for the other side (2026-09-25: DO/b2c and JPHO/b2c were
   // skipped that way).
   const [src] = await q(
-    `select b.campaigns, ct.b2b_instance, ct.b2c_instance
+    `select b.id::text as batch_id, b.campaigns, ct.b2b_instance, ct.b2c_instance
        from push_batches b left join client_tags ct on ct.tag = b.client_tag
       where b.client_tag = $1
         and exists (
@@ -174,10 +181,29 @@ for (const r of rows) {
       order by b.created_at desc limit 1`, [r.client_tag, r.side]);
   if (!src) { console.log(`  ${r.client_tag}: no campaign template — skipped`); continue; }
   const want = r.side === "b2b" ? src.b2b_instance : src.b2c_instance;
-  type Camp = { id: string | number; instance_url?: string; side?: string; bucket?: string; name?: string };
+  type Camp = { id: string | number; instance_url?: string; side?: string; bucket?: string; name?: string; routing?: unknown };
   const campaigns: Camp[] = (src.campaigns as Camp[])
     .filter((c) => (c.side ?? (c.instance_url === src.b2b_instance ? "b2b" : c.instance_url === src.b2c_instance ? "b2c" : null)) === r.side)
     .map((c) => ({ ...c, side: r.side as string }));
+  // A template from before the per-provider ESP routing (TASK-5B Step 2) is
+  // refused: a campaign it would copy carries a bucket but no routing stamp.
+  // Copied, an old catch-all in it (a SEGs campaign) could take leads that
+  // have a campaign of their own now: every gateway lead under the old
+  // buckets, or, read by the new names, the leads of a campaign dropped below
+  // because it is not Active or Draft (a paused Proofpoint, say), which should
+  // wait instead. A template with routing stamps (commit B on) is copied as it
+  // is: each campaign's stamp lists the buckets it takes, so the leads of a
+  // dropped campaign wait. A bucket and a stamp count as the push-worker
+  // counts them (routeLead, scripts/lib/push-side.mjs): a bucket that is not
+  // empty, a routing object.
+  if (campaigns.some((c) => Boolean(c.bucket) && (c.routing === null || typeof c.routing !== "object"))) {
+    console.log(`  ${r.client_tag}/${r.side}: refused — the campaign template (push batch ${src.batch_id}) routes by ESP bucket ` +
+                `but has no routing stamp, so it predates the per-provider routing (TASK-5B) and could send leads to a ` +
+                `catch-all campaign instead of their own. Run this again once ${r.client_tag} has a ${r.side} push queued ` +
+                `from TASK-5B commit B on — skipped (${ids.length.toLocaleString()} lead(s))`);
+    refused.push(`${r.client_tag}/${r.side}`);
+    continue;
+  }
   if (ONLY && !campaigns.some((c) => c.instance_url && ONLY.has(c.instance_url))) {
     console.log(`  ${r.client_tag}/${r.side}: target install busy — deferred (${ids.length.toLocaleString()} lead(s))`);
     continue;
@@ -215,4 +241,8 @@ for (const r of rows) {
   }
 }
 console.log(`\n${DRY ? "would queue" : "queued"} ${queued.toLocaleString()} lead(s) for re-push`);
+if (refused.length) {
+  console.log(`refused ${refused.length} campaign template(s) from before the per-provider routing (TASK-5B): ${refused.join(", ")}`);
+  process.exitCode = 1;
+}
 await db.end();

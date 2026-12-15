@@ -1,4 +1,4 @@
-import { suggestBucketFromName, type EspBucket } from "./esp-bucket";
+import { legacyBucketFromName, type EspBucket } from "./esp-bucket";
 import { normalizeDomain } from "./keys";
 
 // The routing a push batch carries, decided once when it is queued: each
@@ -47,7 +47,7 @@ export function stampCampaigns<C extends StampableCampaign>(campaigns: C[], inst
   const b2c = normalizeDomain(String(installs.b2c_instance ?? ""));
   for (const c of campaigns) {
     if (!c.bucket) {
-      const guess = suggestBucketFromName(c.name);
+      const guess = legacyBucketFromName(c.name);
       if (guess) c.bucket = guess;
     }
     if (b2b && c.instance_url === b2b) c.side = "b2b";

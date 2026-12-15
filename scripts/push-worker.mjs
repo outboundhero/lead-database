@@ -37,8 +37,8 @@
 import pg from "pg";
 import { randomUUID } from "node:crypto";
 import dotenv from "dotenv";
-import { campaignsForLead } from "./lib/push-side.mjs";
-import { espBucket } from "./lib/esp-bucket.mjs";
+import { campaignsForLead, routeLead, staleScriptBatchReason } from "./lib/push-side.mjs";
+import { installRole } from "./lib/bison-groups.mjs";
 import { eligibilitySql, enqueueLeadCompanies, fitCheckOn, FIT_SKIP } from "./lib/enrich/fit-push.mjs";
 import { isSharePush } from "./lib/overlap-topup.mjs";
 import { planTarget, inSequenceElsewhere, attachBody, verifyForced, itemOutcome } from "./lib/push-attach.mjs";
@@ -206,6 +206,14 @@ const batchScope = (alias) =>
 
 // The install domain a campaign's instance_url stands for (authFor's rule).
 const domainOf = (instanceUrl) => (instanceUrl ? normalizeDomain(instanceUrl) : DEFAULT_DOMAIN);
+
+// An install's fixed side, "b2b" or "b2c" (installRole, scripts/lib/bison-groups.mjs),
+// given its bare domain; null for an install in no group. A campaign that
+// names no install ("") is pushed to the default one (authFor), so it has
+// that install's side. The ESP routing reader (routeLead) and the stale-script
+// stop (staleScriptBatchReason) read a campaign's side from it when neither
+// the campaign nor the client's saved installs give one.
+const installSideOf = (domain) => installRole(domain || DEFAULT_DOMAIN)?.side ?? null;
 
 // Returns { base, key, domain } for a campaign's instance, or null when no key covers it.
 function authFor(instanceUrl) {
@@ -717,7 +725,8 @@ const ELIGIBLE =
 // client's whole backlog) or when its client can no longer receive
 // (fn_client_receive_block, 132: churn date, status, no group, not on the
 // Groups tab, rules). scripts/test-share-push.mjs runs these statements and
-// shareStopReason() as they are written here.
+// shareStopReason() as they are written here. The stale-script stop in
+// gatherCycle (TASK-5B Step 2) cancels a script's batch with the same statement.
 const SHARE_CANCEL_SQL =
   `update push_batches set status = 'cancelled', error = $2, completed_at = now()
     where id = $1 and status = 'gathering'`;
@@ -759,6 +768,28 @@ async function gatherCycle() {
         // Fenced on status, as the gather's own finish is.
         const { rowCount } = await pool.query(SHARE_CANCEL_SQL, [batch.id, stop]);
         console.warn(rowCount ? `batch ${batch.id}: ${stop}` : `batch ${batch.id} was cancelled during gather`);
+        return true;
+      }
+    }
+    // STALE SCRIPT BATCHES (TASK-5B Step 2, commit A): a refill, swap or bounce
+    // re-push batch that lacks commit B's mark (push_options.routing 2) and
+    // names a campaign of the per-provider set was queued by a script run from
+    // an older checkout, which picked that campaign by today's rules
+    // (staleScriptBatchReason, scripts/lib/push-side.mjs). It is cancelled
+    // here, before any item exists, the way a share push is above. Nothing is
+    // lost: a held lead keeps its hold, a trimmed or re-push contact waits
+    // again, and a swap's new leads count as held again, for a run from an
+    // up-to-date checkout. Only a batch that names its source can be a
+    // script's, so no other batch reaches the check (which also keeps this
+    // function runnable as scripts/test-question-variables.mjs cuts it out of
+    // the file, given only the names the other batches use).
+    if (batch.push_options?.source != null) {
+      const stale = staleScriptBatchReason(batch, installSideOf);
+      if (stale) {
+        // Fenced on status, as the share push's cancel is.
+        const { rowCount } = await pool.query(SHARE_CANCEL_SQL, [batch.id, stale]);
+        console.warn(rowCount ? `batch ${batch.id} (${batch.push_options.source}, ${batch.client_tag ?? "no client"}): ${stale}`
+          : `batch ${batch.id} was cancelled during gather`);
         return true;
       }
     }
@@ -1279,17 +1310,10 @@ async function pushCycle() {
       return;
     }
     // Target campaigns are decided once and persisted — a retry reuses them.
-    // ESP ROUTING (client req #9): when the batch's campaigns carry buckets,
-    // a lead attaches ONLY to the campaign(s) matching its email provider:
-    //   outlook  — ESP is Microsoft/Outlook
-    //   seg      — ESP is a recognized security email gateway
-    //   default  — Google, custom mail servers, unknown, everything else
-    const allCampaigns = batch.campaigns ?? [];
-    const routed = allCampaigns.some((c) => c.bucket);
-    const bucket = routed ? espBucket(lead.esp) : null;
-    // WORKSPACE SPLIT: a company address sends from the client's B2B install,
-    // a freemail address from its B2C install.
+    // WORKSPACE SPLIT first: a company address sends from the client's B2B
+    // install, a freemail address from its B2C install.
     // ⚠ NEVER attach to both workspaces — see scripts/lib/push-side.mjs.
+    const allCampaigns = batch.campaigns ?? [];
     const sideCall = campaignsForLead({
       campaigns: allCampaigns, email: lead.email, clientTag: batch.client_tag,
       freemailDomains: FREEMAIL, instanceSide,
@@ -1304,6 +1328,32 @@ async function pushCycle() {
       return;
     }
     const sideTargets = new Set(sideCall.targets.map((c) => `${c.instance_url ?? ""}|${c.id}`));
+    // ESP ROUTING (client req #9; TASK-5B Step 2): then, of the campaigns of
+    // the lead's side, the one(s) its email provider sends it to. routeLead
+    // (scripts/lib/push-side.mjs) reads every stamp a queued batch can carry:
+    //   no bucket and no routing stamp: every campaign of the side, as always;
+    //   routing stamps { v: 2, side, covers } (commit B): the campaigns whose
+    //     covers hold the lead's bucket on the stamp's side, read from
+    //     leads.esp on B2B (google_custom, outlook, proofpoint, mimecast,
+    //     barracuda, cisco, other_segs) and from the address on B2C (gmail,
+    //     outlook, other). A bucket whose own campaign was left out of the
+    //     batch is in no campaign's covers, so its leads wait (the hold);
+    //   buckets but no routing stamp, and a campaign named for the
+    //     per-provider set (a reverted commit B, a script from an old
+    //     checkout): covers worked out from the batch's own campaign names,
+    //     then as above, so "default" never goes into a gateway campaign;
+    //   any other buckets, which is every batch queued before commit B:
+    //     today's rule exactly, outlook / seg / default from leads.esp.
+    // It only narrows the side's campaigns, never adds one, and never throws.
+    // `routed` is still per batch: routeLead reads every lead of a batch the
+    // same way (route.mode), and gives the lead a bucket, for the skip reason
+    // below, exactly when the batch is routed.
+    const route = routeLead({
+      campaigns: allCampaigns, sideTargets, esp: lead.esp, email: lead.email,
+      clientTag: batch.client_tag, instanceSide, addressSide: sideCall.side, installSideOf,
+    });
+    const routed = route.mode !== "unrouted";
+    const bucket = route.bucket;
     // De-duplicate by instance+id: the same campaign listed twice would be
     // attached twice, and Bison rejects the second attach as "already in
     // another sequence" — turning a clean push into a partial failure. Batches
@@ -1314,12 +1364,9 @@ async function pushCycle() {
     const targets = (
       item.target_campaigns?.length
         ? item.target_campaigns
-        : allCampaigns
-            // Single-install batches have nothing to split, so an unresolved
-            // side stays open; a two-install batch was refused above.
-            .filter((c) => sideTargets.has(`${c.instance_url ?? ""}|${c.id}`))
-            .filter((c) => !routed || (c.bucket ?? "default") === bucket)
-            .map((c) => ({ id: String(c.id), instance_url: c.instance_url }))
+        // Single-install batches have nothing to split, so an unresolved side
+        // stays open (campaignsForLead); a two-install batch was refused above.
+        : route.targets.map((c) => ({ id: String(c.id), instance_url: c.instance_url }))
     ).filter((t) => {
       const k = `${t.instance_url ?? ""}|${t.id}`;
       if (seenTarget.has(k)) return false;
@@ -1680,6 +1727,10 @@ console.log(
   `keys: ${Object.keys(KEY_MAP).length} mapped${DEFAULT_KEY ? " + default" : ""}${ONCE ? ", once" : ""}, ` +
   `replyrouter lists sync ${RR.ok ? "on" : `off (no ${RR.missing.join(", ")})`}`
 );
+// The marker each deploy is checked by (TASK-5B Step 2): a worker that prints
+// it reads commit B's routing stamps (routeLead) and stops stale script
+// batches, so commit B may ship once every push-worker service prints it.
+console.log("routing reader: per-provider v2 (TASK-5B commit A)");
 if (RR.ok) {
   // One pass before the first cycle (a PUSH_WORKER_ONCE run is then
   // deterministic), then every 30 s beside the cycles.

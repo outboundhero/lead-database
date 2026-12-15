@@ -27,7 +27,7 @@ import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
 import { CAP_REASON } from "./campaign-cap.mjs";
 import { isNurtureName } from "./campaign-cap-trim.mjs";
 import { NEW_LEAD_SOURCES, REFILL_SOURCE } from "./cap-push-sources.mjs";
-import { OUTLOOK_RE, SEG_PATTERNS, suggestBucketFromName } from "./esp-bucket.mjs";
+import { GMAIL_DOMAINS, OTHER_SEG_PATTERNS, OUTLOOK_DOMAIN_RE, OUTLOOK_RE, SEG_PATTERNS, legacyBucketFromName } from "./esp-bucket.mjs";
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
 import { campaignTag, FINISHED_CAMPAIGN_STATUSES } from "./push-attach.mjs";
 import { loadQuestionSettings, questionSwitchOn } from "./questions/settings.mjs";
@@ -120,8 +120,8 @@ const reEscape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const sqlText = (s) => `'${String(s).replace(/'/g, "''")}'`;
 
 /**
- * A lead's ESP bucket in SQL, exactly as espBucket() decides it: Microsoft's
- * first, then the security gateways, else default.
+ * A lead's ESP bucket in SQL, exactly as legacyEspBucket() decides it:
+ * Microsoft's first, then the security gateways, else default.
  *
  * @param {string} [col]
  */
@@ -129,6 +129,56 @@ export function bucketSql(col = "l.esp") {
   const v = `lower(coalesce(${col}, ''))`;
   return `(CASE WHEN ${v} ~ ${sqlText(OUTLOOK_RE.source)} THEN 'outlook' ` +
          `WHEN ${v} ~ ${sqlText(SEG_PATTERNS.map(reEscape).join("|"))} THEN 'seg' ELSE 'default' END)`;
+}
+
+/**
+ * The B2B gateways that get campaigns of their own, in the order espBucket()
+ * tests them, each with the words of an ESP value that name it. Every other
+ * gateway word (OTHER_SEG_PATTERNS) is other_segs.
+ */
+const NAMED_GATEWAYS = Object.freeze([
+  ["mimecast", Object.freeze(["mimecast"])],
+  ["proofpoint", Object.freeze(["proofpoint"])],
+  ["barracuda", Object.freeze(["barracuda"])],
+  ["cisco", Object.freeze(["cisco", "ironport"])],
+]);
+
+/** "WHEN <v> holds one of the words THEN '<bucket>' ", or nothing for no words (an empty pattern would match every value). */
+const whenAnyOf = (v, words, bucket) => (words.length ? `WHEN ${v} ~ ${sqlText(words.map(reEscape).join("|"))} THEN '${bucket}' ` : "");
+
+/**
+ * A lead's bucket in SQL under the per-provider rules (TASK-5B Step 2),
+ * exactly as espBucket(esp, side, email) decides it, built from the same lists
+ * (scripts/lib/esp-bucket.mjs). It reads the lead as `l`.
+ *   B2B, from l.esp, lower-cased: Microsoft's first (OUTLOOK_RE), then
+ *     mimecast, proofpoint, barracuda and cisco (or ironport), then the other
+ *     gateway words (other_segs), else google_custom.
+ *   B2C, from the address domain (l.esp is not read), split with the emailSide
+ *     split's own expression, split_part(lower(l.email), '@', 2), as
+ *     fn_lead_filter_conditions writes it (migration 141): a GMAIL_DOMAINS
+ *     domain is gmail, an OUTLOOK_DOMAIN_RE one outlook, anything else other
+ *     (also no address).
+ * espBucket also trims the address, and lower-cases it in JavaScript. The two
+ * still read the same domain for every lead the emailSide split calls B2C:
+ * freemail_domains holds bare domains, so a domain with trailing spaces is
+ * never B2C, and on a database with an ICU locale (the local one) lower()
+ * turns "İ" into "i" plus a combining dot, as JavaScript does.
+ * scripts/test-campaign-refill.mjs checks both against the database. Any side
+ * but "b2c" reads as B2B, as in espBucket. In commit A only that test calls
+ * it; commit B's new-lead statement filters on it.
+ *
+ * @param {string} side  "b2b" or "b2c"
+ */
+export function leadBucketSql(side) {
+  if (side === "b2c") {
+    const d = "split_part(lower(l.email), '@', 2)";
+    return `(CASE WHEN ${d} IN (${GMAIL_DOMAINS.map(sqlText).join(", ") || "NULL"}) THEN 'gmail' ` +
+           `WHEN ${d} ~ ${sqlText(OUTLOOK_DOMAIN_RE.source)} THEN 'outlook' ELSE 'other' END)`;
+  }
+  const v = "lower(coalesce(l.esp, ''))";
+  return `(CASE WHEN ${v} ~ ${sqlText(OUTLOOK_RE.source)} THEN 'outlook' ` +
+         NAMED_GATEWAYS.map(([bucket, words]) => whenAnyOf(v, words, bucket)).join("") +
+         `${whenAnyOf(v, OTHER_SEG_PATTERNS, "other_segs")}ELSE 'google_custom' END)`;
 }
 
 /** An install as push batches store it: the bare domain, lower case. */
@@ -169,7 +219,7 @@ export function campaignSlots(campaigns, { tag, b2b, b2c }) {
     const install = normInstall(c?.instance_url);
     const side = sides.get(install);
     if (!side || !isLiveMain(c, tag)) continue;
-    const bucket = suggestBucketFromName(c.name) ?? "default";
+    const bucket = legacyBucketFromName(c.name) ?? "default";
     const k = slotKey(install, bucket);
     if (!found.has(k)) found.set(k, { install, side, bucket, list: [] });
     found.get(k).list.push(c);
@@ -200,7 +250,7 @@ export function putBackTarget(ref, { byKey, slots, sides, tag }) {
   if (!side) return { why: `its campaign is not on ${tag}'s installs` };
   if (isLiveMain(c, tag)) return { campaign: c, side, instead: false };
   if (campaignTag(c.name) !== tag || isNurtureName(c.name)) return { why: "its campaign is not one of the client's main campaigns now" };
-  const bucket = suggestBucketFromName(c.name) ?? "default";
+  const bucket = legacyBucketFromName(c.name) ?? "default";
   const status = String(c.status ?? "").trim().toLowerCase() || "finished";
   const s = slots.get(slotKey(install, bucket));
   if (s?.campaign) return { campaign: s.campaign, side: s.side, instead: true };

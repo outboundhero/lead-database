@@ -56,7 +56,7 @@ import {
   normInstall, putBackTarget, questionVariableOf, readRefillSettings, refillPushOptions, roomOf, settleQueued, sidesOf,
 } from "./lib/campaign-refill.mjs";
 import { scoringStatusFor } from "./lib/enrich/fit-push.mjs";
-import { suggestBucketFromName } from "./lib/esp-bucket.mjs";
+import { legacyBucketFromName } from "./lib/esp-bucket.mjs";
 import { campaignTag } from "./lib/push-attach.mjs";
 import { copyTag } from "./lib/questions/names.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
@@ -264,7 +264,7 @@ async function refillClient(cl, ctx) {
     const install = normInstall(c.instance_url);
     const cid = String(c.id);
     if (ctx.final.has(`${tag}|${install}|${cid}`)) continue;
-    const base = { tag, install, campaignId: cid, name: String(c.name ?? ""), side: t.side, bucket: t.slot?.bucket ?? (suggestBucketFromName(c.name) ?? "default") };
+    const base = { tag, install, campaignId: cid, name: String(c.name ?? ""), side: t.side, bucket: t.slot?.bucket ?? (legacyBucketFromName(c.name) ?? "default") };
     const total = Number(c.total_leads);
     if (!Number.isSafeInteger(total) || total < 0) { await writeLine(pool, ctx, { ...base, status: "failed", why: "Bison gave no lead count for the campaign" }); continue; }
     const fl = ctx.inFlight.get(`${install}#${cid}`) ?? { n: 0, unknown: false };

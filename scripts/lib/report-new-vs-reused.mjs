@@ -43,7 +43,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
 import { heldTargets, normInstall, REFILL_SOURCE } from "./campaign-refill.mjs";
-import { suggestBucketFromName } from "./esp-bucket.mjs";
+import { legacyBucketFromName } from "./esp-bucket.mjs";
 
 // ── Settings that are the design's defaults (decisions D15-D20) ──────────────
 
@@ -498,7 +498,7 @@ export function makeUnit({ leadId, rec, lead, batches, target, item, state, samp
     inst: target.inst,
     cid: target.cid,
     name,
-    bucket: suggestBucketFromName(name) ?? "default",
+    bucket: legacyBucketFromName(name) ?? "default",
     group: rec.group,
     kind: rec.group === "new" ? rec.kind : "reused",
     placed_by: b?.kind ?? "other",
@@ -1020,7 +1020,7 @@ export function campaignRows(units) {
       headline: newcombe(neu.headline_x, neu.headline_n, reused.headline_x, reused.headline_n),
       bounce: newcombe(neu.bounce_x, neu.contacted, reused.bounce_x, reused.contacted),
     };
-    const base = { tag, campaign: key, name, bucket: suggestBucketFromName(name) ?? "default" };
+    const base = { tag, campaign: key, name, bucket: legacyBucketFromName(name) ?? "default" };
     rows.push({ ...base, group: "new", kind: "all", ...neu, diff });
     for (const [kind, part] of [...groupBy(list.filter((u) => u.group === "new"), (u) => u.kind)].sort()) rows.push({ ...base, group: "new", kind, ...cellOf(part) });
     rows.push({ ...base, group: "reused", kind: "sample", ...reused });

@@ -49,12 +49,12 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { checker, dropPaidKeys, localDatabaseUrl } from "./fixtures/test-support.mjs";
 import { CAP_REASON } from "./lib/campaign-cap.mjs";
-import { espBucket } from "./lib/esp-bucket.mjs";
+import { GATEWAY_BUCKETS, LEAD_BUCKETS, SEG_PATTERNS, espBucket, legacyEspBucket } from "./lib/esp-bucket.mjs";
 import { copyTag } from "./lib/questions/names.mjs";
 import {
   BACKLOG_REASONS, BATCH_MAX, DEFAULT_DAYS, DEFAULT_ESP_EXCLUDE, FINAL_LINE_STATUSES, HELD_SQL, NEW_PULL_DAYS, NEW_PULL_SQL, REFILL_LEASE_KEY,
   REFILL_SOURCE, RETRY_DAYS, TARGET_MARKET_COLUMNS, TRIMMED_SQL,
-  batchCampaign, bucketSql, campaignSlots, chunks, cycleDate, heldIsNew, heldTargets, listInstallCampaigns, newLeadsSql, putBackTarget,
+  batchCampaign, bucketSql, campaignSlots, chunks, cycleDate, heldIsNew, heldTargets, leadBucketSql, listInstallCampaigns, newLeadsSql, putBackTarget,
   queuedOutcome, refillPushOptions, refillSettings, roomOf, sidesOf,
 } from "./lib/campaign-refill.mjs";
 import { REPUSH_SOURCE } from "./lib/bounce-recovery-source.mjs";
@@ -338,11 +338,81 @@ async function partP() {
       cycleDate("2026-12-31") === "2026-12-15" && cycleDate("2027-01-01") === "2027-01-01" && cycleDate("2027-03-10", [15]) === "2027-02-15" &&
       cycleDate("2027-01-03", [5, 20]) === "2026-12-20" && cycleDate(new Date("2026-12-16T23:59:00Z")) === "2026-12-15");
 
-  const esps = ["Google", "Custom", "Zoho", null, "", "Microsoft / Outlook", "Office 365", "Exchange Online", "Mimecast", "Proofpoint",
-    "Barracuda", "Trend Micro Email", "Cisco IronPort", "mx layer", "Area 1 Security", "Something else", "O365"];
+  const esps = [...new Set(["Google", "Custom", "Zoho", null, "", "Microsoft / Outlook", "Office 365", "Exchange Online", "Mimecast", "Proofpoint",
+    "Barracuda", "Trend Micro Email", "Cisco IronPort", "mx layer", "Area 1 Security", "Something else", "O365",
+    // Cisco and IronPort apart, values that name Microsoft and a gateway or two gateways, padding, a gateway word
+    // inside another word, and every gateway word as written and in capitals.
+    "Cisco", "IronPort", "Cisco Secure Email", "Yahoo", "Microsoft", "Office365", "Mimecast (Microsoft 365)", "Mimecast / Proofpoint",
+    "Proofpoint + Barracuda", "Barracuda + Cisco", "Cisco + Sophos", "Sophos + Mimecast", " MIMECAST ", "Francisco Mail",
+    ...SEG_PATTERNS, ...SEG_PATTERNS.map((s) => s.toUpperCase())])];
   const { rows } = await pool.query(`SELECT x.esp, ${bucketSql("x.esp")} AS bucket FROM unnest($1::text[]) WITH ORDINALITY AS x(esp, i) ORDER BY i`, [esps]);
-  const bad = rows.filter((r) => r.bucket !== espBucket(r.esp));
-  check("bucketSql: the database's bucket for an ESP value is exactly espBucket()'s", rows.length === esps.length && bad.length === 0, JSON.stringify(bad));
+  const bad = rows.filter((r) => r.bucket !== legacyEspBucket(r.esp));
+  check("bucketSql: the database's bucket for an ESP value is exactly legacyEspBucket()'s (the rules every writer still uses)",
+    rows.length === esps.length && bad.length === 0, JSON.stringify(bad));
+
+  // leadBucketSql, the per-provider rules' SQL (TASK-5B Step 2), against espBucket(esp, side, email) on every ESP
+  // value, address and side. B2C reads the address with the emailSide split's own expression, taken here from
+  // the database's fn_lead_filter_conditions. That split trims nothing and lower-cases in the database, where
+  // espBucket trims and lower-cases in JavaScript, so the two must read the same domain on every lead the split
+  // calls B2C. Addresses padded with a tab, a newline or an NBSP, and a Turkish "İ" (JavaScript lower-cases it to
+  // "i" plus a combining dot), pin that. Every freemail domain is an address too, as written and in capitals.
+  const conds = (await one(`SELECT fn_lead_filter_conditions($1::jsonb) AS conds`, [JSON.stringify({ emailSide: "b2c" })]))?.conds ?? [];
+  const sideConds = conds.filter((c) => String(c).includes("freemail_domains"));
+  const split = /^(.+) IN \(SELECT domain FROM freemail_domains\)$/.exec(sideConds[0] ?? "")?.[1] ?? null;
+  const b2cSql = leadBucketSql("b2c");
+  check("leadBucketSql: B2C reads the address only through the emailSide split's own expression (fn_lead_filter_conditions), B2B only the ESP",
+    sideConds.length === 1 && split !== null && b2cSql.includes(split) && !b2cSql.replaceAll(split, "").includes("l.email") &&
+      !b2cSql.includes("l.esp") && leadBucketSql("b2b").includes("l.esp") && !leadBucketSql("b2b").includes("l.email"),
+    JSON.stringify({ sideConds, b2cSql }));
+  const NBSP = "\u00a0";
+  // Freemail addresses where espBucket's trim or lower-casing could matter (b2c), and ones whose domain ends in
+  // whitespace (notB2c).
+  const edge = { b2c: ["\tx@gmail.com", "\nx@hotmail.co.uk", `${NBSP}x@googlemail.com`, "İx@msn.com", "X@Hotmail.Co.Uk", "x@gmail.com@ "],
+    notB2c: [" x@GMAIL.com ", "x@gmail.com\t", "x@outlook.com\n", `x@gmail.com${NBSP}`, `x@live.com${NBSP}`] };
+  const freemail = (await all(`SELECT domain FROM freemail_domains ORDER BY domain`)).map((r) => r.domain);
+  const emails = [...new Set(["x@gmail.com", "x@googlemail.com", " GMAIL.com ", "x@outlook.com", "x@hotmail.co.uk", "x@live.com", "x@msn.com",
+    "x@windowslive.com", "x@yahoo.com", "x@aol.com", "x@icloud.com", "x@acmecleaning.example", "no-at-sign", "", null, ...edge.b2c, ...edge.notB2c,
+    "X@GMAİL.COM", "x@lİve.com", "x@b@gmail.com", ...freemail.flatMap((d) => [`x@${d}`, `X@${d.toUpperCase()}`])])];
+  const sides = ["b2b", "b2c", null, undefined, "B2C", "x"];
+  const pairs = esps.flatMap((esp) => emails.map((email) => ({ esp, email })));
+  const { rows: lb } = await pool.query(
+    `SELECT ${sides.map((s, k) => `${leadBucketSql(s)} AS s${k}`).join(", ")}, ${bucketSql("l.esp")} AS legacy,
+            coalesce(${sideConds.length === 1 ? sideConds[0] : "false"}, false) AS b2c, ${split ?? "NULL::text"} AS domain
+       FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS l(esp, email, i) ORDER BY l.i`,
+    [pairs.map((p) => p.esp), pairs.map((p) => p.email)]);
+  /** The address's domain as espBucket and sideOfEmail (scripts/lib/push-side.mjs) split it. */
+  const jsDomain = (email) => String(email ?? "").toLowerCase().trim().split("@")[1] ?? "";
+  const miss = { b2b: [], b2c: [], domain: [], bare: [], refine: [] };
+  let b2cRows = 0;
+  lb.forEach((r, i) => {
+    const { esp, email } = pairs[i];
+    if (r.b2c) b2cRows++;
+    sides.forEach((side, k) => {
+      const js = espBucket(esp, side, email);
+      if (r[`s${k}`] === js) return;
+      const row = { esp, email, side: side ?? String(side), sql: r[`s${k}`], js };
+      if (side !== "b2c") miss.b2b.push(row);
+      else if (r.b2c) miss.b2c.push(row);
+      else if (email === null || email === email.trim()) miss.bare.push(row);
+    });
+    if (r.b2c && r.domain !== jsDomain(email)) miss.domain.push({ email, sql: r.domain, js: jsDomain(email) });
+    const refines = r.legacy === "outlook" ? r.s0 === "outlook" : r.legacy === "seg" ? GATEWAY_BUCKETS.includes(r.s0) : r.s0 === "google_custom";
+    if (!refines) miss.refine.push({ esp, legacy: r.legacy, b2b: r.s0 });
+  });
+  const b2cOf = new Map(emails.map((e, j) => [e, lb[j]?.b2c === true]));
+  check("leadBucketSql(side) is espBucket(esp, side, email) on every ESP value and address, on B2B and on any side that is not \"b2c\"",
+    lb.length === pairs.length && miss.b2b.length === 0, JSON.stringify(miss.b2b.slice(0, 5)));
+  check("... and on B2C for every lead the emailSide split calls B2C: the same domain and the same bucket (padded and \"İ\" addresses included)",
+    b2cRows > 0 && miss.b2c.length === 0 && miss.domain.length === 0, JSON.stringify([...miss.b2c, ...miss.domain].slice(0, 5)));
+  check("... and on B2C for every address with nothing around it, whatever its side (a company domain, windowslive.com, no \"@\", empty, null, an \"İ\" in the domain)",
+    miss.bare.length === 0, JSON.stringify(miss.bare.slice(0, 5)));
+  check("the emailSide split calls B2C every freemail address, also padded at the start, in capitals, with an \"İ\" before the \"@\" or a third \"@\" part, and none whose domain ends in a space, tab, newline or NBSP (freemail_domains holds bare domains)",
+    edge.b2c.every((e) => b2cOf.get(e)) && edge.notB2c.every((e) => b2cOf.get(e) === false) && freemail.every((d) => b2cOf.get(`x@${d}`) && b2cOf.get(`X@${d.toUpperCase()}`)),
+    JSON.stringify([...b2cOf].filter(([e]) => [...edge.b2c, ...edge.notB2c].includes(e))));
+  check("leadBucketSql(\"b2b\") refines bucketSql: outlook stays outlook, seg becomes one of the five gateway buckets, default becomes google_custom",
+    miss.refine.length === 0, JSON.stringify(miss.refine.slice(0, 5)));
+  check("... and these fixtures reach every lead bucket of both sides",
+    LEAD_BUCKETS.b2b.every((b) => lb.some((r) => r.s0 === b)) && LEAD_BUCKETS.b2c.every((b) => lb.some((r) => r.b2c && r.s1 === b)));
 
   const cs = [
     { id: 1, name: "ABC: Google + Custom", status: "active", instance_url: "b.example" },

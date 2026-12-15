@@ -52,16 +52,28 @@
 // 11-18 and 11-20 loads (24+ days before the swap ships) can make room now. The
 // reset feed and the leave_out list guard a reset while it runs; this guards
 // the days after.
+//
+// THE PER-PROVIDER ROUTING (TASK-5B Step 2, commit A). The in-flight count
+// follows the push worker's routing reader (routeLead), so it reads every
+// stamp a queued batch can carry. The swap itself still picks a lead's
+// campaign by today's buckets (putBackTarget) and queues batches with no
+// routing stamp. So it leaves alone a client with a live main campaign named
+// for the per-provider routing (newSetWhy: Proofpoint, Mimecast, Barracuda,
+// Cisco or Other SEGs on B2B, Gmail or Other (Legacy) on B2C): run the swap
+// from commit B for such a client. The guard acts before anything is taken
+// out. The worker's own stop (staleScriptBatchReason) cancels a swap batch
+// that names such a campaign, but only once the swap has made its removals.
 
 import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
+import { installRole } from "./bison-groups.mjs";
 import { CAP_REASON } from "./campaign-cap.mjs";
 import { isNurtureName } from "./campaign-cap-trim.mjs";
-import { campaignKey, normInstall } from "./campaign-refill.mjs";
+import { campaignKey, isLiveMain, normInstall, sidesOf } from "./campaign-refill.mjs";
 import { NEW_LEAD_SOURCES, REFILL_SOURCE, SWAP_SOURCE } from "./cap-push-sources.mjs";
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
-import { espBucket } from "./esp-bucket.mjs";
+import { isNewOnlyName } from "./esp-bucket.mjs";
 import { FINISHED_CAMPAIGN_STATUSES } from "./push-attach.mjs";
-import { campaignsForLead } from "./push-side.mjs";
+import { campaignsForLead, routeLead } from "./push-side.mjs";
 
 export { NEW_LEAD_SOURCES, SWAP_SOURCE };
 
@@ -235,13 +247,20 @@ export function trimKeepWhy(row, { ours, campaignId, nameOf }) {
   return nurtureWhy(row, campaignId, nameOf);
 }
 
+/** An install's fixed side ("b2b" / "b2c") from its bare domain, else null: what the worker gives routeLead. */
+const installSideOf = (install) => installRole(install)?.side ?? null;
+
 /**
  * The campaigns (as campaignKey) one lead of an open push will go to: its
  * item's target_campaigns once the worker decided them, else the worker's own
  * rule (scripts/push-worker.mjs): the batch's campaigns on the lead's side
- * (campaignsForLead: a freemail address is B2C), and of the lead's ESP bucket
- * when the batch names buckets. A batch the worker would refuse goes nowhere.
- * Pure.
+ * (campaignsForLead: a freemail address is B2C), narrowed by the worker's
+ * routing reader (routeLead, scripts/lib/push-side.mjs). A batch with no
+ * bucket sends the lead to every one of them; a batch queued before commit B
+ * to those of its ESP bucket, by today's rule; a batch with routing stamps to
+ * those whose covers hold its bucket; and a batch that names the per-provider
+ * campaigns without stamps, by the covers their names give. A batch the
+ * worker would refuse goes nowhere. Pure.
  *
  * @param {{ batchCampaigns: any, targetCampaigns: any, email: string | null, esp: string | null, tag: string | null,
  *           freemail: Set<string>, instanceSide: Map<string, string> }} p
@@ -255,13 +274,40 @@ export function inFlightTargets({ batchCampaigns, targetCampaigns, email, esp, t
   if (!email || !all.length) return [];
   const call = campaignsForLead({ campaigns: all, email, clientTag: tag, freemailDomains: freemail, instanceSide });
   if (call.refuse) return [];
-  const sided = new Set(call.targets.map((c) => `${c.instance_url ?? ""}|${c.id}`));
-  const routed = all.some((c) => c.bucket);
-  const bucket = routed ? espBucket(esp) : null;
-  return [...new Set(all
-    .filter((c) => sided.has(`${c.instance_url ?? ""}|${c.id}`))
-    .filter((c) => !routed || (c.bucket ?? "default") === bucket)
-    .map((c) => campaignKey(c.instance_url, c.id)))];
+  const { targets } = routeLead({
+    campaigns: all, sideTargets: call.targets, esp, email, clientTag: tag, instanceSide, addressSide: call.side, installSideOf,
+  });
+  return [...new Set(targets.map((c) => campaignKey(c.instance_url, c.id)))];
+}
+
+/**
+ * Why the swap leaves a client alone in commit A of TASK-5B Step 2, or null.
+ * It does when one of the client's live main campaigns on its installs
+ * (isLiveMain: "TAG: …", not Nurture, not finished or archived; paused
+ * counts) is named for the per-provider routing: isNewOnlyName read on that
+ * install's side, so Proofpoint, Mimecast, Barracuda, Cisco or Other SEGs on
+ * B2B, and Gmail or Other (Legacy) on B2C. This swap picks each lead's
+ * campaign by today's buckets and queues batches with no routing stamp, so
+ * next to such a campaign it could put a lead into the wrong one; and the
+ * worker cancels a script batch that names one only after the swap has taken
+ * contacts out of Bison. Commit B's swap routes per contact and drops this
+ * guard. Pure.
+ *
+ * @param {any[]} campaigns  the client's campaigns read from Bison, each with instance_url
+ * @param {{ tag: string, b2b?: string | null, b2c?: string | null }} client
+ * @returns {string | null}
+ */
+export function newSetWhy(campaigns, { tag, b2b, b2c }) {
+  const sides = sidesOf({ b2b, b2c });
+  const named = (Array.isArray(campaigns) ? campaigns : []).filter((c) => {
+    const side = sides.get(normInstall(c?.instance_url));
+    return side !== undefined && isLiveMain(c, tag) && isNewOnlyName(c.name, side);
+  }).sort((a, b) => normInstall(a.instance_url).localeCompare(normInstall(b.instance_url)) || Number(a.id) - Number(b.id));
+  if (!named.length) return null;
+  const shown = named.slice(0, 3).map((c) => `#${c.id} "${String(c.name).trim()}"`).join(", ");
+  const more = named.length > 3 ? ` and ${named.length - 3} more` : "";
+  return `${tag} has ${named.length === 1 ? "a campaign" : `${named.length} campaigns`} named for the per-provider routing ` +
+         `(${shown}${more}), which this swap cannot route: run the swap from commit B`;
 }
 
 /**

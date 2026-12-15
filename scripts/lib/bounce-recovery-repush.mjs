@@ -60,7 +60,7 @@ import {
   IN_FLIGHT_SQL, TARGET_MARKET_COLUMNS, batchCampaign, campaignKey, chunks, insertBatchSql, isLiveMain, normInstall, roomOf, sidesOf,
 } from "./campaign-refill.mjs";
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
-import { espBucket, suggestBucketFromName } from "./esp-bucket.mjs";
+import { legacyBucketFromName, legacyEspBucket } from "./esp-bucket.mjs";
 import { FINISHED_CAMPAIGN_STATUSES, campaignTag, inCampaign, verifyForced } from "./push-attach.mjs";
 import { copyTag } from "./questions/names.mjs";
 
@@ -175,7 +175,7 @@ export function isOpenMain(c, tag) {
 export function targetFor({ install, tag, bounced, bucket, campaigns }) {
   const dom = normInstall(install);
   const list = (campaigns ?? []).filter((c) => normInstall(c?.instance_url) === dom && isOpenMain(c, tag)
-    && suggestBucketFromName(c.name) === bucket && String(c.id) !== String(bounced));
+    && legacyBucketFromName(c.name) === bucket && String(c.id) !== String(bounced));
   if (list.length === 1) return { campaign: list[0] };
   if (!list.length) {
     return { key: "no other open campaign of its kind", why: `no other open ${tag} campaign of its kind (${BUCKET_NAMES[bucket] ?? bucket}) on this install` };
@@ -391,7 +391,7 @@ export function repushPushOptions(runId) {
 export const repushCampaign = (c, { side, bucket }) => batchCampaign(c, { side, bucket });
 
 /** A lead's ESP bucket (the worker's own rule). */
-export const bucketOf = (esp) => espBucket(esp);
+export const bucketOf = (esp) => legacyEspBucket(esp);
 
 /**
  * Takes contacts for the targets with room, oldest reset first, at most `max`

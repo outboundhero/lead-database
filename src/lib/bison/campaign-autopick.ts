@@ -24,7 +24,7 @@
 
 import { isNurtureCampaign } from "./campaigns";
 import { isArchivedCampaign, type CampaignMetaLike } from "./campaign-meta";
-import { suggestBucketFromName, type EspBucket } from "./esp-bucket";
+import { legacyBucketFromName, type EspBucket } from "./esp-bucket";
 
 export interface PickableCampaign extends CampaignMetaLike {
   name?: string;
@@ -91,7 +91,7 @@ export function autoPickCampaigns<C extends PickableCampaign>(
 
   const slots = new Map<string, C[]>();
   for (const c of own) {
-    const key = `${domain(c.instance_url)}|${suggestBucketFromName(c.name) ?? "default"}`;
+    const key = `${domain(c.instance_url)}|${legacyBucketFromName(c.name) ?? "default"}`;
     slots.set(key, [...(slots.get(key) ?? []), c]);
   }
   const clashes = [...slots.entries()].filter(([, cs]) => cs.length > 1);

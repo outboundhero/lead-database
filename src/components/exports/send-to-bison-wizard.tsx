@@ -23,7 +23,7 @@ import { mainCampaignsOnly } from "@/lib/bison/campaigns";
 import { byNewestCampaign, describeCampaign, isArchivedCampaign } from "@/lib/bison/campaign-meta";
 import { RefreshCw } from "lucide-react";
 import type { FilterState } from "@/types/filters";
-import { suggestBucketFromName } from "@/lib/bison/esp-bucket";
+import { legacyBucketFromName } from "@/lib/bison/esp-bucket";
 import { useClientRoster, type ClientTagRow } from "@/lib/clients/roster";
 
 // ── Send to Email Bison — the split-aware push wizard ──
@@ -49,7 +49,7 @@ interface PreviewCampaign {
   total_leads?: number;
 }
 
-// (routing helpers use suggestBucketFromName from src/lib/bison/esp-bucket)
+// (routing helpers use legacyBucketFromName from src/lib/bison/esp-bucket)
 
 interface PreviewSide {
   instance: string;
@@ -107,7 +107,7 @@ function seedChoice(side: PreviewSide, tag?: string): SideChoice {
   const sendable = pushableCampaigns(side).filter((c) => !prefix || prefix.test(String(c.name ?? "").trim()));
   const buckets: Record<BucketKey, string> = { outlook: SKIP, seg: SKIP, default: SKIP };
   for (const c of sendable) {
-    const b = suggestBucketFromName(c.name);
+    const b = legacyBucketFromName(c.name);
     if (b && buckets[b] === SKIP) buckets[b] = String(c.id);
   }
   const matched = (Object.keys(buckets) as BucketKey[]).filter((k) => buckets[k] !== SKIP).length;

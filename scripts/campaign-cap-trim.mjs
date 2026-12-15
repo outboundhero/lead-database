@@ -78,8 +78,14 @@
 // Every swap needs the cap ON (the same limit, read again per campaign) and
 // REPLYROUTER_URL + HARD_RESET_FEED_KEY (it refuses without them); a client on
 // the switch's leave_out list, or whose ReplyRouter hard reset is running, is
-// left alone. A swap holds the trim's lease and the refill's: the trim, the
-// refill and the swap never size a campaign at once.
+// left alone. So is a client with a live main campaign named for the
+// per-provider routing (TASK-5B Step 2, commit A: Proofpoint, Mimecast,
+// Barracuda, Cisco or Other SEGs on B2B, Gmail or Other (Legacy) on B2C), in
+// the plan, before each campaign's walk and in the undo: this swap still
+// routes by today's buckets, so run the swap from commit B for such a client
+// (scripts/lib/campaign-swap.mjs newSetWhy). The trim is not affected. A swap
+// holds the trim's lease and the refill's: the trim, the refill and the swap
+// never size a campaign at once.
 //
 // Bison 429s hard under sustained load: a 429 is an instruction to wait (its
 // Retry-After, else 45 s), for every lane on that install. Each install is its
@@ -110,7 +116,7 @@ import {
   ATTACHED_SINCE_SQL, BUSY_ONE_SQL, BUSY_SQL, IDLE_PAGES, LAST_REMOVAL_SQL, MAX_PAGES, NEW_LEAD_SOURCES, OPEN_LEADS_SQL,
   PUT_BACK_SOURCES, RECENT_WORK_SQL, RECOUNT_TRIES, REMOVED_TODAY_SQL, RESTORED_DAYS, SWAP_DEFAULTS, SWAP_SKIP_STATUSES,
   SWAP_BATCHES_SQL, WAITING_NEW_SQL,
-  batchOutcome, countTrailing, inFlightTargets, ourRecordsSql, readSwapSettings, swapKeepWhy, swapNeed, swapPushOptions,
+  batchOutcome, countTrailing, inFlightTargets, newSetWhy, ourRecordsSql, readSwapSettings, swapKeepWhy, swapNeed, swapPushOptions,
   trimKeepWhy, undoPushOptions,
 } from "./lib/campaign-swap.mjs";
 import { eligibilitySql, fitCheckOn, scoringStatusFor } from "./lib/enrich/fit-push.mjs";
@@ -1093,6 +1099,14 @@ async function swapWorld() {
   return { byKey, byTag, clients, freemail, instanceSide, rr: await readRrSettings(pool) };
 }
 
+/**
+ * Why this swap leaves a client alone because of the per-provider routing
+ * (TASK-5B Step 2, commit A), over the run's view of Bison; null when it need
+ * not. `campaigns` replaces the client's campaigns as the world holds them.
+ */
+const newSetOf = (world, cl, campaigns = world.byTag.get(cl.tag) ?? []) =>
+  newSetWhy(campaigns, { tag: cl.tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
+
 /** How many new leads each campaign already has on its way, per lead and per the campaign it will really go to. */
 function inFlightByCampaign(open, tag, world) {
   const seen = new Set();
@@ -1215,7 +1229,8 @@ async function swapPlan({ settings, cap, world, auto }) {
     if (stopping) break;
     const tag = cl.tag;
     const leftAlone = cl.block ? `${tag} cannot receive leads now (${cl.block})`
-      : settings.leaveOut.includes(tag) ? `${tag} is on the swap's leave_out list (a hard reset)` : null;
+      : settings.leaveOut.includes(tag) ? `${tag} is on the swap's leave_out list (a hard reset)`
+      : newSetOf(world, cl);
     let reset = null;
     if (!leftAlone && FEED.ok) {
       try {
@@ -1368,6 +1383,11 @@ async function swapCampaign(t, sw) {
 
   const cl = sw.world.clients.get(tag);
   if (!cl) return finish(t, "skipped", `no client ${tag}`);
+  // TASK-5B commit A: a client with a campaign named for the per-provider
+  // routing is left alone before anything is taken out, also when the plan
+  // was made before that name appeared (or by an older checkout).
+  const newSet = newSetOf(sw.world, cl);
+  if (newSet) return finish(t, "skipped", newSet);
   const [blk] = await read(`SELECT public.fn_client_receive_block($1) AS block`, [tag]);
   if (blk?.block) return finish(t, "skipped", `${tag} cannot receive leads now (${blk.block})`);
   let open;
@@ -1386,6 +1406,9 @@ async function swapCampaign(t, sw) {
     return finish(t, "skipped", cstatus === "paused" ? "the campaign is paused: none of its contacts may go" : `campaign is ${cstatus} now`);
   }
   if (isNurtureName(c.name) || campaignTag(c.name) !== tag) return finish(t, "skipped", "the campaign was renamed since the plan");
+  // ... and the campaign itself as read just now: renamed into the per-provider set since the run read Bison's lists.
+  const renamedNew = newSetOf(sw.world, cl, [{ ...c, instance_url: inst }]);
+  if (renamedNew) return finish(t, "skipped", renamedNew);
   let total;
   try { total = campaignTotal(cr.json, cid); } catch (e) { return finish(t, "failed", e.message); }
   if (await recentlyWorked(t, sw.runId)) {
@@ -1647,6 +1670,8 @@ async function swapStatus() {
  * back where room allows, in the refill's put-back shape (backlog 'queued';
  * settled restored / waiting / dropped by the next swap or refill). New leads
  * already sent stay in. Needs the cap on and the reset feed; not the switch.
+ * A client with a campaign named for the per-provider routing keeps its
+ * contacts waiting (TASK-5B commit A, newSetWhy).
  */
 async function swapUndo() {
   if (!UUID_RE.test(UNDO)) { console.error("--swap-undo must name a swap run's id"); process.exitCode = 1; return; }
@@ -1681,7 +1706,8 @@ async function swapUndo() {
     for (const r of waiting) { if (!byTag.has(r.client_tag)) byTag.set(r.client_tag, []); byTag.get(r.client_tag).push(r); }
     for (const [tag, rows] of byTag) {
       const cl = world.clients.get(tag) ?? (await read(CLIENTS_SQL, [[tag]]))[0];
-      const leftAlone = !cl ? `no client ${tag}` : cl.block ? `${tag} cannot receive leads now (${cl.block})` : null;
+      // TASK-5B commit A: no put-back by today's buckets next to a campaign named for the per-provider routing.
+      const leftAlone = !cl ? `no client ${tag}` : cl.block ? `${tag} cannot receive leads now (${cl.block})` : newSetOf(world, cl);
       let reset = null;
       if (!leftAlone) {
         try {
