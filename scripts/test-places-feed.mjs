@@ -13,12 +13,13 @@
 // (scripts/fixtures/test-support.mjs), with the real Bearer key check and a
 // pool on the local database that records every statement. Other clients'
 // rows in the local database are read (the feed lists every client) but never
-// printed: only counts.
+// printed: only counts (their tags and terms never).
 //
 //   K. the key: 503 with none set (or one under 32 characters); 401 for no
 //      key, a wrong one, another scheme; 200 with it; no-store on each answer
 //   S. the payload's shape: generated_at, every client_targeting row once in
-//      tag order, the fields of a client and of a place, JSON as sent
+//      tag order, the fields of a client (the terms and terms_version too) and
+//      of a place, JSON as sent
 //   R. ref_id: known cities in the US and Canada (accents folded) resolve to
 //      the reference city the place checks pick, the most populous of a shared
 //      name, the lowest id on a tie; an unknown city, a state and a country
@@ -30,8 +31,16 @@
 //      changes with a place added or removed, an exclusion, the countries
 //   E. exclude_places, resolved the same way
 //   N. a client with no places
+//   T. the terms: exclude_terms and include_terms as the pipeline reads them
+//      (client-checks.mjs: trimmed, lower case, blanks and nulls dropped), once
+//      each, sorted in code-unit order; a well-formed list sent exactly as
+//      stored; every client's against its stored lists; terms_version the
+//      sha256 of what is sent, stable across reads, stored orders and writes
+//      that leave the terms alone, moving with a term added, removed or moved
+//      to the other list; version never moves with the terms; empty lists []
+//      with the one terms_version of empty lists
 //   Q. read only: two SELECTs in one READ ONLY transaction, whatever the
-//      number of places
+//      number of places; the terms in the same SELECT of client_targeting
 //   F. a failed read: 500 with no detail, the connection back in the pool (or
 //      thrown away when even the rollback fails); no connection at all: 500
 //   M. the middleware leaves the route to its key (source check)
@@ -155,16 +164,28 @@ async function placeCheckPick(country, state, name) {
   return r ? Number(r.id) : null;
 }
 
-async function setClient(tag, { countries = ["US"], include = [], exclude = [], locked = false, synced = null } = {}) {
+async function setClient(tag, { countries = ["US"], include = [], exclude = [], locked = false, synced = null, excludeTerms = [], includeTerms = [] } = {}) {
   await pool.query(
-    `INSERT INTO client_targeting (client_tag, countries, include_locations, exclude_locations, locations_locked, sheet_synced_at)
-     VALUES ($1, $2::text[], $3::jsonb, $4::jsonb, $5, $6)
+    `INSERT INTO client_targeting (client_tag, countries, include_locations, exclude_locations, locations_locked, sheet_synced_at, exclude_terms, include_terms)
+     VALUES ($1, $2::text[], $3::jsonb, $4::jsonb, $5, $6, $7::text[], $8::text[])
      ON CONFLICT (client_tag) DO UPDATE SET countries = EXCLUDED.countries, include_locations = EXCLUDED.include_locations,
        exclude_locations = EXCLUDED.exclude_locations, locations_locked = EXCLUDED.locations_locked,
-       sheet_synced_at = EXCLUDED.sheet_synced_at, updated_at = now()`,
-    [tag, countries, JSON.stringify(include), JSON.stringify(exclude), locked, synced]
+       sheet_synced_at = EXCLUDED.sheet_synced_at, exclude_terms = EXCLUDED.exclude_terms, include_terms = EXCLUDED.include_terms,
+       updated_at = now()`,
+    [tag, countries, JSON.stringify(include), JSON.stringify(exclude), locked, synced, excludeTerms, includeTerms]
   );
 }
+
+/** A stored term list read as the pipeline reads it (client_exclusions, client_inclusions in client-checks.mjs). */
+const pipelineRead = (list) => (Array.isArray(list) ? list : []).map((s) => (s == null ? "" : String(s).trim()).toLowerCase()).filter(Boolean);
+/** ... and as the feed must send it: that, once each, in code-unit order. */
+const termsAsSent = (list) => [...new Set(pipelineRead(list))].sort((x, y) => cmp(x, y));
+/** Made-up terms only (placeholders, all "pftest"); B's stored the way no writer stores them. */
+const B_EXCLUDE_TERMS = ["  PFTEST Zeta Clean ", "pftest alpha", "PFTEST ALPHA", "", "   ", null, "pftest-beta", "pftest beta", "pftestb", "pftest élan", "pftest beta"];
+const B_EXCLUDE_SENT = ["pftest alpha", "pftest beta", "pftest zeta clean", "pftest élan", "pftest-beta", "pftestb"];
+const B_INCLUDE_TERMS = [" PFTEST Inclus ", "pftest inclus", null, ""];
+const C_EXCLUDE_TERMS = ["pftest one", "pftest two"]; // well formed, as a writer stores them
+const C_INCLUDE_TERMS = ["pftest three"];
 
 const clientIn = (feed, tag) => feed.clients.find((c) => c.tag === tag);
 const placeIn = (list, name, state) => list.find((p) => p.city === name && (state === undefined || p.state === state));
@@ -216,10 +237,12 @@ async function main() {
     ...(tie ? [city("US", tie.state, tie.city)] : []),
   ];
   await setClient(A, { countries: ["US", "CA"], include: A_INCLUDE, synced: new Date("2026-12-01T04:30:00Z") });
-  await setClient(B, { include: [city("US", "WA", "Spokane")], locked: true });
+  await setClient(B, { include: [city("US", "WA", "Spokane")], locked: true, excludeTerms: B_EXCLUDE_TERMS, includeTerms: B_INCLUDE_TERMS });
   await setClient(C, {
     include: [city("US", "WA", "Spokane")],
     exclude: [city("US", "WA", "Spokane Valley"), city("US", "WA", "Pftest Nowhere"), { country: "US", state: "ID" }],
+    excludeTerms: C_EXCLUDE_TERMS,
+    includeTerms: C_INCLUDE_TERMS,
   });
   await setClient(D, { include: [], exclude: [] });
 
@@ -269,8 +292,12 @@ async function main() {
   check("every client_targeting row once, in tag order (byte order), our four among them",
     tags.length === rows.n && new Set(tags).size === tags.length && same(tags, byteOrder) && [A, B, C, D].every((t) => tags.includes(t)) && rows.ours === 4,
     `${tags.length} listed, ${rows.n} rows`);
-  const CLIENT_KEYS = ["tag", "updated_at", "sheet_synced_at", "locked", "version", "countries", "places", "exclude_places"];
+  const CLIENT_KEYS = ["tag", "updated_at", "sheet_synced_at", "locked", "version", "countries", "places", "exclude_places", "terms_version", "exclude_terms", "include_terms"];
   const PLACE_KEYS = ["country", "state", "city", "ref_id", "lat", "lng"];
+  // A term list as sent: strings, each trimmed, lower case and not blank, once each, in code-unit order.
+  const termsOk = (list) =>
+    Array.isArray(list) && list.every((t) => typeof t === "string" && t.length > 0 && t === t.trim() && t === t.toLowerCase()) &&
+    new Set(list).size === list.length && same(list, [...list].sort((x, y) => cmp(x, y)));
   const isoOrNull = (v) => v === null || (typeof v === "string" && new Date(v).toISOString() === v);
   const placeOk = (p) =>
     same(Object.keys(p), PLACE_KEYS) && typeof p.country === "string" && /^[A-Z]{2}$/.test(p.country) &&
@@ -279,10 +306,12 @@ async function main() {
   const clientOk = (c) =>
     same(Object.keys(c), CLIENT_KEYS) && typeof c.tag === "string" && c.tag.length > 0 && isoOrNull(c.updated_at) && isoOrNull(c.sheet_synced_at) &&
     typeof c.locked === "boolean" && /^[0-9a-f]{16}$/.test(c.version) && Array.isArray(c.countries) && c.countries.every((x) => typeof x === "string") &&
-    Array.isArray(c.places) && c.places.every(placeOk) && Array.isArray(c.exclude_places) && c.exclude_places.every(placeOk);
+    Array.isArray(c.places) && c.places.every(placeOk) && Array.isArray(c.exclude_places) && c.exclude_places.every(placeOk) &&
+    /^[0-9a-f]{16}$/.test(c.terms_version) && termsOk(c.exclude_terms) && termsOk(c.include_terms);
   const badClients = feed.clients.filter((c) => !clientOk(c));
   // Other clients' tags are never printed: only how many fail, and our own tags.
-  check("every client: tag, updated_at, sheet_synced_at, locked, version, countries, places, exclude_places in that order; every place: country, state, city, ref_id, lat, lng",
+  check("every client: tag, updated_at, sheet_synced_at, locked, version, countries, places, exclude_places, terms_version, exclude_terms, include_terms in that order " +
+    "(the terms trimmed, lower case, not blank, once each, in code-unit order); every place: country, state, city, ref_id, lat, lng",
     badClients.length === 0, `${badClients.length} clients off shape${badClients.some((c) => String(c.tag).startsWith(PREFIX)) ? ` (ours: ${badClients.filter((c) => String(c.tag).startsWith(PREFIX)).map((c) => c.tag).join(",")})` : ""}`);
   const sums = await one(
     `SELECT count(*)::int AS places
@@ -357,7 +386,9 @@ async function main() {
   check("the same on a second read", (await vOf(A)).version === v1);
   await pool.query(`UPDATE client_targeting SET notes = 'pftest note', exclude_terms = '{pftest-term}', sheet_synced_at = now(), updated_at = now() + interval '1 second' WHERE client_tag = $1`, [A]);
   const touched = await vOf(A);
-  check("a write that leaves the places alone (terms, notes, a sync time): the same version, the new times", touched.version === v1 && touched.updated_at !== a.updated_at && touched.sheet_synced_at !== a.sheet_synced_at);
+  check("a write that leaves the places alone (terms, notes, a sync time): the same version, the new times (the terms and terms_version new too)",
+    touched.version === v1 && touched.updated_at !== a.updated_at && touched.sheet_synced_at !== a.sheet_synced_at &&
+      same(touched.exclude_terms, ["pftest-term"]) && touched.terms_version !== a.terms_version);
   await pool.query(
     `UPDATE client_targeting SET include_locations = (SELECT jsonb_agg(e ORDER BY i DESC) FROM jsonb_array_elements(include_locations) WITH ORDINALITY x(e, i)),
             countries = ARRAY['CA', 'US', 'us '] WHERE client_tag = $1`, [A]);
@@ -403,6 +434,101 @@ async function main() {
     Boolean(d) && same(d.places, []) && same(d.exclude_places, []) && same(d.countries, ["US"]) && d.version === sha16({ countries: ["US"], places: [], exclude_places: [] }),
     JSON.stringify(d));
 
+  // ── T ──
+  section("T. The terms");
+  const checksSource = source("scripts/lib/enrich/client-checks.mjs");
+  check("the pipeline reads the terms as the feed does (client-checks.mjs: each term trimmed, a null one blank, lower case, blanks dropped)",
+    /const text = \(v\) => \(v == null \? "" : String\(v\)\.trim\(\)\);/.test(checksSource) &&
+      /\(Array\.isArray\(t\.exclude_terms\) \? t\.exclude_terms : \[\]\)\.map\(\(s\) => text\(s\)\.toLowerCase\(\)\)\.filter\(Boolean\)/.test(checksSource) &&
+      /\(Array\.isArray\(t\.include_terms\) \? t\.include_terms : \[\]\)\.map\(\(s\) => text\(s\)\.toLowerCase\(\)\)\.filter\(Boolean\)/.test(checksSource));
+  const b = clientIn(feed, B);
+  check("terms stored untidily (padded, upper case, blank, null, twice): sent trimmed, lower case, without blanks, once each, in code-unit order",
+    same(b.exclude_terms, B_EXCLUDE_SENT) && same(b.include_terms, ["pftest inclus"]) &&
+      same(b.exclude_terms, termsAsSent(B_EXCLUDE_TERMS)) && same(b.include_terms, termsAsSent(B_INCLUDE_TERMS)),
+    JSON.stringify([b.exclude_terms, b.include_terms]));
+  check("code-unit order, the same on every machine (no locale): \"pftest élan\" after \"pftest zeta clean\", a space before a hyphen before a letter",
+    b.exclude_terms.indexOf("pftest élan") === b.exclude_terms.indexOf("pftest zeta clean") + 1 &&
+      b.exclude_terms.indexOf("pftest beta") < b.exclude_terms.indexOf("pftest-beta") && b.exclude_terms.indexOf("pftest-beta") < b.exclude_terms.indexOf("pftestb"),
+    JSON.stringify(b.exclude_terms));
+  const c0 = clientIn(feed, C);
+  check("a well-formed list (as the writers store it) is sent exactly as stored", same(c0.exclude_terms, C_EXCLUDE_TERMS) && same(c0.include_terms, C_INCLUDE_TERMS),
+    JSON.stringify([c0.exclude_terms, c0.include_terms]));
+  // The whole local table, read now (V changed A's terms since the first read): other clients' terms are compared, never printed.
+  const stored = await all(`SELECT client_tag, exclude_terms, include_terms FROM client_targeting`);
+  const fresh = (await asKey()).body;
+  const storedBy = new Map(stored.map((r) => [r.client_tag, r]));
+  let lists = 0;
+  let wellFormed = 0;
+  const offRead = [];
+  const offWellFormed = [];
+  for (const cl of fresh.clients) {
+    const r = storedBy.get(cl.tag);
+    for (const [sent, list] of [[cl.exclude_terms, r?.exclude_terms], [cl.include_terms, r?.include_terms]]) {
+      lists++;
+      if (!r || !same(sent, termsAsSent(list))) offRead.push(cl.tag);
+      if (Array.isArray(list) && same(list, termsAsSent(list))) {
+        wellFormed++;
+        if (!same(sent, list)) offWellFormed.push(cl.tag);
+      }
+    }
+  }
+  const ourCount = (tags) => tags.filter((t) => String(t).startsWith(PREFIX)).length;
+  check("every client's terms are its stored lists as the pipeline reads them, once each, sorted",
+    offRead.length === 0 && fresh.clients.length === stored.length, `${offRead.length} lists differ (${ourCount(offRead)} of ours)`);
+  check("every well-formed stored list in the table is sent exactly as stored", offWellFormed.length === 0 && wellFormed > 0,
+    `${offWellFormed.length} of ${wellFormed} differ (${ourCount(offWellFormed)} of ours)`);
+  const withTerms = fresh.clients.filter((cl) => cl.exclude_terms.length > 0).length;
+  console.log(`  info  the whole local table: ${withTerms} clients with exclusion terms; ${wellFormed} of ${lists} stored term lists already well formed`);
+  const recomputedTerms = fresh.clients.filter((cl) => cl.terms_version !== sha16({ exclude_terms: cl.exclude_terms, include_terms: cl.include_terms }));
+  check("every client's terms_version is the first 16 hex of the sha256 of JSON {exclude_terms, include_terms} as sent", recomputedTerms.length === 0, `${recomputedTerms.length} differ`);
+  const EMPTY_TERMS = sha16({ exclude_terms: [], include_terms: [] });
+  check("no terms: exclude_terms [] and include_terms [], and the terms_version of empty lists",
+    same(d.exclude_terms, []) && same(d.include_terms, []) && d.terms_version === EMPTY_TERMS, JSON.stringify([d.exclude_terms, d.include_terms, d.terms_version]));
+  const emptyOnes = fresh.clients.filter((cl) => cl.exclude_terms.length === 0 && cl.include_terms.length === 0);
+  check("... one terms_version for every client with no terms, whatever its places", emptyOnes.length > 0 && emptyOnes.every((cl) => cl.terms_version === EMPTY_TERMS),
+    `${emptyOnes.filter((cl) => cl.terms_version !== EMPTY_TERMS).length} of ${emptyOnes.length} differ`);
+
+  // C's terms and places edited one at a time: terms_version moves with the terms and only them, version with the places and only them.
+  const t1 = c0.terms_version;
+  const pv1 = c0.version;
+  const setTerms = (exclude, include) =>
+    pool.query(`UPDATE client_targeting SET exclude_terms = $2::text[], include_terms = $3::text[], updated_at = now() WHERE client_tag = $1`, [C, exclude, include]);
+  check("terms_version the same on a second read", (await vOf(C)).terms_version === t1);
+  await setTerms(["PFTEST TWO ", "", " pftest one", null, "pftest two"], [" pftest three", "PFTEST THREE"]);
+  const restored = await vOf(C);
+  check("the terms stored in another order, padded, upper case, with blanks and a duplicate: the same lists and the same terms_version",
+    same(restored.exclude_terms, C_EXCLUDE_TERMS) && same(restored.include_terms, C_INCLUDE_TERMS) && restored.terms_version === t1 && restored.version === pv1,
+    JSON.stringify([restored.exclude_terms, restored.include_terms]));
+  await pool.query(`UPDATE client_targeting SET include_locations = include_locations || $2::jsonb, notes = 'pftest note', sheet_synced_at = now(),
+                       locations_locked = true, updated_at = now() WHERE client_tag = $1`, [C, JSON.stringify([city("US", "WA", "Olympia")])]);
+  const placesEdit = await vOf(C);
+  check("a write that leaves the terms alone (a place added, notes, a sync time, the lock): a new version, the same terms_version",
+    placesEdit.version !== pv1 && placesEdit.terms_version === t1 && Boolean(placeIn(placesEdit.places, "Olympia")));
+  const pv2 = placesEdit.version;
+  await setTerms([...C_EXCLUDE_TERMS, "pftest zz"], C_INCLUDE_TERMS);
+  const termAdded = await vOf(C);
+  check("an exclusion term added: a new terms_version, the term in the list, the same version",
+    termAdded.terms_version !== t1 && same(termAdded.exclude_terms, [...C_EXCLUDE_TERMS, "pftest zz"]) && termAdded.version === pv2);
+  await setTerms(C_EXCLUDE_TERMS, C_INCLUDE_TERMS);
+  const termRemoved = await vOf(C);
+  check("the term removed again: the first terms_version back (it hangs on the terms alone), the same version", termRemoved.terms_version === t1 && termRemoved.version === pv2);
+  await setTerms(C_EXCLUDE_TERMS, [...C_INCLUDE_TERMS, "pftest four"]);
+  const includeAdded = await vOf(C);
+  check("an inclusion term added: a new terms_version, the same version",
+    includeAdded.terms_version !== t1 && includeAdded.terms_version !== termAdded.terms_version && same(includeAdded.include_terms, ["pftest four", "pftest three"]) && includeAdded.version === pv2);
+  await setTerms(["pftest one"], ["pftest three", "pftest two"]);
+  const moved = await vOf(C);
+  check("a term moved from one list to the other: a new terms_version, the same version",
+    moved.terms_version !== t1 && same(moved.exclude_terms, ["pftest one"]) && same(moved.include_terms, ["pftest three", "pftest two"]) && moved.version === pv2);
+  await setTerms([], []);
+  const cleared = await vOf(C);
+  check("every term removed: [] and [], the terms_version of empty lists, the same version",
+    same(cleared.exclude_terms, []) && same(cleared.include_terms, []) && cleared.terms_version === EMPTY_TERMS && cleared.version === pv2);
+  await setTerms(["", "   ", null], [null, " "]);
+  const blanks = await vOf(C);
+  check("lists of only blanks and nulls: [] and [], the terms_version of empty lists", same(blanks.exclude_terms, []) && same(blanks.include_terms, []) && blanks.terms_version === EMPTY_TERMS);
+  check("the other clients' terms_versions did not move", (await vOf(B)).terms_version === b.terms_version && (await vOf(D)).terms_version === d.terms_version);
+
   // ── Q ──
   section("Q. Read only");
   T.sql = [];
@@ -414,6 +540,8 @@ async function main() {
       selects.length === 2 && /FROM client_targeting\b/.test(selects[0]) && /geo_locations/.test(selects[1]) && statements[4] === "COMMIT",
     statements.map((s) => s.slice(0, 40)).join(" | "));
   check("the same two SELECTs for every client and place in the table, not one a place", selects.length === 2 && sent > 100, `${sent} places`);
+  check("the terms come in the one SELECT of client_targeting (exclude_terms, include_terms), not a read of their own",
+    selects.length === 2 && /\bexclude_terms\b/.test(selects[0]) && /\binclude_terms\b/.test(selects[0]) && !/_terms\b/.test(selects[1]));
   check("no statement writes, and no session-level SET",
     !statements.some((s) => /\b(INSERT|UPDATE|DELETE|MERGE|UPSERT|TRUNCATE|CREATE|ALTER|DROP|GRANT|COPY|CALL)\b/i.test(s)) && statements.filter((s) => /^SET\b/i.test(s)).every((s) => /^SET LOCAL\b/i.test(s)));
   const feedSource = source("src/lib/targeting/places-feed.ts");

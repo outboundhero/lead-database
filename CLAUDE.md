@@ -531,10 +531,10 @@ src/lib/client-runs/words.ts               - Step 3: the pages' plain words for 
 src/app/(app)/leads/runs/                  - Step 3: the Lead runs page and a page per run
 src/components/client-runs/                - Step 3: Run now and its confirm, the Companies tab's card, the run page's parts
 
-── The places feed for the GMaps scraper (no migration, 2026-12-14) ──
-src/app/api/targeting/places/route.ts      - GET: every client's places for gmaps-ui (Bearer PLACES_FEED_KEY, outside the session middleware, read only)
-src/lib/targeting/places-feed.ts           - The feed: one read of client_targeting, one geo lookup for every ref_id, each client's version
-scripts/test-places-feed.mjs               - Local checks for the feed (the key, the shape, ref_id, the version, read only, the middleware)
+── The places feed for the GMaps scraper (no migration, 2026-12-14; terms 2026-12-15) ──
+src/app/api/targeting/places/route.ts      - GET: every client's places and terms for gmaps-ui (Bearer PLACES_FEED_KEY, outside the session middleware, read only)
+src/lib/targeting/places-feed.ts           - The feed: one read of client_targeting, one geo lookup for every ref_id, each client's version, terms and terms_version
+scripts/test-places-feed.mjs               - Local checks for the feed (the key, the shape, ref_id, the version, the terms, read only, the middleware)
 
 ── LinkedIn pulls on Clay's search (158 and 159, 2026-12-14; see the section of that name) ──
 scripts/lib/clay/client.mjs                - Clay's client: the key in its header only, one call at a time, every answer sorted (429, 402, 404, 5xx)
@@ -2479,14 +2479,18 @@ before.
   with a locked client, a client locked while it runs, the dry run, Follow the
   sheet again and the next sync.
 
-## Places feed for the GMaps scraper (12-14)
+## Places feed for the GMaps scraper (12-14; terms 12-15)
 
 `GET /api/targeting/places` gives the GMaps scraper app (gmaps-ui) every client's
 places, agreed with the gmaps-ui session on 2026-12-14. Why: one parse of the
 onboarding sheet for both apps. The sheet sync (or a hand edit) writes
 `client_targeting`, and gmaps-ui matches those places to its own search towns
-instead of parsing the sheet again. No migration. The route is
-`src/app/api/targeting/places/route.ts`; the work is in
+instead of parsing the sheet again. Since 2026-12-15 (approved by the user) each
+client's exclusion and inclusion terms come too. Why: gmaps-ui copies the
+database's exclusion rule exactly (see the exclusions write-up for gmaps-ui,
+2026-12-15), so it checks every scraped place against the very list the database
+checks, read from here, instead of an exclusion parse of its own. No migration.
+The route is `src/app/api/targeting/places/route.ts`; the work is in
 `src/lib/targeting/places-feed.ts`.
 
 - **Auth:** `Authorization: Bearer <PLACES_FEED_KEY>`. The route is outside the
@@ -2497,11 +2501,12 @@ instead of parsing the sheet again. No migration. The route is
   read: 500 with no detail (the log has it). Every answer is `Cache-Control:
   no-store`.
 - **Read only:** one READ ONLY transaction with `SET LOCAL statement_timeout =
-  '15s'`, holding two SELECTs: client_targeting, then one geo lookup for every
-  city at once. Nothing writes.
+  '15s'`, holding two SELECTs: client_targeting (its places and terms in the one
+  read), then one geo lookup for every city at once. Nothing writes.
 - **Payload:** `{generated_at, clients: [{tag, updated_at, sheet_synced_at, locked,
-  version, countries, places, exclude_places}]}`. It lists every client_targeting
-  row in tag order (byte order), including a client with `places: []`. `locked` is
+  version, countries, places, exclude_places, terms_version, exclude_terms,
+  include_terms}]}`. It lists every client_targeting row in tag order (byte
+  order), including a client with `places: []` or no terms. `locked` is
   `locations_locked` (places edited by hand, which the sheet sync leaves alone).
   `countries` are trimmed, upper case, once each, sorted. A place is `{country,
   state, city, ref_id, lat, lng}` with its codes trimmed and upper case. `city:
@@ -2522,20 +2527,51 @@ instead of parsing the sheet again. No migration. The route is
   places, exclude_places})`, exactly as sent. It changes with a place, an
   exclusion, a country or a place's ref_id. It stays the same through a write that
   leaves those alone (terms, notes, a sync time, the lock, another stored order),
-  so a reader can tell a changed list from a re-sync of the same one.
+  so a reader can tell a changed list from a re-sync of the same one. The terms
+  are not in it: they have their own terms_version.
+- **Terms (12-15):** `exclude_terms` and `include_terms` are client_targeting's
+  lists (`text[]`, migration 078), sent as stored but read the way the pipeline
+  reads them (`client_exclusions` and `client_inclusions` in
+  `scripts/lib/enrich/client-checks.mjs`): each term trimmed and lower case, a
+  blank or null one dropped; then once each and sorted in code-unit order
+  (`feedTerms`). The writers (the sheet sync, and `cleanTerms` for the Rules
+  dialog) store lists that way already, so a well-formed list goes out exactly as
+  stored. 078's backfill sorted by the database's collation, so a list no writer
+  has touched since goes out re-sorted, with the same terms (1 of 456 lists on
+  the local copy). A client with none gets `[]`. `exclude_terms` is THE exclusion
+  list: the send gate (`fn_client_eligibility_conditions`, contains since 093)
+  and `client_exclusions` read it. The rule gmaps-ui copies is
+  `client_exclusions`' on a Maps row (`companyTermHit`): each term as a plain
+  lower-case substring of the company name (its first non-empty `|` part, spaces
+  collapsed) and of the industry, there the place's Google category (a Maps row
+  has no description, the one text matched by whole words). `include_terms`
+  is `client_inclusions`' list: a client with any lets through only a company
+  that holds one, matched the same way; with none, every company passes.
+- **terms_version:** the first 16 hex of the sha256 of
+  `JSON.stringify({exclude_terms, include_terms})`, exactly as sent. It changes
+  with a term added or removed in either list, or moved to the other one, and with
+  nothing else. A places edit leaves it alone, and a terms edit leaves `version`
+  alone, so gmaps-ui can re-check its exclusions only when the terms changed.
+  Empty lists give one terms_version, the same for every client with no terms.
 - **Env:** `PLACES_FEED_KEY`, set by the owner on lead-database's web service (no
   worker reads it) and the same value on gmaps-ui. Without it the feed answers 503.
 - **Size:** production on 2026-12-14 had 240 client rows, 227 with places, and
   12,836 places (12,654 US, 182 CA), at most 363 for one client, none state-only.
   On the local database (228 rows, 11,596 places) every place got a ref_id, and
-  the whole read took about 60 ms.
+  the whole read took about 60 ms. The local copy's terms on 2026-12-15: 224 of
+  228 rows with exclusion terms, 20,839 in all and at most 224 for one client,
+  none with inclusion terms; they add about 0.35 MB to the answer.
 - **Test:** `DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres
   node scripts/test-places-feed.mjs`, under the shared local-database lock (local
-  database only, geo reference loaded; made-up `PFTEST_` clients, removed at the
-  end; no network; 56 checks, about a second). It covers the key (503, 401, 200),
-  the shape, ref_id (US, Canada, accents, St./Saint, shared names, unknown, state,
-  country), the locked flag, the version, exclude_places, a client with no places,
-  read only (exactly two SELECTs), a failed read, and the middleware exclusion.
+  database only, geo reference loaded; made-up `PFTEST_` clients and terms,
+  removed at the end; no network; 76 checks, about a second). It covers the key
+  (503, 401, 200), the shape, ref_id (US, Canada, accents, St./Saint, shared
+  names, unknown, state, country), the locked flag, the version, exclude_places,
+  a client with no places, the terms (read as the pipeline reads them, a
+  well-formed list as stored, every client's against its stored lists, a source
+  check of the pipeline's read, terms_version and what moves it, empty lists),
+  read only (exactly two SELECTs, the terms in the first), a failed read, and the
+  middleware exclusion.
 
 ## Client locations apply as city+state PAIRS (2026-08-19)
 

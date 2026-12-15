@@ -5,9 +5,12 @@ import { cityKey } from "../../../scripts/lib/aiark/geo.mjs";
 // The places feed (GET /api/targeting/places): every client's places for the
 // GMaps scraper app (gmaps-ui), so its search towns come from the lead
 // database's one parse of the onboarding sheet (client_targeting, written by
-// the sheet sync or a hand edit), not from a parse of its own. Read only: one
-// read of client_targeting and one lookup in the geo reference, in a READ ONLY
-// transaction. Nothing here writes.
+// the sheet sync or a hand edit), not from a parse of its own. Each client's
+// exclusion and inclusion terms come with them (exclude_terms, include_terms,
+// migration 078): gmaps-ui drops a scraped place by the very list the lead
+// database checks it against, with the database's own rule, instead of an
+// exclusion parse of its own. Read only: one read of client_targeting and one
+// lookup in the geo reference, in a READ ONLY transaction. Nothing here writes.
 
 /**
  * One place as the feed sends it: state null is the whole country, city null
@@ -34,18 +37,28 @@ export type FeedPlace = {
   lng: number | null;
 };
 
-/** One client_targeting row. version changes whenever its countries or places do, and only then. */
+/**
+ * One client_targeting row. version changes whenever its countries or places
+ * do, and only then; terms_version whenever its terms do, and only then. So a
+ * terms edit moves terms_version alone, and a places edit version alone.
+ */
 export type FeedClient = {
   tag: string;
   updated_at: string | null;
   sheet_synced_at: string | null;
   /** client_targeting.locations_locked: the places were edited by hand and the sheet sync leaves them alone (139). */
   locked: boolean;
-  /** The first 16 hex of the sha256 of JSON {countries, places, exclude_places}, exactly as sent. */
+  /** The first 16 hex of the sha256 of JSON {countries, places, exclude_places}, exactly as sent. No terms in it. */
   version: string;
   countries: string[];
   places: FeedPlace[];
   exclude_places: FeedPlace[];
+  /** The first 16 hex of the sha256 of JSON {exclude_terms, include_terms}, exactly as sent. */
+  terms_version: string;
+  /** client_targeting.exclude_terms as the pipeline reads it (feedTerms): THE list the send gate and client_exclusions check. */
+  exclude_terms: string[];
+  /** client_targeting.include_terms, read the same way: client_inclusions' list (with none, every company passes). */
+  include_terms: string[];
 };
 
 export type PlacesFeed = { generated_at: string; clients: FeedClient[] };
@@ -60,6 +73,8 @@ type TargetingRow = {
   locations_locked: boolean | null;
   updated_at: Date | string | null;
   sheet_synced_at: Date | string | null;
+  exclude_terms: unknown;
+  include_terms: unknown;
 };
 
 const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
@@ -102,6 +117,28 @@ export function placesVersion(p: Pick<FeedClient, "countries" | "places" | "excl
   return createHash("sha256").update(json).digest("hex").slice(0, 16);
 }
 
+/**
+ * A stored term list (client_targeting.exclude_terms or include_terms) as the
+ * feed sends it, each term read the way the pipeline reads it
+ * (client_exclusions and client_inclusions in
+ * scripts/lib/enrich/client-checks.mjs): trimmed, lower case, a blank or null
+ * one dropped; then once each and sorted in code-unit order, as the writers
+ * store a list (the sheet sync, and cleanTerms for the Rules dialog). So a
+ * well-formed list goes out exactly as stored, and the stored order never
+ * changes terms_version. (078's backfill sorted by the database's collation: a
+ * list no writer has touched since goes out in code-unit order, the same terms.)
+ */
+export function feedTerms(v: unknown): string[] {
+  const terms = (Array.isArray(v) ? v : []).map((t) => (t == null ? "" : String(t).trim().toLowerCase()));
+  return [...new Set(terms.filter(Boolean))].sort();
+}
+
+/** A client's terms_version: the first 16 hex of the sha256 of JSON {exclude_terms, include_terms}, as sent. */
+export function termsVersion(t: Pick<FeedClient, "exclude_terms" | "include_terms">): string {
+  const json = JSON.stringify({ exclude_terms: t.exclude_terms, include_terms: t.include_terms });
+  return createHash("sha256").update(json).digest("hex").slice(0, 16);
+}
+
 /** What the geo lookup asks for a city place (its country, state and name key), or null for a place that is no city. */
 function lookupOf(p: Place): { id: string; ask: [string, string, string] } | null {
   if (!p.state || !p.city) return null;
@@ -117,7 +154,8 @@ function iso(v: Date | string | null | undefined): string | null {
 
 // Every client_targeting row, in tag order (byte order, the same everywhere).
 const TARGETING_SQL = `
-  SELECT client_tag, countries, include_locations, exclude_locations, locations_locked, updated_at, sheet_synced_at
+  SELECT client_tag, countries, include_locations, exclude_locations, locations_locked, updated_at, sheet_synced_at,
+         exclude_terms, include_terms
     FROM client_targeting
    ORDER BY client_tag COLLATE "C"`;
 
@@ -134,9 +172,10 @@ const GEO_SQL = `
 
 /**
  * The feed: every client_targeting row (a client with no places too), its
- * places with their ref_id, and its version. Two SELECTs in one READ ONLY
- * transaction with its own statement timeout (SET LOCAL only: a session SET
- * over the transaction pooler leaks onto the next client of the backend).
+ * places with their ref_id, its version, and its terms with their
+ * terms_version. Two SELECTs in one READ ONLY transaction with its own
+ * statement timeout (SET LOCAL only: a session SET over the transaction pooler
+ * leaks onto the next client of the backend).
  */
 export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promise<PlacesFeed> {
   const client = await pool.connect();
@@ -153,6 +192,8 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
       countries: feedCountries(r.countries),
       include: feedEntries(r.include_locations),
       exclude: feedEntries(r.exclude_locations),
+      exclude_terms: feedTerms(r.exclude_terms),
+      include_terms: feedTerms(r.include_terms),
     }));
 
     const wanted = new Map<string, [string, string, string]>();
@@ -176,7 +217,7 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
       const ref = l ? refOf.get(l.id) : undefined;
       return { country: p.country, state: p.state, city: p.city, ref_id: ref ?? null, lat: null, lng: null };
     };
-    const clients = read.map(({ row, countries, include, exclude }): FeedClient => {
+    const clients = read.map(({ row, countries, include, exclude, exclude_terms, include_terms }): FeedClient => {
       const places = include.map(toFeed);
       const exclude_places = exclude.map(toFeed);
       return {
@@ -188,6 +229,9 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
         countries,
         places,
         exclude_places,
+        terms_version: termsVersion({ exclude_terms, include_terms }),
+        exclude_terms,
+        include_terms,
       };
     });
     return { generated_at: now.toISOString(), clients };

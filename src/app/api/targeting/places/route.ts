@@ -8,16 +8,19 @@ import { readPlacesFeed } from "@/lib/targeting/places-feed";
 //
 // Every client's places for the GMaps scraper app (gmaps-ui), which matches
 // them to its own search towns: the lead database's one parse of the
-// onboarding sheet, read by both apps. Read only: two SELECTs in one READ ONLY
-// transaction (src/lib/targeting/places-feed.ts, where the payload and its
-// ref_id are described). Outside the session middleware: the Bearer key is the
-// only auth, checked in constant time (intakeKeyStatus), and with none set, or
-// one under 32 characters, the feed is off and every call is refused.
+// onboarding sheet, read by both apps. With them each client's exclusion and
+// inclusion terms, which gmaps-ui checks scraped places against with the
+// database's own rule. Read only: two SELECTs in one READ ONLY transaction
+// (src/lib/targeting/places-feed.ts, where the payload, its ref_id and the two
+// versions are described). Outside the session middleware: the Bearer key is
+// the only auth, checked in constant time (intakeKeyStatus), and with none
+// set, or one under 32 characters, the feed is off and every call is refused.
 //
 // Answers, always JSON and Cache-Control: no-store:
 //   200 {generated_at, clients: [{tag, updated_at, sheet_synced_at, locked,
-//       version, countries, places, exclude_places}]}, every client_targeting
-//       row, a client with no places too
+//       version, countries, places, exclude_places, terms_version,
+//       exclude_terms, include_terms}]}, every client_targeting row, a client
+//       with no places or no terms too
 //   401 a wrong or missing key, 503 no key set, 500 the read failed
 
 export const dynamic = "force-dynamic";
