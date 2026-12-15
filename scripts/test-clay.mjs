@@ -16,6 +16,10 @@
 // Parts E and R make made-up clients (tags starting CLTEST_), their tables,
 // Clay pulls, rows and records, switch company pulls and the Clay searches on
 // for those clients only, and remove all of it and put the switches back.
+// Part P9 makes made-up clients (CLTEST_AT...) with their tables and rows, a
+// client run, AI Ark people runs, Clay pulls and asks rows, and removes them;
+// its 20,000 rows live in one transaction that is rolled back (its ANALYZE
+// leaves only the planner's row estimates, which autovacuum puts right).
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-clay.mjs
 //
@@ -73,6 +77,14 @@
 //      office, the projection)
 //   R. the routes: roles, the panel's plan, a Start, the poll, a Cancel,
 //      clearing a pause, with their audit lines
+//   P9. run 2's companies (companies.mjs, made-up clients CLTEST_AT..., no
+//      Clay): each rule leaves its seeded row out under its own reason, the
+//      counts are the list, the order (resuming first), a demo ask never
+//      blocks a live one, a pool or the caller's transaction (its timeout put
+//      back), the host checks; then 20,000 company rows in one transaction,
+//      rolled back: EXPLAIN reads enrich_cells only by its primary key and
+//      enrich_cells_filter_idx (no Seq Scan on enrich_cells or leads), and
+//      past its timeout the read answers null ("not counted")
 //   Z. nothing reached a network, the key in no log line, the settings back,
 //      nothing made left
 
@@ -103,6 +115,9 @@ import {
 import { CLAY_FOUND_BY, CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
 import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue } from "./lib/clay/runs.mjs";
 import { cancelClayRun, CLAY_SIZE_MAX, clayPlan, clayRunsFor, heldDomains, heldPeople, startClayPull } from "./lib/clay/start.mjs";
+import {
+  AT_COMPANIES_REASONS, AT_COMPANIES_SQL, AT_COMPANIES_TIMEOUT_MS, atCompaniesCounts, atCompaniesFor, atCompaniesRead, hostProblem, WEBSITE_BUILDERS,
+} from "./lib/clay/companies.mjs";
 import { PEOPLE_COLUMNS, PEOPLE_FOUND_BY, PEOPLE_INPUT_KEYS, PEOPLE_INPUTS, sourceObject } from "./lib/enrich/people-template.mjs";
 import { SCREENED_ROW, UPLOAD_AREA_GATED, UPLOAD_NEVER, UPLOAD_SPEND_GATE } from "./lib/enrich/upload-people.mjs";
 import { releaseHeldPeopleRows } from "./lib/enrich/held.mjs";
@@ -2282,6 +2297,415 @@ async function partP() {
   T.role = null;
 }
 
+// ── P9. Run 2's companies (scripts/lib/clay/companies.mjs): seeded rows, no Clay ─
+// Made-up clients (tags CLTEST_AT...). Their Companies (pipeline), People
+// (pipeline) and AI Ark tab tables are made by hand (the rule reads no column
+// definition), with company rows carrying the cells and summaries the rule
+// reads, People rows and their contacts, AI Ark tab people, an open client
+// run, an open AI Ark people run, an open Clay pull and asks rows. All of it is
+// removed at the end (atCleanup, eCleanup). The big client's 20,000 rows live
+// inside one transaction that is rolled back.
+
+const AT_TAGS = { main: `${CL}AT1`, big: `${CL}AT2` };
+eMade.tags.push(...Object.values(AT_TAGS));
+const AT_KEYWORD = "quuxatword";
+const AT_ROLES = ["facility_office", "operations", "ceo"];
+
+/** The asks rows, client runs and AI Ark people runs of the P9 clients, removed (their tables go with eCleanup). */
+async function atCleanup() {
+  const tags = Object.values(AT_TAGS);
+  await pool.query(`DELETE FROM clay_company_asks WHERE client_tag = ANY($1::text[])`, [tags]);
+  await pool.query(`DELETE FROM aiark_people_runs WHERE client_tag = ANY($1::text[])`, [tags]);
+  await pool.query(`DELETE FROM client_runs WHERE client_tag = ANY($1::text[])`, [tags]);
+}
+
+/** A made-up client with its people keywords (read when no keywords are given); no originals: the rule reads no template. */
+async function atClient(tag) {
+  await pool.query(`INSERT INTO client_tags (tag, name, client_type) VALUES ($1, $2, NULL)`, [tag, `Clay test ${tag.slice(CL.length)}`]);
+  await pool.query(
+    `INSERT INTO client_targeting (client_tag, countries, include_locations, exclude_locations, exclude_terms, commercial_cleaning, updated_at)
+     VALUES ($1, '{US}', $2, '[]', '{}', false, now())`,
+    [tag, JSON.stringify([SPRINGFIELD_IL])]
+  );
+  await pool.query(
+    `INSERT INTO client_linkedin_settings (client_tag, kind, include_locations, exclude_locations, exclude_keywords, source)
+     VALUES ($1, 'people', $2, '[]', $3, 'manual')`,
+    [tag, JSON.stringify([SPRINGFIELD_IL]), [AT_KEYWORD]]
+  );
+}
+
+/** A client's Companies (pipeline), People (pipeline) and AI Ark tab tables, made by hand on `db`. */
+async function atTables(db, tag) {
+  const make = async (kind, name, template) =>
+    (await db.query(`INSERT INTO enrich_tables (client_tag, kind, name, template) VALUES ($1, $2, $3, $4) RETURNING id`, [tag, kind, name, template])).rows[0].id;
+  return {
+    co: await make("companies", "Companies (pipeline)", "companies_v2"),
+    pe: await make("people", "People (pipeline)", "people_v1"),
+    ak: await make("ai_ark", "AI Ark pull (made up)", null),
+  };
+}
+
+/** A row with its cells (each a JSON value; undefined: no cell). */
+async function atRow(tableId, rowKey, cells, { status = "done", clientRun = null } = {}) {
+  const { rows: [r] } = await pool.query(
+    `INSERT INTO enrich_rows (table_id, row_key, search_text, run_status, client_run_id) VALUES ($1, $2, '', $3, $4) RETURNING id`,
+    [tableId, rowKey, status, clientRun]
+  );
+  for (const [k, v] of Object.entries(cells)) {
+    if (v !== undefined) {
+      await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, $2, $3, 'done', $4::jsonb)`, [r.id, k, tableId, JSON.stringify(v)]);
+    }
+  }
+  return Number(r.id);
+}
+
+const atDomain = (n) => `cltest-at${n}.example`;
+
+/**
+ * A company row of the main P9 client with the cells the rule reads (in_area, held_people, the domain input, the
+ * description) and its summary; by default a plain row run 2 would ask about. held null: no held_people cell (the
+ * database check has not answered); summary false: a row still in its first pass, with no summary yet.
+ */
+async function atCompany(t, n, over = {}) {
+  const o = {
+    status: "done", passes: true, never_contact: false, outcome: "No general email found", in_area: true, held: 0, summary: true, domain: atDomain(n),
+    domainInput: undefined, company: `Madeup Firm ${n}`, industry: "Widget Making", description: "A made-up firm.", clientRun: null, ...over,
+  };
+  const id = await atRow(t.co, `cltest-at:${n}`, {
+    in_area: o.in_area, held_people: o.held === null ? undefined : { count: o.held }, domain: o.domainInput ?? o.domain ?? "", description: o.description,
+  }, { status: o.status, clientRun: o.clientRun });
+  if (o.summary) {
+    await pool.query(
+      `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, domain, industry, passes, never_contact, outcome)
+       VALUES ($1, $2, $3, 'Google Maps', $4, $5, $6, $7, $8, $9)`,
+      [id, t.co, AT_TAGS.main, o.company, o.domain, o.industry, o.passes, o.never_contact, o.outcome]
+    );
+  }
+  return id;
+}
+
+/** A People row (under a company row or not), with its outcome and use_domain when given. */
+const atPerson = (t, key, { status = "done", companyRow = null, outcome = undefined, useDomain = undefined } = {}) =>
+  atRow(t.pe, `cltest-atp:${key}`, { company_row: companyRow == null ? undefined : String(companyRow), person_outcome: outcome, use_domain: useDomain }, { status });
+
+/** A People row's contact (enrich_contacts), as its projection writes it. */
+const atContact = (t, personRow, companyRow, { usable, verdict, outcome }) =>
+  pool.query(
+    `INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, verdict, usable, outcome) VALUES ($1, $2, $3, $4, 'person', $5, $6, $7)`,
+    [personRow, companyRow, t.pe, AT_TAGS.main, verdict, usable, outcome]
+  );
+
+/** A company's asks row (161): settled some days ago, or still asking with the roles done so far. */
+const atAsk = (rowId, domain, { demo = false, state = "settled", why = "all_roles", daysAgo = 0, rolesDone = [], rolesTotal = 3, lastRun = null } = {}) =>
+  pool.query(
+    `INSERT INTO clay_company_asks (company_row_id, demo, client_tag, domain, roles_done, roles_total, state, settled_why, settled_at, last_run_id, last_asked_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $7 = 'settled' THEN now() - make_interval(days => $9::int) END, $10, now())`,
+    [rowId, demo, AT_TAGS.main, domain, rolesDone, rolesTotal, state, state === "settled" ? why : null, daysAgo, lastRun]
+  );
+
+/** Every node of an EXPLAIN (FORMAT JSON) plan, the init plans, sub plans and CTEs included. */
+const planNodes = (plan, out = []) => {
+  out.push(plan);
+  for (const p of plan.Plans ?? []) planNodes(p, out);
+  return out;
+};
+
+// The big client: 20,000 company rows (one in ten not passing, one in ten queued, one in fifty with a lead held there,
+// every hundredth on the previous row's domain), 500 more still in their first pass (no summary), 3,000 People rows
+// (a third in work, a third approved at a company's domain, half of those with a usable contact) and 1,000 AI Ark tab
+// people (half Ready to add). $1 the table, $2 the client.
+const AT_BIG_COMPANIES_SQL = `
+  WITH r AS (
+    INSERT INTO enrich_rows (table_id, row_key, search_text, run_status)
+    SELECT $1, 'cltest-big:' || g, '', CASE WHEN g % 10 = 1 THEN 'queued' ELSE 'done' END FROM generate_series(1, 20000) g
+    RETURNING id, split_part(row_key, ':', 2)::int AS g
+  ), s AS (
+    INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, domain, industry, passes, never_contact, outcome)
+    SELECT r.id, $1, $2, 'Google Maps', 'Madeup Big Firm ' || r.g, 'cltest-big' || CASE WHEN r.g % 100 = 0 THEN r.g - 1 ELSE r.g END || '.example',
+           'Widget Making', r.g % 10 <> 0, false, 'No general email found'
+      FROM r
+    RETURNING 1
+  )
+  INSERT INTO enrich_cells (row_id, column_key, table_id, status, value)
+  SELECT r.id, k.key, $1, 'done',
+         CASE k.key WHEN 'in_area' THEN 'true'::jsonb
+                    WHEN 'held_people' THEN jsonb_build_object('count', CASE WHEN r.g % 50 = 2 THEN 1 ELSE 0 END)
+                    WHEN 'domain' THEN to_jsonb('cltest-big' || r.g || '.example')
+                    WHEN 'description' THEN to_jsonb('A made-up firm.'::text)
+                    ELSE to_jsonb('Made-up value'::text) END
+    FROM r CROSS JOIN (VALUES ('in_area'), ('held_people'), ('domain'), ('description'), ('company'), ('use_state')) k(key)`;
+const AT_BIG_NEW_SQL = `
+  WITH r AS (
+    INSERT INTO enrich_rows (table_id, row_key, search_text, run_status)
+    SELECT $1, 'cltest-big-new:' || g, '', 'queued' FROM generate_series(1, 500) g
+    RETURNING id, split_part(row_key, ':', 2)::int AS g
+  )
+  INSERT INTO enrich_cells (row_id, column_key, table_id, status, value)
+  SELECT r.id, 'domain', $1, 'done', to_jsonb('https://www.branch.cltest-big' || (r.g * 13) || '.example/') FROM r`;
+const AT_BIG_PEOPLE_SQL = `
+  WITH p AS (
+    INSERT INTO enrich_rows (table_id, row_key, search_text, run_status)
+    SELECT $1, 'cltest-bigp:' || g, '', CASE WHEN g % 3 = 0 THEN 'queued' ELSE 'done' END FROM generate_series(1, 3000) g
+    RETURNING id, split_part(row_key, ':', 2)::int AS g
+  ), co AS (
+    SELECT p.id, p.g, (SELECT r.id FROM enrich_rows r WHERE r.table_id = $2 AND r.row_key = 'cltest-big:' || (p.g * 5)) AS company_row FROM p
+  ), cells AS (
+    INSERT INTO enrich_cells (row_id, column_key, table_id, status, value)
+    SELECT co.id, k.key, $1, 'done',
+           CASE k.key WHEN 'company_row' THEN to_jsonb(co.company_row::text)
+                      WHEN 'person_outcome' THEN to_jsonb(CASE WHEN co.g % 3 = 1 THEN 'Approved email' ELSE 'No email yet' END)
+                      WHEN 'use_domain' THEN to_jsonb('cltest-big' || (co.g * 5 + 2) || '.example')
+                      ELSE to_jsonb('Made-up Person ' || co.g) END
+      FROM co CROSS JOIN (VALUES ('company_row'), ('person_outcome'), ('use_domain'), ('full_name')) k(key)
+    RETURNING 1
+  )
+  INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, verdict, usable, outcome)
+  SELECT co.id, co.company_row, $1, $3, 'person', 'approved', true, 'Approved email' FROM co WHERE co.g % 3 = 1 AND co.g <= 1500`;
+const AT_BIG_AIARK_SQL = `
+  WITH a AS (
+    INSERT INTO enrich_rows (table_id, row_key, search_text, run_status)
+    SELECT $1, 'cltest-bigak:' || g, '', 'done' FROM generate_series(1, 1000) g
+    RETURNING id, split_part(row_key, ':', 2)::int AS g
+  )
+  INSERT INTO enrich_cells (row_id, column_key, table_id, status, value)
+  SELECT a.id, k.key, $1, 'done',
+         CASE k.key WHEN 'domain' THEN to_jsonb('https://www.cltest-big' || (a.g * 7) || '.example/')
+                    ELSE to_jsonb(CASE WHEN a.g % 2 = 1 THEN 'Ready to add' ELSE 'No email' END) END
+    FROM a CROSS JOIN (VALUES ('domain'), ('outcome')) k(key)`;
+
+async function partP9() {
+  await atCleanup();
+  const T = AT_TAGS.main;
+  await atClient(T);
+  const t = await atTables(pool, T);
+
+  section("P9a. The host checks (no database): what Clay's company filter can't take");
+  const hosts = {
+    "cltest-at1.example": null, "cltest.co.uk": null, "": "not_a_domain", localhost: "not_a_domain", "co.uk": "not_a_domain", "10.0.0.1": "ip",
+    "yelp.com": "directory", "maps.apple.com": "directory", "biz.yelp.com": "directory", "joe.wixsite.com": "builder", "wixsite.com": "builder",
+    "cltest-shop.myshopify.com": "builder", "cltest.webflow.io": "builder", "bio.link": "link_page", "agents.cltest-brand.example": "subdomain",
+    "shop.cltest.co.uk": "subdomain",
+  };
+  const got = Object.fromEntries(Object.keys(hosts).map((h) => [h, hostProblem(h)]));
+  check("hostProblem: a registrable domain passes; an IP, nothing a domain, a directory (or a page under it), a website builder, a link page and a subdomain don't",
+    same(got, hosts), JSON.stringify(got));
+  check("the website builders of the design's list are all held back",
+    ["wixsite.com", "squarespace.com", "godaddysites.com", "weebly.com", "wordpress.com", "blogspot.com", "myshopify.com", "webflow.io"].every((d) => WEBSITE_BUILDERS.includes(d)));
+  check("the reasons, in the order they are tried", same(AT_COMPANIES_REASONS, ["firstPass", "noDomain", "goodLead", "inWork", "overlap", "recent", "blocked", "shared"]) &&
+    AT_COMPANIES_TIMEOUT_MS === 5_000);
+
+  section("P9b. Each seeded case left out under its own reason, and the counts are the list");
+  /** @type {Record<number, number>} */
+  const ids = {};
+  const C = async (n, over) => (ids[n] = await atCompany(t, n, over));
+  const { rows: [openRun] } = await pool.query(`INSERT INTO client_runs (client_tag, trigger, mode, status, started_at) VALUES ($1, 'run_now', 'live', 'running', now()) RETURNING id`, [T]);
+  const { rows: [closedRun] } = await pool.query(
+    `INSERT INTO client_runs (client_tag, trigger, mode, status, started_at, finished_at) VALUES ($1, 'run_now', 'live', 'done', now(), now()) RETURNING id`, [T]);
+  const { rows: [openPeopleRun] } = await pool.query(`INSERT INTO aiark_people_runs (client_tag, mode, status, max_people, filters) VALUES ($1, 'live', 'looked', 10, '{}') RETURNING id`, [T]);
+  const { rows: [donePeopleRun] } = await pool.query(
+    `INSERT INTO aiark_people_runs (client_tag, mode, status, max_people, filters, finished_at) VALUES ($1, 'live', 'done', 10, '{}', now()) RETURNING id`, [T]);
+  const { rows: [openPull] } = await pool.query(`INSERT INTO clay_runs (client_tag, kind, mode, status, size_requested) VALUES ($1, 'people', 'live', 'running', 10) RETURNING id`, [T]);
+  const { rows: [donePull] } = await pool.query(
+    `INSERT INTO clay_runs (client_tag, kind, mode, status, size_requested, finished_at) VALUES ($1, 'people', 'live', 'done', 10, now()) RETURNING id`, [T]);
+
+  await C(1); // a plain row: asked
+  await C(2, { passes: false });
+  await C(3, { never_contact: true });
+  await C(4, { status: "error", outcome: "Error" });
+  await C(5, { status: "waiting", outcome: "Waiting for a key" });
+  await C(6, { in_area: false }); // the office outside the area
+  await C(7, { status: "queued" });
+  await C(8, { status: "running" });
+  await C(9, { status: "held" });
+  await C(10, { held: null }); // the database check has not answered
+  await C(11, { domain: null, domainInput: "" });
+  await C(12, { held: 2 }); // held_people counted two leads there
+  for (const n of [13, 14, 15, 16, 17, 18, 19, 20, 21]) await C(n);
+  await C(22, { clientRun: openRun.id }); // stamped by another open client run
+  await C(23); // in an open AI Ark people run
+  await C(24); // asking, its Clay pull still open
+  await C(25); // settled 30 days ago
+  await C(26); // settled 100 days ago: back
+  await C(27); // asking, role 2 next
+  await C(28); // asking, every role of its round asked
+  await C(29); // a demo ask settled 10 days ago
+  await C(30, { domain: "cltest-at30.wixsite.com" });
+  await C(31, { domain: "agents.cltest-brand31.example" });
+  await C(32, { domain: "yelp.com" });
+  await C(33, { company: "Quuxatword Firm 33" }); // the client's keyword in the name
+  await C(34, { description: "A made-up firm, quuxatword and more." }); // ... in the description
+  await C(35, { domain: "cltest-shared35.example" });
+  await C(36, { domain: "cltest-shared35.example", passes: false }); // the same domain on a row that doesn't qualify
+  await C(37, { domain: "cltest-par37.example" });
+  await C(38, { summary: false, status: "queued", domainInput: "https://www.branch.cltest-par37.example/" }); // a subdomain, still in its first pass
+  await C(39); // asking, its written person worked with no usable email
+  await C(40); // asking, the 3 roles the client has now asked of a round of 4
+  await C(41, { clientRun: closedRun.id }); // stamped by a client run that has closed: no overlap
+  await pool.query(`UPDATE enrich_cells SET status = 'empty', value = NULL WHERE row_id = $1 AND column_key = 'held_people'`, [ids[26]]); // empty reads as 0
+
+  const p13 = await atPerson(t, 13, { companyRow: ids[13] });
+  await atContact(t, p13, ids[13], { usable: true, verdict: "approved", outcome: "Approved email" });
+  const p14 = await atPerson(t, 14, { companyRow: ids[14] });
+  await atContact(t, p14, ids[14], { usable: false, verdict: "enrichley", outcome: "Waiting for Enrichley" });
+  await atPerson(t, 15, { outcome: "Approved email", useDomain: `https://www.${atDomain(15)}/team` }); // no company_row: an AI Ark tab copy
+  await atRow(t.ak, "cltest-atak:16", { domain: `http://${atDomain(16)}`, outcome: "Ready to add" });
+  await atRow(t.ak, "cltest-atak:17", { domain: `shop.${atDomain(17)}`, outcome: "Already in the database" }); // by registrable domain
+  for (const [n, status] of [[18, "held"], [19, "queued"], [20, "running"], [21, "waiting"]]) await atPerson(t, n, { status, companyRow: ids[n] });
+  // What doesn't count: a People row in error and one rejected at row 1's domain, an AI Ark tab person with no email there.
+  await atPerson(t, "1a", { status: "error", companyRow: ids[1] });
+  await atPerson(t, "1b", { outcome: "Rejected by Reoon", useDomain: atDomain(1) });
+  await atRow(t.ak, "cltest-atak:1", { domain: atDomain(1), outcome: "No email" });
+  await pool.query(`INSERT INTO aiark_people_run_companies (run_id, company_row_id, company_id, batch) VALUES ($1, $2, 'cltest-aiark-23', 0), ($3, $4, 'cltest-aiark-1', 0)`,
+    [openPeopleRun.id, ids[23], donePeopleRun.id, ids[1]]);
+  await atAsk(ids[24], atDomain(24), { state: "asking", rolesDone: ["facility_office"], lastRun: openPull.id });
+  await atAsk(ids[25], atDomain(25), { daysAgo: 30 });
+  await atAsk(ids[26], atDomain(26), { daysAgo: 100, why: "found" });
+  await atAsk(ids[27], atDomain(27), { state: "asking", rolesDone: ["facility_office"], lastRun: donePull.id });
+  await atAsk(ids[28], atDomain(28), { state: "asking", rolesDone: AT_ROLES, rolesTotal: 3 });
+  await atAsk(ids[29], atDomain(29), { demo: true, daysAgo: 10 });
+  await atAsk(ids[39], atDomain(39), { state: "asking", rolesDone: ["facility_office"] });
+  await atPerson(t, 39, { companyRow: ids[39], outcome: "No email yet", useDomain: atDomain(39) });
+  await atAsk(ids[40], atDomain(40), { state: "asking", rolesDone: AT_ROLES, rolesTotal: 4 });
+
+  /** Each case's reason (null: not passing, never counted), with the client's three roles given. */
+  const want = {
+    1: "ready", 2: null, 3: null, 4: null, 5: null, 6: null, 7: "firstPass", 8: "firstPass", 9: "firstPass", 10: "firstPass", 11: "noDomain",
+    12: "goodLead", 13: "goodLead", 14: "goodLead", 15: "goodLead", 16: "goodLead", 17: "goodLead", 18: "inWork", 19: "inWork", 20: "inWork", 21: "inWork",
+    22: "overlap", 23: "overlap", 24: "overlap", 25: "recent", 26: "ready", 27: "ready", 28: "recent", 29: "ready", 30: "blocked", 31: "blocked",
+    32: "blocked", 33: "blocked", 34: "blocked", 35: "shared", 36: null, 37: "shared", 38: null, 39: "ready", 40: "recent", 41: "ready",
+  };
+  const reasonsOf = (read) => {
+    const by = new Map([...read.left.map((x) => [x.row_id, x.reason]), ...read.companies.map((c) => [c.row_id, "ready"])]);
+    return Object.fromEntries(Object.keys(want).map((n) => [n, by.get(ids[Number(n)]) ?? null]));
+  };
+  const tally = (w) => {
+    const c = { passing: 0, firstPass: 0, noDomain: 0, goodLead: 0, inWork: 0, overlap: 0, recent: 0, blocked: 0, shared: 0, ready: 0 };
+    for (const r of Object.values(w)) if (r) { c.passing++; c[r]++; }
+    return c;
+  };
+  const asksBefore = (await one(`SELECT count(*)::int AS n, coalesce(max(updated_at), 'epoch') AS at FROM clay_company_asks WHERE client_tag = $1`, [T]));
+  const read = await atCompaniesRead(pool, { tag: T, roles: AT_ROLES });
+  const reasons = read ? reasonsOf(read) : null;
+  check("every case under its own reason: not passing (rules, never-contact, Error, Waiting for a key, office outside); first pass not done (queued, running, held, " +
+    "the database check unanswered); no domain; a good lead (held_people, a usable or Enrichley person, an approved person by domain only, the AI Ark tab at the " +
+    "domain or under it); a person in work (held, queued, running, waiting); another open run (client run, AI Ark people run, Clay pull); settled 30 days ago; " +
+    "every role asked; a website builder, a subdomain, a directory, a keyword in the name or the description; a domain shared by registrable domain",
+    reasons !== null && same(reasons, want), JSON.stringify(Object.fromEntries(Object.entries(reasons ?? {}).filter(([n, r]) => r !== want[Number(n)]))));
+  const { resuming, ...counted } = read?.counts ?? {};
+  check("the counts are the cases' (each passing row once, under its first reason), resuming among the ready",
+    read !== null && same(counted, tally(want)) && resuming === 2 && read.counts.passing === Object.values(read.counts).reduce((a, b) => a + b, 0) - read.counts.passing - resuming,
+    JSON.stringify(read?.counts));
+  check("the order: resuming first (role 2 next), then never asked or back after 90 days, lowest row id first; each with its domain, name and next role",
+    same(read?.companies, [
+      { row_id: ids[27], domain: atDomain(27), company: "Madeup Firm 27", resuming: true, roles_done: ["facility_office"], role: "operations" },
+      { row_id: ids[39], domain: atDomain(39), company: "Madeup Firm 39", resuming: true, roles_done: ["facility_office"], role: "operations" },
+      { row_id: ids[1], domain: atDomain(1), company: "Madeup Firm 1", resuming: false, roles_done: [], role: "facility_office" },
+      { row_id: ids[26], domain: atDomain(26), company: "Madeup Firm 26", resuming: false, roles_done: [], role: "facility_office" },
+      { row_id: ids[29], domain: atDomain(29), company: "Madeup Firm 29", resuming: false, roles_done: [], role: "facility_office" },
+      { row_id: ids[41], domain: atDomain(41), company: "Madeup Firm 41", resuming: false, roles_done: [], role: "facility_office" },
+    ]), JSON.stringify(read?.companies));
+  const forList = await atCompaniesFor(pool, { tag: T, roles: AT_ROLES });
+  const forCounts = await atCompaniesCounts(pool, { tag: T, roles: AT_ROLES });
+  check("atCompaniesFor is the list and atCompaniesCounts the counts of the same read: the ready count is the list's length",
+    same(forList, read?.companies) && same(forCounts, read?.counts) && forList?.length === forCounts?.ready, JSON.stringify({ forCounts }));
+  check("a limit takes the first of the list; the counts stay those of all",
+    same((await atCompaniesFor(pool, { tag: T, roles: AT_ROLES, limit: 2 }))?.map((c) => c.row_id), [ids[27], ids[39]]) &&
+      (await atCompaniesRead(pool, { tag: T, limit: 0 }))?.companies.length === 0);
+  const asksAfter = (await one(`SELECT count(*)::int AS n, coalesce(max(updated_at), 'epoch') AS at FROM clay_company_asks WHERE client_tag = $1`, [T]));
+  check("reading writes nothing (the asks rows as they were)", same(asksBefore, asksAfter));
+
+  section("P9c. The options: the asking run, the roles, the keywords, the days, demo or live");
+  const reasonOf = async (opts, n) => reasonsOf(/** @type {any} */ (await atCompaniesRead(pool, { tag: T, ...opts })))[n];
+  check("the client run asking: its own rows are never another run's (row 22 asked)", (await reasonOf({ runId: openRun.id, roles: AT_ROLES }, 22)) === "ready");
+  const noRoles = await atCompaniesRead(pool, { tag: T });
+  const r40 = noRoles?.companies.find((c) => c.row_id === ids[40]);
+  check("no roles given: no role named, and a company is held back only by its round (3 of 4 asked: asked again, resuming)",
+    noRoles !== null && noRoles.companies.every((c) => c.role === null) && r40?.resuming === true && same(r40.roles_done, AT_ROLES) && noRoles.counts.resuming === 3,
+    JSON.stringify(noRoles?.counts));
+  check("no keywords given: the client's people keywords (what a people pull keeps) are read; keywords given are used instead (none: both asked)",
+    (await reasonOf({ roles: AT_ROLES }, 33)) === "blocked" && (await reasonOf({ roles: AT_ROLES, keywords: [] }, 33)) === "ready" &&
+      (await reasonOf({ roles: AT_ROLES, keywords: [] }, 34)) === "ready" && (await reasonOf({ roles: AT_ROLES, keywords: [" QUUXATWORD "] }, 34)) === "blocked");
+  check("recheck days 0: a company settled 30 days ago is asked again (one still asking every role stays out)",
+    (await reasonOf({ roles: AT_ROLES, recheckDays: 0 }, 25)) === "ready" && (await reasonOf({ roles: AT_ROLES, recheckDays: 0 }, 28)) === "recent" &&
+      (await reasonOf({ roles: AT_ROLES, recheckDays: 31 }, 25)) === "recent");
+  const demo = await atCompaniesRead(pool, { tag: T, demo: true, roles: AT_ROLES });
+  const demoReasons = demo ? reasonsOf(demo) : {};
+  check("a demo ask doesn't block a live one, and a live one doesn't block a demo pull: each reads its own mode's asks",
+    want[29] === "ready" && demoReasons[29] === "recent" && demoReasons[25] === "ready" && demoReasons[24] === "ready" && demoReasons[27] === "ready" &&
+      demo?.companies.find((c) => c.row_id === ids[27])?.resuming === false, JSON.stringify(demoReasons));
+  check("a bad client run id or no tag: refused before anything is read",
+    (await failure(atCompaniesFor(pool, { tag: T, runId: "not-a-run" })))?.message?.includes("runId") === true &&
+      (await failure(atCompaniesFor(pool, { tag: " " })))?.message?.includes("tag") === true);
+
+  section("P9d. A pool, the caller's transaction, or a client outside one");
+  const c1 = await pool.connect();
+  try {
+    await c1.query("BEGIN");
+    await c1.query("SET LOCAL statement_timeout = '45s'");
+    const inTxCounts = await atCompaniesCounts(c1, { tag: T, roles: AT_ROLES });
+    const after = (await c1.query("SHOW statement_timeout")).rows[0].statement_timeout;
+    const ro = (await c1.query("SHOW transaction_read_only")).rows[0].transaction_read_only;
+    check("inside the caller's transaction: the same counts, and the caller's own timeout and its writes back after it (a savepoint)",
+      same(inTxCounts, read?.counts) && after === "45s" && ro === "off", JSON.stringify({ after, ro }));
+  } finally {
+    await c1.query("ROLLBACK").catch(() => {});
+    c1.release();
+  }
+  const c2 = await pool.connect();
+  try {
+    const before = (await c2.query("SHOW statement_timeout")).rows[0].statement_timeout;
+    const outCounts = await atCompaniesCounts(c2, { tag: T, roles: AT_ROLES });
+    const after = (await c2.query("SHOW statement_timeout")).rows[0].statement_timeout;
+    const open = (await c2.query("SELECT now() = statement_timestamp() AS fresh")).rows[0].fresh;
+    check("a client outside any transaction: a read-only one of its own, closed after (the session's timeout untouched)",
+      same(outCounts, read?.counts) && before === after && open === true, JSON.stringify({ before, after, open }));
+  } finally {
+    c2.release();
+  }
+
+  section("P9e. 20,000 company rows (one transaction, rolled back): the plan, the read, and past its timeout");
+  const B = AT_TAGS.big;
+  const c = await pool.connect();
+  try {
+    await c.query("BEGIN");
+    await c.query("SET LOCAL statement_timeout = '120s'");
+    const bt = await atTables(c, B);
+    await c.query(AT_BIG_COMPANIES_SQL, [bt.co, B]);
+    await c.query(AT_BIG_NEW_SQL, [bt.co]);
+    await c.query(AT_BIG_PEOPLE_SQL, [bt.pe, bt.co, B]);
+    await c.query(AT_BIG_AIARK_SQL, [bt.ak]);
+    // The planner's statistics for the made-up rows (taken inside this transaction; ANALYZE samples its own rows).
+    await c.query("ANALYZE enrich_rows, enrich_cells, enrich_companies, enrich_contacts");
+    const { rows: [ex] } = await c.query(`EXPLAIN (FORMAT JSON) ${AT_COMPANIES_SQL}`, [B, false, 90, null]);
+    const nodes = planNodes(ex["QUERY PLAN"][0].Plan);
+    const seq = nodes.filter((x) => x["Node Type"] === "Seq Scan" && ["enrich_cells", "leads"].includes(x["Relation Name"]));
+    const cellIdx = new Set(nodes.filter((x) => /^enrich_cells_/.test(x["Index Name"] ?? "")).map((x) => x["Index Name"]));
+    check("EXPLAIN on 20,000 company rows: no Seq Scan on enrich_cells or leads", seq.length === 0,
+      JSON.stringify(seq.map((x) => ({ type: x["Node Type"], rel: x["Relation Name"], filter: x.Filter }))));
+    check("... enrich_cells is read only through its primary key and enrich_cells_filter_idx, and both are used",
+      same([...cellIdx].sort(), ["enrich_cells_filter_idx", "enrich_cells_pkey"]), JSON.stringify([...cellIdx]));
+    const t0 = Date.now();
+    const big = await atCompaniesRead(c, { tag: B, keywords: [] });
+    const ms = Date.now() - t0;
+    const bc = big?.counts;
+    check("... read at that size inside the caller's transaction, within its 5 s: 18,000 passing, 2,000 still in their first pass, each row once",
+      big !== null && bc?.passing === 18_000 && bc.firstPass === 2_000 && bc.goodLead > 0 && bc.inWork > 0 && bc.shared > 0 && bc.ready > 0 &&
+        bc.passing === bc.firstPass + bc.noDomain + bc.goodLead + bc.inWork + bc.overlap + bc.recent + bc.blocked + bc.shared + bc.ready &&
+        big.companies.length === bc.ready && big.left.length === bc.passing - bc.ready && ms < AT_COMPANIES_TIMEOUT_MS,
+      JSON.stringify({ counts: bc, ms }));
+    const late = await atCompaniesCounts(c, { tag: B, keywords: [], timeoutMs: 1 });
+    const lateList = await atCompaniesFor(c, { tag: B, keywords: [], timeoutMs: 1 });
+    const still = (await c.query("SELECT count(*)::int AS n FROM enrich_rows WHERE table_id = $1", [bt.co])).rows[0].n;
+    const tmo = (await c.query("SHOW statement_timeout")).rows[0].statement_timeout;
+    check("past its timeout: null, \"not counted\" (never \"none ready\"), and the caller's transaction goes on with its own timeout",
+      late === null && lateList === null && still === 20_500 && tmo === "2min", JSON.stringify({ late, still, tmo }));
+  } finally {
+    await c.query("ROLLBACK").catch(() => {});
+    c.release();
+  }
+  check("... and the 20,000 rows went with the rollback", (await one(`SELECT count(*)::int AS n FROM enrich_tables WHERE client_tag = $1`, [B]))?.n === 0);
+}
+
 let eSaved = null;
 /** Every row parts E and R made, removed (also before they start, after a run that failed half way). */
 async function eCleanup() {
@@ -2406,6 +2830,7 @@ try {
   await partE();
   await partR();
   await partP();
+  await partP9();
   await eRestore();
   await partS();
   await partH();
@@ -2415,6 +2840,7 @@ try {
 } finally {
   await eRestore().catch((e) => console.log(`  FAIL putting the switches back: ${e?.message ?? e}`));
   await eCleanup().catch((e) => console.log(`  FAIL removing what parts E and R made: ${e?.message ?? e}`));
+  await atCleanup().catch((e) => console.log(`  FAIL removing what part P9 made: ${e?.message ?? e}`));
   await restoreSettings().catch((e) => console.log(`  FAIL putting the settings back: ${e?.message ?? e}`));
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id LIKE 'cltest-%'`).catch(() => {});
   const left = await one(
@@ -2424,6 +2850,12 @@ try {
     ["CLTEST_"]
   ).catch(() => ({ n: -1 }));
   check("Z. no made-up client, table, Clay pull, record or variant is left", left?.n === 0, JSON.stringify(left));
+  const atLeft = await one(
+    `SELECT (SELECT count(*) FROM clay_company_asks WHERE starts_with(client_tag, $1))::int + (SELECT count(*) FROM client_runs WHERE starts_with(client_tag, $1))::int
+          + (SELECT count(*) FROM aiark_people_runs WHERE starts_with(client_tag, $1))::int AS n`,
+    ["CLTEST_"]
+  ).catch(() => ({ n: -1 }));
+  check("Z. no made-up asks row, client run or AI Ark people run (part P9's) is left", atLeft?.n === 0, JSON.stringify(atLeft));
   check("Z. the switches parts E and R changed are back as they were",
     eSaved !== null && same(await all(`SELECT key, value FROM enrich_settings WHERE key IN ('company_pipeline', 'clay_search', 'people_pipeline') ORDER BY key`), [...eSaved].sort((a, b) => a.key.localeCompare(b.key))));
   check("Z. the engine's log lines hold no key", eLogs.length > 0 && !eLogs.some((l) => l.includes(KEY)), String(eLogs.length));
