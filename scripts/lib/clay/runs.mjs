@@ -63,14 +63,54 @@
 // key on its record. progress.matched counts the tiers people were matched
 // back by and the misses (together skipped_why.other_company).
 //
+// Run 2 asks role by role (the client's order, its parts kept on the pull:
+// filters.parts), each company once a role, one person a company (limit 1 by
+// clay_company_id), and keeps each company's asks row (clay_company_asks, 161)
+// in the page's own statement, fenced as the rest is, on this pull's rows only
+// (still asking, this pull the last to ask): a company's role is marked asked
+// once its batch's search has ended with nobody more (not cut short at the
+// search's own allowance or a limit Clay stopped at), or once it returned
+// someone there (a pull that ends on its size mid-batch leaves the others to
+// carry the role on in the next pull); the person written there is its
+// found_row_id; and once
+// its last role is marked with nobody written in the round, it is settled
+// "all_roles" (the days before it is asked again count from then). When every
+// query has been read (after the last page, or before a page with nothing
+// left: check issue 1), the companies of this pass still open (their role
+// marked, still asking, nobody matched back there in this pass, and no one
+// under the row now with a usable email or still being worked) are asked
+// their next role: new queries appended as a new pass, within the 100 a pull
+// holds (room kept for the roles after) and the results it has left; the
+// rest wait for the next pull, which carries each on where this one left
+// off. The pull finishes only when nothing is appended, its words naming the
+// role reached (progress.at: the roles, companies asked, found, settled and
+// refused, splits, the companies left waiting). The AI Ark company rows'
+// re-queue when a company settles, and the sweep that settles "found", are a
+// later step's.
+//
 // What Clay answers (client.mjs) and what the pull does:
 //   429 (still limited after the waits) or no answer / 5xx: the pull backs
 //     off; a page asked again only because no data came back, and every
 //     failed call counted as possibly used; 3 such pages in a row stop it;
 //   402: the workspace is paused (quota.mjs pauseAfter402) and the pull waits;
 //   404 (the search expired): made again, with this pull's own domains left
-//     out first, at most twice a query; then the pull stops;
-//   400: the pull ends in error with Clay's words; 401/403: the key.
+//     out first, at most twice a query; then the pull stops. Run 2's is made
+//     again from its own base, its companies kept (T3) and the people at them
+//     left out first (start.mjs heldPeopleAt), within run 2's own longest
+//     query and 1,000 inline identifiers;
+//   400: the pull ends in error with Clay's words; 401/403: the key. Run 2
+//     (fix 2, check issue 1): a 400, 409 or 422 when an entry's search is
+//     made, or on its search's first page (nothing came back, nothing was
+//     charged), splits the companies asked in two inside the entry (a queue
+//     of pieces, so the 100 queries are never outgrown; making a search is
+//     free), down to one company; one refused alone, once Clay has taken a
+//     query of the same role, is its web address: settled "refused" with
+//     Clay's words, and the entry moves on (past 10 in one pull, the pull
+//     ends in error instead). Before Clay has taken any query
+//     of the role, the first such company is only held as suspect and the
+//     next one is tried; a second refusal means the query itself is what
+//     Clay refuses (another reason), and the pull ends in error with Clay's
+//     words. A 400 on a later page ends the pull in error, as run 1's does.
 //
 // A cancel is seen before each page is asked for; a page Clay already
 // answered is still written. A stopping worker asks nothing new: every wait
@@ -86,17 +126,19 @@ import { randomUUID } from "node:crypto";
 import { clientRunIdOf } from "../client-runs/link.mjs";
 import { settingsFrom } from "../enrich/settings.mjs";
 import { trackOf } from "../aiark/people-requests.mjs";
-import { ClayError, clayFor } from "./client.mjs";
+import { ClayError, clayFor, clip } from "./client.mjs";
 import { DEMO_WORKSPACE } from "./demo.mjs";
 import {
   asksCurrentJob, clayCompanyInputs, clayIdOf, clayPersonInputs, companyKey, companySearchText, currentJob, linkedinKey, matchedJobAt, nameKey, officePlaceOf,
   personCompanyInputs, personCompanyRowKey, personSearchText, sane,
 } from "./map.mjs";
 import { CLAY_LABELS } from "./labels.mjs";
-import { PEOPLE_EXCLUDE_FN, PEOPLE_PER_COMPANY, withHeld } from "./query.mjs";
+import {
+  AT_COMPANIES_QUERY_CHARS, AT_INLINE_IDS_MAX, AT_QUERY_CHARS_MAX, atCompaniesPiece, atCompaniesQueries, PEOPLE_EXCLUDE_FN, PEOPLE_PER_COMPANY, QUERIES_MAX, withHeld,
+} from "./query.mjs";
 import { lostPageStreak, pageAsk, pauseAfter402, pauseText, readClayQuota, recordPeriodQuota } from "./quota.mjs";
 import { claySwitchRefusal } from "./refusals.mjs";
-import { heldDomains, heldPeople } from "./start.mjs";
+import { atCompaniesHeld, heldDomains, heldPeople, heldPeopleAt } from "./start.mjs";
 import { bareDomain } from "../enrich/domain.mjs";
 
 /** A slice holds its pull this long; a pull claimed longer ago is taken again. */
@@ -128,6 +170,118 @@ const HAS_WORK = `q.status IN ('queued', 'running')`;
 
 /** Is the pull run 2, "Find People from LinkedIn (Clay): at its companies" (a people pull whose filters say phase at_companies)? */
 const atCompaniesPull = (run) => run?.kind === "people" && run?.filters?.phase === "at_companies";
+
+// ── Run 2's own parts: an entry's pieces and the pull's progress.at ─────────
+
+/** The refused web addresses run 2's progress lists by name (each with Clay's words); the count goes on past them. */
+const REFUSED_LISTED = 20;
+/**
+ * The most companies one run-2 pull settles "refused", one by one. Clay is sent only registrable domains a batch can
+ * hold, so more than this many means something other than the companies is wrong: the pull ends in error rather than
+ * lock more of them out for recheck_days.
+ */
+export const REFUSED_MAX = 10;
+/** A role as clay_company_asks.roles_done holds it (161's check): never marked otherwise. */
+const ROLE_KEY = /^[a-z][a-z_]{0,31}$/;
+
+/**
+ * Is this entry of a run-2 pull's queries one that asks about a batch of the client's companies (its role, its rows
+ * and their domains, query.mjs atCompaniesQueries)?
+ */
+const atEntry = (run, query) =>
+  atCompaniesPull(run) && typeof query?.role === "string" && Array.isArray(query?.rows) && Array.isArray(query?.domains);
+
+/**
+ * @typedef {{ rows: number[], domains: string[] }} AtPiece  companies one search asks about: rows and the domains sent, in order
+ */
+
+/** A piece as stored, each company kept only with its row and its domain. @returns {AtPiece} */
+function cleanPiece(p) {
+  /** @type {AtPiece} */
+  const out = { rows: [], domains: [] };
+  const rows = Array.isArray(p?.rows) ? p.rows : [];
+  rows.forEach((v, i) => {
+    const id = Number(v);
+    const d = p?.domains?.[i];
+    if (Number.isSafeInteger(id) && id > 0 && typeof d === "string" && d && !out.rows.includes(id)) {
+      out.rows.push(id);
+      out.domains.push(d);
+    }
+  });
+  return out;
+}
+
+/** The companies a run-2 entry's search asks about now: its piece (what a refusal left it on), else its whole batch. */
+const pieceOf = (query) => cleanPiece(query?.piece ?? query);
+/** The pieces a run-2 entry still has to ask after this one, in order. @returns {AtPiece[]} */
+const queueOf = (query) => (Array.isArray(query?.queue) ? query.queue.map(cleanPiece).filter((p) => p.rows.length) : []);
+/** A piece less the companies already matched back in this pass (their role is marked: never asked again by a split). */
+function unanswered(piece, mapped) {
+  /** @type {AtPiece} */
+  const out = { rows: [], domains: [] };
+  piece.rows.forEach((id, i) => {
+    if (!mapped.has(id)) {
+      out.rows.push(id);
+      out.domains.push(piece.domains[i]);
+    }
+  });
+  return out;
+}
+
+/**
+ * Run 2's own progress (progress.at), read with its defaults:
+ *   role, roles    the role read last, and every role read, in order (the role reached)
+ *   asked          companies a role was marked asked for (counted in the page's own statement)
+ *   found          companies a person was written under, the round's first (the same)
+ *   settled        companies settled "all_roles": every role asked, nobody written (the same)
+ *   refused        web addresses Clay refused (settled "refused"); refused_list the first REFUSED_LISTED, with its words
+ *   splits         queries split in two after Clay refused them
+ *   accepted       the roles Clay has taken a query of (a page came back)
+ *   suspect        a company refused alone before Clay took any query of its role: not settled until it does
+ *   mapped         the companies matched back in this pass (their role marked; never asked the next role in this pull)
+ *   pass_from      where this pass's entries begin; passes: passes made (each later role's batches are one)
+ *   waiting        companies left for the next pull with their next role (the size, or the queries a pull holds)
+ *   paged          the search a page was last read from (a 400 on another one's first page splits its companies)
+ *   next_piece     the entry whose piece's search ended, its next piece not yet made
+ */
+function atProgress(p) {
+  const a = p?.at && typeof p.at === "object" && !Array.isArray(p.at) ? p.at : {};
+  const n = (v) => Math.max(0, Math.floor(Number(v) || 0));
+  const list = (v) => (Array.isArray(v) ? v : []);
+  return {
+    role: typeof a.role === "string" ? a.role : null,
+    roles: list(a.roles).filter((r) => typeof r === "string"),
+    asked: n(a.asked),
+    found: n(a.found),
+    settled: n(a.settled),
+    refused: n(a.refused),
+    refused_list: list(a.refused_list).slice(0, REFUSED_LISTED),
+    splits: n(a.splits),
+    accepted: list(a.accepted).filter((r) => typeof r === "string"),
+    suspect: a.suspect && typeof a.suspect === "object" && Number.isSafeInteger(Number(a.suspect.row_id)) ? a.suspect : null,
+    mapped: [...new Set(list(a.mapped).map(Number).filter((x) => Number.isSafeInteger(x) && x > 0))],
+    pass_from: n(a.pass_from),
+    passes: Math.max(1, n(a.passes)),
+    waiting: n(a.waiting),
+    paged: typeof a.paged === "string" ? a.paged : null,
+    next_piece: Number.isInteger(a.next_piece) ? a.next_piece : null,
+  };
+}
+
+/** A role's words on a run-2 pull (its parts' label), else its key. */
+const roleLabel = (run, role) => {
+  const r = (Array.isArray(run?.filters?.parts?.roles) ? run.filters.parts.roles : []).find((x) => x?.role === role);
+  return text(r?.label) || text(role) || "?";
+};
+
+/** Run 2's longest query, as its parts keep it (12,000 unless set). */
+const atLimitOf = (parts) => {
+  const n = Number(parts?.queryChars);
+  return Number.isInteger(n) && n >= 1000 && n <= AT_QUERY_CHARS_MAX ? n : AT_COMPANIES_QUERY_CHARS;
+};
+
+/** A refused company as run 2's progress lists it, Clay's words cut. */
+const refusedEntry = (one) => ({ row_id: Number(one.row_id), domain: text(one.domain).slice(0, 253), role: text(one.role).slice(0, 32), words: clip(text(one.words), 300) });
 
 class LostClaim extends Error {}
 class Cancelled extends Error {}
@@ -225,6 +379,33 @@ function endReason(p, count, kind = "companies") {
   return count > 1 ? `All matches pulled: Clay had no more ${what} for these searches.` : `All matches pulled: Clay had no more ${what} for this search.`;
 }
 
+/**
+ * How a run-2 pull ended, in plain words: every role it could ask asked ("all": "Every role asked", or "Done for now"
+ * when companies wait for the next pull), or its size used ("size"); the companies asked about, the role reached, how
+ * many had someone new written, and the web addresses Clay refused and the companies left for the next pull, when
+ * there are any.
+ *
+ * @param {{ run: any, queries: any[], progress: any }} ctx
+ * @param {"all" | "size"} why
+ */
+function atEndReason(ctx, why) {
+  const at = atProgress(ctx.progress);
+  const companies = new Set();
+  for (const q of ctx.queries) if (Array.isArray(q?.rows)) for (const r of q.rows) companies.add(Number(r));
+  const n = companies.size;
+  const of = `${fmt(n)} of the client's companies`;
+  const reached = at.roles.length ? `"${roleLabel(ctx.run, at.roles[at.roles.length - 1])}"` : null;
+  const found = at.found ? `someone new was found at ${fmt(at.found)} of them` : "nobody new was found";
+  const head = why === "size"
+    ? `The pull has the results it asked for (${fmt(ctx.run.size_requested)}): Clay was asked about ${of}${reached ? `, role by role up to ${reached}` : ""}, and ${found}. The companies not yet asked every role carry on in the next pull.`
+    : `${at.waiting ? "Done for now" : "Every role asked"}: Clay was asked about ${of}${reached ? `, role by role up to ${reached}` : ""}, and ${found}.`;
+  const refused = at.refused ? ` Clay refused ${fmt(at.refused)} web ${at.refused === 1 ? "address" : "addresses"}, each settled with Clay's words.` : "";
+  const waiting = at.waiting
+    ? ` ${fmt(at.waiting)} ${at.waiting === 1 ? "company waits" : "companies wait"} for the next pull, which carries ${at.waiting === 1 ? "it" : "each"} on where this one left off (the pull's size, the ${fmt(QUERIES_MAX)} queries a pull holds, or a search Clay cut short).`
+    : "";
+  return `${head}${refused}${waiting}`;
+}
+
 // ── The page write ──────────────────────────────────────────────────────────
 
 // One statement: rows and input cells (new records), the registry, which
@@ -300,10 +481,63 @@ const WRITE_SQL_STAMPED = writeSql(true);
 // row it inserts carries the run's id. A record kept as not written (fix 6:
 // REWEIGHED_OUTCOMES) takes what this pull did with it, and, written now, the
 // keys of the row it was written as (run 2: the company asked about).
-const writePeopleSql = (stamp) => {
+//
+// Run 2's page (`at`) also keeps its companies' asks rows, in the same
+// statement: the marks ($20, stamped $21: [{ row_id, role }], the companies of
+// the piece asked when its search ended, else those that returned someone)
+// add the role to each row's roles_done, its person written on this page
+// becomes its found_row_id (the round's first), and a row whose roles are all
+// asked with nobody written in the round is settled "all_roles". Only this
+// pull's rows still asking are touched (a later pull's or a settled one never
+// is), and nothing on a page written before (repeat). How many were marked,
+// found and settled is added to progress.at; a page written before keeps the
+// progress it wrote then.
+const writePeopleSql = (stamp, at = false) => {
   const rekeyed = (col) =>
     `CASE WHEN clay_client_records.outcome IN (${REWEIGHED_SQL}) AND EXCLUDED.outcome = 'written'
                THEN coalesce(EXCLUDED.${col}, clay_client_records.${col}) ELSE coalesce(clay_client_records.${col}, EXCLUDED.${col}) END`;
+  const marks = `$${stamp ? 21 : 20}`;
+  // Settled "all_roles": every role of the round asked once the marks are in, and nobody written in the round.
+  const allAsked = `cardinality(an.after) >= an.roles_total AND an.found_after IS NULL`;
+  // The asks rows are locked in row order, as a Start locks them (start.mjs atCompaniesMoved), so a page written late
+  // by a cancelled pull and the next pull's Start never wait on each other in a circle.
+  const asks = `
+  ), am AS (
+    SELECT m.row_id, m.role, a.roles_done AS before, a.roles_total, a.found_row_id AS found_before
+      FROM jsonb_to_recordset(${marks}::jsonb) AS m(row_id bigint, role text)
+      JOIN clay_company_asks a ON a.company_row_id = m.row_id AND a.demo = $6::boolean AND a.last_run_id = $1::uuid AND a.state = 'asking'
+     WHERE NOT (SELECT repeat FROM st)
+     ORDER BY a.company_row_id
+       FOR UPDATE OF a
+  ), an AS (
+    SELECT am.*, CASE WHEN am.role = ANY (am.before) THEN am.before ELSE am.before || am.role END AS after,
+           coalesce(am.found_before, (SELECT min(r.id) FROM r JOIN x ON x.row_key = r.row_key WHERE x.co_id = am.row_id)) AS found_after
+      FROM am
+  ), ak AS (
+    UPDATE clay_company_asks a
+       SET roles_done = an.after,
+           last_asked_at = CASE WHEN cardinality(an.after) > cardinality(an.before) THEN now() ELSE a.last_asked_at END,
+           found_row_id = an.found_after,
+           state = CASE WHEN ${allAsked} THEN 'settled' ELSE a.state END,
+           settled_why = CASE WHEN ${allAsked} THEN 'all_roles' ELSE a.settled_why END,
+           settled_at = CASE WHEN ${allAsked} THEN now() ELSE a.settled_at END
+      FROM an
+     WHERE a.company_row_id = an.row_id AND a.demo = $6::boolean AND a.last_run_id = $1::uuid AND a.state = 'asking'
+       AND (cardinality(an.after) > cardinality(an.before) OR an.found_after IS DISTINCT FROM an.found_before)
+    RETURNING cardinality(an.after) > cardinality(an.before) AS marked, an.found_before IS NULL AND an.found_after IS NOT NULL AS found,
+              a.state = 'settled' AS settled`;
+  const counted = (key, sum) => `'{at,${key}}', to_jsonb(coalesce(($15::jsonb #>> '{at,${key}}')::int, 0) + (${sum})::int)`;
+  const progress = at
+    ? `CASE WHEN NOT (SELECT held FROM st) OR (SELECT repeat FROM st) THEN q.progress
+                           ELSE jsonb_set(jsonb_set(jsonb_set(jsonb_set($15::jsonb, '{companies_made}',
+                                          to_jsonb(coalesce(($15::jsonb ->> 'companies_made')::int, 0) + (SELECT count(*) FROM rc)::int)),
+                                          ${counted("asked", "SELECT count(*) FROM ak WHERE ak.marked")}),
+                                          ${counted("found", "SELECT count(*) FROM ak WHERE ak.found")}),
+                                          ${counted("settled", "SELECT count(*) FROM ak WHERE ak.settled")}) END`
+    : `CASE WHEN (SELECT held FROM st)
+                           THEN jsonb_set($15::jsonb, '{companies_made}',
+                                          to_jsonb(coalesce(($15::jsonb ->> 'companies_made')::int, 0) + (SELECT count(*) FROM rc)::int))
+                           ELSE q.progress END`;
   return `
   WITH st AS (
     SELECT status, claim_token = $2 AS held, (progress->>'last_page') IS NOT DISTINCT FROM $7::text AS repeat
@@ -366,7 +600,7 @@ const writePeopleSql = (stamp) => {
           linkedin_key = coalesce(clay_client_records.linkedin_key, EXCLUDED.linkedin_key),
           company_key = ${rekeyed("company_key")},
           name_key = ${rekeyed("name_key")}
-    RETURNING 1
+    RETURNING 1${at ? asks : ""}
   ), u AS (
     UPDATE clay_runs q
        SET fetched = q.fetched + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $8::int END,
@@ -377,10 +611,7 @@ const writePeopleSql = (stamp) => {
            over_room = q.over_room + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $19::int END,
            skipped = q.skipped + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $11::int END,
            lost_results = q.lost_results + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $12::int END,
-           progress = CASE WHEN (SELECT held FROM st)
-                           THEN jsonb_set($15::jsonb, '{companies_made}',
-                                          to_jsonb(coalesce(($15::jsonb ->> 'companies_made')::int, 0) + (SELECT count(*) FROM rc)::int))
-                           ELSE q.progress END,
+           progress = ${progress},
            claimed_at = CASE WHEN q.claim_token = $2 THEN now() ELSE q.claimed_at END
      WHERE q.id = $1
     RETURNING q.fetched, q.written, q.lost_results, q.progress
@@ -392,6 +623,21 @@ const writePeopleSql = (stamp) => {
 };
 const WRITE_PEOPLE_SQL = writePeopleSql(false);
 const WRITE_PEOPLE_SQL_STAMPED = writePeopleSql(true);
+const WRITE_PEOPLE_AT_SQL = writePeopleSql(false, true);
+const WRITE_PEOPLE_AT_SQL_STAMPED = writePeopleSql(true, true);
+
+/**
+ * Run 2: a company Clay refused alone, settled "refused" with Clay's words (the days before it is asked again count
+ * from now). Only this pull's row still asking. $1 the row, $2 demo, $3 the pull, $4 Clay's words.
+ */
+const ASKS_REFUSED_SQL = `
+  UPDATE clay_company_asks SET state = 'settled', settled_why = 'refused', settled_at = now(), refused = $4
+   WHERE company_row_id = $1 AND demo = $2 AND last_run_id = $3 AND state = 'asking'`;
+
+/** Run 2: settles a company Clay refused alone (ASKS_REFUSED_SQL). */
+async function settleRefused(ctx, one) {
+  await ctx.pool.query(ASKS_REFUSED_SQL, [Number(one.row_id), ctx.run.mode === "demo", ctx.run.id, clip(text(one.words) || "Clay refused it.", 500)]);
+}
 
 // A LinkedIn address as linkedinKey (map.mjs) keys it, in SQL: lower case, no scheme, no query or fragment, no
 // trailing slash, no "www." or country subdomain.
@@ -453,20 +699,19 @@ const AT_TARGETS_SQL = `
  */
 
 /**
- * The companies a run-2 query asked about (its batch: the entry's rows and the domains sent, in the same order), each
- * with its name and its office as read now (AT_TARGETS_SQL). None for an entry with no rows.
+ * The companies a run-2 query asked about (its piece: the part of its batch a refusal left it on, else its batch: the
+ * rows and the domains sent, in the same order), each with its name and its office as read now (AT_TARGETS_SQL). None
+ * for an entry with no rows.
  *
  * @returns {Promise<AtTargetRow[]>}
  */
 async function atTargetsOf(ctx, query) {
-  const rowIds = Array.isArray(query?.rows) ? query.rows : [];
-  const domains = Array.isArray(query?.domains) ? query.domains : [];
+  const piece = pieceOf(query);
   /** @type {Array<{ row_id: number, domain: string }>} */
   const asked = [];
-  rowIds.forEach((v, i) => {
-    const id = Number(v);
-    const domain = bareDomain(domains[i]);
-    if (Number.isSafeInteger(id) && id > 0 && domain && !asked.some((a) => a.row_id === id)) asked.push({ row_id: id, domain });
+  piece.rows.forEach((id, i) => {
+    const domain = bareDomain(piece.domains[i]);
+    if (domain && !asked.some((a) => a.row_id === id)) asked.push({ row_id: id, domain });
   });
   if (!asked.length || !ctx.run.companies_table_id) return [];
   const { rows } = await ctx.pool.query(AT_TARGETS_SQL, [ctx.run.companies_table_id, asked.map((a) => a.row_id)]);
@@ -506,7 +751,9 @@ const words = (v) => (text(v).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join
  *                 website, and no company row built.
  * A run-2 person's record keeps the asked company's domain and company key
  * (the person's own job's when other_company). `query` is the page's query
- * entry (run 2: its batch).
+ * entry (run 2: its batch). Run 2 also answers `mapped`: the companies asked
+ * about that a person was matched back to, whatever was done with them (the
+ * role counts as asked there).
  */
 async function sortPeople(ctx, data, query = null) {
   const { run, pool } = ctx;
@@ -517,6 +764,8 @@ async function sortPeople(ctx, data, query = null) {
   const why = { no_id: 0, twice: 0, no_company: 0, ...(at ? { other_company: 0 } : {}) };
   /** Run 2: by which tier each person was matched back, and why the rest were not (other_company). */
   const matched = { domain: 0, registrable: 0, name: 0, past_job: 0, tie: 0, none: 0 };
+  /** Run 2: the companies asked about a person was matched back to. @type {Set<number>} */
+  const mapped = new Set();
   const targets = at ? await atTargetsOf(ctx, query) : [];
   // Run 2's queries ask for the current job in the job's own block (T3), so a job Clay sends with no is_current (as
   // the probe saw on every person) is the current one; a query that didn't ask leaves such a job uncounted.
@@ -547,6 +796,7 @@ async function sortPeople(ctx, data, query = null) {
         ckey = companyKey(target.domain, target.name);
         domain = target.domain;
         matched[m.tier]++;
+        mapped.add(target.row_id);
       } else matched[m.why]++;
     }
     const name = text(rec.name) || [text(rec.first_name), text(rec.last_name)].filter(Boolean).join(" ");
@@ -669,7 +919,7 @@ async function sortPeople(ctx, data, query = null) {
   }
   return {
     rows, companies: [...built.values()], counts, skipped: why.no_id + why.twice + why.no_company + (why.other_company ?? 0), why,
-    matched: at ? matched : null,
+    matched: at ? matched : null, mapped: at ? [...mapped] : null,
   };
 }
 
@@ -741,18 +991,26 @@ async function sortCompanies(ctx, data) {
   return { rows, counts, skipped: why.no_id + why.twice, why };
 }
 
-/** Writes a page (retried; a page id makes a retry of a write that committed count once). */
+/**
+ * Writes a page (retried; a page id makes a retry of a write that committed count once). Run 2's page also marks its
+ * companies' asks rows (`marks`: [{ row_id, role }], writePeopleSql).
+ */
 async function writePage(ctx, args) {
   const people = ctx.run.kind === "people";
+  const at = people && atCompaniesPull(ctx.run);
   const params = [
     ctx.run.id, ctx.run.claim_token, ctx.run.table_id, ctx.run.source_id, JSON.stringify(args.rows), ctx.run.mode === "demo", args.pageId,
     args.fetched, args.held, args.seenBefore, args.skipped, args.lost, ctx.run.kind, ctx.run.client_tag, JSON.stringify(args.progress),
     ...(people ? [JSON.stringify(args.companies ?? []), ctx.run.companies_table_id, ctx.run.company_source_id, args.overRoom ?? 0] : []),
+    ...(ctx.clientRunId ? [ctx.clientRunId] : []),
+    ...(at ? [JSON.stringify(args.marks ?? [])] : []),
   ];
-  const sql = people ? (ctx.clientRunId ? WRITE_PEOPLE_SQL_STAMPED : WRITE_PEOPLE_SQL) : ctx.clientRunId ? WRITE_SQL_STAMPED : WRITE_SQL;
+  const sql = people
+    ? at ? (ctx.clientRunId ? WRITE_PEOPLE_AT_SQL_STAMPED : WRITE_PEOPLE_AT_SQL) : ctx.clientRunId ? WRITE_PEOPLE_SQL_STAMPED : WRITE_PEOPLE_SQL
+    : ctx.clientRunId ? WRITE_SQL_STAMPED : WRITE_SQL;
   for (let tries = 0; ; tries++) {
     try {
-      const { rows: [r] } = await ctx.pool.query(sql, ctx.clientRunId ? [...params, ctx.clientRunId] : params);
+      const { rows: [r] } = await ctx.pool.query(sql, params);
       ctx.fetched = Number(r.fetched);
       ctx.lost = Number(r.lost);
       if (r.held) ctx.progress = people && r.progress ? r.progress : args.progress;
@@ -874,14 +1132,27 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
       return run.id;
     }
 
+    const at2 = atCompaniesPull(run);
     const want = run.size_requested - ctx.fetched - ctx.lost;
     if (want <= 0) {
-      await finish(ctx, { status: "done" });
+      await finish(ctx, { status: "done", ...(at2 ? { stopReason: atEndReason(ctx, "size") } : {}) });
       return run.id;
     }
-    const qi = Math.max(0, Math.floor(Number(ctx.progress.query) || 0));
+    let qi = Math.max(0, Math.floor(Number(ctx.progress.query) || 0));
+    // Run 2: an entry whose piece's search ended moves on to its next piece first (the page was written, the piece not
+    // yet made when the last slice ended).
+    if (at2 && qi < ctx.queries.length && atProgress(ctx.progress).next_piece === qi) {
+      await nextPiece(ctx, qi);
+      qi = Math.max(0, Math.floor(Number(ctx.progress.query) || 0));
+    }
     if (qi >= ctx.queries.length) {
-      await finish(ctx, { status: "done", stopReason: endReason(ctx.progress, ctx.queries.length, run.kind) });
+      // Run 2 (check issue 1): every query read, the companies still open are asked their next role, and the pull ends
+      // only when there is none.
+      if (at2 && (await extendAtCompanies(ctx))) {
+        await release(ctx, { attempts: 0 });
+        return run.id;
+      }
+      await finish(ctx, { status: "done", stopReason: at2 ? atEndReason(ctx, "all") : endReason(ctx.progress, ctx.queries.length, run.kind) });
       return run.id;
     }
     const searchLeft = ctx.progress.search_left?.[qi];
@@ -894,13 +1165,19 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
       return run.id;
     }
     if (plan.stop?.code === "clay_search_spent") {
-      ctx.progress = { ...settled(ctx.progress), query: qi + 1, ended: { ...(ctx.progress.ended ?? {}), [qi]: "search_spent" } };
-      await savePosition(ctx);
+      if (atEntry(run, ctx.queries[qi]) && queueOf(ctx.queries[qi]).length) {
+        // Run 2: this piece's search has used its own allowance; the entry's next piece is a search of its own.
+        ctx.progress = { ...settled(ctx.progress), at: { ...atProgress(ctx.progress), next_piece: qi } };
+        await nextPiece(ctx, qi, { why: "search_spent" });
+      } else {
+        ctx.progress = { ...settled(ctx.progress), query: qi + 1, ended: { ...(ctx.progress.ended ?? {}), [qi]: "search_spent" } };
+        await savePosition(ctx);
+      }
       await release(ctx, { attempts: 0 });
       return run.id;
     }
     if (plan.stop) {
-      await finish(ctx, { status: "done" });
+      await finish(ctx, { status: "done", ...(at2 ? { stopReason: atEndReason(ctx, "size") } : {}) });
       return run.id;
     }
     if (shouldStop()) {
@@ -911,7 +1188,14 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     // The search, made when the query has none (free).
     let query = ctx.queries[qi];
     if (!query?.search_id) {
-      const made = await ctx.client.create(query.text, { stop: shouldStop });
+      let made;
+      try {
+        made = await ctx.client.create(query.text, { stop: shouldStop });
+      } catch (e) {
+        // Run 2 (fix 2): a query Clay refuses is split, never by itself the end of the pull.
+        if (e instanceof ClayError && e.kind === "bad_request" && atEntry(run, query)) return await refusedAtCompanies(ctx, qi, e);
+        throw e;
+      }
       const queries = ctx.queries.map((x, i) => (i === qi ? { ...x, search_id: made.searchId } : x));
       await savePosition(ctx, { queries });
       query = queries[qi];
@@ -932,15 +1216,54 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     const sorted = run.kind === "people" ? await sortPeople(ctx, page.data, query) : await sortCompanies(ctx, page.data);
     const streak = lostPageStreak(ctx.progress.lost_in_row, { possiblyCharged: page.possiblyCharged });
     const ended = !page.hasMore;
+    // Run 2: the entry's piece read to its end moves on to the entry's next piece (when it has one) rather than to the
+    // next entry; its role is marked asked for the piece's companies (else only for those that returned someone).
+    const isAt = atEntry(run, query);
+    const piecesLeft = isAt && ended && queueOf(query).length > 0;
+    const advance = ended && !piecesLeft;
+    /** @type {Array<{ row_id: number, role: string }>} */
+    let marks = [];
+    /** @type {ReturnType<typeof atProgress> | null} */
+    let atNext = null;
+    /** A company refused alone before this role's query was taken, now put down to its web address: settled after the write. */
+    let confirmed = null;
+    if (at2) {
+      const a = atProgress(ctx.progress);
+      const mappedNow = new Set(sorted.mapped ?? []);
+      // Read to its end only when Clay had nobody more: a search Clay cut short (its own allowance used up, or a limit
+      // it stopped at) may not have reached every company, so only those that returned someone are marked.
+      const cutShort = page.exhaustionReason === "query_limit" || (page.searchQuota !== null && page.searchQuota !== undefined && page.searchQuota.remaining <= 0);
+      const searched = ended && !cutShort;
+      if (isAt && ROLE_KEY.test(query.role)) {
+        marks = pieceOf(query).rows.filter((id) => searched || mappedNow.has(id)).map((id) => ({ row_id: id, role: query.role }));
+      }
+      if (isAt && a.suspect && a.suspect.role === query.role) confirmed = a.suspect;
+      atNext = {
+        ...a,
+        ...(isAt
+          ? {
+              role: query.role,
+              roles: a.roles.includes(query.role) ? a.roles : [...a.roles, query.role],
+              accepted: a.accepted.includes(query.role) ? a.accepted : [...a.accepted, query.role],
+              paged: query.search_id,
+            }
+          : {}),
+        mapped: [...new Set([...a.mapped, ...mappedNow])],
+        next_piece: piecesLeft ? qi : null,
+        ...(confirmed
+          ? { suspect: null, refused: a.refused + 1, refused_list: [...a.refused_list, refusedEntry(confirmed)].slice(0, REFUSED_LISTED) }
+          : {}),
+      };
+    }
     const next = {
       ...settled(ctx.progress),
-      query: ended ? qi + 1 : qi,
+      query: advance ? qi + 1 : qi,
       pages: Number(ctx.progress.pages ?? 0) + 1,
       lost_in_row: streak.streak,
       ...(page.possiblyCharged ? { lost_pages: Number(ctx.progress.lost_pages ?? 0) + 1 } : {}),
       read: { ...(ctx.progress.read ?? {}), [qi]: Number(ctx.progress.read?.[qi] ?? 0) + page.data.length },
       ...(page.searchQuota ? { search_left: { ...(ctx.progress.search_left ?? {}), [qi]: page.searchQuota.remaining } } : {}),
-      ...(ended ? { ended: { ...(ctx.progress.ended ?? {}), [qi]: page.exhaustionReason ?? "no_more_results" } } : {}),
+      ...(advance ? { ended: { ...(ctx.progress.ended ?? {}), [qi]: page.exhaustionReason ?? "no_more_results" } } : {}),
       skipped_why: {
         no_id: Number(ctx.progress.skipped_why?.no_id ?? 0) + sorted.why.no_id,
         twice: Number(ctx.progress.skipped_why?.twice ?? 0) + sorted.why.twice,
@@ -953,13 +1276,21 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
       ...("matched" in sorted && sorted.matched
         ? { matched: Object.fromEntries(Object.entries(sorted.matched).map(([k, n]) => [k, Number(ctx.progress.matched?.[k] ?? 0) + n])) }
         : {}),
+      // Run 2's own: the role read, the companies matched back in this pass, the asks counted in the write itself.
+      ...(atNext ? { at: atNext } : {}),
       last_page: pageId,
     };
     const w = await writePage(ctx, {
       rows: sorted.rows, pageId, fetched: page.data.length, held: sorted.counts.already_held, seenBefore: sorted.counts.seen_before,
       skipped: sorted.skipped, lost: page.possiblyCharged, progress: next,
       ...(run.kind === "people" ? { companies: sorted.companies, overRoom: sorted.counts.over_room } : {}),
+      ...(at2 ? { marks } : {}),
     });
+    // Clay took a query of the suspect's role: the company it refused alone is settled refused, with Clay's words.
+    if (confirmed) {
+      await settleRefused(ctx, confirmed);
+      log(`${labelOf(run)} pull ${run.id.slice(0, 8)} (${run.client_tag}): Clay refused ${text(confirmed.domain)} alone and took another query of the role "${roleLabel(run, confirmed.role)}", so it was settled as refused. Clay said: "${text(confirmed.words)}"`);
+    }
     // The allowance Clay said is left (kept as it was when the answer has none). Best effort: the page is written.
     try {
       await recordPeriodQuota(pool, { workspaceId, demo, quota: page.periodQuota, requestMax: page.requestMax });
@@ -970,9 +1301,15 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     if (streak.stop) {
       await finish(ctx, { status: "stopped", stopReason: lostStopText(streak.streak) });
     } else if (ctx.fetched + ctx.lost >= run.size_requested) {
-      await finish(ctx, { status: "done" });
-    } else if (ended && qi + 1 >= ctx.queries.length) {
-      await finish(ctx, { status: "done", stopReason: endReason(ctx.progress, ctx.queries.length, run.kind) });
+      await finish(ctx, { status: "done", ...(at2 ? { stopReason: atEndReason(ctx, "size") } : {}) });
+    } else if (piecesLeft) {
+      // Run 2: the entry's next piece, made now (the next slice makes it if this one ends first).
+      await nextPiece(ctx, qi);
+      await release(ctx, { attempts: 0 });
+    } else if (advance && qi + 1 >= ctx.queries.length) {
+      // Run 2 (check issue 1): before finishing, the companies still open are asked their next role.
+      if (at2 && (await extendAtCompanies(ctx))) await release(ctx, { attempts: 0 });
+      else await finish(ctx, { status: "done", stopReason: at2 ? atEndReason(ctx, "all") : endReason(ctx.progress, ctx.queries.length, run.kind) });
     } else {
       await release(ctx, { attempts: 0 });
     }
@@ -1004,6 +1341,249 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
 const lostStopText = (n) =>
   `Stopped: Clay's answer was lost ${n} times in a row. Each of those pages may have counted against the allowance, so nothing more was asked.`;
 
+// ── Run 2: pieces after a refusal, and the next role ────────────────────────
+
+/**
+ * A run-2 entry set to ask `piece` (its queue then `queue`): the T3 query for the entry's role and the piece's
+ * companies (query.mjs atCompaniesPiece, as a batch's is written), with the people at them left out first
+ * (heldPeopleAt: under the piece's rows, at its domains, then this pull's own), within run 2's longest query and the
+ * 1,000 inline identifiers less its companies; no search yet. The queries with it in place, or null when the query
+ * can't be written (the pull's parts lack the role, or it doesn't fit).
+ *
+ * @param {any} ctx
+ * @param {number} qi
+ * @param {AtPiece} piece
+ * @param {AtPiece[]} queue
+ * @param {Record<string, unknown>} [extra]  kept on the entry (Clay's words for the refusal that split it)
+ */
+async function entryWithPiece(ctx, qi, piece, queue, extra = {}) {
+  const { run, pool } = ctx;
+  const entry = ctx.queries[qi];
+  const parts = run.filters?.parts;
+  const built = atCompaniesPiece({ parts, role: entry.role, domains: piece.domains });
+  if (!built) return null;
+  const em = Math.max(0, Math.floor(Number(parts.excludeMax) || 0));
+  const max = Math.max(0, Math.min(em, AT_INLINE_IDS_MAX - piece.domains.length));
+  const held = max
+    ? await heldPeopleAt(pool, { tag: run.client_tag, peopleTableId: run.table_id, rowIds: piece.rows, domains: piece.domains, runId: run.id, limit: max, demo: run.mode === "demo" })
+    : [];
+  const h = withHeld(built.base, held, { limit: atLimitOf(parts), max, fn: PEOPLE_EXCLUDE_FN });
+  return ctx.queries.map((x, i) => {
+    if (i !== qi) return x;
+    const { remade, ...rest } = x;
+    void remade;
+    return { ...rest, ...extra, piece, queue, base: built.base, text: h.text, held: h.held, keywords: built.keywords, search_id: null };
+  });
+}
+
+/**
+ * Run 2: the entry at `qi` moves on to its next piece with a company not yet matched back in this pass (its own
+ * search, its own allowance and remakes); with none left (or none that can be written), the pull moves on to the next
+ * entry, this one ended (`why`). Saved at once (a cancel is seen here).
+ *
+ * @param {any} ctx
+ * @param {number} qi
+ * @param {{ why?: string }} [opts]
+ */
+async function nextPiece(ctx, qi, { why = "no_more_results" } = {}) {
+  const entry = ctx.queries[qi];
+  const at = atProgress(ctx.progress);
+  const mapped = new Set(at.mapped);
+  let queue = queueOf(entry);
+  /** @type {any[] | null} */
+  let queries = null;
+  while (queue.length && !queries) {
+    const piece = unanswered(queue[0], mapped);
+    queue = queue.slice(1);
+    if (piece.rows.length) queries = await entryWithPiece(ctx, qi, piece, queue);
+  }
+  const { [qi]: _left, ...searchLeft } = ctx.progress.search_left ?? {};
+  const { [qi]: _made, ...remade } = ctx.progress.remade ?? {};
+  void _left;
+  void _made;
+  if (queries) {
+    ctx.progress = { ...settled(ctx.progress), search_left: searchLeft, remade, at: { ...at, next_piece: null } };
+    await savePosition(ctx, { queries });
+    return;
+  }
+  ctx.progress = { ...settled(ctx.progress), query: qi + 1, ended: { ...(ctx.progress.ended ?? {}), [qi]: why }, at: { ...at, next_piece: null } };
+  await savePosition(ctx, { queries: ctx.queries.map((x, i) => (i === qi && Array.isArray(x.queue) ? { ...x, queue: [] } : x)) });
+}
+
+/**
+ * Run 2 (fix 2, check issue 1): Clay refused an entry's query, when its search was made or on its search's first page
+ * (400, 409 or 422: nothing came back, nothing was charged), so its companies, not the pull, are the likely cause.
+ *   Two or more companies (less those matched back in this pass): split in two inside the entry, the first half asked
+ *     next and the second queued before the rest (making a search is free; the queries a pull holds never grow).
+ *   One, once Clay has taken a query of the same role in this pull: its web address is what Clay refuses. Its asks row
+ *     is settled "refused" with Clay's words, counted and listed, and the entry moves on; past REFUSED_MAX of them in
+ *     one pull, the pull ends in error instead, the last one not settled.
+ *   One, before Clay has taken any query of the role: held as suspect (not settled) while the next is tried; a second
+ *     such refusal means the query itself is what Clay refuses, for another reason, and the pull ends in error with
+ *     Clay's words, neither company settled (the next pull asks them again).
+ * A suspect is settled refused once Clay takes a query of its role (the page write).
+ *
+ * @param {any} ctx
+ * @param {number} qi
+ * @param {ClayError} e
+ */
+async function refusedAtCompanies(ctx, qi, e) {
+  const { run } = ctx;
+  const entry = ctx.queries[qi];
+  const words = clip(text(e.clayMessage) || text(e.message), 300);
+  const at = atProgress(ctx.progress);
+  const piece = unanswered(pieceOf(entry), new Set(at.mapped));
+  const label = roleLabel(run, entry.role);
+  const said = words ? ` Clay said: "${words}"` : "";
+  const line = (m) => ctx.log?.(`${labelOf(run)} pull ${run.id.slice(0, 8)} (${run.client_tag}): ${m}`);
+  if (piece.rows.length > 1) {
+    const half = Math.ceil(piece.rows.length / 2);
+    const first = { rows: piece.rows.slice(0, half), domains: piece.domains.slice(0, half) };
+    const second = { rows: piece.rows.slice(half), domains: piece.domains.slice(half) };
+    const queries = await entryWithPiece(ctx, qi, first, [second, ...queueOf(entry)], { refusal: words });
+    if (queries) {
+      ctx.progress = { ...settled(ctx.progress), at: { ...at, splits: at.splits + 1, next_piece: null } };
+      await savePosition(ctx, { queries });
+      await release(ctx, { attempts: 0 });
+      line(`Clay refused a query about ${fmt(piece.rows.length)} companies (role "${label}"), so it was split in two, each half asked on its own.${said}`);
+      return run.id;
+    }
+    ctx.progress = settled(ctx.progress);
+    await finish(ctx, { status: "error", lastError: `Clay refused the query about ${fmt(piece.rows.length)} companies for the role "${label}", and it could not be split.${said}` });
+    return run.id;
+  }
+  if (piece.rows.length === 1) {
+    const one = { row_id: piece.rows[0], domain: piece.domains[0], role: entry.role, words };
+    if (!at.accepted.includes(entry.role)) {
+      if (at.suspect && at.suspect.role === entry.role) {
+        ctx.progress = settled(ctx.progress);
+        await finish(ctx, {
+          status: "error",
+          lastError: `Clay refused the query for the role "${label}" even about one company, twice (${text(at.suspect.domain)}, then ${one.domain}), and has taken no query of that role, so the query itself is what Clay refuses, not a company: the pull ended there.${said}`,
+        });
+        return run.id;
+      }
+      ctx.progress = { ...settled(ctx.progress), at: { ...at, suspect: one, next_piece: qi } };
+      line(`Clay refused the query about ${one.domain} alone (role "${label}") before taking any query of that role, so another company is tried before its web address is blamed.${said}`);
+    } else if (at.refused >= REFUSED_MAX) {
+      ctx.progress = settled(ctx.progress);
+      await finish(ctx, {
+        status: "error",
+        lastError: `Clay refused ${fmt(at.refused + 1)} companies' queries one by one in this pull, the last about ${one.domain} (role "${label}"): more than any pull should meet, so it ended there rather than settle another, since something other than the companies may be wrong.${said}`,
+      });
+      return run.id;
+    } else {
+      await settleRefused(ctx, one);
+      ctx.progress = {
+        ...settled(ctx.progress),
+        at: { ...at, refused: at.refused + 1, refused_list: [...at.refused_list, refusedEntry(one)].slice(0, REFUSED_LISTED), next_piece: qi },
+      };
+      line(`Clay refused the query about ${one.domain} alone (role "${label}"), so that web address is settled as refused.${said}`);
+    }
+  } else {
+    // Every company of the piece was matched back in this pass already: nothing left in it to ask.
+    ctx.progress = { ...settled(ctx.progress), at: { ...at, next_piece: qi } };
+  }
+  await nextPiece(ctx, qi, { why: "refused" });
+  await release(ctx, { attempts: 0 });
+  return run.id;
+}
+
+/**
+ * Run 2's next role (check issue 1), when every query has been read: before the pull finishes, after its last page,
+ * or before a page with nothing left. The companies of this pass whose role was marked asked (the batch's search
+ * ended, or it returned someone) and that are still open (still asking for this pull, nobody matched back there in
+ * this pass, and no one under the row now with a usable email or still being worked: PEOPLE_AT_SQL; a person an
+ * earlier pull of the round wrote there who ended with no usable email leaves it open) are asked their next role in
+ * the client's order: atCompaniesQueries' batches (T3, batch_ids a query) within the queries the pull has left
+ * (QUERIES_MAX, room kept for the roles after) and the results it has left (one person a company), with the people at
+ * them left out first (heldPeopleAt, this pull's own third). Appended as a new pass. The open ones that don't fit, and
+ * those whose role was never marked (a search Clay cut short at its own allowance, a company held as suspect), wait
+ * for the next pull, which carries each on where it left off (progress.at.waiting). True when something was appended.
+ *
+ * @param {any} ctx
+ * @returns {Promise<boolean>}
+ */
+async function extendAtCompanies(ctx) {
+  const { run, pool } = ctx;
+  const parts = run.filters?.parts;
+  const at = atProgress(ctx.progress);
+  const order = (Array.isArray(parts?.roles) ? parts.roles : []).map((r) => text(r?.role)).filter(Boolean);
+  if (!order.length) return false;
+  /** @type {Map<number, { domain: string, role: string }>} this pass's companies, each with the role it was asked */
+  const pass = new Map();
+  for (const q of ctx.queries.slice(Math.min(at.pass_from, ctx.queries.length))) {
+    if (!atEntry(run, q)) continue;
+    const batch = cleanPiece(q);
+    batch.rows.forEach((id, i) => {
+      if (!pass.has(id)) pass.set(id, { domain: batch.domains[i], role: q.role });
+    });
+  }
+  if (!pass.size) return false;
+  const ids = [...pass.keys()];
+  const demo = run.mode === "demo";
+  const { rows: asks } = await pool.query(
+    `SELECT company_row_id, roles_done FROM clay_company_asks
+      WHERE company_row_id = ANY($1::bigint[]) AND demo = $2 AND last_run_id = $3 AND state = 'asking'`,
+    [ids, demo, run.id]
+  );
+  const askOf = new Map(asks.map((a) => [Number(a.company_row_id), a]));
+  const { rows: held } = run.table_id ? await pool.query(PEOPLE_AT_SQL, [run.table_id, ids.map(String)]) : { rows: [] };
+  const taken = new Set(held.filter((r) => Number(r.n) > 0).map((r) => Number(r.company_row)));
+  const mapped = new Set(at.mapped);
+  /** @type {Map<string, Array<{ row_id: number, domain: string, roles_done: string[] }>>} the open companies by their next role */
+  const groups = new Map();
+  let waiting = 0;
+  for (const [id, c] of pass) {
+    const a = askOf.get(id);
+    if (!a || mapped.has(id) || taken.has(id)) continue;
+    const done = Array.isArray(a.roles_done) ? a.roles_done.filter((r) => typeof r === "string") : [];
+    if (!done.includes(c.role)) {
+      waiting++; // its role not asked to the end in this pull: the next pull asks it again
+      continue;
+    }
+    const role = order.find((r) => !done.includes(r));
+    if (!role) continue;
+    const g = groups.get(role);
+    if (g) g.push({ row_id: id, domain: c.domain, roles_done: done });
+    else groups.set(role, [{ row_id: id, domain: c.domain, roles_done: done }]);
+  }
+  let room = QUERIES_MAX - ctx.queries.length;
+  let most = run.size_requested - ctx.fetched - ctx.lost;
+  const added = [];
+  for (const role of order) {
+    const rows = groups.get(role);
+    if (!rows?.length) continue;
+    if (room < 1 || most < 1) {
+      waiting += rows.length;
+      continue;
+    }
+    const res = atCompaniesQueries({ parts, role, rows, queriesLeft: room, size: most });
+    waiting += res.waiting.length + res.left.length;
+    if (!res.queries.length) continue;
+    const withHeldPeople = await atCompaniesHeld(pool, { tag: run.client_tag, peopleTableId: run.table_id, demo, parts, queries: res.queries, runId: run.id });
+    for (const q of withHeldPeople) {
+      added.push({
+        text: q.text, base: q.base, places: q.places, keywords: q.keywords, held: q.held, search_id: null, role: q.role, titles: q.titles, batch: q.batch,
+        rows: q.rows, domains: q.domains, pass: at.passes + 1,
+      });
+    }
+    room -= res.queriesNeeded;
+    most -= res.asked.length;
+  }
+  if (!added.length) {
+    ctx.progress = { ...settled(ctx.progress), at: { ...at, waiting: at.waiting + waiting } };
+    return false;
+  }
+  const from = ctx.queries.length;
+  ctx.progress = { ...settled(ctx.progress), at: { ...at, pass_from: from, passes: at.passes + 1, mapped: [], waiting: at.waiting + waiting, next_piece: null } };
+  await savePosition(ctx, { queries: [...ctx.queries, ...added] });
+  const roles = [...new Set(added.map((q) => q.role))].map((r) => `"${roleLabel(run, r)}"`).join(", ");
+  const companies = added.reduce((n, q) => n + q.rows.length, 0);
+  ctx.log?.(`${labelOf(run)} pull ${run.id.slice(0, 8)} (${run.client_tag}): ${fmt(companies)} ${companies === 1 ? "company" : "companies"} with nobody found asked the next role (${roles}) in ${fmt(added.length)} more ${added.length === 1 ? "query" : "queries"}${waiting ? `; ${fmt(waiting)} wait for the next pull` : ""}`);
+  return true;
+}
+
 /** A page that came back with no data: what it may have used is counted, and the pull waits, stops or makes its search again. */
 async function afterFailedPage(ctx, e, { qi, workspaceId, demo, attempts }) {
   const { run, pool } = ctx;
@@ -1027,10 +1607,23 @@ async function afterFailedPage(ctx, e, { qi, workspaceId, demo, attempts }) {
     const cs = settingsFrom((await pool.query(`SELECT key, value FROM enrich_settings`)).rows).clay_search;
     const query = ctx.queries[qi];
     const people = run.kind === "people";
-    const held = people
-      ? await heldPeople(pool, { tag: run.client_tag, tableId: run.table_id, demo, limit: cs.exclude_max, runId: run.id })
-      : await heldDomains(pool, { tag: run.client_tag, tableId: run.table_id, demo, limit: cs.exclude_max, runId: run.id });
-    const again = withHeld(query.base ?? query.text, held, { limit: cs.query_chars, max: cs.exclude_max, ...(people ? { fn: PEOPLE_EXCLUDE_FN } : {}) });
+    let again;
+    if (atEntry(run, query) && run.filters?.parts && typeof query.base === "string") {
+      // Run 2: from its own base, which holds its companies in the job's block (T3), never dropped; the people at them
+      // left out first (heldPeopleAt), within run 2's longest query and the inline identifiers its companies leave.
+      const parts = run.filters.parts;
+      const piece = pieceOf(query);
+      const max = Math.max(0, Math.min(Math.floor(Number(parts.excludeMax ?? cs.exclude_max) || 0), AT_INLINE_IDS_MAX - piece.domains.length));
+      const held = max
+        ? await heldPeopleAt(pool, { tag: run.client_tag, peopleTableId: run.table_id, rowIds: piece.rows, domains: piece.domains, runId: run.id, limit: max, demo })
+        : [];
+      again = withHeld(query.base, held, { limit: atLimitOf(parts), max, fn: PEOPLE_EXCLUDE_FN });
+    } else {
+      const held = people
+        ? await heldPeople(pool, { tag: run.client_tag, tableId: run.table_id, demo, limit: cs.exclude_max, runId: run.id })
+        : await heldDomains(pool, { tag: run.client_tag, tableId: run.table_id, demo, limit: cs.exclude_max, runId: run.id });
+      again = withHeld(query.base ?? query.text, held, { limit: cs.query_chars, max: cs.exclude_max, ...(people ? { fn: PEOPLE_EXCLUDE_FN } : {}) });
+    }
     const queries = ctx.queries.map((x, i) => (i === qi ? { ...x, text: again.text, held: again.held, search_id: null, remade } : x));
     await savePosition(ctx, { queries, lost });
     await release(ctx, { attempts });
@@ -1068,6 +1661,9 @@ async function afterFailedPage(ctx, e, { qi, workspaceId, demo, attempts }) {
   // 400, 401, 403, a rate limit given up: nothing came back, and only a failed call above may have been charged.
   ctx.progress = settled(ctx.progress);
   await savePosition(ctx, { lost });
+  // Run 2 (check issue 1): refused on its search's first page, as if refused when it was made: its companies split.
+  const query = ctx.queries[qi];
+  if (e.kind === "bad_request" && atEntry(run, query) && atProgress(ctx.progress).paged !== query.search_id) return await refusedAtCompanies(ctx, qi, e);
   if (e.kind === "rate") {
     const next = attempts + 1;
     if (next >= MAX_ATTEMPTS) await finish(ctx, { status: "error", lastError: `Gave up after ${next} tries: ${e.message}` });

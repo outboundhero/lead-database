@@ -1212,6 +1212,59 @@ function atText(p, r, ids, std) {
 }
 
 /**
+ * Run 2's parts as a query is built from them, checked once more: a value Clay can't take is never sent, a place whose
+ * states are all gone is left out rather than widened to its whole country, and each role once (atCompaniesQueries
+ * and atCompaniesPiece build from the same).
+ *
+ * @param {AtCompaniesParts} parts
+ */
+function atChecked(parts) {
+  const p = {
+    titleMode: parts.titleMode === "STRICT" ? "STRICT" : parts.titleMode === "WORD" ? "WORD" : "SMART",
+    excludeTitles: cleanValues(parts.excludeTitles),
+    seniority: cleanValues(parts.seniority),
+    typesOut: cleanValues(parts.typesOut),
+    sizeTop: Number.isInteger(parts.sizeTop) && /** @type {number} */ (parts.sizeTop) >= 1 ? parts.sizeTop : null,
+    places: /** @type {AtPlace[]} */ (
+      parts.places
+        .filter((x) => clayValue(x?.country) && isClayPersonCountry(clean(x.country)))
+        .map((x) => ({ country: clean(x.country), states: Array.isArray(x.states) ? cleanValues(x.states) : null }))
+        .filter((x) => x.states === null || x.states.length)
+    ),
+  };
+  const std = cleanValues(parts.standard).map((k) => /** @type {string} */ (clayValue(k)));
+  /** @type {AtRole[]} */
+  const roles = [];
+  for (const r of parts.roles) {
+    const key = clean(r?.role);
+    if (key && !roles.some((x) => x.role === key)) roles.push({ role: key, label: clean(r?.label) || key, titles: cleanValues(r?.titles) });
+  }
+  return { p, std, roles };
+}
+
+/**
+ * A batch's query with no held address: the role's block holding the companies (quoted), and as many of the standard
+ * keywords (quoted) as fit within `limit` beside them.
+ *
+ * @param {ReturnType<typeof atChecked>["p"]} p
+ * @param {AtRole} r
+ * @param {string[]} ids  quoted domains
+ * @param {string[]} std  quoted standard keywords
+ * @param {number} limit
+ */
+function atBase(p, r, ids, std, limit) {
+  const textAt = (/** @type {number} */ m) => atText(p, r, ids, std.slice(0, m));
+  let lo = 0;
+  let hi = std.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (textAt(mid).length <= limit) lo = mid;
+    else hi = mid - 1;
+  }
+  return { base: textAt(lo), keywords: lo };
+}
+
+/**
  * What run 2's queries are built from, kept on its pull: the people plan's roles and titles (run 1's order), title
  * match, titles left out and seniority, the company types left out (Government Agency only), the top of the client's
  * sizes, the standard keywords; where the people may live, from the client's rules (fix 11: its countries in Clay's
@@ -1518,28 +1571,7 @@ export function atCompaniesQueries({ parts, role = null, rows, held = [], queryC
   const max = Number.isFinite(em) ? Math.max(0, Math.floor(em)) : EXCLUDE_MAX;
   const room = Math.max(0, Math.floor(Number(queriesLeft) || 0));
 
-  // The parts as stored, checked once more: a value Clay can't take is never sent, and a place whose states are all
-  // gone is left out rather than widened to its whole country.
-  const p = {
-    titleMode: parts.titleMode === "STRICT" ? "STRICT" : parts.titleMode === "WORD" ? "WORD" : "SMART",
-    excludeTitles: cleanValues(parts.excludeTitles),
-    seniority: cleanValues(parts.seniority),
-    typesOut: cleanValues(parts.typesOut),
-    sizeTop: Number.isInteger(parts.sizeTop) && /** @type {number} */ (parts.sizeTop) >= 1 ? parts.sizeTop : null,
-    places: /** @type {AtPlace[]} */ (
-      parts.places
-        .filter((x) => clayValue(x?.country) && isClayPersonCountry(clean(x.country)))
-        .map((x) => ({ country: clean(x.country), states: Array.isArray(x.states) ? cleanValues(x.states) : null }))
-        .filter((x) => x.states === null || x.states.length)
-    ),
-  };
-  const std = cleanValues(parts.standard).map((k) => /** @type {string} */ (clayValue(k)));
-  /** @type {AtRole[]} */
-  const roles = [];
-  for (const r of parts.roles) {
-    const key = clean(r?.role);
-    if (key && !roles.some((x) => x.role === key)) roles.push({ role: key, label: clean(r?.label) || key, titles: cleanValues(r?.titles) });
-  }
+  const { p, std, roles } = atChecked(parts);
   if (!p.places.length) return none(["Run 2's places hold no country Clay can be asked for, so nothing was asked."]);
   if (!roles.length || (roles.some((r) => !r.titles.length) && !p.seniority.length)) {
     return none(["Run 2 has a role with no job titles and no seniority Clay can be asked for, so it would reach everyone at its companies."]);
@@ -1651,16 +1683,8 @@ export function atCompaniesQueries({ parts, role = null, rows, held = [], queryC
       if (!g?.length) continue;
       n++;
       const ids = g.map((c) => c.q);
-      const textAt = (/** @type {number} */ m) => atText(p, r, ids, std.slice(0, m));
       // As many standard keywords as fit beside the companies (the held addresses come after them).
-      let lo = 0;
-      let hi = std.length;
-      while (lo < hi) {
-        const mid = Math.ceil((lo + hi) / 2);
-        if (textAt(mid).length <= limit) lo = mid;
-        else hi = mid - 1;
-      }
-      const base = textAt(lo);
+      const { base, keywords: lo } = atBase(p, r, ids, std, limit);
       const batch = { role: r.role, batch: n, rows: g.map((c) => c.row_id), domains: g.map((c) => c.domain) };
       const offered = typeof held === "function" ? held(batch) : held;
       // Clay takes at most AT_INLINE_IDS_MAX identifiers in a query: the companies' and the held addresses' together.
@@ -1699,4 +1723,26 @@ export function atCompaniesQueries({ parts, role = null, rows, held = [], queryC
     share: queries.length ? best?.share ?? null : null,
     queriesNeeded: best ? best.needed(k) : 0,
   };
+}
+
+/**
+ * The query for part of a batch: the same T3 text atCompaniesQueries writes for a batch, for the role given and these
+ * domains (registrable, as the batch sent them), with as many standard keywords as fit and no held address (the caller
+ * adds those with withHeld). The engine asks it when Clay refused a run-2 query and the batch is split in two (runs.mjs).
+ * Null when the parts hold no such role, no place Clay can take or a role with neither titles nor seniority, a domain
+ * is not one a batch could hold, or the query is longer than run 2's longest even with no keyword. Pure.
+ *
+ * @param {{ parts: AtCompaniesParts, role: string, domains: string[] }} p
+ * @returns {{ base: string, keywords: number, titles: number, places: string[] } | null}
+ */
+export function atCompaniesPiece({ parts, role, domains }) {
+  if (!parts || !Array.isArray(parts.roles) || !Array.isArray(parts.places)) return null;
+  const list = Array.isArray(domains) ? domains.map((d) => (typeof d === "string" ? d.trim().toLowerCase() : "")) : [];
+  if (!list.length || list.some((d) => !AT_HOST.test(d) || !clayValue(d))) return null;
+  const { p, std, roles } = atChecked(parts);
+  const r = roles.find((x) => x.role === clean(role));
+  if (!r || !p.places.length || (!r.titles.length && !p.seniority.length)) return null;
+  const limit = atQueryChars(parts.queryChars);
+  const b = atBase(p, r, list.map((d) => `"${d}"`), std, limit);
+  return b.base.length <= limit ? { ...b, titles: r.titles.length, places: placesWords(p.places) } : null;
 }

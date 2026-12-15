@@ -61,10 +61,22 @@
 // companies outside the job's block (clay.filter_to_companies, which run 2
 // never sends) is not read: such a query is answered as run 1's are.
 //
+// `state.atByDomain` (empty unless a test sets it) gives a company its own
+// variant whatever its place in the list (a batch split in two, or asked again
+// by its next role, keeps it): "<domain>|<title>" first (one role's answer),
+// then "<domain>", then the list's turn as above.
+//
 // Any create whose query holds more than DEMO_INLINE_IDS_MAX inline
 // identifiers (the quoted values of its identifier calls and of
 // company.domain in, together) is refused with Clay's words, 400 "Maximum
 // 1000 inline identifiers allowed." (the probe: 1,001 refused).
+//
+// `state.refuse` (empty unless a test sets it) holds standing refusals, never
+// used up: each { on: "create" | "run", match, status?, message? } refuses
+// every create (on "create"), or every first page of a search (on "run"; the
+// probe saw a validation error on a run), whose query holds the text `match`
+// (a quoted domain or title), with `status` (400 unless set) and `message` as
+// Clay's words. Faults (above) are taken first.
 //
 // Plain JavaScript; it imports nothing of the client, so the client can import it.
 
@@ -178,6 +190,18 @@ export function demoCompanyName(domain) {
 const atNumber = (domain, title, k) => hash32(k ? `${domain}|${title}|${k}` : `${domain}|${title}`) % 1_000_000;
 /** That person's LinkedIn address. */
 export const demoAtPersonUrl = (n) => `https://linkedin.example/in/demo-at-person-${n}`;
+/**
+ * The k-th person (from 0) the stand-in has at a listed company for a title (the query's first title): their Clay id,
+ * LinkedIn address and name, as a run-2 answer gives them (for the tests).
+ *
+ * @param {string} domain
+ * @param {string} title
+ * @param {number} [k]
+ */
+export function demoAtPerson(domain, title, k = 0) {
+  const n = atNumber(String(domain).toLowerCase(), title, k);
+  return { clay_profile_id: 720_000_000 + n, linkedin_url: demoAtPersonUrl(n), name: `${FIRST[n % FIRST.length]} ${LAST[Math.floor(n / FIRST.length) % LAST.length]}` };
+}
 /** A LinkedIn address as a key: lower case, no scheme, no www., nothing after the path, no trailing slash. */
 const urlKey = (u) => String(u ?? "").trim().toLowerCase().replace(/^[a-z]+:\/\//, "").replace(/^www\./, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
 
@@ -215,17 +239,24 @@ function inlineIds(query) {
 const leftOutPeople = (query) => new Set((listedIn(query, /clay\.exclude_people_identifiers\(\(([^()]*)\)\)/i) ?? []).map(urlKey));
 
 /**
- * A run-2 query's companies that have someone, in the list's order: each listed company's variant in turn (`turns`),
- * and the first of its people for the title the query does not leave out (none: nobody there).
+ * A run-2 query's companies that have someone, in the list's order: each listed company's variant (its own in
+ * `byDomain`, "<domain>|<title>" then "<domain>", else the list's turn in `turns`), and the first of its people for the
+ * title the query does not leave out (none: nobody there).
+ *
+ * @param {string} query
+ * @param {string} title
+ * @param {readonly string[]} turns
+ * @param {Record<string, string>} [byDomain]
  */
-function atSlots(query, title, turns) {
+function atSlots(query, title, turns, byDomain = {}) {
   const listed = listedCompanies(query);
   if (!listed) return null;
   const out = leftOutPeople(query);
   /** @type {Array<{ domain: string, variant: string, n: number }>} */
   const slots = [];
   listed.forEach((domain, i) => {
-    const variant = turns[i % turns.length];
+    const own = byDomain[`${domain}|${title}`] ?? byDomain[domain];
+    const variant = typeof own === "string" && AT_VARIANTS.has(own) ? own : turns[i % turns.length];
     if (variant === "nobody") return;
     for (let k = 0; k < DEMO_AT_PEOPLE; k++) {
       const n = atNumber(domain, title, k);
@@ -307,8 +338,15 @@ export function createClayDemoTransport({
     omitPeriodQuota: false,
     /** What each company a run-2 query lists gives, in turn down the list (DEMO_AT_VARIANTS' names). @type {readonly string[]} */
     atVariants: DEMO_AT_VARIANTS,
+    /** A company's own variant, whatever its place in the list: "<domain>|<title>", else "<domain>". @type {Record<string, string>} */
+    atByDomain: {},
     /** @type {Array<Record<string, any>>} */
     faults: [],
+    /**
+     * Standing refusals (never used up): a create (on "create") or a search's first page (on "run") whose query holds
+     * `match` is answered `status` (400) with `message`. @type {Array<{ on: "create" | "run", match: string, status?: number, message?: string }>}
+     */
+    refuse: [],
     /**
      * slots: a run-2 query's companies that have someone, in its list's order, with who (null for any other query).
      * @type {Map<string, { id: string, query: string, kind: "people" | "companies", seed: number, total: number, limited: boolean, served: number, title: string | null, industry: string | null, place: { city: string, state: string, country: string }, expired: boolean, slots: Array<{ domain: string, variant: string, n: number }> | null }>}
@@ -332,6 +370,14 @@ export function createClayDemoTransport({
   function takeFault(op) {
     const i = state.faults.findIndex((f) => (f.on ?? "any") === op || (f.on ?? "any") === "any");
     return i >= 0 ? state.faults.splice(i, 1)[0] : null;
+  }
+
+  /** The standing refusal a query meets on this call ("create", or "run" for a search's first page), as an answer; null for none. */
+  function refusalOf(op, query) {
+    const rule = (Array.isArray(state.refuse) ? state.refuse : []).find(
+      (r) => r && r.on === op && typeof r.match === "string" && r.match && typeof query === "string" && query.includes(r.match)
+    );
+    return rule ? json(rule.status ?? 400, { message: rule.message ?? "Made-up refusal", error: "validation_error" }) : null;
   }
 
   /** How many results a run call would return now, or the 402 it gets. */
@@ -430,13 +476,16 @@ export function createClayDemoTransport({
       if (!kind) return json(400, { message: "Only people and companies select queries are supported" });
       if (/\bcount\s*\(/i.test(query)) return json(400, { message: "Count queries are not supported" });
       if (inlineIds(query) > DEMO_INLINE_IDS_MAX) return json(400, { message: `Maximum ${DEMO_INLINE_IDS_MAX} inline identifiers allowed.` });
+      const refused = refusalOf("create", query);
+      if (refused) return refused;
       const lim = /\blimit\s+(\d+)\s*$/i.exec(query);
       const id = `search_demo_${++state.made}`;
       const title = firstValue(query, "job_title");
       // A run-2 query: at most one person at each listed company, as its variant in turn says (none for "nobody"), the
       // first of its people the query doesn't leave out. Any other query: `matches` records, as before.
       const variants = (Array.isArray(state.atVariants) ? state.atVariants : []).filter((v) => AT_VARIANTS.has(v));
-      const slots = kind === "people" ? atSlots(query, title ?? "Facilities Manager", variants.length ? variants : DEMO_AT_VARIANTS) : null;
+      const byDomain = state.atByDomain && typeof state.atByDomain === "object" ? state.atByDomain : {};
+      const slots = kind === "people" ? atSlots(query, title ?? "Facilities Manager", variants.length ? variants : DEMO_AT_VARIANTS, byDomain) : null;
       const found = slots ? Math.min(slots.length, state.matches) : state.matches;
       state.searches.set(id, {
         id,
@@ -458,6 +507,8 @@ export function createClayDemoTransport({
       const limit = parsed?.limit;
       if (!Number.isInteger(limit) || limit < 1 || limit > 500) return json(400, { message: "limit must be an integer from 1 to 500" });
       if (!runSearch || runSearch.expired) return json(404, { message: "Search not found or expired" });
+      const refused = runSearch.served === 0 ? refusalOf("run", runSearch.query) : null;
+      if (refused) return refused;
       const p = servable(runSearch, limit, parsed?.clamp_to_search_limit === true);
       if (p.refuse) return p.refuse;
       const data = page(runSearch, /** @type {number} */ (p.n));

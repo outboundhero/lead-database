@@ -594,17 +594,18 @@ export function atCompaniesFirst({ parts, companies, size }) {
 
 /**
  * Run 2's queries with their held addresses: each query's batch leaves out the people the client already holds at its
- * companies first (heldPeopleAt: under the batch's rows, then at its domains, then the newest the client holds), as
- * many as fit in run 2's longest query and in Clay's 1,000 inline identifiers less the batch's companies (withHeld on
- * the query's base, which never touches the company list). Only the first `only` queries (null: every one); the rest
- * are given back as they are. Read only.
+ * companies first (heldPeopleAt: under the batch's rows, then at its domains, then, given `runId`, the pull's own,
+ * then the newest the client holds), as many as fit in run 2's longest query and in Clay's 1,000 inline identifiers
+ * less the batch's companies (withHeld on the query's base, which never touches the company list). Only the first
+ * `only` queries (null: every one); the rest are given back as they are. Read only.
  *
  * @param {Db} db
  * @param {{ tag: string, peopleTableId: string | null, demo?: boolean, parts: import("./query.mjs").AtCompaniesParts,
- *           queries: import("./query.mjs").AtCompaniesQuery[], only?: number | null }} p
+ *           queries: import("./query.mjs").AtCompaniesQuery[], only?: number | null, runId?: string | null }} p
+ *   runId: the pull asking (the worker's next role, runs.mjs): its own people come third
  * @returns {Promise<import("./query.mjs").AtCompaniesQuery[]>}
  */
-export async function atCompaniesHeld(db, { tag, peopleTableId, demo = false, parts, queries, only = null }) {
+export async function atCompaniesHeld(db, { tag, peopleTableId, demo = false, parts, queries, only = null, runId = null }) {
   /** @type {import("./query.mjs").AtCompaniesQuery[]} */
   const out = [];
   for (const [i, q] of queries.entries()) {
@@ -613,7 +614,7 @@ export async function atCompaniesHeld(db, { tag, peopleTableId, demo = false, pa
       continue;
     }
     const max = Math.max(0, Math.min(parts.excludeMax, AT_INLINE_IDS_MAX - q.domains.length));
-    const held = max ? await heldPeopleAt(db, { tag, peopleTableId, rowIds: q.rows, domains: q.domains, limit: max, demo }) : [];
+    const held = max ? await heldPeopleAt(db, { tag, peopleTableId, rowIds: q.rows, domains: q.domains, limit: max, demo, runId }) : [];
     const h = withHeld(q.base, held, { limit: parts.queryChars, max, fn: PEOPLE_EXCLUDE_FN });
     out.push({ ...q, text: h.text, chars: h.text.length, held: h.held });
   }

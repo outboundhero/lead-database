@@ -17,7 +17,8 @@
 // Clay pulls, rows and records, switch company pulls and the Clay searches on
 // for those clients only, and remove all of it and put the switches back.
 // Part P1b-P8b makes made-up clients (CLTEST_R2...) with their tables, company
-// and People rows, Clay pulls and asks rows, and removes them (eCleanup).
+// and People rows, Clay pulls and asks rows, and removes them (eCleanup); part
+// P10 the same (CLTEST_R3...).
 // Part P9 makes made-up clients (CLTEST_AT...) with their tables and rows, a
 // client run, AI Ark people runs, Clay pulls and asks rows, and removes them;
 // its 20,000 rows live in one transaction that is rolled back (its ANALYZE
@@ -49,7 +50,9 @@
 //      stats object or log line; B11, the stand-in's run 2 (T3: one person
 //      at each listed company, in Clay's real shape: no company_domain, no
 //      is_current, matched by name; as its variant says; a person left out not
-//      given; a query of over 1,000 inline identifiers refused)
+//      given; a query of over 1,000 inline identifiers refused; a company's own
+//      answer by its domain; standing refusals of a create, or of a search's
+//      first page only)
 //   C. clay_quota: an answer's allowance kept, the last one kept when an
 //      answer has none, the pause after a 402 (until the reset, or until a
 //      person clears it), its message and credit balance (no email), cleared
@@ -119,6 +122,23 @@
 //      size, the 100 queries); the version (a title moves it, a new company
 //      never does); the routes (the panel's run 2, a Start, the poll, the
 //      audit line, a page that sends no who)
+//   P10. run 2's engine on the stand-in (made-up clients CLTEST_R3...): role
+//      by role, the next role appended before the pull finishes, only where
+//      nobody was matched back in the pass and nobody usable or in work is
+//      there now (a round's earlier person with no usable email leaves it
+//      open); each company's asks row kept in the page's own statement (a role
+//      marked once its batch's search ended with nobody more, or for a company
+//      that returned someone; the person found; settled all_roles after the
+//      last role with nobody written); the next pull carrying a round on, a
+//      recent one left, an old one begun again; a pull ending on its size, or a
+//      search cut short at its own allowance, leaving the rest to carry on; the
+//      reserve, Clay's pause, three lost pages; the 100 queries and the results
+//      left; a 404 remade with its companies kept and their people first; a
+//      cancel; a lead run's stamp; run 1 beside it as before; a client with no
+//      places; a 400 when a search is made or on its first page split in two
+//      inside its entry down to one company, the refused web address settled
+//      with Clay's words, a suspect held until a query of its role is taken,
+//      and a query refused for another reason ending the pull in error
 //   P9. run 2's companies (companies.mjs, made-up clients CLTEST_AT..., no
 //      Clay): each rule leaves its seeded row out under its own reason, the
 //      counts are the list, the order (resuming first), a demo ask never
@@ -139,7 +159,8 @@ import {
   CLAY_BASE_URL, ClayError, clayFor, createClay, keyFingerprint, keyProblem, REQUEST_MAX, REQUEST_MAX_SMALL, resetClayClients, rpsOf,
 } from "./lib/clay/client.mjs";
 import {
-  CLAY_DEMO_KEY, createClayDemoTransport, DEMO_AT_PEOPLE, DEMO_AT_VARIANTS, DEMO_INLINE_IDS_MAX, DEMO_OWNER, DEMO_WORKSPACE, demoCompanyName, demoOtherCompanyName,
+  CLAY_DEMO_KEY, createClayDemoTransport, DEMO_AT_PEOPLE, DEMO_AT_VARIANTS, DEMO_INLINE_IDS_MAX, DEMO_OWNER, DEMO_WORKSPACE, demoAtPerson, demoCompanyName,
+  demoOtherCompanyName,
 } from "./lib/clay/demo.mjs";
 import {
   clearClayPause, dateIn, LOST_PAGES_MAX, lostPageStreak, pageAsk, pauseAfter402, pauseOf, pauseText, periodQuotaOf, PROBE_SIZE, quota402,
@@ -153,7 +174,7 @@ import { CLAY_SEARCH_RANGES, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SET
 import { CLAY_COMPANY_SIZES, CLAY_COMPANY_TYPES, CLAY_INDUSTRIES, clayIndustriesFor, clayIndustry, claySeniority, isClayCountry, sizeParts } from "./lib/clay/fields.mjs";
 import {
   AT_BATCH_IDS_MAX, AT_COMPANIES_BATCH_IDS, AT_COMPANIES_FIELD, AT_COMPANIES_QUERY_CHARS, AT_COMPANIES_TEMPLATE, AT_INLINE_IDS_MAX, AT_QUERY_CHARS_MAX, atCompaniesParts,
-  atCompaniesQueries, clayListsOf, clayValue, companyQueryPlan, keywordsToSend, notCovered, packCompanies, PEOPLE_EXCLUDE_FN, peopleQueryPlan, placeUnits, QUERIES_MAX,
+  atCompaniesPiece, atCompaniesQueries, clayListsOf, clayValue, companyQueryPlan, keywordsToSend, notCovered, packCompanies, PEOPLE_EXCLUDE_FN, peopleQueryPlan, placeUnits, QUERIES_MAX,
   QUERY_CHARS, sizeTopOf, withHeld, wordTitles,
 } from "./lib/clay/query.mjs";
 import { normalizeCompanyName } from "./lib/enrich/clay-tools.mjs";
@@ -162,7 +183,7 @@ import {
   MATCH_MISSES, MATCH_TIERS, matchedJobAt, nameKey, officePlaceOf, personCompanyInputs, personCompanyRowKey, personPlaceOf, personSourceObject,
 } from "./lib/clay/map.mjs";
 import { CLAY_FOUND_BY, CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
-import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue, REWEIGHED_OUTCOMES } from "./lib/clay/runs.mjs";
+import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue, REFUSED_MAX, REWEIGHED_OUTCOMES } from "./lib/clay/runs.mjs";
 import {
   atCompaniesDefaultSize, atCompaniesFirst, atCompaniesPlan, atCompaniesRunFilters, atCompaniesVersion, cancelClayRun, CLAY_SIZE_MAX, CLAY_WHO, clayPlan,
   clayRunsFor, heldDomains, heldPeople, heldPeopleAt, startClayPull,
@@ -936,6 +957,32 @@ async function partB() {
     const run1 = await ask('select from people where (location_country = "United States" and location_state = "Illinois") and experiences.any(is_current = true and job_title is_similar_to ("Office Manager")) limit 30');
     check("a query that lists no companies (run 1's) is as before: the stand-in's own people, as many as asked", run1.data.length === 30 &&
       run1.data.every((p) => /\/in\/demo-person-\d+$/.test(p.linkedin_url)));
+    // For the engine's tests (P10): a company's own answer, whatever its place in the list; standing refusals.
+    state.atByDomain = { [domains[9]]: "name", [`${domains[0]}|Facilities Manager`]: "nobody" };
+    const own = await ask(queryOf());
+    const ownAt = demoAtPerson(domains[9], "Facilities Manager");
+    check("atByDomain: a company's own answer whatever its place (the 10th, nobody in turn, now has its person; the 1st, by its title, nobody); demoAtPerson names who it is",
+      own.data.length === 10 && !own.data.some((p) => job(p).company === demoCompanyName(domains[0])) &&
+        own.data.some((p) => p.clay_profile_id === ownAt.clay_profile_id && p.linkedin_url === ownAt.linkedin_url && p.name === ownAt.name && job(p).company === demoCompanyName(domains[9])),
+      JSON.stringify({ n: own.data.length, ownAt }));
+    state.atByDomain = {};
+    state.refuse = [
+      { on: "create", match: `"${domains[2]}"`, message: "Made-up refusal of a domain" },
+      { on: "run", match: `"${domains[3]}"`, message: "Made-up refusal of a first page" },
+    ];
+    const noCreate = await failure(client.create(queryOf()));
+    const rows4 = [rows[3], rows[4]];
+    const made4 = await client.create(atCompaniesQueries({ parts: atParts(), rows: rows4 }).queries[0].text);
+    const firstPage = await failure(client.run(made4.searchId, { limit: 1 }));
+    state.refuse = [];
+    const later = await client.run(made4.searchId, { limit: 1 });
+    state.refuse = [{ on: "run", match: `"${domains[3]}"`, message: "Made-up refusal of a first page" }];
+    const notFirst = await client.run(made4.searchId, { limit: 1 });
+    state.refuse = [];
+    check("refuse: a create whose query holds the text is refused (400, Clay's words), every time; on run, only a search's first page",
+      noCreate?.kind === "bad_request" && noCreate.status === 400 && noCreate.clayMessage === "Made-up refusal of a domain" &&
+        firstPage?.kind === "bad_request" && firstPage.clayMessage === "Made-up refusal of a first page" && later.data.length === 1 && notFirst.data.length === 1,
+      JSON.stringify({ noCreate: noCreate?.clayMessage, firstPage: firstPage?.clayMessage, later: later.data.length, notFirst: notFirst.data.length }));
   }
 }
 
@@ -1438,6 +1485,9 @@ async function partH() {
   check("the worker says it can do Clay searches (clay_search), with its Clay loop on a pool of its own",
     w.includes("CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);") && CLAY_SEARCH_CAPABILITY === "clay_search" && w.includes("const clays = clayLoop();") &&
       w.includes("advanceOneClayRun({ pool: clayPool, env, log, shouldStop: () => shuttingDown })"));
+  check("... and that its Clay loop works run 2's roles (clay_at_companies, which a run-2 Start requires), imported from the refusals' one name for it",
+    w.includes("CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);\nCAPABILITIES.push(CLAY_AT_COMPANIES_CAPABILITY);") && CLAY_AT_COMPANIES_CAPABILITY === "clay_at_companies" &&
+      w.includes(`import { CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";`));
   check("a stopping worker waits for the Clay slice in flight before the pools close (issue 3)",
     w.indexOf("await clays;") > w.indexOf("while (inFlight > 0 && Date.now() < deadline)") && w.indexOf("await clays;") < w.indexOf("await clayPool.end()") &&
       w.indexOf("await clays;") < w.indexOf("await pool.end();"));
@@ -3295,19 +3345,26 @@ async function partR2() {
   check("while it is open: its companies are in another run (overlap), and another run 2 or a run 1 is refused (pull_active), naming run 2",
     counted?.overlap === 3 && counted.ready === 2 && r.code === "pull_active" && /already has a Find People from LinkedIn \(Clay\): at its companies pull going/.test(r.error) &&
       r1b.code === "pull_active" && /at its companies pull going/.test(r1b.error), JSON.stringify({ counted, r, r1b }));
-  // The engine reads the pull the Start made: a person at the second company (by its name) goes under its row.
-  const g = scriptedRig({ pages: [[r2Person(901, "Madeup Rtwo Firm 6")]] });
+  // The engine reads the pull the Start made: a person at the second company (by its name) goes under its row. The
+  // search has more to give (a second page), so only the company that returned someone has its role marked.
+  const g = scriptedRig({ pages: [[r2Person(901, "Madeup Rtwo Firm 6")], [r2Person(902, "Madeup Rtwo Firm 6")]] });
   await eSlice(run.id, g.clientFor);
   const ran = await eRun(run.id);
   const p901 = await one(`SELECT id FROM enrich_rows WHERE table_id = $1 AND row_key = 'clay:770000901'`, [tables.people]);
   check("the engine works it: the person Clay returns at the second company asked about is written under that row (matched by name)",
     ran.fetched === 1 && ran.written === 1 && ran.progress?.matched?.name === 1 && p901 && (await pRaw(p901.id)).company_row === String(ready[1]),
     JSON.stringify({ st: ran.status, f: ran.fetched, w: ran.written, m: ran.progress?.matched }));
+  const [m5, m6, m7] = [await r2Ask(ready[0]), await r2Ask(ready[1]), await r2Ask(ready[2])];
+  check("... in the page's own statement: the role marked asked at that company, its person kept as found; the others, whose search goes on, unmarked",
+    same(m6?.roles_done, [roles[0]]) && Number(m6.found_row_id) === Number(p901?.id) && m6.state === "asking" && m6.last_asked_at !== null &&
+      m5?.roles_done.length === 0 && m5.last_asked_at === null && m7?.roles_done.length === 0 && ran.progress?.at?.asked === 1 && ran.progress.at.found === 1,
+    JSON.stringify({ m5, m6, m7, at: ran.progress?.at }));
   await cancelClayRun(pool, { id: run.id });
 
   section("P2c. The next Start: a round carried on at its next role, a settled one begun again, a recent one left");
-  // As the engine will mark it: the first role asked at the first company (nobody found). The second now has someone
-  // being worked (the person just written); the third is still asking with no role marked.
+  // As the engine marks it when a search ends with nobody there: the first role asked at the first company. The second
+  // has someone being worked (the person just written, its role marked by the engine above); the third is still asking
+  // with no role marked (its search was cancelled before it ended).
   await pool.query(`UPDATE clay_company_asks SET roles_done = $2, last_asked_at = now() WHERE company_row_id = $1 AND demo = false`, [ready[0], [roles[0]]]);
   const first0 = await r2Ask(ready[0]);
   const old = await r2Company(tables, T, 10);
@@ -3455,6 +3512,548 @@ async function partR2() {
   await cancelClayRun(pool, { id: plain.body.run?.id });
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
   RT.role = null;
+}
+
+// ── P10. Run 2's engine: role by role, the asks kept, refusals split, the stops ─
+// Made-up clients (tags CLTEST_R3...) with pClient's people lists (two roles:
+// facility and office, then owner or CEO), their pipeline tables made by
+// ensurePipelineTables, and company rows as r2Company makes them, each named as
+// the stand-in names its domain, so its people are matched back by name. Run 2
+// goes through the engine on the stand-in (each company's answer set by its
+// domain, and standing refusals), or on scripted pages where a page must stop
+// part way. All of it is removed at the end (eCleanup).
+
+const R3_TAGS = {
+  main: `${CL}R3A`, noplace: `${CL}R3B`, split: `${CL}R3C`, stops: `${CL}R3D`, cap: `${CL}R3E`, size: `${CL}R3F`, remake: `${CL}R3G`, raw: `${CL}R3H`,
+  three: `${CL}R3I`, cut: `${CL}R3J`, many: `${CL}R3K`, pieces: `${CL}R3L`,
+};
+eMade.tags.push(...Object.values(R3_TAGS));
+const R3_ALL = Object.values(R3_TAGS);
+/** A P10 company's domain, by its client and number (the stand-in names "cltest-r3a-1.example" "Cltest R3a 1"). */
+const r3Domain = (tag, n) => `cltest-${tag.slice(CL.length).toLowerCase()}-${n}.example`;
+
+/**
+ * The stand-in for run 2 through the engine: nobody at any company unless state.atByDomain says otherwise, standing
+ * refusals in state.refuse, and hooks.onRun (given the search's id) before each run call is answered. creates(): the
+ * queries of every search made, in order. searchLimit: a search's own allowance (null: the period's, as paid plans).
+ */
+function r3Rig({ searchLimit = null } = {}) {
+  const clk = clock();
+  const tx = createClayDemoTransport({ key: KEY, matches: 250, resetsAt: RESET, searchLimit });
+  tx.state.atVariants = ["nobody"];
+  /** @type {{ onRun: null | ((searchId: string) => Promise<void> | void) }} */
+  const hooks = { onRun: null };
+  const transport = async (req) => {
+    const path = new URL(req.url).pathname.replace(/^\/public\/v0/, "");
+    if (req.method === "POST" && /\/run$/.test(path) && hooks.onRun) await hooks.onRun(decodeURIComponent(path.split("/")[3]));
+    return tx(req);
+  };
+  const client = createClay({ key: KEY, transport, rps: 5, wait: clk.wait, now: clk.now });
+  const creates = () => tx.state.calls.filter((c) => c.method === "POST" && c.path === "/search/query-mode").map((c) => String(c.body?.query ?? ""));
+  return { tx, state: tx.state, hooks, client, clientFor: () => ({ client }), creates };
+}
+
+async function partP10() {
+  for (const t of R3_ALL) await pClient(t, t === R3_TAGS.noplace ? { places: [] } : {});
+  const switches = (over = {}) => eSwitches({ tags: [...ALL_TAGS(), ...R2_ALL, ...R3_ALL], ...over, extra: { page_size: 25, ...(over.extra ?? {}) } });
+  await switches();
+  await pPeople({ tags: [...P_TAGS, ...R2_ALL, ...R3_ALL] });
+  /** A client's tables and company rows (rows[n], each named as the stand-in names its domain dom(n)). */
+  const client = async (tag) => {
+    const tables = await inTx(pool, (c) => ensurePipelineTables(c, tag));
+    /** @type {Record<number, number>} */
+    const rows = {};
+    const dom = (n) => r3Domain(tag, n);
+    const add = async (...ns) => {
+      for (const n of ns) rows[n] = await r2Company(tables, tag, n, { domain: dom(n), company: demoCompanyName(dom(n)) });
+    };
+    return { tag, tables, rows, dom, add };
+  };
+  const asksOf = async (ids) =>
+    Object.fromEntries((await all(`SELECT * FROM clay_company_asks WHERE company_row_id = ANY($1::bigint[]) AND demo = false`, [ids])).map((a) => [Number(a.company_row_id), a]));
+  /** The People row a Clay pull wrote under a company row, if any. */
+  const personUnder = (peopleTable, companyRow) =>
+    one(
+      `SELECT r.id, r.client_run_id FROM enrich_rows r JOIN enrich_cells c ON c.row_id = r.id AND c.column_key = 'company_row' AND c.value #>> '{}' = $2
+        WHERE r.table_id = $1 AND starts_with(r.row_key, 'clay:') ORDER BY r.id LIMIT 1`,
+      [peopleTable, String(companyRow)]
+    );
+  /** A person Clay returns for run 2 at a company, in Clay's real shape (named, no company_domain, no is_current). */
+  const personAt = (i, domain) => ({
+    ...fakePerson(i),
+    matched_experiences: [{ company: demoCompanyName(domain), title: "Facilities Manager", location: "Springfield, Illinois", start_date: "2020-01", end_date: "" }],
+  });
+  const brief = (r) => ({ st: r?.status, f: r?.fetched, w: r?.written, sb: r?.seen_before, o: r?.over_room, s: r?.skipped, l: r?.lost_results, why: r?.stop_reason, err: r?.last_error, at: r?.progress?.at });
+
+  section("P10a. Run 2 role by role: a batch asked its role, the next role only where nobody was found, the asks kept in the page's own statement, the last role settling");
+  const A = await client(R3_TAGS.main);
+  await A.add(1, 2, 3, 4, 5, 6, 7);
+  const ra = (await r2Start(A.tag, { size: 40 })).run;
+  const parts = ra?.filters?.parts;
+  const [role1, role2] = parts?.roles ?? [];
+  check("the pull: run 2 for the 7 companies, one query of the first role (two roles, in the client's order)",
+    ra?.status === "queued" && parts?.roles?.length === 2 && ra.queries.length === 1 && ra.queries[0].role === role1?.role &&
+      same(ra.queries[0].rows, [1, 2, 3, 4, 5, 6, 7].map((n) => A.rows[n])),
+    JSON.stringify({ roles: parts?.roles?.map((r) => r.role), q: ra?.queries?.map((q) => ({ role: q.role, rows: q.rows })) }));
+  check("a piece of a batch is asked as the batch would be (atCompaniesPiece: the same T3 text for those companies); none for a role or web address a batch can't hold",
+    atCompaniesPiece({ parts, role: role1.role, domains: [A.dom(2), A.dom(3)] })?.base ===
+      atCompaniesQueries({ parts, role: role1.role, rows: [2, 3].map((n) => ({ row_id: A.rows[n], domain: A.dom(n) })) }).queries[0]?.base &&
+      atCompaniesPiece({ parts, role: "no_such_role", domains: [A.dom(2)] }) === null && atCompaniesPiece({ parts, role: role1.role, domains: ["not a domain"] }) === null &&
+      atCompaniesPiece({ parts, role: role1.role, domains: [] }) === null);
+  const t1 = role1.titles[0];
+  const t2 = role2.titles[0];
+  const rig = r3Rig();
+  rig.state.atByDomain = {
+    [A.dom(1)]: "name", // someone at the first role, written there
+    [`${A.dom(2)}|${t1}`]: "name", // someone at the first role an earlier pull kept (seen before): matched back, not written
+    [`${A.dom(3)}|${t2}`]: "name", // nobody at the first role, someone at the second
+    [`${A.dom(4)}|${t1}`]: "other_name", // someone Clay names otherwise at the first role (matched back nowhere), nobody at the second
+  };
+  await pool.query(`INSERT INTO clay_client_records (client_tag, kind, clay_id, demo, outcome) VALUES ($1, 'people', $2, false, 'already_held')`,
+    [A.tag, String(demoAtPerson(A.dom(2), t1).clay_profile_id)]);
+  // While the first page is asked for: someone being worked appears under the fifth company, and a usable person under the sixth.
+  rig.hooks.onRun = async () => {
+    rig.hooks.onRun = null;
+    await pRow(A.tables.people, "cltest-r3a:busy5", { company_row: String(A.rows[5]), client_tag: A.tag }, { status: "held" });
+    const u6 = await pRow(A.tables.people, "cltest-r3a:usable6", { company_row: String(A.rows[6]), client_tag: A.tag });
+    await pool.query(`INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, usable, outcome) VALUES ($1, $2, $3, $4, 'person', true, 'Approved email')`,
+      [u6, A.rows[6], A.tables.people, A.tag]);
+  };
+  await eSlice(ra.id, rig.clientFor);
+  const a1 = await eRun(ra.id);
+  const ids = Object.values(A.rows);
+  const asks1 = await asksOf(ids);
+  const p1 = await personUnder(A.tables.people, A.rows[1]);
+  const q2 = a1.queries[1];
+  check("the first role's search read to its end: 3 people (one written at the first company, one seen before at the second, one matched back nowhere for the fourth)",
+    a1.status === "running" && a1.fetched === 3 && a1.written === 1 && a1.seen_before === 1 && a1.skipped === 1 && a1.progress.skipped_why?.other_company === 1 && p1 !== null,
+    JSON.stringify(brief(a1)));
+  check("... the role marked asked at all 7 (the search ended), in the page's own statement; the first company's person kept as found; none settled (a role is left)",
+    ids.every((id) => same(asks1[id]?.roles_done, [role1.role]) && asks1[id].state === "asking" && asks1[id].last_asked_at !== null) &&
+      Number(asks1[A.rows[1]].found_row_id) === Number(p1?.id) && ids.filter((id) => id !== A.rows[1]).every((id) => asks1[id].found_row_id === null) &&
+      a1.progress.at?.asked === 7 && a1.progress.at.found === 1 && a1.progress.at.settled === 0 && same(a1.progress.at.roles, [role1.role]),
+    JSON.stringify({ asks: Object.values(asks1).map((x) => ({ r: x.company_row_id, d: x.roles_done, f: x.found_row_id, s: x.state })), at: a1.progress.at }));
+  check("... then, before the pull could finish, the second role appended (pass 2) for the third, fourth and seventh only: never the one found, the one matched back, the one being worked, the one with a usable person",
+    a1.queries.length === 2 && q2?.role === role2.role && same(q2.rows, [3, 4, 7].map((n) => A.rows[n])) && q2.pass === 2 && q2.search_id === null &&
+      q2.text.includes(`experiences.any(\n    is_current = true\n    and company.domain in ("${A.dom(3)}", "${A.dom(4)}", "${A.dom(7)}")\n`) && q2.text.includes(`"${t2}"`) &&
+      /\nlimit 1 by clay_company_id$/.test(q2.text) && a1.progress.query === 1 && a1.progress.at.pass_from === 1 && a1.progress.at.passes === 2 &&
+      a1.progress.at.mapped.length === 0 && eLogs.some((l) => l.includes(`(${A.tag}): 3 companies with nobody found asked the next role ("${role2.label}") in 1 more query`)),
+    JSON.stringify({ q: a1.queries.map((q) => ({ role: q.role, rows: q.rows, pass: q.pass })), at: a1.progress.at }));
+  await eSlice(ra.id, rig.clientFor);
+  const a2 = await eRun(ra.id);
+  const asks2 = await asksOf(ids);
+  const p3 = await personUnder(A.tables.people, A.rows[3]);
+  check("the second role's search read: someone at the third, nobody at the fourth and seventh; nothing left to ask, so the pull is done, its words naming the role reached",
+    a2.status === "done" && a2.fetched === 4 && a2.written === 2 && p3 !== null && a2.queries.length === 2 &&
+      a2.stop_reason === `Every role asked: Clay was asked about 7 of the client's companies, role by role up to "${role2.label}", and someone new was found at 2 of them.`,
+    JSON.stringify(brief(a2)));
+  check("... the fourth and seventh settled all_roles (every role asked, nobody written), the third found at the second role, the others asking with the first role done",
+    [4, 7].every((n) => asks2[A.rows[n]]?.state === "settled" && asks2[A.rows[n]].settled_why === "all_roles" && asks2[A.rows[n]].settled_at !== null &&
+      same(asks2[A.rows[n]].roles_done, [role1.role, role2.role]) && asks2[A.rows[n]].found_row_id === null) &&
+      same(asks2[A.rows[3]]?.roles_done, [role1.role, role2.role]) && Number(asks2[A.rows[3]].found_row_id) === Number(p3?.id) && asks2[A.rows[3]].state === "asking" &&
+      [1, 2, 5, 6].every((n) => same(asks2[A.rows[n]]?.roles_done, [role1.role]) && asks2[A.rows[n]].state === "asking"),
+    JSON.stringify(Object.values(asks2).map((x) => ({ r: x.company_row_id, d: x.roles_done, f: x.found_row_id, s: x.state, w: x.settled_why }))));
+  check("... its counters: companies asked a role 10, found 2, settled 2, the roles reached, two passes; how its people were matched back (other_company by tier)",
+    a2.progress.at?.asked === 10 && a2.progress.at.found === 2 && a2.progress.at.settled === 2 && same(a2.progress.at.roles, [role1.role, role2.role]) &&
+      a2.progress.at.passes === 2 && same(a2.progress.matched, { domain: 0, registrable: 0, name: 3, past_job: 0, tie: 0, none: 1 }) &&
+      a2.progress.skipped_why?.other_company === 1,
+    JSON.stringify({ at: a2.progress.at, m: a2.progress.matched }));
+
+  section("P10b. The next pull: a company carries its round on at its next role, one settled within 90 days is left, and after that a new round begins");
+  const rb = (await r2Start(A.tag, { size: 40 })).run;
+  check("the next Start asks only the second company, at the second role; the others have someone found or being worked, a usable person, or were settled lately",
+    rb?.queries?.length === 1 && rb.queries[0].role === role2.role && same(rb.queries[0].rows, [A.rows[2]]) && (await r2Ask(A.rows[2]))?.last_run_id === rb.id,
+    JSON.stringify(rb?.queries?.map((q) => ({ role: q.role, rows: q.rows })) ?? rb));
+  const db2 = await eDrive(rb.id, r3Rig().clientFor);
+  const ask2 = await r2Ask(A.rows[2]);
+  check("... nobody there at the second role, its last: settled all_roles, and the pull is done",
+    db2.status === "done" && ask2?.state === "settled" && ask2.settled_why === "all_roles" && same(ask2.roles_done, [role1.role, role2.role]) && db2.progress.at?.settled === 1,
+    JSON.stringify({ d: brief(db2), ask2 }));
+  await pool.query(`UPDATE clay_company_asks SET settled_at = now() - interval '100 days' WHERE company_row_id = $1 AND demo = false`, [A.rows[4]]);
+  const rc = (await r2Start(A.tag, { size: 40 })).run;
+  const ask4 = await r2Ask(A.rows[4]);
+  check("a company settled 100 days ago (past recheck_days, 90) begins a new round at the first role; the ones settled lately are left",
+    rc?.queries?.length === 1 && rc.queries[0].role === role1.role && same(rc.queries[0].rows, [A.rows[4]]) && ask4?.state === "asking" && ask4.roles_done.length === 0 &&
+      ask4.last_run_id === rc.id && (await r2Ask(A.rows[7]))?.state === "settled" && (await r2Ask(A.rows[2]))?.state === "settled",
+    JSON.stringify({ q: rc?.queries?.map((q) => ({ role: q.role, rows: q.rows })), ask4 }));
+  await cancelClayRun(pool, { id: rc.id });
+
+  section("P10c. A pull ending on its size part way through a batch: only the company that returned someone has its role marked; the other carries it on");
+  const D = await client(R3_TAGS.stops);
+  await D.add(1, 2);
+  const rd = (await r2Start(D.tag, { size: 2 })).run;
+  const dRole = rd.filters.parts.roles[0].role;
+  const gd = scriptedRig({ pages: [[personAt(941, D.dom(1)), personAt(942, D.dom(1))], [personAt(943, D.dom(2))]] });
+  const dd = await eDrive(rd.id, gd.clientFor);
+  const [d1, d2] = [await r2Ask(D.rows[1]), await r2Ask(D.rows[2])];
+  check("two people at the first company (one written, one past the room) use the size (2) with the search not ended: done, in words; the first company's role marked, the second's not",
+    dd.status === "done" && dd.fetched === 2 && dd.written === 1 && dd.over_room === 1 &&
+      (dd.stop_reason ?? "").startsWith("The pull has the results it asked for (2): Clay was asked about 2 of the client's companies, role by role up to ") &&
+      (dd.stop_reason ?? "").includes("The companies not yet asked every role carry on in the next pull.") &&
+      same(d1?.roles_done, [dRole]) && d1.found_row_id !== null && d2?.roles_done.length === 0 && d2.state === "asking" && d2.last_asked_at === null,
+    JSON.stringify({ d: brief(dd), d1, d2 }));
+  const dNext = await atCompaniesRead(pool, { tag: D.tag, roles: rd.filters.parts.roles.map((r) => r.role) });
+  check("... the next pull asks the second company again at the same role (carrying its round on); the first has someone being worked",
+    dNext?.companies.length === 1 && dNext.companies[0].row_id === D.rows[2] && dNext.companies[0].resuming === true && dNext.companies[0].role === dRole,
+    JSON.stringify(dNext?.companies));
+
+  section("P10d. The stops as run 1 has them: the reserve, Clay's pause after a 402, three lost pages in a row");
+  await D.add(3, 4);
+  const rr = (await r2Start(D.tag, { size: 40 })).run;
+  const rrRows = rr.queries.flatMap((q) => q.rows);
+  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 900, remaining: 100, resets_at: RESET }) });
+  const dr = await eDrive(rr.id, r3Rig().clientFor);
+  const asksR = await asksOf(rrRows);
+  check("the reserve: stopped before any page, in the reserve's words; its companies (the one carrying its round on first) asking, nothing marked",
+    same(rrRows, [D.rows[2], D.rows[3], D.rows[4]]) && dr.status === "stopped" && /pulling more would leave under 15% of Clay's search results/.test(dr.stop_reason ?? "") &&
+      dr.fetched === 0 && rrRows.every((id) => asksR[id]?.state === "asking" && asksR[id].roles_done.length === 0 && asksR[id].last_run_id === rr.id),
+    JSON.stringify({ rows: rrRows, d: brief(dr) }));
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+  const rp = (await r2Start(D.tag, { size: 40 })).run;
+  const gp = r3Rig();
+  gp.state.faults.push({ on: "run", status: 402, message: "Your workspace has used its period result limit of 1,000,000 results. The limit resets at 2099-01-01T00:00:00.000Z." });
+  await eSlice(rp.id, gp.clientFor);
+  const dp = await eRun(rp.id);
+  const paused = await readClayQuota(pool, { workspaceId: E_WS });
+  const asksP = await asksOf(rrRows);
+  check("Clay's 402: the workspace paused, the pull waiting (not ended), its companies unmarked",
+    dp.status === "running" && Boolean(dp.progress.waiting?.why) && paused?.pause?.paused === true && rrRows.every((id) => asksP[id]?.roles_done.length === 0 && asksP[id].last_run_id === rp.id),
+    JSON.stringify({ d: brief(dp), w: dp.progress.waiting, pause: paused?.pause }));
+  await clearClayPause(pool, { workspaceId: E_WS });
+  const dp2 = await eDrive(rp.id, gp.clientFor);
+  const asksP2 = await asksOf(rrRows);
+  check("... the pause cleared, it goes on: each company asked both roles, nobody there, each settled all_roles",
+    dp2.status === "done" && rrRows.every((id) => asksP2[id]?.state === "settled" && asksP2[id].settled_why === "all_roles") && dp2.progress.at?.settled === 3,
+    JSON.stringify(brief(dp2)));
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+  await D.add(5);
+  const rl = (await r2Start(D.tag, { size: 400 })).run;
+  const gl = r3Rig();
+  for (let i = 0; i < 6; i++) gl.state.faults.push({ on: "run", status: 500, billed: true });
+  const dl = await eDrive(rl.id, gl.clientFor);
+  check("three pages lost in a row (each asked again once, both possibly charged): stopped in run 1's words, the results counted as possibly used, nothing marked",
+    same(rl.queries.flatMap((q) => q.rows), [D.rows[5]]) && dl.status === "stopped" && /lost 3 times in a row/.test(dl.stop_reason ?? "") && dl.lost_results > 0 &&
+      dl.fetched === 0 && (await r2Ask(D.rows[5]))?.roles_done.length === 0,
+    JSON.stringify(brief(dl)));
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+
+  section("P10e. Within the 100 queries a pull holds: the next role takes only the room left; the rest wait for the next pull, never over 100");
+  await switches({ extra: { at_companies: { batch_ids: 1 } } });
+  const E = await client(R3_TAGS.cap);
+  await E.add(1, 2, 3, 4, 5);
+  const re = (await r2Start(E.tag, { size: 40 })).run;
+  // run 2's numbers back to their defaults (the settings merge by key, so the block is replaced whole)
+  await switches({ extra: { at_companies: {} } });
+  // As if 93 queries had been read before these five (one company a query): 98 in all, room for 2 more.
+  const dummy = { text: "select from people", base: "select from people", role: re.queries[0].role, rows: [], domains: [], search_id: "cltest-read" };
+  await pool.query(`UPDATE clay_runs SET queries = $2::jsonb, progress = $3::jsonb WHERE id = $1`,
+    [re.id, JSON.stringify([...Array.from({ length: 93 }, () => dummy), ...re.queries]), JSON.stringify({ query: 93 })]);
+  const de = await eDrive(re.id, r3Rig().clientFor, { limit: 60 });
+  const asksE = await asksOf(Object.values(E.rows));
+  const [e1, e2] = re.filters.parts.roles.map((r) => r.role);
+  check("five companies, one a query, nobody at the first role: the second (and last) role for the first two only (room for 2), the 100 queries full, never more; three wait",
+    re.queries.length === 5 && re.filters.batch_ids === 1 && de.status === "done" && de.queries.length === 100 &&
+      same(de.queries.slice(98).map((q) => q.rows), [[E.rows[1]], [E.rows[2]]]) && de.queries.slice(98).every((q) => q.role === e2 && q.pass === 2) &&
+      [1, 2].every((n) => asksE[E.rows[n]]?.state === "settled") && [3, 4, 5].every((n) => asksE[E.rows[n]]?.state === "asking" && same(asksE[E.rows[n]].roles_done, [e1])) &&
+      de.progress.at?.waiting === 3 && (de.stop_reason ?? "").startsWith("Done for now: Clay was asked about 5 of the client's companies, role by role up to ") &&
+      (de.stop_reason ?? "").endsWith(" 3 companies wait for the next pull, which carries each on where this one left off (the pull's size, the 100 queries a pull holds, or a search Clay cut short)."),
+    JSON.stringify({ n: de.queries.length, tail: de.queries.slice(96).map((q) => ({ role: q.role, rows: q.rows })), d: brief(de) }));
+
+  section("P10f. Within the results left: the next role asks at most as many companies as the pull has results left (one person a company)");
+  const F = await client(R3_TAGS.size);
+  await F.add(1, 2, 3, 4);
+  const rf = (await r2Start(F.tag, { size: 6 })).run;
+  const gf = r3Rig();
+  const tf = rf.filters.parts.roles[0].titles[0];
+  gf.state.atByDomain = Object.fromEntries([1, 2, 3, 4].map((n) => [`${F.dom(n)}|${tf}`, "other_name"]));
+  const df = await eDrive(rf.id, gf.clientFor);
+  check("four people Clay names otherwise at the first role (4 of the 6 results, matched back nowhere): the second role for two companies only, two wait; never past the size",
+    df.status === "done" && df.fetched === 4 && df.fetched + df.lost_results <= 6 && df.queries.length === 2 && same(df.queries[1].rows, [F.rows[1], F.rows[2]]) &&
+      df.progress.at?.waiting === 2 && df.progress.skipped_why?.other_company === 4 && (await r2Ask(F.rows[3]))?.state === "asking",
+    JSON.stringify({ q: df.queries.map((q) => q.rows), d: brief(df) }));
+
+  section("P10g. A search expired (404): made again from run 2's own base, its companies kept in the job's block, the people at them left out first");
+  const G = await client(R3_TAGS.remake);
+  await G.add(1, 2);
+  // Someone who finished at the first company with no usable email: still no good lead, so it is asked, its person left out first.
+  const heldG = await pRow(G.tables.people, "cltest-r3g:held1", {
+    find_people_from_linkedin_company_url: { name: "Held Gee", url: "https://www.linkedin.example/in/cltest-r3g-held1/" }, company_row: String(G.rows[1]), client_tag: G.tag, found_by: "clay",
+  });
+  await pool.query(`INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, usable, outcome) VALUES ($1, $2, $3, $4, 'person', false, 'No email yet')`,
+    [heldG, G.rows[1], G.tables.people, G.tag]);
+  // A newer person of the client's, at no company asked about: the table's newest, never before the batch's own people.
+  await pRow(G.tables.people, "cltest-r3g:newer", { find_people_from_linkedin_company_url: { name: "Newer Zed", url: "https://www.linkedin.example/in/cltest-r3g-newer/" }, client_tag: G.tag });
+  const rg = (await r2Start(G.tag, { size: 40 })).run;
+  const gg = r3Rig();
+  gg.hooks.onRun = (searchId) => {
+    gg.hooks.onRun = null;
+    gg.tx.expire(searchId);
+  };
+  await eSlice(rg.id, gg.clientFor);
+  const g1 = await eRun(rg.id);
+  const qg = g1.queries[0];
+  check("the search expired at its first page: made again (remade once), no search yet; its text its own base with the companies in the job's block, the person at the first company left out first, within run 2's longest query",
+    g1.status === "running" && qg.search_id === null && qg.remade === 1 && g1.progress.remade?.["0"] === 1 &&
+      qg.text.startsWith(qg.base.replace(/\nlimit 1 by clay_company_id$/, "")) && qg.text.includes(`and company.domain in ("${G.dom(1)}", "${G.dom(2)}")\n`) &&
+      /\n {2}and clay\.exclude_people_identifiers\(\("https:\/\/www\.linkedin\.example\/in\/cltest-r3g-held1"/.test(qg.text) && /\nlimit 1 by clay_company_id$/.test(qg.text) &&
+      qg.text.length <= rg.filters.parts.queryChars,
+    JSON.stringify({ d: brief(g1), q: { ...qg, text: qg.text.slice(0, 260) } }));
+  const g2 = await eDrive(rg.id, gg.clientFor);
+  check("... and the pull goes on to its end", g2.status === "done" && (await r2Ask(G.rows[2]))?.settled_why === "all_roles", JSON.stringify(brief(g2)));
+
+  section("P10h. Cancelled during run 2: nothing more is asked; the company that returned someone has its role marked, the other carries its round on");
+  await G.add(3, 4);
+  const rh = (await r2Start(G.tag, { size: 40 })).run;
+  const gRole = rh.filters.parts.roles[0].role;
+  const gh = scriptedRig({ pages: [[personAt(944, G.dom(3))], [personAt(945, G.dom(4))]] });
+  await eSlice(rh.id, gh.clientFor);
+  await cancelClayRun(pool, { id: rh.id });
+  await eSlice(rh.id, gh.clientFor);
+  const dh = await eRun(rh.id);
+  const [h3, h4] = [await r2Ask(G.rows[3]), await r2Ask(G.rows[4])];
+  check("cancelled after its first page: one person read and written, nothing asked after; the third company's role marked, the fourth's not, both still asking",
+    same(rh.queries.flatMap((q) => q.rows), [G.rows[3], G.rows[4]]) && dh.status === "cancelled" && dh.fetched === 1 && dh.written === 1 && gh.script.asked.length === 1 &&
+      same(h3?.roles_done, [gRole]) && h3.found_row_id !== null && h4?.roles_done.length === 0 && h3.state === "asking" && h4.state === "asking",
+    JSON.stringify({ d: brief(dh), h3, h4 }));
+
+  section("P10i. A lead run's stamp on run-2 rows, the asks kept as any run-2 pull keeps them");
+  await G.add(5);
+  const link = { id: randomUUID(), step: "people_linkedin" };
+  const ri = (await r2Start(G.tag, { size: 40, clientRun: link })).run;
+  const gi = r3Rig();
+  gi.state.atByDomain = { [G.dom(5)]: "name" };
+  const di = await eDrive(ri.id, gi.clientFor);
+  const p5 = await personUnder(G.tables.people, G.rows[5]);
+  const stamped = await all(`SELECT client_run_id FROM enrich_rows WHERE table_id = $1 AND source_id = $2`, [ri.table_id, ri.source_id]);
+  check("a run-2 pull a lead run started: its People row carries the run's id; its companies (the fourth carrying its round on) asked and kept as any run 2's",
+    ri.filters.client_run?.id === link.id && same(ri.queries[0].rows, [G.rows[4], G.rows[5]]) && di.status === "done" && stamped.length === 1 && stamped[0].client_run_id === link.id &&
+      p5?.client_run_id === link.id && Number((await r2Ask(G.rows[5]))?.found_row_id) === Number(p5?.id) && (await r2Ask(G.rows[4]))?.settled_why === "all_roles",
+    JSON.stringify({ d: brief(di), stamped }));
+
+  section("P10i2. Cancelled while a page is asked for, the next pull started meanwhile: the page Clay answered is written, and it never marks the next pull's asks rows");
+  await G.add(6, 7);
+  const rx = (await r2Start(G.tag, { size: 40 })).run;
+  const gx = r3Rig();
+  gx.state.atByDomain = { [G.dom(6)]: "name" };
+  /** @type {any} */
+  let ry = null;
+  gx.hooks.onRun = async () => {
+    gx.hooks.onRun = null;
+    await cancelClayRun(pool, { id: rx.id });
+    ry = (await r2Start(G.tag, { size: 40 })).run;
+  };
+  await eSlice(rx.id, gx.clientFor);
+  const dx = await eRun(rx.id);
+  const [x6, x7] = [await r2Ask(G.rows[6]), await r2Ask(G.rows[7])];
+  check("the first pull cancelled with its page written (the sixth company's person); the second pull took both companies, and their asks rows are its own, unmarked",
+    same(rx.queries.flatMap((q) => q.rows), [G.rows[6], G.rows[7]]) && dx.status === "cancelled" && dx.fetched === 1 && dx.written === 1 && ry?.status === "queued" &&
+      same(ry.queries.flatMap((q) => q.rows), [G.rows[6], G.rows[7]]) && x6?.last_run_id === ry.id && x7?.last_run_id === ry.id && x6.roles_done.length === 0 &&
+      x7.roles_done.length === 0 && x6.found_row_id === null && !(dx.progress.at?.asked),
+    JSON.stringify({ d: brief(dx), ry: ry?.id, x6, x7 }));
+  if (ry) await cancelClayRun(pool, { id: ry.id });
+
+  section("P10j. A run-1 pull works as before beside run 2's asks: no asks row touched, no next role, run 1's words");
+  const H = await client(R3_TAGS.raw);
+  await H.add(1);
+  const rh2 = (await r2Start(H.tag, { size: 40 })).run;
+  await cancelClayRun(pool, { id: rh2.id });
+  const askH = await r2Ask(H.rows[1]);
+  const r1h = (await pStart(H.tag, { size: 40 })).run;
+  const gr = scriptedRig({ pages: [[fakePerson(951, { company: demoCompanyName(H.dom(1)), domain: H.dom(1) })]] });
+  const dr1 = await eDrive(r1h.id, gr.clientFor);
+  const words1 = r1h.queries.length > 1 ? "All matches pulled: Clay had no more people for these searches." : "All matches pulled: Clay had no more people for this search.";
+  check("run 1 (no phase): done after its last query in run 1's words, no progress.at, no query added, the person written; the client's asks row as it was",
+    !r1h.filters.phase && dr1.status === "done" && dr1.stop_reason === words1 && !("at" in (dr1.progress ?? {})) && dr1.queries.length === r1h.queries.length &&
+      dr1.written === 1 && askH?.state === "asking" && same(await r2Ask(H.rows[1]), askH),
+    JSON.stringify({ d: brief(dr1), askH }));
+
+  section("P10k. A client with no places: run 2 through the engine to its end, its person under the company asked about");
+  const B = await client(R3_TAGS.noplace);
+  await B.add(1, 2);
+  const rbp = (await r2Start(B.tag, { size: 40 })).run;
+  const gb = r3Rig();
+  gb.state.atByDomain = { [B.dom(1)]: "name" };
+  const dbp = await eDrive(rbp.id, gb.clientFor);
+  check("done: the first company's person written under it, the second asked both roles and settled",
+    rbp?.filters?.parts?.places?.[0]?.states === null && dbp.status === "done" && dbp.written === 1 && (await personUnder(B.tables.people, B.rows[1])) !== null &&
+      (await r2Ask(B.rows[2]))?.settled_why === "all_roles" && dbp.queries.length === 2,
+    JSON.stringify(brief(dbp)));
+
+  section("P10l. A query Clay refuses when it is made (400): split in two inside its entry, down to one company, the refused web address settled with Clay's words");
+  const C = await client(R3_TAGS.split);
+  await C.add(1, 2, 3, 4);
+  const rs = (await r2Start(C.tag, { size: 40 })).run;
+  const cRole = rs.filters.parts.roles[0].role;
+  const gs = r3Rig();
+  const words3 = `Invalid company domain: ${C.dom(3)}`;
+  gs.state.refuse = [{ on: "create", match: `"${C.dom(3)}"`, message: words3 }];
+  gs.state.atByDomain = { [C.dom(1)]: "name", [C.dom(2)]: "name", [C.dom(4)]: "name" };
+  const ds = await eDrive(rs.id, gs.clientFor);
+  const asksS = await asksOf(Object.values(C.rows));
+  const made = gs.creates();
+  const listed = (q) => /company\.domain in \(([^()]*)\)/.exec(q)?.[1] ?? "";
+  check("refused with all four, then halved: the first two asked, the other two refused again and halved, the third refused alone (a query of its role taken), the fourth asked; 5 searches made, the one entry never more",
+    ds.status === "done" && same(made.map(listed), [
+      [1, 2, 3, 4].map((n) => `"${C.dom(n)}"`).join(", "), [1, 2].map((n) => `"${C.dom(n)}"`).join(", "), [3, 4].map((n) => `"${C.dom(n)}"`).join(", "), `"${C.dom(3)}"`, `"${C.dom(4)}"`,
+    ]) && ds.queries.length === 1 && same(ds.queries[0].rows, [1, 2, 3, 4].map((n) => C.rows[n])) && same(ds.queries[0].piece?.rows, [C.rows[4]]) &&
+      ds.queries[0].queue?.length === 0 && ds.progress.at?.splits === 2 && ds.written === 3 && ds.lost_results === 0,
+    JSON.stringify({ made: made.map(listed), q: ds.queries.map((q) => ({ rows: q.rows, piece: q.piece, queue: q.queue })), d: brief(ds) }));
+  check("... the third settled refused, Clay's words on its asks row and in the pull's progress and words; the others marked asked, each with its person found",
+    asksS[C.rows[3]]?.state === "settled" && asksS[C.rows[3]].settled_why === "refused" && asksS[C.rows[3]].refused === words3 && asksS[C.rows[3]].roles_done.length === 0 &&
+      [1, 2, 4].every((n) => same(asksS[C.rows[n]]?.roles_done, [cRole]) && asksS[C.rows[n]].found_row_id !== null) && ds.progress.at.refused === 1 &&
+      same(ds.progress.at.refused_list.map((x) => [x.row_id, x.domain, x.words]), [[C.rows[3], C.dom(3), words3]]) &&
+      (ds.stop_reason ?? "").includes(" Clay refused 1 web address, each settled with Clay's words.") &&
+      eLogs.some((l) => l.includes(`Clay refused a query about 4 companies (role "${rs.filters.parts.roles[0].label}"), so it was split in two`)),
+    JSON.stringify({ asks: Object.values(asksS).map((x) => ({ r: x.company_row_id, d: x.roles_done, s: x.state, w: x.settled_why, ref: x.refused })), at: ds.progress.at }));
+
+  section("P10m. Refused on a search's first page (a validation error on run): split the same way, no result charged; the next role added before a page");
+  await C.add(5, 12, 6); // rows in this order, so the one refused is asked last
+  const rt = (await r2Start(C.tag, { size: 40 })).run;
+  const gt = r3Rig();
+  const words6 = "Validation error: a made-up refusal of this search's first page";
+  gt.state.refuse = [{ on: "run", match: `"${C.dom(6)}"`, message: words6 }];
+  gt.state.atByDomain = { [C.dom(5)]: "name" };
+  const dt = await eDrive(rt.id, gt.clientFor);
+  const ask6 = await r2Ask(C.rows[6]);
+  check("the three refused at their first page: halved; the first two asked (the fifth's person written, nobody at the twelfth), the sixth's first page refused alone (a query of its role taken): settled refused with Clay's words",
+    same(rt.queries[0].rows, [5, 12, 6].map((n) => C.rows[n])) && dt.status === "done" && dt.progress.at?.splits === 1 && dt.progress.at.refused === 1 && ask6?.settled_why === "refused" &&
+      ask6.refused === words6 && (await r2Ask(C.rows[5]))?.found_row_id !== null && dt.fetched === 1 && dt.lost_results === 0,
+    JSON.stringify({ d: brief(dt), ask6 }));
+  check("... the entry ended on that refusal with every query read, so the next slice added the next role (before a page) for the twelfth, open, which then settled all_roles",
+    dt.queries.length === 2 && dt.queries[1].role === rt.filters.parts.roles[1].role && same(dt.queries[1].rows, [C.rows[12]]) && gt.creates().length === 4 &&
+      (await r2Ask(C.rows[12]))?.settled_why === "all_roles",
+    JSON.stringify({ q: dt.queries.map((q) => ({ role: q.role, rows: q.rows })), made: gt.creates().length }));
+
+  section("P10m2. A 400 on a later page of a search Clay has taken ends the pull in error with Clay's words, as run 1's does (nothing split)");
+  await B.add(3, 4);
+  const rk = (await r2Start(B.tag, { size: 40 })).run;
+  const gk = scriptedRig({ pages: [[personAt(946, B.dom(3))], [personAt(947, B.dom(4))]] });
+  await eSlice(rk.id, gk.clientFor);
+  gk.tx.state.faults.push({ on: "run", status: 400, message: "Made-up refusal of a later page" });
+  await eSlice(rk.id, gk.clientFor);
+  const dk = await eRun(rk.id);
+  check("its second page refused: the pull ended in error with Clay's words; no split, nothing settled refused",
+    same(rk.queries.flatMap((q) => q.rows), [B.rows[3], B.rows[4]]) && dk.status === "error" && (dk.last_error ?? "").includes('Clay said: "Made-up refusal of a later page"') &&
+      dk.fetched === 1 && !(dk.progress.at?.splits) && !(dk.progress.at?.refused) && (await r2Ask(B.rows[4]))?.state === "asking",
+    JSON.stringify(brief(dk)));
+
+  section("P10n. Refused alone before any query of its role was taken: held as suspect, then settled refused once Clay takes the next one");
+  await C.add(7, 8);
+  const rv = (await r2Start(C.tag, { size: 40 })).run;
+  const gv = r3Rig();
+  const words7 = `Invalid company domain: ${C.dom(7)}`;
+  gv.state.refuse = [{ on: "create", match: `"${C.dom(7)}"`, message: words7 }];
+  gv.state.atByDomain = { [C.dom(8)]: "name" };
+  await eSlice(rv.id, gv.clientFor); // refused with both: halved
+  await eSlice(rv.id, gv.clientFor); // the seventh refused alone, no query of its role taken: suspect
+  const v2 = await eRun(rv.id);
+  const ask7 = await r2Ask(C.rows[7]);
+  check("the seventh refused alone with no query of its role taken yet: held as suspect, not settled, the eighth next",
+    v2.status === "running" && Number(v2.progress.at?.suspect?.row_id) === C.rows[7] && v2.progress.at.suspect.words === words7 && ask7?.state === "asking" &&
+      v2.progress.at.refused === 0 && same(v2.queries[0].piece?.rows, [C.rows[8]]),
+    JSON.stringify({ d: brief(v2), ask7, piece: v2.queries[0].piece }));
+  const dv = await eDrive(rv.id, gv.clientFor);
+  const ask7b = await r2Ask(C.rows[7]);
+  check("... the eighth's query taken: the seventh then settled refused with Clay's words, the suspect cleared, the pull done",
+    dv.status === "done" && dv.progress.at?.suspect === null && dv.progress.at.refused === 1 && ask7b?.settled_why === "refused" && ask7b.refused === words7 &&
+      eLogs.some((l) => l.includes(`Clay refused ${C.dom(7)} alone and took another query of the role`)),
+    JSON.stringify({ d: brief(dv), ask7b }));
+
+  section("P10o. A query refused for another reason (its role's own filters): one company tried alone twice, then the pull ends in error with Clay's words, nothing settled");
+  await C.add(9, 10, 11);
+  const ru = (await r2Start(C.tag, { size: 40 })).run;
+  const gu = r3Rig();
+  const wordsU = "Unknown value for job_title";
+  gu.state.refuse = [{ on: "create", match: `"${ru.filters.parts.roles[0].titles[0]}"`, message: wordsU }];
+  const du = await eDrive(ru.id, gu.clientFor);
+  const asksU = await asksOf([9, 10, 11].map((n) => C.rows[n]));
+  check("refused with three, then two, then the ninth and the tenth alone, no query of the role taken: the pull ended in error naming both, with Clay's words; 4 searches tried, no result asked",
+    same(ru.queries[0].rows, [9, 10, 11].map((n) => C.rows[n])) && du.status === "error" && gu.creates().length === 4 && du.fetched === 0 &&
+      (du.last_error ?? "").includes(`(${C.dom(9)}, then ${C.dom(10)})`) && (du.last_error ?? "").endsWith(`Clay said: "${wordsU}"`) &&
+      [9, 10, 11].every((n) => asksU[C.rows[n]]?.state === "asking" && asksU[C.rows[n]].roles_done.length === 0),
+    JSON.stringify({ d: brief(du), made: gu.creates().map(listed) }));
+
+  section("P10p. A search Clay cuts short at its own allowance: only the company that returned someone has its role marked; the rest carry it on in the next pull");
+  const J = await client(R3_TAGS.cut);
+  await J.add(1, 2, 3);
+  const rj = (await r2Start(J.tag, { size: 40 })).run;
+  const gj = r3Rig({ searchLimit: 1 });
+  gj.state.atByDomain = { [J.dom(1)]: "name", [J.dom(2)]: "name", [J.dom(3)]: "name" };
+  const dj = await eDrive(rj.id, gj.clientFor);
+  const asksJ = await asksOf(Object.values(J.rows));
+  const jRole = rj.filters.parts.roles[0].role;
+  check("one person read before the search's own allowance (1) ran out (Clay: no more, nothing left of it): the first company's role marked, the other two not and not asked a next role; both wait, in words",
+    same(rj.queries.flatMap((q) => q.rows), [1, 2, 3].map((n) => J.rows[n])) && dj.status === "done" && dj.fetched === 1 && dj.queries.length === 1 &&
+      same(asksJ[J.rows[1]]?.roles_done, [jRole]) && [2, 3].every((n) => asksJ[J.rows[n]]?.roles_done.length === 0 && asksJ[J.rows[n]].state === "asking") &&
+      dj.progress.at?.waiting === 2 && (dj.stop_reason ?? "").startsWith("Done for now: Clay was asked about 3 of the client's companies") &&
+      (dj.stop_reason ?? "").includes(" 2 companies wait for the next pull, which carries each on where this one left off"),
+    JSON.stringify({ d: brief(dj), asks: Object.values(asksJ).map((x) => ({ r: x.company_row_id, d: x.roles_done, s: x.state })) }));
+
+  section("P10q. Three roles, passes mixed: a round carried on whose earlier person ended with no usable email is still asked its next role in the same pull");
+  const I = await client(R3_TAGS.three);
+  await pool.query(`UPDATE client_linkedin_settings SET clay_filters = jsonb_set(clay_filters, '{titles}', $2::jsonb) WHERE client_tag = $1 AND kind = 'people'`,
+    [I.tag, JSON.stringify(["Facilities Manager", "Chief Operating Officer", "Owner"])]);
+  await I.add(1, 2);
+  const settingsI = settingsFrom(await all(`SELECT key, value FROM enrich_settings`));
+  const iPlan = await inTx(pool, async (c) => {
+    const people = await clayPlan(c, { tag: I.tag, kind: "people", settings: settingsI });
+    return atCompaniesPlan(c, { tag: I.tag, settings: settingsI, people, held: "none" });
+  });
+  const iRoles = iPlan.parts.roles.map((r) => r.role);
+  // The first company's round began 20 days ago: its first role asked, someone written there who finished with no usable email.
+  const earlier = await pRow(I.tables.people, "cltest-r3i:earlier1", { company_row: String(I.rows[1]), client_tag: I.tag });
+  await pool.query(`INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, usable, outcome) VALUES ($1, $2, $3, $4, 'person', false, 'No email found')`,
+    [earlier, I.rows[1], I.tables.people, I.tag]);
+  await pool.query(
+    `INSERT INTO clay_company_asks (company_row_id, demo, client_tag, domain, roles_done, roles_total, state, found_row_id, round_started_at, last_asked_at)
+     VALUES ($1, false, $2, $3, $4, $5, 'asking', $6, now() - interval '20 days', now() - interval '20 days')`,
+    [I.rows[1], I.tag, I.dom(1), [iRoles[0]], iRoles.length, earlier]
+  );
+  const ri3 = (await r2Start(I.tag, { size: 40 })).run;
+  const di3 = await eDrive(ri3.id, r3Rig().clientFor);
+  const asksI = await asksOf([I.rows[1], I.rows[2]]);
+  const roleRows = (qs) => qs.map((q) => [q.role, q.rows]);
+  check("three roles: the first company carrying its round on is asked its second role, the new one its first; then each its next role in later passes (the earlier person no usable email: still open), never a role twice",
+    iRoles.length === 3 && same(roleRows(ri3.queries), [[iRoles[1], [I.rows[1]]], [iRoles[0], [I.rows[2]]]]) && di3.status === "done" &&
+      same(roleRows(di3.queries.slice(2)), [[iRoles[1], [I.rows[2]]], [iRoles[2], [I.rows[1]]], [iRoles[2], [I.rows[2]]]]) && di3.progress.at?.passes === 3,
+    JSON.stringify({ roles: iRoles, q: roleRows(di3?.queries ?? []), d: brief(di3) }));
+  check("... the new one settled all_roles; the first, every role asked but a person found in its round, left asking (settling it found or all_roles is the sweep's, a later step)",
+    asksI[I.rows[2]]?.state === "settled" && asksI[I.rows[2]].settled_why === "all_roles" && same(asksI[I.rows[2]].roles_done, iRoles) &&
+      asksI[I.rows[1]]?.state === "asking" && same(asksI[I.rows[1]].roles_done, iRoles) && Number(asksI[I.rows[1]].found_row_id) === earlier,
+    JSON.stringify(Object.values(asksI).map((x) => ({ r: x.company_row_id, d: x.roles_done, s: x.state, f: x.found_row_id }))));
+
+  section(`P10r. A pull that meets more lone refusals than any should (${REFUSED_MAX}): it ends in error before settling another, Clay's words kept`);
+  const K = await client(R3_TAGS.many);
+  await K.add(...Array.from({ length: 12 }, (_, i) => i + 1));
+  const rkm = (await r2Start(K.tag, { size: 40 })).run;
+  const gkm = r3Rig();
+  gkm.state.refuse = Array.from({ length: 11 }, (_, i) => ({ on: "create", match: `"${K.dom(i + 2)}"`, message: `Invalid company domain: ${K.dom(i + 2)}` }));
+  const dkm = await eDrive(rkm.id, gkm.clientFor, { limit: 80 });
+  const asksK = await asksOf(Object.values(K.rows));
+  const refusedK = Object.values(asksK).filter((a) => a.settled_why === "refused").map((a) => Number(a.company_row_id));
+  check("the first company taken, then ten refused alone, each settled with Clay's words; the eleventh not settled: the pull ended in error, naming it, with Clay's words",
+    REFUSED_MAX === 10 && same(rkm.queries.flatMap((q) => q.rows), Array.from({ length: 12 }, (_, i) => K.rows[i + 1])) && dkm.status === "error" && dkm.progress.at?.refused === 10 &&
+      same(refusedK.sort((a, b) => a - b), Array.from({ length: 10 }, (_, i) => K.rows[i + 2]).sort((a, b) => a - b)) && asksK[K.rows[12]]?.state === "asking" &&
+      same(asksK[K.rows[1]]?.roles_done, [rkm.filters.parts.roles[0].role]) && (dkm.last_error ?? "").includes(K.dom(12)) &&
+      (dkm.last_error ?? "").endsWith(`Clay said: "Invalid company domain: ${K.dom(12)}"`) && dkm.progress.at.refused_list.length === 10,
+    JSON.stringify({ d: { ...brief(dkm), at: { ...dkm.progress.at, refused_list: dkm.progress.at?.refused_list?.length } }, refused: refusedK.length }));
+
+  section("P10s. A split entry's next piece is a search of its own: its own allowance, never the spent one's");
+  const L = await client(R3_TAGS.pieces);
+  await L.add(1, 2, 3, 4);
+  const rl2 = (await r2Start(L.tag, { size: 40 })).run;
+  const gl2 = r3Rig({ searchLimit: 1 });
+  // Refused only while the second and third are in one query: the batch is halved once, and each half is taken.
+  gl2.state.refuse = [{ on: "create", match: `"${L.dom(2)}", "${L.dom(3)}"`, message: "Made-up refusal of the whole batch" }];
+  gl2.state.atByDomain = Object.fromEntries([1, 2, 3, 4].map((n) => [L.dom(n), "name"]));
+  const dl2 = await eDrive(rl2.id, gl2.clientFor);
+  const asksL = await asksOf(Object.values(L.rows));
+  const lRole = rl2.filters.parts.roles[0].role;
+  check("halved, each half cut short at its search's own allowance (1): one person from each, the first and the third, each its own search; the second and fourth wait",
+    same(rl2.queries.flatMap((q) => q.rows), [1, 2, 3, 4].map((n) => L.rows[n])) && dl2.status === "done" && dl2.fetched === 2 && dl2.written === 2 &&
+      gl2.creates().length === 3 && dl2.progress.at?.splits === 1 && [1, 3].every((n) => same(asksL[L.rows[n]]?.roles_done, [lRole]) && asksL[L.rows[n]].found_row_id !== null) &&
+      [2, 4].every((n) => asksL[L.rows[n]]?.roles_done.length === 0 && asksL[L.rows[n]].state === "asking") && dl2.progress.at.waiting === 2,
+    JSON.stringify({ d: brief(dl2), made: gl2.creates().map(listed) }));
 }
 
 // ── P9. Run 2's companies (scripts/lib/clay/companies.mjs): seeded rows, no Clay ─
@@ -3992,6 +4591,7 @@ try {
   await partR();
   await partP();
   await partR2();
+  await partP10();
   await partP9();
   await eRestore();
   await partS();

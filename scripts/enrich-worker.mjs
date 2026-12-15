@@ -216,7 +216,7 @@ import { cardsConfig, runScraperCards, safeText, SCRAPER_CARDS_CAPABILITY } from
 import { advanceClientRuns, CLIENT_RUNS_CAPABILITY, releaseLease } from "./lib/client-runs/advance.mjs";
 import { createClayHealth } from "./lib/clay/health.mjs";
 import { advanceOneClayRun, clayRunDue } from "./lib/clay/runs.mjs";
-import { CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";
+import { CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
 
 const env = process.env;
@@ -1163,8 +1163,15 @@ async function clayHealthStep() {
 // only once the loop is idle and no Clay pull is due. Upload a worker only when
 // no Clay pull is mid-page: a page Clay answered and the worker never wrote is
 // counted as possibly used, and can't be read again.
+//
+// clay_at_companies: this loop works run 2 ("Find People from LinkedIn (Clay):
+// at its companies"), role by role (runs.mjs: the next role's batches added as
+// each role's searches end, a refused query split, its companies' asks rows
+// kept), so the Find People sheet may start one (start.mjs refuses a run-2
+// pull until a heartbeat lists it).
 
 CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);
+CAPABILITIES.push(CLAY_AT_COMPANIES_CAPABILITY);
 const clayPool = new pg.Pool({
   connectionString: env.DATABASE_URL,
   max: 2,
