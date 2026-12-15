@@ -228,13 +228,16 @@ export interface ClaySearchSettings {
  * Run 2's numbers (clay_search.at_companies, 161; a missing key reads as these
  * defaults): its size in a lead run (200; 0: lead runs make no run 2), the days
  * from when a company settles before it is asked about again (90), the most
- * company domains in one query (200) and whether the query keeps to the
- * client's own states (on).
+ * company domains in one query (100, at most 500: Clay takes 1,000 inline
+ * identifiers a query, companies and held addresses together), run 2's own
+ * longest query (12,000 characters, 1,000 to 30,000; run 1 keeps query_chars)
+ * and whether the query keeps to the client's own states (on).
  */
 export interface ClayAtCompaniesSettings {
   run_size: number;
   recheck_days: number;
   batch_ids: number;
+  query_chars: number;
   state_guard: boolean;
 }
 

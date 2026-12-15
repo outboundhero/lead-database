@@ -672,6 +672,7 @@ export function cleanSettingsInput(
     diff("a lead run's Clay run 2 (people at its companies)", at0.run_size, at1.run_size, fmt);
     diff("days before Clay's run 2 asks about a company again", at0.recheck_days, at1.recheck_days, fmt);
     diff("companies in one run-2 Clay query", at0.batch_ids, at1.batch_ids, fmt);
+    diff("longest run-2 Clay query (characters)", at0.query_chars, at1.query_chars, fmt);
     diff("run 2 kept to the client's own states", at0.state_guard, at1.state_guard, said);
     claySearchChanged = changes.length > beforeClaySearch;
   }

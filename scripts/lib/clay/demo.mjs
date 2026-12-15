@@ -30,29 +30,41 @@
 // optional in Clay's spec).
 //
 // Run 2 ("Find People from LinkedIn (Clay): at its companies", query.mjs
-// atCompaniesQueries): a people query that lists companies, by
-// clay.filter_to_companies(("a", ...)) at the top (T1) or company.domain in
-// ("a", ...) in the job's block (T3), finds at most one person at each listed
-// company (limit 1 by clay_company_id), in the list's order, each with the
-// query's first title. What each company gives is `state.atVariants`
+// atCompaniesQueries): a people query that lists companies by company.domain
+// in ("a", ...) inside the job's block (T3) finds at most one person at each
+// listed company (limit 1 by clay_company_id), in the list's order, each in
+// the query's first title. Its records have Clay's real shape, as the probe
+// of 2026-12-15 (a pilot client's companies) saw it on all 39 people: the
+// matched job names its company and title, where, a start month ("2021-03")
+// and an empty end date (""), and carries NO company_domain and NO
+// is_current, so a person can be matched back to the company asked about
+// only by the company's name. What each company gives is `state.atVariants`
 // (DEMO_AT_VARIANTS unless a test sets it), taken in turn down the list:
-//   exact         the job at the listed domain (the company named by
-//                 demoCompanyName)
-//   subdomain     company_domain a subdomain of it (us.<domain>): only its
-//                 registrable domain matches
-//   name_only     no company_domain, the company's name only
-//   no_domain     no company_domain, and a name no listed company has
-//   side_job      the job that matched is a side job at another domain
-//   abroad        the job at the listed domain, the person living in another
-//                 country
-//   out_of_state  the job at the listed domain, the person living in another
-//                 state
+//   name          the company named as demoCompanyName names it (the name
+//                 the tests give its Companies row)
+//   name_variant  the same name as Clay may write it ("<name>, LLC"), which
+//                 normalizeCompanyName reads as the name
+//   other_name    Clay's own name for the company, one no listed company has
+//                 (demoOtherCompanyName): the person can't be matched back (as
+//                 2 of the probe's 4 T3 people)
+//   abroad        named, the person living in another country
+//   out_of_state  named, the person living in another state
+//   past_job      named, the job ended (an end month): never sent by Clay
+//                 for a query asking is_current = true, there for a test of
+//                 the current-job check (not in DEMO_AT_VARIANTS)
 //   nobody        nobody there
 // The same company and title always give the same person. A person the query
 // leaves out (clay.exclude_people_identifiers) is not given: the company gives
 // its next person instead (it has DEMO_AT_PEOPLE for each title), or nobody
 // once every one of them is left out, as Clay would. The stand-in reads no
-// other condition of the query (the place, the size, the keywords).
+// other condition of the query (the place, the size, the keywords). A list of
+// companies outside the job's block (clay.filter_to_companies, which run 2
+// never sends) is not read: such a query is answered as run 1's are.
+//
+// Any create whose query holds more than DEMO_INLINE_IDS_MAX inline
+// identifiers (the quoted values of its identifier calls and of
+// company.domain in, together) is refused with Clay's words, 400 "Maximum
+// 1000 inline identifiers allowed." (the probe: 1,001 refused).
 //
 // Plain JavaScript; it imports nothing of the client, so the client can import it.
 
@@ -147,12 +159,14 @@ function makePerson(search, i) {
 
 /** What the person at each company a run-2 query lists looks like, in turn down the list (`state.atVariants`). */
 export const DEMO_AT_VARIANTS = Object.freeze([
-  "exact", "subdomain", "exact", "name_only", "exact", "no_domain", "exact", "side_job", "exact", "abroad", "exact", "out_of_state", "exact", "nobody",
+  "name", "name_variant", "name", "other_name", "name", "abroad", "name", "out_of_state", "name", "nobody",
 ]);
 /** Every variant the stand-in knows. */
-const AT_VARIANTS = new Set(["exact", "subdomain", "name_only", "no_domain", "side_job", "abroad", "out_of_state", "nobody"]);
+const AT_VARIANTS = new Set(["name", "name_variant", "other_name", "abroad", "out_of_state", "past_job", "nobody"]);
 /** The people the stand-in has at a listed company for one title: the first not left out is the one given. */
 export const DEMO_AT_PEOPLE = 3;
+/** The most inline identifiers a query may hold before the stand-in refuses it, as Clay does. */
+export const DEMO_INLINE_IDS_MAX = 1000;
 
 /** The made-up name the stand-in gives the company at a domain: its first label's words, capitalized ("made-up-co-7.x.example": "Made Up Co 7"). */
 export function demoCompanyName(domain) {
@@ -183,11 +197,19 @@ function listedIn(query, re) {
 }
 
 /**
- * The companies a people query lists: clay.filter_to_companies(("a", ...)) at the top, else company.domain in ("a",
- * ...) in the job's block. Null when it lists none (run 1's queries).
+ * The companies a people query lists: company.domain in ("a", ...) inside the job's block (run 2's T3). Null when it
+ * lists none (run 1's queries; a list outside the job's block is not read).
  */
-const listedCompanies = (query) =>
-  listedIn(query, /clay\.filter_to_companies\(\(([^()]*)\)\)/i) ?? listedIn(query, /company\.domain\s+in\s+\(([^()]*)\)/i);
+const listedCompanies = (query) => listedIn(query, /experiences\.any\([^]*?\bcompany\.domain\s+in\s+\(([^()]*)\)/i);
+
+/** How many inline identifiers a query holds: the quoted values of its identifier calls and of company.domain in. */
+function inlineIds(query) {
+  let n = 0;
+  for (const m of query.matchAll(/clay\.\w+_(?:identifiers|companies)\(\(([^()]*)\)\)|company\.domain\s+in\s+\(([^()]*)\)/gi)) {
+    n += ((m[1] ?? m[2]).match(/"[^"]*"/g) ?? []).length;
+  }
+  return n;
+}
 
 /** The LinkedIn addresses a people query leaves out (clay.exclude_people_identifiers), as keys. */
 const leftOutPeople = (query) => new Set((listedIn(query, /clay\.exclude_people_identifiers\(\(([^()]*)\)\)/i) ?? []).map(urlKey));
@@ -216,7 +238,14 @@ function atSlots(query, title, turns) {
   return slots;
 }
 
-/** A person at a listed company (run 2): `slot` is the company, what it gives (a DEMO_AT_VARIANTS name) and who. */
+/** The name Clay gives a company no listed company has (variant other_name). */
+export const demoOtherCompanyName = (n) => `Clay Named Employer ${n}`;
+
+/**
+ * A person at a listed company (run 2): `slot` is the company, what it gives (a DEMO_AT_VARIANTS name) and who. In
+ * Clay's real shape (the pilot probe): the matched job has its company's name, the title, where, a start month and an
+ * empty end date (an end month for past_job), and no company_domain and no is_current.
+ */
 function makeAtPerson(search, slot) {
   const { domain, variant, n } = slot;
   const title = search.title ?? "Facilities Manager";
@@ -228,18 +257,9 @@ function makeAtPerson(search, slot) {
     : variant === "out_of_state"
       ? { city: "Elsewhere", state: here.state === "Ohio" ? "Nevada" : "Ohio", country: here.country }
       : here;
-  /** @type {Record<string, unknown>} */
-  const job = { company: demoCompanyName(domain), title, location: `${place.city}, ${place.state}`, start_date: "2021-03-01", end_date: null, company_domain: domain, is_current: true };
-  if (variant === "subdomain") job.company_domain = `us.${domain}`;
-  if (variant === "name_only") delete job.company_domain;
-  if (variant === "no_domain") {
-    delete job.company_domain;
-    job.company = `Unlisted Employer ${n}`;
-  }
-  if (variant === "side_job") {
-    job.company = `Side Job Co ${n}`;
-    job.company_domain = `side-job-${n}.clay-demo.example`;
-  }
+  const named = demoCompanyName(domain);
+  const company = variant === "name_variant" ? `${named}, LLC` : variant === "other_name" ? demoOtherCompanyName(n) : named;
+  const job = { company, title, location: `${place.city}, ${place.state}`, start_date: "2021-03", end_date: variant === "past_job" ? "2024-06" : "" };
   return {
     clay_profile_id: 720_000_000 + n,
     name: `${first} ${last}`,
@@ -409,6 +429,7 @@ export function createClayDemoTransport({
       const kind = /^select\s+from\s+people\b/i.test(query) ? "people" : /^select\s+from\s+companies\b/i.test(query) ? "companies" : null;
       if (!kind) return json(400, { message: "Only people and companies select queries are supported" });
       if (/\bcount\s*\(/i.test(query)) return json(400, { message: "Count queries are not supported" });
+      if (inlineIds(query) > DEMO_INLINE_IDS_MAX) return json(400, { message: `Maximum ${DEMO_INLINE_IDS_MAX} inline identifiers allowed.` });
       const lim = /\blimit\s+(\d+)\s*$/i.exec(query);
       const id = `search_demo_${++state.made}`;
       const title = firstValue(query, "job_title");

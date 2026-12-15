@@ -70,9 +70,10 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     Clay, and run 2's numbers (at_companies, 161, read as their defaults
 //     while the row lacks them): its size in a lead run (0 to 50,000; 0: no
 //     run 2), the days before a company is asked about again (0 to 365), the
-//     companies in one query (1 to 1,000) and the state guard. A field left
-//     out keeps its stored value; written only when it changes. No Clay key is
-//     read or sent here.
+//     companies in one query (1 to 500), its own longest query (1,000 to
+//     30,000 characters) and the state guard. A field left out keeps its
+//     stored value; written only when it changes. No Clay key is read or sent
+//     here.
 
 export const dynamic = "force-dynamic";
 

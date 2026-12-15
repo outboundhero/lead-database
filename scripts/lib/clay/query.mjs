@@ -47,10 +47,12 @@
 // Plain JavaScript: the worker, the routes and the tests share it.
 
 import { createHash } from "node:crypto";
+import { getDomain } from "tldts";
 import { clayFiltersOf } from "../aiark/clay-lists.mjs";
 import { CLEANING_DEFAULTS, condensePhrases } from "../aiark/filters.mjs";
 import { NOT_SEARCHED_FIX } from "../aiark/linkedin-settings.mjs";
 import { ROLE_ORDER, titlesByRole } from "../aiark/linkedin-requests.mjs";
+import { hostProblem } from "./companies.mjs";
 import {
   CLAY_COMPANY_SIZES, CLAY_COMPANY_TYPES, clayIndustriesFor, clayIndustry, claySeniority, COMPANY_TYPES_LEFT_OUT, isClayCountry, isClayPersonCountry, sizeParts,
 } from "./fields.mjs";
@@ -959,12 +961,11 @@ export const PEOPLE_ROLE_ORDER = Object.freeze([...ROLE_ORDER, "other", "all"]);
 //
 // The client's own companies that have no good lead yet (companies.mjs
 // atCompaniesFor: they passed its rules and their office is inside its area),
-// asked about by domain: one query for each role and batch of them. T1, until
-// the probe chooses T3 (c3's fixes 1, 11 and 12, and the check's issue 7):
+// asked about by domain: one query for each role and batch of them. The form
+// is T3, as the probe of 2026-12-15 on a pilot client's companies chose (c3's
+// fixes 1, 11 and 12, the check's issue 7, then the probe):
 //   select from people
-//   where clay.filter_to_companies(("a.example", ...))     the batch: the person's current employer, one call
-//                                                          at the top level (once a query, as Clay documents it)
-//     and ((location_country = "United States" and location_state in ("Texas", "Oklahoma"))
+//   where ((location_country = "United States" and location_state in ("Texas", "Oklahoma"))
 //          or (location_country = "Canada"))               where the person lives, per country as run 1's places
 //                                                          are: the client's countries (its rules' countries, else
 //                                                          its places' countries; neither blocks run 2), each kept
@@ -974,6 +975,8 @@ export const PEOPLE_ROLE_ORDER = Object.freeze([...ROLE_ORDER, "other", "all"]);
 //                                                          places hold all of it or it has none
 //     and experiences.any(
 //       is_current = true
+//       and company.domain in ("a.example", ...)           the batch, by registrable domain, in the SAME job as
+//                                                          the title: so the title is held at a company asked about
 //       and job_title is_similar_to (...)                   the role's titles, in the list's match (as run 1)
 //       and not (job_title contains (...))                  titles left out
 //       and seniority in (...)
@@ -989,64 +992,128 @@ export const PEOPLE_ROLE_ORDER = Object.freeze([...ROLE_ORDER, "other", "all"]);
 //     and clay.exclude_people_identifiers((...))           held addresses: the batch's companies' people first
 //                                                          (start.mjs heldPeopleAt)
 //   limit 1 by clay_company_id                             one person a company
-// T3 (only if the probe shows side jobs: people matched at a listed company
-// through a job other than the title's): the list moves into the job's block as
-// `company.domain in (...)`; nothing else changes.
+// Never clay.filter_to_companies at the top level (T1): in the probe, 14 of
+// the 29 people T1 returned held the title at no company asked about (a side
+// job or another employer, matched through some other job of theirs).
 // Left out compared with run 1: the person's city, the client's industries, its
 // keywords to find and the employer keyword exclusions. These companies already
 // passed the client's rules, and every keyword is still checked after the pull:
 // rule_match reads the pull's keyword union, which a run-2 pull keeps through
 // clayRunFilters (start.mjs atCompaniesRunFilters).
 //
+// What the probe also settled:
+//   - Clay's answer names the matched job's company by name only: none of the
+//     39 people carried matched_experiences[].company_domain or is_current. A
+//     person is matched back by company name, and the job is the current one
+//     because the query asks for is_current = true in the job's own block.
+//   - A subdomain host (bk.example.com) found nobody: every company is sent
+//     by its registrable domain (tldts, as companies.mjs reads it). Two
+//     companies of one call with the same registrable domain are both left out:
+//     the shared-domain rule (a parent, a franchise or a portal), as
+//     companies.mjs applies it across all of the client's rows. companies.mjs
+//     itself never passes a host that is not its own registrable domain (it
+//     leaves a subdomain host out), so the companies a pull asks about are
+//     sent as they are; the stripping here is for any other caller.
+//   - Clay refuses more than 1,000 inline identifiers in a query ("Maximum 1000
+//     inline identifiers allowed."; the probe counted them in
+//     clay.filter_to_companies, and nothing says company.domain in's values
+//     count any less): a run-2 query holds at most 1,000 in all, its companies
+//     and its held addresses together.
+//   - Queries of 31,979 characters were taken: run 2's longest query is its own
+//     setting, 12,000 by default (clay_search.at_companies.query_chars, 1,000
+//     to 30,000); run 1 keeps clay_search.query_chars (8,000).
+//   - More companies in a query left more people at none of them: 100 a query
+//     by default, at most 500 (clay_search.at_companies.batch_ids).
+//
 // The longest query: the held addresses give way first, then the headline and
 // about keywords; never the companies, the role's block or the guard. The
 // companies are packed into batches instead (packCompanies): at most batch_ids
-// identifiers each, the list at most 60% of the room the rest of the query
+// companies each (the held addresses then fill at most the rest of the 1,000
+// inline identifiers), the list at most 60% of the room the rest of the query
 // leaves (80%, then all of it, only while the batches of every role still to
 // ask would not fit the queries the pull has left). withHeld never packs the
 // companies: given no room it returns the query unchanged, so a list it packed
 // could be dropped without a word. A role whose block leaves no room for even
 // one company blocks run 2, in plain words.
 
-/** Run 2's company filter: one call, at a query's top level. */
-export const AT_COMPANIES_FILTER_FN = "clay.filter_to_companies";
-/** The most company identifiers in one run-2 query until the probe or the setting says otherwise (clay_search.at_companies.batch_ids). */
-export const AT_COMPANIES_BATCH_IDS = 200;
-/** The most the setting may hold (the only documented cap, 1,000, is for include_company_identifiers). */
-const AT_BATCH_IDS_MAX = 1000;
-/** Run 2's templates: T1, the company filter at the top level; T3, company.domain inside the job's block. */
-export const AT_COMPANIES_TEMPLATES = Object.freeze(["T1", "T3"]);
-/** The template run 2 uses until the probe chooses T3. */
-export const AT_COMPANIES_TEMPLATE = "T1";
+/** Run 2's company list: inside the job's block, beside the role's titles (T3). */
+export const AT_COMPANIES_FIELD = "company.domain";
+/** The form run 2's queries take (the pilot probe, 2026-12-15): the company list inside the job's block. Kept on the pull. */
+export const AT_COMPANIES_TEMPLATE = "T3";
+/** The most companies in one run-2 query unless the setting says otherwise (clay_search.at_companies.batch_ids). */
+export const AT_COMPANIES_BATCH_IDS = 100;
+/** The most the setting may hold. */
+export const AT_BATCH_IDS_MAX = 500;
+/** The most inline identifiers Clay takes in one query: run 2's companies and held addresses together. */
+export const AT_INLINE_IDS_MAX = 1000;
+/** Run 2's longest query unless the setting says otherwise (clay_search.at_companies.query_chars); run 1 keeps QUERY_CHARS. */
+export const AT_COMPANIES_QUERY_CHARS = 12000;
+/** The longest the setting may make it (the probe saw 31,979 characters taken). */
+export const AT_QUERY_CHARS_MAX = 30000;
 /** The company types run 2 leaves out: Government Agency only (fix 12). */
 export const AT_COMPANIES_TYPES_LEFT_OUT = Object.freeze(["Government Agency"]);
 /** The company list's share of the room a run-2 query leaves, grown only while the batches don't fit the queries left. */
 const AT_SHARES = Object.freeze([0.6, 0.8, 1]);
-/** A host as run 2 sends it: bare and lower case (companies.mjs sends only a host that is its own registrable domain). */
+/** A web address as run 2 reads it before its registrable domain is taken: bare and lower case. */
 const AT_HOST = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+/** Why a host companies.mjs would never let through is left out here too (hostProblem's answers, but the subdomain). */
+const AT_HOST_WHY = Object.freeze({
+  ip: "an IP address, not a domain",
+  directory: "a directory or listing site's host, not the company's own domain",
+  builder: "a website builder's host, not the company's own domain",
+  link_page: "a link page or short link, not the company's own domain",
+});
 
 /**
  * @typedef {{ role: string, label: string, titles: string[] }} AtRole
  * @typedef {{ country: string, states: string[] | null }} AtPlace
  *   states: the client's own states there (full names), or null for the whole country
  * @typedef {{
- *   template: "T1" | "T3", roles: AtRole[], titleMode: "SMART" | "WORD" | "STRICT", excludeTitles: string[], seniority: string[],
+ *   template: "T3", roles: AtRole[], titleMode: "SMART" | "WORD" | "STRICT", excludeTitles: string[], seniority: string[],
  *   typesOut: string[], sizeTop: number | null, standard: string[], countries: string[], countriesFrom: "targeting" | "places" | null,
  *   places: AtPlace[], stateGuard: boolean, perCompany: 1, queryChars: number, batchIds: number, excludeMax: number,
  *   notSent: Array<{ field: string, value: string, why: string }>, blockers: string[], notes: string[],
  * }} AtCompaniesParts
  *   What run 2's queries are built from, kept on its pull (plain data), so each role's queries are built from the same.
+ *   template: the form its queries take (T3: the company list inside the job's block), kept as a record of it
  * @typedef {{ row_id: number, domain: string, role?: string | null, roles_done?: string[] | null }} AtCompanyRow
  *   A company to ask about (companies.mjs atCompaniesFor's): its row, its domain, and, for one resuming its round, its
  *   next role and the roles asked so far
  * @typedef {{ role: string, batch: number, rows: number[], domains: string[], base: string, text: string, chars: number,
  *             keywords: number, held: number, titles: number, places: string[] }} AtCompaniesQuery
- *   batch: its number within the role (from 1); rows and domains: its Companies rows and the domains sent, in order;
- *   base: the query with no held address (what a search made again starts from); keywords and held: how many went in
+ *   batch: its number within the role (from 1); rows and domains: its Companies rows and the registrable domains sent,
+ *   in order; base: the query with no held address (what a search made again starts from); keywords and held: how many
+ *   went in
  */
 
 /** Text values, cleaned, each one Clay's query can hold, once each (case aside), in order. */
 const cleanValues = (/** @type {unknown} */ list) => caseUniq((Array.isArray(list) ? list : []).map(clean).filter((v) => v && clayValue(v)));
+
+/** Run 2's longest query: a whole number of characters from 1,000 to AT_QUERY_CHARS_MAX, else the default (12,000). */
+const atQueryChars = (/** @type {unknown} */ v) => {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1000 && n <= AT_QUERY_CHARS_MAX ? n : AT_COMPANIES_QUERY_CHARS;
+};
+
+/**
+ * The domain run 2 sends for a company's web address: its registrable domain (tldts, the public suffix list, as
+ * companies.mjs reads hosts), since Clay found nobody at a subdomain host; or why it can't be sent: not a domain, or a
+ * host companies.mjs never lets through (an IP, a directory, a website builder, a link page), so a subdomain of a
+ * website builder is never sent as the builder's own domain.
+ *
+ * @param {string} host  bare and lower case
+ * @returns {{ domain: string, why: null } | { domain: null, why: string }}
+ */
+function atDomainOf(host) {
+  const notOne = { domain: null, why: "not a domain Clay's company filter can take" };
+  if (!AT_HOST.test(host)) return notOne;
+  // hostProblem reads the host and every parent of it (a builder's or a directory's subdomain is the builder's).
+  const problem = hostProblem(host);
+  if (problem && problem !== "subdomain") return { domain: null, why: AT_HOST_WHY[/** @type {keyof typeof AT_HOST_WHY} */ (problem)] ?? notOne.why };
+  const domain = getDomain(host);
+  if (!domain || !AT_HOST.test(domain) || !clayValue(domain)) return notOne;
+  return { domain, why: null };
+}
 
 /**
  * The top of a client's size bands, each band read as sizeParts reads it (no start: 1; an end under its start: no
@@ -1113,25 +1180,23 @@ function livesIn(places) {
 const placesWords = (/** @type {AtPlace[]} */ places) => places.map((p) => (p.states ? `${p.states.join(", ")} (${p.country})` : p.country));
 
 /**
- * A run-2 query's text: the company list (quoted domains: T1 at the top, T3 in the job's block), where the person
- * lives, the role's block, the standard keywords (quoted) on the headline and about, one person a company.
+ * A run-2 query's text (T3): where the person lives, then the role's block, which holds the company list (quoted
+ * registrable domains) beside the titles, so both are the same job; the standard keywords (quoted) on the headline and
+ * about; one person a company. Never a company filter outside the job's block.
  *
- * @param {{ template: string, places: AtPlace[], titleMode: string, excludeTitles: string[], seniority: string[], typesOut: string[], sizeTop: number | null }} p
+ * @param {{ places: AtPlace[], titleMode: string, excludeTitles: string[], seniority: string[], typesOut: string[], sizeTop: number | null }} p
  * @param {AtRole} r
  * @param {string[]} ids  quoted domains
  * @param {string[]} std  quoted standard keywords
  */
 function atText(p, r, ids, std) {
-  const list = listOf(ids);
-  const t3 = p.template === "T3";
   const quoted = (/** @type {string[]} */ arr) => listOf(arr.map((v) => /** @type {string} */ (clayValue(v))));
   const conj = [];
-  if (!t3) conj.push(`${AT_COMPANIES_FILTER_FN}(${list})`);
   const guard = livesIn(p.places);
   if (guard) conj.push(guard);
   const inner = [
     "is_current = true",
-    t3 ? `company.domain in ${list}` : null,
+    `${AT_COMPANIES_FIELD} in ${listOf(ids)}`,
     r.titles.length ? `job_title ${TITLE_OP[/** @type {keyof typeof TITLE_OP} */ (p.titleMode)] ?? TITLE_OP.SMART} ${quoted(r.titles)}` : null,
     p.excludeTitles.length ? `not (job_title contains ${quoted(p.excludeTitles)})` : null,
     p.seniority.length ? `seniority in ${quoted(p.seniority)}` : null,
@@ -1151,11 +1216,12 @@ function atText(p, r, ids, std) {
  * match, titles left out and seniority, the company types left out (Government Agency only), the top of the client's
  * sizes, the standard keywords; where the people may live, from the client's rules (fix 11: its countries in Clay's
  * names, else its places' countries; each kept to the client's own states unless its places hold the country whole
- * or it has no places, or the state guard is off; check issue 7: per country); the setting's longest query,
- * identifiers a query and held addresses a query. Run 1's own blockers (no places, its queries too long) are not
- * run 2's: run 2's are no titles or seniority, no country, and, given the resolver's settings, the starter keywords
- * not loaded for a client with no row of its own (the resolver's keyword blocker, which a run-2 pull's after-pull
- * check depends on as much as run 1's).
+ * or it has no places, or the state guard is off; check issue 7: per country); run 2's own longest query
+ * (at_companies.query_chars, 12,000 unless set: never run 1's) and companies a query (at_companies.batch_ids, 100
+ * unless set, at most 500), and the held addresses a query (clay_search.exclude_max). Run 1's own blockers (no
+ * places, its queries too long) are not run 2's: run 2's are no titles or seniority, no country, and, given the
+ * resolver's settings, the starter keywords not loaded for a client with no row of its own (the resolver's keyword
+ * blocker, which a run-2 pull's after-pull check depends on as much as run 1's).
  *
  * A country of the client's with none of its places in it is left out when it has places (no company there is
  * inside its area, and run 2 asks only about companies inside it), and so is a place whose state the lead database
@@ -1165,11 +1231,11 @@ function atText(p, r, ids, std) {
  * @param {any} targeting  the client's rules (client_targeting: countries, include_locations), or null
  * @param {{ countryName: Map<string, string>, stateName: Map<string, string> }} geo
  * @param {any} settings  settingsFrom()'s value (its clay_search is read), or that clay_search
- * @param {{ tag?: string | null, effective?: any, template?: string }} [opts]
- *   effective: the resolver's people settings (linkedinSettingsFor), for the keyword blocker; template: T1 or T3
+ * @param {{ tag?: string | null, effective?: any }} [opts]
+ *   effective: the resolver's people settings (linkedinSettingsFor), for the keyword blocker
  * @returns {AtCompaniesParts}
  */
-export function atCompaniesParts(peoplePlan, targeting, geo, settings, { tag = null, effective = null, template = AT_COMPANIES_TEMPLATE } = {}) {
+export function atCompaniesParts(peoplePlan, targeting, geo, settings, { tag = null, effective = null } = {}) {
   const sent = peoplePlan?.sent;
   if (!sent || !Array.isArray(sent.roles)) throw new Error("atCompaniesParts needs the client's people plan (peopleQueryPlan)");
   const cs = settings?.clay_search ?? settings ?? {};
@@ -1182,13 +1248,13 @@ export function atCompaniesParts(peoplePlan, targeting, geo, settings, { tag = n
   /** @type {Array<{ field: string, value: string, why: string }>} */
   const notSent = [];
 
-  const queryChars = Math.max(1000, Math.floor(Number(cs?.query_chars ?? peoplePlan.queryChars) || QUERY_CHARS));
+  // Run 2's own longest query and companies a query (the probe's numbers unless set), never run 1's query_chars.
+  const queryChars = atQueryChars(at?.query_chars);
   const em = Number(cs?.exclude_max ?? peoplePlan.excludeMax ?? EXCLUDE_MAX);
   const excludeMax = Number.isFinite(em) ? Math.max(0, Math.floor(em)) : EXCLUDE_MAX;
   const bi = Number(at?.batch_ids);
   const batchIds = Number.isInteger(bi) && bi >= 1 && bi <= AT_BATCH_IDS_MAX ? bi : AT_COMPANIES_BATCH_IDS;
   const stateGuard = at?.state_guard !== false;
-  const tpl = template === "T3" ? "T3" : "T1";
 
   // The roles, in the order run 1 reads them, and the rest of the job's block.
   const titleMode = sent.titleMode === "STRICT" ? "STRICT" : sent.titleMode === "WORD" ? "WORD" : "SMART";
@@ -1292,6 +1358,9 @@ export function atCompaniesParts(peoplePlan, targeting, geo, settings, { tag = n
       `Run 2 asks Clay about ${who}'s companies that have no good lead yet, by their domain, ${roles.length > 1 ? `one role at a time in run 1's order (${roles.map((r) => r.label).join(", ")})` : "in one role"}, at most ${fmt(batchIds)} companies a query, and keeps one person a company.`
     );
     notes.push(
+      "Each query names its companies inside the job it asks for, beside the role's titles, so a person is found only where they hold the title now. Clay names that job's company but not its domain, so each person is matched back to the company asked about by its name."
+    );
+    notes.push(
       `Where the people live: ${placesWords(places).join("; ")}. The countries are ${countriesFrom === "targeting" ? "the client's rules' countries" : "its places' countries (its rules list no countries)"}; ${stateGuard ? "each is kept to the client's own states unless its places hold the whole country" : "the state guard is off (the Clay searches settings), so every state of them counts"}. A person is placed at the office of the company asked about.`
     );
     notes.push(
@@ -1302,10 +1371,9 @@ export function atCompaniesParts(peoplePlan, targeting, geo, settings, { tag = n
     notes.push(
       "Left out compared with run 1: the person's city, the client's industries, its keywords to find and the employer keyword exclusions, since these companies already passed the client's rules. Every keyword is still checked after the pull on each person's company. Government agencies are left out; a company labelled Self Employed is not."
     );
-    if (tpl === "T3") notes.push("The company list goes inside the job's block (company.domain), as the probe chose.");
   }
   return {
-    template: tpl,
+    template: AT_COMPANIES_TEMPLATE,
     roles,
     titleMode,
     excludeTitles,
@@ -1331,8 +1399,8 @@ export function atCompaniesParts(peoplePlan, targeting, geo, settings, { tag = n
  * Companies packed into batches, in order: each batch's list (its quoted domains and the ", " between them) at most
  * `cap` characters and at most `batchIds` identifiers. A domain longer than the cap gets a batch of its own when the
  * query still fits the limit with it (`fixed`: the query's length with an empty list); one that doesn't fit even
- * alone is too long. Nothing here ever drops the company filter: the filter is in every query's text, never added by
- * withHeld.
+ * alone is too long. Nothing here ever drops the company list: it is in every query's text (the job's block), never
+ * added by withHeld.
  *
  * @param {string[]} quoted  the domains as clayValue quotes them, in order
  * @param {{ fixed: number, cap: number, limit: number, batchIds: number }} p
@@ -1376,47 +1444,74 @@ export function packCompanies(quoted, { fixed, cap, limit, batchIds }) {
  * company's `role`, else the first its `roles_done` lacks): each company once a role. The companies asked are the most
  * whose batches, over every role still to ask (the given one and those after it), fit the queries the pull has left,
  * at most `size` of them; the rest wait for the next pull. The company list's share of a query grows from 60% to 80%,
- * then all of the room, only to fit. Every query is at most the longest query and holds at most batch_ids
- * identifiers; the held addresses give way first, then the keywords, never the companies.
+ * then all of the room, only to fit. Every query is T3 (the companies inside the job's block, beside the titles), at
+ * most the longest query, holds at most batch_ids companies, and at most AT_INLINE_IDS_MAX identifiers in all (its
+ * companies and its held addresses); the held addresses give way first, then the keywords, never the companies.
+ *
+ * Each company is sent by its registrable domain (a subdomain host found nobody at Clay); a web address that is not a
+ * domain, or is a host companies.mjs never lets through (an IP, a directory, a website builder, a link page), is left
+ * out; the same row given twice is asked once; and two rows given with one registrable domain are both left out (the
+ * shared-domain rule: a parent, a franchise or a portal, whose people can't be told apart by company).
  *
  * @param {{ parts: AtCompaniesParts, role?: string | null, rows: AtCompanyRow[],
  *           held?: string[] | ((batch: { role: string, batch: number, rows: number[], domains: string[] }) => string[]),
  *           queryChars?: number, batchIds?: number, excludeMax?: number, queriesLeft?: number, size?: number | null }} p
  *   held: LinkedIn addresses to leave out, newest first: one list for every batch, or each batch's own (as heldPeopleAt
- *   reads them; the engine, which reads them per batch, may also add them after, with withHeld on each base);
- *   queryChars, batchIds and excludeMax: the parts' unless given; queriesLeft: the queries the pull may still add (a
- *   pull holds QUERIES_MAX); size: at most this many companies (null: no limit)
+ *   reads them; the engine, which reads them per batch, may also add them after, with withHeld on each base, keeping
+ *   to AT_INLINE_IDS_MAX less the batch's companies); queryChars, batchIds and excludeMax: the parts' unless given;
+ *   queriesLeft: the queries the pull may still add (a pull holds QUERIES_MAX); size: at most this many companies
+ *   (null: no limit)
  * @returns {{ queries: AtCompaniesQuery[], asked: number[], waiting: number[], left: Array<{ row_id: number, domain: string, why: string }>,
  *             blockers: string[], notes: string[], share: number | null, queriesNeeded: number }}
  *   asked: the companies in the queries; waiting: those past the size or the queries left (the next pull); left: rows
- *   that can't be asked (not a domain, listed twice, too long beside the role's filters, the role asked already);
- *   queriesNeeded: the queries the asked companies need over every role still to ask
+ *   that can't be asked (not a domain, a host never sent, listed twice, a shared registrable domain, too long beside
+ *   the role's filters, the role asked already), each with the web address it was given; queriesNeeded: the queries
+ *   the asked companies need over every role still to ask
  */
 export function atCompaniesQueries({ parts, role = null, rows, held = [], queryChars, batchIds, excludeMax, queriesLeft = QUERIES_MAX, size = null }) {
   if (!parts || !Array.isArray(parts.roles) || !Array.isArray(parts.places)) throw new Error("atCompaniesQueries needs run 2's parts (atCompaniesParts)");
   /** @type {Array<{ row_id: number, domain: string, why: string }>} */
   const left = [];
-  /** @type {Array<{ row_id: number, domain: string, q: string, role: string | null, done: Set<string> }>} */
+  /** @type {Array<{ row_id: number, host: string, domain: string, q: string, role: string | null, done: Set<string> }>} */
   const valid = [];
+  // Each row given, in order, with the registrable domain it would be sent by or why it can't be; then the rows that
+  // share one registrable domain are all left out (the shared-domain rule), and the rest are asked.
+  /** @type {Array<{ id: number, host: string, domain: string | null, why: string | null, r: any }>} */
+  const given = [];
   const seenRows = new Set();
-  const seenDomains = new Set();
   for (const r of Array.isArray(rows) ? rows : []) {
     const id = Number(r?.row_id);
-    const domain = typeof r?.domain === "string" ? r.domain.trim().toLowerCase() : "";
-    if (!Number.isSafeInteger(id) || id < 1) left.push({ row_id: id, domain, why: "not a Companies row" });
-    else if (!AT_HOST.test(domain) || !clayValue(domain)) left.push({ row_id: id, domain, why: "not a domain Clay's company filter can take" });
-    else if (seenRows.has(id) || seenDomains.has(domain)) left.push({ row_id: id, domain, why: "listed twice" });
+    const host = typeof r?.domain === "string" ? r.domain.trim().toLowerCase() : "";
+    if (!Number.isSafeInteger(id) || id < 1) {
+      given.push({ id, host, domain: null, why: "not a Companies row", r });
+      continue;
+    }
+    const sent = atDomainOf(host);
+    if (!sent.domain) given.push({ id, host, domain: null, why: sent.why, r });
+    else if (seenRows.has(id)) given.push({ id, host, domain: null, why: "listed twice", r });
     else {
       seenRows.add(id);
-      seenDomains.add(domain);
-      const done = new Set((Array.isArray(r?.roles_done) ? r.roles_done : []).filter((x) => typeof x === "string"));
-      valid.push({ row_id: id, domain, q: `"${domain}"`, role: typeof r?.role === "string" ? r.role : null, done });
+      given.push({ id, host, domain: sent.domain, why: null, r });
     }
+  }
+  /** @type {Map<string, number>} */
+  const holders = new Map();
+  for (const g of given) if (g.domain) holders.set(g.domain, (holders.get(g.domain) ?? 0) + 1);
+  for (const g of given) {
+    const why = g.why ?? ((holders.get(/** @type {string} */ (g.domain)) ?? 0) > 1
+      ? "its registrable domain is another company's given too (a parent, a franchise or a portal: the shared-domain rule)"
+      : null);
+    if (why || !g.domain) {
+      left.push({ row_id: g.id, domain: g.host, why: why ?? "not a domain Clay's company filter can take" });
+      continue;
+    }
+    const done = new Set((Array.isArray(g.r?.roles_done) ? g.r.roles_done : []).filter((/** @type {unknown} */ x) => typeof x === "string"));
+    valid.push({ row_id: g.id, host: g.host, domain: g.domain, q: `"${g.domain}"`, role: typeof g.r?.role === "string" ? g.r.role : null, done });
   }
   const none = (/** @type {string[]} */ blockers) => ({ queries: [], asked: [], waiting: valid.map((c) => c.row_id), left, blockers, notes: [], share: null, queriesNeeded: 0 });
   if (parts.blockers?.length) return none([...parts.blockers]);
 
-  const limit = Math.max(1000, Math.floor(Number(queryChars ?? parts.queryChars) || QUERY_CHARS));
+  const limit = atQueryChars(queryChars ?? parts.queryChars);
   const bi = Math.floor(Number(batchIds ?? parts.batchIds));
   const idsMax = Number.isInteger(bi) && bi >= 1 ? Math.min(bi, AT_BATCH_IDS_MAX) : AT_COMPANIES_BATCH_IDS;
   const em = Number(excludeMax ?? parts.excludeMax);
@@ -1426,7 +1521,6 @@ export function atCompaniesQueries({ parts, role = null, rows, held = [], queryC
   // The parts as stored, checked once more: a value Clay can't take is never sent, and a place whose states are all
   // gone is left out rather than widened to its whole country.
   const p = {
-    template: parts.template === "T3" ? "T3" : "T1",
     titleMode: parts.titleMode === "STRICT" ? "STRICT" : parts.titleMode === "WORD" ? "WORD" : "SMART",
     excludeTitles: cleanValues(parts.excludeTitles),
     seniority: cleanValues(parts.seniority),
@@ -1455,24 +1549,24 @@ export function atCompaniesQueries({ parts, role = null, rows, held = [], queryC
   const remaining = roles.slice(from);
 
   // Each company's first role (an index into roles): the one asked, given one; else its own next role.
-  /** @type {Array<{ row_id: number, domain: string, q: string, start: number }>} */
+  /** @type {Array<{ row_id: number, host: string, domain: string, q: string, start: number }>} */
   const ok = [];
   for (const c of valid) {
     let start = from;
     if (role != null) {
       if (c.done.has(roles[from].role)) {
-        left.push({ row_id: c.row_id, domain: c.domain, why: `its round has asked the role "${roles[from].label}" already` });
+        left.push({ row_id: c.row_id, domain: c.host, why: `its round has asked the role "${roles[from].label}" already` });
         continue;
       }
     } else {
       const own = c.role !== null ? roles.findIndex((r) => r.role === c.role) : -1;
       start = own >= 0 ? own : roles.findIndex((r) => !c.done.has(r.role));
       if (start < 0) {
-        left.push({ row_id: c.row_id, domain: c.domain, why: "its round has asked every role already" });
+        left.push({ row_id: c.row_id, domain: c.host, why: "its round has asked every role already" });
         continue;
       }
     }
-    ok.push({ row_id: c.row_id, domain: c.domain, q: c.q, start });
+    ok.push({ row_id: c.row_id, host: c.host, domain: c.domain, q: c.q, start });
   }
 
   // A role whose block leaves no room for even one company blocks run 2.
@@ -1481,7 +1575,7 @@ export function atCompaniesQueries({ parts, role = null, rows, held = [], queryC
   const tooLong = remaining.filter((r, jj) => fixedOf[jj] + shortest > limit);
   if (tooLong.length) {
     return none(tooLong.map((r) =>
-      `The filters alone for the role "${r.label}" are longer than Clay's longest query (${fmt(limit)} characters) with even one company, so run 2 can't ask Clay. Fewer titles or titles left out, or a longer query in the settings (Clay searches), would fit.`
+      `The filters alone for the role "${r.label}" are longer than run 2's longest query (${fmt(limit)} characters) with even one company, so run 2 can't ask Clay. Fewer titles or titles left out, or a longer run-2 query in the settings (Clay searches), would fit.`
     ));
   }
   const worst = Math.max(...fixedOf);
@@ -1491,7 +1585,7 @@ export function atCompaniesQueries({ parts, role = null, rows, held = [], queryC
   /** @type {typeof ok} */
   const overSize = [];
   for (const c of ok) {
-    if (worst + c.q.length > limit) left.push({ row_id: c.row_id, domain: c.domain, why: "its domain is too long to ask beside the role's filters" });
+    if (worst + c.q.length > limit) left.push({ row_id: c.row_id, domain: c.host, why: "its domain is too long to ask beside the role's filters" });
     else if (usable.length < most) usable.push(c);
     else overSize.push(c);
   }
@@ -1569,7 +1663,9 @@ export function atCompaniesQueries({ parts, role = null, rows, held = [], queryC
       const base = textAt(lo);
       const batch = { role: r.role, batch: n, rows: g.map((c) => c.row_id), domains: g.map((c) => c.domain) };
       const offered = typeof held === "function" ? held(batch) : held;
-      const h = withHeld(base, Array.isArray(offered) ? offered : [], { limit, max, fn: PEOPLE_EXCLUDE_FN });
+      // Clay takes at most AT_INLINE_IDS_MAX identifiers in a query: the companies' and the held addresses' together.
+      const heldMax = Math.max(0, Math.min(max, AT_INLINE_IDS_MAX - ids.length));
+      const h = withHeld(base, Array.isArray(offered) ? offered : [], { limit, max: heldMax, fn: PEOPLE_EXCLUDE_FN });
       queries.push({ ...batch, base, text: h.text, chars: h.text.length, keywords: lo, held: h.held, titles: r.titles.length, places: where });
       if (fewestKeywords === null || lo < fewestKeywords) fewestKeywords = lo;
     }
@@ -1582,6 +1678,10 @@ export function atCompaniesQueries({ parts, role = null, rows, held = [], queryC
   const outOfRoom = usable.length - k;
   if (outOfRoom > 0) {
     notes.push(`${fmt(outOfRoom)} ${outOfRoom === 1 ? "company waits" : "companies wait"} for the next pull: asked by every role still to come, ${outOfRoom === 1 ? "it" : "they"} would need more queries than the pull can add (${fmt(room)}).`);
+  }
+  const byParent = askedRows.filter((c) => c.host !== c.domain).length;
+  if (byParent) {
+    notes.push(`${fmt(byParent)} ${byParent === 1 ? "company is" : "companies are"} asked about by ${byParent === 1 ? "its" : "their"} registrable domain: Clay finds nobody at a subdomain or www. address.`);
   }
   if (best && best.share > AT_SHARES[0] && queries.length) {
     notes.push(`The companies take up to ${Math.round(best.share * 100)}% of each query's room so that they fit in the queries the pull can add; fewer keywords and held addresses fit beside them.`);
