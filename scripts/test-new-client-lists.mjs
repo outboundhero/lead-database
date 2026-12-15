@@ -19,7 +19,8 @@
 // end). It saves the five list rows and every row the settings sheet reads
 // (value and updated_by) before it starts and puts them back at the end
 // (updated_at can't be put back: its trigger moves it), and removes its client
-// rows, its setting row and the audit rows its sweeps wrote. It never spawns the
+// rows, its made-up pipeline tables (and their rows), its setting row and the
+// audit rows its sweeps wrote. It never spawns the
 // worker (scripts/test-companies.mjs checks that a draining worker never
 // sweeps). Nothing reaches a network: fetch refuses every address and no paid
 // key is read.
@@ -37,7 +38,8 @@
 //   D15 a sweep waits for the sheet's save (no lost update)
 //   D16 two sweeps at once                             D17 two first runs at once
 //   D18 a failure before COMMIT                        D19 the settings route
-//   D20 only the made-up clients were touched          D21 the SQL in CLAUDE.md
+//   D20 a held backlog waits (made-up Companies and People tables with held rows)
+//   D21 only the made-up clients were touched          D22 the SQL in CLAUDE.md
 //   W the worker's wiring and the module's text        Z everything put back
 
 import pg from "pg";
@@ -47,8 +49,9 @@ import { isActiveStatus } from "./lib/bison-groups.mjs";
 import { normTag, readSettings } from "./lib/enrich/settings.mjs";
 import {
   NEW_CLIENT_LIST_KEYS, NEW_CLIENT_LISTS, NEW_CLIENT_LISTS_CAPABILITY, NEW_CLIENT_LISTS_KEY, NEW_CLIENTS_APPEND_SQL, NEW_CLIENTS_AUDIT_SQL,
-  NEW_CLIENTS_EVERY_MS, NEW_CLIENTS_INSERT_SQL, NEW_CLIENTS_LIST_MAX, NEW_CLIENTS_LOCK_SQL, NEW_CLIENTS_LOCK_TIMEOUT_MS, NEW_CLIENTS_MAX_DEFAULT,
-  NEW_CLIENTS_MAX_RANGE, NEW_CLIENTS_MERGE_SQL, NEW_CLIENTS_RETRY_MS, NEW_CLIENTS_ROSTER_SQL, NEW_CLIENTS_STATEMENT_TIMEOUT_MS, SHEET_TAG,
+  NEW_CLIENTS_EVERY_MS, NEW_CLIENTS_HELD_DEFAULT, NEW_CLIENTS_HELD_RANGE, NEW_CLIENTS_HELD_SQL, NEW_CLIENTS_HELD_TEMPLATES, NEW_CLIENTS_INSERT_SQL,
+  NEW_CLIENTS_LIST_MAX, NEW_CLIENTS_LOCK_SQL, NEW_CLIENTS_LOCK_TIMEOUT_MS, NEW_CLIENTS_MAX_DEFAULT, NEW_CLIENTS_MAX_RANGE, NEW_CLIENTS_MERGE_SQL,
+  NEW_CLIENTS_RETRY_MS, NEW_CLIENTS_ROSTER_SQL, NEW_CLIENTS_STATEMENT_TIMEOUT_MS, SHEET_TAG,
   newClientListsFrom, newClientsAuditText, newClientsBaselineText, newClientsLogLines, planNewClients, sweepNewClients,
 } from "./lib/enrich/new-client-lists.mjs";
 
@@ -79,8 +82,11 @@ const TEST_KEY = "new_client_lists_ncltest";
 const T = (s) => `NCLTEST_${s}`;
 const [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y] =
   ["A", "B", "C", "H", "I", "J", "K", "L", "M", "N", "O", "O2", "O3", "P", "Q", "R", "S", "U", "V", "W", "Y"].map(T);
+// D20's clients: BK waits on its held rows, BJ joins beside it, BL is already on company pulls, BM waits until
+// max_held_rows is dropped, BN is added by an admin by hand.
+const [BK, BJ, BL, BM, BN] = ["BACKLOG_K", "BACKLOG_J", "BACKLOG_L", "BACKLOG_M", "BACKLOG_N"].map(T);
 const BAD = "NCLTEST BAD"; // Active, but the sheet can't take a tag with a space
-const SCOPE = [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y, BAD];
+const SCOPE = [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y, BK, BJ, BL, BM, BN, BAD];
 const STATUSES = ["Active", " healthy ", "ACTIVE", "Paused", "", null, "Confirmed Churn", "Active\t", "Good terms", "Not Found"];
 const STATUS_TAGS = STATUSES.map((_, i) => T(`ST${String(i + 1).padStart(2, "0")}`));
 
@@ -199,11 +205,13 @@ const timesOn = (ls, k, tag) => tagsOf(ls, k).filter((x) => x === tag).length;
 function partP() {
   section("P1. The setting read (newClientListsFrom)");
   const none = newClientListsFrom(undefined);
-  check("no row: on, the five lists, 20 a sweep, nothing seen, a first run due",
+  check("no row: on, the five lists, 20 a sweep, 2,000 held rows, nothing seen, a first run due",
     none.ok && none.missing === true && none.enabled === true && same(none.lists, FIVE) && none.max_per_sweep === NEW_CLIENTS_MAX_DEFAULT &&
-      NEW_CLIENTS_MAX_DEFAULT === 20 && same(none.seen, []) && none.needsBaseline === true, JSON.stringify(none));
+      NEW_CLIENTS_MAX_DEFAULT === 20 && none.max_held_rows === NEW_CLIENTS_HELD_DEFAULT && NEW_CLIENTS_HELD_DEFAULT === 2000 && same(none.seen, []) &&
+      none.needsBaseline === true, JSON.stringify(none));
   const empty = newClientListsFrom({});
-  check("{}: the same, but not missing", empty.ok && empty.missing === false && empty.enabled && same(empty.lists, FIVE) && empty.max_per_sweep === 20 && empty.needsBaseline);
+  check("{}: the same, but not missing", empty.ok && empty.missing === false && empty.enabled && same(empty.lists, FIVE) && empty.max_per_sweep === 20 &&
+    empty.max_held_rows === 2000 && empty.needsBaseline);
   check("enabled false: off", newClientListsFrom({ enabled: false }).ok && newClientListsFrom({ enabled: false }).enabled === false);
   check("enabled 'false', 1 or null: not valid, with the reason",
     ["false", 1, null].every((v) => { const s = newClientListsFrom({ enabled: v }); return !s.ok && s.why === "enabled must be true or false"; }));
@@ -216,6 +224,10 @@ function partP() {
     NEW_CLIENTS_MAX_RANGE.min === 1 && NEW_CLIENTS_MAX_RANGE.max === 500);
   check("max_per_sweep 0, 501, 2.5 or '20': not valid",
     [0, 501, 2.5, "20", null].every((v) => { const s = newClientListsFrom({ max_per_sweep: v }); return !s.ok && s.why === "max_per_sweep must be a whole number from 1 to 500"; }));
+  check("max_held_rows 0 and 10,000,000 are taken", newClientListsFrom({ max_held_rows: 0 }).max_held_rows === 0 &&
+    newClientListsFrom({ max_held_rows: 10_000_000 }).max_held_rows === 10_000_000 && NEW_CLIENTS_HELD_RANGE.min === 0 && NEW_CLIENTS_HELD_RANGE.max === 10_000_000);
+  check("max_held_rows -1, 10,000,001, 2.5, '2000' or null: not valid",
+    [-1, 10_000_001, 2.5, "2000", null].every((v) => { const s = newClientListsFrom({ max_held_rows: v }); return !s.ok && s.why === "max_held_rows must be a whole number from 0 to 10,000,000"; }));
   const seen = newClientListsFrom({ seen: [" ncltest_a ", 7, "", "NCLTEST_A", "ncltest_b"] });
   check("seen: text only, trimmed, upper case, once each, sorted; a first run is not due", seen.ok && same(seen.seen, [A, B]) && seen.needsBaseline === false, JSON.stringify(seen));
   check("seen as [] is not a first run", newClientListsFrom({ seen: [] }).needsBaseline === false);
@@ -280,6 +292,46 @@ function partP() {
   check("a list left out of lists is neither checked (no row: fine) nor appended",
     same(narrow.unusable, []) && sameObj(narrow.appends, { company_pipeline: [T("M")], clay_search: [T("M")] }) && same(narrow.joiners, [{ tag: T("M"), lists: ["company_pipeline", "clay_search"] }]));
 
+  // Held rows (S3b): a join may set at most max_held_rows of them to work.
+  const heldLists = (extra = {}) => new Map(FIVE.map((k) => [k, { tags: [], ...(extra[k] ?? {}) }]));
+  const heldMap = new Map([
+    [T("HELD_A"), { company_pipeline: 11 }],
+    [T("HELD_B"), { company_pipeline: 10 }],
+    [T("HELD_C"), { company_pipeline: 6, people_pipeline: 5 }],
+    [T("HELD_D"), { company_pipeline: 50, people_pipeline: 3 }],
+  ]);
+  const hp = planNewClients({
+    setting: newClientListsFrom({ seen: [], max_held_rows: 10 }),
+    roster: [T("HELD_A"), T("HELD_B"), T("HELD_C"), T("HELD_D"), T("HELD_E")],
+    rows: heldLists({ company_pipeline: { tags: [T("HELD_D")] } }),
+    held: heldMap,
+  });
+  check("held rows: over max_held_rows (11 on company pulls; 6 + 5 on company pulls and people runs) waits; at the limit (10) joins",
+    same(hp.backlog, [{ tag: T("HELD_A"), rows: 11, lists: FIVE }, { tag: T("HELD_C"), rows: 11, lists: FIVE }]) &&
+      same(hp.joiners.map((j) => j.tag), [T("HELD_B"), T("HELD_D"), T("HELD_E")]), JSON.stringify({ backlog: hp.backlog, joiners: hp.joiners }));
+  check("... only the lists it would join count: HELD_D, already on company pulls, counts its 3 people rows, not its 50, and joins the other four",
+    same(hp.joiners.find((j) => j.tag === T("HELD_D"))?.lists, ["people_pipeline", "personalisation", "promotion", "clay_search"]));
+  check("... the waiting are neither appended nor 'already': appends hold only the joiners",
+    FIVE.every((k) => !(hp.appends[k] ?? []).includes(T("HELD_A")) && !(hp.appends[k] ?? []).includes(T("HELD_C"))) && same(hp.already, []) &&
+      same(hp.appends.company_pipeline, [T("HELD_B"), T("HELD_E")]) && same(hp.appends.people_pipeline, [T("HELD_B"), T("HELD_D"), T("HELD_E")]), JSON.stringify(hp.appends));
+  const hpNarrow = planNewClients({
+    setting: newClientListsFrom({ seen: [], max_held_rows: 10, lists: ["people_pipeline", "promotion"] }),
+    roster: [T("HELD_A"), T("HELD_C")],
+    rows: heldLists(),
+    held: heldMap,
+  });
+  check("lists without company_pipeline: HELD_A's 11 company rows don't count (joins); HELD_C's 5 people rows are within 10 (joins)",
+    same(hpNarrow.backlog, []) && same(hpNarrow.joiners.map((j) => j.tag), [T("HELD_A"), T("HELD_C")]), JSON.stringify(hpNarrow));
+  const hpZero = planNewClients({ setting: newClientListsFrom({ seen: [], max_held_rows: 0 }), roster: [T("HELD_B"), T("HELD_E")], rows: heldLists(), held: heldMap });
+  check("max_held_rows 0: any held row waits, none joins",
+    same(hpZero.backlog, [{ tag: T("HELD_B"), rows: 10, lists: FIVE }]) && same(hpZero.joiners.map((j) => j.tag), [T("HELD_E")]));
+  check("no held counts given: nobody waits", same(planNewClients({ setting: newClientListsFrom({ seen: [] }), roster: [T("HELD_A")], rows: heldLists() }).backlog, []));
+  const hpFull = planNewClients({
+    setting: newClientListsFrom({ seen: [], max_held_rows: 10 }), roster: [T("HELD_A"), T("HELD_E")], rows: heldLists({ promotion: { tags: fill } }), held: heldMap,
+  });
+  check("a list's room counts only those that join: 1,999 + HELD_E fits, HELD_A waiting",
+    same(hpFull.unusable, []) && same(hpFull.appends.promotion, [T("HELD_E")]) && same(hpFull.backlog.map((b) => b.tag), [T("HELD_A")]), JSON.stringify(hpFull.unusable));
+
   section("P4. The audit texts and the log lines");
   check("one client on all five", newClientsAuditText([{ tag: A, lists: FIVE }]) === `${JOINED}${A} (${LABELS})`);
   check("two groups, in the order they first appear, the lists in the sheet's order",
@@ -291,7 +343,10 @@ function partP() {
   check("... with clients not on every list, and one client",
     newClientsBaselineText({ seen: 1, unlisted: [A], lists: ["clay_search", "company_pipeline"] }) ===
       `Pipeline settings: new clients join the pipeline lists automatically from now on (company pulls, Clay searches); first run: 1 Active client counted as already handled, none added; not on every list, left as they are: ${A}`);
-  const base = { why: null, key: TEST_KEY, added: [], marked_seen: [], held: [], unfit: [], unusable: [], baseline: null, audit: null, audit_id: null, lists: FIVE, max_per_sweep: 20 };
+  const base = {
+    why: null, key: TEST_KEY, added: [], marked_seen: [], held: [], backlog: [], unfit: [], unusable: [], baseline: null, audit: null, audit_id: null, lists: FIVE,
+    max_per_sweep: 20, max_held_rows: 2000,
+  };
   const linesOf = (r) => newClientsLogLines({ ...base, ...r });
   const joined = linesOf({ outcome: "joined", added: [{ tag: A, lists: FIVE }, { tag: B, lists: ["promotion"] }], marked_seen: [A, B, C] });
   check("joined: every time, the groups, and those only marked",
@@ -320,10 +375,24 @@ function partP() {
       same(linesOf({ outcome: "off", key: NEW_CLIENT_LISTS_KEY }), [{ kind: "off", line: "new client lists: switched off (enrich_settings.new_client_lists.enabled is false)", once: true }]) &&
       same(linesOf({ outcome: "no_clients" }), [{ kind: "no_clients", line: "new client lists: the first run waits: no Active client yet", once: true }]) &&
       same(linesOf({ outcome: "unready" }), [{ kind: "unready", line: "new client lists: idle: enrich_settings is missing (migration 124)", once: true }]));
-  check("nothing, seen, locked and raced: no line", ["nothing", "seen", "locked", "raced"].every((o) => linesOf({ outcome: o }).length === 0));
-  check("locked and raced stay quiet even with an unfit tag or an unusable list in the result",
-    ["locked", "raced"].every((o) => linesOf({ outcome: o, unfit: [BAD], unusable: [{ key: "promotion", why: "no settings row" }] }).length === 0) &&
+  check("nothing, seen, backlog, locked and raced: no line of their own", ["nothing", "seen", "backlog", "locked", "raced"].every((o) => linesOf({ outcome: o }).length === 0));
+  check("locked and raced stay quiet even with an unfit tag, an unusable list or a held backlog in the result",
+    ["locked", "raced"].every((o) => linesOf({ outcome: o, unfit: [BAD], unusable: [{ key: "promotion", why: "no settings row" }], backlog: [{ tag: A, rows: 9, lists: FIVE }] }).length === 0) &&
       linesOf({ outcome: "nothing", unfit: [BAD] }).length === 1);
+  const waits = linesOf({ outcome: "backlog", backlog: [{ tag: A, rows: 33863, lists: FIVE }] });
+  check("a held backlog: once, the rows with thousands commas, the limit, and what an admin can do",
+    same(waits, [{ kind: "backlog", line: `new client lists: ${A} (33,863 held rows) waits: joining would set more than 2,000 held rows to work (max_held_rows), ` +
+      "so an admin decides: add it on the settings sheet (its held rows then run) or mark it handled (CLAUDE.md, New clients join the pipeline lists)", once: true }]),
+    JSON.stringify(waits));
+  const joinedAndWaiting = linesOf({
+    outcome: "joined", added: [{ tag: B, lists: FIVE }], marked_seen: [B], max_held_rows: 2,
+    backlog: [{ tag: A, rows: 3, lists: FIVE }, { tag: C, rows: 1234567, lists: ["company_pipeline"] }],
+  });
+  check("... beside a join: the join's line every time, then the waiting clients' line, once, 'for each'",
+    same(joinedAndWaiting.map((l) => [l.kind, l.once]), [["joined", false], ["backlog", true]]) &&
+      joinedAndWaiting[1].line === `new client lists: ${A} (3 held rows), ${C} (1,234,567 held rows) wait: joining would set more than 2 held rows to work ` +
+        "(max_held_rows), so an admin decides for each: add it on the settings sheet (its held rows then run) or mark it handled (CLAUDE.md, New clients join the pipeline lists)",
+    JSON.stringify(joinedAndWaiting));
 }
 
 async function partP5() {
@@ -417,8 +486,10 @@ async function partD2() {
   check("A and B Active (B as ' healthy '): the first run counts them and adds nobody",
     r1.outcome === "baseline" && sameObj(r1.baseline, { seen: 2, unlisted: [A, B] }) && same(r1.marked_seen, [A, B]) && same(r1.added, []) && same(r1.unfit, [BAD]),
     JSON.stringify(r1));
-  check("... the row in full: on, the five lists, 20, seen A and B, baseline_at, both unlisted, no join yet; updated_by NULL",
-    row && sameObj(row.value, { enabled: true, lists: FIVE, max_per_sweep: 20, seen: [A, B], baseline_at: NOW1.toISOString(), baseline_unlisted: [A, B], last_joined_at: null }) &&
+  check("... the row in full: on, the five lists, 20, 2,000 held rows, seen A and B, baseline_at, both unlisted, no join yet; updated_by NULL",
+    row && sameObj(row.value, {
+      enabled: true, lists: FIVE, max_per_sweep: 20, max_held_rows: 2000, seen: [A, B], baseline_at: NOW1.toISOString(), baseline_unlisted: [A, B], last_joined_at: null,
+    }) &&
       row.updated_by === null, JSON.stringify(row));
   check("... the unfit tag is never seen", !row.value.seen.includes(BAD));
   check("... nobody added: the five rows' value and updated_at as before", listsSame(listsBefore, await lists()));
@@ -807,8 +878,104 @@ async function partD19() {
   RT.role = null;
 }
 
+/** A made-up pipeline table of a client, with `held` held rows and `done` rows done (never claimed). */
+async function tableWith(tag, template, { held = 0, done = 0, paused = false } = {}) {
+  const kind = template === NEW_CLIENTS_HELD_TEMPLATES.company_pipeline ? "companies" : "people";
+  const { id } = await one(
+    `INSERT INTO enrich_tables (client_tag, kind, name, template, is_paused) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+    [tag, kind, `ncltest ${template}`, template, paused]
+  );
+  for (const [status, n] of [["held", held], ["done", done]]) {
+    if (n) await pool.query(`INSERT INTO enrich_rows (table_id, row_key, run_status) SELECT $1, 'ncltest:' || $2 || ':' || g, $2 FROM generate_series(1, $3::int) g`, [id, status, n]);
+  }
+  return id;
+}
+/** A client's rows by status, over its made-up tables. */
+const rowsByStatus = async (tag) =>
+  Object.fromEntries((await all(
+    `SELECT r.run_status AS s, count(*)::int AS n FROM enrich_rows r JOIN enrich_tables t ON t.id = r.table_id WHERE t.client_tag = $1 GROUP BY 1`, [tag]
+  )).map((x) => [x.s, x.n]));
+const dropTables = () => pool.query(`DELETE FROM enrich_tables WHERE starts_with(client_tag, 'NCLTEST')`);
+
 async function partD20() {
-  section("D20. Only the made-up clients were touched");
+  section("D20. A held backlog waits");
+  const COMPANIES = NEW_CLIENTS_HELD_TEMPLATES.company_pipeline;
+  const PEOPLE = NEW_CLIENTS_HELD_TEMPLATES.people_pipeline;
+  check("the held rows' tables: companies_v2 under company pulls, people_v1 under people runs (as held.mjs releases them)",
+    sameObj(NEW_CLIENTS_HELD_TEMPLATES, { company_pipeline: "companies_v2", people_pipeline: "people_v1" }) && Object.isFrozen(NEW_CLIENTS_HELD_TEMPLATES));
+  try {
+    await setTest({ max_held_rows: 2, max_per_sweep: 1 });
+    const bkCompanies = await tableWith(BK, COMPANIES, { held: 3, done: 2 });
+    await setStatus(BK, "Active");
+    await setStatus(BJ, "Active");
+    const auditsBefore = (await audits()).length;
+    const r1 = await sweep();
+    const ls1 = await lists();
+    const row1 = await testRow();
+    check("BK (3 held rows, 2 done) and BJ (none), max_held_rows 2: BJ joins all five, BK waits with its 3 rows and its lists",
+      r1.outcome === "joined" && same(r1.added, [{ tag: BJ, lists: FIVE }]) && same(r1.backlog, [{ tag: BK, rows: 3, lists: FIVE }]) && r1.max_held_rows === 2 &&
+        onEvery(ls1, BJ) && onNone(ls1, BK), JSON.stringify(r1));
+    check("... BK is not marked (BJ is), the audit row names BJ only, and BK's rows are as they were (the sweep releases nothing)",
+      row1.value.seen.includes(BJ) && !row1.value.seen.includes(BK) && (await audits()).length === auditsBefore + 1 && r1.audit === `${JOINED}${BJ} (${LABELS})` &&
+        sameObj(await rowsByStatus(BK), { held: 3, done: 2 }));
+    check("... max_per_sweep 1 with two clients to look at: not held, as BK, waiting, is never added here", same(r1.held, []));
+    check("... the join's line, then the wait's (once)",
+      same(newClientsLogLines(r1).map((l) => l.kind), ["joined", "backlog", "unfit"]) && newClientsLogLines(r1)[1].line.startsWith(`new client lists: ${BK} (3 held rows) waits:`));
+    const before2 = await state();
+    const r2 = await sweep();
+    check("the next sweep: backlog (only BK waiting), nothing written", r2.outcome === "backlog" && same(r2.backlog, [{ tag: BK, rows: 3, lists: FIVE }]) &&
+      same(r2.added, []) && unchanged(before2, await state()) && same(newClientsLogLines(r2).map((l) => l.kind), ["backlog", "unfit"]), JSON.stringify(r2));
+    await tableWith(BK, PEOPLE, { held: 2 });
+    const r3 = await sweep();
+    check("a People table with 2 held rows as well: BK waits with 5 (both lists it would join count)", r3.outcome === "backlog" && same(r3.backlog, [{ tag: BK, rows: 5, lists: FIVE }]),
+      JSON.stringify(r3.backlog));
+    await pool.query(`UPDATE enrich_tables SET is_paused = true WHERE id = $1`, [bkCompanies]);
+    const r4 = await sweep();
+    check("its Companies table paused (never claimed): only the People table's 2 count, within 2, so BK joins all five",
+      r4.outcome === "joined" && same(r4.added, [{ tag: BK, lists: FIVE }]) && same(r4.backlog, []) && onEvery(await lists(), BK) &&
+        (await testRow()).value.seen.includes(BK), JSON.stringify(r4));
+    check("... its rows still as they were: 5 held, 2 done", sameObj(await rowsByStatus(BK), { held: 5, done: 2 }));
+
+    await appendRaw("company_pipeline", [BL]);
+    await tableWith(BL, COMPANIES, { held: 10 });
+    await setStatus(BL, "Active");
+    const r5 = await sweep();
+    check("BL, already on company pulls, with 10 held Maps rows: they don't count (this join doesn't release them); it joins the other four",
+      r5.outcome === "joined" && same(r5.added, [{ tag: BL, lists: ["people_pipeline", "personalisation", "promotion", "clay_search"] }]) && same(r5.backlog, []), JSON.stringify(r5));
+
+    await tableWith(BM, COMPANIES, { held: 3 });
+    await setStatus(BM, "Active");
+    const r6 = await sweep();
+    check("BM, 3 held rows, waits", r6.outcome === "backlog" && same(r6.backlog, [{ tag: BM, rows: 3, lists: FIVE }]));
+    await dropTest("max_held_rows");
+    const r7 = await sweep();
+    check("max_held_rows dropped (2,000 again): BM joins", r7.outcome === "joined" && same(r7.added, [{ tag: BM, lists: FIVE }]) && r7.max_held_rows === 2000);
+
+    await setTest({ max_held_rows: 2 });
+    await tableWith(BN, COMPANIES, { held: 3 });
+    await setStatus(BN, "Active");
+    const r8 = await sweep();
+    check("BN, 3 held rows, waits", r8.outcome === "backlog" && same(r8.backlog.map((b) => b.tag), [BN]));
+    for (const k of FIVE) await appendRaw(k, [BN]);
+    const before9 = await lists();
+    const r9 = await sweep();
+    check("an admin adds BN on all five by hand: the next sweep only marks it handled (seen), no list written, nobody waiting",
+      r9.outcome === "seen" && same(r9.marked_seen, [BN]) && same(r9.backlog, []) && listsSame(before9, await lists()) && (await testRow()).value.seen.includes(BN),
+      JSON.stringify(r9));
+    const held = await all(NEW_CLIENTS_HELD_SQL, [[BK, BL, BM, BN, BJ], [COMPANIES, PEOPLE]]);
+    check("the held count itself (S3b): per client and template, held rows only, paused tables left out, no row for a client without held rows",
+      sameSet(held.map((x) => `${x.tag}:${x.template}:${x.n}`), [`${BK}:${PEOPLE}:2`, `${BL}:${COMPANIES}:10`, `${BM}:${COMPANIES}:3`, `${BN}:${COMPANIES}:3`]),
+      JSON.stringify(held));
+  } finally {
+    await dropTest("max_held_rows");
+    await dropTest("max_per_sweep");
+    await dropTables();
+  }
+  check("the made-up tables and their rows are gone", (await one(`SELECT count(*)::int AS n FROM enrich_tables WHERE starts_with(client_tag, 'NCLTEST')`)).n === 0);
+}
+
+async function partD21() {
+  section("D21. Only the made-up clients were touched");
   const ls = await lists();
   const realActive = new Set((await all(NEW_CLIENTS_ROSTER_SQL)).map((x) => normTag(x.tag)).filter((t) => !t.startsWith("NCLTEST")));
   const counts = (xs) => xs.reduce((m, t) => m.set(t, (m.get(t) ?? 0) + 1), new Map());
@@ -827,8 +994,8 @@ async function partD20() {
   check("the real new_client_lists row is as before", sameObj(await realRow(), realBefore), JSON.stringify(await realRow()));
 }
 
-async function partD21() {
-  section("D21. The SQL in CLAUDE.md, each statement in a rolled-back transaction");
+async function partD22() {
+  section("D22. The SQL in CLAUDE.md, each statement in a rolled-back transaction");
   const docs = source("CLAUDE.md");
   const start = docs.indexOf("### New clients join the pipeline lists (2026-12-16, no migration)");
   const part = start < 0 ? "" : docs.slice(start, docs.indexOf("\n### ", start + 10));
@@ -846,10 +1013,11 @@ async function partD21() {
     again: find((x) => x.includes("jsonb_array_elements_text")),
     leaveOut: find((x) => x.includes(`'{"lists": [`)),
     restart: find((x) => x.includes("value - 'seen'")),
+    held: find((x) => x.includes("FROM enrich_tables")),
   };
   const onSettings = statements.filter((x) => /\b(?:FROM|INTO|UPDATE) enrich_settings\b/.test(x));
-  check("the section has its ten statements, each once; the eight on enrich_settings name the real key", statements.length === 10 && Object.values(sql).every(Boolean) &&
-    new Set(Object.values(sql)).size === 10 && onSettings.length === 8 && onSettings.every((x) => x.includes("'new_client_lists'")), JSON.stringify(statements).slice(0, 300));
+  check("the section has its eleven statements, each once; the eight on enrich_settings name the real key", statements.length === 11 && Object.values(sql).every(Boolean) &&
+    new Set(Object.values(sql)).size === 11 && onSettings.length === 8 && onSettings.every((x) => x.includes("'new_client_lists'")), JSON.stringify(statements).slice(0, 300));
   if (!Object.values(sql).every(Boolean)) return;
   const ours = (x) => x.replaceAll("'new_client_lists'", `'${TEST_KEY}'`);
   const c = await connect();
@@ -896,6 +1064,17 @@ async function partD21() {
     check("leave a list out: the four others", same(newClientListsFrom(left).lists, ["company_pipeline", "people_pipeline", "personalisation", "clay_search"]));
     const restart = await fresh(async () => { await c.query(ours(sql.restart)); return row(); });
     check("start again from now: no seen, so the next sweep is a first run", !("seen" in restart) && newClientListsFrom(restart).needsBaseline === true);
+    const heldRows = await fresh(async () => {
+      const tbl = async (kind, template, paused) =>
+        (await c.query(`INSERT INTO enrich_tables (client_tag, kind, name, template, is_paused) VALUES ($1, $2, 'ncltest docs', $3, $4) RETURNING id`, [T("DOCS_HELD"), kind, template, paused])).rows[0].id;
+      const companies = await tbl("companies", "companies_v2", false);
+      const people = await tbl("people", "people_v1", true);
+      await c.query(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, 'ncltest:1', 'held'), ($1, 'ncltest:2', 'held'), ($1, 'ncltest:3', 'done'), ($2, 'ncltest:4', 'held')`,
+        [companies, people]);
+      return (await c.query(sql.held.replaceAll("'TAG'", `'${T("DOCS_HELD")}'`))).rows;
+    });
+    check("a client's held rows, per table: held only, and whether the table is paused",
+      same(heldRows.map((x) => [x.template, x.is_paused, Number(x.held)]), [["companies_v2", false, 2], ["people_v1", true, 1]]), JSON.stringify(heldRows));
     check("... every transaction rolled back: the test row as it was", sameObj((await testRow()).value, stored));
   } finally {
     await done(c);
@@ -918,6 +1097,16 @@ function partW() {
   check("the sweep runs with no scope, on the real key: 'const r = await sweepNewClients(newClientsPool);'",
     ws.includes("const r = await sweepNewClients(newClientsPool);") && (ws.match(/sweepNewClients\(/g) ?? []).length === 1);
   check("the heartbeat carries new_client_lists", ws.includes("new_client_lists: { ...newClientsState },"));
+  check("... with the clients waiting on their held rows: how many now, and who in last_run",
+    ws.includes("newClientsState.backlog = r.backlog.length;") && ws.includes("backlog: r.backlog.slice(0, 50),") &&
+      ws.includes("const newClientsState = { last_run: null, last_look: null, added: 0, held: 0, backlog: 0, last_error: null };"));
+  const heldSource = source("scripts/lib/enrich/held.mjs");
+  check("the held count reads a client as the release does (fn_enrich_norm_tag), held rows only, paused tables left out; held.mjs releases " +
+    "companies_v2 rows under company pulls and people_v1 rows under people runs",
+    NEW_CLIENTS_HELD_SQL.includes("public.fn_enrich_norm_tag(t.client_tag) = ANY($1::text[])") && NEW_CLIENTS_HELD_SQL.includes("r.run_status = 'held'") &&
+      NEW_CLIENTS_HELD_SQL.includes("NOT t.is_paused") && heldSource.includes("public.fn_enrich_company_switch_on(t.client_tag)") &&
+      heldSource.includes("db.query(TABLES, [COMPANY_TEMPLATE_V2])") && heldSource.includes("public.fn_enrich_people_switch_on(t.client_tag)") &&
+      heldSource.includes("db.query(PEOPLE_TABLES, [PEOPLE_TEMPLATE])"));
   check("the main loop starts a sweep when due, never in a draining run, a sweep in flight keeping its promise",
     ws.includes("if (!ONCE && !newClientsBusy && Date.now() >= newClientsDueAt) newClientsInFlight = newClientsStep();"));
   check("every 15 minutes, a minute after a lock wait or a raced first run",
@@ -949,6 +1138,7 @@ function partW() {
 // ── Setup, cleanup and the run ──────────────────────────────────────────────
 
 async function cleanup() {
+  await dropTables();
   await pool.query(`DELETE FROM client_tags WHERE starts_with(tag, 'NCLTEST')`);
   await pool.query(`DELETE FROM enrich_settings WHERE key = $1`, [TEST_KEY]);
   if (auditIds.size) await pool.query(`DELETE FROM audit_logs WHERE id = ANY($1::uuid[])`, [[...auditIds]]);
@@ -983,6 +1173,7 @@ try {
     `SELECT count(*)::int AS n FROM enrich_worker_state WHERE last_seen > now() - interval '60 seconds' AND coalesce(info->>'stopped', 'false') <> 'true'`
   );
   if (live.n) throw new Error("an enrichment worker is running: stop it first");
+  await dropTables();
   await pool.query(`DELETE FROM client_tags WHERE starts_with(tag, 'NCLTEST')`);
   await pool.query(`DELETE FROM enrich_settings WHERE key = $1`, [TEST_KEY]);
   snapshot = await all(`SELECT key, value, updated_by FROM enrich_settings WHERE key = ANY($1::text[]) ORDER BY key`, [SNAP_KEYS]);
@@ -1009,6 +1200,7 @@ try {
   await partD19();
   await partD20();
   await partD21();
+  await partD22();
 } catch (e) {
   count.failed++;
   console.log(`  FAIL the run stopped: ${e?.stack ?? e}`);
@@ -1024,12 +1216,14 @@ try {
       back.length === snapshot.length && snapshot.every((r) => { const b = back.find((x) => x.key === r.key); return b && sameObj(b.value, r.value) && b.updated_by === r.updated_by; }));
     const left = await one(
       `SELECT (SELECT count(*)::int FROM client_tags WHERE starts_with(tag, 'NCLTEST')) AS clients,
+              (SELECT count(*)::int FROM enrich_tables WHERE starts_with(client_tag, 'NCLTEST')) AS tables,
               (SELECT count(*)::int FROM enrich_settings WHERE key = $1) AS rows,
               (SELECT count(*)::int FROM audit_logs WHERE id = ANY($2::uuid[])
                   OR (action = 'enrich_settings' AND performed_by IS NULL AND details LIKE 'Pipeline settings: new clients%' AND created_at >= $3)) AS audits`,
       [TEST_KEY, [...auditIds], runStart ?? new Date()]
     );
-    check("no made-up client, no test setting row and none of this run's audit rows left", left.clients === 0 && left.rows === 0 && left.audits === 0, JSON.stringify(left));
+    check("no made-up client, no made-up table, no test setting row and none of this run's audit rows left",
+      left.clients === 0 && left.tables === 0 && left.rows === 0 && left.audits === 0, JSON.stringify(left));
     check("the real new_client_lists row is as before", sameObj(await realRow(), realBefore));
   }
   check("nothing tried to reach a network", net.refused === 0, JSON.stringify(net));

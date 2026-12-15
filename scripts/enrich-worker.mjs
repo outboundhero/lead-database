@@ -151,8 +151,9 @@
 // its own (1 connection), an Active client never handled before joins the five pipeline client lists (company pulls,
 // people runs, personalisation, promotion, Clay searches) in one transaction that locks the settings rows in key order,
 // as the settings sheet's save does. On while enrich_settings.new_client_lists is missing (the owner's decision, D46's
-// one exception); its first sweep only records every Active client. Never in a draining run (ENRICH_ONCE). The
-// heartbeat lists new_client_lists.
+// one exception); its first sweep only records every Active client, and a client whose join would set more than 2,000
+// held rows to work waits for an admin (max_held_rows). Never in a draining run (ENRICH_ONCE). The heartbeat lists
+// new_client_lists.
 //
 // Env: DATABASE_URL (required). OPENAI_API_KEY: optional; without it, the
 // columns that need it show "Needs key" and the row waits.
@@ -692,8 +693,9 @@ async function heartbeat({ starting = false, stopping = false } = {}) {
     // nothing at its last look.
     scraper_cards: { missing: cardsConfig(env).missing, origin: cardsConfig(env).origin, ...cardsState },
     // New clients joining the pipeline lists (2026-12-16): the last sweep's outcome (baseline, joined, seen, nothing,
-    // no_clients, off, bad_setting, held, lists_unusable, locked, raced, unready or error; null before the first, and
-    // always in a draining run), what it did, clients added since the start, held now, the last error.
+    // no_clients, off, bad_setting, held, backlog, lists_unusable, locked, raced, unready or error; null before the
+    // first, and always in a draining run), what it did, clients added since the start, held now (max_per_sweep),
+    // waiting now on their held rows (max_held_rows), the last error.
     new_client_lists: { ...newClientsState },
     // Lead runs (156): the step's counters, whether this worker holds the lease, and its last error.
     client_runs: { ...clientRunsState },
@@ -1043,9 +1045,10 @@ async function cardsStep() {
 // transaction that locks the settings rows in key order, as the settings
 // sheet's save does. On while enrich_settings.new_client_lists is missing (the
 // owner's decision, D46's one exception); its first sweep only records every
-// Active client. Never in a draining run (ENRICH_ONCE): the test suites spawn
-// this worker with ENRICH_ONCE against the shared local database, so a
-// draining worker never sweeps.
+// Active client. A client whose join would set more than max_held_rows (2,000)
+// held rows to work waits for an admin. Never in a draining run (ENRICH_ONCE):
+// the test suites spawn this worker with ENRICH_ONCE against the shared local
+// database, so a draining worker never sweeps.
 
 CAPABILITIES.push(NEW_CLIENT_LISTS_CAPABILITY);
 const newClientsPool = new pg.Pool({
@@ -1059,14 +1062,15 @@ const newClientsPool = new pg.Pool({
 newClientsPool.on("error", (e) => log(`new client lists pool idle-client error: ${e.message}`)); // never crash the loop
 /**
  * For the heartbeat (info.new_client_lists): the last sweep's outcome (last_look) and what it did (last_run), clients
- * added since the start, held at the last sweep, the last error.
+ * added since the start, held at the last sweep (max_per_sweep), waiting at the last sweep on their held rows
+ * (backlog: max_held_rows), the last error.
  */
-const newClientsState = { last_run: null, last_look: null, added: 0, held: 0, last_error: null };
+const newClientsState = { last_run: null, last_look: null, added: 0, held: 0, backlog: 0, last_error: null };
 let newClientsBusy = false;
 let newClientsInFlight = Promise.resolve();
 let newClientsDueAt = 0; // the first sweep at once
 let newClientsLocked = 0; // lock waits in a row
-/** A standing note (off, held, a list unusable, a tag that can't be added, a bad setting) is logged once, until it changes or clears. */
+/** A standing note (off, held, a held backlog, a list unusable, a tag that can't be added, a bad setting) is logged once, until it changes or clears. */
 const newClientsSaid = new Map();
 
 async function newClientsStep() {
@@ -1088,10 +1092,11 @@ async function newClientsStep() {
     newClientsLocked = 0;
     newClientsState.last_run = {
       at: new Date().toISOString(), outcome: r.outcome, added: r.added.map((a) => a.tag), held: r.held.slice(0, 50),
-      marked_seen: r.marked_seen.length, unfit: r.unfit.slice(0, 20), unusable: r.unusable, why: r.why,
+      backlog: r.backlog.slice(0, 50), marked_seen: r.marked_seen.length, unfit: r.unfit.slice(0, 20), unusable: r.unusable, why: r.why,
     };
     newClientsState.added += r.added.length;
     newClientsState.held = r.held.length;
+    newClientsState.backlog = r.backlog.length;
     const lines = newClientsLogLines(r);
     for (const kind of [...newClientsSaid.keys()]) if (!lines.some((l) => l.kind === kind)) newClientsSaid.delete(kind);
     for (const { kind, line, once } of lines) {

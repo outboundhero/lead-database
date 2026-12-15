@@ -38,8 +38,9 @@
 // The memory, enrich_settings.new_client_lists (not on the settings sheet: it is
 // not in SETTING_KEYS, src/lib/companies/server.ts, so a sheet save never reads
 // or writes it, and its seen writes never make an open sheet stale):
-//   { enabled: true, lists: [the five], max_per_sweep: 20, seen: [tags handled],
-//     baseline_at, baseline_unlisted: [tags], last_joined_at }
+//   { enabled: true, lists: [the five], max_per_sweep: 20, max_held_rows: 2000,
+//     seen: [tags handled], baseline_at, baseline_unlisted: [tags],
+//     last_joined_at }
 // newClientListsFrom() reads it. The first run (no seen: the row missing, or
 // made without it) records every Active client as handled and adds nobody
 // ("from now on"); baseline_unlisted names those then not on every list. Writes
@@ -54,7 +55,8 @@
 //      while the sweep waited is what it sees (no lost update). A wait past the
 //      lock timeout gives up with nothing written ("locked"), tried again a
 //      minute later;
-//   S3 the Active roster;
+//   S3 the Active roster; then, for the clients joining company pulls or people
+//      runs, their held rows (S3b: in tables that are not paused);
 //   S4 the first run: the row written (INSERT, or a MERGE of seen into a row
 //      without it) and one audit row;
 //   S5 otherwise each list that gains tags appended in SQL from the locked row
@@ -74,8 +76,22 @@
 // nobody joins until it is fixed; a setting that can't be read and nothing is
 // done.
 //
+// A held backlog waits (2026-12-16, the production review): joining company
+// pulls releases every held Maps row of the client's Companies (pipeline) table
+// at the next housekeeping minute (held.mjs: up to 100,000 a minute, never held
+// again), and people runs its People (pipeline) table's held upload rows, and
+// the daily caps are set far above such a backlog. So a client whose join would
+// set more than max_held_rows (2,000) held rows to work, counted for the lists
+// it would join and in tables that are not paused (the claim skips a paused
+// table), is not added and not marked: it waits, every sweep, for an admin to
+// decide (add it on the settings sheet, so its held rows run; raise
+// max_held_rows; or mark it handled). The others in the sweep join; a waiting
+// client doesn't count toward max_per_sweep.
+//
 // Plain JavaScript with JSDoc, for the worker and the tests: no console, no pg.
 
+import { COMPANY_TEMPLATE_V2 } from "./company-template-v2.mjs";
+import { PEOPLE_TEMPLATE } from "./people-template.mjs";
 import { normTag, resetSettingsCache } from "./settings.mjs";
 
 /** What the worker's heartbeat lists once it runs this sweep. */
@@ -100,6 +116,15 @@ export const NEW_CLIENTS_MAX_DEFAULT = 20;
 export const NEW_CLIENTS_MAX_RANGE = Object.freeze({ min: 1, max: 500 });
 /** The most clients a list holds: the sheet's TAGS_MAX (settingsFrom drops entries past it silently). */
 export const NEW_CLIENTS_LIST_MAX = 2000;
+/** The most held rows a client's join may set to work by itself; a client with more waits for an admin. */
+export const NEW_CLIENTS_HELD_DEFAULT = 2000;
+export const NEW_CLIENTS_HELD_RANGE = Object.freeze({ min: 0, max: 10_000_000 });
+/**
+ * The lists whose join releases a client's held rows (held.mjs), each with the template of the tables they are held in:
+ * company pulls the Maps places in its Companies (pipeline) table, people runs an upload's no-email rows in its People
+ * (pipeline) table.
+ */
+export const NEW_CLIENTS_HELD_TEMPLATES = Object.freeze({ company_pipeline: COMPANY_TEMPLATE_V2, people_pipeline: PEOPLE_TEMPLATE });
 export const NEW_CLIENTS_LOCK_TIMEOUT_MS = 5000;
 export const NEW_CLIENTS_STATEMENT_TIMEOUT_MS = 15000;
 /**
@@ -124,6 +149,19 @@ export const NEW_CLIENTS_ROSTER_SQL = `SELECT tag
   FROM client_tags
  WHERE lower(btrim(coalesce(status, ''))) IN ('active', 'healthy')
  ORDER BY tag`;
+
+/**
+ * S3b: the held rows a join would set to work ($1 the joining clients' tags, $2 the templates), per client and
+ * template, in tables that are not paused (a paused table's rows are released too, but the claim skips them). Each
+ * table's client is read as the release reads it (fn_enrich_norm_tag, migration 129).
+ */
+export const NEW_CLIENTS_HELD_SQL = `SELECT public.fn_enrich_norm_tag(t.client_tag) AS tag, t.template, sum(h.n)::bigint AS n
+  FROM enrich_tables t
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM enrich_rows r WHERE r.table_id = t.id AND r.run_status = 'held') h
+ WHERE t.template = ANY($2::text[])
+   AND NOT t.is_paused
+   AND public.fn_enrich_norm_tag(t.client_tag) = ANY($1::text[])
+ GROUP BY 1, 2`;
 
 /** S4a: the first run with no row ($1 key, $2 the row). No row back: another sweep wrote it first ("raced"). */
 export const NEW_CLIENTS_INSERT_SQL = `INSERT INTO enrich_settings (key, value, updated_by)
@@ -162,6 +200,11 @@ const LABEL = Object.freeze(Object.fromEntries(NEW_CLIENT_LISTS.map((l) => [l.ke
 const SETTING_KEY_TEXT = /^[a-z][a-z0-9_]*$/;
 const LISTS_WHY = `lists must name some of ${NEW_CLIENT_LIST_KEYS.join(", ")}, each once`;
 const MAX_WHY = `max_per_sweep must be a whole number from ${NEW_CLIENTS_MAX_RANGE.min} to ${NEW_CLIENTS_MAX_RANGE.max}`;
+/** A whole number with thousands commas (2000 -> "2,000"), the same on every machine. */
+const thousands = (/** @type {number} */ n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+const HELD_WHY = `max_held_rows must be a whole number from ${NEW_CLIENTS_HELD_RANGE.min} to ${thousands(NEW_CLIENTS_HELD_RANGE.max)}`;
+/** The list a held-row template is released under (company_pipeline for companies_v2, people_pipeline for people_v1). */
+const HELD_LIST_OF = Object.freeze(Object.fromEntries(Object.entries(NEW_CLIENTS_HELD_TEMPLATES).map(([k, t]) => [t, k])));
 /** Postgres' largest lock_timeout or statement_timeout, in milliseconds. */
 const PG_TIMEOUT_MAX = 2_147_483_647;
 
@@ -181,23 +224,26 @@ const labelsOf = (/** @type {readonly string[] | undefined} */ keys) =>
 const some = (/** @type {string[]} */ xs, most = 20) => xs.slice(0, most).join(", ") + (xs.length > most ? ` and ${xs.length - most} more` : "");
 
 /**
- * @typedef {{ ok: true, missing: boolean, enabled: boolean, lists: string[], max_per_sweep: number, seen: string[],
- *             needsBaseline: boolean }} NewClientsSetting
+ * @typedef {{ ok: true, missing: boolean, enabled: boolean, lists: string[], max_per_sweep: number, max_held_rows: number,
+ *             seen: string[], needsBaseline: boolean }} NewClientsSetting
  * @typedef {{ ok: false, why: string }} NewClientsBadSetting
  * @typedef {{ key: string, why: string }} UnusableList
  * @typedef {{ tag: string, lists: string[] }} Joiner
- * @typedef {{ active: string[], unfit: string[], candidates: string[], joiners: Joiner[], already: string[],
- *             appends: Record<string, string[]>, unusable: UnusableList[], unlisted: string[] }} NewClientsPlan
- * @typedef {"baseline" | "joined" | "seen" | "nothing" | "no_clients" | "off" | "bad_setting" | "held" | "lists_unusable"
- *           | "locked" | "raced" | "unready"} NewClientsOutcome
+ * @typedef {{ tag: string, rows: number, lists: string[] }} Waiting
+ *   a client whose join would set more than max_held_rows held rows to work: the rows, and the lists it would join
+ * @typedef {{ active: string[], unfit: string[], candidates: string[], joiners: Joiner[], backlog: Waiting[],
+ *             already: string[], appends: Record<string, string[]>, unusable: UnusableList[], unlisted: string[] }} NewClientsPlan
+ * @typedef {"baseline" | "joined" | "seen" | "nothing" | "no_clients" | "off" | "bad_setting" | "held" | "backlog"
+ *           | "lists_unusable" | "locked" | "raced" | "unready"} NewClientsOutcome
  * @typedef {{ outcome: NewClientsOutcome, why: string | null, key: string, added: Joiner[], marked_seen: string[],
- *             held: string[], unfit: string[], unusable: UnusableList[],
+ *             held: string[], backlog: Waiting[], unfit: string[], unusable: UnusableList[],
  *             baseline: { seen: number, unlisted: string[] } | null, audit: string | null, audit_id: string | null,
- *             lists: string[], max_per_sweep: number }} NewClientsSweep
+ *             lists: string[], max_per_sweep: number, max_held_rows: number }} NewClientsSweep
  *   key: the setting row's key (the tests use one of their own); added: each client that joined and the lists it
  *   joined (canonical order), sorted by tag; marked_seen: the tags this sweep recorded as handled (at a first run, every
- *   Active client); held: the clients held back, sorted; lists and max_per_sweep: the setting in effect (the defaults
- *   when it could not be read)
+ *   Active client); held: the clients held back by max_per_sweep, sorted; backlog: the clients waiting for an admin
+ *   because of their held rows, sorted; lists, max_per_sweep and max_held_rows: the setting in effect (the defaults when
+ *   it could not be read)
  */
 
 /**
@@ -210,8 +256,8 @@ const some = (/** @type {string[]} */ xs, most = 20) => xs.slice(0, most).join("
 export function newClientListsFrom(value) {
   if (value === undefined) {
     return {
-      ok: true, missing: true, enabled: true, lists: [...NEW_CLIENT_LIST_KEYS], max_per_sweep: NEW_CLIENTS_MAX_DEFAULT, seen: [],
-      needsBaseline: true,
+      ok: true, missing: true, enabled: true, lists: [...NEW_CLIENT_LIST_KEYS], max_per_sweep: NEW_CLIENTS_MAX_DEFAULT,
+      max_held_rows: NEW_CLIENTS_HELD_DEFAULT, seen: [], needsBaseline: true,
     };
   }
   if (!isObject(value)) return { ok: false, why: "the setting is not a JSON object" };
@@ -238,6 +284,14 @@ export function newClientListsFrom(value) {
     }
     max = m;
   }
+  let maxHeld = NEW_CLIENTS_HELD_DEFAULT;
+  if (has("max_held_rows")) {
+    const m = v.max_held_rows;
+    if (!(typeof m === "number" && Number.isInteger(m) && m >= NEW_CLIENTS_HELD_RANGE.min && m <= NEW_CLIENTS_HELD_RANGE.max)) {
+      return { ok: false, why: HELD_WHY };
+    }
+    maxHeld = m;
+  }
   let seen = /** @type {string[]} */ ([]);
   let needsBaseline = true;
   if (has("seen")) {
@@ -245,7 +299,7 @@ export function newClientListsFrom(value) {
     seen = uniqueSorted(v.seen.filter((t) => typeof t === "string").map(normTag).filter(Boolean));
     needsBaseline = false;
   }
-  return { ok: true, missing: false, enabled, lists, max_per_sweep: max, seen, needsBaseline };
+  return { ok: true, missing: false, enabled, lists, max_per_sweep: max, max_held_rows: maxHeld, seen, needsBaseline };
 }
 
 /**
@@ -253,19 +307,25 @@ export function newClientListsFrom(value) {
  *   active      the Active tags (normTag'd) the sheet takes, once each, sorted
  *   unfit       Active, but the sheet would refuse the tag: never added, never seen
  *   candidates  active tags not in seen
- *   joiners     candidates missing from a usable list in setting.lists, each with those lists (canonical order)
+ *   joiners     candidates missing from a usable list in setting.lists, each with those lists (canonical order), that
+ *               join: their join sets at most setting.max_held_rows held rows to work
+ *   backlog     the other candidates missing from a usable list: each with the held rows it would set to work (only
+ *               for the lists it would join) and those lists; they wait for an admin, not marked
  *   already     candidates on every list in setting.lists (they are only marked handled)
  *   appends     per list, the joiners it gains, sorted
  *   unusable    lists in setting.lists that can't take a client: "no settings row", "not a setting object",
- *               "no client list (tags)", or "full: <n> + <k> would pass 2,000 clients" (n: the stored array's length)
+ *               "no client list (tags)", or "full: <n> + <k> would pass 2,000 clients" (n: the stored array's length,
+ *               k: the joiners it gains)
  *   unlisted    active tags missing from a usable list (what a first run reports)
  * A list's entries count by normTag; entries that are not text are ignored, as settingsFrom does.
  *
- * @param {{ setting: NewClientsSetting, roster: unknown[], rows: Map<string, unknown> }} input
- *   roster: the Active rows' raw tags; rows: each list key's stored value (undefined: no row)
+ * @param {{ setting: NewClientsSetting, roster: unknown[], rows: Map<string, unknown>,
+ *           held?: Map<string, Record<string, number>> | null }} input
+ *   roster: the Active rows' raw tags; rows: each list key's stored value (undefined: no row); held: per client
+ *   (normTag'd), the held rows a join of company_pipeline and of people_pipeline would set to work (S3b); absent: none
  * @returns {NewClientsPlan}
  */
-export function planNewClients({ setting, roster, rows }) {
+export function planNewClients({ setting, roster, rows, held = null }) {
   const fit = new Set();
   const unfitSet = new Set();
   for (const raw of roster ?? []) {
@@ -304,11 +364,19 @@ export function planNewClients({ setting, roster, rows }) {
 
   /** @type {Joiner[]} */
   const joiners = [];
+  /** @type {Waiting[]} */
+  const backlog = [];
   const already = [];
   for (const t of candidates) {
     const lists = missingFrom(t);
-    if (lists.length) joiners.push({ tag: t, lists });
-    else if (usable.length === setting.lists.length) already.push(t);
+    if (!lists.length) {
+      if (usable.length === setting.lists.length) already.push(t);
+      continue;
+    }
+    const h = held instanceof Map ? held.get(t) : undefined;
+    const n = lists.filter((k) => Object.hasOwn(NEW_CLIENTS_HELD_TEMPLATES, k)).reduce((sum, k) => sum + (Number(h?.[k]) || 0), 0);
+    if (n > setting.max_held_rows) backlog.push({ tag: t, rows: n, lists });
+    else joiners.push({ tag: t, lists });
   }
   /** @type {Record<string, string[]>} */
   const appends = {};
@@ -323,7 +391,7 @@ export function planNewClients({ setting, roster, rows }) {
   }
   unusable.sort((a, b) => setting.lists.indexOf(a.key) - setting.lists.indexOf(b.key));
   const unlisted = active.filter((t) => missingFrom(t).length > 0);
-  return { active, unfit, candidates, joiners, already, appends, unusable, unlisted };
+  return { active, unfit, candidates, joiners, backlog, already, appends, unusable, unlisted };
 }
 
 /** The clients that joined, grouped by the lists they joined: "A, B (company pulls, ...); C (promotion, Clay searches)". */
@@ -363,10 +431,10 @@ export function newClientsBaselineText({ seen, unlisted = [], lists = NEW_CLIENT
 
 /**
  * A sweep's log lines, each starting "new client lists: ". once: false lines (a join, a first run) are logged every
- * time; once: true lines (held, off, a list unusable, a tag the sheet can't take, a bad setting, waiting for a first
- * client, no table) are logged until the line changes or clears, by the worker. nothing and seen give no line of their
- * own (a list unusable or a tag the sheet can't take is still reported); locked and raced are quiet, no line at all (the
- * worker tries again in a minute).
+ * time; once: true lines (held, a held backlog waiting, off, a list unusable, a tag the sheet can't take, a bad
+ * setting, waiting for a first client, no table) are logged until the line changes or clears, by the worker. nothing,
+ * seen and backlog give no line of their own (a held backlog, a list unusable or a tag the sheet can't take is still
+ * reported); locked and raced are quiet, no line at all (the worker tries again in a minute).
  *
  * @param {NewClientsSweep} r
  * @returns {Array<{ kind: string, line: string, once: boolean }>}
@@ -408,6 +476,12 @@ export function newClientsLogLines(r) {
       break;
     default:
       break;
+  }
+  if (r?.backlog?.length) {
+    const b = r.backlog;
+    say("backlog", `${some(b.map((x) => `${x.tag} (${thousands(x.rows)} held rows)`))} ${b.length === 1 ? "waits" : "wait"}: joining would set more ` +
+      `than ${thousands(r.max_held_rows ?? NEW_CLIENTS_HELD_DEFAULT)} held rows to work (max_held_rows), so an admin decides${b.length === 1 ? "" : " for each"}: ` +
+      "add it on the settings sheet (its held rows then run) or mark it handled (CLAUDE.md, New clients join the pipeline lists)", true);
   }
   if (r?.unusable?.length) {
     say("unusable", `${r.unusable.map((u) => `${u.key}: ${u.why}`).join("; ")}` +
@@ -457,8 +531,8 @@ export async function sweepNewClients(pool, opts = {}) {
 
   /** @returns {NewClientsSweep} */
   const result = (/** @type {NewClientsOutcome} */ outcome, /** @type {Partial<NewClientsSweep>} */ extra = {}) => ({
-    outcome, why: null, key, added: [], marked_seen: [], held: [], unfit: [], unusable: [], baseline: null, audit: null, audit_id: null,
-    lists: [...NEW_CLIENT_LIST_KEYS], max_per_sweep: NEW_CLIENTS_MAX_DEFAULT, ...extra,
+    outcome, why: null, key, added: [], marked_seen: [], held: [], backlog: [], unfit: [], unusable: [], baseline: null, audit: null,
+    audit_id: null, lists: [...NEW_CLIENT_LIST_KEYS], max_per_sweep: NEW_CLIENTS_MAX_DEFAULT, max_held_rows: NEW_CLIENTS_HELD_DEFAULT, ...extra,
   });
 
   /**
@@ -477,15 +551,16 @@ export async function sweepNewClients(pool, opts = {}) {
     const stored = new Map(locked.map((x) => [x.key, x.value]));
     const setting = newClientListsFrom(stored.has(key) ? stored.get(key) : undefined);
     if (!setting.ok) return keep(result("bad_setting", { why: setting.why }));
-    const shape = { lists: [...setting.lists], max_per_sweep: setting.max_per_sweep };
+    const shape = { lists: [...setting.lists], max_per_sweep: setting.max_per_sweep, max_held_rows: setting.max_held_rows };
     if (!setting.enabled) return keep(result("off", shape));
 
     /** @type {{ rows: Array<{ tag: unknown }> }} */
     const { rows: rosterRows } = await c.query(NEW_CLIENTS_ROSTER_SQL);
     const roster = rosterRows.map((x) => x.tag).filter((t) => scope === null || (typeof t === "string" && scope.has(normTag(t))));
     const listRows = new Map(NEW_CLIENT_LIST_KEYS.filter((k) => stored.has(k)).map((k) => [k, stored.get(k)]));
-    const plan = planNewClients({ setting, roster, rows: listRows });
-    const base = { ...shape, unfit: plan.unfit, unusable: plan.unusable };
+    let plan = planNewClients({ setting, roster, rows: listRows });
+    const baseOf = (/** @type {NewClientsPlan} */ p) => ({ ...shape, unfit: p.unfit, unusable: p.unusable, backlog: p.backlog });
+    const base = baseOf(plan);
 
     if (setting.needsBaseline) {
       // The first run: every Active client recorded as handled, nobody added. With nobody Active it waits, so an empty
@@ -494,8 +569,8 @@ export async function sweepNewClients(pool, opts = {}) {
       const at = new Date(now()).toISOString();
       if (setting.missing) {
         const row = {
-          enabled: true, lists: [...setting.lists], max_per_sweep: setting.max_per_sweep, seen: plan.active, baseline_at: at,
-          baseline_unlisted: plan.unlisted, last_joined_at: null,
+          enabled: true, lists: [...setting.lists], max_per_sweep: setting.max_per_sweep, max_held_rows: setting.max_held_rows, seen: plan.active,
+          baseline_at: at, baseline_unlisted: plan.unlisted, last_joined_at: null,
         };
         const ins = await c.query(NEW_CLIENTS_INSERT_SQL, [key, JSON.stringify(row)]);
         if (!ins.rows.length) return keep(result("raced", base));
@@ -517,10 +592,33 @@ export async function sweepNewClients(pool, opts = {}) {
     // A list that can't take a client (missing, not {tags: [...]}) holds every join, so a handled client is always on
     // every list in setting.lists; it is named before a hold.
     if (plan.unusable.some((u) => !full(u))) return keep(result("lists_unusable", base));
-    // A circuit breaker: more clients needing to join at once than one sweep adds (a broken roster sync, a tag
-    // re-split) and none joins, not even marked handled, until the roster is fixed or max_per_sweep is raised.
-    if (plan.joiners.length > setting.max_per_sweep) return keep(result("held", { ...base, held: plan.joiners.map((j) => j.tag) }));
-    if (plan.unusable.some(full)) return keep(result("lists_unusable", base));
+    // S3b, a held backlog: joining company pulls sets the client's held Maps rows to work at the next housekeeping
+    // minute (people runs its held upload rows), all of them, and the daily caps are no brake. A client whose join
+    // would set more than max_held_rows to work waits (backlog), not marked, for an admin to decide.
+    const counting = plan.joiners.filter((j) => j.lists.some((k) => Object.hasOwn(NEW_CLIENTS_HELD_TEMPLATES, k))).map((j) => j.tag);
+    if (counting.length) {
+      /** @type {{ rows: Array<{ tag: string, template: string, n: string | number }> }} */
+      const { rows: heldRows } = await c.query(NEW_CLIENTS_HELD_SQL, [counting, Object.values(NEW_CLIENTS_HELD_TEMPLATES)]);
+      /** @type {Map<string, Record<string, number>>} */
+      const held = new Map();
+      for (const x of heldRows) {
+        const list = HELD_LIST_OF[x.template];
+        const n = Number(x.n);
+        if (!list || !(n > 0)) continue;
+        const per = held.get(x.tag) ?? {};
+        per[list] = (per[list] ?? 0) + n;
+        held.set(x.tag, per);
+      }
+      if (held.size) plan = planNewClients({ setting, roster, rows: listRows, held });
+    }
+    const after = baseOf(plan);
+    // A circuit breaker: more clients to add at once than one sweep adds (a broken roster sync, a tag re-split) and
+    // none joins, not even marked handled, until the roster is fixed or max_per_sweep is raised. A client waiting on
+    // its held rows is not counted: it is never added here.
+    if (plan.joiners.length > setting.max_per_sweep) return keep(result("held", { ...after, held: plan.joiners.map((j) => j.tag) }));
+    if (plan.unusable.some(full)) return keep(result("lists_unusable", after));
+    // Only clients waiting on their held rows: nothing to write.
+    if (!plan.joiners.length && !plan.already.length) return keep(result("backlog", after));
 
     const at = new Date(now()).toISOString();
     for (const k of NEW_CLIENT_LIST_KEYS) {
@@ -544,7 +642,7 @@ export async function sweepNewClients(pool, opts = {}) {
       auditId = String(a.id);
     }
     const r = result(plan.joiners.length ? "joined" : "seen", {
-      ...base, added: plan.joiners.map((j) => ({ tag: j.tag, lists: [...j.lists] })), marked_seen: marked, audit, audit_id: auditId,
+      ...after, added: plan.joiners.map((j) => ({ tag: j.tag, lists: [...j.lists] })), marked_seen: marked, audit, audit_id: auditId,
     });
     if (beforeCommit) await beforeCommit({ client: c, result: r });
     return { r, commit: true, listsChanged: plan.joiners.length > 0 };
