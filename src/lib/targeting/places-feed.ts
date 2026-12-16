@@ -55,9 +55,16 @@ export type FeedPlace = {
  *   one plural ending allowed ("s", or "es" when the term ends in s, x, z, ch
  *   or sh), a run of spaces inside it matching any run of white space, every
  *   other character as written. A longer term matches anywhere, as "contains".
+ *   As the pipeline builds it: a letter or digit is the class [\p{L}\p{Nd}]
+ *   (WORD_CHAR) and a short term's expression runs with the flags "iu"
+ *   (TERM_FLAGS); a longer term is text.toLowerCase().includes(term). The
+ *   database's ~* differs from that on a few characters (U+0345, the long s,
+ *   the Kelvin sign, a final sigma, the micro sign, "ẞ", "İ"): the
+ *   "differences" of scripts/fixtures/term-rule-cases.json, whose javascript
+ *   answers a copy built this way gives.
  *
- * The 5 is the pipeline's WHOLE_WORD_MAX; scripts/test-places-feed.mjs holds
- * the two together.
+ * The 5 is the pipeline's WHOLE_WORD_MAX, and the class and flags its WORD_CHAR
+ * and TERM_FLAGS; scripts/test-places-feed.mjs holds them together.
  */
 export const TERMS_RULES = ["contains", "short-whole-word-5"] as const;
 export type TermsRule = (typeof TERMS_RULES)[number];

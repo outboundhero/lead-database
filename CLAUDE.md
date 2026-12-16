@@ -2878,7 +2878,7 @@ One rule for every matcher of a client's exclusion and inclusion terms
 | Matcher | Where |
 |---|---|
 | The push gate and everything that reads it (push worker, send-preview, push-batch, forecast, stats, availability, coverage, top-up, validation refill, campaign refill and cap trim, question variables, fit push, lead sharing) | `fn_client_eligibility_conditions`: `string_agg('(' \|\| fn_exclusion_term_regex(x) \|\| ')', '\|')` on its six columns |
-| The Leads page | `fn_lead_filter_conditions`: `categorySearch` takes a third mode, `'rule'` (`includeMode`, `excludeMode` or `matchMode`), one `fn_exclusion_term_regex` alternation on its seven columns; `'contains'` and `'exact'` are unchanged |
+| The Leads page | `fn_lead_filter_conditions`: `categorySearch` takes a third mode, `'rule'` (`includeMode`, `excludeMode` or `matchMode`), one `fn_exclusion_term_regex` alternation on its seven columns; `'contains'` and `'exact'` are unchanged. Picking a client sets `'rule'` on each Category side its terms fill, if the side was empty (`APPLY_CLIENT_TARGETING` in `src/lib/hooks/use-filters.ts`; deselecting takes it back off a side it empties); the chip shows it as "Client rule", and `normalizeFilterState` keeps it for the Category search only. So the count, exports, send-preview, the direct push, push-batch and its worker match a client's terms as the gate does. Until 164 is applied the Leads filter reads `'rule'` as `'contains'`. A saved search or shared link keeps the modes it was saved with: one saved before this change matches its client's terms by `'contains'` until its Category sides are set to Client rule |
 | The pipeline | `clientTermTest(term)` and `shortTermSource(term)` in `scripts/lib/enrich/client-checks.mjs`, through `companyTermHit` (the name and industry): `client_exclusions`, `client_inclusions` and the LinkedIn final check, so every row source and lead run |
 | The GMaps scraper (gmaps-ui, its G5) | Its own copy, picked by the places feed's `terms_rule`: `"contains"` (every term anywhere, as before) until the flip setting names `"short-whole-word-5"`, this rule. See "Places feed for the GMaps scraper" |
 
@@ -2894,29 +2894,47 @@ space runs as `\s+` + `(?:es)?` or `s?` + `(?![[:alnum:]])`; for a longer term
 `fn_whole_term_regex`: `\m` and `\M` count "_" as a letter, which would free
 "bar_and_grill".
 
-**Word characters, SQL against JavaScript.** Postgres' `[[:alnum:]]` (production:
-17.6, `en_US.UTF-8`; its classes measured code point by code point on 2026-12-17 are
-byte-identical to the local test database's) and JavaScript's `[\p{L}\p{Nd}]` agree on
-every character Unicode 15.1 has: superscripts and fractions (`\p{No}`), Roman numerals
-(`\p{Nl}`), combining marks, "_" and all punctuation are word breaks on both sides
-(`[\p{L}\p{N}]` would not be: "Bar²" was a disagreement). They differ only on the
-4,382 letters and digits Unicode 16.0 added (Node 22 knows them, the database's C
-library does not yet). White space (`\s`) differs only on U+001C to U+001F and U+0085
-(Postgres) and U+FEFF (JavaScript). The GMaps scraper's copy should use the same class.
+**Word characters and case, SQL against JavaScript.** Postgres' `[[:alnum:]]` comes
+from ICU, the default collation's provider (production: 17.6, its classes measured code
+point by code point on 2026-12-17 byte-identical to the local test database's; ICU's
+Unicode 15.1). JavaScript's `[\p{L}\p{Nd}]` (`WORD_CHAR`) runs with the flags `"iu"`
+(`TERM_FLAGS`). Superscripts and fractions (`\p{No}`), Roman numerals (`\p{Nl}`),
+combining marks, "_" and all punctuation are word breaks on both sides (`[\p{L}\p{N}]`
+would not be: "Bar²" was a disagreement), with one exception: `"i"` folds U+0345 (a
+combining Greek mark) to iota, so JavaScript counts it as a letter. Apart from it the
+classes differ only on the 4,382 letters and digits Unicode 16.0 added (Node 22 knows
+them, the database's ICU does not yet). White space (`\s`) differs only on U+001C to
+U+001F and U+0085 (Postgres) and U+FEFF (JavaScript). Case is ignored differently:
+`~*` matches each character of a term in its own lower and upper case only, while
+JavaScript's `"i"` (a short term) and `toLowerCase()` (a longer one) fold further, so the
+long s, the Kelvin sign, a final sigma, the micro sign, "ẞ" and "İ" match in JavaScript
+only. Such characters are rare in business names, and no stored term held one on
+2026-12-17; matching them as the database does would take a hand-made case table in
+JavaScript, which the GMaps copy would need too. The fixture's `differences` list each
+case with both answers. The GMaps scraper's copy uses the same class and flags, so it
+gives the JavaScript answers.
 
 **Tests.** `scripts/fixtures/term-rule-cases.json` is one client-free table (208 cases
-and the documented differences). `scripts/test-term-rule.mjs` (local database, under
-the lock, nothing committed) runs it through both helpers, every term of it against
-every text of it (14,271 pairs, SQL = JavaScript), the two character tables code point
-by code point, and the migration itself in a rolled-back transaction: its guard, two
-runs, its end-state check over every local client, then made-up clients and leads
-through the gate and the Leads filter. `test-fit` compares the gate with 093's body
+and the documented differences, character tables and case folding, each with both
+answers). `scripts/test-term-rule.mjs` (local database, under the lock, nothing
+committed) runs it through both helpers, every term of it against every text of it
+(14,271 pairs, SQL = JavaScript), the two character tables code point by code point,
+each as its matcher runs it (`~*`; `"iu"`), and the migration itself in a rolled-back
+transaction: its guard, two runs, its end-state check over every local client, then
+made-up clients and leads through the gate and the Leads filter, and (C4) through the
+Leads page's own TypeScript: its reducer, `normalizeFilterState` and `buildRpcFilters`
+send `'rule'` for a picked client and keep exactly the made-up leads the gate keeps.
+`test-client-targeting` checks the page's modes without the database (both sides,
+hand-typed sides left alone, the trip through `normalizeFilterState`, deselecting).
+`test-fit` compares the gate with 093's body
 with 164's term helper swapped in, and `test-aiark`'s oracle and its name and industry
 checks follow the rule; both need 164 in the local database (`test-linkedin`'s check
 is pure). The local database lagged 141 on 2026-12-17, so apply 141 and 164 under the
 lock and put the two functions back afterwards (`pg_get_functiondef` before). Around
-the rule: `test-places-feed` (section U) checks the feed's `terms_rule` and its flip
-setting, `test-targeting-answers` the sync's prompt and worked example,
+the rule: `test-places-feed` (section U) checks the feed's `terms_rule`, its flip
+setting and that its contract names the word class and flags, `test-targeting-answers`
+the sync's prompt, worked example and keyword cap, `test-client-location` (K) the
+sync's write over a reply above the cap,
 `test-competitors` a long own term after a pull, and `test-companies`' A2 snapshots
 were taken again for the AI Ark plan note's new words (with the old note put back each
 answer hashes to its old snapshot).
@@ -2950,51 +2968,83 @@ so the AI has no cause to copy them onto a list that excludes no such type. The 
 follows it: no bare "barber", and "bakeshop" and "homeowners' association" beside the
 spaced spellings (22 terms, 21 before). `node scripts/test-targeting-answers.mjs`
 (pure) holds the prompt to `WHOLE_WORD_MAX` and checks the example under the rule. The
-sync runs in `client-sync` and `targeting-worker`, which the push deploys. Lists
-written before keep what they hold: the compound and Google-spelling additions to them
-are separate list edits.
+sync runs in `client-sync` and `targeting-worker`. Lists written before keep what they
+hold: the compound and Google-spelling additions to them are separate list edits, and
+a later re-sync of that client rewrites its list from the AI's reply, which may leave
+out a compound rule 10 does not name (barcade, grille, taphouse, ...).
+
+**The keyword cap (2026-12-17).** A reply's keywords are cleaned (`cleanKeywords` in
+`scripts/lib/targeting-answers.mjs`: trimmed, lower case, at most 60 characters, once
+each) and may number `EXCLUDE_KEYWORDS_MAX` (300). The sync used to keep the first 200
+and drop the rest with a console warning, so the extra spellings rule 10 asks for could
+push a whole excluded type off the end of a long list (12 clients' lists held exactly
+200). A longer reply now fails the pass instead. A stored client whose keyword or
+category pass fails keeps its exclusions exactly as stored (`exclude_terms`, and the
+legacy `exclude_industries` and `exclude_keywords`), as a non-answer does; they used to
+become the stored half plus whatever the other pass gave, which dropped every Rules-dialog
+edit (stored only in `exclude_terms`). The run's line says "exclusions kept as stored
+(why)" and "[PARTIAL: will retry next run]". The cap remains because the gate matches a
+list as one alternation on six columns: locally, a 330-term list cost about 1.4 times a
+224-term one (made-up texts, 2026-12-17).
 
 ### Deploy order
 
 1. **gmaps-ui ships G5 first** (the Gmaps session): one matcher for both rules, picked
    by the feed's `terms_rule` (a missing field reads as `"contains"`), unit-tested on
    `scripts/fixtures/term-rule-cases.json` (its `differences` too) with the word class
-   `[\p{L}\p{Nd}]`. It keeps matching by `"contains"` until the feed flips.
-2. **Before the migration, its own go:** the compound terms (brewpub, gastropub, medspa,
-   dayspa, the -house and -shop compounds, grille, drugstore, barcade, delicatessen, and
-   orthopedic, orthopedist, orthotic, veterinarian, farming, ranching, camping,
-   co-operative and pre-kindergarten) added to the lists that hold the short term,
-   unless a list holds the compound already or a longer term inside it ("barber" already
-   catches "barbershop"). Every compound holds its short term and has 6 or more
-   characters, so they change nothing at the gate, on the Leads page or in gmaps-ui
-   today ("pub" already catches "brewpub"), and keep those true exclusions once short
-   terms are whole words. The pipeline matches a description as whole words for every
-   term, so there a compound can exclude a new or re-run row; no stored company
-   description held one, nor a People row's sub-category in a 10% sample (2026-12-16).
-   Not "farmers": it also names an insurance brand whose agents the rule frees. The SQL
-   is a one-off, kept outside the repo with the deploy notes because its dry run names
-   clients: one transaction with an end check, a saved table for its undo and an audit
-   line. Google's own spellings (day care center, homeowners' association, ...) are new
-   exclusions today, so each needs the client's yes, separately.
-3. **The migration:** time the gate read-only on the largest clients first (the
+   `[\p{L}\p{Nd}]` and the flags `"iu"`. It keeps matching by `"contains"` until the feed
+   flips.
+2. **The push**, before the lists change and before the migration. Nothing in it waits
+   for 164: the Leads page's client prefill asks for `'rule'`, which the Leads filter
+   reads as `'contains'` until 164 is in (the gate's rule until then); the places feed
+   sends `terms_rule: "contains"`, and no client's `terms_version` moves with it; the
+   pipeline's `clientTermTest` runs only in the enrich-worker (no other service runs
+   `client_exclusions`), uploaded by hand in step 6. Redeploy `client-sync` and
+   `targeting-worker` on the same commit (the push may not), so the sheet sync writes
+   lists for the rule (prompt rule 10) before step 3: an older sync rewrites a re-synced
+   client's whole list from its reply, and would drop the compounds step 3 adds. Check:
+   picking a client on the Leads page sets the Category chip's sides its terms fill to
+   "Client rule".
+3. **The compound terms, their own go:** brewpub, gastropub, medspa, dayspa, the -house
+   and -shop compounds, grille, drugstore, barcade, delicatessen, and orthopedic,
+   orthopedist, orthotic, veterinarian, farming, ranching, camping, co-operative and
+   pre-kindergarten, added to the lists that hold the short term, unless a list holds
+   the compound already or a longer term inside it ("barber" already catches
+   "barbershop"). Every compound holds its short term and has 6 or more characters, so
+   they change nothing at the gate, on the Leads page or in gmaps-ui today ("pub"
+   already catches "brewpub"), and keep those true exclusions once short terms are whole
+   words. The pipeline matches a description as whole words for every term, so there a
+   compound can exclude a new or re-run row; no stored company description held one, nor
+   a People row's sub-category in a 10% sample (2026-12-16). Not "farmers": it also names
+   an insurance brand whose agents the rule frees. The SQL is a one-off, kept outside the
+   repo with the deploy notes because its dry run names clients: one transaction with an
+   end check, a saved table for its undo and an audit line; it refuses a second run while
+   its saved table exists. Google's own spellings (day care center, homeowners'
+   association, ...) are new exclusions today, so each needs the client's yes,
+   separately.
+4. **Right before the migration**, run the additions' read-only dry run again: it must
+   find no list that still needs a compound. A list it finds was written by the sheet
+   sync after step 3, for a re-synced or a new client (rule 10 names only some of the
+   compounds; barcade, grille and taphouse are not among them): add its compounds in the
+   Rules dialog (the dry run names each list's terms), then run the dry run again.
+5. **The migration:** time the gate read-only on the largest clients first (the
    lookarounds roughly doubled the term-matching part of one client's count in the
    2026-12-16 measurement), then apply 164 (renumbered at the push) in the SQL editor.
-   The push gate, and everything that reads it, follows on its next cycle.
-4. **The push.** The workflow deploys the web app (the places feed now sends
-   `terms_rule: "contains"`, and no client's `terms_version` moves with it; the Rules
-   dialog's help) and the sheet sync's services, whose prompt now writes lists for the
-   rule.
-5. **The enrich-worker upload** from a clean clone of that commit (`clientTermTest`
-   in the pipeline), after the gate, so the pipeline never pays for companies the gate
-   still refuses.
-6. **The flip, a later go:**
+   The push gate, and everything that reads it, follows on its next cycle, and the
+   Leads filter's `'rule'` takes effect for the page. Check, for two or three clients
+   whose lists hold a short term: the Leads count with the client picked is above the
+   same count with the Category chip's Exclude side switched to Contains (by about the
+   share of leads the rule frees, a median 2.2% in the 2026-12-16 measurement).
+6. **The enrich-worker upload** from a clean clone of the pushed commit
+   (`clientTermTest` in the pipeline), after the gate, so the pipeline never pays for
+   companies the gate still refuses.
+7. **The flip, a later go:**
    `INSERT INTO enrich_settings (key, value) VALUES ('places_feed', '{"terms_rule": "short-whole-word-5"}') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;`
    Every client's `terms_version` moves once (a client with no terms too), and gmaps-ui
-   re-checks on its next read. Spot-check a few clients in the feed, and compare the
-   Leads counts with a push preview for two or three clients. The undo is
+   re-checks on its next read. Spot-check a few clients in the feed. The undo is
    `DELETE FROM enrich_settings WHERE key = 'places_feed';`: `"contains"` and every
    earlier `terms_version` come back.
-7. **Optional, its own go, after step 5:** re-run the stored companies the rule clears.
+8. **Optional, its own go, after step 6:** re-run the stored companies the rule clears.
    Nothing recomputes a finished row, so a company held as "Excluded by the client's
    rules" for a short term in its name or industry stays so until it is re-run. A
    read-only selection, kept with the deploy notes, picks the rows that no term of the
@@ -3002,9 +3052,13 @@ are separate list edits.
    leaves out government and public-department places (they have no buyer), and gives
    one `POST /api/enrich/run` body per table (`scope` rows, at most 5,000 ids). It
    matched the pipeline's own `companyTermHit` on every stored row (2026-12-16: 2,968
-   rows, about 2,935 once step 2 has run, with 436 government or public places left
+   rows, about 2,935 once step 3 has run, with 436 government or public places left
    out). The free checks run again, and rows that pass spend the pipeline's usual
    OpenAI and finder calls.
+
+After the migration a sheet re-sync can still rewrite a list without a compound step 3
+added (see "The sheet sync writes lists for the rule"); the additions' dry run finds
+such lists at any time.
 
 ## Places feed for the GMaps scraper (12-14; terms 12-15; terms_rule 12-17)
 
@@ -3082,10 +3136,13 @@ is in `src/lib/targeting/places-feed.ts`.
   client. `"contains"`: every term as a plain lower-case substring, the database's
   rule from 093 until 164. `"short-whole-word-5"`: the client term rule (see "The
   client term rule"): a term of 5 characters or fewer (the pipeline's
-  `WHOLE_WORD_MAX`) as a whole word, plural "s" or "es", a longer one anywhere. The
+  `WHOLE_WORD_MAX`) as a whole word, plural "s" or "es", a longer one anywhere; built
+  as the pipeline builds it (`[\p{L}\p{Nd}]` with the flags `"iu"`, a longer term by
+  `toLowerCase().includes`), it gives the fixture's JavaScript answers where the
+  database's `~*` differs (a few case-folding characters, U+0345). The
   feed sends `"contains"` until the flip setting, the `enrich_settings` row
   `places_feed` with `{"terms_rule": "short-whole-word-5"}` (no row as shipped; no
-  migration), names the new rule; the flip is step 6 of that section's deploy order,
+  migration), names the new rule; the flip is step 7 of that section's deploy order,
   and deleting the row undoes it. A value the feed doesn't know (a typo, another
   shape, the rule in capitals) sends `"contains"` and is logged (`[places feed]
   enrich_settings.places_feed names no terms rule the feed knows`), so a bad setting

@@ -61,14 +61,22 @@ export interface EmailContainsFilter {
   exclude: string[];
 }
 
+// The Category search's modes: MatchMode, and "rule", the client term rule
+// (migration 164, fn_exclusion_term_regex): a term of 5 characters or fewer
+// as a whole word, a longer one anywhere, exactly as the push gate matches a
+// client's terms. Selecting a client sets it (APPLY_CLIENT_TARGETING), so the
+// Leads view, its exports and its pushes match the client's terms as the gate
+// does. Only the Category search has it.
+export type CategorySearchMode = MatchMode | "rule";
+
 // Category contains-search: type a term -> ILIKE match across category /
 // subcategory / additional_category (include = OR, exclude removes matches).
 export interface CategorySearchFilter {
   include: string[];
   exclude: string[];
   matchMode?: "contains" | "exact"; // legacy single mode (fallback for both sides)
-  includeMode?: MatchMode;
-  excludeMode?: MatchMode;
+  includeMode?: CategorySearchMode;
+  excludeMode?: CategorySearchMode;
 }
 
 // Free-text tag search (any lead tag) + website/domain search.
@@ -270,6 +278,8 @@ export function normalizeFilterState(partial: unknown): FilterState {
   const p = (partial && typeof partial === "object" ? partial : {}) as Partial<FilterState>;
   const mode = (m: unknown): MatchMode | undefined =>
     m === "exact" || m === "contains" ? m : undefined;
+  // The Category search also keeps "rule" (the client term rule); every other field drops it.
+  const csMode = (m: unknown): CategorySearchMode | undefined => (m === "rule" ? m : mode(m));
   const mergeIE = (v: Partial<IncludeExclude> | undefined, d: IncludeExclude): IncludeExclude => ({
     include: Array.isArray(v?.include) ? v.include : d.include,
     exclude: Array.isArray(v?.exclude) ? v.exclude : d.exclude,
@@ -327,8 +337,8 @@ export function normalizeFilterState(partial: unknown): FilterState {
       include: Array.isArray(p.categorySearch?.include) ? p.categorySearch.include : d.categorySearch.include,
       exclude: Array.isArray(p.categorySearch?.exclude) ? p.categorySearch.exclude : d.categorySearch.exclude,
       matchMode: p.categorySearch?.matchMode === "exact" ? "exact" : "contains",
-      includeMode: mode(p.categorySearch?.includeMode),
-      excludeMode: mode(p.categorySearch?.excludeMode),
+      includeMode: csMode(p.categorySearch?.includeMode),
+      excludeMode: csMode(p.categorySearch?.excludeMode),
     },
     customTags: {
       include: Array.isArray(p.customTags?.include) ? p.customTags.include : d.customTags.include,

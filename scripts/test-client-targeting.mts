@@ -166,6 +166,46 @@ async function main() {
     }
   }
 
+  // 7. The client term rule (migration 164). Picking a client must match its terms as the push gate does
+  //    ("rule": 5 characters or fewer as whole words, longer anywhere), or every read built from the page's
+  //    filters (the count, exports, send-preview, the direct push, push-batch) drops leads the gate lets
+  //    through. Made-up terms; scripts/test-term-rule.mjs (C4) runs the same page code against the database.
+  console.log("\n── the client term rule on the Leads page (migration 164) ──");
+  {
+    const patch: TargetingPatch = {
+      locations: { include: [], exclude: [] }, categorySearchInclude: ["spa"], keywordExclude: [], categorySearchExclude: ["bar", "pub", "cleaning"],
+    };
+    const s = filterReducer(DEFAULT_FILTER_STATE, { type: "APPLY_CLIENT_TARGETING", patch } as never);
+    ok("picking a client sets the client term rule on both Category sides its terms fill",
+      s.categorySearch.excludeMode === "rule" && s.categorySearch.includeMode === "rule", JSON.stringify(s.categorySearch));
+    // What a server route reads: the page's filters as JSON, through normalizeFilterState, then buildRpcFilters.
+    const wire = normalizeFilterState(JSON.parse(JSON.stringify(s)));
+    const cs = (buildRpcFilters(wire) as unknown as { categorySearch: Record<string, unknown> }).categorySearch;
+    ok("... the mode survives the trip to a server route (normalizeFilterState) and reaches the Leads filter (buildRpcFilters)",
+      wire.categorySearch.excludeMode === "rule" && wire.categorySearch.includeMode === "rule" &&
+        cs.excludeMode === "rule" && cs.includeMode === "rule" && cs.matchMode === "contains",
+      JSON.stringify(cs));
+    const handTyped = filterReducer(
+      { ...DEFAULT_FILTER_STATE, categorySearch: { ...DEFAULT_FILTER_STATE.categorySearch, exclude: ["typed"], excludeMode: "exact" } },
+      { type: "APPLY_CLIENT_TARGETING", patch } as never);
+    ok("a side already holding terms typed by hand keeps its own mode; the empty side takes the rule",
+      handTyped.categorySearch.excludeMode === "exact" && handTyped.categorySearch.exclude.includes("bar") && handTyped.categorySearch.includeMode === "rule");
+    const back = filterReducer(s, { type: "REMOVE_CLIENT_TARGETING", patch } as never);
+    ok("deselecting the client takes the rule back off the sides it empties: the Category search is the default again",
+      JSON.stringify(back.categorySearch) === JSON.stringify(DEFAULT_FILTER_STATE.categorySearch), JSON.stringify(back.categorySearch));
+    const handBack = filterReducer(handTyped, { type: "REMOVE_CLIENT_TARGETING", patch } as never);
+    ok("... and leaves a side still holding a hand-typed term as it was",
+      handBack.categorySearch.excludeMode === "exact" && JSON.stringify(handBack.categorySearch.exclude) === JSON.stringify(["typed"]) &&
+        handBack.categorySearch.includeMode === undefined,
+      JSON.stringify(handBack.categorySearch));
+    const others = normalizeFilterState({
+      jobTitle: { include: ["x"], exclude: [], operator: "OR", includeMode: "rule" }, customTags: { include: ["y"], exclude: [], excludeMode: "rule" },
+    } as never);
+    ok("'rule' belongs to the Category search alone: any other field still drops it", others.jobTitle.includeMode === undefined && others.customTags.excludeMode === undefined);
+    ok("... and an unknown mode is still dropped there",
+      normalizeFilterState({ categorySearch: { include: [], exclude: ["x"], excludeMode: "fuzzy" } } as never).categorySearch.excludeMode === undefined);
+  }
+
   // ---- Behavioural check against the database ------------------------------
   // Location part only, so any difference is attributable to the pairing fix.
   const sample = only.length ? targets : targets.slice(0, 6);

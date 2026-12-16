@@ -9,7 +9,9 @@
 //     21 exclusion terms (salons, residential, bakeries ...) or the 16 West
 //     Texas towns.
 // The sync now skips the first kind before the AI and treats the second as a
-// failed pass, so the stored rules stay as they are.
+// failed pass, so the stored rules stay as they are. And how a reply's
+// exclusion keywords are stored: cleaned and capped, never cut short
+// (cleanKeywords, EXCLUDE_KEYWORDS_MAX).
 
 // Whole-cell answers that give no rules. Only the whole cell counts:
 // "No restaurants" is an answer, "No" is not.
@@ -74,4 +76,26 @@ export function echoesExample(items, example, input, { unlessText = [] } = {}) {
   const mentioned = (item) => item.split(/[^a-z]+/).some((w) => w.length >= 4 && text.includes(w.slice(0, 5)));
   const foreign = hits.filter((h) => !mentioned(h));
   return foreign.length >= 5 && foreign.length * 2 >= hits.length;
+}
+
+/**
+ * The most exclusion keywords one reply may give, once cleaned (cleanKeywords).
+ * A longer reply is a failed pass, so the client's stored list stays as it is:
+ * it is never cut short. Until 2026-12-17 the sync kept the first 200 and
+ * dropped the rest with only a console warning, which could drop a whole
+ * excluded type the sheet asks for (12 clients' lists sat at exactly 200 on
+ * 2026-12-17). The cap stays because the push gate matches a client's whole
+ * list as one alternation on six columns, whose cost grows with its length
+ * (measured locally on 2026-12-17: a 330-term list costs about 1.4 times a
+ * 224-term one).
+ */
+export const EXCLUDE_KEYWORDS_MAX = 300;
+
+/**
+ * A reply's exclusion keywords as the sync stores them: each trimmed and in
+ * lower case, blanks and items over 60 characters dropped, once each, in the
+ * reply's order. Never cut to a length (see EXCLUDE_KEYWORDS_MAX).
+ */
+export function cleanKeywords(list) {
+  return [...new Set((Array.isArray(list) ? list : []).map((s) => String(s ?? "").trim().toLowerCase()).filter((s) => s && s.length <= 60))];
 }

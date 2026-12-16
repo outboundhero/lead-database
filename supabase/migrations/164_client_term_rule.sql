@@ -51,13 +51,20 @@
 -- (scripts/lib/enrich/client-checks.mjs); scripts/test-term-rule.mjs runs one
 -- table of cases through both and checks they agree case by case.
 --
--- Word characters. [[:alnum:]] is the letters and digits of the database's C
--- library (en_US.UTF-8): superscripts and fractions, Roman numerals,
+-- Word characters. [[:alnum:]] is the letters and digits of the database's
+-- ICU (the default collation's provider on production and the local test
+-- database alike; Unicode 15.1): superscripts and fractions, Roman numerals,
 -- combining marks, "_" and every punctuation mark are word breaks. "_" has to
 -- be one ("bar_and_grill"), which is why the rule cannot reuse
 -- fn_whole_term_regex: \m and \M count "_" as a letter. The JavaScript copy
--- uses [\p{L}\p{Nd}], which agrees with production's [[:alnum:]] on every
--- character Unicode 15.1 has (measured character by character, 2026-12-17).
+-- uses [\p{L}\p{Nd}] with the flags "iu", which agrees with [[:alnum:]] on
+-- every character Unicode 15.1 has but one: U+0345 (a combining Greek mark)
+-- counts as a letter there, because "i" folds it to iota. Case is not ignored
+-- the same way either: ~* matches each character of the term in its own lower
+-- and upper case only, while JavaScript's "i" folds case (the long s matches
+-- "s", the Kelvin sign "k", a final sigma "σ"). Such characters are rare in
+-- business names; scripts/fixtures/term-rule-cases.json lists each
+-- difference with both answers, and scripts/test-term-rule.mjs checks them.
 --
 -- Safety. It refuses to run unless both live bodies are the ones it was
 -- written from (127's and 141's, md5-equal to production's on 2026-12-17) or

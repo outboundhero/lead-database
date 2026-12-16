@@ -45,6 +45,10 @@
 //      store New York City, The Bronx and the reference's accented name, a
 //      "New York" in Texas stays itself, a "Bronx" in Texas is refused, and
 //      the send gate matches each stored place
+//   K. the sheet sync's exclusion keywords (2026-12-17): a reply over the cap
+//      (EXCLUDE_KEYWORDS_MAX) fails the pass and the client's exclusions stay
+//      exactly as stored, a hand-added term with them; a failed category pass
+//      the same; a reply over the old cut of 200 is stored whole
 //   A. the audit lines: counts only, never a place or the service area
 
 import pg from "pg";
@@ -63,6 +67,7 @@ import { loadOriginals } from "./lib/enrich/compile-original.mjs";
 import { compileTemplates, variantName } from "./lib/enrich/templates.mjs";
 import { PEOPLE_COLUMNS, SERVICE_AREA_COLUMN } from "./lib/enrich/people-template.mjs";
 import { INBOX_COLUMNS } from "./lib/enrich/inbox-template.mjs";
+import { EXCLUDE_KEYWORDS_MAX } from "./lib/targeting-answers.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -93,7 +98,8 @@ const varLogsOf = (tag) => all(`SELECT name, action, before_value, after_value, 
 
 // ── The network: OpenAI's chat answers for the sheet sync, nothing else ─────
 
-const ai = { calls: { location: 0, categories: 0, exclusion: 0 }, locationAsked: [], refused: 0, onLocation: null, locationReply: "illinois: decatur, peoria" };
+// exclusionReply: the exclusion pass's answer when set; categoriesDrop: tags the categories answer leaves out (a failed pass).
+const ai = { calls: { location: 0, categories: 0, exclusion: 0 }, locationAsked: [], refused: 0, onLocation: null, locationReply: "illinois: decatur, peoria", exclusionReply: null, categoriesDrop: null };
 globalThis.fetch = async (input, init = {}) => {
   const u = new URL(typeof input === "string" ? input : input.url);
   if (u.hostname === "api.openai.com" && u.pathname === "/v1/chat/completions") {
@@ -104,7 +110,7 @@ globalThis.fetch = async (input, init = {}) => {
       ai.calls.categories++;
       ai.categoriesBody = body;
       const tags = [...String(msgs[1]?.content ?? "").matchAll(/^([A-Z0-9_&-]+):$/gm)].map((m) => m[1]);
-      content = JSON.stringify(Object.fromEntries(tags.map((t) => [t, { include: [], exclude: [] }])));
+      content = JSON.stringify(Object.fromEntries(tags.filter((t) => !ai.categoriesDrop?.has(t)).map((t) => [t, { include: [], exclude: [] }])));
     } else if (String(msgs[0]?.content ?? "").includes("inclusion-location list")) {
       ai.calls.location++;
       ai.locationAsked.push(String(msgs[0].content));
@@ -112,7 +118,7 @@ globalThis.fetch = async (input, init = {}) => {
       content = ai.locationReply;
     } else {
       ai.calls.exclusion++;
-      content = "restaurant, restaurants, xq2 diner";
+      content = ai.exclusionReply ?? "restaurant, restaurants, xq2 diner";
     }
     return new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), {
       status: 200,
@@ -715,6 +721,57 @@ async function partN() {
     JSON.stringify(await conditions(f?.include_locations)));
 }
 
+// ── K. The sheet sync's exclusion keywords ──────────────────────────────────
+
+async function partK() {
+  section("K. The sheet sync's exclusion keywords: over the cap the pass fails and nothing is cut; a failed pass keeps the list whole");
+  const { syncSheetClients } = await import("./sync-client-targeting-from-sheet.mjs");
+  const kws = (n) => Array.from({ length: n }, (_, i) => `xq2 kind ${String(i).padStart(3, "0")}`);
+  // A term added by hand (as the client term rule's compound spellings are): stored only in exclude_terms, and in
+  // code-unit order, as the Rules dialog, the sync and the one-off additions store a list.
+  await pool.query(
+    `UPDATE client_targeting SET exclude_terms = ARRAY(SELECT x FROM unnest(array_append(exclude_terms, 'xq2 brewpub')) x ORDER BY x COLLATE "C")
+      WHERE client_tag = $1`, [A]);
+  const before = await rowOf(A);
+  const sheet = new Map([[A, { ...sheetRow(A, "k1"), exclusion: "No restaurants, diners or kinds (k1)" }]]);
+  const kept = (r) => same(r.exclude_terms, before.exclude_terms) && same(r.exclude_keywords, before.exclude_keywords) &&
+    same(r.exclude_industries, before.exclude_industries) && same(r.sheet_raw, before.sheet_raw);
+  try {
+    ai.exclusionReply = [...kws(EXCLUDE_KEYWORDS_MAX + 1), ...kws(9)].join(", ");
+    const asked = ai.calls.exclusion;
+    const out1 = await captured(() => syncSheetClients(pool, sheet));
+    const why = `the reply holds ${EXCLUDE_KEYWORDS_MAX + 1} keywords, more than ${EXCLUDE_KEYWORDS_MAX}, and a list is never cut`;
+    check(`a reply of ${EXCLUDE_KEYWORDS_MAX + 1} keywords (counted after its own duplicates) fails the pass: nothing is cut to fit`,
+      ai.calls.exclusion === asked + 1 && out1.includes(`${A}: exclusion expansion failed — ${why} (keeping existing values)`), out1);
+    const a1 = await rowOf(A);
+    check("... the client's exclusions stay exactly as stored, the hand-added term in them; its sheet text is not taken, so the next run parses it again",
+      kept(a1) && a1.exclude_terms.includes("xq2 brewpub"), JSON.stringify({ terms: a1.exclude_terms, keywords: a1.exclude_keywords?.length }));
+    check("... and its line says why, marked partial", out1.includes(`${A}: 2 locations, exclusions kept as stored (${why})  [PARTIAL: will retry next run]`), out1);
+
+    ai.exclusionReply = kws(5).join(", ");
+    ai.categoriesDrop = new Set([A]);
+    const out2 = await captured(() => syncSheetClients(pool, sheet));
+    ai.categoriesDrop = null;
+    check("a run whose category pass fails keeps them exactly as stored too (they used to become the stored categories plus the new keywords)",
+      kept(await rowOf(A)) && out2.includes(`${A}: 2 locations, exclusions kept as stored (the category pass failed)  [PARTIAL: will retry next run]`), out2);
+
+    ai.exclusionReply = kws(250).join(", ");
+    const out3 = await captured(() => syncSheetClients(pool, sheet));
+    const a3 = await rowOf(A);
+    check("a reply of 250 keywords, over the old cut of 200, is stored whole: the 201st to the 250th too",
+      a3.exclude_keywords.length === 250 && a3.exclude_keywords[249] === "xq2 kind 249" && a3.exclude_terms.length === 250 &&
+        a3.exclude_terms.includes("xq2 kind 249") && !/truncated/.test(out3) && out3.includes(`${A}: 2 locations, 0 excl-cats, 250 excl-keywords`) &&
+        same(a3.sheet_raw, rawOf(sheet.get(A))),
+      out3);
+    check("... and a run that succeeds rewrites the list from the reply, so a hand-added term is gone (it has to be added again after a re-sync)",
+      !a3.exclude_terms.includes("xq2 brewpub"));
+  } finally {
+    ai.exclusionReply = null;
+    ai.categoriesDrop = null;
+  }
+  check("nothing tried to reach any other address", ai.refused === 0);
+}
+
 // ── A. The audit lines ──────────────────────────────────────────────────────
 
 function partA() {
@@ -746,6 +803,7 @@ try {
   await partT();
   await partS();
   await partN();
+  await partK();
   partA();
 } catch (e) {
   count.failed++;

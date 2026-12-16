@@ -7,10 +7,12 @@
 // turning the echo check off. The exclusion prompt is also held to the client
 // term rule (migration 164) its lists are matched by: its rule 10 names the
 // pipeline's whole-word limit (WHOLE_WORD_MAX), and its worked example holds
-// no bare generic word.
+// no bare generic word. And a reply's exclusion keywords are cleaned and
+// capped, never cut (cleanKeywords, EXCLUDE_KEYWORDS_MAX); test-client-location
+// runs the sync itself over a reply above the cap.
 import { readFileSync } from "node:fs";
 import { clientTermTest, WHOLE_WORD_MAX } from "./lib/enrich/client-checks.mjs";
-import { echoesExample, exampleItems, isNonAnswer, said } from "./lib/targeting-answers.mjs";
+import { cleanKeywords, echoesExample, exampleItems, EXCLUDE_KEYWORDS_MAX, isNonAnswer, said } from "./lib/targeting-answers.mjs";
 
 let passed = 0, failed = 0;
 const check = (name, ok, detail = "") => {
@@ -121,6 +123,26 @@ check("the 16 towns for a non-answer are an echo", echoesExample(ALL_TOWNS, PLAC
 check("the 16 towns for a client in Midland, Texas are a real answer", !echoesExample(ALL_TOWNS, PLACES, "Midland, Texas and Odessa, 45 miles", { unlessText: ["texas", "tx"] }));
 check("a client that writes TX is never an echo", !echoesExample(ALL_TOWNS, PLACES, "Odessa TX", { unlessText: ["texas", "tx"] }));
 check("tx inside another word does not count as Texas", echoesExample(ALL_TOWNS, PLACES, "Phoenix, textiles district", { unlessText: ["texas", "tx"] }));
+
+// ── The exclusion keywords: cleaned, capped, never cut ─────────────────────
+// Until 2026-12-17 the sync kept a reply's first 200 keywords and dropped the rest with a console warning, so the
+// compound and Google spellings rule 10 asks for could push a whole excluded type the sheet named off the end.
+console.log("the exclusion keywords: cleaned, capped, never cut");
+const kws = (n) => Array.from({ length: n }, (_, i) => `xq kind ${String(i).padStart(3, "0")}`);
+const tidy = cleanKeywords([" Brewpub ", "BREWPUB", "", "  ", null, "x".repeat(61), "x".repeat(60), "Gastropub"]);
+check("cleanKeywords: trimmed, lower case, blanks and items over 60 characters dropped, once each, in the reply's order",
+  JSON.stringify(tidy) === JSON.stringify(["brewpub", "x".repeat(60), "gastropub"]), JSON.stringify(tidy));
+check("... never cut to a length: 250 keywords (over the old 200) come back whole, the last one too",
+  cleanKeywords(kws(250)).length === 250 && cleanKeywords(kws(250)).at(-1) === "xq kind 249");
+check("... and anything that is not a list gives none", cleanKeywords(undefined).length === 0 && cleanKeywords("a, b").length === 0);
+check(`the cap is ${EXCLUDE_KEYWORDS_MAX}, above the old 200, and a reply is counted after its own duplicates`,
+  EXCLUDE_KEYWORDS_MAX === 300 && cleanKeywords([...kws(EXCLUDE_KEYWORDS_MAX), ...kws(40)]).length === EXCLUDE_KEYWORDS_MAX);
+check("the sync stores the cleaned reply, fails a reply over the cap instead of cutting it, and keeps no cut of its own",
+  source.includes("const cleaned = cleanKeywords(keywords);") && source.includes("if (cleaned.length > EXCLUDE_KEYWORDS_MAX) {") &&
+    source.includes("exclRes.out[c.tag] = cleaned;") && !/cleanList|\.slice\(0, max\)/.test(source));
+check("... and a failed pass keeps a stored client's exclusions whole (exclude_terms too), with the reason on its line",
+  source.includes("const exclFailed = Boolean(ex) && (bFail || cFail);") &&
+    source.includes("const baseTerms = keepAllExcl ? (ex?.exclude_terms ?? []) : [...exclInd, ...exclKw];") && source.includes("exclusions kept as stored ("));
 
 // ── The sync script keeps the test guard's rule ────────────────────────────
 console.log("guards");

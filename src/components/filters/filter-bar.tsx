@@ -23,6 +23,7 @@ import type {
   EmailTypeFilter,
   EmailContainsFilter,
   CategorySearchFilter,
+  CategorySearchMode,
   LocationTargetEntry,
   LocationTargetsFilter,
 } from "@/types/filters";
@@ -81,26 +82,34 @@ function targetEntryLabel(e: LocationTargetEntry): string {
 }
 
 // Tiny Contains/Exact toggle used beside Include/Exclude labels in the
-// tag-input chips (per-side match modes, migration 062).
-function SideModeToggle({
+// tag-input chips (per-side match modes, migration 062). The Category chip
+// also offers "Client rule" (migration 164): the push gate's rule for a
+// client's terms, which selecting a client sets.
+const MATCH_MODES = ["contains", "exact"] as const;
+const CATEGORY_MODES = ["contains", "exact", "rule"] as const;
+const MODE_LABELS: Record<CategorySearchMode, string> = { contains: "Contains", exact: "Exact", rule: "Client rule" };
+
+function SideModeToggle<M extends CategorySearchMode>({
   value,
   onChange,
+  modes,
 }: {
-  value: "contains" | "exact";
-  onChange: (v: "contains" | "exact") => void;
+  value: M;
+  onChange: (v: M) => void;
+  modes: readonly M[];
 }) {
   return (
     <span className="ml-auto inline-flex items-center gap-0.5 rounded border overflow-hidden">
-      {(["contains", "exact"] as const).map((m) => (
+      {modes.map((m) => (
         <button
           key={m}
           type="button"
           onClick={() => onChange(m)}
-          className={`h-4.5 px-1.5 text-[10px] font-medium capitalize transition-colors ${
+          className={`h-4.5 px-1.5 text-[10px] font-medium transition-colors ${
             value === m ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"
           }`}
         >
-          {m}
+          {MODE_LABELS[m]}
         </button>
       ))}
     </span>
@@ -480,6 +489,7 @@ export function FilterBar({
                   <SideModeToggle
                     value={filters.categorySearch.includeMode ?? (filters.categorySearch.matchMode === "exact" ? "exact" : "contains")}
                     onChange={(v) => onCategorySearchChange({ ...filters.categorySearch, includeMode: v })}
+                    modes={CATEGORY_MODES}
                   />
                 </label>
                 <TagInput
@@ -533,6 +543,7 @@ export function FilterBar({
                   <SideModeToggle
                     value={filters.categorySearch.excludeMode ?? (filters.categorySearch.matchMode === "exact" ? "exact" : "contains")}
                     onChange={(v) => onCategorySearchChange({ ...filters.categorySearch, excludeMode: v })}
+                    modes={CATEGORY_MODES}
                   />
                 </label>
                 <TagInput
@@ -547,7 +558,11 @@ export function FilterBar({
                 Matches any of: category, subcategory, additional category, company
                 name, general/specific industry, company overview.{" "}
                 <span className="font-medium text-foreground">Exact</span> = whole-term;{" "}
-                <span className="font-medium text-foreground">Contains</span> = substring. Each side has its own setting.
+                <span className="font-medium text-foreground">Contains</span> = substring;{" "}
+                <span className="font-medium text-foreground">Client rule</span> = how sending matches a
+                client&apos;s terms: a term of 5 characters or fewer as whole words (&quot;bar&quot; drops
+                &quot;Sports Bars&quot;, never &quot;Barbershop&quot;), a longer one anywhere. Picking a
+                client sets it. Each side has its own setting.
                 Excludes use the same wide net — excluding &quot;restaurant&quot; also drops a
                 company called &quot;Restaurant Depot&quot;. Use the Company chip
                 when you need to match the company name alone.
@@ -955,6 +970,7 @@ export function FilterBar({
                   <SideModeToggle
                     value={filters.customTags.includeMode ?? "contains"}
                     onChange={(v) => onCustomTagsChange({ ...filters.customTags, includeMode: v })}
+                    modes={MATCH_MODES}
                   />
                 </label>
                 <TagInput
@@ -969,6 +985,7 @@ export function FilterBar({
                   <SideModeToggle
                     value={filters.customTags.excludeMode ?? "contains"}
                     onChange={(v) => onCustomTagsChange({ ...filters.customTags, excludeMode: v })}
+                    modes={MATCH_MODES}
                   />
                 </label>
                 <TagInput
@@ -997,6 +1014,7 @@ export function FilterBar({
                   <SideModeToggle
                     value={filters.website.includeMode ?? "contains"}
                     onChange={(v) => onWebsiteChange({ ...filters.website, includeMode: v })}
+                    modes={MATCH_MODES}
                   />
                 </label>
                 <TagInput
@@ -1011,6 +1029,7 @@ export function FilterBar({
                   <SideModeToggle
                     value={filters.website.excludeMode ?? "contains"}
                     onChange={(v) => onWebsiteChange({ ...filters.website, excludeMode: v })}
+                    modes={MATCH_MODES}
                   />
                 </label>
                 <TagInput

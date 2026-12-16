@@ -43,7 +43,7 @@ import { keptSpellings } from "../../../scripts/lib/city-aliases.mjs";
 // state "Florida") — which should not go to that client anyway.
 export interface TargetingPatch {
   locations: LocationTargetsFilter;
-  categorySearchInclude: string[];  // include terms -> categorySearch.include (contains)
+  categorySearchInclude: string[];  // include terms -> categorySearch.include (the client term rule)
   keywordExclude: string[];         // exclude terms -> keyword.exclude (whole-term)
   // Exclude terms -> categorySearch.exclude. Was category.exclude until the
   // three category chips were merged (2026-08-19); that chip no longer renders,
@@ -110,6 +110,16 @@ const mergeStrings = (current: string[], added: string[]) => {
 const removeStrings = (current: string[], removed: string[]) => {
   const drop = new Set(removed.map((s) => s.toLowerCase()));
   return current.filter((s) => !drop.has(s.toLowerCase()));
+};
+
+// The mirror of APPLY's modes: a Category side the removal leaves empty gives
+// back the "rule" mode a client's terms set on it, so a term typed by hand
+// afterwards matches by the default again, as before the client was picked.
+const ruleOffEmptySides = (cs: CategorySearchFilter): CategorySearchFilter => {
+  const out = { ...cs };
+  if (out.include.length === 0 && out.includeMode === "rule") delete out.includeMode;
+  if (out.exclude.length === 0 && out.excludeMode === "rule") delete out.excludeMode;
+  return out;
 };
 
 type FilterAction =
@@ -254,24 +264,28 @@ export function filterReducer(state: FilterState, action: FilterAction): FilterS
         // Side-wide match modes are only set when the side was EMPTY — flipping
         // the mode under a user's pre-existing terms would silently change what
         // those terms match.
+        //
+        // "rule" is THE CLIENT TERM RULE (migration 164), the push gate's own
+        // match for a client's terms (fn_exclusion_term_regex): a term of 5
+        // characters or fewer as a whole word ("bar" catches "Sports Bars",
+        // never "Barbershop"; "pub" never "Public"), a longer one anywhere, as
+        // since 093 (client decision 2026-08-27: "cleaning" catches
+        // "drycleaning" and "CleaningCo"). The pipeline matches include terms
+        // the same way (client_inclusions), so both sides take it. Every read
+        // built from these filters applies this exclusion (the count, exports,
+        // send-preview, the direct push, push-batch and its worker), and the
+        // sending ones AND it with the gate, so in any other mode the Leads
+        // view would disagree with the gate and its pushes would drop leads the
+        // gate lets through. Until 164 is applied the Leads filter reads "rule"
+        // as "contains", which is the gate's rule until then.
         categorySearch: {
           ...state.categorySearch,
           include: mergeStrings(state.categorySearch.include, action.patch.categorySearchInclude),
           exclude: mergeStrings(state.categorySearch.exclude, action.patch.categorySearchExclude),
           ...(action.patch.categorySearchInclude.length && state.categorySearch.include.length === 0
-            ? { includeMode: "contains" as const } : {}),
-          // CONTAINS (client decision 2026-08-27). This used to be "exact"
-          // (whole-term) so "retail" could not catch "Retail Solutions Corp" by
-          // substring. The client wants the broader match: "cleaning" has to
-          // catch "drycleaning" and "CleaningCo" for competitor exclusion.
-          //
-          // The push gate matches the same way as of migration 093, so the
-          // count in the Leads view and what the push actually sends agree.
-          // Cost, measured before the change: ~2.2% fewer eligible leads per
-          // client, because short terms now match inside longer words — "bar"
-          // catches "Barbershop".
+            ? { includeMode: "rule" as const } : {}),
           ...(action.patch.categorySearchExclude.length && state.categorySearch.exclude.length === 0
-            ? { excludeMode: "contains" as const } : {}),
+            ? { excludeMode: "rule" as const } : {}),
         },
         keyword: {
           ...state.keyword,
@@ -303,11 +317,11 @@ export function filterReducer(state: FilterState, action: FilterAction): FilterS
           },
         },
         ...(action.patch.commercialCleaning ? { commercialCleaning: false } : {}),
-        categorySearch: {
+        categorySearch: ruleOffEmptySides({
           ...state.categorySearch,
           include: removeStrings(state.categorySearch.include, action.patch.categorySearchInclude),
           exclude: removeStrings(state.categorySearch.exclude, action.patch.categorySearchExclude),
-        },
+        }),
         keyword: {
           ...state.keyword,
           exclude: removeStrings(state.keyword.exclude, action.patch.keywordExclude),

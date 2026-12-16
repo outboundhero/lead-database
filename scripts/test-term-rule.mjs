@@ -17,10 +17,11 @@
 //   B. the SQL helper as the migration file writes it (a temporary copy, in a
 //      transaction that is rolled back): every case; every term of the table
 //      against every text of it, SQL and JavaScript alike; the documented
-//      differences, each on its own side; and the two character tables, code
-//      point by code point: Postgres' [[:alnum:]] against [\p{L}\p{Nd}], and
-//      Postgres' \s against JavaScript's, which may differ only as the table's
-//      "differences" say
+//      differences (character tables and case folding), each on its own side;
+//      and the two character tables, code point by code point, each as its
+//      matcher runs it: Postgres' [[:alnum:]] under ~* against [\p{L}\p{Nd}]
+//      under the flags "iu", and Postgres' \s against JavaScript's, which may
+//      differ only as the table's "differences" say
 //   C. the migration itself, in a transaction that is rolled back: the two
 //      functions brought to the bodies it was written from when the local
 //      database lags (127's and 141's, from their files), the migration run
@@ -31,7 +32,10 @@
 //      table the push gate keeps or refuses each made-up lead as clientTermTest
 //      says over the gate's six columns, the Leads filter's 'rule' mode does
 //      the same over its seven (company_overview too) and selects the same
-//      leads on the include side, and 'contains' still matches inside words
+//      leads on the include side, and 'contains' still matches inside words;
+//      and (C4) the Leads page's client view as the page's own TypeScript
+//      builds it (its reducer, normalizeFilterState, buildRpcFilters) sends
+//      'rule' and keeps exactly the made-up leads the gate keeps
 //
 // LOCAL DATABASE ONLY, under the shared local-database lock. Nothing is
 // committed: B and C run inside transactions that are rolled back, so the
@@ -42,10 +46,11 @@
 //   node scripts/test-term-rule.mjs --no-db      (part A only)
 
 import pg from "pg";
+import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { checker, dropPaidKeys, localDatabaseUrl } from "./fixtures/test-support.mjs";
+import { checker, dropPaidKeys, localDatabaseUrl, routeLoader } from "./fixtures/test-support.mjs";
 import {
-  CLIENT_ACTIONS, clientTermTest, companyTermHit, resetClientChecks, shortTermSource, WHOLE_WORD_MAX, WORD_CHAR,
+  CLIENT_ACTIONS, clientTermTest, companyTermHit, resetClientChecks, shortTermSource, TERM_FLAGS, WHOLE_WORD_MAX, WORD_CHAR,
 } from "./lib/enrich/client-checks.mjs";
 
 const NO_DB = process.argv.includes("--no-db");
@@ -102,7 +107,7 @@ check("a blank term has no expression and no test", shortTermSource("") === null
 check("one test per term, kept", clientTermTest("bar") === clientTermTest("bar") && clientTermTest("cleaning") === clientTermTest("cleaning"));
 check("a test takes any value: null and numbers are read as text", clientTermTest("bar")(null) === false && clientTermTest("12")(12) === true);
 check("every expression compiles under the u flag (JavaScript refuses a needless escape there)",
-  [...new Set(CASES.map((c) => c.term))].every((t) => { const s = shortTermSource(t); try { return s === null || new RegExp(s, "iu") instanceof RegExp; } catch { return false; } }));
+  [...new Set(CASES.map((c) => c.term))].every((t) => { const s = shortTermSource(t); try { return s === null || new RegExp(s, TERM_FLAGS) instanceof RegExp; } catch { return false; } }));
 
 section("A3. companyTermHit: the rule in the name and industry, whole words in the description");
 {
@@ -164,6 +169,13 @@ if (NO_DB) finish();
 // ── B. The SQL helper ─────────────────────────────────────────────────────────
 const url = localDatabaseUrl();
 const pool = new pg.Pool({ connectionString: url, max: 2 });
+// The Leads page's own code (its TypeScript, compiled as it is imported), for C4.
+const { srcModule } = routeLoader(randomUUID());
+const web = {
+  ...(await srcModule("lib/hooks/use-filters.ts")),
+  ...(await srcModule("types/filters.ts")),
+  ...(await srcModule("lib/filters/build-rpc-filters.ts")),
+};
 const MIGRATION_FILE = readdirSync(new URL("../supabase/migrations/", import.meta.url)).find((f) => /^\d+_client_term_rule\.sql$/.test(f));
 const MIGRATION = MIGRATION_FILE ? source(`supabase/migrations/${MIGRATION_FILE}`) : "";
 const NUM = MIGRATION_FILE?.split("_")[0] ?? "164"; // a placeholder number until the push: its messages say "<NUM>: ..."
@@ -228,12 +240,15 @@ const codes = (ranges) => ranges.flatMap((r) => {
     check(`${terms.length} terms x ${texts.length} texts = ${pairs.length} pairs, ${all.filter((r) => r.hit).length} hits, no disagreement`,
       pairs.length > 10_000 && differ.length === 0, show(differ.slice(0, 6)));
 
-    section("B3. The character tables, code point by code point");
-    // One character per code point: 1 yes, 0 no, - a surrogate (no character).
+    section("B3. The character tables, code point by code point, each as its matcher runs it");
+    // One character per code point: 1 yes, 0 no, - a surrogate (no character). Case-insensitive (~*), as the gate
+    // and the Leads filter match; JavaScript's class with the flags clientTermTest builds its expressions with
+    // (TERM_FLAGS, "iu"), since "i" widens a class to every character that folds into it.
     const bits = async (cls) => (await db.query(
-      `SELECT string_agg(CASE WHEN cp BETWEEN 55296 AND 57343 THEN '-' WHEN chr(cp) ~ $1 THEN '1' ELSE '0' END, '' ORDER BY cp) AS b
+      `SELECT string_agg(CASE WHEN cp BETWEEN 55296 AND 57343 THEN '-' WHEN chr(cp) ~* $1 THEN '1' ELSE '0' END, '' ORDER BY cp) AS b
          FROM generate_series(1, 1114111) cp`, [cls])).rows[0].b;
-    const word = new RegExp(`^${WORD_CHAR}$`, "u");
+    const word = new RegExp(`^${WORD_CHAR}$`, TERM_FLAGS);
+    check('the matcher\'s flags are "iu"', TERM_FLAGS === "iu" && clientTermTest("Bar")("SPORTS BARS") === true);
     const alnum = await bits("[[:alnum:]]");
     const pgOnly = [];
     const jsOnly = [];
@@ -247,11 +262,14 @@ const codes = (ranges) => ranges.flatMap((r) => {
     check("no character is a letter or digit to Postgres and a word break to JavaScript", pgOnly.length === 0, hex(pgOnly));
     const allowed = new Set(codes(DIFFS.javascript_only_word_ranges));
     const unlisted = jsOnly.filter((c) => !allowed.has(c));
-    check(`JavaScript's extra word characters (${jsOnly.length}) are only the letters and digits Unicode 16.0 added, as the table lists`,
-      unlisted.length === 0, `not listed: ${hex(unlisted)} (a newer Unicode in Node or the database: check the GMaps copy, then update the list)`);
-    const keys = ["00B2", "00B9", "00BC", "00BD", "2160", "216B", "2460", "0301", "0345", "200B", "00AD", "005F"];
+    check(`JavaScript's extra word characters (${jsOnly.length}) are only U+0345 and the letters and digits Unicode 16.0 added, as the table lists`,
+      unlisted.length === 0 && jsOnly.includes(0x345),
+      `not listed: ${hex(unlisted)} (a newer Unicode in Node or the database: check the GMaps copy, then update the list)`);
+    const keys = ["00B2", "00B9", "00BC", "00BD", "2160", "216B", "2460", "0301", "200B", "00AD", "005F"];
     check("superscripts, fractions, Roman numerals, circled digits, combining marks, format characters and \"_\" are word breaks to both",
       keys.every((h) => alnum[parseInt(h, 16) - 1] === "0" && !word.test(String.fromCodePoint(parseInt(h, 16)))));
+    check("... but for U+0345, a combining Greek mark: a break to Postgres, a letter to JavaScript, whose \"i\" folds it to iota (the class without \"i\" leaves it out)",
+      alnum[0x345 - 1] === "0" && word.test(String.fromCodePoint(0x345)) && !new RegExp(`^${WORD_CHAR}$`, "u").test(String.fromCodePoint(0x345)));
     check("letters and digits of other scripts are word characters to both",
       ["00E9", "00DF", "0431", "03B1", "4E2D", "0661", "096D", "FF10", "0130"].every((h) => alnum[parseInt(h, 16) - 1] === "1" && word.test(String.fromCodePoint(parseInt(h, 16)))));
     const space = await bits("\\s");
@@ -434,6 +452,44 @@ const TAG = "TRTEST_";
     const apply = await filter({ applyClientTargeting: tagOf(terms.indexOf("pub")) });
     const gatePub = (await db.query(`SELECT public.fn_client_eligibility_conditions($1) AS c`, [tagOf(terms.indexOf("pub"))])).rows[0].c;
     check("applyClientTargeting on the Leads page carries the gate's conditions", gatePub.every((c) => apply.includes(c)));
+
+    section("C4. The Leads page's client view, built by the page's own code, keeps exactly what the gate keeps");
+    // What the page sends for a selected client: its reducer's APPLY_CLIENT_TARGETING with the patch leads/page.tsx
+    // makes from the client's rules, the page state as JSON through normalizeFilterState (as every server route reads
+    // it: the count, exports, send-preview, the direct push, push-batch), then buildRpcFilters. Every read built from
+    // it applies its exclusion, and the sending ones AND it with the gate, so a different rule there drops leads the
+    // gate lets through.
+    const pageFilters = (patch) =>
+      web.buildRpcFilters(web.normalizeFilterState(JSON.parse(JSON.stringify(
+        web.filterReducer(web.DEFAULT_FILTER_STATE, { type: "APPLY_CLIENT_TARGETING", patch: { locations: { include: [], exclude: [] }, keywordExclude: [], ...patch } })))));
+    const gateLeads = leads.filter((l) => l.where !== "company_overview");
+    const none = await pick(await filter(pageFilters({ categorySearchInclude: [], categorySearchExclude: [] })));
+    check("the page's filters with no terms keep every made-up lead (so only the terms can tell the page and the gate apart)", leads.every((l) => none.has(l.id)));
+    const pageWrong = [];
+    const pageIncludeWrong = [];
+    let modes = true;
+    for (const [i, term] of terms.entries()) {
+      const { rows: [row] } = await db.query(`SELECT include_terms, exclude_terms FROM client_targeting WHERE client_tag = $1`, [tagOf(i)]);
+      const f = pageFilters({ categorySearchInclude: row.include_terms ?? [], categorySearchExclude: row.exclude_terms ?? [] });
+      if (f.categorySearch?.excludeMode !== "rule") modes = false;
+      const page = await pick(await filter(f));
+      const gate = await pick((await db.query(`SELECT public.fn_client_eligibility_conditions($1) AS c`, [tagOf(i)])).rows[0].c);
+      for (const l of gateLeads) if (page.has(l.id) !== gate.has(l.id)) pageWrong.push(`${show(term)} / ${show(l.row[l.where])} (${l.where})`);
+      const inc = await pick(await filter(pageFilters({ categorySearchInclude: [term], categorySearchExclude: [] })));
+      for (const l of leads) if (inc.has(l.id) !== hitsIn(l, term, [...GATE_COLUMNS, "company_overview"])) pageIncludeWrong.push(`${show(term)} / ${show(l.row[l.where])} (${l.where})`);
+    }
+    check(`picking a client sends its terms in 'rule' mode (each of the ${terms.length} made-up clients)`, modes);
+    check(`... and the page then keeps exactly the made-up leads the gate keeps, for every one of them (${gateLeads.length} leads, the text in one of the gate's six columns)`,
+      pageWrong.length === 0, pageWrong.slice(0, 6).join("; "));
+    check("... include side: a client's include term selects exactly the leads the rule matches in one of the seven columns",
+      pageIncludeWrong.length === 0, pageIncludeWrong.slice(0, 6).join("; "));
+    const barTag = tagOf(terms.indexOf("bar"));
+    const { rows: [barRow] } = await db.query(`SELECT exclude_terms FROM client_targeting WHERE client_tag = $1`, [barTag]);
+    const pageBar = await pick(await filter(pageFilters({ categorySearchInclude: [], categorySearchExclude: barRow.exclude_terms })));
+    const inGate = (t) => gateLeads.find((l) => l.row[l.where] === t);
+    const [shop, sportsBar] = [inGate("Joe's Barbershop"), inGate("Sports Bars")];
+    check("so a client excluding \"bar\" sees \"Joe's Barbershop\" on the Leads page and not \"Sports Bars\", as its pushes do",
+      Boolean(shop && sportsBar) && pageBar.has(shop.id) && !pageBar.has(sportsBar.id), show({ shop: Boolean(shop), sportsBar: Boolean(sportsBar) }));
   } catch (e) {
     check("part C ran to its end", false, e.message);
   } finally {

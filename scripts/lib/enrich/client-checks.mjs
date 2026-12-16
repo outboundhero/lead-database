@@ -121,16 +121,28 @@ export function wholeTermSource(term) {
 //   - A longer term matches anywhere in the text, as before (migration 093's
 //     reason: "cleaning" catches "Drycleaning" and "CleaningCo").
 //
-// A letter or digit is \p{L} or \p{Nd} here and [[:alnum:]] in Postgres. On
-// the production database (17.6, en_US.UTF-8, whose classes are the local test
-// database's, measured 2026-12-17) the two agree on every character Unicode
-// 15.1 has: superscripts and fractions (\p{No}), Roman numerals (\p{Nl}),
-// combining marks, "_" and every punctuation mark are word breaks on both
-// sides. They differ only on the 4,382 letters and digits Unicode 16.0 added,
-// which JavaScript counts and the database's C library does not yet. White
-// space (\s) differs only on U+001C-U+001F and U+0085 (Postgres only) and
-// U+FEFF (JavaScript only). scripts/test-term-rule.mjs checks both lists
-// against the database, character by character.
+// A letter or digit is \p{L} or \p{Nd} here, under the flags "iu"
+// (TERM_FLAGS), and [[:alnum:]] in Postgres, whose classes come from ICU (the
+// default collation's provider; production 17.6 and the local test database
+// alike, Unicode 15.1, measured 2026-12-17). Superscripts and fractions
+// (\p{No}), Roman numerals (\p{Nl}), combining marks, "_" and every
+// punctuation mark are word breaks on both sides, with one exception: under
+// "i", U+0345 (a combining Greek mark) folds to iota, so it counts as a
+// letter here and as a break there. Apart from it the classes differ only on
+// the 4,382 letters and digits Unicode 16.0 added, which JavaScript counts and
+// the database's ICU does not yet. White space (\s) differs only on
+// U+001C-U+001F and U+0085 (Postgres only) and U+FEFF (JavaScript only).
+//
+// Case is ignored differently too. Postgres' ~* matches each character of the
+// term in its own lower and upper case only (ICU's simple mappings); "i" here
+// folds case, so a few characters match where the database's do not: the
+// long s (ſ) matches "s", the Kelvin sign "k", a final sigma "σ", the micro
+// sign "μ". A longer term's toLowerCase().includes() has the same kind of gap
+// (the Kelvin sign, "ẞ", "İ"). Business names rarely hold them, and no stored
+// term did (2026-12-17). scripts/fixtures/term-rule-cases.json lists each
+// difference with both answers, and scripts/test-term-rule.mjs checks them and
+// both character tables against the database, code point by code point, with
+// the matcher's own flags.
 
 /** The longest term the rule holds to a whole word: 5 characters of the trimmed term. */
 export const WHOLE_WORD_MAX = 5;
@@ -138,9 +150,12 @@ export const WHOLE_WORD_MAX = 5;
 /** A letter or digit, which a whole-word term may not touch: Postgres' [[:alnum:]] (above). */
 export const WORD_CHAR = "[\\p{L}\\p{Nd}]";
 
+/** The flags a short term's expression runs with (case ignored, Unicode): see above for what "i" folds. */
+export const TERM_FLAGS = "iu";
+
 /**
  * fn_exclusion_term_regex in JavaScript for a term the rule holds to a whole
- * word: the regular expression's source, for the "iu" flags. Null for a blank
+ * word: the regular expression's source, for TERM_FLAGS ("iu"). Null for a blank
  * term and for a term of 6 characters or more, which matches anywhere instead.
  *
  * @param {string} term
@@ -169,7 +184,7 @@ export function clientTermTest(term) {
   const source = shortTermSource(t);
   let test = null;
   if (source) {
-    const rx = new RegExp(source, "iu");
+    const rx = new RegExp(source, TERM_FLAGS);
     test = (s) => rx.test(String(s ?? ""));
   } else if (t) {
     const lower = t.toLowerCase();

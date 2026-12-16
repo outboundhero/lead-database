@@ -46,7 +46,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import pg from "pg";
-import { echoesExample, exampleItems, isNonAnswer, said } from "./lib/targeting-answers.mjs";
+import { cleanKeywords, echoesExample, exampleItems, EXCLUDE_KEYWORDS_MAX, isNonAnswer, said } from "./lib/targeting-answers.mjs";
 
 // Load .env.local when present (local runs); Railway provides real env vars.
 try {
@@ -839,9 +839,12 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
 
     // Pass C: exclusion keyword expansion — the client's verbatim prompt, one
     // call per client (its [INSERT] slot is single-client), output is one
-    // comma-separated list. Failure keeps existing values, never [].
+    // comma-separated list. Failure keeps existing values, never [], and so
+    // does a reply over EXCLUDE_KEYWORDS_MAX keywords: it is never cut short
+    // (until 2026-12-17 the first 200 were kept, silently, which could drop a
+    // whole excluded type). why holds each failure's reason for the run's log.
     const exclInput = changed.filter((c) => !isNonAnswer(c.exclusion));
-    const exclRes = { out: {}, failed: new Set() };
+    const exclRes = { out: {}, failed: new Set(), why: new Map() };
     await mapConcurrent(exclInput, 4, async (c) => {
       try {
         let text;
@@ -862,9 +865,15 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
         const keywords = line.split(",").map((s) => s.trim()).filter(Boolean);
         if (!keywords.length) throw new Error("empty exclusion list from model");
         if (echoesExample(keywords, EXAMPLE_TERMS, c.exclusion)) throw new Error("the reply repeats the prompt's example terms");
-        exclRes.out[c.tag] = keywords;
+        const cleaned = cleanKeywords(keywords);
+        if (!cleaned.length) throw new Error("no usable keyword in the reply");
+        if (cleaned.length > EXCLUDE_KEYWORDS_MAX) {
+          throw new Error(`the reply holds ${cleaned.length} keywords, more than ${EXCLUDE_KEYWORDS_MAX}, and a list is never cut`);
+        }
+        exclRes.out[c.tag] = cleaned;
       } catch (err) {
         exclRes.failed.add(c.tag);
+        exclRes.why.set(c.tag, err.message);
         console.error(`  ${c.tag}: exclusion expansion failed — ${err.message} (keeping existing values)`);
       } finally {
         await jobStep();
@@ -876,12 +885,6 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
     // the Rules dialog if wanted at all. They never gated pushes — include_keywords
     // only pre-filled the Category search filter when a client was selected. This
     // also drops ~1 AI call per changed client per run.
-
-    const cleanList = (tag, kind, list, max = 200) => {
-      const cleaned = [...new Set((Array.isArray(list) ? list : []).map((s) => String(s).trim().toLowerCase()).filter((s) => s && s.length <= 60))];
-      if (cleaned.length > max) console.warn(`  ${tag}: ${kind} truncated ${cleaned.length} -> ${max}`);
-      return cleaned.slice(0, max);
-    };
 
     // Write — one transaction. Per client, a field is only overwritten when its
     // pass succeeded; sheet_raw advances ONLY when every relevant pass
@@ -934,11 +937,19 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
         // longer stored — include_industries/include_keywords are written empty
         // (client request 2026-08-18); set them by hand in the Rules dialog if needed.
         const aiInclude = cats ? canonCats(cats.include) : [];
-        const exclInd = keepExcl || !cats ? (ex?.exclude_industries ?? []) : canonCats(cats.exclude).filter((n) => !aiInclude.includes(n));
-        const exclKw = keepExcl || cFail ? (ex?.exclude_keywords ?? []) : cleanList(c.tag, "exclude_keywords", exclRes.out[c.tag]);
-        // The list the send logic reads. Kept whole for a non-answer, so a Rules-
-        // dialog edit (stored only here) survives too.
-        const baseTerms = keepExcl ? (ex?.exclude_terms ?? []) : [...exclInd, ...exclKw];
+        // A stored client whose category or keyword pass failed keeps its
+        // exclusions exactly as stored (since 2026-12-17), as a non-answer does.
+        // They used to become the stored half plus whatever the other pass gave,
+        // which dropped every Rules-dialog edit (stored only in exclude_terms; the
+        // term rule's compound spellings among them) on a failed run. The run is
+        // partial either way, so the next one parses the client again.
+        const exclFailed = Boolean(ex) && (bFail || cFail);
+        const keepAllExcl = keepExcl || exclFailed;
+        const exclInd = keepAllExcl || !cats ? (ex?.exclude_industries ?? []) : canonCats(cats.exclude).filter((n) => !aiInclude.includes(n));
+        const exclKw = keepAllExcl || cFail ? (ex?.exclude_keywords ?? []) : (exclRes.out[c.tag] ?? []);
+        // The list the send logic reads. Kept whole for a non-answer or a failed
+        // pass, so a Rules-dialog edit (stored only here) survives too.
+        const baseTerms = keepAllExcl ? (ex?.exclude_terms ?? []) : [...exclInd, ...exclKw];
         const derived = [...new Set(locs.map((l) => l.country))];
         const countries = derived.length ? derived : (ex?.countries?.length ? ex.countries : ["US"]);
         const allOk = !locFail && !bFail && !cFail;
@@ -989,7 +1000,9 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
         if (byHand) keptByHand.push(c.tag);
         const placesNote = byHand ? "places kept (edited by hand)"
           : keepLoc ? "locations kept (no answer in the sheet)" : locFail ? "locations kept" : `${locs.length} locations`;
-        const exclNote = keepExcl ? "exclusions kept (no answer in the sheet)" : `${exclInd.length} excl-cats, ${exclKw.length} excl-keywords`;
+        const exclNote = keepExcl ? "exclusions kept (no answer in the sheet)"
+          : exclFailed ? `exclusions kept as stored (${exclRes.why.get(c.tag) ?? "the category pass failed"})`
+          : `${exclInd.length} excl-cats, ${exclKw.length} excl-keywords`;
         const line = `${c.tag}: ${placesNote}, ${exclNote}${allOk ? "" : "  [PARTIAL: will retry next run]"}`;
         console.log(`  ${line}`);
         await jobLog(line);

@@ -52,7 +52,8 @@
 //      the flip ("short-whole-word-5", the pipeline's WHOLE_WORD_MAX) moves
 //      every client's terms_version once, to the sha256 with the rule in it,
 //      and nothing else; a value the feed doesn't know sends "contains" and is
-//      logged; taking the row away gives every first terms_version back
+//      logged; taking the row away gives every first terms_version back; the
+//      contract names the pipeline's word class and flags (source check)
 //   Q. read only: three SELECTs (the setting, client_targeting, the geo
 //      lookup) in one READ ONLY transaction, whatever the number of places;
 //      the terms in the one SELECT of client_targeting
@@ -67,7 +68,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader } from "./fixtures/test-support.mjs";
 import { cityKey } from "./lib/aiark/geo.mjs";
-import { WHOLE_WORD_MAX } from "./lib/enrich/client-checks.mjs";
+import { TERM_FLAGS, WHOLE_WORD_MAX, WORD_CHAR } from "./lib/enrich/client-checks.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -620,6 +621,9 @@ async function main() {
   check(`the feed knows two rules, "contains" and "${FLIPPED}", whose number is the pipeline's WHOLE_WORD_MAX (client-checks.mjs), and sends "contains" with no setting`,
     feedSource.includes(`export const TERMS_RULES = ["contains", "${FLIPPED}"] as const;`) &&
       feedSource.includes(`export const DEFAULT_TERMS_RULE: TermsRule = "contains";`) && feedSource.includes(`export const FEED_SETTING_KEY = "${SETTING_KEY}";`));
+  check(`... and its contract for gmaps-ui names the pipeline's word class ${WORD_CHAR} and flags "${TERM_FLAGS}" (WORD_CHAR, TERM_FLAGS) and the table of differences`,
+    feedSource.includes(`the class ${WORD_CHAR}`) && feedSource.includes(`the flags "${TERM_FLAGS}"`) &&
+      feedSource.includes("scripts/fixtures/term-rule-cases.json"));
   const termVersionsOf = (fd) => fd.clients.map((cl) => [cl.tag, cl.terms_rule, cl.terms_version]);
   const contentsOf = (fd) => fd.clients.map((cl) => Object.fromEntries(Object.entries(cl).filter(([k]) => k !== "terms_rule" && k !== "terms_version")));
   const shipped = await quietErrors(() => asKey());
