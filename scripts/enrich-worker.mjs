@@ -225,7 +225,7 @@ import { cardsConfig, runScraperCards, safeText, SCRAPER_CARDS_CAPABILITY } from
 import {
   NEW_CLIENT_LISTS_CAPABILITY, NEW_CLIENTS_EVERY_MS, NEW_CLIENTS_RETRY_MS, newClientsLogLines, sweepNewClients,
 } from "./lib/enrich/new-client-lists.mjs";
-import { advanceClientRuns, CLIENT_RUNS_CAPABILITY, releaseLease } from "./lib/client-runs/advance.mjs";
+import { advanceClientRuns, CLIENT_RUNS_CAPABILITY, PULL_CAPABILITY, releaseLease } from "./lib/client-runs/advance.mjs";
 import { createClayHealth } from "./lib/clay/health.mjs";
 import { advanceOneClayRun, clayRunDue } from "./lib/clay/runs.mjs";
 import { CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";
@@ -1177,6 +1177,10 @@ async function questionTick() {
 // worker waits for the look in flight, then gives the lease back.
 
 CAPABILITIES.push(CLIENT_RUNS_CAPABILITY);
+// A manager's pull (trigger 'pull', 161): this look works one too (its own steps and sizes, its company searches,
+// then Clay's run 1, then run 2 after the first pass), so the click may make one (it is refused until a heartbeat
+// lists client_runs_pull: an older worker would throw on the trigger).
+CAPABILITIES.push(PULL_CAPABILITY);
 const CLIENT_RUNS_LOOK_MS = 60_000;
 const clientRunsPool = new pg.Pool({
   connectionString: env.DATABASE_URL,
@@ -1271,7 +1275,11 @@ async function clayHealthStep() {
 // settles the companies whose round has ended once their people have been
 // worked (scripts/lib/clay/asks.mjs settleClayAsks: found, or every role
 // asked), so their days before being asked again count from then. It asks
-// Clay nothing and writes nothing but those asks rows (no row is queued).
+// Clay nothing. Besides those asks rows it writes one thing: each AI Ark
+// company row whose live ask has settled (here, or by the engine) is queued
+// again until its people_at_company reads run 2 as settled, so its own AI
+// searches (C#41, C#56), which wait for a people source, run (the one-button
+// build's hold; never a Google Maps or Clay company row).
 
 CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);
 CAPABILITIES.push(CLAY_AT_COMPANIES_CAPABILITY);
@@ -1286,9 +1294,10 @@ const clayPool = new pg.Pool({
 clayPool.on("error", (e) => log(`Clay pool idle-client error: ${e.message}`)); // never crash the loop
 /**
  * For the heartbeat (info.clay.loop): slices worked, the pull last worked, whether the loop is idle, its last error;
- * asks: run 2's companies settled since the worker started, the last sweep and its error.
+ * asks: run 2's companies settled and AI Ark company rows queued again since the worker started, the last sweep and its
+ * error.
  */
-const clayState = { slices: 0, active: null, idle: true, last_error: null, asks: { settled: 0, last_look: null, last_error: null } };
+const clayState = { slices: 0, active: null, idle: true, last_error: null, asks: { settled: 0, requeued: 0, last_look: null, last_error: null } };
 let lastAsksSettle = 0;
 let asksUnreadyLogged = false;
 
@@ -1302,7 +1311,9 @@ async function settleAsks() {
       return;
     }
     asksUnreadyLogged = false;
-    clayState.asks = { settled: clayState.asks.settled + r.settled, last_look: new Date().toISOString(), last_error: null };
+    clayState.asks = {
+      settled: clayState.asks.settled + r.settled, requeued: clayState.asks.requeued + r.requeued.length, last_look: new Date().toISOString(), last_error: null,
+    };
     const line = settleLogLine(r, CLAY_LABELS.peopleAtCompanies);
     if (line) log(line);
   } catch (e) {

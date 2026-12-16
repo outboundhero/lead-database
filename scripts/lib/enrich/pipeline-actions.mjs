@@ -145,8 +145,19 @@ function keyed(action, adapter) {
  * decision 23): an area search never looks at a given company on purpose, so
  * waiting for it would keep the AI searches (C#41, C#56) from ever running. A
  * LinkedIn person with a track phrase still counts in `found` (enrich_contacts).
+ *
+ * clay is run 2, "Find People from LinkedIn (Clay): at its companies" (the
+ * one-button build, migration 161): unlike an area search it asks Clay about
+ * this very company, role by role, and keeps what it did in the company's asks
+ * row (clay_company_asks, a live pull's: a demo ask never unlocks a real
+ * search): looking while its round is asking, settled once it has ended
+ * (found, every role asked, or Clay refused the web address). Since no AI Ark
+ * people step looks at the client's companies any more, an AI Ark company
+ * row's AI searches would otherwise wait for good; with run 2 as a source they
+ * run once run 2 has asked it with nobody found (a settled round settles every
+ * track, as an AI Ark people run looking one person a company settles them).
  */
-export const PEOPLE_SOURCES = Object.freeze(["ai_ark"]);
+export const PEOPLE_SOURCES = Object.freeze(["ai_ark", "clay"]);
 
 /**
  * The value of a company row's people_at_company cell (contract I4).
@@ -172,49 +183,57 @@ export const PEOPLE_SOURCES = Object.freeze(["ai_ark"]);
  */
 
 /**
- * people_at_company's value from what the people runs recorded and the
+ * people_at_company's value from what the people sources recorded and the
  * company's People rows. Pure, so the tests and the tab can use it.
  *
- * @param {{ entries: RunCompanyEntry[], counts: TrackCounts[], held: number }} parts
- *   entries: newest run first; counts: enrich_contacts of kind person, per track
+ * A track is settled when no source is still looking at it and at least one
+ * has settled it: an AI Ark people run whose newest entry for the company
+ * settled the track (or skipped it as held), or run 2's round, settled, which
+ * settles every track. A source still looking (an AI Ark people run still
+ * going that has not settled the track, run 2's round still asking) holds the
+ * track open, whatever the other says; one that never looked, or a people run
+ * that ended without settling it, neither holds nor settles it. With run 2
+ * never having asked, this is the AI Ark people source's rule as before.
+ *
+ * @param {{ entries: RunCompanyEntry[], counts: TrackCounts[], held: number, ask?: { state?: string | null } | null }} parts
+ *   entries: newest run first; counts: enrich_contacts of kind person, per track; ask: the company's live asks row
+ *   (clay_company_asks of a live pull), or null when run 2 never asked about it
  * @returns {PeopleAtCompany}
  */
-export function peopleAtCompanyValue({ entries, counts, held }) {
-  /** @type {Map<string, RunCompanyEntry>} */
+export function peopleAtCompanyValue({ entries, counts, held, ask = null }) {
+  /** @type {Map<string, RunCompanyEntry>} each source's newest entry (a LinkedIn people run's too: it counts as having looked) */
   const newest = new Map();
   for (const e of entries ?? []) if (e && !newest.has(e.source)) newest.set(e.source, e);
+  const ai = newest.get("ai_ark");
   /** @type {Record<string, SourceState>} */
-  const sources = {};
-  for (const s of PEOPLE_SOURCES) {
-    const e = newest.get(s);
-    sources[s] = !e
+  const sources = {
+    ai_ark: !ai
       ? "not_looked"
-      : e.state === "skipped_held"
+      : ai.state === "skipped_held"
         ? "skipped_held"
-        : e.state === "settled"
+        : ai.state === "settled"
           ? "settled"
-          : ["done", "stopped", "error", "cancelled"].includes(e.run_status)
+          : ["done", "stopped", "error", "cancelled"].includes(ai.run_status)
             ? "stopped"
-            : "looking";
-  }
-  const skippedHeld = PEOPLE_SOURCES.some((s) => sources[s] === "skipped_held");
+            : "looking",
+    clay: ask?.state === "settled" ? "settled" : ask?.state === "asking" ? "looking" : "not_looked",
+  };
+  const skippedHeld = sources.ai_ark === "skipped_held";
   const trackSettled = (e, t) => Boolean(e) && (e.state === "settled" || e.state === "skipped_held" || e.tracks?.[t]?.settled === true);
   const by = new Map((counts ?? []).map((c) => [c.track, c]));
   const tracks = /** @type {PeopleAtCompany["tracks"]} */ (
     Object.fromEntries(
-      TRACKS.map((t) => [
-        t,
-        {
-          settled: PEOPLE_SOURCES.every((s) => trackSettled(newest.get(s), t)),
-          found: skippedHeld || Number(by.get(t)?.found ?? 0) > 0,
-        },
-      ])
+      TRACKS.map((t) => {
+        const aiSettled = trackSettled(ai, t);
+        const looking = (sources.ai_ark === "looking" && !aiSettled) || sources.clay === "looking";
+        return [t, { settled: !looking && (aiSettled || sources.clay === "settled"), found: skippedHeld || Number(by.get(t)?.found ?? 0) > 0 }];
+      })
     )
   );
   const sum = (f) => (counts ?? []).reduce((a, c) => a + (Number(c[f]) || 0), 0);
   const heldCount = Math.max(0, Math.trunc(Number(held) || 0));
   return {
-    looked: [...newest.values()].some((e) => e.state !== "waiting"),
+    looked: [...newest.values()].some((e) => e.state !== "waiting") || sources.clay !== "not_looked",
     settled: TRACKS.every((t) => tracks[t].settled),
     usable: heldCount + sum("usable"),
     held: heldCount,
@@ -243,10 +262,37 @@ async function peopleAtCompany({ inputs, row, db }) {
       GROUP BY track`,
     [row.id]
   );
-  const value = peopleAtCompanyValue({ entries, counts, held: inputs.held });
+  const ask = await liveAskOf(db, row.id);
+  const value = peopleAtCompanyValue({ entries, counts, held: inputs.held, ask });
   const per = TRACKS.map((t) => `${t}: ${value.tracks[t].settled ? "settled" : "open"}${value.tracks[t].found ? ", found" : ""}`).join("; ");
+  const run2 = value.sources.clay === "not_looked" ? "" : `. Run 2 (Clay, at its companies): ${value.sources.clay === "settled" ? "settled" : "asking"}`;
   const display = value.settled ? `Settled: ${value.usable} usable` : value.looked ? "Being looked at" : "Not looked at yet";
-  return { status: "done", value, display, note: `${value.total} people rows, ${value.held} held in the database. ${per}` };
+  return { status: "done", value, display, note: `${value.total} people rows, ${value.held} held in the database. ${per}${run2}` };
+}
+
+/** Whether clay_company_asks exists (migration 161), as last read: read again every 10 minutes while it does not. */
+let asksTable = { ok: false, at: 0 };
+const ASKS_TABLE_RECHECK_MS = 10 * 60_000;
+
+/**
+ * Run 2's asks row for a company row, a live pull's (a demo pull's never unlocks a real search), or null: run 2 never
+ * asked about it, or the database has no clay_company_asks yet (before 161). One read by the primary key
+ * (company_row_id, demo).
+ */
+async function liveAskOf(db, rowId) {
+  if (!asksTable.ok && Date.now() - asksTable.at >= ASKS_TABLE_RECHECK_MS) {
+    const { rows: [r] } = await db.query(`SELECT to_regclass('public.clay_company_asks') IS NOT NULL AS ok`);
+    asksTable = { ok: r?.ok === true, at: Date.now() };
+  }
+  if (!asksTable.ok) return null;
+  try {
+    const { rows: [a] } = await db.query(`SELECT state, settled_why FROM clay_company_asks WHERE company_row_id = $1 AND NOT demo`, [Math.trunc(Number(rowId))]);
+    return a ?? null;
+  } catch (e) {
+    if (e?.code !== "42P01") throw e;
+    asksTable = { ok: false, at: Date.now() };
+    return null;
+  }
 }
 
 // ── The value shapes ────────────────────────────────────────────────────────

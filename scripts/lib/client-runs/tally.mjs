@@ -30,7 +30,11 @@
 //                       (companies) or the people runs' (people: in work, held
 //                       for the people release, good emails, and the company
 //                       rows built from their jobs). No AI Ark credits: their
-//                       counts carry `clay: true` and no credits. (A run made
+//                       counts carry `clay: true` and no credits. A manager's
+//                       pull's people step (trigger 'pull') holds run 1 and
+//                       run 2: each is counted on its own too (`phases`:
+//                       run 2's companies asked, found and at another
+//                       company). (A run made
 //                       before step 4 of the Clay work, whose LinkedIn steps
 //                       started AI Ark engines, is still counted as those
 //                       engines are.)
@@ -122,6 +126,7 @@ async function clayStepCounts(db, ids) {
   };
   const sources = (p.sources ?? []).filter(Boolean);
   if (p.kind !== "people") return { ...base, ...(await companyRowsOf(db, sources)) };
+  const phases = await clayPhaseCounts(db, ids);
   const { rows: [c] } = sources.length
     ? await db.query(
         `SELECT count(*)::int AS people_rows,
@@ -133,7 +138,56 @@ async function clayStepCounts(db, ids) {
         [sources]
       )
     : { rows: [{ people_rows: 0, in_work: 0, held: 0, good_emails: 0 }] };
-  return { ...base, companies_made: p.companies_made, ...c };
+  return { ...base, companies_made: p.companies_made, ...c, ...(phases ? { phases } : {}) };
+}
+
+/**
+ * A manager's pull's people step holds two Clay pulls (advance.mjs): run 1 (people in the client's places) and run 2
+ * (filters.phase at_companies: people at its companies with no good lead yet). Each one's own counts, when the step
+ * has a run-2 pull (null otherwise, so a lead run's counts are as before): pulls, Clay's results read and possibly
+ * used by lost answers, new rows written, those Clay returned at another company (run 2: not written, each still a
+ * result), and for run 2 the companies asked, those someone new was found at, settled, and web addresses refused;
+ * then the People rows each pull wrote (in work, held for the people release, good emails).
+ *
+ * @param {Db} db
+ * @param {string[]} ids  the step's Clay pulls
+ */
+async function clayPhaseCounts(db, ids) {
+  const { rows } = await db.query(
+    `SELECT CASE WHEN filters ->> 'phase' = 'at_companies' THEN 'run2' ELSE 'run1' END AS phase,
+            count(*)::int AS pulls, coalesce(sum(fetched), 0)::int AS results, coalesce(sum(lost_results), 0)::int AS lost_results,
+            coalesce(sum(written), 0)::int AS written,
+            coalesce(sum(CASE WHEN jsonb_typeof(progress #> '{skipped_why,other_company}') = 'number' THEN (progress #>> '{skipped_why,other_company}')::numeric::int ELSE 0 END), 0)::int AS other_company,
+            coalesce(sum(CASE WHEN jsonb_typeof(filters #> '{companies,asked}') = 'number' THEN (filters #>> '{companies,asked}')::numeric::int ELSE 0 END), 0)::int AS companies,
+            coalesce(sum(CASE WHEN jsonb_typeof(progress #> '{at,found}') = 'number' THEN (progress #>> '{at,found}')::numeric::int ELSE 0 END), 0)::int AS found,
+            coalesce(sum(CASE WHEN jsonb_typeof(progress #> '{at,settled}') = 'number' THEN (progress #>> '{at,settled}')::numeric::int ELSE 0 END), 0)::int AS settled,
+            coalesce(sum(CASE WHEN jsonb_typeof(progress #> '{at,refused}') = 'number' THEN (progress #>> '{at,refused}')::numeric::int ELSE 0 END), 0)::int AS refused,
+            count(*) FILTER (WHERE status IN ('queued', 'running'))::int AS going,
+            coalesce(array_agg(source_id) FILTER (WHERE source_id IS NOT NULL), '{}') AS sources
+       FROM clay_runs WHERE id = ANY($1::uuid[]) AND kind = 'people'
+      GROUP BY 1`,
+    [ids]
+  );
+  if (!rows.some((r) => r.phase === "run2")) return null;
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const r of rows) {
+    const { sources, phase, ...counts } = r;
+    const src = (sources ?? []).filter(Boolean);
+    const { rows: [c] } = src.length
+      ? await db.query(
+          `SELECT count(*)::int AS people_rows,
+                  count(*) FILTER (WHERE r.run_status IN ('queued', 'running'))::int AS in_work,
+                  count(*) FILTER (WHERE r.run_status = 'held')::int AS held,
+                  count(*) FILTER (WHERE k.usable)::int AS good_emails
+             FROM enrich_rows r LEFT JOIN enrich_contacts k ON k.row_id = r.id
+            WHERE r.source_id = ANY($1::uuid[])`,
+          [src]
+        )
+      : { rows: [{ people_rows: 0, in_work: 0, held: 0, good_emails: 0 }] };
+    out[phase] = phase === "run2" ? { ...counts, ...c } : { pulls: counts.pulls, results: counts.results, lost_results: counts.lost_results, written: counts.written, going: counts.going, ...c };
+  }
+  return out;
 }
 
 /** What one step found, as its records say now. */

@@ -43,14 +43,26 @@
 // sweep never waits on either: a row one of them holds is left for the next
 // sweep), then judged again and settled by a statement of its own, which sees
 // everything committed before it (a person written meanwhile, a Start that
-// took the company for a new pull). Nothing but asks rows is written.
+// took the company for a new pull). That transaction writes nothing but asks
+// rows.
 //
-// Not here, kept for the one-button build: queueing an AI Ark company row
-// again when its ask settles. The AI Ark rows' own AI decision-maker searches
-// (C#41, C#56) still wait for the AI Ark people source alone
-// (people_at_company, pipeline-actions.mjs PEOPLE_SOURCES), exactly as before
-// run 2, so a settled ask changes nothing for them and a queue again would
-// change nothing either.
+// The AI Ark company rows' hold (the one-button build): run 2 is a people
+// source of its own (people_at_company, pipeline-actions.mjs PEOPLE_SOURCES:
+// a live pull's asks row, looking while asking, settled once settled, every
+// track at once), so an AI Ark company row's own AI decision-maker searches
+// (C#41, C#56), which wait for its tracks to settle, run once run 2 has asked
+// it with nobody found. Its row has to be worked again for that: after the
+// settle, the same sweep queues again (in a transaction of its own) each AI
+// Ark company row (one with an AI Ark id, as those run conditions read it)
+// whose live ask settled in the last 2 days, by the engine (all_roles,
+// refused) or by this sweep (found, all_roles), while the row is done,
+// waiting or in error and its
+// people_at_company cell does not yet read run 2 as settled, at most `limit`
+// rows, lowest first, any row a worker holds left. Rows with no AI Ark id
+// (Google Maps places, Clay's companies) are never queued: their AI searches
+// never waited for a people source. A row that last finished its pass more
+// than 30 minutes after its ask settled is never queued again for it, so a
+// cell that somehow never reads run 2 can't make the row go round for ever.
 //
 // Plain JavaScript: the worker and the tests share it.
 
@@ -64,8 +76,43 @@ export const CLAY_ASKS_SETTLE_LIMIT = 500;
 export const CLAY_ASKS_SETTLE_TIMEOUT_MS = 30_000;
 /** The People rows' run_status while they are still being worked (as companies.mjs's inWork reads it). */
 export const PEOPLE_IN_WORK = Object.freeze(["held", "queued", "running", "waiting"]);
+/** After an ask settles, how long its AI Ark company row may still be queued again when its pass has not read the settle. */
+export const CLAY_ASKS_REQUEUE_MINUTES = 30;
+/** The most AI Ark company rows one sweep queues again. */
+export const CLAY_ASKS_REQUEUE_LIMIT = 500;
 
 const IN_WORK_SQL = PEOPLE_IN_WORK.map((s) => `'${s}'`).join(", ");
+
+/**
+ * The AI Ark company rows to queue again once their live ask has settled (see the head of this file), queued: $1 the
+ * most rows, $2 the clients (null: every client), $3 CLAY_ASKS_REQUEUE_MINUTES. The settled asks of the last 2 days
+ * (for given clients by the asks' (client_tag, demo, state, settled_at) index), each row and its people_at_company
+ * cell by the primary key. Exported for the plan check (test-clay part P11).
+ */
+export const CLAY_ASKS_REQUEUE_SQL = `
+  WITH due AS (
+    SELECT r.id
+      FROM clay_company_asks a
+      JOIN enrich_rows r ON r.id = a.company_row_id
+     WHERE a.state = 'settled' AND NOT a.demo AND a.settled_at > now() - interval '2 days'
+       AND ($2::text[] IS NULL OR a.client_tag = ANY ($2::text[]))
+       AND r.run_status IN ('done', 'waiting', 'error')
+       -- An AI Ark company row: it has an AI Ark id, which is what C#41's and C#56's run conditions read.
+       AND EXISTS (SELECT 1 FROM enrich_cells k
+                    WHERE k.row_id = r.id AND k.column_key = 'aiark_id' AND k.status = 'done' AND coalesce(k.value #>> '{}', '') <> '')
+       AND coalesce(r.finished_at, '-infinity'::timestamptz) < a.settled_at + make_interval(mins => $3::int)
+       AND EXISTS (SELECT 1 FROM enrich_cells c
+                    WHERE c.row_id = r.id AND c.column_key = 'people_at_company' AND c.status = 'done'
+                      AND c.value #>> '{sources,clay}' IS DISTINCT FROM 'settled')
+     ORDER BY r.id
+     LIMIT $1
+       FOR UPDATE OF r SKIP LOCKED
+  )
+  UPDATE enrich_rows r
+     SET run_status = 'queued', next_run_at = now(), attempts = 0, claim_token = NULL, claimed_at = NULL, last_error = NULL, updated_at = now()
+    FROM due
+   WHERE r.id = due.id
+  RETURNING r.id`;
 
 /** A pg Pool (it hands out clients), as against a client. */
 const isPool = (/** @type {any} */ db) =>
@@ -147,8 +194,9 @@ export const CLAY_ASKS_SETTLE_SQL = `${settling(true)}
 
 /**
  * @typedef {{ row_id: number, demo: boolean, client_tag: string, why: "found" | "all_roles", found_row_id: number | null }} SettledAsk
- * @typedef {{ ready: boolean, settled: number, found: number, all_roles: number, companies: SettledAsk[] }} SettleResult
- *   ready: false before migration 161 (nothing to settle); companies: those settled, lowest row first
+ * @typedef {{ ready: boolean, settled: number, found: number, all_roles: number, companies: SettledAsk[], requeued: number[] }} SettleResult
+ *   ready: false before migration 161 (nothing to settle); companies: those settled, lowest row first; requeued: the AI
+ *   Ark company rows queued again (their settled ask not yet read by their people_at_company), lowest first
  */
 
 /**
@@ -164,7 +212,8 @@ export const CLAY_ASKS_SETTLE_SQL = `${settling(true)}
  *   again and settled (what another session commits then is what the second statement sees)
  * @returns {Promise<SettleResult>}
  */
-export async function settleClayAsks(pool, { limit = CLAY_ASKS_SETTLE_LIMIT, timeoutMs = CLAY_ASKS_SETTLE_TIMEOUT_MS, tags = null, onLocked = null } = {}) {
+export async function settleClayAsks(pool, { limit = CLAY_ASKS_SETTLE_LIMIT, timeoutMs = CLAY_ASKS_SETTLE_TIMEOUT_MS, tags = null, onLocked = null,
+  requeueLimit = CLAY_ASKS_REQUEUE_LIMIT } = {}) {
   if (!isPool(pool)) throw new Error("settleClayAsks needs a pool: it runs a transaction of its own");
   if (tags !== null && !(Array.isArray(tags) && tags.every((x) => typeof x === "string"))) throw new Error("tags must be a list of client tags, or null");
   if (onLocked !== null && typeof onLocked !== "function") throw new Error("onLocked must be a function, or null");
@@ -174,15 +223,17 @@ export async function settleClayAsks(pool, { limit = CLAY_ASKS_SETTLE_LIMIT, tim
   const t = Number(timeoutMs);
   const within = Number.isFinite(t) && t >= 1 ? Math.floor(t) : CLAY_ASKS_SETTLE_TIMEOUT_MS;
   /** @type {SettleResult} */
-  const out = { ready: true, settled: 0, found: 0, all_roles: 0, companies: [] };
-  if (!most) return out;
+  const out = { ready: true, settled: 0, found: 0, all_roles: 0, companies: [], requeued: [] };
+  const r0 = Number(requeueLimit);
+  const requeueMost = Number.isFinite(r0) ? Math.max(0, Math.floor(r0)) : CLAY_ASKS_REQUEUE_LIMIT;
+  if (!most && !requeueMost) return out;
   const c = await pool.connect();
   try {
     await c.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     try {
       await c.query(`SET LOCAL statement_timeout = ${within}`);
       /** @type {{ rows: Array<{ company_row_id: string | number, demo: boolean }> }} */
-      const { rows: locked } = await c.query(CLAY_ASKS_LOCK_SQL, [most, only]);
+      const { rows: locked } = most ? await c.query(CLAY_ASKS_LOCK_SQL, [most, only]) : { rows: [] };
       if (locked.length) {
         const keys = locked.map((r) => ({ row_id: Number(r.company_row_id), demo: r.demo === true }));
         if (onLocked) await onLocked(keys.map((k) => ({ ...k })));
@@ -208,20 +259,52 @@ export async function settleClayAsks(pool, { limit = CLAY_ASKS_SETTLE_LIMIT, tim
   out.settled = out.companies.length;
   out.found = out.companies.filter((x) => x.why === "found").length;
   out.all_roles = out.settled - out.found;
+  // The AI Ark company rows whose live ask has settled (now, or by the engine), queued again so their people_at_company
+  // and AI searches read it: a transaction of its own, so a failure here never takes back what was settled.
+  if (requeueMost) out.requeued = await requeueSettledAiArk(pool, { limit: requeueMost, timeoutMs: within, tags: only });
   return out;
 }
 
 /**
+ * The AI Ark company rows whose live ask has settled, queued again (CLAY_ASKS_REQUEUE_SQL), in a transaction of its own;
+ * their ids, lowest first. A row a worker holds is left for the next sweep.
+ *
+ * @param {any} pool
+ * @param {{ limit: number, timeoutMs: number, tags: string[] | null }} p
+ * @returns {Promise<number[]>}
+ */
+async function requeueSettledAiArk(pool, { limit, timeoutMs, tags }) {
+  const c = await pool.connect();
+  try {
+    await c.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    try {
+      await c.query(`SET LOCAL statement_timeout = ${timeoutMs}`);
+      const { rows } = await c.query(CLAY_ASKS_REQUEUE_SQL, [limit, tags, CLAY_ASKS_REQUEUE_MINUTES]);
+      await c.query("COMMIT");
+      return rows.map((r) => Number(r.id)).sort((a, b) => a - b);
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw e;
+    }
+  } finally {
+    c.release();
+  }
+}
+
+/**
  * A sweep that settled something, in a log line ("Find People from LinkedIn (Clay): at its companies: 3 companies
- * settled, 1 found, 2 asked every role (CLIENT 2, OTHER 1)"); null when it settled nothing.
+ * settled, 1 found, 2 asked every role (CLIENT 2, OTHER 1)"), with the AI Ark company rows it queued again ("; 2 AI
+ * Ark company rows queued again for their AI searches"); null when it did neither.
  *
  * @param {SettleResult} r
  * @param {string} label  run 2's label (labels.mjs CLAY_LABELS.peopleAtCompanies)
  */
 export function settleLogLine(r, label) {
-  if (!r?.settled) return null;
+  const requeued = Array.isArray(r?.requeued) ? r.requeued.length : 0;
+  const again = requeued ? `${requeued} AI Ark company ${requeued === 1 ? "row" : "rows"} queued again for their AI searches` : "";
+  if (!r?.settled) return requeued ? `${label}: ${again}` : null;
   const by = new Map();
   for (const x of r.companies) by.set(x.client_tag, (by.get(x.client_tag) ?? 0) + 1);
   const tags = [...by].map(([tag, k]) => `${tag} ${k}`).join(", ");
-  return `${label}: ${r.settled} ${r.settled === 1 ? "company" : "companies"} settled, ${r.found} found, ${r.all_roles} asked every role (${tags})`;
+  return `${label}: ${r.settled} ${r.settled === 1 ? "company" : "companies"} settled, ${r.found} found, ${r.all_roles} asked every role (${tags})${again ? `; ${again}` : ""}`;
 }

@@ -235,7 +235,8 @@ import {
   AT_COMPANIES_REASONS, AT_COMPANIES_SQL, AT_COMPANIES_TIMEOUT_MS, atCompaniesCounts, atCompaniesFor, atCompaniesRead, hostProblem, WEBSITE_BUILDERS,
 } from "./lib/clay/companies.mjs";
 import {
-  CLAY_ASKS_LOCK_SQL, CLAY_ASKS_SETTLE_LIMIT, CLAY_ASKS_SETTLE_MS, CLAY_ASKS_SETTLE_SQL, PEOPLE_IN_WORK, settleClayAsks, settleLogLine,
+  CLAY_ASKS_LOCK_SQL, CLAY_ASKS_REQUEUE_LIMIT, CLAY_ASKS_REQUEUE_MINUTES, CLAY_ASKS_REQUEUE_SQL, CLAY_ASKS_SETTLE_LIMIT, CLAY_ASKS_SETTLE_MS, CLAY_ASKS_SETTLE_SQL,
+  PEOPLE_IN_WORK, settleClayAsks, settleLogLine,
 } from "./lib/clay/asks.mjs";
 import { PEOPLE_COLUMNS, PEOPLE_FOUND_BY, PEOPLE_INPUT_KEYS, PEOPLE_INPUTS, sourceObject } from "./lib/enrich/people-template.mjs";
 import { SCREENED_ROW, UPLOAD_AREA_GATED, UPLOAD_NEVER, UPLOAD_SPEND_GATE } from "./lib/enrich/upload-people.mjs";
@@ -1548,7 +1549,8 @@ async function partH() {
     clayLoopSrc.slice(0, 400));
   check("... never in the 60-second block; a failure is logged and kept for the heartbeat (info.clay.loop.asks), the loop goes on; before 161 it says so once",
     housekeepingSrc.length > 0 && !/settle/i.test(housekeepingSrc) && w.includes("clayState.asks = { ...clayState.asks, last_error: String(e?.message ?? e).slice(0, 300) };") &&
-      w.includes(`log("Clay run 2's companies are not settled: migration 161 is not applied");`) && w.includes("asks: { settled: 0, last_look: null, last_error: null } };"));
+      w.includes(`log("Clay run 2's companies are not settled: migration 161 is not applied");`) && w.includes("asks: { settled: 0, requeued: 0, last_look: null, last_error: null } };") &&
+      w.includes("requeued: clayState.asks.requeued + r.requeued.length"));
   const lib = (f) => source(`scripts/lib/clay/${f}`);
   const CLAY_LIB = ["client.mjs", "quota.mjs", "demo.mjs", "refusals.mjs", "health.mjs", "fields.mjs", "query.mjs", "map.mjs", "labels.mjs", "runs.mjs", "start.mjs",
     "companies.mjs", "asks.mjs"];
@@ -2628,7 +2630,8 @@ async function partE() {
   await eSlice(f9.id, sw.clientFor);
   const sr = await eRun(f9.id);
   check("the client taken off the Clay searches' list: the pull stops before asking, saying why",
-    sr.status === "stopped" && sr.stop_reason === `Stopped: ${E_TAGS.other} is not on the Clay searches' client list, so nothing was asked of Clay after that. An admin adds it in the settings.` && sw.script.asked.length === 0,
+    sr.status === "stopped" && sr.stop_reason === `Stopped: ${E_TAGS.other} is not on the Clay searches' client list, so nothing was asked of Clay after that. An admin adds it in the settings.` && sw.script.asked.length === 0 &&
+      sr.progress.stop_code === "switch",
     JSON.stringify({ st: sr.status, sr: sr.stop_reason }));
   await eSwitches({ extra: { page_size: 25 } });
   const f10 = (await eStart(E_TAGS.other, { size: 100 })).run;
@@ -3959,7 +3962,7 @@ async function partP10() {
     dNext?.companies.length === 1 && dNext.companies[0].row_id === D.rows[2] && dNext.companies[0].resuming === true && dNext.companies[0].role === dRole,
     JSON.stringify(dNext?.companies));
 
-  section("P10d. The stops as run 1 has them: the reserve, Clay's pause after a 402, three lost pages in a row");
+  section("P10d. The stops as run 1 has them: the reserve, Clay's pause after a 402, three lost pages in a row (each kept as its stop code: a pull's people step reads it)");
   await D.add(3, 4);
   const rr = (await r2Start(D.tag, { size: 40 })).run;
   const rrRows = rr.queries.flatMap((q) => q.rows);
@@ -3968,7 +3971,7 @@ async function partP10() {
   const asksR = await asksOf(rrRows);
   check("the reserve: stopped before any page, in the reserve's words; its companies (the one carrying its round on first) asking, nothing marked",
     same(rrRows, [D.rows[2], D.rows[3], D.rows[4]]) && dr.status === "stopped" && /pulling more would leave under 15% of Clay's search results/.test(dr.stop_reason ?? "") &&
-      dr.fetched === 0 && rrRows.every((id) => asksR[id]?.state === "asking" && asksR[id].roles_done.length === 0 && asksR[id].last_run_id === rr.id),
+      dr.progress.stop_code === "reserve" && dr.fetched === 0 && rrRows.every((id) => asksR[id]?.state === "asking" && asksR[id].roles_done.length === 0 && asksR[id].last_run_id === rr.id),
     JSON.stringify({ rows: rrRows, d: brief(dr) }));
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
   const rp = (await r2Start(D.tag, { size: 40 })).run;
@@ -3985,7 +3988,8 @@ async function partP10() {
   const dp2 = await eDrive(rp.id, gp.clientFor);
   const asksP2 = await asksOf(rrRows);
   check("... the pause cleared, it goes on: each company asked both roles, nobody there, each settled all_roles",
-    dp2.status === "done" && rrRows.every((id) => asksP2[id]?.state === "settled" && asksP2[id].settled_why === "all_roles") && dp2.progress.at?.settled === 3,
+    dp2.status === "done" && dp2.progress.stop_code === "done" && rrRows.every((id) => asksP2[id]?.state === "settled" && asksP2[id].settled_why === "all_roles") &&
+      dp2.progress.at?.settled === 3,
     JSON.stringify(brief(dp2)));
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
   await D.add(5);
@@ -3994,7 +3998,8 @@ async function partP10() {
   for (let i = 0; i < 6; i++) gl.state.faults.push({ on: "run", status: 500, billed: true });
   const dl = await eDrive(rl.id, gl.clientFor);
   check("three pages lost in a row (each asked again once, both possibly charged): stopped in run 1's words, the results counted as possibly used, nothing marked",
-    same(rl.queries.flatMap((q) => q.rows), [D.rows[5]]) && dl.status === "stopped" && /lost 3 times in a row/.test(dl.stop_reason ?? "") && dl.lost_results > 0 &&
+    same(rl.queries.flatMap((q) => q.rows), [D.rows[5]]) && dl.status === "stopped" && /lost 3 times in a row/.test(dl.stop_reason ?? "") && dl.progress.stop_code === "lost" &&
+      dl.lost_results > 0 &&
       dl.fetched === 0 && (await r2Ask(D.rows[5]))?.roles_done.length === 0,
     JSON.stringify(brief(dl)));
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
@@ -4481,8 +4486,10 @@ async function partP11() {
   check("nothing but asks rows written: no company or People row queued again or touched (the AI Ark company row, the twelfth, as it was: no AI Ark entry, no people settled)",
     rowsBefore.length > 20 && same(rowsAfter, rowsBefore) && same(aiarkAfter, aiarkBefore) && aiarkAfter.entries === 0 && aiarkAfter.settled === null,
     JSON.stringify({ before: rowsBefore.length, after: rowsAfter.length, aiarkAfter }));
-  check("... the AI Ark company rows' own AI searches keep today's rule: people_at_company waits for the AI Ark people source alone and reads no asks row (the one-button build's change)",
-    pa.includes(`export const PEOPLE_SOURCES = Object.freeze(["ai_ark"]);`) && !pa.includes("clay_company_asks") && !/UPDATE enrich_rows|INSERT INTO enrich_rows/.test(source("scripts/lib/clay/asks.mjs")));
+  const asksSrc = source("scripts/lib/clay/asks.mjs");
+  check("... the AI Ark company rows' hold (the one-button build): people_at_company reads run 2's live asks row as a people source; the sweep writes no row but the AI Ark company rows it queues again (P11h), never a People row",
+    pa.includes(`export const PEOPLE_SOURCES = Object.freeze(["ai_ark", "clay"]);`) && pa.includes("FROM clay_company_asks WHERE company_row_id = $1 AND NOT demo") &&
+      /UPDATE enrich_rows r\s+SET run_status = 'queued'/.test(asksSrc) && (asksSrc.match(/UPDATE enrich_rows/g) ?? []).length === 1 && !/INSERT INTO enrich_rows/.test(asksSrc));
   check("its log line names how many settled, how, and for which clients",
     settleLogLine(s1, CLAY_LABELS.peopleAtCompanies) === `Find People from LinkedIn (Clay): at its companies: 6 companies settled, 4 found, 2 asked every role (${M} 6)` &&
       settleLogLine({ ready: true, settled: 0, found: 0, all_roles: 0, companies: [] }, CLAY_LABELS.peopleAtCompanies) === null);
@@ -4671,6 +4678,73 @@ async function partP11() {
     /needs a pool/.test(notPool?.message ?? "") && /tags must be a list/.test(badTags?.message ?? "") && /onLocked must be a function/.test(badHook?.message ?? "") &&
       before161.ready === false && before161.settled === 0,
     JSON.stringify({ notPool: notPool?.message, badTags: badTags?.message, badHook: badHook?.message, before161 }));
+
+  section("P11h. The AI Ark company rows' hold: once a company's live ask has settled, its AI Ark row is queued again until its people_at_company reads it, so its AI searches can run");
+  /** An AI Ark company row of a client (an aiark_id), with its people_at_company cell as a pass left it (clay: the run-2 source it read; null: no cell). */
+  const hRow = async (tables, tag, n, { aiark = true, clay = "looking", status = "done", finished = "1 hour" } = {}) => {
+    const id = await r2Company(tables, tag, 600 + n, { domain: r3Domain(tag, 600 + n) });
+    if (aiark) {
+      await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, 'aiark_id', $2, 'done', $3::jsonb)`, [id, tables.companies, JSON.stringify(`cltest-h-${n}`)]);
+    }
+    if (clay !== null) {
+      await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, 'people_at_company', $2, 'done', $3::jsonb)`, [
+        id, tables.companies, JSON.stringify({ looked: true, settled: false, sources: { ai_ark: "not_looked", clay } }),
+      ]);
+    }
+    await pool.query(
+      `UPDATE enrich_rows SET run_status = $2, finished_at = now() - $3::interval,
+              attempts = CASE WHEN $2 = 'error' THEN 3 ELSE attempts END, last_error = CASE WHEN $2 = 'error' THEN 'a made-up error' END
+        WHERE id = $1`,
+      [id, status, finished]
+    );
+    return id;
+  };
+  const settledAsk = (tag, id, n, { demo = false, ago = "5 minutes" } = {}) =>
+    pool.query(
+      `INSERT INTO clay_company_asks (company_row_id, demo, client_tag, domain, roles_done, roles_total, state, settled_why, settled_at, last_run_id)
+       VALUES ($1, $2, $3, $4, $5, 2, 'settled', 'all_roles', now() - $6::interval, $7)`,
+      [id, demo, tag, r3Domain(tag, 600 + n), R4_ROLES, ago, ended]
+    );
+  const h = {};
+  h.due = await hRow(mt, M, 1); // done before the settle, its cell reading run 2 as asking: queued again
+  h.read = await hRow(mt, M, 2, { clay: "settled" }); // its cell reads the settle already
+  h.maps = await hRow(mt, M, 3, { aiark: false }); // no AI Ark id (a Google Maps place, a Clay company): its AI searches never waited
+  h.demo = await hRow(mt, M, 4); // only a demo pull's ask settled
+  h.running = await hRow(mt, M, 5, { status: "running" }); // being worked now: left for its own pass
+  h.later = await hRow(mt, M, 6, { finished: "1 hour" }); // worked well after its ask settled, its cell still not reading it: never again
+  h.old = await hRow(mt, M, 7, { finished: "4 days" }); // settled 3 days ago: outside the 2 days
+  h.nocell = await hRow(mt, M, 8, { clay: null }); // its people side never worked: no cell to read the settle
+  h.error = await hRow(mt, M, 9, { status: "error" }); // its last pass failed: queued again too
+  const ho = await hRow(ot, O, 10); // another client's
+  for (const [k, n] of [["due", 1], ["read", 2], ["maps", 3], ["running", 5], ["nocell", 8], ["error", 9]]) await settledAsk(M, h[k], n);
+  await settledAsk(M, h.demo, 4, { demo: true });
+  await settledAsk(M, h.later, 6, { ago: "3 hours" });
+  await settledAsk(M, h.old, 7, { ago: "3 days" });
+  await settledAsk(O, ho, 10);
+  const statusOf = async (id) => (await one(`SELECT run_status FROM enrich_rows WHERE id = $1`, [id])).run_status;
+  const q1 = await settleClayAsks(pool, { tags: [M] });
+  const queued = Object.fromEntries(await Promise.all(Object.entries(h).map(async ([k, id]) => [k, await statusOf(id)])));
+  check("queued again: the AI Ark row done (or in error) before its live ask settled whose people_at_company does not read run 2 as settled; left: one reading it, one with no AI Ark id, a demo ask's, one being worked, one worked well after the settle, an ask settled 3 days ago, one with no cell, another client's",
+    same(q1.requeued, [h.due, h.error].sort((a, b) => a - b)) && queued.due === "queued" && queued.error === "queued" &&
+      ["read", "maps", "demo", "later", "old", "nocell"].every((k) => queued[k] === "done") && queued.running === "running" && (await statusOf(ho)) === "done" &&
+      CLAY_ASKS_REQUEUE_MINUTES === 30 && CLAY_ASKS_REQUEUE_LIMIT === 500,
+    JSON.stringify({ requeued: q1.requeued, h, queued }));
+  const errAfter = await one(`SELECT attempts, last_error, claim_token, next_run_at <= now() AS due FROM enrich_rows WHERE id = $1`, [h.error]);
+  check("... with no attempt or error carried over, due now; and its log line says so",
+    errAfter.due === true && errAfter.attempts === 0 && errAfter.last_error === null && errAfter.claim_token === null &&
+      settleLogLine({ ...q1, settled: 0, companies: [] }, CLAY_LABELS.peopleAtCompanies) === "Find People from LinkedIn (Clay): at its companies: 2 AI Ark company rows queued again for their AI searches" &&
+      settleLogLine({ ready: true, settled: 1, found: 0, all_roles: 1, companies: [{ client_tag: M }], requeued: [h.due] }, CLAY_LABELS.peopleAtCompanies) ===
+        `Find People from LinkedIn (Clay): at its companies: 1 company settled, 0 found, 1 asked every role (${M} 1); 1 AI Ark company row queued again for their AI searches`,
+    JSON.stringify(await one(`SELECT attempts, last_error FROM enrich_rows WHERE id = $1`, [h.error])));
+  const q2 = await settleClayAsks(pool, { tags: [M] });
+  // Its pass reads the settle: done again, its cell now reading run 2 as settled.
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done', finished_at = now() WHERE id = ANY($1::bigint[])`, [[h.due, h.error]]);
+  await pool.query(`UPDATE enrich_cells SET value = jsonb_set(value, '{sources,clay}', '"settled"') WHERE row_id = ANY($1::bigint[]) AND column_key = 'people_at_company'`, [[h.due, h.error]]);
+  const q3 = await settleClayAsks(pool, { tags: [M] });
+  const q4 = await settleClayAsks(pool, { tags: [O] });
+  check("never twice: a row already queued is left; once its pass reads the settle it is never queued again; the other client's when its own sweep comes",
+    same(q2.requeued, []) && same(q3.requeued, []) && same(q4.requeued, [ho]) && (await statusOf(ho)) === "queued", JSON.stringify({ q2: q2.requeued, q3: q3.requeued, q4: q4.requeued }));
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = $1`, [ho]);
 }
 
 /**
@@ -4688,13 +4762,16 @@ async function p11BigPlan(c, tag) {
   );
   await c.query("ANALYZE clay_company_asks");
   const plans = [];
-  for (const [sql, params] of [[CLAY_ASKS_LOCK_SQL, [500, [tag]]], [CLAY_ASKS_LOCK_SQL, [500, null]], [CLAY_ASKS_SETTLE_SQL, [JSON.stringify([{ row_id: 1, demo: false }])]]]) {
+  for (const [sql, params] of [
+    [CLAY_ASKS_LOCK_SQL, [500, [tag]]], [CLAY_ASKS_LOCK_SQL, [500, null]], [CLAY_ASKS_SETTLE_SQL, [JSON.stringify([{ row_id: 1, demo: false }])]],
+    [CLAY_ASKS_REQUEUE_SQL, [500, [tag], CLAY_ASKS_REQUEUE_MINUTES]], [CLAY_ASKS_REQUEUE_SQL, [500, null, CLAY_ASKS_REQUEUE_MINUTES]],
+  ]) {
     const { rows: [ex] } = await c.query(`EXPLAIN (FORMAT JSON) ${sql}`, params);
     plans.push(planNodes(ex["QUERY PLAN"][0].Plan));
   }
   const seq = plans.flat().filter((x) => x["Node Type"] === "Seq Scan" && ["enrich_cells", "enrich_rows", "enrich_contacts", "leads"].includes(x["Relation Name"]));
   const cellIdx = new Set(plans.flat().filter((x) => /^enrich_cells_/.test(x["Index Name"] ?? "")).map((x) => x["Index Name"]));
-  check("EXPLAIN (a client's sweep, every client's, and the settle): no Seq Scan on enrich_cells, enrich_rows, enrich_contacts or leads; enrich_cells only by its primary key",
+  check("EXPLAIN (a client's sweep, every client's, the settle, and the AI Ark rows' queue again for a client and for all): no Seq Scan on enrich_cells, enrich_rows, enrich_contacts or leads; enrich_cells only by its primary key",
     seq.length === 0 && same([...cellIdx], ["enrich_cells_pkey"]),
     JSON.stringify({ seq: seq.map((x) => ({ rel: x["Relation Name"], filter: x.Filter })), cellIdx: [...cellIdx] }));
   const t0 = Date.now();

@@ -26,6 +26,11 @@
 //      inside, is Inside by the office (D13); the database check comes before
 //      the finders, and one already a lead gets no finder call; one living in
 //      another country is Outside
+//      C8b, run 2 ("at its companies", migration 161's asks rows) as a
+//      people source: peopleAtCompanyValue's combinations pinned; an AI Ark
+//      row's C#41 and C#56 wait while nobody has looked, while run 2 asks
+//      and while an AI Ark people run still looks, a demo ask never counts,
+//      and they run once run 2 has settled it; AI searches off, nothing runs
 //   D. projections and listing
 //   E. the email finders and Enrichley, by their keys
 //   F. personalisation, switched off and on
@@ -42,7 +47,7 @@ import { sourceObject } from "./lib/enrich/people-template.mjs";
 import { contactSummary } from "./lib/enrich/project-contacts.mjs";
 import { resetClientChecks } from "./lib/enrich/client-checks.mjs";
 import { COMPANY_ACTIONS, requeueRowsForHeldKeys, requeueWaitingTemplateRows, resetCompanyActions } from "./lib/enrich/company-actions.mjs";
-import { absentKeyNote, OPTIONAL_KEYS } from "./lib/enrich/pipeline-actions.mjs";
+import { absentKeyNote, OPTIONAL_KEYS, PEOPLE_SOURCES, peopleAtCompanyValue } from "./lib/enrich/pipeline-actions.mjs";
 import { linkedinLink } from "./lib/enrich/email-vendors.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
 import { settingsFrom } from "./lib/enrich/settings.mjs";
@@ -591,6 +596,95 @@ async function partC() {
   check("a person of the track waiting for Enrichley counts as found: C#56 doesn't run, C#41 does",
     pAt3?.tracks.ceo.found === true && pAt3.tracks.operations.found === false && third.cell("company_decision_maker_ceo_claygent")?.note === "Run condition not met" && openaiFor("C41", pCo3) === 1 && openaiFor("C56", pCo3) === 0,
     JSON.stringify(pAt3?.tracks));
+
+  section("C8b. Run 2 (Clay, at its companies) as a people source: an AI Ark company row's AI searches wait for it as for an AI Ark people run (the one-button build)");
+  const allSettled = { operations: { settled: true }, facility_office: { settled: true }, ceo: { settled: true } };
+  const aiEntry = (state, runStatus, tracks = null) => ({ source: "ai_ark", state, tracks, run_status: runStatus });
+  const pv = (parts) => peopleAtCompanyValue({ entries: [], counts: [], held: 0, ...parts });
+  const every = (v) => ["operations", "facility_office", "ceo"].every((t) => v.tracks[t].settled === true);
+  const none = (v) => ["operations", "facility_office", "ceo"].every((t) => v.tracks[t].settled === false);
+  const v = {
+    nobody: pv({}),
+    aiSettled: pv({ entries: [aiEntry("settled", "done", allSettled)] }),
+    clay: pv({ ask: { state: "settled" } }),
+    aiLooking: pv({ entries: [aiEntry("looked", "running")], ask: { state: "settled" } }),
+    clayAsking: pv({ entries: [aiEntry("settled", "done", allSettled)], ask: { state: "asking" } }),
+    aiStopped: pv({ entries: [aiEntry("looked", "cancelled")], ask: { state: "settled" } }),
+    stoppedAlone: pv({ entries: [aiEntry("looked", "cancelled")] }),
+    linkedin: pv({ entries: [{ source: "linkedin", state: "settled", tracks: allSettled, run_status: "done" }] }),
+    found: pv({ ask: { state: "settled" }, counts: [{ track: "ceo", total: 1, usable: 1, found: 1 }] }),
+  };
+  check("peopleAtCompanyValue pinned: run 2 is the second source; with nobody looking every track is open; the AI Ark people run alone settles as before; run 2 settled alone settles every track",
+    JSON.stringify([...PEOPLE_SOURCES]) === JSON.stringify(["ai_ark", "clay"]) && none(v.nobody) && v.nobody.looked === false && v.nobody.sources.clay === "not_looked" &&
+      every(v.aiSettled) && v.aiSettled.sources.ai_ark === "settled" && v.aiSettled.sources.clay === "not_looked" &&
+      every(v.clay) && v.clay.settled === true && v.clay.looked === true && v.clay.sources.clay === "settled" && v.clay.sources.ai_ark === "not_looked",
+    JSON.stringify({ nobody: v.nobody, clay: v.clay }));
+  check("... a source still looking holds every track open whatever the other says (an AI Ark people run going, run 2's round still asking); one that ended unsettled neither holds nor settles",
+    none(v.aiLooking) && v.aiLooking.sources.ai_ark === "looking" && none(v.clayAsking) && v.clayAsking.sources.clay === "looking" &&
+      every(v.aiStopped) && v.aiStopped.sources.ai_ark === "stopped" && none(v.stoppedAlone) && v.stoppedAlone.looked === true,
+    JSON.stringify({ aiLooking: v.aiLooking.tracks, clayAsking: v.clayAsking.tracks, aiStopped: v.aiStopped.tracks }));
+  check("... a LinkedIn people run still counts as having looked and settles nothing (as before); found stays each track's own (enrich_contacts)",
+    v.linkedin.looked === true && none(v.linkedin) && v.found.tracks.ceo.found === true && v.found.tracks.operations.found === false && every(v.found),
+    JSON.stringify({ linkedin: v.linkedin, found: v.found.tracks }));
+  /** The company's asks row (161) as run 2 leaves it: asking, or settled with every role asked and nobody found; a live pull's unless demo. */
+  const ask = (rowId, state, { demo = false } = {}) =>
+    pool.query(
+      `INSERT INTO clay_company_asks (company_row_id, demo, client_tag, domain, roles_done, roles_total, state, settled_why, settled_at)
+       VALUES ($1, $2, $3, $4, '{facility_office}', 1, $5, CASE WHEN $5 = 'settled' THEN 'all_roles' END, CASE WHEN $5 = 'settled' THEN now() END)
+       ON CONFLICT (company_row_id, demo) DO UPDATE SET state = EXCLUDED.state, settled_why = EXCLUDED.settled_why, settled_at = EXCLUDED.settled_at`,
+      [rowId, demo, P, dom(`ask${rowId}`), state]
+    );
+  const rCo = company("rco", "Lakeview Office R");
+  plan("C31", rCo, { company_emails_found: "N/A" });
+  plan("C48", rCo, { Person_3_Full_Name: "N/A" });
+  plan("C41", rCo, { Person_2_Full_Name: "Rhea Runner", Person_2_Title: "Facilities Director", Person_2_LinkedIn_URL: "" });
+  plan("C56", rCo, { Person_1_Full_Name: "Rex Proprietor", Person_1_Title: "Owner", Person_1_LinkedIn_URL: "" });
+  const cr = await runCompany(P, rCo);
+  const waits = (w, rec) => w.cell("company_decision_maker_facilities_1_claygent")?.note === "Run condition not met" &&
+    w.cell("company_decision_maker_ceo_claygent")?.note === "Run condition not met" && openaiFor("C41", rec) + openaiFor("C56", rec) === 0;
+  check("with the AI searches on, an AI Ark row no people source has looked at: C#41 and C#56 still wait (unchanged)",
+    cr.cells.company_decision_maker_facilities_1_claygent?.note === "Run condition not met" && cr.cells.company_decision_maker_ceo_claygent?.note === "Run condition not met" &&
+      openaiFor("C41", rCo) + openaiFor("C56", rCo) === 0 && valueOf(cr.cells, "people_at_company")?.sources.clay === "not_looked");
+  await ask(cr.rowId, "settled", { demo: true });
+  const rDemo = await work(cr.rowId, { settings: SP });
+  check("a demo pull's run 2 settled it: no real search unlocked, still waiting (a demo ask is never read)",
+    waits(rDemo, rCo) && rDemo.values.people_at_company?.sources.clay === "not_looked", JSON.stringify(rDemo.values.people_at_company));
+  await ask(cr.rowId, "asking");
+  const rAsking = await work(cr.rowId, { settings: SP });
+  check("run 2's round asking about it: people_at_company reads run 2 as looking, and C#41 and C#56 still wait",
+    waits(rAsking, rCo) && rAsking.values.people_at_company?.sources.clay === "looking" && rAsking.values.people_at_company.looked === true &&
+      /Run 2 \(Clay, at its companies\): asking$/.test(rAsking.cell("people_at_company")?.note ?? ""),
+    JSON.stringify({ v: rAsking.values.people_at_company, note: rAsking.cell("people_at_company")?.note }));
+  await ask(cr.rowId, "settled");
+  const rSettled = await work(cr.rowId, { settings: SP });
+  await drain(P);
+  check("run 2 settled it with nobody found: people_at_company settled, C#41 runs for the operations track (its site live) and C#56 for the CEO track",
+    rSettled.values.people_at_company?.settled === true && rSettled.values.people_at_company.sources.clay === "settled" && openaiFor("C41", rCo) === 1 && openaiFor("C56", rCo) === 1 &&
+      rSettled.cell("company_decision_maker_facilities_1_claygent")?.status === "done" && rSettled.cell("company_decision_maker_ceo_claygent")?.status === "done",
+    JSON.stringify({ v: rSettled.values.people_at_company, c41: rSettled.cell("company_decision_maker_facilities_1_claygent")?.note }));
+  const sCo = company("sco", "Lakeview Office S");
+  plan("C31", sCo, { company_emails_found: "N/A" });
+  plan("C48", sCo, { Person_3_Full_Name: "N/A" });
+  const cs = await runCompany(P, sCo);
+  const { rows: [looking] } = await pool.query(`INSERT INTO aiark_people_runs (client_tag, mode, status, max_people, filters) VALUES ($1, 'demo', 'running', 10, '{}') RETURNING id`, [P]);
+  await pool.query(`INSERT INTO aiark_people_run_companies (run_id, company_row_id, company_id, batch, state) VALUES ($1, $2, $3, 0, 'looked')`, [looking.id, cs.rowId, `pvtest-company-${cs.rowId}`]);
+  await ask(cs.rowId, "settled");
+  const sWork = await work(cs.rowId, { settings: SP });
+  check("an AI Ark row an AI Ark people run is still looking at: C#41 and C#56 wait, even with run 2 settled",
+    waits(sWork, sCo) && sWork.values.people_at_company?.sources.ai_ark === "looking" && sWork.values.people_at_company.sources.clay === "settled",
+    JSON.stringify(sWork.values.people_at_company));
+  const qCo2 = company("qco2", "Lakeview Office Q2");
+  plan("C31", qCo2, { company_emails_found: "N/A" });
+  const cq2 = await runCompany(Q, qCo2);
+  await pool.query(
+    `INSERT INTO clay_company_asks (company_row_id, demo, client_tag, domain, roles_done, roles_total, state, settled_why, settled_at)
+     VALUES ($1, false, $2, $3, '{facility_office}', 1, 'settled', 'all_roles', now())`,
+    [cq2.rowId, Q, dom("askq2")]
+  );
+  const q2Work = await work(cq2.rowId, { settings: SQ });
+  check("with the AI searches off, run 2 settled changes nothing: C#41 and C#56 stay switched off",
+    q2Work.values.people_at_company?.settled === true && ["company_decision_maker_facilities_1_claygent", "company_decision_maker_ceo_claygent"].every((k) => q2Work.cell(k)?.note === "Switched off: ai_searches") &&
+      openaiFor("C41", qCo2) + openaiFor("C56", qCo2) === 0, JSON.stringify(q2Work.values.people_at_company));
 
   section("C9. A second pass makes no repeat paid call");
   for (const r of [c3a, c5c, c6, c4b]) await pool.query(`UPDATE enrich_rows SET run_status = 'queued' WHERE id = $1`, [r.rowId]);
@@ -1245,6 +1339,10 @@ async function cleanup() {
   await pool.query(`DELETE FROM aiark_people_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
   // The Clay pull C1b made (migration 158), when this database has its table.
   if ((await one(`SELECT to_regclass('public.clay_runs') IS NOT NULL AS ok`)).ok) await pool.query(`DELETE FROM clay_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
+  // C8b's asks rows (migration 161), when this database has their table.
+  if ((await one(`SELECT to_regclass('public.clay_company_asks') IS NOT NULL AS ok`)).ok) {
+    await pool.query(`DELETE FROM clay_company_asks WHERE starts_with(client_tag, $1)`, [PREFIX]);
+  }
   await pool.query(`DELETE FROM enrich_memory WHERE starts_with(client_tag, $1) OR table_id = ANY($2::uuid[])`, [PREFIX, tbl]);
   await pool.query(`DELETE FROM enrich_tables WHERE id = ANY($1::uuid[])`, [tbl]);
   await pool.query(`DELETE FROM enrich_originals WHERE starts_with(variant, 'pvtest')`);

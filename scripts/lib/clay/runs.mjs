@@ -344,17 +344,24 @@ async function release(ctx, { inMs = 0, attempts = 0, lastError = null } = {}) {
   );
 }
 
-/** Ends the pull (a cancelled pull stays cancelled), and gives its deliveries their counts. */
-async function finish(ctx, { status, stopReason = null, lastError = null }) {
+/**
+ * Ends the pull (a cancelled pull stays cancelled), and gives its deliveries their counts. How it ended is kept in
+ * progress.stop_code: `code` for a stop (reserve: Clay's reserve; switch: a switch turned off; lost: answers lost in a
+ * row; expired: its search expired too often), else its status (done, error, cancelled; a pull cancelled meanwhile:
+ * cancelled). A manager's pull's people step reads it (client-runs/pull.mjs clayEndCode): run 2 never follows a run 1
+ * that stopped at the reserve or on a switch, and never needs the words to tell.
+ */
+async function finish(ctx, { status, stopReason = null, lastError = null, code = null }) {
   const { rows: [r] } = await ctx.pool.query(
     `UPDATE clay_runs
         SET status = CASE WHEN status = 'running' THEN $3 ELSE status END,
             stop_reason = coalesce($4, stop_reason),
             last_error = CASE WHEN $3 IN ('done', 'stopped') THEN $5 ELSE coalesce($5, last_error) END,
-            progress = $6, finished_at = coalesce(finished_at, now()), claim_token = NULL, claimed_at = NULL
+            progress = $6::jsonb || jsonb_build_object('stop_code', CASE WHEN status = 'running' THEN $7::text ELSE status END),
+            finished_at = coalesce(finished_at, now()), claim_token = NULL, claimed_at = NULL
       WHERE id = $1 AND claim_token = $2
       RETURNING status, fetched, written, source_id, company_source_id, coalesce((progress ->> 'companies_made')::int, 0) AS companies_made`,
-    [ctx.run.id, ctx.run.claim_token, status, stopReason, lastError, ctx.progress]
+    [ctx.run.id, ctx.run.claim_token, status, stopReason, lastError, ctx.progress, code ?? status]
   );
   if (r?.source_id) await ctx.pool.query(`UPDATE enrich_sources SET received = $2, created = $3 WHERE id = $1`, [r.source_id, r.fetched, r.written]);
   if (r?.company_source_id) await ctx.pool.query(`UPDATE enrich_sources SET received = $2, created = $2 WHERE id = $1`, [r.company_source_id, r.companies_made]);
@@ -1085,7 +1092,7 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     }
     log(`${labelOf(run)} pull ${run.id.slice(0, 8)}: a page asked for before the worker stopped was never written; ${fmt(ask)} results counted as possibly used`);
     if (streak.stop) {
-      await finish(ctx, { status: "stopped", stopReason: lostStopText(streak.streak) });
+      await finish(ctx, { status: "stopped", stopReason: lostStopText(streak.streak), code: "lost" });
       return run.id;
     }
   }
@@ -1115,7 +1122,7 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     const cs = settings.clay_search;
     const sw = claySwitchRefusal(settings, run.client_tag, run.kind, "asked of Clay after that");
     if (sw) {
-      await finish(ctx, { status: "stopped", stopReason: `Stopped: ${sw.error}` });
+      await finish(ctx, { status: "stopped", stopReason: `Stopped: ${sw.error}`, code: "switch" });
       return run.id;
     }
 
@@ -1163,7 +1170,7 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
       searchRemaining: typeof searchLeft === "number" ? searchLeft : null, now: now(),
     });
     if (plan.stop?.code === "clay_reserve") {
-      await finish(ctx, { status: "stopped", stopReason: plan.stop.reason });
+      await finish(ctx, { status: "stopped", stopReason: plan.stop.reason, code: "reserve" });
       return run.id;
     }
     if (plan.stop?.code === "clay_search_spent") {
@@ -1301,7 +1308,7 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     }
     if (w.status === "cancelled") throw new Cancelled();
     if (streak.stop) {
-      await finish(ctx, { status: "stopped", stopReason: lostStopText(streak.streak) });
+      await finish(ctx, { status: "stopped", stopReason: lostStopText(streak.streak), code: "lost" });
     } else if (ctx.fetched + ctx.lost >= run.size_requested) {
       await finish(ctx, { status: "done", ...(at2 ? { stopReason: atEndReason(ctx, "size") } : {}) });
     } else if (piecesLeft) {
@@ -1601,7 +1608,7 @@ async function afterFailedPage(ctx, e, { qi, workspaceId, demo, attempts }) {
     ctx.progress = { ...settled(ctx.progress), remade: { ...(ctx.progress.remade ?? {}), [qi]: remade } };
     if (remade > REMAKES_MAX) {
       await savePosition(ctx, { lost });
-      await finish(ctx, { status: "stopped", stopReason: `Stopped: Clay's search expired ${remade} times (404), so nothing more was asked. A new pull starts it afresh.` });
+      await finish(ctx, { status: "stopped", stopReason: `Stopped: Clay's search expired ${remade} times (404), so nothing more was asked. A new pull starts it afresh.`, code: "expired" });
       return run.id;
     }
     // Made again from the top: this pull's own domains (people: LinkedIn addresses) are left out first, as far as they
@@ -1652,7 +1659,7 @@ async function afterFailedPage(ctx, e, { qi, workspaceId, demo, attempts }) {
     ctx.progress = { ...settled(ctx.progress), lost_in_row: streak.streak, lost_pages: Number(ctx.progress.lost_pages ?? 0) + (lost ? 1 : 0) };
     await savePosition(ctx, { lost });
     if (streak.stop) {
-      await finish(ctx, { status: "stopped", stopReason: lostStopText(streak.streak), lastError: e.message });
+      await finish(ctx, { status: "stopped", stopReason: lostStopText(streak.streak), lastError: e.message, code: "lost" });
       return run.id;
     }
     const next = attempts + 1;

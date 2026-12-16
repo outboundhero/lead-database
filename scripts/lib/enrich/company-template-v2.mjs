@@ -19,8 +19,10 @@
 // rule), C#31 then C#32, C#34 and C#36 (each address its own row of the General
 // table), then the people side (people_at_company; with the AI searches on, C#41,
 // C#48, C#50, C#56 and their write-tos). C#41 and C#56 wait for a people run to
-// settle their track with nobody found, except at a company with no AI Ark id (a
-// Google Maps place), which no people run can look at: there they run at once.
+// settle their track with nobody found (an AI Ark people run, or Clay's run 2
+// asking about the company role by role: people_at_company's sources), except
+// at a company with no AI Ark id (a Google Maps place, a Clay company), where
+// they run at once.
 
 import { compileColumn, instanceMap, parseFrom, refMap } from "./compile-original.mjs";
 import { ORIGINAL_KEYS } from "./original-keys.mjs";

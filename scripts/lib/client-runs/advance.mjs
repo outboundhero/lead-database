@@ -85,6 +85,25 @@
 // error, re-check a step that needs a person once it is fixed (P7), the 1st
 // and 15th and onboarding triggers and waves (P8), start a Maps scrape (P11).
 //
+// A manager's pull (trigger 'pull', 161; pull.mjs holds its plan and rules) is
+// a client run with its own four steps and none of A4's money: createClientRun
+// writes only companies_aiark (lane 2), companies_linkedin and people_linkedin
+// (lane 3) and general_emails, each sized from the pull's one size and split
+// (pullSizes) and cut to the room above Clay's reserve; no client list, price,
+// campaigns, receive rule (but a churned client is refused), AI Ark floor,
+// batch day or budget lock, no cycle_date, and the lead runs' master switch is
+// never read. Each stage still obeys the client's own switches; a Clay stage
+// waits while Clay is paused and is skipped with no room above the reserve;
+// the AI Ark search's hold is its own brake. The engines run in the pull's own
+// mode (settings.engine_mode: live or demo), whatever the worker's. Run 1
+// waits for both company searches to end; people_linkedin then holds two Clay
+// pulls (links.pull: phase run1, gate, run2): run 1, then, once the pull's
+// company rows have had their first pass (or first_pass_hours after run 1
+// ended), run 2 (who "companies"), never after run 1 stopped at the reserve,
+// on a switch or was cancelled. Clay results a Clay stage leaves unused pass
+// on to the next. A pull closes as soon as its engine steps have ended (no
+// finishing wait): its numbers freeze; rows still in work carry on.
+//
 // Plain JavaScript: the worker and the tests share it; the routes use
 // createClientRun.
 
@@ -96,19 +115,25 @@ import { companySpendCeiling } from "../aiark/company-filters.mjs";
 import { activePeopleRun, createPeopleRun, eligibleCompanies, PeopleRunRefused, peopleSpendCeiling } from "../aiark/people-runs.mjs";
 import { addState } from "../aiark/add.mjs";
 import { clayPlan, clayWorkerNow, clayWorkerView, startClayPull, workspaceFor } from "../clay/start.mjs";
-import { claySwitchRefusal } from "../clay/refusals.mjs";
 import { pauseText, readClayQuota, roomOf, startRoom } from "../clay/quota.mjs";
 import { geoFor } from "../enrich/client-checks.mjs";
 import { COMPANY_TEMPLATE_V2 } from "../enrich/company-template-v2.mjs";
 import { normTag, settingsFrom } from "../enrich/settings.mjs";
 import {
-  BUDGET_GROUPS, CLAY_STEPS, CLIENT_RUN_STEPS, CLIENT_RUN_TRIGGERS, clientRunBudget, onBatchList, readClientRunSettings, splitCredits, STEP_BUDGET_GROUP,
-  SWITCHED_STEPS, triggerRefusal,
+  BUDGET_GROUPS, CLAY_STEPS, CLIENT_RUN_STEPS, CLIENT_RUN_TRIGGERS, CLIENT_RUNS_RANGES, clientRunBudget, onBatchList, PULL_STAGES, readClientRunSettings, splitCredits,
+  STEP_BUDGET_GROUP, SWITCHED_STEPS, triggerRefusal,
 } from "./settings.mjs";
+import {
+  clayEndCode, firstPassCounts, isPullRun, planPull, PULL_CAPABILITY, PULL_ENGINE_STEPS, PULL_MODES, PULL_STEPS, pullLinks, pullModeOf, pullReceiveCheck, pullSizeOk,
+  pullWorkerNow, run2After, STAGE_WORDS,
+} from "./pull.mjs";
+import { switchedOff } from "./switches.mjs";
 import { companyPartsOf, TALLY_EVERY_MS, tallyRun } from "./tally.mjs";
 
 /** The enrich-worker's capability for lead runs (enrich_worker_state.capabilities): Run now refuses without it. */
 export const CLIENT_RUNS_CAPABILITY = "client_runs";
+/** ... and for a manager's pull (trigger 'pull', pull.mjs): the click refuses without it, so no older worker meets one. */
+export { PULL_CAPABILITY };
 /** A run still going. */
 export const OPEN_STATUSES = Object.freeze(["queued", "running", "waiting", "finishing"]);
 /** The paid steps (AI Ark credits), in the client's order: each draws on one share of the budget. Money only. */
@@ -417,14 +442,21 @@ async function countIssues(db, runId) {
  * batches' clients, unable to receive leads, a live run with no price per
  * credit (a preview still works), the worker offline or without lead runs.
  *
+ * A manager's pull (trigger 'pull') is made by createPull below: it takes `size` and `engineMode` (and, from the
+ * page, `versions`) instead of a mode, and makes only the pull's own steps.
+ *
  * @param {Db} db
- * @param {{ tag: string, mode: "preview" | "live", trigger?: string, requestedBy?: string | null, now?: Date | string | number,
- *           worker?: (db: Db) => Promise<{ online: boolean, capabilities: unknown } | null> }} opts
- * @returns {Promise<{ run: Record<string, any>, created: boolean } | { status: number, error: string, code: string }>}
+ * @param {{ tag: string, mode?: "preview" | "live", trigger?: string, requestedBy?: string | null, now?: Date | string | number,
+ *           worker?: ((db: Db) => Promise<{ online: boolean, capabilities: unknown, clay?: any, aiark?: any } | null>) | null,
+ *           size?: number | null, engineMode?: string | null, versions?: Record<string, string | null> | null, geo?: any }} opts
+ *   size, engineMode, versions, geo: a pull's (see createPull)
+ * @returns {Promise<{ run: Record<string, any>, created: boolean } | { status: number, error: string, code: string, changed?: true }>}
  */
-export async function createClientRun(db, { tag, mode, trigger = "run_now", requestedBy = null, now = new Date(), worker = enrichWorkerNow }) {
+export async function createClientRun(db, { tag, mode, trigger = "run_now", requestedBy = null, now = new Date(), worker = null, size = null, engineMode = null,
+  versions = null, geo = null }) {
   const t = normTag(tag);
   if (!t) return { status: 400, error: "tag is not a client tag", code: "tag" };
+  if (trigger === "pull") return createPull(db, { tag: t, mode, size, engineMode, versions, requestedBy, worker: worker ?? pullWorkerNow, geo });
   if (mode !== "preview" && mode !== "live") return { status: 400, error: "mode must be preview or live", code: "mode" };
   if (!CLIENT_RUN_TRIGGERS.includes(trigger)) return { status: 400, error: `trigger must be one of ${CLIENT_RUN_TRIGGERS.join(", ")}`, code: "trigger" };
   // Two clicks at once never make two runs: the second waits here, then finds the first.
@@ -447,7 +479,7 @@ export async function createClientRun(db, { tag, mode, trigger = "run_now", requ
   if (rb?.block) return { status: 409, error: `${t} can't receive leads (${rb.block}), so nothing was started.`, code: "cannot_receive" };
   const money = clientRunBudget(batches, runs);
   if (mode === "live" && !money.ok) return { status: 409, error: money.reason, code: money.code };
-  const w = await worker(db);
+  const w = await (worker ?? enrichWorkerNow)(db);
   if (!w?.online) return { status: 409, error: "Lead runs can't start yet: the service that runs them is off, so nothing was started.", code: "worker_offline" };
   if (!Array.isArray(w.capabilities) || !w.capabilities.includes(CLIENT_RUNS_CAPABILITY)) {
     return {
@@ -503,6 +535,142 @@ export async function createClientRun(db, { tag, mode, trigger = "run_now", requ
   return { run, created: true };
 }
 
+/** What a pull's run keeps in its budget: none (its sizes are its own, each engine keeps its own brakes and floors). */
+const PULL_BUDGET = Object.freeze({
+  ok: false,
+  code: "pull",
+  reason: "A pull spends from no budget: its sizes come from its one size and the split, and each engine keeps its own brakes and floors.",
+});
+/** Words ending in one full stop. */
+const sentence = (/** @type {unknown} */ s) => {
+  const t = String(s ?? "").trim();
+  return !t ? t : /[.!?]$/.test(t) ? t : `${t}.`;
+};
+/** A stage's reason without its "Skipped: ". */
+const bare = (/** @type {string | null | undefined} */ s) => String(s ?? "").replace(/^Skipped: /, "");
+
+/**
+ * A manager's pull (trigger 'pull'): one client run with the pull's own steps, or why not, inside the caller's
+ * transaction; nothing is written unless the run is made. A second click while the client has a run open (a pull or a
+ * lead run) gets that run back (created false). Refused, in this order, each with its reason in plain words: a mode
+ * other than live (a pull has no preview), the size (1 to 50,000), the engines' mode (live or demo), the versions'
+ * shape; pulls switched off (triggers.pull false; the lead runs' master switch is never read); not a client; a
+ * churned client, or one whose churn date is near or past; the worker offline, or without PULL_CAPABILITY; the plan
+ * (pull.mjs planPull) moved since the page read it (409 changed, only for the versions sent); every stage skipped
+ * ("Nothing would run", each stage's reason). None of A4's checks is made (no client list, receive rule, price,
+ * campaigns or balance), cycle_date is NULL, and the steps are only the pull's: companies_aiark, companies_linkedin,
+ * people_linkedin (run 1 and run 2, kept in links.pull) and general_emails, each with its size, position and lane,
+ * skipped at once with its reason when the plan says so.
+ *
+ * @param {Db} db
+ * @param {{ tag: string, mode?: string, size: unknown, engineMode: unknown, versions?: unknown, requestedBy?: string | null,
+ *           worker: (db: Db) => Promise<any>, geo?: any }} p
+ */
+async function createPull(db, { tag: t, mode, size, engineMode, versions = null, requestedBy = null, worker, geo = null }) {
+  if (mode !== undefined && mode !== null && mode !== "live") {
+    return { status: 400, error: "A pull has no preview (its plan is read before the click), so its run is live: leave mode out.", code: "mode" };
+  }
+  if (!pullSizeOk(size)) {
+    return { status: 400, error: `size must be a whole number from ${fmt(CLIENT_RUNS_RANGES.pull_size.min)} to ${fmt(CLIENT_RUNS_RANGES.pull_size.max)}`, code: "size" };
+  }
+  if (!PULL_MODES.includes(/** @type {any} */ (engineMode))) return { status: 400, error: "the engines' mode must be live or demo", code: "mode" };
+  if (versions !== null && (typeof versions !== "object" || Array.isArray(versions) || Object.entries(versions).some(([k, v]) => !PULL_STAGES.includes(k) || (v !== null && typeof v !== "string")))) {
+    return { status: 400, error: `versions must name the plan's stages (${PULL_STAGES.join(", ")}), each a version or null`, code: "versions" };
+  }
+  const n = /** @type {number} */ (size);
+  const em = /** @type {"live" | "demo"} */ (engineMode);
+  // Two clicks at once never make two runs: the second waits here, then finds the first (a pull or a lead run alike).
+  await db.query(`SELECT pg_advisory_xact_lock(hashtext('client-run:' || $1))`, [t]);
+  const open = await openRunOf(db, t);
+  if (open) return { run: open, created: false };
+
+  const { runs } = await readClientRunSettings(db);
+  const off = triggerRefusal(runs, "pull");
+  if (off) return { status: 409, error: off.reason, code: off.code };
+  const client = await clientInfo(db, t);
+  if (!client) return { status: 404, error: `${t} is not a client`, code: "not_client" };
+  const receive = await pullReceiveCheck(db, { tag: t, status: client.status });
+  if (receive.refusal) return receive.refusal;
+  const w = await worker(db);
+  if (!w?.online) return { status: 409, error: "Pulls can't start yet: the service that runs them is off, so nothing was started.", code: "worker_offline" };
+  if (!Array.isArray(w.capabilities) || !w.capabilities.includes(PULL_CAPABILITY)) {
+    return { status: 409, error: "The worker that is running doesn't do pulls yet, so nothing was started. Deploy the latest worker first.", code: "worker_old" };
+  }
+
+  const plan = await planPull(db, { tag: t, size: n, mode: em, worker: w, geo, runs, client });
+  if (versions) {
+    const moved = PULL_STAGES.filter((k) => Object.hasOwn(versions, k) && (/** @type {any} */ (versions)[k] ?? null) !== (plan.versions[k] ?? null));
+    if (moved.length) {
+      return {
+        status: 409,
+        error: `${t}'s pull changed since this page planned it (${moved.map((k) => STAGE_WORDS[/** @type {keyof typeof STAGE_WORDS} */ (k)]).join("; ")}: its lists, places, keywords, rules, switches or the query settings), so nothing was started. Read the plan again.`,
+        changed: /** @type {true} */ (true),
+        code: "changed",
+      };
+    }
+  }
+  if (plan.nothing) return { status: 409, error: String(plan.nothingText), code: "nothing_to_run" };
+
+  const st = plan.stages;
+  const settings = {
+    engine_mode: em,
+    pull: {
+      size: n, split: plan.split, shares: plan.shares, sizes: Object.fromEntries(PULL_STAGES.map((k) => [k, st[/** @type {keyof typeof st} */ (k)].size])),
+      first_pass_hours: plan.firstPassHours, room: plan.allowance.room, reserve_pct: plan.allowance.reservePct, versions: plan.versions, receive_block: receive.block,
+    },
+  };
+  await db.query("SAVEPOINT client_run_new");
+  let run;
+  try {
+    ({ rows: [run] } = await db.query(
+      `INSERT INTO client_runs (client_tag, trigger, mode, status, cycle_date, requested_by, note, settings, budget, budget_credits)
+       VALUES ($1, 'pull', 'live', 'queued', NULL, $2, $3, $4, $5, NULL) RETURNING *`,
+      [t, requestedBy, "Queued: the worker starts the pull's first stages at its next look.", JSON.stringify(settings), JSON.stringify(PULL_BUDGET)]
+    ));
+    await db.query("RELEASE SAVEPOINT client_run_new");
+  } catch (e) {
+    await db.query("ROLLBACK TO SAVEPOINT client_run_new");
+    if (/** @type {any} */ (e)?.code === "23505") {
+      const other = await openRunOf(db, t);
+      if (other) return { run: other, created: false };
+    }
+    throw e;
+  }
+  const skippedOf = (/** @type {any} */ s) => (s.will === "skip" ? { code: s.code, reason: s.reason } : null);
+  const people = st.run1.will === "skip" && st.run2.will === "skip";
+  const steps = PULL_STEPS.map(({ step, lane }, i) => {
+    const row = { step, position: i + 1, lane, status: "pending", reason_code: null, reason: null, size_requested: null, plan: null, links: {} };
+    if (step === "general_emails") return row;
+    if (step === "people_linkedin") {
+      return {
+        ...row,
+        status: people ? "skipped" : "pending",
+        reason_code: people ? "nothing_to_run" : null,
+        reason: people ? `Skipped: neither run would run. Run 1: ${bare(st.run1.reason)} Run 2: ${bare(st.run2.reason)}` : null,
+        size_requested: st.run1.size + st.run2.size,
+        plan: { run1: st.run1, run2: st.run2 },
+        links: {
+          pull: {
+            phase: "run1",
+            run1: { size: st.run1.size, passed: 0, skipped: skippedOf(st.run1) },
+            run2: { size: st.run2.size, passed: 0, skipped: skippedOf(st.run2) },
+          },
+        },
+      };
+    }
+    const s = step === "companies_aiark" ? st.aiark_companies : st.clay_companies;
+    return { ...row, status: s.will === "skip" ? "skipped" : "pending", reason_code: s.will === "skip" ? s.code : null, reason: s.will === "skip" ? s.reason : null, size_requested: s.size, plan: s };
+  });
+  await db.query(
+    `INSERT INTO client_run_steps (run_id, step, position, lane, status, reason_code, reason, size_requested, plan, links, finished_at)
+     SELECT $1, x.step, x.position, x.lane, x.status, x.reason_code, x.reason, x.size_requested, x.plan, x.links, CASE WHEN x.status = 'skipped' THEN now() END
+       FROM jsonb_to_recordset($2::jsonb)
+            AS x(step text, position smallint, lane smallint, status text, reason_code text, reason text, size_requested integer, plan jsonb, links jsonb)`,
+    [run.id, JSON.stringify(steps)]
+  );
+  return { run, created: true };
+}
+
 // ── The worker's look ───────────────────────────────────────────────────────
 
 /**
@@ -514,6 +682,8 @@ export async function lookContext(pool, opts) {
   const { runs, batches } = await readClientRunSettings(pool);
   const { rows } = await pool.query(`SELECT key, value FROM enrich_settings`);
   const engineMode = opts.engineMode ?? "live";
+  /** AI Ark as the worker reaches it in a mode (a pull's own mode may differ from the worker's: runCtx). */
+  const aiarkFor = opts.clientFor ? (/** @type {string} */ mode) => opts.clientFor(mode) : (/** @type {string} */ mode) => aiArkFor(mode, { env: opts.env ?? process.env, db: pool });
   return {
     runs,
     batches,
@@ -521,7 +691,8 @@ export async function lookContext(pool, opts) {
     engineMode,
     capabilities: Array.isArray(opts.capabilities) ? opts.capabilities : [],
     web: opts.web === undefined ? webAsks(clientRunsWebConfig(opts.env ?? process.env)) : opts.web,
-    aiark: opts.clientFor ? () => opts.clientFor(engineMode) : () => aiArkFor(engineMode, { env: opts.env ?? process.env, db: pool }),
+    aiarkFor,
+    aiark: () => aiarkFor(engineMode),
     // The worker's Clay part, as its heartbeat carries it (info.clay: CLAY_API_KEY held or not, never the key; demo; the
     // key's workspace): the worker passes its own, else the latest heartbeat is read.
     clayInfo: opts.clayInfo ?? (async () => (await clayWorkerNow(pool))?.clay ?? null),
@@ -596,19 +767,20 @@ export async function advanceClientRuns(pool, opts) {
  * @param {string} runId
  * @param {Awaited<ReturnType<typeof lookContext>>} ctx
  */
-export async function advanceClientRun(pool, runId, ctx) {
+export async function advanceClientRun(pool, runId, lookCtx) {
   const run = await readRun(pool, runId);
   if (!run || !OPEN_STATUSES.includes(run.status)) return null;
+  const ctx = runCtx(lookCtx, run);
   const checks = runChecks(pool, run, ctx);
   if (run.mode === "preview") return previewRun(pool, run, ctx, checks);
 
   const off = triggerRefusal(ctx.runs, run.trigger);
   for (const step of (await readSteps(pool, run.id)).filter((s) => s.status === "running")) {
-    await watchStep(pool, run, step, ctx);
+    await watchStep(pool, run, step, ctx, { off, checks });
   }
   let steps = await readSteps(pool, run.id);
   if (off) {
-    const why = off.code === "runs_off" ? "lead runs were switched off" : "this run's trigger was switched off";
+    const why = off.code === "runs_off" ? "lead runs were switched off" : isPullRun(run) ? "pulls were switched off" : "this run's trigger was switched off";
     for (const s of steps.filter((x) => x.status === "pending" || x.status === "waiting")) {
       await endUnstarted(pool, run, s, { status: "skipped", code: off.code, reason: `Skipped: ${why} before this step started.` });
     }
@@ -624,6 +796,20 @@ export async function advanceClientRun(pool, runId, ctx) {
     if (ge?.status === "pending") await startGeneralEmails(pool, run, ge, steps);
   }
   return settleRun(pool, run.id, ctx, { off });
+}
+
+/**
+ * The look's context as one run sees it: a pull's engines run in the pull's own mode (settings.engine_mode), so its
+ * engines start, Clay's workspace, allowance and pause, and AI Ark are those of that mode, whatever the worker's; a
+ * lead run keeps the look's.
+ *
+ * @param {Awaited<ReturnType<typeof lookContext>>} ctx
+ * @param {Record<string, any>} run
+ */
+function runCtx(ctx, run) {
+  if (!isPullRun(run)) return ctx;
+  const mode = pullModeOf(run);
+  return { ...ctx, engineMode: mode, aiark: () => ctx.aiarkFor(mode) };
 }
 
 // ── The run's checks before a paid step (each read once a look) ─────────────
@@ -774,34 +960,7 @@ async function gateFor(pool, run, checks, order = AIARK_GATE) {
   return null;
 }
 
-/** Why the client's own switch keeps a step from starting, in plain words, or null. */
-function switchedOff(s, step, tag) {
-  const t = normTag(tag);
-  switch (step) {
-    case "companies_aiark":
-    case "companies_maps":
-      if (!s.company_pipeline.enabled) return "Skipped: company pulls are switched off.";
-      if (!s.flagOn("company_pipeline", t)) return `Skipped: ${t} is not on the company pulls' client list.`;
-      return null;
-    case "companies_linkedin":
-    case "people_linkedin": {
-      // The Clay searches' switches, word for word as the Clay tab's Start answers them (refusals.mjs): company pulls (and
-      // people runs for people), then the Clay searches and the client on their list.
-      const r = claySwitchRefusal(s, t, CLAY_STEPS[step], "started");
-      return r ? `Skipped: ${r.error}` : null;
-    }
-    case "decision_makers":
-      if (!s.people_pipeline.enabled) return "Skipped: people runs are switched off.";
-      if (!s.flagOn("people_pipeline", t)) return `Skipped: ${t} is not on the people runs' client list.`;
-      return null;
-    case "push":
-      return s.flagOn("promotion_push", t)
-        ? null
-        : `Skipped: the push into campaigns is off for ${t} (Promotion and "Push into campaigns" on the Companies tab's settings), so the AI Ark people search's leads stay in the database.`;
-    default:
-      return null;
-  }
-}
+// switchedOff (why the client's own switch keeps a step from starting) lives in ./switches.mjs, shared with a pull's plan.
 
 // ── Step transitions ────────────────────────────────────────────────────────
 
@@ -852,6 +1011,7 @@ async function passOn(c, run, step, unused) {
 // ── Starting a step ─────────────────────────────────────────────────────────
 
 async function startStep(pool, run, step, steps, ctx, checks) {
+  if (isPullRun(run)) return startPullStep(pool, run, step, steps, ctx, checks);
   if (step.step === "push") return startPush(pool, run, step, steps, ctx);
   if (step.step === "companies_maps") return startMaps(pool, run, step, ctx);
   if (!ENGINE_STEPS.includes(step.step)) return null;
@@ -926,6 +1086,376 @@ async function decisionMakersGate(pool, run, steps, ctx) {
   return null;
 }
 
+// ── A manager's pull: its stages ────────────────────────────────────────────
+
+/**
+ * Starts a pull's step (see the note at the top): the client's own switch (skipped), then for people_linkedin run 1's
+ * turn (once the AI Ark company search has ended too; straight to run 2's wait when run 1 would not run), then for a
+ * Clay step Clay itself in the pull's mode (paused: it waits; no room above the reserve: skipped), then the engine,
+ * with no budget, no batch day and no A4 check (its hold is its own brake).
+ */
+async function startPullStep(pool, run, step, steps, ctx, checks) {
+  if (!PULL_ENGINE_STEPS.includes(step.step)) return null; // general emails are watched (startGeneralEmails)
+  const off = switchedOff(ctx.pipeline, step.step, run.client_tag);
+  if (off) return endUnstarted(pool, run, step, { status: "skipped", code: "switched_off", reason: off });
+  if (step.step === "people_linkedin") {
+    // Run 1 after both company searches: the lane put Clay's Find Companies first; AI Ark's runs beside it in lane 2.
+    const ai = stepOf(steps, "companies_aiark");
+    if (ai && !ENDED.has(ai.status)) {
+      return stepWaiting(pool, run, step, { code: "after_companies", reason: "Run 1 starts once the pull's AI Ark company search has finished.", retryS: 60 });
+    }
+    const L = pullLinks(step);
+    if (L.run1.skipped || L.run1.size + L.run1.passed < 1) return toGate(pool, run, step, { why: L.run1.skipped ? bare(L.run1.skipped.reason) : "its share of the pull is 0." });
+  }
+  if (isClayStep(step.step)) {
+    const why = await pullClayGate(pool, run, checks);
+    if (why?.code === "clay_paused") return stepWaiting(pool, run, step, { code: why.code, reason: why.reason, retryS: ctx.recheckS ?? ctx.runs.second_chance.recheck_minutes * 60 });
+    // No room above the reserve: skipped (for the people step, run 2 too: it would stop the same way).
+    if (why) return endUnstarted(pool, run, step, { status: "skipped", code: why.code, reason: `Skipped: ${why.reason}` });
+  }
+  return startEngine(pool, run, step, ctx, Infinity);
+}
+
+/**
+ * Clay's state for a pull's Clay stage, in the pull's own mode: paused (the stage waits, a line saying who clears it),
+ * or no room above the reserve (the stage is skipped, a line for you: it would not clear until Clay's period resets);
+ * null when a pull may start. The line of the other kind is marked fixed.
+ */
+async function pullClayGate(pool, run, checks) {
+  const why = await checks.clay();
+  const codes = ["clay_paused", "clay_quota"];
+  if (!why) {
+    await clearIssues(pool, run, null, codes);
+    return null;
+  }
+  const quota = why.code === "clay_quota";
+  const reason = quota ? why.reason.replace(/ Nothing is pulled from Clay until there is room\.$/, "") : why.reason;
+  await clearIssues(pool, run, null, codes.filter((c) => c !== why.code));
+  await raiseIssue(pool, run, {
+    code: why.code, owner: why.owner, severity: quota ? "partial" : "blocking", message: reason, autoRetry: !quota,
+    fix: quota ? "A new pull can start once Clay's period resets, or once the reserve (Clay searches, on the settings sheet) leaves room." : why.fix ?? null,
+    fixLink: why.link ?? null,
+  });
+  return { ...why, reason };
+}
+
+/** The people step re-read under its lock and changed by `fn` (on the transaction's client), or nothing when it is gone. */
+async function withPeopleStep(pool, stepId, fn) {
+  return tx(pool, async (c) => {
+    const { rows: [s] } = await c.query(`SELECT * FROM client_run_steps WHERE id = $1 FOR UPDATE`, [stepId]);
+    return s ? fn(c, s, pullLinks(s)) : null;
+  });
+}
+
+/** The people step's two pulls written back (links.pull), with the columns given. */
+const PEOPLE_SET_SQL = (sets) => `UPDATE client_run_steps SET links = jsonb_set(links, '{pull}', $2::jsonb)${sets} WHERE id = $1`;
+
+/**
+ * Run 1 won't run (its share 0, its plan blocked): the people step goes straight to run 2's wait, its clock from now;
+ * or, when run 2 was skipped at the click too, the step is skipped, saying why for each.
+ */
+async function toGate(pool, run, step, { why }) {
+  await withPeopleStep(pool, step.id, async (c, s, L) => {
+    if (!["pending", "waiting"].includes(s.status)) return;
+    const run1 = { ...L.run1, skipped: L.run1.skipped ?? { code: "not_run", reason: `Skipped: ${why}` } };
+    if (L.run2.skipped) {
+      const reason = `Skipped: neither run would run. Run 1: ${sentence(why)} Run 2: ${sentence(bare(L.run2.skipped.reason))}`;
+      await c.query(
+        PEOPLE_SET_SQL(`, status = 'skipped', reason_code = 'nothing_to_run', reason = $3, next_try_at = NULL, finished_at = now(), log = $4::jsonb`),
+        [s.id, JSON.stringify({ ...L, run1 }), reason, logWith(s.log, reason)]
+      );
+      return;
+    }
+    const reason = `Run 1 does not run: ${sentence(why)} Run 2 waits for the new companies' first pass.`;
+    const links = { ...L, phase: "gate", run1, gate: { since: new Date().toISOString() } };
+    await c.query(
+      PEOPLE_SET_SQL(`, status = 'running', engine = $3, started_at = coalesce(started_at, now()), reason_code = 'first_pass', reason = $4, next_try_at = NULL, log = $5::jsonb`),
+      [s.id, JSON.stringify(links), CLAY_ENGINE, reason, logWith(s.log, reason)]
+    );
+  });
+}
+
+/** How run 1 went, as the people step's later reasons begin: its end's words, or why it did not run. */
+const run1Head = (L) => (L.run1.end ? `Run 1: ${L.run1.end.words}` : `Run 1 did not run: ${sentence(bare(L.run1.skipped?.reason ?? "it was not started"))}`);
+
+/**
+ * A pull's refusal at a step's start, where it differs from a lead run's: run 1's plan blocked (no places, nothing to
+ * ask) sends the people step to run 2's wait; any stage's own plan blocked, a share of 0, or no room above the reserve
+ * skips it with its reason. Answers true when handled; the rest are the lead runs' (REFUSALS).
+ */
+async function pullRefused(pool, run, step, { code, reason }) {
+  if (step.step === "people_linkedin" && code === "blocked") {
+    await toGate(pool, run, step, { why: reason });
+    return true;
+  }
+  if (["blocked", "share_zero", "clay_quota"].includes(code)) {
+    await endUnstarted(pool, run, step, { status: "skipped", code, reason: /^Skipped/.test(reason) ? reason : `Skipped: ${reason}` });
+    return true;
+  }
+  return false;
+}
+
+/** A Clay pull as the people step reads it. */
+async function clayPullRow(db, id) {
+  if (!id) return null;
+  const { rows: [r] } = await db.query(
+    `SELECT id, status, finished_at, stop_reason, last_error, size_requested, fetched, lost_results, progress FROM clay_runs WHERE id = $1`,
+    [id]
+  );
+  return r ?? null;
+}
+
+/** How a Clay pull ended, in the words a step's reason keeps (as engineEnd words a step's engines). */
+function clayEndWords(p) {
+  if (p.status === "error") return `It ended in an error: ${p.last_error ?? "no details"}`;
+  if (p.status === "stopped") return `It stopped: ${p.stop_reason ?? "no reason given"}`;
+  if (p.status === "cancelled") return "It was cancelled on its own tab.";
+  return p.stop_reason ? `Done: ${p.stop_reason}` : "Done.";
+}
+
+/** A step's status after its engine's end (a Clay pull's statuses are the step's). */
+const statusAfter = (/** @type {string} */ s) => (["done", "stopped", "error", "cancelled"].includes(s) ? s : "done");
+
+/** The needs-attention line a Clay pull's end raises, as watchStep raises it for a lead run's Clay step. */
+async function clayEndIssue(pool, run, step, pull, words) {
+  if (pull.status === "error") {
+    await raiseIssue(pool, run, { step: step.step, code: "engine_error", owner: "our_team", severity: "partial", message: words });
+  } else if (pull.status === "stopped") {
+    const code = clayEndCode(pull);
+    const quota = code === "reserve";
+    const switches = code === "switch";
+    await raiseIssue(pool, run, {
+      step: step.step, code: "engine_stopped", owner: quota || switches ? "you" : "our_team", severity: quota ? "partial" : switches ? "info" : "partial", message: words,
+    });
+  }
+}
+
+/** The people step ends (from running, under its lock): its two pulls kept as they are, nothing held. */
+async function endPullPeople(pool, run, step, { status, code, reason, links = null }) {
+  await withPeopleStep(pool, step.id, async (c, s, L) => {
+    if (s.status !== "running") return;
+    await c.query(
+      PEOPLE_SET_SQL(`, status = $3, reason_code = $4, reason = $5, credits_held = 0, next_try_at = NULL, finished_at = now(), log = $6::jsonb`),
+      [s.id, JSON.stringify(links ?? L), status, code, reason, logWith(s.log, reason)]
+    );
+  });
+}
+
+/**
+ * A pull's people step while it runs: run 1's pull watched (once it has ended, run 2's wait begins with run 1's unused
+ * results passed on, unless run 1 stopped at the reserve, on a switch or was cancelled, or run 2 would not run: then
+ * the step ends with run 1), the wait for the first pass (gateStep), then run 2's pull watched (the step ends with it).
+ */
+async function watchPullPeople(pool, run, step, ctx, { off = null, checks = null } = {}) {
+  const L = pullLinks(step);
+  if (L.phase === "gate") return gateStep(pool, run, step, ctx, { off, checks });
+  const which = L.phase === "run2" ? "run2" : "run1";
+  const pull = await clayPullRow(pool, L[which].id);
+  if (!pull) {
+    const reason = `Its ${which === "run1" ? "run 1" : "run 2"} Clay pull is gone.`;
+    await endPullPeople(pool, run, step, { status: "error", code: "engine_error", reason });
+    await raiseIssue(pool, run, { step: step.step, code: "engine_error", owner: "our_team", severity: "partial", message: reason });
+    return null;
+  }
+  if (["queued", "running"].includes(pull.status) || (pull.status === "cancelled" && !pull.finished_at)) return null;
+  const words = clayEndWords(pull);
+  const code = clayEndCode(pull);
+  const used = Number(pull.fetched ?? 0) + Number(pull.lost_results ?? 0);
+  if (which === "run2") {
+    const links = { ...L, run2: { ...L.run2, end: { status: pull.status, code, used, words, at: new Date().toISOString() } } };
+    await endPullPeople(pool, run, step, { status: statusAfter(pull.status), code: `engine_${pull.status}`, reason: `${run1Head(L)} Run 2: ${words}`, links });
+    await clayEndIssue(pool, run, step, pull, words);
+    return null;
+  }
+  const end = { status: pull.status, code, used, words, at: new Date().toISOString() };
+  const notRun2 = L.run2.skipped
+    ? bare(L.run2.skipped.reason)
+    : off
+      ? "Pulls were switched off."
+      : !run2After(code)
+        ? code === "cancelled"
+          ? "Run 1 was cancelled."
+          : `Run 1 stopped ${code === "reserve" ? "at Clay's reserve" : "on a switch"}, and run 2 would stop the same way.`
+        : null;
+  if (notRun2) {
+    const reason = `Run 1: ${words} Run 2 was not started: ${sentence(notRun2)}`;
+    await endPullPeople(pool, run, step, { status: statusAfter(pull.status), code: `engine_${pull.status}`, reason, links: { ...L, run1: { ...L.run1, end } } });
+    await clayEndIssue(pool, run, step, pull, words);
+    return null;
+  }
+  // Run 1 has ended: what it left unused passes on to run 2, and run 2's wait for the first pass begins now.
+  const unused = Math.max(0, Number(pull.size_requested ?? 0) - used);
+  const reason = `Run 1: ${words} Run 2 waits for the new companies' first pass.`;
+  await withPeopleStep(pool, step.id, async (c, s, L2) => {
+    if (s.status !== "running" || L2.phase !== "run1") return;
+    const links = { ...L2, phase: "gate", run1: { ...L2.run1, end }, run2: { ...L2.run2, passed: L2.run2.passed + unused }, gate: { since: new Date().toISOString() } };
+    const text = unused ? `${reason} Run 1 left ${plural(unused, "Clay result")} unused, passed on to run 2.` : reason;
+    await c.query(PEOPLE_SET_SQL(`, reason_code = 'first_pass', reason = $3, log = $4::jsonb`), [s.id, JSON.stringify(links), reason, logWith(s.log, text)]);
+  });
+  await clayEndIssue(pool, run, step, pull, words);
+  return null;
+}
+
+/** A moment as the step's words give it: its UTC day and minute. */
+const utcAt = (/** @type {number} */ ms) => `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+
+/**
+ * Run 2's wait (check issue 4: atCompaniesFor's own rule): while any row the pull's company searches wrote is still
+ * in its first pass, or has someone under it still being worked, run 2 waits, at most first_pass_hours after run 1
+ * ended (or, when run 1 did not run, after the company searches ended); then it starts (startRun2), the rows still in
+ * work left for a later pull.
+ */
+async function gateStep(pool, run, step, ctx, { off = null, checks = null } = {}) {
+  const L = pullLinks(step);
+  const head = run1Head(L);
+  const statusNo2 = L.run1.end ? statusAfter(L.run1.end.status) : "skipped";
+  if (off) return endPullPeople(pool, run, step, { status: statusNo2, code: off.code, reason: `${head} Run 2 was not started: Pulls were switched off.` });
+  const hours = Number(run.settings?.pull?.first_pass_hours) || ctx.runs.pull.first_pass_hours;
+  const since = Date.parse(L.gate?.since ?? "") || Date.now();
+  const until = since + hours * 3_600_000;
+  const counts = await firstPassCounts(pool, run);
+  const left = counts.inWork + counts.peopleInWork;
+  if (left > 0 && Date.now() < until) {
+    const reason = `Run 2 waits for the new companies' first pass: ${fmt(counts.inWork)} of ${fmt(counts.rows)} still in work${
+      counts.peopleInWork ? `, and ${fmt(counts.peopleInWork)} with someone at them still being worked` : ""}; it starts by ${utcAt(until)} at the latest.`;
+    if (reason !== step.reason || JSON.stringify(L.gate?.counts ?? null) !== JSON.stringify(counts)) {
+      await withPeopleStep(pool, step.id, async (c, s, L2) => {
+        if (s.status !== "running" || L2.phase !== "gate") return;
+        const links = { ...L2, gate: { ...(L2.gate ?? {}), counts, until: new Date(until).toISOString() } };
+        await c.query(PEOPLE_SET_SQL(`, reason_code = 'first_pass', reason = $3, log = $4::jsonb`), [s.id, JSON.stringify(links), reason, logWith(s.log, `Waiting: ${reason}`)]);
+      });
+    }
+    return null;
+  }
+  return startRun2(pool, run, step, ctx, checks, { head, statusNo2, counts, late: left > 0, hours });
+}
+
+/** Refusals of run 2's start that clear by themselves: run 2 stays in its wait and is tried again at the next look. */
+const RUN2_RETRY = new Set(["pull_active", "worker_offline", "not_counted", "companies_changed", "clay_paused"]);
+/** ... and those that need our team (a worker or the pipeline): the step ends with a line saying what to do. */
+const RUN2_TEAM = new Set(["worker_at_companies", "worker_old", "worker_clay", "clay_key", "demo_off", "retired_v1", "originals_missing", "not_client"]);
+
+/**
+ * Starts run 2 (who "companies") as the people step's second engine id, in one transaction: the step, then the run,
+ * locked (as cancel takes them) and still running in run 2's wait, Clay's room read again, startClayPull's every check
+ * (the switches, one Find People pull a client at a time, the worker and clay_at_companies, the companies, Clay's
+ * pause and reserve). Its size: run 2's share and what the earlier Clay stages left unused, cut to the room. Refused:
+ * paused, another pull going, the companies not counted in time or moved: it waits (tried again); anything else ends
+ * the step with run 1's end and why run 2 was not started (a line for our team for a worker or the pipeline).
+ */
+async function startRun2(pool, run, step, ctx, checks, { head, statusNo2, counts, late, hours }) {
+  const why = await pullClayGate(pool, run, checks);
+  if (why?.code === "clay_paused") {
+    await withPeopleStep(pool, step.id, async (c, s, L) => {
+      if (s.status !== "running" || L.phase !== "gate" || s.reason_code === "clay_paused") return;
+      await c.query(PEOPLE_SET_SQL(`, reason_code = 'clay_paused', reason = $3, log = $4::jsonb`), [s.id, JSON.stringify(L), `Run 2 waits: ${why.reason}`, logWith(s.log, `Waiting: ${why.reason}`)]);
+    });
+    return null;
+  }
+  if (why) return endPullPeople(pool, run, step, { status: statusNo2, code: why.code, reason: `${head} Run 2 was not started: ${sentence(why.reason)}` });
+  const link = { id: String(run.id), step: step.step };
+  let out;
+  try {
+    out = await tx(pool, async (c) => {
+      const { rows: [s] } = await c.query(`SELECT * FROM client_run_steps WHERE id = $1 FOR UPDATE`, [step.id]);
+      const { rows: [r] } = await c.query(`SELECT * FROM client_runs WHERE id = $1 FOR UPDATE`, [run.id]);
+      // A cancel that landed first, or a second look, leaves nothing to start.
+      if (!s || s.status !== "running" || pullLinks(s).phase !== "gate" || !r || !OPEN_STATUSES.includes(r.status)) return { gone: true };
+      const L = pullLinks(s);
+      const want = L.run2.size + L.run2.passed;
+      const state = await clayStateFor(c, ctx);
+      const size = state.room === null ? want : Math.min(want, state.room);
+      if (size < 1) {
+        return {
+          refusal: want < 1
+            ? { code: "share_zero", reason: "its share of the pull is 0." }
+            : { code: "clay_quota", reason: String(startRoom({ size: want, quota: state.quota, pct: ctx.pipeline.clay_search.reserve_pct }).reason) },
+        };
+      }
+      await c.query("SAVEPOINT client_run_engine");
+      const res = await startClayPull(c, {
+        tag: run.client_tag, kind: "people", who: "companies", mode: ctx.engineMode, size, version: null, createdBy: run.requested_by ?? null, clientRun: link,
+        geo: await ctx.geo(), worker: async () => ({ online: true, capabilities: ctx.capabilities, clay: await ctx.clayInfo() }),
+      });
+      if (!("run" in res)) {
+        await c.query("ROLLBACK TO SAVEPOINT client_run_engine");
+        return { refusal: { code: res.code, reason: res.error } };
+      }
+      const id = String(res.run.id);
+      const asked = Number(res.run.filters?.companies?.asked ?? 0);
+      const queries = Array.isArray(res.run.queries) ? res.run.queries.length : 0;
+      const text = `${head} Started run 2: a Clay pull of up to ${plural(size, "result")} about ${plural(asked, "company", "companies")} of the client's with no good lead yet, ${plural(queries, "query", "queries")} to begin with (pull ${id.slice(0, 8)})${
+        late ? `; after ${plural(hours, "hour")}, ${plural(counts.inWork + counts.peopleInWork, "company", "companies")} still in work wait for a later pull` : ""}. It uses Clay's search results, no AI Ark credits.`;
+      const links = { ...L, phase: "run2", run2: { ...L.run2, id, started: size }, gate: { ...(L.gate ?? {}), counts, opened: new Date().toISOString(), late } };
+      await c.query(
+        PEOPLE_SET_SQL(`, engine_ids = engine_ids || $3::jsonb, size_requested = $4, reason_code = NULL, reason = $5, last_error = NULL, attempts = attempts + 1, log = $6::jsonb`),
+        [s.id, JSON.stringify(links), JSON.stringify([id]), L.run1.started + size, text, logWith(s.log, text)]
+      );
+      return { started: true };
+    });
+  } catch (e) {
+    // Unexpected (the database, a bug): tried again at the next look, at most START_TRIES times, then our team's.
+    const msg = String(e?.message ?? e).slice(0, 300);
+    const L = pullLinks(step);
+    const tries = Math.max(0, Math.floor(Number(L.gate?.tries) || 0)) + 1;
+    ctx.log(`lead run ${String(run.id).slice(0, 8)}: run 2 could not be started (try ${tries} of ${START_TRIES}): ${msg}`);
+    if (tries >= START_TRIES) {
+      const reason = `${head} Run 2 could not be started after ${tries} tries: ${msg}`;
+      await endPullPeople(pool, run, step, { status: "needs_person", code: "start_failed", reason });
+      await raiseIssue(pool, run, { step: step.step, code: "start_failed", owner: "our_team", severity: "blocking", message: reason });
+      return null;
+    }
+    await withPeopleStep(pool, step.id, async (c, s, L2) => {
+      if (s.status !== "running" || L2.phase !== "gate") return;
+      await c.query(PEOPLE_SET_SQL(`, last_error = $3`), [s.id, JSON.stringify({ ...L2, gate: { ...(L2.gate ?? {}), tries } }), msg]);
+    });
+    return null;
+  }
+  if (out.gone || out.started) return null;
+  const { code, reason } = out.refusal;
+  if (RUN2_RETRY.has(code)) {
+    await withPeopleStep(pool, step.id, async (c, s, L) => {
+      if (s.status !== "running" || L.phase !== "gate") return;
+      const text = `Run 2 waits: ${reason}`;
+      if (s.reason === text) return;
+      await c.query(PEOPLE_SET_SQL(`, reason_code = $3, reason = $4, log = $5::jsonb`), [s.id, JSON.stringify(L), code, text, logWith(s.log, text)]);
+    });
+    return null;
+  }
+  // The start's own refusal words, less their "so nothing was started" (the step says run 2 was not started).
+  const text = `${head} Run 2 was not started: ${sentence(String(reason).replace(/,? so nothing was started(?=[.:])/, ""))}`;
+  await endPullPeople(pool, run, step, { status: statusNo2, code, reason: text });
+  if (RUN2_TEAM.has(code)) {
+    await raiseIssue(pool, run, { step: step.step, code, owner: "our_team", severity: "blocking", message: text, fix: REFUSALS[code]?.fix ?? "Deploy the latest enrichment worker." });
+  }
+  return null;
+}
+
+/**
+ * Clay results a pull's Clay stage left unused (its pulls' size less what they read or may have used), passed on to
+ * the next Clay stage still to start: run 1, else run 2 (never to a stage skipped at the click). In the caller's
+ * transaction, the people step locked after the step that ended (the order cancel takes them in).
+ */
+async function passClayOn(c, run, from) {
+  const ids = uuids(from.engine_ids);
+  if (!ids.length) return;
+  const { rows: [u] } = await c.query(
+    `SELECT coalesce(sum(greatest(0, size_requested - fetched - lost_results)), 0)::int AS n FROM clay_runs WHERE id = ANY($1::uuid[])`,
+    [ids]
+  );
+  const n = Number(u?.n ?? 0);
+  if (!n) return;
+  const { rows: [p] } = await c.query(`SELECT * FROM client_run_steps WHERE run_id = $1 AND step = 'people_linkedin' FOR UPDATE`, [run.id]);
+  if (!p || ENDED.has(p.status)) return;
+  const L = pullLinks(p);
+  const open = (/** @type {"run1" | "run2"} */ k) => !L[k].id && !L[k].skipped && L[k].size > 0;
+  const to = L.phase === "run1" && open("run1") ? "run1" : open("run2") ? "run2" : null;
+  if (!to) return;
+  const links = { ...L, [to]: { ...L[to], passed: L[to].passed + n } };
+  const text = `Took ${plural(n, "Clay result")} the ${stepRef(from.step)} left unused, for ${to === "run1" ? "run 1" : "run 2"}.`;
+  await c.query(PEOPLE_SET_SQL(`, size_requested = coalesce(size_requested, 0) + $3, log = $4::jsonb`), [p.id, JSON.stringify(links), n, logWith(p.log, text)]);
+}
+
 /** A refusal code, as the step's next state: waiting (tried again), skipped, or needs a person (with who fixes it). */
 const REFUSALS = Object.freeze({
   // Every engine.
@@ -986,8 +1516,9 @@ async function startEngine(pool, run, step, ctx, budget) {
       // A second look, or a retry after a crash, never starts the same step twice.
       if (!s || !["pending", "waiting"].includes(s.status) || !r || !OPEN_STATUSES.includes(r.status)) return { gone: true };
       // The batch day's credits: every live run of this batch, each step's worst case held, under one lock. A Clay step
-      // holds no AI Ark credits, so it takes nothing of the batch's (its gate checked the price already).
-      if (!isClayStep(s.step)) {
+      // holds no AI Ark credits, so it takes nothing of the batch's (its gate checked the price already). A pull counts
+      // toward no batch (cycle_date NULL) and holds no budget: its AI Ark search's hold is its own brake.
+      if (!isClayStep(s.step) && !isPullRun(r)) {
         await c.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [BUDGET_LOCK]);
         const money = clientRunBudget(ctx.batches, ctx.runs);
         if (!money.ok) return { refusal: { code: "no_price", reason: money.reason } };
@@ -1021,13 +1552,15 @@ async function startEngine(pool, run, step, ctx, budget) {
       }
       if (!(started.hold <= budget)) throw new Error(`the engine's brake (${started.hold} credits) is over the step's budget (${budget})`);
       const text = started.text;
+      // A pull's people step keeps its two pulls in links.pull, and its size is both runs' (run 1 started, run 2 to come).
       await c.query(
         `UPDATE client_run_steps
             SET status = 'running', engine = $2, engine_ids = engine_ids || $3::jsonb, size_requested = $4, credits_held = $5, plan = $6::jsonb,
                 started_at = coalesce(started_at, now()), attempts = attempts + 1, reason_code = NULL, reason = $7, next_try_at = NULL,
-                last_error = NULL, log = $8::jsonb
+                last_error = NULL, log = $8::jsonb, links = CASE WHEN $9::jsonb IS NULL THEN links ELSE jsonb_set(links, '{pull}', $9::jsonb) END
           WHERE id = $1`,
-        [s.id, started.engine, JSON.stringify([started.id]), started.size, started.hold, JSON.stringify(started.plan ?? {}), text, logWith(s.log, text)]
+        [s.id, started.engine, JSON.stringify([started.id]), started.stepSize ?? started.size, started.hold, JSON.stringify(started.plan ?? {}), text, logWith(s.log, text),
+          started.pullLinks ? JSON.stringify(started.pullLinks) : null]
       );
       await c.query(
         `UPDATE client_runs SET held_credits = held_credits + $2, status = 'running', started_at = coalesce(started_at, now()) WHERE id = $1`,
@@ -1057,6 +1590,7 @@ async function startEngine(pool, run, step, ctx, budget) {
   }
   if (out.gone || out.started) return out;
   const { code, reason } = out.refusal;
+  if (isPullRun(run) && (await pullRefused(pool, run, step, { code, reason }))) return null;
   const map = REFUSALS[code] ?? { status: "needs_person", owner: "our_team" };
   if (map.status === "waiting") {
     return stepWaiting(pool, run, step, { code, reason, retryS: map.retryS ?? ctx.recheckS ?? ctx.runs.second_chance.recheck_minutes * 60 });
@@ -1117,9 +1651,19 @@ async function engineStart(c, run, step, ctx, budget, link) {
       });
       if (!("run" in res)) return { refusal: { code: res.code, reason: res.error } };
       const queries = Array.isArray(res.run.queries) ? res.run.queries.length : 0;
+      const n = Number(res.run.size_requested);
+      if (isPullRun(run) && step.step === "people_linkedin") {
+        // A pull's run 1: its pull kept in links.pull; the step's size is run 1's and run 2's to come.
+        const L = pullLinks(step);
+        return {
+          engine: CLAY_ENGINE, id: res.run.id, size: n, stepSize: n + L.run2.size + L.run2.passed, hold: 0, plan: p.plan,
+          pullLinks: { ...L, phase: "run1", run1: { ...L.run1, id: String(res.run.id), started: n } },
+          text: `Started run 1 of the ${stepRef(step.step)}: a Clay pull of up to ${plural(n, "result")} from ${plural(queries, "query", "queries")} (pull ${String(res.run.id).slice(0, 8)}): people in the client's places, by title. Run 2 follows once run 1 has ended and the new companies have had their first pass. It uses Clay's search results, no AI Ark credits.`,
+        };
+      }
       return {
-        engine: CLAY_ENGINE, id: res.run.id, size: Number(res.run.size_requested), hold: 0, plan: p.plan,
-        text: `Started the ${stepRef(step.step)}: a Clay pull of up to ${plural(Number(res.run.size_requested), "result")} from ${plural(queries, "query", "queries")} (pull ${String(res.run.id).slice(0, 8)}). It uses Clay's search results, no AI Ark credits.`,
+        engine: CLAY_ENGINE, id: res.run.id, size: n, hold: 0, plan: p.plan,
+        text: `Started the ${stepRef(step.step)}: a Clay pull of up to ${plural(n, "result")} from ${plural(queries, "query", "queries")} (pull ${String(res.run.id).slice(0, 8)}). It uses Clay's search results, no AI Ark credits.`,
       };
     }
     case "decision_makers": {
@@ -1144,6 +1688,7 @@ async function engineStart(c, run, step, ctx, budget, link) {
  * start. The live start and the preview share it.
  */
 async function engineInputs(c, run, step, ctx, budget) {
+  if (isPullRun(run)) return pullEngineInputs(c, run, step, ctx);
   const tag = run.client_tag;
   const client = await clientInfo(c, tag);
   if (!client) return { refusal: { code: "not_client", reason: `${tag} is not a client` } };
@@ -1210,6 +1755,57 @@ async function engineInputs(c, run, step, ctx, budget) {
     }
     case "decision_makers":
       return { plan: { one_per_company: true, most_credits: known ? budget : null } };
+    default:
+      return { plan: {} };
+  }
+}
+
+/**
+ * A pull's stage sized from the pull, read on `c` and never written (engineInputs' pull half): AI Ark's company
+ * search at its share, with the most it could spend (its brake over its parts); a Clay stage at its share (run 1:
+ * with what Clay's Find Companies left unused) cut to the room above the reserve, the room read in the pull's mode.
+ * Refused: not a client, a share of 0, the plan's blockers, no room above the reserve.
+ */
+async function pullEngineInputs(c, run, step, ctx) {
+  const tag = run.client_tag;
+  const client = await clientInfo(c, tag);
+  if (!client) return { refusal: { code: "not_client", reason: `${tag} is not a client` } };
+  const type = client.client_type ?? null;
+  const geo = await ctx.geo();
+  switch (step.step) {
+    case "companies_aiark": {
+      const size = Math.max(0, Math.floor(Number(step.size_requested) || 0));
+      if (size < 1) return { refusal: { code: "share_zero", reason: "Its share of the pull is 0." } };
+      const partSize = companyPartSize(ctx.pipeline.company_pipeline.max_pull_size);
+      const filters = companyPullFilters(await savedPeople(c, tag), type, { clay: await aiArkClayLists(c, tag, "companies") });
+      const p = companyPullPlan(await targetingOf(c, tag), filters.value, geo, type, await competitorsOf(c, type));
+      const blocked = [...p.blockers, ...p.pullBlockers];
+      if (blocked.length) return { refusal: { code: "blocked", reason: blocked.join(" ") } };
+      const searches = Math.max(1, p.requests.length);
+      return { size, plan: { searches, size, share: size, part_size: partSize, most_credits: companyChainBrake(size, searches, partSize), notes: p.notes, ledger_skips: null } };
+    }
+    case "companies_linkedin":
+    case "people_linkedin": {
+      const kind = CLAY_STEPS[step.step];
+      const L = kind === "people" ? pullLinks(step) : null;
+      const want = L ? L.run1.size + L.run1.passed : Math.max(0, Math.floor(Number(step.size_requested) || 0));
+      if (want < 1) return { refusal: { code: "share_zero", reason: "Its share of the pull is 0." } };
+      const { plan } = await clayPlan(c, { tag, kind, settings: ctx.pipeline, demo: ctx.engineMode === "demo", geo });
+      const blocked = [...plan.blockers, ...(plan.queries.length ? [] : ["There is nothing to ask Clay."])];
+      if (blocked.length) return { refusal: { code: "blocked", reason: blocked.join(" ") } };
+      const state = await clayStateFor(c, ctx);
+      const size = state.room === null ? want : Math.min(want, state.room);
+      if (size < 1) {
+        return { refusal: { code: "clay_quota", reason: String(startRoom({ size: want, quota: state.quota, pct: ctx.pipeline.clay_search.reserve_pct }).reason) } };
+      }
+      return {
+        size,
+        plan: {
+          queries: plan.queries.length, size, clay_results: size, share: want, room: state.room, lists_from: plan.lists.from, notes: plan.notes,
+          ...(L ? { run: 1, passed: L.run1.passed, people_per_company: plan.perCompany } : {}),
+        },
+      };
+    }
     default:
       return { plan: {} };
   }
@@ -1314,9 +1910,11 @@ async function engineEnd(pool, run, step) {
   return { status: "done", reason: last.stop_reason ? `Done: ${last.stop_reason}` : "Done.", used };
 }
 
-async function watchStep(pool, run, step, ctx) {
+async function watchStep(pool, run, step, ctx, { off = null, checks = null } = {}) {
   if (step.step === "push") return watchPush(pool, run, step, ctx);
   if (WATCHED.has(step.step)) return null; // counted by the tally, ended when the run closes
+  // A pull's people step holds two Clay pulls, one after the other, with run 2's wait between them.
+  if (isPullRun(run) && step.step === "people_linkedin") return watchPullPeople(pool, run, step, ctx, { off, checks });
   const end = await engineEnd(pool, run, step);
   if (!end) return null;
   if (end.going) {
@@ -1337,6 +1935,9 @@ async function watchStep(pool, run, step, ctx) {
         WHERE id = $1`,
       [s.id, end.status, `engine_${end.status}`, end.reason, end.used, end.lastError ?? null, logWith(s.log, end.reason)]
     );
+    // A pull: the Clay results its Find Companies left unused pass on to run 1 (else run 2), unless a person cancelled it
+    // (the people step locked before the run, as cancel takes them).
+    if (isPullRun(run) && s.step === "companies_linkedin" && end.status !== "cancelled") await passClayOn(c, run, s);
     await c.query(`UPDATE client_runs SET held_credits = greatest(0, held_credits - $2), used_credits = used_credits + $3 WHERE id = $1`, [
       run.id,
       Number(s.credits_held ?? 0),
@@ -1488,6 +2089,15 @@ async function settleRun(pool, runId, ctx, { off = null } = {}) {
   const paidDone = steps.filter((s) => ENGINE_STEPS.includes(s.step)).every((s) => ENDED.has(s.status));
   if (run.tally_due) await tallyRun(pool, runId, { run, steps });
 
+  // A pull closes as soon as its engine steps have ended: no push, and no finishing wait for its rows (they carry on,
+  // and the note says how many).
+  if (paidDone && isPullRun(run)) {
+    const { rows: [w] } = await pool.query(
+      `SELECT count(*)::int AS n FROM enrich_rows WHERE client_run_id = $1 AND run_status IN ('queued', 'running', 'held')`,
+      [runId]
+    );
+    return closeRun(pool, run, ctx, { off, timeUp: w.n > 0, inWork: w.n });
+  }
   if (paidDone) {
     const push = stepOf(steps, "push");
     const pushDone = !push || ENDED.has(push.status);
@@ -1547,7 +2157,9 @@ async function closeRun(pool, run, ctx, { off = null, timeUp = false, inWork = 0
   if (yours) parts.push(`${plural(yours, "thing")} ${yours === 1 ? "needs" : "need"} you`);
   if (ours) parts.push(`${plural(ours, "thing")} with our team`);
   if (timeUp && inWork) parts.push(`${plural(inWork, "row")} still in work carry on in the background`);
-  const head = off ? `Stopped: ${off.code === "runs_off" ? "lead runs were switched off" : "its trigger was switched off"}` : "Done";
+  const head = off
+    ? `Stopped: ${off.code === "runs_off" ? "lead runs were switched off" : isPullRun(run) ? "pulls were switched off" : "its trigger was switched off"}`
+    : "Done";
   // Clay's search results, when a Clay step pulled any: they count against the Clay workspace's period, not AI Ark's credits.
   const clay = Number(totals.clay_results ?? 0) > 0 ? ` ${plural(totals.clay_results, "Clay search result")} used.` : "";
   const note = `${head}${parts.length ? `: ${parts.join("; ")}` : ""}.${clay} ${fmt(totals.credits ?? 0)} AI Ark credits spent.`;

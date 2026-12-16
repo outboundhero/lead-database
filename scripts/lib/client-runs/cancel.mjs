@@ -21,6 +21,11 @@
 // cancelled, the running ones end with the credits their engines spent so
 // far, nothing stays held, and the note says who cancelled it. Leads added
 // after this are not pushed by the run, and nothing more is counted for it.
+// A manager's pull (trigger 'pull') is cancelled the same way: its people
+// step's words say which of its two Clay pulls was going, or that run 2 was
+// still waiting for the first pass (then it is never started: the engine's
+// run-2 start locks the step and the run, in this order, and finds them
+// cancelled).
 // The worker moves only open runs, and every write it makes to a run or a step
 // checks that it is still open or waiting (advance.mjs), so a look that was
 // under way never starts or reopens anything. The steps are locked before the
@@ -63,8 +68,17 @@ async function engineCredits(db, run, step) {
 }
 
 /** Why a step ended with the cancel, in plain words. */
-function cancelReason(step, who) {
+function cancelReason(step, who, pull = false) {
   if (step.status !== "running") return `Cancelled ${who} before it started.`;
+  // A pull's people step (advance.mjs): run 1, run 2's wait for the first pass, or run 2.
+  const phase = pull && step.step === "people_linkedin" ? step.links?.pull?.phase : null;
+  if (phase === "gate") return `Cancelled ${who} while run 2 waited for the new companies' first pass: run 2 was not started. What run 1 found stays and is still worked.`;
+  if (phase === "run1") {
+    return `Cancelled ${who} during run 1: its Clay pull was told to stop, so nothing more is asked of Clay (a page Clay already answered is still written), and run 2 was not started. What it found so far stays and is still worked.`;
+  }
+  if (phase === "run2") {
+    return `Cancelled ${who} during run 2: its Clay pull was told to stop, so nothing more is asked of Clay (a page Clay already answered is still written). The companies it had not finished asking carry on in a later pull. What it found so far stays and is still worked.`;
+  }
   switch (step.step) {
     case "push":
       return `Cancelled ${who}: new leads added after this are not pushed by the run.`;
@@ -95,8 +109,9 @@ export async function cancelClientRun(db, { runId, byName = null }) {
   const { rows: steps } = await db.query(`SELECT * FROM client_run_steps WHERE run_id = $1 ORDER BY position FOR UPDATE`, [runId]);
   const { rows: [run] } = await db.query(`SELECT * FROM client_runs WHERE id = $1 FOR UPDATE`, [runId]);
   if (!run) return { status: 404, error: "No such lead run" };
+  const pull = run.trigger === "pull";
   if (!OPEN_STATUSES.includes(run.status)) {
-    return { status: 409, error: `That lead run is not going: it is ${CLOSED_WORDS[run.status] ?? run.status}.` };
+    return { status: 409, error: `That ${pull ? "pull" : "lead run"} is not going: it is ${CLOSED_WORDS[run.status] ?? run.status}.` };
   }
   const tag = run.client_tag;
   const id = String(run.id);
@@ -162,7 +177,7 @@ export async function cancelClientRun(db, { runId, byName = null }) {
   // The steps: those not started are cancelled, the running ones end with what their engines spent.
   for (const s of steps.filter((x) => ["pending", "waiting", "running"].includes(x.status))) {
     const spent = s.status === "running" && s.engine ? await engineCredits(db, run, s) : Number(s.credits_used ?? 0);
-    const reason = cancelReason(s, who);
+    const reason = cancelReason(s, who, pull);
     await db.query(
       `UPDATE client_run_steps
           SET status = 'cancelled', reason_code = 'cancelled', reason = $2, next_try_at = NULL, credits_held = 0, credits_used = $3,
