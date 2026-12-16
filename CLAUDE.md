@@ -6041,6 +6041,14 @@ needs company pulls and the Clay searches switched on, and the client on both li
       every query, each `no_more_results`; the stop reason "All matches pulled…"): "All N
       matches read" and a full bar, also when the last page reached the size too (that
       pull has no stop reason: the size check comes first in the engine).
+    - The same with answers lost on the way (`lost_results` above 0: a page in flight
+      when the worker stopped, or one whose answer never came back): "At least N match,
+      up to L may be missing" (L the lost results, also "L possibly used by answers that
+      were lost" as before), no "Clay has more", and the bar short of full (the share
+      read of at most N + L), since a search reads forward only and a page Clay served
+      can't be asked for again. The lost-answers stop on the last page lands here too.
+      The stored stop reason ("All matches pulled…", the engine's words) is shown below
+      as before.
     - Finished at its size with a search not read to its end: "N read, the most one pull
       reads" at 50,000 ("the most this pull reads" under it) and "Clay has more".
     - Anything else finished (stopped, cancelled or failed short of the size, a search
@@ -6050,17 +6058,21 @@ needs company pulls and the Clay searches switched on, and the client on both li
     - A Find People pull in its places with two job types or more adds "By job type:
       Facility and office N (all) · Operations N (all) · Owner or CEO N so far · Other
       titles: not read yet": (all) once that type's searches ended with Clay having no
-      more, "so far" while it is read, "N, Clay has more" when it was cut short, "not
-      read" once the pull ended before it. The words are the run's own, as planned
-      (`filters.sent.roles`).
+      more ("N, Clay had no more" instead when the pull lost answers: the lost results
+      aren't kept by query, so any job type may miss some), "so far" while it is read,
+      "N, Clay has more" when it was cut short, "not read" once the pull ended before
+      it. The words are the run's own, as planned (`filters.sent.roles`).
     - What the web reads: `CLAY_RUN_FIELDS` (start.mjs) now also lists `read` and
       `ended` (`progress.read`, `progress.ended`, keyed by the query's place from 0) and
       run 1's `query_roles` (each query's role and its words). Only the web lists pulls
       with it (the poll and the Start's answer), so the worker's copy changes nothing it
       reads; its upload can wait. The engine has kept `progress.read` and
       `progress.ended` since its first version.
-    - The "Last pull" line beside the Start is unchanged ("read N of size", "Clay may
-      have more." at the size).
+    - The "Last pull" line beside the Start keeps its words ("read N of size", its
+      stored stop reason), and says "Clay may have more." when the pull ended at its size
+      with no stop reason only while a search was not read to its end (`readToEnd`): not
+      when the last page reached the size as every search ended, which the row below
+      lists as "All N matches read".
 - **The routes** (each checks the caller's role itself; nothing on the web holds a Clay
   key or asks Clay): `GET /api/clay/search/setup?tag=&kind=companies` (manager; the
   panel), `GET /api/clay/search/runs` (manager; the poll), `POST /api/clay/search/runs
@@ -6081,7 +6093,9 @@ needs company pulls and the Clay searches switched on, and the client on both li
   routes, roles and audit lines) and H2 (the worker's wiring); `test-pipeline-v2.mjs` C1b
   (a Clay row worked end to end: its pull's keyword caught, its head office judged);
   `test-tab-split.mjs` A (the one pull the Clay tab starts is Clay's own search) and J
-  (the pull rows' words and the largest pull now).
+  (the pull rows' words, answers lost on the way, the Last pull line and the largest pull
+  now); `test-clay.mjs` E6 lists a pull whose page in flight was lost before its search
+  ended as the sheet does (at least the read match, never every match).
 
 #### Find People from LinkedIn (Clay) (phase 2, 2026-12-14; no migration)
 
@@ -6204,7 +6218,7 @@ good lead yet" is run 2, in the next part.
   excludes, the company row built from the job); `test-upload-enrich`/`test-upload-people`
   pin the widened gate; `test-tab-split.mjs` A (the Clay tab's two Clay pulls) and J (the
   pull rows' words, the job types and the largest pull now, run for real); `test-clay.mjs`
-  E4, P3 and P8c list the pulls through `CLAY_RUN_FIELDS` as the sheet does.
+  E4, E6, P3 and P8c list the pulls through `CLAY_RUN_FIELDS` as the sheet does.
 
 #### Find People from LinkedIn (Clay): at its companies (run 2, 2026-12-15; migration 161)
 

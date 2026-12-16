@@ -17,9 +17,10 @@
 // newest pulls are listed, each run-2 pull with its own label and counts (the companies asked, the people found, those
 // written, those at another company), and run 1's and Find Companies' with how far they read: Clay can't count before
 // reading, so a pull reads every match until Clay has no more, at most its size, and its row says "so far" and "Clay
-// has more" while it reads, "All N matches read" once every search ended (progress.ended), or that it stopped at its
-// size with Clay having more; a Find People pull's row also lists its job types. No imports but types and the Clay
-// labels (constants): the sheet and the tests read it.
+// has more" while it reads, "All N matches read" once every search ended (progress.ended) with no answer lost ("at
+// least N match" when answers were lost: a page Clay served can't be asked for again), or that it stopped at its size
+// with Clay having more; a Find People pull's row also lists its job types. No imports but types and the Clay labels
+// (constants): the sheet and the tests read it.
 
 import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";
 import type { ClayAtCompaniesView, ClayMode, ClayQuotaView, ClayRunView, ClaySearchSetup, ClayWho } from "./types";
@@ -262,11 +263,20 @@ function everyEnded(r: Pick<ClayRunView, "queries" | "ended">, ok: (why: string)
 }
 
 /**
- * Whether a pull read every match: each of its searches ended with Clay having no more (progress.ended names every
- * query, each "no_more_results"). False while a search is still to read, for one cut short (its own allowance used
- * up, or a limit Clay stopped at), and for a row with no progress.ended.
+ * Whether every one of a pull's searches was read to its end: each ended with Clay having no more (progress.ended
+ * names every query, each "no_more_results"), so Clay has no more for it. False while a search is still to read, for
+ * one cut short (its own allowance used up, or a limit Clay stopped at), and for a row with no progress.ended. Every
+ * match was read only when no answer was lost on the way too (allRead).
  */
-export const allRead = (r: Pick<ClayRunView, "queries" | "ended">) => everyEnded(r, (why) => why === NO_MORE);
+export const readToEnd = (r: Pick<ClayRunView, "queries" | "ended">) => everyEnded(r, (why) => why === NO_MORE);
+
+/**
+ * Whether a pull read every match: every search read to its end (readToEnd) and no answer lost on the way. Results in
+ * a lost answer (lost_results: a page in flight when the worker stopped, or one whose answer never came back) may be
+ * matches never read, since a search reads forward only and a page Clay served can't be asked for again: up to that
+ * many may be missing.
+ */
+export const allRead = (r: Pick<ClayRunView, "queries" | "ended" | "lost_results">) => readToEnd(r) && !(r.lost_results > 0);
 
 /** A pull whose results read (and possibly used by lost answers) reach its size. */
 const atSize = (r: Pick<ClayRunView, "fetched" | "lost_results" | "size_requested">) => r.size_requested > 0 && r.fetched + r.lost_results >= r.size_requested;
@@ -278,22 +288,26 @@ const atSize = (r: Pick<ClayRunView, "fetched" | "lost_results" | "size_requeste
  */
 function clayHasMore(r: ClayRunView): boolean {
   if (r.status === "running") return r.fetched > 0 && !everyEnded(r);
-  return !isOpen(r) && atSize(r) && !allRead(r);
+  return !isOpen(r) && atSize(r) && !readToEnd(r);
 }
 
 /** Every match a pull read, in words. */
 const allReadWords = (n: number) => (n === 0 ? "No matches" : n === 1 ? "The one match read" : `All ${fmt(n)} matches read`);
 
+/** Every search read to its end, but `lost` results were in answers that were lost: at least those read match. */
+const lostReadWords = (n: number, lost: number) => `${n === 0 ? "No matches read" : `At least ${fmt(n)} match`}, up to ${fmt(lost)} may be missing`;
+
 /**
  * A pull's counts in words, as its row lists them. Run 1's and Find Companies': while it is open, the results read so
  * far, and "Clay has more" while it runs with a search still to end; once finished, "All N matches read" when every
- * search ended with Clay having no more (even when the last page also reached the size), else at its size "N read,
- * the most one pull reads" (`most`, the size limit; under it "the most this pull reads") with "Clay has more", else
- * (stopped, cancelled or failed short of its size, and a row with no progress.ended) as before: "N of its size read",
- * its stored stop reason on the line below. Then the new, the rest and the tail as before. Run 2's own: the companies
- * it asks about, while it is going the role it is on, the people found (each one a result), those written, those at
- * another company than the ones asked about (not written), then the rest as run 1 has them (its skipped less those
- * at another company), and the web addresses Clay refused.
+ * search ended with Clay having no more (even when the last page also reached the size) and no answer was lost, "At
+ * least N match, up to L may be missing" when answers were lost on the way (L, lost_results, also in the tail), else
+ * at its size "N read, the most one pull reads" (`most`, the size limit; under it "the most this pull reads") with
+ * "Clay has more", else (stopped, cancelled or failed short of its size, and a row with no progress.ended) as before:
+ * "N of its size read", its stored stop reason on the line below. Then the new, the rest and the tail as before. Run
+ * 2's own: the companies it asks about, while it is going the role it is on, the people found (each one a result),
+ * those written, those at another company than the ones asked about (not written), then the rest as run 1 has them
+ * (its skipped less those at another company), and the web addresses Clay refused.
  */
 export function runParts(r: ClayRunView, most?: number): string[] {
   const rest = (skipped: number) => [
@@ -309,8 +323,10 @@ export function runParts(r: ClayRunView, most?: number): string[] {
   if (!isAtCompanies(r)) {
     const head = isOpen(r)
       ? `${fmt(r.fetched)} read so far`
-      : allRead(r)
-        ? allReadWords(r.fetched)
+      : readToEnd(r)
+        ? allRead(r)
+          ? allReadWords(r.fetched)
+          : lostReadWords(r.fetched, r.lost_results)
         : atSize(r)
           ? `${fmt(r.fetched)} read, the most ${most !== undefined && r.size_requested >= most ? "one" : "this"} pull reads`
           : `${fmt(r.fetched)} of ${fmt(r.size_requested)} read`;
@@ -333,12 +349,14 @@ export function runParts(r: ClayRunView, most?: number): string[] {
 
 /**
  * How full a pull's bar is: run 1 and Find Companies by the results used of the size, full once finished with every
- * match read (every search ended with Clay having no more); run 2 by the queries it has read (it uses a result only
- * for each person Clay returns, far fewer than its size), full once it is done.
+ * match read (every search ended with Clay having no more, no answer lost); finished with every search read to its
+ * end but answers lost on the way, the share read of at most the results read and lost (never full: up to the lost
+ * may be missing); run 2 by the queries it has read (it uses a result only for each person Clay returns, far fewer
+ * than its size), full once it is done.
  */
 export function runPct(r: ClayRunView): number {
   if (!isAtCompanies(r)) {
-    if (!isOpen(r) && allRead(r)) return 100;
+    if (!isOpen(r) && readToEnd(r)) return allRead(r) ? 100 : Math.floor((100 * r.fetched) / (r.fetched + r.lost_results));
     const used = r.fetched + r.lost_results;
     return r.size_requested ? Math.min(100, Math.round((used / r.size_requested) * 100)) : 0;
   }
@@ -351,9 +369,11 @@ const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 /**
  * A Find People pull's searches by job type (run 1: each role's query or queries, read in the client's order), in one
- * line: each job type's results read, then "(all)" once its searches ended with Clay having no more, "so far" while
- * it is read, "Clay has more" when it was cut short, or "not read yet" (once finished, "not read"). Null for any other
- * pull, for one with a single job type (its row says it all) or listed without its job types, and before its first page.
+ * line: each job type's results read, then "(all)" once its searches ended with Clay having no more ("Clay had no
+ * more" instead when the pull lost answers on the way: the lost results aren't kept by query, so any job type may miss
+ * some), "so far" while it is read, "Clay has more" when it was cut short, or "not read yet" (once finished, "not
+ * read"). Null for any other pull, for one with a single job type (its row says it all) or listed without its job
+ * types, and before its first page.
  */
 export function jobTypeWords(r: ClayRunView): string | null {
   const roles = r.query_roles;
@@ -371,7 +391,7 @@ export function jobTypeWords(r: ClayRunView): string | null {
   const parts = types.map((t) => {
     const read = t.at.reduce((n, i) => n + (Number(r.read?.[String(i)]) || 0), 0);
     const name = capital(t.label);
-    if (t.at.every((i) => endedOf(r, i) === NO_MORE)) return `${name} ${fmt(read)} (all)`;
+    if (t.at.every((i) => endedOf(r, i) === NO_MORE)) return r.lost_results > 0 ? `${name} ${fmt(read)}, Clay had no more` : `${name} ${fmt(read)} (all)`;
     if (open && t.at.includes(r.query_at)) return `${name} ${fmt(read)} so far`;
     if (read > 0 || t.at.some((i) => endedOf(r, i) !== null)) return `${name} ${fmt(read)}, Clay has more`;
     return `${name}: ${open ? "not read yet" : "not read"}`;

@@ -35,10 +35,13 @@
 //      and the sheet's use of it; 2026-12-16): "Reads every match, at most N"; while it
 //      runs "N read so far" and "Clay has more" (a search still to end, progress.ended);
 //      finished with every search ended, "All N matches read" and a full bar, even when
-//      the last page also reached the size; at its size with Clay having more, "N read,
+//      the last page also reached the size; every search ended but answers lost on the
+//      way, "At least N match, up to L may be missing" and the bar short of full (a
+//      lost page can't be asked for again); at its size with Clay having more, "N read,
 //      the most one pull reads"; a row with no progress.ended as before (its stored stop
-//      reason below); a Find People pull's job types; the largest pull now (the smaller
-//      of the size limit and the room); the Pull card's words
+//      reason below); a Find People pull's job types; the Start's Last pull line ("Clay
+//      may have more." only when a search was not read to its end); the largest pull now
+//      (the smaller of the size limit and the room); the Pull card's words
 //
 // Placeholder tags and made-up numbers only: the repo is public.
 //
@@ -574,6 +577,25 @@ check("... a search cut short is not every match: its own allowance used up, or 
       stop_reason: "Clay's allowance for one search was used up, so the pull ended there. A new pull makes a new search." })),
       ["900 of 50,000 read", "900 new", "query 2 of 2"]));
 
+// Every search read to its end, but answers lost on the way (lost_results): a lost page can't be asked for again, so
+// up to that many matches may be missing. Never "All N matches read", never a full bar, never Clay has more.
+const doneLost = coOf({ status: "done", fetched: 6142, written: 5982, already_held: 160, lost_results: 100, read: { 0: 6142 }, ended: { 0: NO_MORE },
+  stop_reason: "All matches pulled: Clay had no more companies for this search." });
+check("every search read to its end but answers lost on the way: At least N match, up to the lost may be missing; the bar the share read of at most read and lost, never full; no Clay has more",
+  same(parts(doneLost), ["At least 6,142 match, up to 100 may be missing", "5,982 new", "160 already in the table", "100 possibly used by answers that were lost"]) &&
+    S.runPct(doneLost) === 98 && !S.allRead(doneLost) && S.readToEnd(doneLost) && S.allRead({ ...doneLost, lost_results: 0 }) && S.runPct({ ...doneLost, lost_results: 0 }) === 100,
+  JSON.stringify([parts(doneLost), S.runPct(doneLost)]));
+const lostStreak = coOf({ status: "stopped", fetched: 50, written: 50, lost_results: 175, read: { 0: 50 }, ended: { 0: NO_MORE },
+  stop_reason: "Stopped: Clay's answer was lost 3 times in a row. Each of those pages may have counted against the allowance, so nothing more was asked." });
+const lostAtSize = coOf({ status: "done", size_requested: 500, fetched: 450, written: 450, lost_results: 50, read: { 0: 450 }, ended: { 0: NO_MORE } });
+check("... the lost-answers stop on the last page, the size reached with answers lost, and nothing read but answers lost: the same, never all",
+  same(parts(lostStreak), ["At least 50 match, up to 175 may be missing", "50 new", "175 possibly used by answers that were lost"]) && S.runPct(lostStreak) === 22 &&
+    same(parts(lostAtSize), ["At least 450 match, up to 50 may be missing", "450 new", "50 possibly used by answers that were lost"]) && S.runPct(lostAtSize) === 90 &&
+    same(parts(coOf({ status: "done", lost_results: 25, ended: { 0: NO_MORE } })), ["No matches read, up to 25 may be missing", "0 new", "25 possibly used by answers that were lost"]) &&
+    S.runPct(coOf({ status: "done", lost_results: 25, ended: { 0: NO_MORE } })) === 0 &&
+    parts(coOf({ status: "done", fetched: 1, written: 1, lost_results: 25, read: { 0: 1 }, ended: { 0: NO_MORE } }))[0] === "At least 1 match, up to 25 may be missing",
+  JSON.stringify([parts(lostStreak), parts(lostAtSize)]));
+
 const atMost = coOf({ status: "done", fetched: 50000, written: 47200, already_held: 2800, read: { 0: 50000 } });
 check("finished at its size with Clay still having more: N read, the most one pull reads, and Clay has more",
   same(parts(atMost), ["50,000 read, the most one pull reads", "47,200 new", "2,800 already in the table", "Clay has more"]) && S.runPct(atMost) === 100, JSON.stringify(parts(atMost)));
@@ -587,6 +609,11 @@ check("stopped, cancelled or failed short of the size: as before (N of its size 
       stop_reason: "Stopped: pulling more would leave under 15% of Clay's search results for this period." })),
       ["1,200 of 50,000 read", "1,200 new", "75 possibly used by answers that were lost"]) &&
     same(parts(coOf({ status: "error", fetched: 25, written: 25, read: { 0: 25 } })), ["25 of 50,000 read", "25 new"]));
+check("the Start's Last pull line: its stored stop reason, else Clay may have more at its size only with a search not read to its end (not when the last page reached the size as Clay ran out, lost answers or not)",
+  claySheet.includes('last.status === "done" && last.fetched + last.lost_results >= last.size_requested && !readToEnd(last)') &&
+    claySheet.includes('? " Clay may have more."') && claySheet.includes("? ` ${last.stop_reason}`") &&
+    S.readToEnd(doneAllAtSize) && S.readToEnd(lostAtSize) && !S.readToEnd(atMost) && !S.readToEnd(at500) &&
+    !S.readToEnd(runOf({ kind: "companies", fetched: 40, size_requested: 40 }))); // a row stored before progress.ended was listed: as before
 
 // A row listed before this change: no read, ended or query_roles at all; and one whose progress has no ended.
 const oldRow = runOf({ kind: "companies", size_requested: MOST, fetched: 4180, written: 3960, already_held: 220, stop_reason: "All matches pulled: Clay had no more companies for this search." });
@@ -612,6 +639,14 @@ const pDone = peopleOf({ status: "done", query_at: 4, fetched: 13633, written: 1
 check("... finished with every search ended: every job type (all), All N matches read, the bar full",
   S.jobTypeWords(pDone) === "By job type: Facility and office 1,840 (all) · Operations 377 (all) · Owner or CEO 2,115 (all) · Other titles 9,301 (all)" &&
     parts(pDone)[0] === "All 13,633 matches read" && S.runPct(pDone) === 100, S.jobTypeWords(pDone));
+const pLost = { ...pDone, lost_results: 100 };
+const pRunningLost = { ...pRunning, lost_results: 25 };
+check("... answers lost on the way (not kept by query, so any job type may miss some): Clay had no more instead of (all), At least N match, the bar short of full",
+  S.jobTypeWords(pLost) ===
+    "By job type: Facility and office 1,840, Clay had no more · Operations 377, Clay had no more · Owner or CEO 2,115, Clay had no more · Other titles 9,301, Clay had no more" &&
+    parts(pLost)[0] === "At least 13,633 match, up to 100 may be missing" && S.runPct(pLost) === 99 &&
+    S.jobTypeWords(pRunningLost) === "By job type: Facility and office 1,840, Clay had no more · Operations 377, Clay had no more · Owner or CEO 2,115 so far · Other titles: not read yet",
+  JSON.stringify([S.jobTypeWords(pLost), S.jobTypeWords(pRunningLost)]));
 const pAtSize = peopleOf({ status: "done", size_requested: 5000, query_at: 2, fetched: 5000, written: 4800, read: { 0: 1840, 1: 377, 2: 2783 }, ended: { 0: NO_MORE, 1: NO_MORE } });
 check("... finished at its size inside a job type: that one Clay has more, the ones after not read",
   S.jobTypeWords(pAtSize) === "By job type: Facility and office 1,840 (all) · Operations 377 (all) · Owner or CEO 2,783, Clay has more · Other titles: not read" &&

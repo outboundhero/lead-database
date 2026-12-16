@@ -12,8 +12,8 @@ import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
 import { Card, fmt } from "@/components/companies/pull-panel";
 import { LinkedinSettingsCard } from "@/components/aiark/linkedin-settings-card";
 import {
-  atAskLines, atSizeWords, day, isAtCompanies, isOpen, isRun2, jobTypeWords, largestPull, lastAtWords, pauseWords, qualifyWords, runChip, runLabel, runParts,
-  runPct, runSizeWords, startBody, startConfirm, startRefusal, TITLE_MODE, WHO_CHOICES, WHO_DEFAULT, whoHint,
+  atAskLines, atSizeWords, day, isAtCompanies, isOpen, isRun2, jobTypeWords, largestPull, lastAtWords, pauseWords, qualifyWords, readToEnd, runChip, runLabel,
+  runParts, runPct, runSizeWords, startBody, startConfirm, startRefusal, TITLE_MODE, WHO_CHOICES, WHO_DEFAULT, whoHint,
 } from "@/lib/clay/sheet";
 import type { ClayAtCompaniesView, ClayKind, ClayMode, ClayQuotaView, ClayRunView, ClayRunsPoll, ClaySearchSetup, ClayWho } from "@/lib/clay/types";
 
@@ -483,7 +483,12 @@ function PullCard({
             Last pull ({day(last.finished_at ?? last.created_at)}): read {fmt(last.fetched)} of {fmt(last.size_requested)}, {fmt(last.written)} new,{" "}
             {fmt(last.already_held)} already in the table, {fmt(last.seen_before)} from an earlier Clay pull
             {last.over_room ? `, ${fmt(last.over_room)} past the people a company` : ""}.
-            {last.stop_reason ? ` ${last.stop_reason}` : last.status === "done" && last.fetched + last.lost_results >= last.size_requested ? " Clay may have more." : ""}
+            {/* At its size with no stop reason, Clay may have more: not when every search was read to its end (the last page reached the size as Clay ran out). */}
+            {last.stop_reason
+              ? ` ${last.stop_reason}`
+              : last.status === "done" && last.fetched + last.lost_results >= last.size_requested && !readToEnd(last)
+                ? " Clay may have more."
+                : ""}
           </p>
         )}
         {why && <p className="text-[12.5px] text-[var(--warning)]">{why}</p>}

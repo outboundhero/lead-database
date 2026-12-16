@@ -103,7 +103,8 @@
 //      stamp, and the row checks on a Clay row (its pull's keywords, the head
 //      office, the projection); E4 also lists both pulls as the sheet does
 //      (CLAY_RUN_FIELDS' read and ended): one stopped at its size with Clay
-//      having more, one with every match read
+//      having more, one with every match read; E6 one whose page in flight was
+//      lost before its search ended (at least the read match, never all)
 //   R. the routes: roles, the panel's plan, a Start, the poll, a Cancel,
 //      clearing a pause, with their audit lines
 //   P. Find People from LinkedIn (Clay) on the stand-in (P3 lists the pull as
@@ -2569,6 +2570,25 @@ async function partE() {
     JSON.stringify({ l: cr.lost_results, f: cr.fetched, p: cr.progress }));
   await eDrive(f5.id, crash.clientFor);
   check("... and ends at its size (results read and possibly used count against it)", (await eRun(f5.id)).status === "done");
+  // The page in flight lost, then the search read to its end with Clay having no more: listed as the sheet lists it
+  // (CLAY_RUN_FIELDS), at least what was read matches and up to the lost may be missing, never every match read.
+  const f5b = (await eStart(E_TAGS.other, { size: 200 })).run;
+  await pool.query(
+    `UPDATE clay_runs SET status = 'running', claim_token = gen_random_uuid(), claimed_at = now() - make_interval(mins => $2 + 1),
+            progress = jsonb_build_object('inflight', jsonb_build_object('query', 0, 'ask', 25, 'at', now()))
+      WHERE id = $1`,
+    [f5b.id, CLAY_LEASE_MIN]
+  );
+  const crashEnd = scriptedRig({ pages: [Array.from({ length: 10 }, (_, i) => fakeCompany(3100 + i))] });
+  const ce = await eDrive(f5b.id, crashEnd.clientFor);
+  const words6 = await sheetWords();
+  const listed6 = (await clayRunsFor(pool, { tag: E_TAGS.other, kind: "companies" })).find((x) => x.id === f5b.id);
+  check("... a page lost in flight, then the search read to its end: the sheet says at least the 10 read match, up to the 25 lost may be missing, the bar short of full, no Clay has more",
+    ce.status === "done" && ce.fetched === 10 && ce.written === 10 && ce.lost_results === 25 && ce.stop_reason === "All matches pulled: Clay had no more companies for this search." &&
+      same(listed6?.ended, { 0: "no_more_results" }) && listed6.lost_results === 25 && words6.readToEnd(listed6) && !words6.allRead(listed6) &&
+      same(words6.runParts(listed6, CLAY_SIZE_MAX), ["At least 10 match, up to 25 may be missing", "10 new", "25 possibly used by answers that were lost"]) &&
+      words6.runPct(listed6) === 28,
+    JSON.stringify({ st: ce.status, f: ce.fetched, w: ce.written, l: ce.lost_results, sr: ce.stop_reason, e: listed6?.ended, p: listed6 ? words6.runParts(listed6, CLAY_SIZE_MAX) : null }));
 
   section("E7. Cancel: seen before a page is asked; a page Clay already answered is still written");
   const f6 = (await eStart(E_TAGS.dupe, { size: 100 })).run;
