@@ -2961,11 +2961,21 @@ are separate list edits.
    `scripts/fixtures/term-rule-cases.json` (its `differences` too) with the word class
    `[\p{L}\p{Nd}]`. It keeps matching by `"contains"` until the feed flips.
 2. **Before the migration, its own go:** the compound terms (brewpub, gastropub, medspa,
-   dayspa, the -house and -shop compounds, grille, drugstore, barcade, delicatessen)
-   added to the lists that hold the short term. They change nothing today ("pub"
-   already catches "brewpub") and keep those true exclusions once short terms are
-   whole words. Google's own spellings (day care center, homeowners' association, ...)
-   are new exclusions today, so each needs the client's yes, separately.
+   dayspa, the -house and -shop compounds, grille, drugstore, barcade, delicatessen, and
+   orthopedic, orthopedist, orthotic, veterinarian, farming, ranching, camping,
+   co-operative and pre-kindergarten) added to the lists that hold the short term,
+   unless a list holds the compound already or a longer term inside it ("barber" already
+   catches "barbershop"). Every compound holds its short term and has 6 or more
+   characters, so they change nothing at the gate, on the Leads page or in gmaps-ui
+   today ("pub" already catches "brewpub"), and keep those true exclusions once short
+   terms are whole words. The pipeline matches a description as whole words for every
+   term, so there a compound can exclude a new or re-run row; no stored company
+   description held one, nor a People row's sub-category in a 10% sample (2026-12-16).
+   Not "farmers": it also names an insurance brand whose agents the rule frees. The SQL
+   is a one-off, kept outside the repo with the deploy notes because its dry run names
+   clients: one transaction with an end check, a saved table for its undo and an audit
+   line. Google's own spellings (day care center, homeowners' association, ...) are new
+   exclusions today, so each needs the client's yes, separately.
 3. **The migration:** time the gate read-only on the largest clients first (the
    lookarounds roughly doubled the term-matching part of one client's count in the
    2026-12-16 measurement), then apply 164 (renumbered at the push) in the SQL editor.
@@ -2984,6 +2994,17 @@ are separate list edits.
    Leads counts with a push preview for two or three clients. The undo is
    `DELETE FROM enrich_settings WHERE key = 'places_feed';`: `"contains"` and every
    earlier `terms_version` come back.
+7. **Optional, its own go, after step 5:** re-run the stored companies the rule clears.
+   Nothing recomputes a finished row, so a company held as "Excluded by the client's
+   rules" for a short term in its name or industry stays so until it is re-run. A
+   read-only selection, kept with the deploy notes, picks the rows that no term of the
+   client's list holds any more by the rule (nor as a whole word in the description),
+   leaves out government and public-department places (they have no buyer), and gives
+   one `POST /api/enrich/run` body per table (`scope` rows, at most 5,000 ids). It
+   matched the pipeline's own `companyTermHit` on every stored row (2026-12-16: 2,968
+   rows, about 2,935 once step 2 has run, with 436 government or public places left
+   out). The free checks run again, and rows that pass spend the pipeline's usual
+   OpenAI and finder calls.
 
 ## Places feed for the GMaps scraper (12-14; terms 12-15; terms_rule 12-17)
 

@@ -621,7 +621,7 @@ async function main() {
     feedSource.includes(`export const TERMS_RULES = ["contains", "${FLIPPED}"] as const;`) &&
       feedSource.includes(`export const DEFAULT_TERMS_RULE: TermsRule = "contains";`) && feedSource.includes(`export const FEED_SETTING_KEY = "${SETTING_KEY}";`));
   const termVersionsOf = (fd) => fd.clients.map((cl) => [cl.tag, cl.terms_rule, cl.terms_version]);
-  const contentsOf = (fd) => fd.clients.map(({ terms_rule, terms_version, ...rest }) => rest);
+  const contentsOf = (fd) => fd.clients.map((cl) => Object.fromEntries(Object.entries(cl).filter(([k]) => k !== "terms_rule" && k !== "terms_version")));
   const shipped = await quietErrors(() => asKey());
   const offFeed = shipped.out.body;
   const offBy = new Map(offFeed.clients.map((cl) => [cl.tag, cl]));
