@@ -38,7 +38,8 @@
 //   J. the job route: how each push ended, settled or not
 //   R. the retry window after settling
 //   N. never twice
-//   X. the Exports page's Retry
+//   X. the Exports page's Retry: share pushes left out, and routed pushes
+//      queued before the routing stamps (TASK-5B Step 2)
 //   F. the push timer's refusals
 //   H. the held route
 //   O. whole rounds
@@ -303,12 +304,15 @@ async function sharePush(receiver, shareIds, leadIds, { status = "pending", erro
   return b.id;
 }
 
-/** A routine export push (no push_options), with its counters. */
-async function routinePush(tag, { status = "complete", list = [], counters = {} } = {}) {
+/**
+ * A routine export push (no push_options), with its counters. Its campaigns carry no bucket (an unrouted push) unless
+ * given: a push the Exports page's Retry reopens carries no bucket, or routing stamps (TASK-5B Step 2, commit B on).
+ */
+async function routinePush(tag, { status = "complete", list = [], counters = {}, campaigns = [] } = {}) {
   const b = await one(
     `INSERT INTO push_batches (campaigns, client_tag, status, total, processed, sent, failed, completed_at)
-     VALUES ('[]'::jsonb, $1, $2, $3, $4, $5, $6, now()) RETURNING id`,
-    [tag, status, counters.total ?? list.length, counters.processed ?? 0, counters.sent ?? 0, counters.failed ?? 0]
+     VALUES ($7::jsonb, $1, $2, $3, $4, $5, $6, now()) RETURNING id`,
+    [tag, status, counters.total ?? list.length, counters.processed ?? 0, counters.sent ?? 0, counters.failed ?? 0, JSON.stringify(campaigns)]
   );
   await items(b.id, list);
   return b.id;
@@ -913,6 +917,15 @@ async function partX(routes) {
 
   const lf = [await lead(biz("f-r1")), await lead(biz("f-r2"))];
   const rb1 = await routinePush(F, { list: [[lf[0], "sent"], [lf[1], "failed", "made-up 500"]], counters: { total: 2, processed: 2, sent: 1, failed: 1 } });
+  // A routed push queued before the per-provider routing (TASK-5B Step 2): its campaign carries a bucket but no routing
+  // stamp. Its bucket was read from the campaign's name of the time, which may have been renamed since ("SEGs" becomes
+  // "Other SEGs"), so the Retry never reopens it.
+  const lOld = await lead(biz("f-r5"));
+  const rbOld = await routinePush(F, {
+    list: [[lOld, "failed", "made-up 500"]], counters: { total: 1, processed: 1, failed: 1 },
+    campaigns: [{ id: "9901", name: `${F}: SEGs (Cleaning Client)`, instance_url: B2B2, side: "b2b", bucket: "seg" }],
+  });
+  const oldBefore = await batchRow(rbOld);
   const r3 = await call(routes.retry.POST, { body: { all: true } });
   const b1 = await batchRow(rb1);
   check("retry all: a routine push's failed item requeued and the push reopened; the share pushes' failed items left alone",
@@ -920,14 +933,33 @@ async function partX(routes) {
       b1.processed === 1 && (await itemOf(rb1, lf[1])).status === "pending" && (await itemOf(ctx.C1, L.c5)).status === "failed" &&
       (await itemOf(ctx.C1, L.c9)).status === "failed" && (await itemOf(ctx.E1, L.e5)).status === "failed" && same(await batchRow(ctx.C1), c1Before) &&
       same(await batchRow(ctx.E1), e1Before), JSON.stringify(r3.body));
+  check("... and the routed push queued before the routing stamps left alone (its failed item and the push as they were), counted in leftOut",
+    r3.body.leftOut === 1 && (await itemOf(rbOld, lOld)).status === "failed" && same(await batchRow(rbOld), oldBefore), JSON.stringify(r3.body));
+  const r5 = await call(routes.retry.POST, { body: { batchId: rbOld } });
+  check("its own Retry: 409 saying why and where its leads go again; the item and the push left as they were",
+    r5.status === 409 && r5.body.error === "This push was queued before the per-provider ESP routing: its campaigns carry a bucket but no routing stamp, " +
+      "and a campaign may have been renamed since, so its errors are not retried from here. Push those leads again from Leads, Export." &&
+      (await itemOf(rbOld, lOld)).status === "failed" && same(await batchRow(rbOld), oldBefore), JSON.stringify(r5.body));
+  // A routine push with routing stamps (commit B on) is retried as before: every campaign's own covers.
   const lf2 = [await lead(biz("f-r3")), await lead(biz("f-r4"))];
-  const rb2 = await routinePush(F, { status: "error", list: [[lf2[0], "failed", "made-up"], [lf2[1], "failed", "made-up"]], counters: { total: 2, processed: 2, failed: 2 } });
+  const rb2 = await routinePush(F, {
+    status: "error", list: [[lf2[0], "failed", "made-up"], [lf2[1], "failed", "made-up"]], counters: { total: 2, processed: 2, failed: 2 },
+    campaigns: [
+      { id: "9902", name: `${F}: SEGs (Cleaning Client)`, instance_url: B2B2, side: "b2b", bucket: "seg", routing: { v: 2, side: "b2b", covers: ["mimecast", "barracuda", "cisco", "other_segs"] } },
+      { id: "9903", name: `${F}: Proofpoint (Cleaning Client)`, instance_url: B2B2, side: "b2b", bucket: "proofpoint", routing: { v: 2, side: "b2b", covers: ["proofpoint"] } },
+    ],
+  });
   const r4 = await call(routes.retry.POST, { body: { batchId: rb2 } });
   const b2 = await batchRow(rb2);
   const it2 = await all(`SELECT status, attempts, error FROM push_items WHERE batch_id = $1`, [rb2]);
-  check("a routine push alone, as before: its failed items requeued, reopened to processing, its counters rolled back",
+  check("a routine push alone, as before (with routing stamps): its failed items requeued, reopened to processing, its counters rolled back",
     r4.status === 200 && r4.body.requeued === 2 && r4.body.batches === 1 && b2.status === "processing" && b2.failed === 0 && b2.processed === 0 &&
       it2.every((x) => x.status === "pending" && x.attempts === 0 && x.error === null), JSON.stringify(r4.body));
+  const r6 = await call(routes.retry.POST, { body: { all: true } });
+  check("retry all with only share pushes' and that push's failed items left: nothing requeued (400), naming the ones queued before the routing stamps",
+    r6.status === 400 && r6.body.error === "Nothing to retry here: 1 failed contact(s) are in pushes queued before the per-provider ESP routing, " +
+      "which are not retried from here. Push those leads again from Leads, Export." && (await itemOf(rbOld, lOld)).status === "failed" &&
+      same(await batchRow(rbOld), oldBefore), JSON.stringify(r6.body));
   as(null);
   check("no session: 401, as before", (await call(routes.retry.POST, { body: { all: true } })).status === 401);
 }

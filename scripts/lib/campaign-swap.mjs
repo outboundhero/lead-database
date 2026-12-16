@@ -10,7 +10,7 @@
 // (push_options.source 'swap'), so the push worker still checks every lead.
 //
 // A WAITING NEW LEAD of client K for campaign C (WAITING_NEW_SQL, then the
-// filters a push applies, then putBackTarget):
+// filters a push applies, then putBackTarget, by the lead's own ESP bucket):
 //   - held at the cap for C: an item of K's 'skipped' with CAP_REASON (alone or
 //     "#C: CAP_REASON"), in a batch that is not a bounce-recovery put-back;
 //   - new: the item is marked 'new' (A3, migration 152), or its batch's source
@@ -23,8 +23,11 @@
 //     never-contact (the worker's per-client statement), the fit gate's check
 //     when it applies, ReplyRouter's lists while their check is on, and a
 //     written question value when the client's pushes send one;
-//   - C, or the one live campaign that takes its place (putBackTarget), is one
-//     of K's live main campaigns on K's installs.
+//   - it has a campaign by the per-provider routing (putBackTarget, in
+//     scripts/lib/campaign-refill.mjs): C while C is one of K's live main
+//     campaigns on K's installs and still receives the lead's bucket (or names
+//     none), else the one live main campaign of C's install that receives it.
+//     The lead waits for, and is queued into, that campaign.
 //
 // HOW MANY LEAVE (swapNeed): need = max(0, T + F + W - cap), T Bison's live
 // total_leads, F what open new-lead pushes already bring to C (counted per
@@ -53,25 +56,24 @@
 // reset feed and the leave_out list guard a reset while it runs; this guards
 // the days after.
 //
-// THE PER-PROVIDER ROUTING (TASK-5B Step 2, commit A). The in-flight count
-// follows the push worker's routing reader (routeLead), so it reads every
-// stamp a queued batch can carry. The swap itself still picks a lead's
-// campaign by today's buckets (putBackTarget) and queues batches with no
-// routing stamp. So it leaves alone a client with a live main campaign named
-// for the per-provider routing (newSetWhy: Proofpoint, Mimecast, Barracuda,
-// Cisco or Other SEGs on B2B, Gmail or Other (Legacy) on B2C): run the swap
-// from commit B for such a client. The guard acts before anything is taken
-// out. The worker's own stop (staleScriptBatchReason) cancels a swap batch
-// that names such a campaign, but only once the swap has made its removals.
+// THE PER-PROVIDER ROUTING (TASK-5B Step 2). The in-flight count follows the
+// push worker's routing reader (routeLead), so it reads every stamp a queued
+// batch can carry. The campaign of each waiting new lead, and of each contact
+// the undo puts back, is chosen one at a time by the lead's own ESP bucket
+// (putBackTarget: commit B), so a lead held for an old SEGs that a Proofpoint
+// campaign now shadows waits for (and goes to) the Proofpoint one, and a
+// renamed campaign keeps only the leads its new name takes. Its batches still
+// name one campaign with no bucket, and carry commit B's mark
+// (push_options.routing = 2), so the worker's stop for scripts run from an
+// older checkout (staleScriptBatchReason) lets them through.
 
 import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
 import { installRole } from "./bison-groups.mjs";
 import { CAP_REASON } from "./campaign-cap.mjs";
 import { isNurtureName } from "./campaign-cap-trim.mjs";
-import { campaignKey, isLiveMain, normInstall, sidesOf } from "./campaign-refill.mjs";
+import { campaignKey, normInstall } from "./campaign-refill.mjs";
 import { NEW_LEAD_SOURCES, REFILL_SOURCE, SWAP_SOURCE } from "./cap-push-sources.mjs";
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
-import { isNewOnlyName } from "./esp-bucket.mjs";
 import { FINISHED_CAMPAIGN_STATUSES } from "./push-attach.mjs";
 import { campaignsForLead, routeLead } from "./push-side.mjs";
 
@@ -281,36 +283,6 @@ export function inFlightTargets({ batchCampaigns, targetCampaigns, email, esp, t
 }
 
 /**
- * Why the swap leaves a client alone in commit A of TASK-5B Step 2, or null.
- * It does when one of the client's live main campaigns on its installs
- * (isLiveMain: "TAG: …", not Nurture, not finished or archived; paused
- * counts) is named for the per-provider routing: isNewOnlyName read on that
- * install's side, so Proofpoint, Mimecast, Barracuda, Cisco or Other SEGs on
- * B2B, and Gmail or Other (Legacy) on B2C. This swap picks each lead's
- * campaign by today's buckets and queues batches with no routing stamp, so
- * next to such a campaign it could put a lead into the wrong one; and the
- * worker cancels a script batch that names one only after the swap has taken
- * contacts out of Bison. Commit B's swap routes per contact and drops this
- * guard. Pure.
- *
- * @param {any[]} campaigns  the client's campaigns read from Bison, each with instance_url
- * @param {{ tag: string, b2b?: string | null, b2c?: string | null }} client
- * @returns {string | null}
- */
-export function newSetWhy(campaigns, { tag, b2b, b2c }) {
-  const sides = sidesOf({ b2b, b2c });
-  const named = (Array.isArray(campaigns) ? campaigns : []).filter((c) => {
-    const side = sides.get(normInstall(c?.instance_url));
-    return side !== undefined && isLiveMain(c, tag) && isNewOnlyName(c.name, side);
-  }).sort((a, b) => normInstall(a.instance_url).localeCompare(normInstall(b.instance_url)) || Number(a.id) - Number(b.id));
-  if (!named.length) return null;
-  const shown = named.slice(0, 3).map((c) => `#${c.id} "${String(c.name).trim()}"`).join(", ");
-  const more = named.length > 3 ? ` and ${named.length - 3} more` : "";
-  return `${tag} has ${named.length === 1 ? "a campaign" : `${named.length} campaigns`} named for the per-provider routing ` +
-         `(${shown}${more}), which this swap cannot route: run the swap from commit B`;
-}
-
-/**
  * What a swap batch did, once it is finished (complete, cancelled or errored)
  * and nothing of it is mid-push: { placed, heldAgain, refused }, else null.
  * Held at the cap again, or left by a cancel or an error (an item still
@@ -327,19 +299,27 @@ export function batchOutcome(b) {
   return { placed: b.sent, heldAgain, refused: Math.max(0, b.selected - b.sent - heldAgain) };
 }
 
-/** The push options of a swap batch: forced, new leads only, never a lead already sent to the client. */
+/**
+ * The push options of a swap batch: forced, new leads only, never a lead
+ * already sent to the client. routing: 2 is commit B's mark (TASK-5B Step 2):
+ * each lead's campaign was chosen by the per-provider routing, so the
+ * worker's stale-script stop (staleScriptBatchReason) does not cancel it.
+ */
 export function swapPushOptions({ runId, trimId }) {
   return {
     includeAlreadyPushed: false, onlyNewSinceLast: false, retryFailed: false,
-    source: SWAP_SOURCE, kind: "new", run: runId, trim_id: trimId, force: true, skipAlreadySent: true,
+    source: SWAP_SOURCE, kind: "new", run: runId, trim_id: trimId, force: true, skipAlreadySent: true, routing: 2,
   };
 }
 
-/** The push options of the swap undo's put-backs: the refill's put-back shape (no skipAlreadySent: they were sent before). */
+/**
+ * The push options of the swap undo's put-backs: the refill's put-back shape
+ * (no skipAlreadySent: they were sent before), with commit B's mark.
+ */
 export function undoPushOptions({ runId }) {
   return {
     includeAlreadyPushed: false, onlyNewSinceLast: false, retryFailed: false,
-    source: REFILL_SOURCE, kind: "putback", swap_undo: runId, force: true,
+    source: REFILL_SOURCE, kind: "putback", swap_undo: runId, force: true, routing: 2,
   };
 }
 

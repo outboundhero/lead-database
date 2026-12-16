@@ -7,6 +7,11 @@ import { getPool } from "@/lib/db/pool";
 // Per-campaign attach totals for one batch — the "routing totals by campaign"
 // line of the status box (client req #10). Computed on demand (an unnest over
 // one batch's items), not in the 4s poll.
+//
+// Each total carries the campaign's bucket and side as the batch stores them
+// (side null when the stamp gave none), so the panel names the bucket in its
+// side's words: "default" is Google + Custom on B2B and the old catch-all on
+// B2C (bucketLabel, src/lib/bison/esp-bucket.ts; TASK-5B Step 2).
 export async function GET(request: NextRequest) {
   const server = await createClient();
   const { data: { user } } = await server.auth.getUser();
@@ -40,10 +45,11 @@ export async function GET(request: NextRequest) {
       [batchId]
     );
     const totals = (batch.campaigns ?? []).map(
-      (c: { id: number | string; name?: string; bucket?: string; instance_url?: string }) => ({
+      (c: { id: number | string; name?: string; bucket?: string; side?: string; instance_url?: string }) => ({
         id: c.id,
         name: c.name ?? `Campaign ${c.id}`,
         bucket: c.bucket ?? null,
+        side: c.side ?? null,
         instance_url: c.instance_url,
         leads: counts.get(String(c.id)) ?? 0,
       })

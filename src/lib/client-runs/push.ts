@@ -10,7 +10,7 @@ import { CRON_LOCATION_BACKFILL } from "../../../scripts/lib/overlap-topup.mjs";
 import { ADD_COLUMN } from "../../../scripts/lib/aiark/add.mjs";
 import { clientRunsFrom, CLIENT_RUNS_SETTING_KEY } from "../../../scripts/lib/client-runs/settings.mjs";
 import { PROMOTE_PUSH_OPTIONS, type CampaignReader } from "@/lib/companies/promote-push";
-import { autoPickCampaigns, type PickableCampaign } from "@/lib/bison/campaign-autopick";
+import { autoPickCampaigns, leftOutText, type PickableCampaign } from "@/lib/bison/campaign-autopick";
 import { campaignLeadCount, isArchivedCampaign } from "@/lib/bison/campaign-meta";
 import { searchClientCampaigns, type BisonCampaignRow } from "@/lib/bison/client-campaigns";
 import { bisonInstances } from "@/lib/bison/keys";
@@ -31,16 +31,25 @@ import { sharingTx } from "@/lib/sharing/db";
 //
 // campaignRoom: whether the client has campaigns a push can pick, and room in
 // them under the 50K cap, before the run buys anything. The campaigns are the
-// client's live ones, picked exactly as the export popup and the automatic
-// push of promoted leads pick them (autoPickCampaigns), and each picked
-// campaign's lead count is Bison's own total_leads on the same read. Full or
-// missing campaigns: the run buys nothing and says why.
+// ones a push would pick, exactly as the export popup and the automatic push
+// of promoted leads pick them (autoPickCampaigns over the client's campaigns
+// that are not archived), and each picked campaign's lead count is Bison's own
+// total_leads on the same read. Only the picked campaigns are measured
+// (TASK-5B Step 2, the per-provider buckets): a campaign the pick leaves out
+// takes no new lead (an old catch-all whose every bucket has a campaign of its
+// own, such as an old "SEGs" next to the gateway campaigns; a SEGs campaign on
+// a B2C install), so a full one no longer stops a run from buying. They are
+// named in the answer (left_out). Full or missing campaigns: the run buys
+// nothing and says why.
 //
 // pushRunLeads: the new leads a run's AI Ark people search added (its pulls'
 // adds, scripts/lib/aiark/add.mjs: each person's add_to_database cell holds
 // the lead it made) into the client's campaigns, as one push batch per ask,
 // the way promoted leads are pushed (src/lib/companies/promote-push.ts, whose
-// push options are reused as they are): the same campaign pick, the push
+// push options are reused as they are): the same campaign pick (every campaign
+// that takes a lead bucket, or none when two would take the same leads), the
+// routing stamp worked out over every campaign the pick looked at, the ones it
+// left out named in the answer (left_out) and the batch's audit line, the push
 // route's own checks (src/lib/bison/push-batch-core.ts), each lead only to
 // campaigns on its own side, Mimecast addresses held, a lead already in one of
 // the client's pushes dropped, forced, skipAlreadySent, and the run named in
@@ -74,6 +83,13 @@ export interface CampaignRoomAnswer {
   campaigns: Array<{ id: string; name: string; instance_url: string; total_leads: number | null; room: number | null }>;
   /** The least room among the picked campaigns, or null. */
   room: number | null;
+  /**
+   * The client's campaigns the pick left out, with why (leftOutText,
+   * src/lib/bison/campaign-autopick.ts). They take no new lead, so their room
+   * is not measured. null when none was, or when nothing was picked (reason
+   * names them then).
+   */
+  left_out: string | null;
 }
 
 const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
@@ -110,7 +126,7 @@ export async function campaignRoom(
     }),
     { readOnly: true, timeoutMs: 15_000 }
   );
-  const base = { tag, limit: cap.limit, cap_on: cap.enabled, campaigns: [] as CampaignRoomAnswer["campaigns"], room: null };
+  const base = { tag, limit: cap.limit, cap_on: cap.enabled, campaigns: [] as CampaignRoomAnswer["campaigns"], room: null, left_out: null };
   if (!client) return { ...base, ok: false, code: "not_client", reason: `${tag} is not in the client list, so its campaigns can't be checked.` };
   if (bisonInstances().length === 0) {
     return { ...base, ok: false, code: "no_bison_keys", reason: "No Bison keys are configured on the web app (EMAILBISON_KEYS or EMAILBISON_API_KEY), so the campaigns can't be checked." };
@@ -119,6 +135,7 @@ export async function campaignRoom(
   if (read.errors.length) {
     return { ...base, ok: false, code: "search_error", reason: `The campaign search for ${tag} reported an error, so the room can't be checked now: ${read.errors.join("; ")}` };
   }
+  // The campaigns a push would pick: only those are measured. The ones the pick leaves out take no new lead.
   const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, client);
   const campaigns = pick.picked
     .filter((x) => !isArchivedCampaign(x))
@@ -134,10 +151,11 @@ export async function campaignRoom(
       reason: `No campaign of ${tag} could be picked (${pick.blocked ?? "none picked"}), so nothing is bought: the leads would have nowhere to go. Name one "${tag}: …", or remove a duplicate.`,
     };
   }
+  const picked = { ...base, left_out: pick.left.length > 0 ? leftOutText(pick.left) : null };
   const unknown = campaigns.filter((x) => x.total_leads == null);
   if (unknown.length) {
     return {
-      ...base,
+      ...picked,
       campaigns,
       ok: false,
       code: "no_size",
@@ -148,7 +166,7 @@ export async function campaignRoom(
   const full = campaigns.filter((x) => (x.room as number) <= 0);
   if (full.length) {
     return {
-      ...base,
+      ...picked,
       campaigns,
       room,
       ok: false,
@@ -158,7 +176,7 @@ export async function campaignRoom(
         `new leads would be held back. Add a campaign named "${tag}: …" or make room; the run carries on by itself when there is room.`,
     };
   }
-  return { ...base, campaigns, room, ok: true, code: "ok", reason: null };
+  return { ...picked, campaigns, room, ok: true, code: "ok", reason: null };
 }
 
 // ── The push of a run's AI Ark leads ───────────────────────────────────────
@@ -177,6 +195,12 @@ export interface RunPushAnswer {
   rounds: number;
   waiting: number;
   note: string | null;
+  /**
+   * The client's campaigns the pick left unticked, with why (leftOutText,
+   * src/lib/bison/campaign-autopick.ts); null when none was, or when nothing
+   * was picked (held_why names them then).
+   */
+  left_out: string | null;
 }
 
 export type RunPushResult = { status: 200; body: RunPushAnswer } | { status: 404 | 409; body: { error: string } };
@@ -346,7 +370,7 @@ export async function pushRunLeads(
   const tag = normTag(run.client_tag);
   const answer = (o: Partial<RunPushAnswer>): RunPushResult => ({
     status: 200,
-    body: { run: runId, tag, pushed: 0, batch: null, campaigns: 0, held: 0, held_why: null, dropped: 0, rounds: 0, waiting: 0, note: null, ...o },
+    body: { run: runId, tag, pushed: 0, batch: null, campaigns: 0, held: 0, held_why: null, dropped: 0, rounds: 0, waiting: 0, note: null, left_out: null, ...o },
   });
   if (!first.finished.length) {
     return answer({ waiting: first.open.length, note: first.open.length ? "the AI Ark people search's leads are still being added" : "nothing to push" });
@@ -405,8 +429,8 @@ export async function pushRunLeads(
         o.leads.push(l);
         outcomes.set(why, o);
       };
-      type Decided = { batch: string | null; campaigns: number; pushIds: string[] };
-      const none: Decided = { batch: null, campaigns: 0, pushIds: [] };
+      type Decided = { batch: string | null; campaigns: number; pushIds: string[]; leftOut: string | null };
+      const none: Decided = { batch: null, campaigns: 0, pushIds: [], leftOut: null };
 
       const decide = async (): Promise<Decided> => {
         const holdAll = (why: string): Decided => {
@@ -424,13 +448,16 @@ export async function pushRunLeads(
         }
         const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, ct);
         if (!pick.picked.length) return holdAll(`no campaign could be picked as the export popup picks them: ${pick.blocked ?? "none picked"}`);
+        const leftOut = pick.left.length > 0 ? leftOutText(pick.left) : null;
         const sent = pick.picked
           .filter((x) => !isArchivedCampaign(x))
           .map((x) => ({ id: x.id, name: x.name, instance_url: x.instance_url, workspace_name: x.workspace_name, status: x.status }));
         const checked = checkPushCampaigns(sent, instances);
         if ("error" in checked) return holdAll(checked.error);
         const campaigns: PushBatchCampaign[] = checked.campaigns;
-        const saved = stampCampaigns(campaigns, ct);
+        // The routing over every campaign the pick looked at (the client's main campaigns that are not archived, on
+        // its installs): the picked ones and the ones it left out, which take no lead.
+        const saved = stampCampaigns(campaigns, ct, [...pick.picked, ...pick.left.map((l) => l.campaign)]);
         const sided = sideAcrossInstalls(campaigns, tag);
         if ("error" in sided) return holdAll(sided.error);
 
@@ -459,7 +486,7 @@ export async function pushRunLeads(
           seen.add(l.lead_id);
         }
         const pushIds = [...new Set(toPush.map((l) => l.lead_id))];
-        if (!pushIds.length) return none;
+        if (!pushIds.length) return { ...none, leftOut };
         const idsError = selectedIdsError(pushIds);
         if (idsError) return holdAll(idsError);
         const status = await scoringStatusFor(c, tag);
@@ -480,7 +507,8 @@ export async function pushRunLeads(
           c,
           "bison_push_batch_queued",
           `Queued Bison push batch ${batch} to ${campaigns.length} campaign(s): ${campaigns.map((x) => x.name || x.id).join(", ")} ` +
-            `(lead run ${runId}: ${plural(pushIds.length, "new lead")} ${tag}'s AI Ark people search added, forced${status === "scoring" ? ", waiting for fit scoring" : ""})`
+            `(lead run ${runId}: ${plural(pushIds.length, "new lead")} ${tag}'s AI Ark people search added, forced${status === "scoring" ? ", waiting for fit scoring" : ""})` +
+            (leftOut ? `. Left out: ${leftOut}` : "")
         );
         // The group these installs resolved, saved on the client as the push route saves it.
         const toSave = groupToSave({ group: (ct.group_no as number | null) ?? null, b2b: saved.b2b, b2c: saved.b2c }, sided.group);
@@ -493,9 +521,9 @@ export async function pushRunLeads(
           ]);
           await auditRow(c, "Client Group Set From Push", `${tag}: group ${toSave.group} (was ${toSave.previous ?? "none"}), from the installs of lead run push batch ${batch}`);
         }
-        return { batch, campaigns: campaigns.length, pushIds };
+        return { batch, campaigns: campaigns.length, pushIds, leftOut };
       };
-      const { batch, campaigns: campaignsUsed, pushIds } = await decide();
+      const { batch, campaigns: campaignsUsed, pushIds, leftOut } = await decide();
 
       // What the push step keeps: these adds handled, and what became of their leads.
       const next: RunPushLinks = {
@@ -532,6 +560,7 @@ export async function pushRunLeads(
         dropped: [...outcomes.values()].filter((o) => o.state === "dropped").reduce((n, o) => n + o.leads.length, 0),
         rounds: rounds.length,
         waiting: notReady,
+        left_out: leftOut,
       });
     },
     { timeoutMs: 120_000 }

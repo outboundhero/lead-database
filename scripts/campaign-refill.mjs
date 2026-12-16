@@ -9,7 +9,11 @@
 // the push worker still checks every lead (the client's rules, never-contact,
 // ReplyRouter's lists, the fit gate, the cap). Migration 146; the rules are in
 // scripts/lib/campaign-refill.mjs. It never runs while a swap does: the swap
-// holds this run's lease too.
+// holds this run's lease too. Where each lead goes follows the per-provider
+// routing (TASK-5B Step 2): a contact put back goes, one at a time, to the
+// campaign of its own ESP bucket on its install; new leads go to a slot's one
+// campaign, only of the lead buckets it alone receives, in a batch that
+// carries that routing stamp.
 //
 //   node scripts/campaign-refill.mjs                     the daily run (Railway cron "campaign-refill")
 //   node scripts/campaign-refill.mjs --preview [--client=ABC,XYZ]
@@ -52,11 +56,12 @@ import { openResets, resetFeedConfig } from "./lib/campaign-cap-trim.mjs";
 import {
   BACKLOG_REASONS, CLIENTS_SQL, FINAL_LINE_STATUSES, HELD_SQL, IN_FLIGHT_LEADS_SQL, IN_FLIGHT_SQL, NEW_CHUNK, REFILL_LEASE_KEY,
   RETRY_DAYS, TARGET_MARKET_COLUMNS, TRIMMED_SQL, WRITTEN_SQL, DEFAULT_ESP_EXCLUDE,
-  batchCampaign, campaignKey, campaignSlots, chunks, cycleDate, heldIsNew, heldTargets, insertBatchSql, listInstallCampaigns, newLeadsSql,
-  normInstall, putBackTarget, questionVariableOf, readRefillSettings, refillPushOptions, roomOf, settleQueued, sidesOf,
+  batchCampaign, campaignKey, campaignSlots, chunks, cycleDate, heldIsNew, heldTargets, insertBatchSql, listInstallCampaigns, newLeadBuckets,
+  newLeadsSql, noNewLeadsWhy, normInstall, putBackLookup, putBackTarget, questionVariableOf, readRefillSettings, refillPushOptions, roomOf,
+  settleQueued, sidesOf,
 } from "./lib/campaign-refill.mjs";
 import { scoringStatusFor } from "./lib/enrich/fit-push.mjs";
-import { legacyBucketFromName } from "./lib/esp-bucket.mjs";
+import { bucketLabel, campaignRole } from "./lib/esp-bucket.mjs";
 import { campaignTag } from "./lib/push-attach.mjs";
 import { copyTag } from "./lib/questions/names.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
@@ -169,14 +174,18 @@ async function condsFor(tag, side) {
   return condsCache.get(k);
 }
 
-/** Up to `limit` new leads for a client's slot, never one already taken this run. fresh: new pulls only (true) or the rest (false). */
-async function newLeads({ tag, side, bucket, limit, qv, used, fresh }) {
-  const sql = newLeadsSql(await condsFor(tag, side), { withVar: Boolean(qv), fresh });
+/**
+ * Up to `limit` new leads for a client's slot, of its side and of the lead
+ * buckets it is read for (newLeadBuckets), never one already taken this run.
+ * fresh: new pulls only (true) or the rest (false).
+ */
+async function newLeads({ tag, side, buckets, limit, qv, used, fresh }) {
+  const sql = newLeadsSql(await condsFor(tag, side), { side, withVar: Boolean(qv), fresh });
   const out = [];
   let after = null;
   while (out.length < limit) {
     const n = Math.min(NEW_CHUNK, limit - out.length);
-    const rows = await read(sql, [tag, bucket, RETRY_DAYS, CAP_REASON, after, n, ...(qv ? [qv.id] : [])]);
+    const rows = await read(sql, [tag, buckets, RETRY_DAYS, CAP_REASON, after, n, ...(qv ? [qv.id] : [])]);
     for (const r of rows) if (!used.has(r.id) && out.length < limit) out.push(r.id);
     if (rows.length < n) break;
     after = rows[rows.length - 1].id;
@@ -212,13 +221,15 @@ async function refillClient(cl, ctx) {
     }
   }
   const campaigns = ctx.byTag.get(tag) ?? [];
-  const slots = campaignSlots(campaigns, { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
+  const client = { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance };
+  const slots = campaignSlots(campaigns, client);
   const qv = await questionVariableOf(pool, tag);
   const [trimmed, held, flight] = [
     await read(TRIMMED_SQL, [tag, [...BACKLOG_REASONS]]), await read(HELD_SQL, [tag, CAP_REASON]), await read(IN_FLIGHT_LEADS_SQL, [tag]),
   ];
   const inflight = new Set(flight.map((r) => r.lead_id));
-  const lookup = { byKey: ctx.byKey, slots, sides, tag };
+  // Each contact goes back by its own ESP bucket (putBackTarget), over the client's live main campaigns.
+  const lookup = putBackLookup(campaigns, ctx.byKey, client);
 
   /** @type {Map<string, any>} */
   const targets = new Map();
@@ -241,7 +252,7 @@ async function refillClient(cl, ctx) {
     if (inflight.has(h.lead_id)) { addWait(clientWaiting, "held: already on its way in another push"); return; }
     const [first] = heldTargets(h);
     if (!first) { addWait(clientWaiting, "held: no campaign recorded"); return; }
-    const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, lookup);
+    const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, { esp: h.esp, email: h.email }, lookup);
     if (t.why) { addWait(clientWaiting, `held: ${t.why}`); return; }
     used.add(h.lead_id);
     target(t.campaign, t.side)[lane].push(h);
@@ -250,7 +261,7 @@ async function refillClient(cl, ctx) {
   for (const r of trimmed) {
     if (!r.lead_id) { addWait(clientWaiting, "trimmed: not in the lead database"); continue; }
     if (inflight.has(r.lead_id)) { addWait(clientWaiting, "trimmed: already on its way in another push"); continue; }
-    const t = putBackTarget(r, lookup);
+    const t = putBackTarget(r, { esp: r.esp, email: r.lead_email ?? r.email }, lookup);
     if (t.why) { addWait(clientWaiting, `trimmed: ${t.why}`); continue; }
     if (used.has(r.lead_id)) continue;
     used.add(r.lead_id);
@@ -264,7 +275,8 @@ async function refillClient(cl, ctx) {
     const install = normInstall(c.instance_url);
     const cid = String(c.id);
     if (ctx.final.has(`${tag}|${install}|${cid}`)) continue;
-    const base = { tag, install, campaignId: cid, name: String(c.name ?? ""), side: t.side, bucket: t.slot?.bucket ?? (legacyBucketFromName(c.name) ?? "default") };
+    // The line's bucket is the campaign's role on its install (by its name).
+    const base = { tag, install, campaignId: cid, name: String(c.name ?? ""), side: t.side, bucket: t.slot?.bucket ?? campaignRole({ name: c.name }, t.side) };
     const total = Number(c.total_leads);
     if (!Number.isSafeInteger(total) || total < 0) { await writeLine(pool, ctx, { ...base, status: "failed", why: "Bison gave no lead count for the campaign" }); continue; }
     const fl = ctx.inFlight.get(`${install}#${cid}`) ?? { n: 0, unknown: false };
@@ -291,10 +303,13 @@ async function refillClient(cl, ctx) {
     const pickHN = heldNewOk.slice(0, left);
     left -= pickHN.length;
     const maxNew = ctx.settings.maxNewPerCampaign;
-    const newOn = ctx.settings.newLeads && t.slot;
+    // New leads only for the lead buckets the slot alone receives, less those left out by default: none, no statement.
+    const buckets = newLeadBuckets(t.slot);
+    const newOn = ctx.settings.newLeads && buckets.length > 0;
+    const newWhy = ctx.settings.newLeads ? noNewLeadsWhy(t.slot) : null;
     let freshNew = [];
     if (newOn && left > 0) {
-      freshNew = await newLeads({ tag, side: t.side, bucket: t.slot.bucket, limit: Math.min(left, maxNew ?? left), qv, used, fresh: true });
+      freshNew = await newLeads({ tag, side: t.side, buckets, limit: Math.min(left, maxNew ?? left), qv, used, fresh: true });
       for (const id of freshNew) used.add(id);
       left -= freshNew.length;
     }
@@ -307,12 +322,12 @@ async function refillClient(cl, ctx) {
     let freshOther = [];
     const otherMax = Math.min(left, maxNew == null ? left : maxNew - freshNew.length);
     if (newOn && otherMax > 0) {
-      freshOther = await newLeads({ tag, side: t.side, bucket: t.slot.bucket, limit: otherMax, qv, used, fresh: false });
+      freshOther = await newLeads({ tag, side: t.side, buckets, limit: otherMax, qv, used, fresh: false });
       for (const id of freshOther) used.add(id);
     }
     const pickH = [...pickHN, ...pickHR];
     const fresh = [...freshNew, ...freshOther];
-    const line = { ...base, total, inFlight: fl.n, room, trimmed: pickT.length, held: pickH.length, newLeads: fresh.length, waiting };
+    const line = { ...base, total, inFlight: fl.n, room, trimmed: pickT.length, held: pickH.length, newLeads: fresh.length, waiting, why: newWhy };
     if (!pickT.length && !pickH.length && !fresh.length) {
       await writeLine(pool, ctx, { ...line, status: room > 0 ? "nothing" : "full" });
       continue;
@@ -322,6 +337,8 @@ async function refillClient(cl, ctx) {
   }
 
   for (const s of ambiguous) {
+    // Campaigns of one role that share their lead buckets (a clash), or that take none (SEGs on a B2C install, shadowed catch-alls).
+    const none = s.side === "b2c" && s.bucket === "seg" ? "they take no lead on a B2C install" : "every lead they would take has a campaign of its own";
     for (const c of s.ambiguous) {
       const install = normInstall(c.instance_url);
       const cid = String(c.id);
@@ -329,7 +346,8 @@ async function refillClient(cl, ctx) {
       await writeLine(pool, ctx, {
         tag, install, campaignId: cid, name: String(c.name ?? ""), side: s.side, bucket: s.bucket, total: Number(c.total_leads) || null,
         status: "skipped",
-        why: `${tag} has ${s.ambiguous.length} live ${s.bucket} campaigns on this install (${s.ambiguous.map((x) => `#${x.id}`).join(", ")}): new leads go to none of them`,
+        why: `${tag} has ${s.ambiguous.length} live ${bucketLabel(s.bucket, s.side)} campaigns on this install (${s.ambiguous.map((x) => `#${x.id}`).join(", ")}): ` +
+             (s.clash?.length ? "new leads go to none of them" : none),
       });
     }
   }
@@ -376,6 +394,7 @@ async function queue({ ctx, tag, c, t, qv, pickHN, pickT, pickHR, fresh, line })
     };
     const putIds = [...new Set([...pickHN, ...pickT, ...pickHR].map((r) => r.lead_id))];
     if (putIds.length) {
+      // No bucket and no routing stamp: each contact's campaign was chosen here (putBackTarget).
       await put("putback", putIds, batchCampaign(c, { side: t.side }), (part, inPart) => {
         const hN = pickHN.filter((h) => inPart.has(h.lead_id)).length;
         const tN = pickT.filter((r) => inPart.has(r.lead_id)).length;
@@ -384,7 +403,9 @@ async function queue({ ctx, tag, c, t, qv, pickHN, pickT, pickHR, fresh, line })
       });
     }
     if (fresh.length) {
-      await put("new", fresh, batchCampaign(c, { side: t.side, bucket: t.slot.bucket }), (part) => `${plural(part.length, "new lead")}`);
+      // The slot's role and its routing stamp: the worker attaches a lead only when its bucket is one the slot alone receives.
+      const routing = { v: 2, side: t.side, covers: [...t.slot.covers] };
+      await put("new", fresh, batchCampaign(c, { side: t.side, bucket: t.slot.bucket, routing }), (part) => `${plural(part.length, "new lead")}`);
     }
     await writeLine(db, ctx, { ...line, batchIds, status: "queued" });
   });

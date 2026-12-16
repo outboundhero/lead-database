@@ -6,16 +6,19 @@ import { campaignRoom } from "@/lib/client-runs/push";
 
 // POST /api/client-runs/auto/campaigns {tag}: the enrichment worker's Lead
 // runs step (scripts/lib/client-runs/advance.mjs), before a client run buys
-// anything: does the client have campaigns a push can pick, with room under
-// the campaign cap? Its path is under api/client-runs/auto, outside the
-// session middleware, as the promotion round's is: a Bearer AIARK_AUTO_ADD_KEY
-// is the only auth, checked in constant time, and with none set (or one under
-// 32 characters) this is off and every call is refused. It only reads.
+// anything: does the client have campaigns a push would pick, with room under
+// the campaign cap? Only the picked campaigns are measured (TASK-5B Step 2,
+// the per-provider buckets): a campaign the pick leaves out takes no new lead.
+// Its path is under api/client-runs/auto, outside the session middleware, as
+// the promotion round's is: a Bearer AIARK_AUTO_ADD_KEY is the only auth,
+// checked in constant time, and with none set (or one under 32 characters)
+// this is off and every call is refused. It only reads.
 //
 // Answers, always JSON (src/lib/client-runs/push.ts does the work):
-//   200 {tag, ok, code, reason, limit, cap_on, campaigns, room}
+//   200 {tag, ok, code, reason, limit, cap_on, campaigns, room, left_out}
 //       code ok, or no_campaign / full (a person must act), search_error,
-//       no_size, no_bison_keys (tried again), not_client
+//       no_size, no_bison_keys (tried again), not_client; left_out the
+//       campaigns the pick left out, with why, or null
 //   400 a bad body, 401 a wrong key, 503 no key set, 500 the read failed
 
 export const dynamic = "force-dynamic";

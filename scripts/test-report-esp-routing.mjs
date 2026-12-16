@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // test-report-esp-routing.mjs: the name audit of TASK-5B Step 2
 // (scripts/report-esp-routing.mjs), which shows how the campaign names that
-// exist read under today's routing rules and under the new ones.
+// exist read under today's routing rules and under the new ones, and how
+// Reply Router's planned renames and new campaigns change them step by step.
 //
 //   node scripts/test-report-esp-routing.mjs
 //
-// Pure: synthetic campaign lists of made-up clients (ABC, QQQ, TAG, ZZT1 …),
-// a made-up Bison behind a fake fetch for the live read, and the script run
-// as a child process on a synthetic file with every fetch refused. Nothing
-// reaches a network or a database, and no key is read.
+// Pure: synthetic campaign lists and plans of made-up clients (ABC, QQQ, TAG,
+// PLB, PLC, ZZT1 …), a made-up Bison behind a fake fetch for the live read,
+// and the script run as a child process on synthetic files with every fetch
+// refused. Nothing reaches a network or a database, and no key is read.
 //
 //   A. rows: the file's shape and Bison's, duplicates and unreadable rows, who is audited
 //   B. each campaign: today's role, the new role, changed, new set
@@ -18,7 +19,9 @@
 //   F. the library's own answers: roles, covers, receivers, gaps, new-set flags
 //   G. the text and the JSON
 //   H. the command line, the file, and the live read through a made-up Bison
-//   I. the script end to end on a synthetic file
+//   I. the planned changes (--planned): the plan's CSV, its checks, its steps, the gaps
+//      and clashes each step opens (Reply Router's order on B2B and B2C, and the wrong one)
+//   J. the script end to end on synthetic files
 
 import fs from "node:fs";
 import os from "node:os";
@@ -596,19 +599,21 @@ eq("... and the source, the time and no tags", [report.source, report.at, report
 // ── H ────────────────────────────────────────────────────────────────────────
 
 section("H. the command line, the file, and the live read through a made-up Bison");
-eq("no options: Bison, every client, text", R.parseArgs([]), { fromFile: null, tags: null, json: false, help: false });
-eq("--from-file=<path> and --json", R.parseArgs(["--from-file=/data/x y.json", "--json"]), { fromFile: "/data/x y.json", tags: null, json: true, help: false });
+eq("no options: Bison, every client, text", R.parseArgs([]), { fromFile: null, tags: null, json: false, help: false, planned: null });
+eq("--from-file=<path> and --json", R.parseArgs(["--from-file=/data/x y.json", "--json"]), { fromFile: "/data/x y.json", tags: null, json: true, help: false, planned: null });
 eq("--from-file <path>, the value as the next argument", R.parseArgs(["--from-file", "c.json"]).fromFile, "c.json");
 eq("--tag: upper-cased, trimmed, once each; several --tag add up", R.parseArgs(["--tag=abc, qqq", "--tag", "zzt1,ABC"]).tags, ["ABC", "QQQ", "ZZT1"]);
 eq("-h and --help", [R.parseArgs(["-h"]).help, R.parseArgs(["--help"]).help], [true, true]);
+eq("--planned=<plan.csv> and --planned <plan.csv>, with --from-file or without it (the live read)",
+  [R.parseArgs(["--planned=/data/plan 1.csv", "--from-file=c.json"]), R.parseArgs(["--planned", "plan.csv", "--json"])],
+  [{ fromFile: "c.json", tags: null, json: false, help: false, planned: "/data/plan 1.csv" }, { fromFile: null, tags: null, json: true, help: false, planned: "plan.csv" }]);
 const argError = (argv) => R.parseArgs(argv).error ?? null;
-eq("--planned is refused, with or without a value (not built yet: it needs Reply Router's procedure)",
-  [argError(["--planned"]), argError(["--planned=steps.json"])].map((e) => /^--planned is not built yet/.test(e ?? "")), [true, true]);
-eq("refused: a missing value, an empty tag list, a value for --json, --from-file twice, unknown options and stray words",
+eq("refused: a missing value, an empty tag list, a value for --json, --from-file or --planned twice, unknown options and stray words",
   [argError(["--from-file"]), argError(["--from-file", "--json"]), argError(["--tag="]), argError(["--tag=,"]), argError(["--json=1"]),
-    argError(["--from-file=a", "--from-file=b"]), argError(["--bogus"]), argError(["stray"])],
+    argError(["--from-file=a", "--from-file=b"]), argError(["--planned"]), argError(["--planned", "--json"]), argError(["--planned=a", "--planned=b"]),
+    argError(["--bogus"]), argError(["stray"])],
   ["--from-file needs a value", "--from-file needs a value", "--tag needs a value", "--tag needs a client tag", "--json takes no value",
-    "--from-file given twice", "unknown option --bogus", "unknown argument stray"]);
+    "--from-file given twice", "--planned needs a value", "--planned needs a value", "--planned given twice", "unknown option --bogus", "unknown argument stray"]);
 eq("a file: its campaigns, and when they were read", R.campaignsFromFile(JSON.stringify({ at: ` ${AT} `, campaigns: [r(G1B, 1, "ABC: Outlook")] })),
   { campaigns: [r(G1B, 1, "ABC: Outlook")], at: AT });
 eq("... \"at\" is optional", R.campaignsFromFile('{"campaigns": []}'), { campaigns: [], at: null });
@@ -694,15 +699,286 @@ eq("an error that quotes a key shows <key> instead",
 
 const SCRIPT = fileURLToPath(new URL("./report-esp-routing.mjs", import.meta.url));
 const SRC = fs.readFileSync(SCRIPT, "utf8");
-eq("the script's own imports: no dotenv and no database driver (the key reader is loaded only for a live read)",
+eq("the script's own imports: no dotenv and no database driver (the key reader is loaded only for a live read; csv-parse reads a plan)",
   [...SRC.matchAll(/^import\s[\s\S]*?from\s+"([^"]+)";/gm)].map((m) => m[1]),
-  ["node:fs", "node:url", "./lib/bison-groups.mjs", "./lib/campaign-cap-trim.mjs", "./lib/campaign-refill.mjs", "./lib/esp-bucket.mjs", "./lib/push-attach.mjs"]);
+  ["node:fs", "node:url", "csv-parse/sync", "./lib/bison-groups.mjs", "./lib/campaign-cap-trim.mjs", "./lib/campaign-refill.mjs", "./lib/esp-bucket.mjs",
+    "./lib/push-attach.mjs"]);
 eq("it writes no file, runs no SQL and makes no request of its own (listInstallCampaigns is its only reader)",
   /\b(writeFileSync|writeFile|appendFile|mkdirSync|rmSync|unlinkSync|createWriteStream)\b|\bfetch\(|\b(INSERT|UPDATE|DELETE)\b/.test(SRC), false);
 
 // ── I ────────────────────────────────────────────────────────────────────────
 
-section("I. the script end to end on a synthetic file (every fetch refused)");
+section("I. the planned changes (--planned): the plan's CSV, its checks, its steps, what each step opens");
+// The starting list: two made-up clients the plans change (PLB on group 1, PLC on group 2),
+// ZZTA (two Outlook campaigns already) and ABC, which no plan names.
+const PLB = [
+  r(G1B, 2001, "PLB: SEGs (Cleaning Client)"), r(G1B, 2002, "PLB: Outlook (Cleaning Client)"), r(G1B, 2003, "PLB: Google + Custom (Cleaning Client)"),
+  r(G1C, 2101, "PLB: Google + Custom (Cleaning Client)"), r(G1C, 2102, "PLB: Outlook (Cleaning Client)"), r(G1C, 2103, "PLB: SEGs (Cleaning Client)", "paused"),
+];
+const PLC = [
+  r(G2B, 2201, "PLC: SEGs"), r(G2B, 2202, "PLC: Outlook"), r(G2B, 2203, "PLC: Google + Custom"), r(G2B, 2204, "PLC: Proofpoint", "archived"),
+  r(G2C, 2301, "PLC: Gmail + Others"), r(G2C, 2302, "PLC: Outlook"),
+];
+const PLAN_START = [...PLB, ...PLC, ...ZZTA, ...ABC];
+const HEADER = "install,client,action,campaign id,status now,leads now,current name,new name";
+const csv = (header, lines) => `${[header, ...lines].join("\n")}\n`;
+const planOf = (text, opts = {}) => R.planReport(PLAN_START, R.parsePlan(text), { source: "fixtures", at: AT, file: "plan.csv", ...opts });
+const gapsOf = (step) => step.newUnreceived.map((g) => [g.tag, g.install, g.buckets]);
+const clashesOfStep = (step) => step.newClashes.map((k) => [k.tag, k.install, k.role, k.buckets, k.campaigns.map((c) => c.id)]);
+/** Who takes each lead bucket on a client install a step touched: [bucket, own or catch-all, ids]. */
+const takersAfter = (step, tag, install) => step.touched.find((o) => o.tag === tag && o.install === install)?.buckets
+  ?.map((b) => [b.bucket, b.via, b.campaigns.map((c) => c.id)]) ?? null;
+
+// The plan's CSV.
+eq("the short install names, and a domain or URL", ["outboundhero", " CleaningOutbound ", "facilityreach", "outboundclean", "https://App.FacilityReach.com/", "bison-qa.example.test"]
+  .map(R.planInstall), [G1B, G1C, G2B, G2C, G2B, UNK]);
+eq("the short names are the group installs'", Object.values(R.INSTALL_SHORT_NAMES).sort(), [...R.GROUP_INSTALLS].sort());
+const read = R.parsePlan(`﻿Install,CLIENT,Action,Campaign_ID,Status Now,Leads Now,Current  Name,New_Name,Notes\n\n`
+  + `outboundclean, plc ,Rename,#2301,Active,"1,200",PLC:  Gmail + Others,PLC: Gmail,anything\n`
+  + `,,,,,,,,\n`
+  + `facilityreach,PLC,Create as draft,,,,,"PLC: Proofpoint, the new one",\n`);
+eq("a row: the header in any case, with \"_\" for a space and a BOM before it; cells with runs of spaces made one; \"#\" dropped; blank lines passed over",
+  read, {
+    rows: [
+      { line: 3, install: G2C, installText: "outboundclean", client: "PLC", action: "rename", id: "2301", status: "active", currentName: "PLC: Gmail + Others",
+        newName: "PLC: Gmail", batch: "", step: "" },
+      { line: 5, install: G2B, installText: "facilityreach", client: "PLC", action: "create", id: "", status: "", currentName: "",
+        newName: "PLC: Proofpoint, the new one", batch: "", step: "" },
+    ],
+    steps: { batch: false, step: false },
+    problems: [],
+  });
+const planError = (text) => {
+  try {
+    R.parsePlan(text);
+    return null;
+  } catch (e) {
+    return e.message;
+  }
+};
+eq("refused: no header, a needed column missing, a column named twice, text that is not CSV (never quoted)",
+  [planError(""), planError("install,client,action,campaign id,status now,current name\n"), planError(`${HEADER},client\n`), planError(`${HEADER}\n"x,1\n`)],
+  ["no header row: the plan is empty",
+    `the header has no "new name" column (expected ${R.PLAN_COLUMNS.join(",")})`,
+    'the header names "client" twice',
+    "not a readable CSV (CSV_QUOTE_NOT_CLOSED at line 2)"]);
+eq("\"leads now\" may be left out: the audit never reads it",
+  R.parsePlan("install,client,action,campaign id,status now,current name,new name\noutboundhero,PLB,create,,,,PLB: Cisco\n").rows.map((x) => x.newName), ["PLB: Cisco"]);
+eq("rows that cannot be read: no install, no client, no action or an unknown one, no batch or step where the plan has the column",
+  R.parsePlan(csv(`${HEADER},batch,step`, [
+    ",PLB,create,,,,,PLB: Cisco,1,1", "outboundhero,,create,,,,,PLB: Cisco,1,1", "outboundhero,PLB,,,,,,PLB: Cisco,1,1",
+    "outboundhero,PLB,archive,2001,active,,PLB: SEGs,PLB: Other SEGs,1,1", "outboundhero,PLB,create,,,,,PLB: Cisco,,1", "outboundhero,PLB,create,,,,,PLB: Cisco,1,",
+    "outboundhero,PLB,constructor,,,,,PLB: Cisco,1,1",
+  ])).problems,
+  ["line 2: no install", "line 3: no client", "line 4: no action", "line 5: the action \"archive\" is none of rename, create as draft, create", "line 6: no batch",
+    "line 7: no step", "line 8: the action \"constructor\" is none of rename, create as draft, create"]);
+
+// The steps.
+const G = R.parsePlan(csv(`${HEADER},batch,step`, [
+  "outboundhero,PLB,create,,,,,PLB: Proofpoint,2,1", "outboundhero,PLB,create,,,,,PLB: Mimecast,1,2", "outboundhero,PLB,create,,,,,PLB: Barracuda,1,1",
+  "outboundhero,PLB,create,,,,,PLB: Cisco,10,1", "outboundhero,PLB,create,,,,,PLB: Gmail,1,1",
+]));
+const stepsOf = (plan) => R.planSteps(plan.rows, plan.steps).map((s) => [s.n, s.label, s.rows.map((x) => x.line)]);
+eq("batch and step: ascending by batch, then step, numbers by value (10 after 2); inside a step, file order",
+  stepsOf(G), [[1, "batch 1, step 1", [4, 6]], [2, "batch 1, step 2", [3]], [3, "batch 2, step 1", [2]], [4, "batch 10, step 1", [5]]]);
+eq("a step column alone: numbers by value first, then other text in natural order", stepsOf(R.parsePlan(csv(`${HEADER},step`, [
+  "outboundhero,PLB,create,,,,,PLB: A,b", "outboundhero,PLB,create,,,,,PLB: B,10", "outboundhero,PLB,create,,,,,PLB: C,a", "outboundhero,PLB,create,,,,,PLB: D,2",
+]))), [[1, "step 2", [5]], [2, "step 10", [3]], [3, "step a", [4]], [4, "step b", [2]]]);
+eq("a batch column alone", stepsOf(R.parsePlan(csv(`${HEADER},batch`, [
+  "outboundhero,PLB,create,,,,,PLB: A,3", "outboundhero,PLB,create,,,,,PLB: B,1", "outboundhero,PLB,create,,,,,PLB: C,3",
+]))), [[1, "batch 1", [3]], [2, "batch 3", [2, 4]]]);
+eq("neither: one step per client and install, in the order the file first names them", stepsOf(R.parsePlan(csv(HEADER, [
+  "outboundhero,PLB,create,,,,,PLB: A", "cleaningoutbound,PLB,create,,,,,PLB: B", "facilityreach,PLC,create,,,,,PLC: C", "app.outboundhero.co,PLB,create,,,,,PLB: D",
+]))), [[1, `PLB on ${G1B}`, [2, 5]], [2, `PLB on ${G1C}`, [3]], [3, `PLC on ${G2B}`, [4]]]);
+const before = PLB.map((c) => ({ ...c }));
+const done = R.applyPlanRows(PLB, R.parsePlan(csv(HEADER, [
+  "outboundhero,PLB,rename,2001,active,,PLB: SEGs (Cleaning Client),PLB: Other SEGs (Cleaning Client)", "outboundhero,PLB,create,,,,,PLB: Cisco (Cleaning Client)",
+])).rows, 7);
+eq("applying rows: a rename changes the name, a create adds a draft with the next made-up id; the list given is not changed",
+  [done.list.filter((c) => ["2001", "new-0008"].includes(c.cid)), done.made, show(PLB) === show(before)],
+  [[{ inst: G1B, cid: "2001", name: "PLB: Other SEGs (Cleaning Client)", status: "active" }, { inst: G1B, cid: "new-0008", name: "PLB: Cisco (Cleaning Client)", status: "draft" }],
+    8, true]);
+
+// Reply Router's order (the approved direction): on B2B the four gateway drafts first, then
+// "SEGs" becomes "Other SEGs"; on B2C "SEGs" becomes "Other (Legacy)" first, then "Google +
+// Custom" becomes "Gmail". The file lists step 2 first: the steps apply by their number.
+const RIGHT = csv(`${HEADER},step`, [
+  "outboundhero,PLB,rename,2001,active,1200,PLB: SEGs (Cleaning Client),PLB: Other SEGs (Cleaning Client),2",
+  "cleaningoutbound,PLB,rename,2101,active,900,PLB: Google + Custom (Cleaning Client),PLB: Gmail (Cleaning Client),2",
+  "outboundhero,PLB,create as draft,,,,,PLB: Proofpoint (Cleaning Client),1",
+  "outboundhero,PLB,create as draft,,,,,PLB: Mimecast (Cleaning Client),1",
+  "outboundhero,PLB,create as draft,,,,,PLB: Barracuda (Cleaning Client),1",
+  "outboundhero,PLB,create as draft,,,,,PLB: Cisco (Cleaning Client),1",
+  "cleaningoutbound,PLB,rename,2103,paused,0,PLB: SEGs (Cleaning Client),PLB: Other (Legacy) (Cleaning Client),1",
+  "outboundclean,PLC,create as draft,,,,,PLC: Other (Legacy),1",
+  "outboundclean,PLC,rename,2301,active,50,PLC: Gmail + Others,PLC: Gmail,2",
+]);
+const right = planOf(RIGHT);
+eq("Reply Router's order: the plan matches the list; 9 rows (4 renames, 5 creates) in 2 steps", [right.ok, right.problems, pick(right.plan, ["rows", "renames", "creates", "steps", "groupedBy"])],
+  [true, [], { rows: 9, renames: 4, creates: 5, steps: 2, groupedBy: ["step"] }]);
+eq("... no step opens a gap or a clash", right.steps.map((s) => [s.label, gapsOf(s), clashesOfStep(s)]), [["step 1", [], []], ["step 2", [], []]]);
+eq("... B2B after step 1: SEGs beside the four gateway drafts takes only Other SEGs", takersAfter(right.steps[0], "PLB", G1B), [
+  ["google_custom", "own", ["2003"]], ["outlook", "own", ["2002"]], ["proofpoint", "own", ["new-0001"]], ["mimecast", "own", ["new-0002"]],
+  ["barracuda", "own", ["new-0003"]], ["cisco", "own", ["new-0004"]], ["other_segs", "catch-all", ["2001"]]]);
+eq("... B2C after step 1: Google + Custom + Outlook + Other (Legacy); the old catch-all keeps only Gmail", takersAfter(right.steps[0], "PLB", G1C),
+  [["gmail", "catch-all", ["2101"]], ["outlook", "own", ["2102"]], ["other", "own", ["2103"]]]);
+eq("... after step 2: Other SEGs + the four on B2B, Gmail + Outlook + Other (Legacy) on B2C, each its own", [takersAfter(right.steps[1], "PLB", G1B), takersAfter(right.steps[1], "PLB", G1C)], [
+  [["google_custom", "own", ["2003"]], ["outlook", "own", ["2002"]], ["proofpoint", "own", ["new-0001"]], ["mimecast", "own", ["new-0002"]],
+    ["barracuda", "own", ["new-0003"]], ["cisco", "own", ["new-0004"]], ["other_segs", "own", ["2001"]]],
+  [["gmail", "own", ["2101"]], ["outlook", "own", ["2102"]], ["other", "own", ["2103"]]]]);
+eq("... each step lists the client installs it touched, and its rows with their made-up ids",
+  right.steps.map((s) => [s.touched.map((o) => `${o.tag}|${o.install}`), s.rows.map((x) => `${x.action} #${x.id}`)]),
+  [[[`PLB|${G1B}`, `PLB|${G1C}`, `PLC|${G2C}`], ["create #new-0001", "create #new-0002", "create #new-0003", "create #new-0004", "rename #2103", "create #new-0005"]],
+    [[`PLB|${G1B}`, `PLB|${G1C}`, `PLC|${G2C}`], ["rename #2001", "rename #2101", "rename #2301"]]]);
+eq("... the verdicts: PLB picks 5 at the start (its B2C SEGs takes nothing) and 10 at the end; PLC 5, then 6",
+  [right.start.map((v) => [v.tag, v.blocked, v.picked, v.left]), right.end.map((v) => [v.tag, v.blocked, v.picked, v.installs, v.left])],
+  [[["PLB", null, 5, 1], ["PLC", null, 5, 0]], [["PLB", null, 10, 2, 0], ["PLC", null, 6, 2, 0]]]);
+eq("... the totals", right.totals, { steps: 2, clients: 2, stepsWithNewGaps: 0, stepsWithNewClashes: 0, mostNewGaps: 0, newGapsAtEnd: 0, newClashesAtEnd: 0,
+  pickAtEnd: 2, blockedAtEnd: 0, mostPickedAtEnd: 10 });
+
+// The same changes in the wrong order: renames before the creates open gaps that the next step closes.
+const WRONG = csv(`${HEADER},step`, [
+  "outboundhero,PLB,rename,2001,active,1200,PLB: SEGs (Cleaning Client),PLB: Other SEGs (Cleaning Client),1",
+  "cleaningoutbound,PLB,rename,2101,Active,900,PLB: Google + Custom (Cleaning Client),PLB: Gmail (Cleaning Client),1",
+  "outboundclean,PLC,rename,#2301,active,50,PLC: Gmail + Others,PLC: Gmail,1",
+  "outboundhero,PLB,create as draft,,,,,PLB: Proofpoint (Cleaning Client),2",
+  "outboundhero,PLB,Create as draft,,,,,PLB: Mimecast (Cleaning Client),2",
+  "outboundhero,PLB,create,,,,,PLB: Barracuda (Cleaning Client),2",
+  "app.outboundhero.co,PLB,create as draft,,,,,PLB: Cisco (Cleaning Client),2",
+  "cleaningoutbound,PLB,rename,2103,paused,0,PLB: SEGs (Cleaning Client),PLB: Other (Legacy) (Cleaning Client),2",
+  "https://personal.outboundclean.com/,plc,create as draft,,,,,PLC: Other (Legacy),2",
+]);
+const wrong = planOf(WRONG);
+eq("the wrong order: renaming SEGs to Other SEGs before the gateway campaigns exist opens a gateway gap on B2B; renaming the B2C "
+  + "catch-all before Other (Legacy) exists opens an \"other\" gap on B2C (a rename and a create alike); step 2 closes them",
+  [wrong.ok, wrong.steps.map((s) => [s.label, gapsOf(s), clashesOfStep(s)])],
+  [true, [["step 1", [["PLB", G1B, ["proofpoint", "mimecast", "barracuda", "cisco"]], ["PLB", G1C, ["other"]], ["PLC", G2C, ["other"]]], []], ["step 2", [], []]]]);
+eq("... the gap's labels are the campaign words", wrong.steps[0].newUnreceived.map((g) => g.labels),
+  [["Proofpoint", "Mimecast", "Barracuda", "Cisco"], ["Other (Legacy)"], ["Other (Legacy)"]]);
+eq("... the totals: one step opens gaps (6 lead buckets at once), none is left at the end", pick(wrong.totals, ["stepsWithNewGaps", "mostNewGaps", "newGapsAtEnd", "stepsWithNewClashes"]),
+  { stepsWithNewGaps: 1, mostNewGaps: 6, newGapsAtEnd: 0, stepsWithNewClashes: 0 });
+eq("... and both orders end in the same place", show(wrong.end), show(right.end));
+
+// A step that opens a clash; a clash the start already had is not new; a gap that stays open.
+const CLASHY = csv(HEADER, [
+  "outboundhero,PLB,create as draft,,,,,PLB: Outlook (Cleaning Client) v2",
+  "facilityreach,ZZTA,rename,1404,stopped,0,ZZTA: SEGs (Cleaning Client),ZZTA: Other SEGs (Cleaning Client)",
+]);
+const clashy = planOf(CLASHY);
+eq("a second Outlook campaign is a new clash; ZZTA's two Outlook campaigns clashed at the start (not new), and its renamed SEGs opens a gap that stays",
+  [clashy.ok, clashy.steps.map((s) => [s.label, gapsOf(s), clashesOfStep(s)])],
+  [true, [[`PLB on ${G1B}`, [], [["PLB", G1B, "outlook", ["outlook"], ["2002", "new-0001"]]]],
+    [`ZZTA on ${G2B}`, [["ZZTA", G2B, ["proofpoint", "mimecast", "barracuda", "cisco"]]], [["PLB", G1B, "outlook", ["outlook"], ["2002", "new-0001"]]]]]]);
+eq("... the clash's message keeps the audit's form", clashy.steps[0].newClashes.map((k) => k.message), [`2 Outlook campaigns on ${G1B}`]);
+eq("... the totals: open at the end, and PLB blocked by its clash", pick(clashy.totals, ["stepsWithNewGaps", "stepsWithNewClashes", "newGapsAtEnd", "newClashesAtEnd", "blockedAtEnd"]),
+  { stepsWithNewGaps: 1, stepsWithNewClashes: 2, newGapsAtEnd: 4, newClashesAtEnd: 1, blockedAtEnd: 2 });
+
+// A client install with no campaign at the start: creating its campaigns opens no gap.
+const fresh = planOf(csv(HEADER, ["outboundclean,PLB,create as draft,,,,,PLB: Gmail (Cleaning Client)"]));
+eq("a client install with no campaign at the start counts every bucket as taken by nobody, so a partial set there opens no gap",
+  [fresh.ok, fresh.steps.map((s) => gapsOf(s)), takersAfter(fresh.steps[0], "PLB", G2C)],
+  [true, [[]], [["gmail", "own", ["new-0001"]], ["outlook", null, []], ["other", null, []]]]);
+
+// --tag: only those clients' rows apply.
+const onlyPlc = planOf(WRONG, { tags: ["plc"] });
+eq("--tag: only PLC's rows apply (the others are counted), and only PLC is audited",
+  [onlyPlc.plan.rows, onlyPlc.plan.otherClients, onlyPlc.steps.map((s) => gapsOf(s)), onlyPlc.end.map((v) => v.tag)],
+  [2, 7, [[["PLC", G2C, ["other"]]], []], ["PLC"]]);
+
+// The checks: a plan that does not match the list is never simulated.
+const BAD = csv(HEADER, [
+  "outboundhero,PLB,rename,2001,active,1,PLB: SEG (Cleaning Client),PLB: Other SEGs (Cleaning Client)",
+  "outboundhero,PLB,rename,2999,active,1,PLB: Outlook (Cleaning Client),PLB: Outlook v2",
+  "outboundhero,PLB,create as draft,,,,,PLB: outlook  (cleaning client)",
+  "outboundhero,PLB,rename,2002,paused,1,PLB: Outlook (Cleaning Client),PLB: Outlook (Cleaning Client) v2",
+  "cleaningoutbound,PLB,archive,2101,active,1,PLB: Google + Custom (Cleaning Client),PLB: Gmail (Cleaning Client)",
+  "outbondhero,PLB,create,,,,,PLB: Gmail",
+  "cleaningoutbound,PLB,create as draft,,,,,ABC: Gmail (Cleaning Client)",
+  "facilityreach,PLC,create,,,,,PLC: Proofpoint",
+  "outboundhero,PLB,rename,2003,active,1,PLB: Google + Custom (Cleaning Client),PLB: Other SEGs (Cleaning Client)",
+  "outboundhero,PLB,rename,2003,active,1,PLB: Google + Custom (Cleaning Client),PLB: Google + Custom v2",
+  "outboundhero,ABC,rename,101,active,1,abc:  segs (cleaning client),ABC: Other SEGs (Cleaning Client)",
+  "facilityreach,PLC,create,,,,,PLC: Proofpoint",
+  "outboundhero,PLB,rename,2002,active,1,PLB: Outlook (Cleaning Client),QQQ: Outlook",
+  "facilityreach,PLC,rename,101,active,1,ABC: SEGs (Cleaning Client),PLC: SEGs",
+  "outboundhero,PLB,rename,,active,1,PLB: Outlook (Cleaning Client),PLB: Outlook v3",
+  "outboundhero,PLB,rename,2003,,1,PLB: Google + Custom (Cleaning Client),",
+  ",,,,,,,",
+]);
+const bad = planOf(BAD);
+eq("a plan that does not match: every problem with its line, in line order (a current name, an id, a taken name, a status, an action, an install, a client tag, "
+  + "a campaign renamed twice, a name created twice, two campaigns ending with one name), and nothing simulated",
+  [bad.ok, bad.problems, bad.steps, bad.totals], [false, [
+    "line 2: #2001 is named \"PLB: SEGs (Cleaning Client)\", not \"PLB: SEG (Cleaning Client)\"",
+    `line 2: after the plan "PLB: Other SEGs (Cleaning Client)" would also be the name of #2003 (renamed on line 10) on ${G1B}`,
+    `line 3: there is no campaign #2999 on ${G1B}`,
+    `line 4: ${G1B} has a campaign named "PLB: Outlook (Cleaning Client)" already (#2002, active)`,
+    "line 5: #2002 is active, not paused",
+    "line 6: the action \"archive\" is none of rename, create as draft, create",
+    "line 7: the install \"outbondhero\" is in no Bison group and has no campaign in the list",
+    "line 8: the new name \"ABC: Gmail (Cleaning Client)\" is ABC's, not PLB's",
+    `line 11: #2003 on ${G1B} is renamed on line 10 already`,
+    "line 13: \"PLC: Proofpoint\" is created on line 9 already",
+    "line 14: the new name \"QQQ: Outlook\" is QQQ's, not PLB's",
+    `line 14: #2002 on ${G1B} is renamed on line 5 already`,
+    `line 15: there is no campaign #101 on ${G2B}`,
+    "line 16: no campaign id to rename",
+    "line 17: no new name",
+    "line 17: #2003 on app.outboundhero.co is renamed on line 10 already",
+    "line 17: no status now for #2003",
+  ], [], null]);
+eq("... names compare with runs of spaces made one and case ignored (line 12 matched #101), and an archived campaign's name may be created again (line 9)",
+  bad.problems.filter((p) => /^line (9|12):/.test(p)), []);
+eq("a rename of another client's campaign is refused", planOf(csv(HEADER, ["outboundhero,PLB,rename,101,active,1,ABC: SEGs (Cleaning Client),PLB: SEGs"])).problems,
+  ["line 2: #101 is ABC's, not PLB's"]);
+
+// The text and the JSON.
+const wrongText = R.renderPlanText(wrong);
+eq("the text of a plan: the plan, the summary, each step's rows, takers, gaps and clashes, the verdicts", missingLines(wrongText, [
+  "ESP routing name audit, TASK-5B Step 2: Reply Router's planned changes (read-only)",
+  `Campaigns: fixtures, read ${AT}`,
+  "Plan: plan.csv: 9 rows (4 renames, 5 creates) in 2 steps, grouped by step",
+  "Clients: every client of the plan",
+  "steps 2, for 2 clients",
+  "steps that open a gap 1 (at most 6 lead buckets nobody takes at once)",
+  "steps that open a clash 0",
+  "still open at the end 0 lead buckets nobody takes, 0 clashes",
+  "new autopick at the end picks for 2 clients (at most 10 campaigns); blocked: 0",
+  "STEP 1 OF 2: step 1 (3 rows)",
+  `rename PLB on ${G1B} #2001 (active): PLB: SEGs (Cleaning Client) -> PLB: Other SEGs (Cleaning Client)`,
+  `PLB on ${G1B} (B2B) after this step:`,
+  `Proofpoint ${R.NOBODY}`,
+  "Other SEGs #2001 PLB: Other SEGs (Cleaning Client)",
+  `NEW GAP: PLB on ${G1B}: nobody takes Proofpoint, Mimecast, Barracuda, Cisco`,
+  `NEW GAP: PLB on ${G1C}: nobody takes Other (Legacy)`,
+  `NEW GAP: PLC on ${G2C}: nobody takes Other (Legacy)`,
+  "STEP 2 OF 2: step 2 (6 rows)",
+  `create PLB on ${G1B} #new-0001 (draft): PLB: Proofpoint (Cleaning Client)`,
+  "no new gap and no new clash",
+  "PLB",
+  "at the start: picks 5 campaigns on 2 installs, leaves out 1",
+  "at the end: picks 10 campaigns on 2 installs",
+]), []);
+eq("... a clash, a left-out campaign and --tag", [...missingLines(R.renderPlanText(clashy), [
+  `NEW CLASH: PLB: 2 Outlook campaigns on ${G1B} (#2002, #new-0001), over Outlook`,
+  `Outlook #2002 PLB: Outlook (Cleaning Client); #new-0001 PLB: Outlook (Cleaning Client) v2 <- CLASH`,
+  `at the end: blocked: 2 Outlook campaigns on ${G1B}, so tick the ones to use`,
+]), ...missingLines(wrongText, ["left out: #2103 PLB: SEGs (Cleaning Client): takes no lead on a B2C install"]),
+...missingLines(R.renderPlanText(planOf(RIGHT, { tags: ["PLB"] })), ["Clients: PLB (2 rows of other clients left out)"])], []);
+eq("... a plan that does not match: its problems and nothing else", [missingLines(R.renderPlanText(bad), [
+  "Plan: plan.csv: 15 rows (10 renames, 5 creates)",
+  "THE PLAN DOES NOT MATCH THE CAMPAIGN LIST (17 problems), SO NOTHING WAS SIMULATED",
+  "line 5: #2002 is active, not paused",
+]), R.renderPlanText(bad).includes("STEP")], [[], false]);
+eq("no plan text says undefined, null, NaN or [object …]",
+  [wrongText, R.renderPlanText(right), R.renderPlanText(clashy), R.renderPlanText(bad), R.renderPlanText(fresh), R.renderPlanText(onlyPlc)]
+    .filter((x) => /undefined|\bnull\b|NaN|\[object/.test(x)).length, 0);
+eq("the plan's JSON is plain data: it parses back to the same report", show(JSON.parse(JSON.stringify(wrong))), show(wrong));
+eq("... with these keys", Object.keys(wrong), ["source", "at", "tags", "plan", "ok", "problems", "start", "end", "steps", "totals"]);
+
+// ── J ────────────────────────────────────────────────────────────────────────
+
+section("J. the script end to end on synthetic files (every fetch refused)");
 // Each run: a fresh environment with no key in it, a temporary folder as its
 // working folder and home, and a fetch that refuses and says so.
 const BLOCK = `data:text/javascript,${encodeURIComponent(
@@ -734,8 +1010,52 @@ try {
   const tagged = run([`--from-file=${file}`, "--tag=qqq,nope"]);
   eq("--tag: only QQQ, and NOPE not found", [tagged.status, missingLines(tagged.out, ["Clients: QQQ, NOPE", "NOT FOUND: no live main campaign of NOPE"]), tagged.out.includes("ZZT1")],
     [0, [], false]);
-  const planned = run(["--planned", `--from-file=${file}`]);
-  eq("--planned: exit 1, not built yet", [planned.status, planned.out, /--planned is not built yet/.test(planned.err)], [1, "", true]);
+  // --planned on a synthetic campaign file: Reply Router's order, the wrong order, a plan that does not match.
+  const startFile = path.join(tmp, "plan-start.json");
+  fs.writeFileSync(startFile, JSON.stringify({ at: AT, campaigns: PLAN_START }));
+  const planFile = (name, text) => {
+    const p = path.join(tmp, name);
+    fs.writeFileSync(p, text);
+    return p;
+  };
+  const wrongFile = planFile("wrong.csv", WRONG);
+  const plannedReport = (text, p, opts = {}) => R.planReport(PLAN_START, R.parsePlan(text), { source: `file ${startFile}`, at: AT, file: p, ...opts });
+  const planned = run([`--from-file=${startFile}`, `--planned=${wrongFile}`]);
+  eq("--planned: exit 0, nothing on stderr, and the text is the plan's report", [planned.status, planned.err, planned.out === R.renderPlanText(plannedReport(WRONG, wrongFile))],
+    [0, "", true]);
+  const plannedJson = run(["--planned", wrongFile, "--from-file", startFile, "--json", "--tag=PLC"]);
+  let plannedParsed = null;
+  try {
+    plannedParsed = JSON.parse(plannedJson.out);
+  } catch {
+    plannedParsed = null;
+  }
+  eq("--planned --json --tag: exit 0, and the JSON is the report's for PLC only",
+    [plannedJson.status, show(plannedParsed) === show(JSON.parse(JSON.stringify(plannedReport(WRONG, wrongFile, { tags: ["PLC"] })))), plannedParsed?.plan?.rows],
+    [0, true, 2]);
+  const badFile = planFile("bad.csv", BAD);
+  const plannedBad = run([`--from-file=${startFile}`, `--planned=${badFile}`]);
+  eq("--planned with a plan that does not match: exit 1; the problems on stdout, in full; why on stderr",
+    [plannedBad.status, plannedBad.out === R.renderPlanText(plannedReport(BAD, badFile)), /the plan does not match the campaign list \(17 problems\)/.test(plannedBad.err)],
+    [1, true, true]);
+  const plannedBadJson = run([`--from-file=${startFile}`, `--planned=${badFile}`, "--json"]);
+  let badParsed = null;
+  try {
+    badParsed = JSON.parse(plannedBadJson.out);
+  } catch {
+    badParsed = null;
+  }
+  eq("... and with --json: exit 1, the JSON says not ok, with its problems", [plannedBadJson.status, badParsed?.ok, badParsed?.problems?.length], [1, false, 17]);
+  const noPlan = run([`--from-file=${startFile}`, `--planned=${path.join(tmp, "missing.csv")}`]);
+  const brokenPlan = run([`--from-file=${startFile}`, `--planned=${planFile("broken.csv", `${HEADER}\n"x,1\n`)}`]);
+  const shapelessPlan = run([`--from-file=${startFile}`, `--planned=${planFile("shapeless.csv", "install,client\n")}`]);
+  eq("--planned with a plan that is not there, not CSV, or without a needed column: exit 1 before any read, nothing on stdout",
+    [noPlan.status, /cannot read .*missing\.csv \(ENOENT\)/.test(noPlan.err), brokenPlan.status, /not a readable CSV \(CSV_QUOTE_NOT_CLOSED/.test(brokenPlan.err),
+      shapelessPlan.status, /the header has no "action", "campaign id"/.test(shapelessPlan.err), [noPlan.out, brokenPlan.out, shapelessPlan.out].join("")],
+    [1, true, 1, true, 1, true, ""]);
+  const plannedNoKeys = run([`--planned=${wrongFile}`]);
+  eq("--planned without --from-file reads Bison: without keys, exit 1 before any read", [plannedNoKeys.status, plannedNoKeys.err.includes("EMAILBISON_KEYS is required")],
+    [1, true]);
   const missing = run([`--from-file=${path.join(tmp, "missing.json")}`]);
   eq("a file that is not there: exit 1", [missing.status, /cannot read .*missing\.json \(ENOENT\)/.test(missing.err)], [1, true]);
   fs.writeFileSync(path.join(tmp, "bad.json"), "not json");

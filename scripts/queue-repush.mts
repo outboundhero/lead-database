@@ -24,9 +24,11 @@
 // an ESP bucket but no routing stamp is refused (see the check where the
 // template is read), and the run ends with exit code 1. Such a template
 // predates that routing. A template with routing stamps (commit B on) is
-// copied as it is, and one with no bucket as before.
+// copied as it is, and one with no bucket as before. A refill, swap or bounce
+// re-push batch is never the template: it names one campaign its script chose.
 import { Client } from "pg";
 import { scoringStatusFor } from "./lib/enrich/fit-push.mjs";
+import { SCRIPT_BATCH_SOURCES } from "./lib/push-side.mjs";
 
 const argv = process.argv.slice(2);
 const flag = (n: string) => {
@@ -169,16 +171,24 @@ for (const r of rows) {
   // one-sided re-push for that client: its own batch becomes the newest and
   // has no campaigns for the other side (2026-09-25: DO/b2c and JPHO/b2c were
   // skipped that way).
+  // A refill, swap or bounce re-push batch (push_options.source, the sources
+  // of SCRIPT_BATCH_SOURCES) is never the template: it names the one campaign
+  // its script chose for its contacts, not the client's split. From TASK-5B
+  // commit B on, the refill's new-lead batches and the re-push's carry that
+  // campaign's routing stamp, which takes only its own buckets: copied, every
+  // other lead would be skipped, and a lead this script saw skipped is never
+  // queued again (the query above).
   const [src] = await q(
     `select b.id::text as batch_id, b.campaigns, ct.b2b_instance, ct.b2c_instance
        from push_batches b left join client_tags ct on ct.tag = b.client_tag
       where b.client_tag = $1
+        and coalesce(b.push_options->>'source', '') <> all($3::text[])
         and exists (
           select 1 from jsonb_array_elements(b.campaigns) cc
            where coalesce(cc->>'side',
                           case when cc->>'instance_url' = ct.b2b_instance then 'b2b'
                                when cc->>'instance_url' = ct.b2c_instance then 'b2c' end) = $2)
-      order by b.created_at desc limit 1`, [r.client_tag, r.side]);
+      order by b.created_at desc limit 1`, [r.client_tag, r.side, [...SCRIPT_BATCH_SOURCES]]);
   if (!src) { console.log(`  ${r.client_tag}: no campaign template — skipped`); continue; }
   const want = r.side === "b2b" ? src.b2b_instance : src.b2c_instance;
   type Camp = { id: string | number; instance_url?: string; side?: string; bucket?: string; name?: string; routing?: unknown };

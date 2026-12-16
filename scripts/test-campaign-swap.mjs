@@ -7,7 +7,8 @@
 //
 // LOCAL DATABASE ONLY, with 145, 146, 152, 155 and 160 applied: made-up
 // clients SWQA to SWQH (named "Made-up swq ..."), made-up leads
-// (swq-…@swq.example.test, and swq-… at one freemail domain), all in West
+// (swq-…@swq.example.test, and swq-… at two freemail domains read from
+// freemail_domains: one of Gmail's and one of another provider's), all in West
 // Virginia, which no other local lead may be in; made-up pushes, trims, swaps
 // and bounce-recovery rows, all removed at the end (and any a cut-off run
 // left). The switches campaign_cap, campaign_swap, replyrouter_lists and
@@ -31,7 +32,7 @@
 //   P. the rules, one by one, with the in-flight count by the push worker's
 //      routing reader (TASK-5B Step 2, commit A: today's stamps as before,
 //      routing stamps, a batch that names the per-provider campaigns without
-//      one) and the A swap guard's rule (newSetWhy)
+//      one), and commit B's mark on the swap's batches (A's guard is gone)
 //   D. the plan (--swap --dry-run): what waits per campaign after every check a
 //      push makes, T F W and need, every reason a campaign is left alone, the
 //      look at the newest contacts with every keep reason; the confirm refusals
@@ -49,12 +50,15 @@
 //      leads in and marked new, a count that trails the removal (nothing
 //      removed twice), a lead held again at the cap goes back in, a push of
 //      another kind opening meanwhile (busy under the lock), the settle
-//   H. the A swap guard (TASK-5B Step 2, commit A): a client with a live main
-//      campaign named for the per-provider routing is left alone before
-//      anything is taken out or put back: by the plan, by the run of a plan
-//      made before that name appeared, when the campaign itself is renamed as
-//      the run reads it, by the daily run and by the undo; the trim is not
-//      guarded
+//   H. the per-provider routing (TASK-5B Step 2, commit B), after Reply
+//      Router's changeover: each waiting new lead waits for, and is queued
+//      into, the campaign of its own bucket (B2B by its ESP: the renamed old
+//      SEGs keeps only the gateways with no campaign of their own; B2C by its
+//      address: the renamed old catch-all keeps only gmail), one with no
+//      campaign of its bucket waits; the undo puts each contact back the same
+//      way (one found by address too); a campaign renamed to a name of another
+//      bucket while the run works is left alone before its walk, and the next
+//      run routes by the new name; every batch carries commit B's mark
 //   N. nothing reached the network, everything removed
 
 import pg from "pg";
@@ -70,13 +74,15 @@ import { CAP_REASON } from "./lib/campaign-cap.mjs";
 import { PER_CALL_MAX, FLUSH_AFTER_MS, pickVerdict } from "./lib/campaign-cap-trim.mjs";
 import { REFILL_LEASE_KEY } from "./lib/campaign-refill.mjs";
 import { NEW_LEAD_SOURCES as SOURCES_PLAIN, REFILL_SOURCE, RR_HARD_RESET_SOURCE, SWAP_SOURCE } from "./lib/cap-push-sources.mjs";
+import * as swapRules from "./lib/campaign-swap.mjs";
 import {
   KEEP, NEW_LEAD_SOURCES, PUT_BACK_SOURCES, RESTORED_DAYS, SWAP_DEFAULTS, SWAP_SKIP_STATUSES, TRAIL_SLACK,
-  batchOutcome, countTrailing, inFlightTargets, newSetWhy, nurtureWhy, swapKeepWhy, swapNeed, swapPushOptions, swapSettings, trimKeepWhy,
+  batchOutcome, countTrailing, inFlightTargets, nurtureWhy, swapKeepWhy, swapNeed, swapPushOptions, swapSettings, trimKeepWhy,
   undoPushOptions,
 } from "./lib/campaign-swap.mjs";
 import { PROMOTE_PUSH_SOURCE } from "./lib/enrich/promote-push.mjs";
 import { REPUSH_SOURCE } from "./lib/bounce-recovery-source.mjs";
+import { espBucket } from "./lib/esp-bucket.mjs";
 import { STALE_SCRIPT_REASON, staleScriptBatchReason } from "./lib/push-side.mjs";
 
 const url = localDatabaseUrl();
@@ -311,13 +317,16 @@ const planIdOf = (out) => /plan id: ([0-9a-f-]{36})/.exec(out)?.[1] ?? /swap ([0
 
 // ── The made-up world ────────────────────────────────────────────────────────
 
-let FREE = null;
+let FREE = null;                                     // a freemail domain of the B2C "other" bucket
+let GMAIL_FREE = null;                               // ... and one of Gmail's
 const ids = new Map();                              // a lead's name -> its uuid
 const leadId = (name) => {
   if (!ids.has(name)) ids.set(name, `${RUN}00-0000-4000-8000-${String(ids.size + 1).padStart(12, "0")}`);
   return ids.get(name);
 };
 const emailOf = (name, b2c = false) => `swq-${RUN}-${name.toLowerCase()}@${b2c ? FREE : HOST}`;
+/** A made-up address at a Gmail domain (part H). */
+const gmailOf = (name) => `swq-${RUN}-${name.toLowerCase()}@${GMAIL_FREE}`;
 const MIXED = 1112;                                  // Bison spells this one with capitals
 const bisonEmail = (bid, b2c = false) => {
   const e = emailOf(`b${bid}`, b2c);
@@ -439,7 +448,7 @@ function buildBison() {
 async function seed() {
   writeFileSync(STATE_FILE, JSON.stringify(buildBison()));
   for (const tag of TAGS) {
-    await client(tag, tag === "SWQA" ? { b2c: I2 } : tag === "SWQD" ? { status: "Churned" } : tag === "SWQE" ? { b2b: I3 } : {});
+    await client(tag, tag === "SWQA" || tag === "SWQH" ? { b2c: I2 } : tag === "SWQD" ? { status: "Churned" } : tag === "SWQE" ? { b2b: I3 } : {});
   }
   FIX_RUN = (await one(`INSERT INTO campaign_cap_trim_runs (cap_limit, run_by, kind) VALUES ($1, $2, 'trim') RETURNING id`, [LIMIT, BY])).id;
   const c101 = camp(I1, 101, { bucket: "default" });
@@ -485,7 +494,10 @@ async function seed() {
 
   // The new leads held at the cap, each in its own push (oldest first: N1, N2, N3, N11).
   const fresh = async (name, extra = {}) => lead(name, extra);
-  for (const n of ["N2", "N3", "N4", "N5", "N6", "N7", "N8", "N11", "N12", "N13", "N14", "N15"]) await fresh(n);
+  for (const n of ["N2", "N3", "N4", "N5", "N6", "N7", "N8", "N11", "N14", "N15"]) await fresh(n);
+  // A lead waits for the campaign of its own ESP bucket (TASK-5B Step 2): N12 is held for the Outlook campaign, N13 for the SEGs one.
+  await fresh("N12", { esp: "Microsoft / Outlook" });
+  await fresh("N13", { esp: "Proofpoint" });
   await fresh("N1", { source: "Email Bison" });                                    // reused by A3's rule, but held in a promotion push
   await fresh("N9", { state: "TX" });                                              // outside the client's places
   await fresh("N10", { source: "Email Bison" });                                   // a reused lead held by an export
@@ -542,8 +554,9 @@ async function seed() {
                     ON CONFLICT (email) DO UPDATE SET blocked = true`, [emailOf("N14")]);
 
   // SWQB (left out), SWQC (a reset running), SWQD (churned), SWQF (trailing, recent, nothing may go).
+  const espOf = { NF2: "Microsoft / Outlook", NF3: "Barracuda" };                  // held for SWQF's Outlook and SEGs campaigns
   for (const [tag, name, cid] of [["SWQB", "NB1", 111], ["SWQC", "NC1", 121], ["SWQD", "ND1", 131], ["SWQF", "NF1", 141], ["SWQF", "NF2", 142], ["SWQF", "NF3", 143]]) {
-    await fresh(name);
+    await fresh(name, espOf[name] ? { esp: espOf[name] } : {});
     await held(name, cid, { tag, hoursAgo: 90 });
   }
   await trimRow(I1, 141, { tag: "SWQF", removed: 200, totalBefore: 500, hoursAgo: 3 });      // took 200 out 3 hours ago; Bison still says 500
@@ -609,7 +622,8 @@ async function cleanup() {
   await pool.query(`DELETE FROM client_tags WHERE tag = ANY ($1) AND name LIKE 'Made-up swq%'`, [TAGS]);
   await pool.query(`DELETE FROM rr_exclusions WHERE email LIKE 'swq-%'`);
   await pool.query(`DELETE FROM suppressed_emails WHERE email LIKE 'swq-%'`);
-  await pool.query(`DELETE FROM leads WHERE email LIKE 'swq-%' AND (email LIKE $1 OR email LIKE $2)`, [`%@${HOST}`, `%@${FREE ?? HOST}`]);
+  await pool.query(`DELETE FROM leads WHERE email LIKE 'swq-%' AND split_part(email, '@', 2) = ANY ($1::text[])`,
+    [[HOST, FREE, GMAIL_FREE].filter(Boolean)]);
   await pool.query(`DELETE FROM worker_locks WHERE key IN ('campaign-cap-trim', $1)`, [REFILL_LEASE_KEY]);
 }
 
@@ -710,34 +724,8 @@ function partP() {
   check("... a batch with no bucket and no stamp (a swap's, a refill's) still counts every lead of its side for its campaign, whatever its name",
     same(fly([named[1]], "a@co.example", "Google"), ["one.example#32"]) && same(fly([named[1]], "a@freemail.example.test", "Google"), []));
 
-  // The A swap guard's rule.
-  const cl = { tag: "ABC", b2b: "one.example", b2c: "two.example" };
-  const mine = (id, inst, name, status = "active") => ({ id, name, status, instance_url: inst });
-  const OLD = [mine(1, "one.example", "ABC: Google + Custom (Made-up)"), mine(2, "one.example", "ABC: Outlook (Made-up)"), mine(3, "one.example", "ABC: SEGs (Made-up)"),
-    mine(4, "one.example", "ABC: Spring Event Ask"), mine(5, "one.example", "ABC: Gmail (Made-up)"), mine(6, "two.example", "ABC: Gmail + Others (Made-up)"),
-    mine(7, "two.example", "ABC: Outlook (Made-up)"), mine(8, "two.example", "ABC: SEGs (Made-up)"), mine(9, "two.example", "ABC: Spring Other Ask")];
-  const guard = (extra) => newSetWhy([...OLD, ...extra], cl);
-  check("newSetWhy (the A swap guard): a client whose live campaigns all have today's names is not left alone (Gmail on its B2B install is Google + Custom)",
-    guard([]) === null && newSetWhy([], cl) === null && newSetWhy([mine(10, "one.example", "ABC: Mimecast")], { tag: "ABC", b2b: null, b2c: null }) === null);
-  check("... one live main campaign named for the per-provider routing on its install's side leaves it alone (paused counts), naming the campaign",
-    guard([mine(171, "one.example", "ABC: Proofpoint (Made-up)", "paused")]) ===
-      'ABC has a campaign named for the per-provider routing (#171 "ABC: Proofpoint (Made-up)"), which this swap cannot route: run the swap from commit B',
-    guard([mine(171, "one.example", "ABC: Proofpoint (Made-up)", "paused")]));
-  const NEW_NAMES = [["one.example", "ABC: Mimecast (Made-up)"], ["one.example", "ABC: Barracuda"], ["one.example", "ABC: Cisco (Made-up)"],
-    ["one.example", "ABC: Other SEGs (Made-up)"], ["two.example", "ABC: Gmail (Made-up)"], ["two.example", "ABC: Other (Legacy) (Made-up)"], ["two.example", "ABC: Others"]];
-  check("... every name of the new set, read on its install's side: Mimecast, Barracuda, Cisco, Other SEGs on B2B; Gmail, Other (Legacy) and an old \"Others\" on B2C",
-    NEW_NAMES.every(([inst, name]) => /run the swap from commit B$/.test(guard([mine(10, inst, name)]) ?? "")),
-    JSON.stringify(NEW_NAMES.filter(([inst, name]) => guard([mine(10, inst, name)]) === null)));
-  const NOT = [mine(10, "one.example", "ABC: Gmail"), mine(10, "two.example", "ABC: Mimecast (Made-up)"), mine(10, "one.example", "ABC: Mimecast (Made-up)", "archived"),
-    mine(10, "one.example", "ABC: Proofpoint", "completed"), mine(10, "one.example", "ABC: Mimecast [Nurture 1] (Made-up)"),
-    mine(10, "one.example", "XYZ: Mimecast (Made-up)"), mine(10, "three.example", "ABC: Mimecast (Made-up)")];
-  check("... but not a name its install's side reads otherwise (Gmail on B2B; a gateway on B2C takes nothing), nor a finished or Nurture campaign, another client's, or one on another install",
-    NOT.every((c) => guard([c]) === null), JSON.stringify(NOT.filter((c) => guard([c]) !== null)));
-  const many = guard([mine(44, "two.example", "ABC: Gmail"), mine(42, "one.example", "ABC: Mimecast"), mine(41, "https://ONE.example/", "ABC: Cisco"),
-    mine(43, "one.example", "ABC: Barracuda")]);
-  check("... several are counted, the first three named by install and id (an install spelled with its scheme is the same install)",
-    many === 'ABC has 4 campaigns named for the per-provider routing (#41 "ABC: Cisco", #42 "ABC: Mimecast", #43 "ABC: Barracuda" and 1 more), ' +
-      "which this swap cannot route: run the swap from commit B", many);
+  // Commit A's swap guard (newSetWhy: the swap left alone a client with a campaign named for the per-provider routing) is gone in commit B.
+  check("commit B: the swap no longer has commit A's guard (it routes each lead by its own bucket instead)", !("newSetWhy" in swapRules));
   check("batchOutcome: a finished batch's placed, held again (cap holds, a cancel's leftovers) and refused; null while it runs",
     sameJson(batchOutcome({ status: "complete", selected: 5, items: 4, sent: 2, held: 1, pending: 0, pushing: 0 }), { placed: 2, heldAgain: 1, refused: 2 }) &&
       sameJson(batchOutcome({ status: "cancelled", selected: 5, items: 2, sent: 1, held: 0, pending: 1, pushing: 0 }), { placed: 1, heldAgain: 4, refused: 0 }) &&
@@ -745,14 +733,16 @@ function partP() {
       batchOutcome({ status: "cancelled", selected: 5, items: 5, sent: 1, held: 0, pending: 0, pushing: 1 }) === null);
   const o = swapPushOptions({ runId: "r", trimId: 9 });
   const u = undoPushOptions({ runId: "r" });
-  check("a swap batch is forced, new leads only, never a lead already sent to the client; the undo's put-back is the refill's shape",
+  check("a swap batch is forced, new leads only, never a lead already sent to the client; the undo's put-back is the refill's shape; both carry commit B's mark (routing 2)",
     o.source === "swap" && o.kind === "new" && o.force === true && o.skipAlreadySent === true && o.run === "r" && o.trim_id === 9 &&
-      u.source === "refill" && u.kind === "putback" && u.swap_undo === "r" && !("skipAlreadySent" in u) && u.force === true);
-  check("commit A's swap batches carry no routing mark, so the worker cancels one that names a campaign of the per-provider set; " +
-      "it does so only once the swap has taken contacts out, hence the guard before the walk",
-    !("routing" in o) && !("routing" in u) && staleScriptBatchReason({ push_options: o, campaigns: [named[1]] }) === STALE_SCRIPT_REASON &&
-      staleScriptBatchReason({ push_options: u, campaigns: [named[1]] }) === STALE_SCRIPT_REASON &&
-      staleScriptBatchReason({ push_options: o, campaigns: [named[0]] }) === null);
+      u.source === "refill" && u.kind === "putback" && u.swap_undo === "r" && !("skipAlreadySent" in u) && u.force === true &&
+      o.routing === 2 && u.routing === 2);
+  check("... so the worker's stop for scripts from older checkouts lets them through, also naming a campaign of the per-provider set; " +
+      "without the mark it would cancel such a batch (a swap from a checkout older than commit B)",
+    staleScriptBatchReason({ push_options: o, campaigns: [named[1]] }) === null && staleScriptBatchReason({ push_options: u, campaigns: [named[1]] }) === null &&
+      staleScriptBatchReason({ push_options: { ...o, routing: undefined }, campaigns: [named[1]] }) === STALE_SCRIPT_REASON &&
+      staleScriptBatchReason({ push_options: { ...u, routing: undefined }, campaigns: [named[1]] }) === STALE_SCRIPT_REASON &&
+      staleScriptBatchReason({ push_options: { ...o, routing: undefined }, campaigns: [named[0]] }) === null);
   check("the new-lead sources are promotion's (the client runs' push uses it too) and the swap's; the plain module matches",
     same([...NEW_LEAD_SOURCES], [PROMOTE_PUSH_SOURCE, "swap"]) && same([...SOURCES_PLAIN], [...NEW_LEAD_SOURCES]) && SWAP_SOURCE === "swap" &&
       REFILL_SOURCE === "refill" && RR_HARD_RESET_SOURCE === "reply-router-hard-reset" && same([...PUT_BACK_SOURCES], ["refill", REPUSH_SOURCE]) &&
@@ -1089,98 +1079,115 @@ async function partE() {
                    WHERE b.client_tag = 'SWQE' AND b.push_options->>'source' = 'swap' AND i.status = 'sent'`)).n === 3, JSON.stringify(last) + w2.out.slice(-1000));
 }
 
-// ── H. The A swap guard (TASK-5B Step 2, commit A) ───────────────────────────
+// ── H. The per-provider routing (TASK-5B Step 2, commit B) ───────────────────
 
 async function partH() {
-  section("H. The A swap guard: a client with a campaign named for the per-provider routing is left alone");
-  // SWQH (install one is its B2B install): #171 over the cap (22 in, none of
-  // them listed), and one new lead held at the cap for it by a promotion push.
-  const NAME = "SWQH: Google + Custom (Made-up)";
+  section("H. The per-provider routing: each waiting new lead, and each contact the undo puts back, to the campaign of its own bucket (TASK-5B Step 2, commit B)");
+  // SWQH after Reply Router's changeover. Install one (B2B): its old SEGs renamed Other SEGs (#171, 19 in) next to a
+  // Proofpoint draft (#172), no Mimecast campaign. Install two (B2C): its old catch-all renamed Gmail (#271) and its old
+  // SEGs renamed Other (Legacy) (#272), 10 in each. Each lead was held at the cap for the old campaign (#171 or #271).
+  const OTHER_SEGS = "SWQH: Other SEGs (Made-up)";
   const PP = "SWQH: Proofpoint (Made-up)";
-  const MC = "SWQH: Mimecast (Made-up)";
-  const K = `${I1}#171`;
-  editState((s) => { s.installs[I1].campaigns["171"] = { name: NAME, status: "active", members: [], pad: 22 }; });
-  await lead("NH1");
+  const GM = "SWQH: Gmail (Made-up)";
+  const OL = "SWQH: Other (Legacy) (Made-up)";
+  editState((s) => {
+    s.installs[I1].campaigns["171"] = { name: OTHER_SEGS, status: "active", members: [], pad: 19 };
+    s.installs[I1].campaigns["172"] = { name: PP, status: "draft", members: [], pad: 0 };
+    s.installs[I2].campaigns["271"] = { name: GM, status: "active", members: [], pad: 10 };
+    s.installs[I2].campaigns["272"] = { name: OL, status: "active", members: [], pad: 10 };
+  });
+  await lead("NH1", { esp: "Proofpoint" });                                        // its own campaign: the Proofpoint draft
+  await lead("NH2", { esp: "Sophos" });                                            // a gateway with no campaign of its own: Other SEGs
+  await lead("NH3", { esp: "Mimecast" });                                          // no Mimecast campaign, no SEGs catch-all: waits
+  await lead("NH4", { b2c: true, email: gmailOf("NH4") });                         // gmail: Gmail (the renamed old catch-all)
+  await lead("NH5", { b2c: true, esp: "Microsoft / Outlook" });                    // another freemail address: Other (Legacy) (its ESP is not read)
   const hb = await batch("SWQH", [camp(I1, 171)], { hoursAgo: 90, source: "promote" });
-  await item(hb, "NH1", hold(I1, 171));
-  const why = (id, name) => `SWQH has a campaign named for the per-provider routing (#${id} "${name}"), which this swap cannot route: run the swap from commit B`;
-  const of171 = (step) => logOf(step).filter((e) => e.path.startsWith("/api/campaigns/171"));
-  const rowIn = async (out) => { const id = planIdOf(out); return id ? (await rowsOf(id)).get(K) ?? null : null; };
+  for (const n of ["NH1", "NH2", "NH3"]) await item(hb, n, hold(I1, 171));
+  const hc = await batch("SWQH", [camp(I2, 271, { side: "b2c" })], { hoursAgo: 80, source: "promote" });
+  await item(hc, "NH4", { ...hold(I2, 271), email: gmailOf("NH4") });
+  await item(hc, "NH5", { ...hold(I2, 271), b2c: true });
+  const K171 = `${I1}#171`;
+  const NH3_WHY = "its campaign takes no Mimecast lead now, and SWQH has no live Mimecast campaign on that install";
 
   const h1 = tool("H1", ["--swap", "--dry-run", "--tag=SWQH"]);
-  const p1 = planIdOf(h1.out);
-  const r1 = await rowIn(h1.out);
-  check("H1: with today's names the guard changes nothing: #171 is planned (22 in, 1 waiting: 3 to take out)",
-    h1.status === 0 && r1?.status === "planned" && r1.planned === 3 && r1.waiting_new === 1 && r1.why === null, JSON.stringify(r1) + h1.out.slice(-1200));
+  const r1 = planIdOf(h1.out) ? await rowsOf(planIdOf(h1.out)) : new Map();
+  const w1 = (k) => r1.get(k)?.waiting_new ?? null;
+  check("H1: the plan counts each waiting lead for the campaign of its own bucket: Proofpoint for the Proofpoint draft, the other gateway for Other SEGs, " +
+      "gmail for Gmail, another address for Other (Legacy); the Mimecast lead is named, not counted (no campaign takes it)",
+    h1.status === 0 && w1(K171) === 1 && w1(`${I1}#172`) === 1 && w1(`${I2}#271`) === 1 && w1(`${I2}#272`) === 1 && r1.size === 4 &&
+      [...r1.values()].every((r) => r.status === "planned" && r.planned === 0) && h1.out.includes(`SWQH: 1 ${NH3_WHY}`),
+    JSON.stringify([...r1].map(([k, r]) => [k, r.status, r.waiting_new, r.planned, r.why])) + h1.out.slice(-1200));
 
-  // A Proofpoint campaign of SWQH's appears after the plan (paused: it still counts).
-  editState((s) => { s.installs[I1].campaigns["172"] = { name: PP, status: "paused", members: [], pad: 0 }; });
-  const h2 = tool("H2", ["--swap", `--confirm=${p1}`]);
-  const r2 = p1 ? (await rowsOf(p1)).get(K) : null;
-  check("H2: --swap --confirm of the plan made before it leaves SWQH alone before #171 is even read: skipped with why, nothing removed or queued",
-    h2.status === 0 && r2?.status === "skipped" && r2.why === why(172, PP) && r2.removed === 0 && r2.queued === 0 && of171("H2").length === 0 &&
-      deletes(logOf("H2")).length === 0 && (await swapBatches("SWQH")).length === 0, JSON.stringify(r2) + h2.out.slice(-1500));
+  const h2 = tool("H2", ["--swap", "--auto", "--tag=SWQH"]);
+  const sb = await swapBatches("SWQH");
+  const into = (cid) => sb.filter((b) => b.campaigns[0]?.id === String(cid)).map((b) => (b.selected_ids ?? []).map(nameOfId));
+  check("H2: the daily run queues each lead into the campaign of its own bucket (room enough: nothing taken out); the Mimecast lead waits",
+    h2.status === 0 && sb.length === 4 && same(into(171), [["NH2"]]) && same(into(172), [["NH1"]]) && same(into(271), [["NH4"]]) && same(into(272), [["NH5"]]) &&
+      !sb.some((b) => (b.selected_ids ?? []).map(nameOfId).includes("NH3")) && deletes(logOf("H2")).length === 0,
+    JSON.stringify(sb.map((b) => [b.campaigns[0]?.id, (b.selected_ids ?? []).map(nameOfId)])) + h2.out.slice(-1500));
+  check("... each batch names its one campaign with its side and no bucket or routing stamp, and carries commit B's mark (routing 2), which the worker lets through",
+    sb.length === 4 && sb.every((b) => b.campaigns.length === 1 && !("bucket" in b.campaigns[0]) && !("routing" in b.campaigns[0]) &&
+      b.campaigns[0].side === (b.campaigns[0].instance_url === I2 ? "b2c" : "b2b") && b.push_options?.routing === 2 && b.push_options?.source === "swap" &&
+      staleScriptBatchReason(b, () => null) === null) && sameJson(sb.find((b) => b.campaigns[0].id === "172")?.campaigns, [{ id: "172", name: PP, instance_url: I1, side: "b2b" }]),
+    JSON.stringify(sb.map((b) => [b.campaigns, b.push_options])));
 
-  const h3 = tool("H3", ["--swap", "--dry-run", "--tag=SWQH"]);
-  const r3 = await rowIn(h3.out);
-  check("H3: the plan leaves SWQH alone with why: its waiting lead is counted, its contacts are not looked at",
-    h3.status === 0 && r3?.status === "skipped" && r3.why === why(172, PP) && r3.waiting_new === 1 && r3.planned === 0 && of171("H3").length === 0,
-    JSON.stringify(r3) + h3.out.slice(-1200));
-
-  const h4 = tool("H4", ["--swap", "--auto", "--tag=SWQH"]);
-  const run4 = (await swapRuns()).at(-1);
-  const r4 = run4 ? (await rowsOf(run4.id)).get(K) : null;
-  check("H4: so does the daily run: no removal, no batch, the why in its output",
-    h4.status === 0 && r4?.status === "skipped" && r4.why === why(172, PP) && h4.out.includes(why(172, PP)) && of171("H4").length === 0 &&
-      deletes(logOf("H4")).length === 0 && (await swapBatches("SWQH")).length === 0, JSON.stringify(r4) + h4.out.slice(-1200));
-
-  const h5 = tool("H5", ["--dry-run", `--campaign=${K}`]);
-  const r5 = await rowIn(h5.out);
-  check("H5: the trim is not guarded: its plan still takes #171's excess (2)",
-    h5.status === 0 && r5?.status === "planned" && r5.planned === 2 && r5.why === null, JSON.stringify(r5) + h5.out.slice(-1200));
-
-  // The Proofpoint campaign archived (it no longer counts), a new plan, then
-  // #171 itself renamed into the new set as the run reads it, after the run
-  // read Bison's campaign lists.
-  editState((s) => { s.installs[I1].campaigns["172"].status = "archived"; });
-  const h6 = tool("H6", ["--swap", "--dry-run", "--tag=SWQH"]);
-  const p6 = planIdOf(h6.out);
-  const r6 = await rowIn(h6.out);
-  check("H6: an archived campaign of the new set does not count: #171 is planned again",
-    h6.status === 0 && r6?.status === "planned" && r6.planned === 3 && r6.why === null, JSON.stringify(r6) + h6.out.slice(-1200));
-  editState((s) => { s.faults[K] = { renameOnGet: { step: "H7", name: MC } }; });
-  const h7 = tool("H7", ["--swap", `--confirm=${p6}`]);
-  const r7 = p6 ? (await rowsOf(p6)).get(K) : null;
-  check("H7: #171 renamed into the new set since the run read the lists: left alone as it is read, before its walk: nothing removed or queued",
-    h7.status === 0 && r7?.status === "skipped" && r7.why === why(171, MC) && r7.removed === 0 &&
-      of171("H7").some((e) => e.path === "/api/campaigns/171") && !of171("H7").some((e) => e.path.endsWith("/leads")) &&
-      deletes(logOf("H7")).length === 0 && (await swapBatches("SWQH")).length === 0, JSON.stringify(r7) + h7.out.slice(-1500));
-
-  // The undo of a swap that took one of SWQH's contacts out of #171 (the run made up as a swap leaves it).
+  // The undo of a swap that took four of SWQH's contacts out (the run made up as a swap leaves it): out of Other SEGs a
+  // Proofpoint one, a Sophos one and a Proofpoint one whose row has no lead id (found by address); out of Gmail another address.
   const undoRun = (await one(`INSERT INTO campaign_cap_trim_runs (kind, cap_limit, run_by, confirmed_at, finished_at)
                                VALUES ('swap', $1, $2, now(), now()) RETURNING id::text AS id`, [LIMIT, BY])).id;
-  const trimId = (await one(
+  const trimOf = async (inst, cid, name) => (await one(
     `INSERT INTO campaign_cap_trims (run_id, instance_url, campaign_id, campaign_name, client_tag, total_at_plan, planned, status, removed, started_at, updated_at)
-     VALUES ($1, $2, '171', $3, 'SWQH', 22, 1, 'done', 1, now() - interval '3 hours', now() - interval '3 hours') RETURNING id`, [undoRun, I1, NAME])).id;
-  await lead("bH1", { source: "Email Bison", email: bisonEmail(1701) });
-  await pool.query(
-    `INSERT INTO campaign_cap_backlog (trim_id, client_tag, instance_url, campaign_id, bison_lead_id, email, lead_id, status, reason, removed_at)
-     VALUES ($1, 'SWQH', $2, '171', 1701, $3, $4, 'waiting', 'swapped', now() - interval '3 hours')`, [trimId, I1, bisonEmail(1701), leadId("bH1")]);
-  const undoBatches = () => all(`SELECT * FROM push_batches WHERE client_tag = 'SWQH' AND push_options->>'swap_undo' = $1`, [undoRun]);
-  const contact = () => one(`SELECT status, refill_batch_id::text AS batch FROM campaign_cap_backlog WHERE trim_id = $1`, [trimId]);
-  editState((s) => { s.installs[I1].campaigns["171"].pad = 10; });                // room for it: only the guard can keep it out
-  const h8 = tool("H8", [`--swap-undo=${undoRun}`]);
-  check("H8: the undo keeps SWQH's contact waiting while #171 is named for the per-provider routing, room or not: nothing queued back",
-    h8.status === 0 && h8.out.includes(`SWQH: 1 contact stay waiting: ${why(171, MC)}`) && (await undoBatches()).length === 0 &&
-      (await contact())?.status === "waiting" && !logOf("H8").some((e) => e.method !== "GET"), h8.out.slice(-1500));
-  editState((s) => { s.installs[I1].campaigns["171"].name = NAME; });
-  const h9 = tool("H9", [`--swap-undo=${undoRun}`]);
-  const back = await undoBatches();
-  const c9 = await contact();
-  check("H9: #171 named as before: the same undo puts the contact back in the refill's put-back shape, so the guard alone kept it",
-    h9.status === 0 && back.length === 1 && sameJson(back[0].campaigns, [{ id: "171", name: NAME, instance_url: I1, side: "b2b" }]) &&
-      same(back[0].selected_ids, [leadId("bH1")]) && back[0].push_options?.source === "refill" && back[0].push_options?.kind === "putback" &&
-      c9?.status === "queued" && c9.batch === back[0].id, JSON.stringify([back.map((b) => [b.campaigns, b.selected_ids]), c9]) + h9.out.slice(-1200));
+     VALUES ($1, $2, $3, $4, 'SWQH', 20, 1, 'done', 1, now() - interval '3 hours', now() - interval '3 hours') RETURNING id`, [undoRun, inst, String(cid), name])).id;
+  const t171 = await trimOf(I1, 171, OTHER_SEGS);
+  const t271 = await trimOf(I2, 271, GM);
+  const out = [[t171, I1, 171, 1701, "bH1", { esp: "Proofpoint" }, true], [t171, I1, 171, 1702, "bH2", { esp: "Sophos" }, true],
+    [t271, I2, 271, 2701, "bH3", { b2c: true, esp: "Microsoft / Outlook" }, true], [t171, I1, 171, 1704, "bH4", { esp: "Proofpoint" }, false]];
+  for (const [trim, inst, cid, bid, name, extra, withLead] of out) {
+    const email = bisonEmail(bid, extra.b2c === true);
+    await lead(name, { source: "Email Bison", ...extra, email });
+    await pool.query(
+      `INSERT INTO campaign_cap_backlog (trim_id, client_tag, instance_url, campaign_id, bison_lead_id, email, lead_id, status, reason, removed_at)
+       VALUES ($1, 'SWQH', $2, $3, $4, $5, $6, 'waiting', 'swapped', now() - interval '3 hours')`,
+      [trim, inst, String(cid), bid, email, withLead ? leadId(name) : null]);
+  }
+  const h3 = tool("H3", [`--swap-undo=${undoRun}`]);
+  const back = await all(`SELECT * FROM push_batches WHERE client_tag = 'SWQH' AND push_options->>'swap_undo' = $1 ORDER BY created_at, id`, [undoRun]);
+  const backInto = (cid) => back.filter((b) => b.campaigns[0]?.id === String(cid)).map((b) => (b.selected_ids ?? []).map(nameOfId));
+  const rowsH = new Map((await all(`SELECT bison_lead_id::int AS bid, status, refill_batch_id::text AS batch, lead_id::text AS lead
+                                      FROM campaign_cap_backlog WHERE client_tag = 'SWQH'`)).map((r) => [r.bid, r]));
+  check("H3: the undo puts each contact back by its own bucket: the Proofpoint ones (one found by address) into the Proofpoint campaign, not Other SEGs; " +
+      "the other address into Other (Legacy), not Gmail; the Sophos one waits (Other SEGs has no room: 20 - 19 - 1 on its way)",
+    h3.status === 0 && back.length === 2 && same(backInto(172), [["bH1", "bH4"]]) && same(backInto(272), [["bH3"]]) &&
+      rowsH.get(1701)?.status === "queued" && rowsH.get(1704)?.status === "queued" && rowsH.get(1704)?.lead === leadId("bH4") &&
+      rowsH.get(2701)?.status === "queued" && rowsH.get(1702)?.status === "waiting" && /3 contact\(s\) queued back in 2 push batch\w*, 1 wait/.test(h3.out),
+    h3.out.slice(-400) + JSON.stringify([back.map((b) => [b.campaigns[0]?.id, (b.selected_ids ?? []).map(nameOfId)]), [...rowsH]]));
+  check("... in the refill's put-back shape: one campaign, its side, no bucket or routing stamp; commit B's mark",
+    back.length === 2 && back.every((b) => b.push_options?.source === "refill" && b.push_options?.kind === "putback" && b.push_options?.routing === 2 &&
+      !("skipAlreadySent" in (b.push_options ?? {})) && b.campaigns.length === 1 && !("bucket" in b.campaigns[0]) && !("routing" in b.campaigns[0])) &&
+      sameJson(back.find((b) => b.campaigns[0].id === "272")?.campaigns, [{ id: "272", name: OL, instance_url: I2, side: "b2c" }]) &&
+      !logOf("H3").some((e) => e.method !== "GET"), JSON.stringify(back.map((b) => [b.campaigns, b.push_options])));
+
+  // Other SEGs renamed back to an old SEGs name while a run works it: its name's bucket changes (other_segs -> seg), so
+  // the run leaves it alone before its walk; the next run routes by the new name: the catch-all now takes the Mimecast lead too.
+  await lead("NH6", { esp: "Sophos" });
+  const hd = await batch("SWQH", [camp(I1, 171)], { hoursAgo: 10, source: "promote" });
+  await item(hd, "NH6", hold(I1, 171));
+  editState((s) => { s.faults[K171] = { renameOnGet: { step: "H4", name: "SWQH: SEGs (Made-up)" } }; });
+  const h4 = tool("H4", ["--swap", "--auto", "--tag=SWQH"]);
+  const r4 = (await rowsOf((await swapRuns()).at(-1).id)).get(K171);
+  check("H4: renamed to a name of another bucket as the run reads it (the run read Bison's lists before): left alone before its walk, nothing taken out or queued",
+    h4.status === 0 && r4?.status === "skipped" && r4.removed === 0 && r4.queued === 0 &&
+      r4.why === `the campaign was renamed since the run read Bison's lists ("${OTHER_SEGS}" is now "SWQH: SEGs (Made-up)", other_segs -> seg): ` +
+        "its new leads wait for the next run" &&
+      !logOf("H4").some((e) => e.path.startsWith("/api/campaigns/171/leads")) && deletes(logOf("H4")).length === 0 && (await swapBatches("SWQH")).length === 4,
+    JSON.stringify(r4) + h4.out.slice(-1500));
+  editState((s) => { s.installs[I1].campaigns["171"].pad = 10; });               // room for both
+  const h5 = tool("H5", ["--swap", "--auto", "--tag=SWQH"]);
+  const sb5 = (await swapBatches("SWQH")).slice(4);
+  check("H5: the next run reads the new name: the old SEGs catch-all takes the gateways with no campaign of their own, the Mimecast lead included; " +
+      "the Proofpoint draft keeps Proofpoint",
+    h5.status === 0 && sb5.length === 1 && sb5[0].campaigns[0].id === "171" && same((sb5[0].selected_ids ?? []).map(nameOfId), ["NH3", "NH6"]) &&
+      sb5[0].push_options?.routing === 2, JSON.stringify(sb5.map((b) => [b.campaigns, (b.selected_ids ?? []).map(nameOfId)])) + h5.out.slice(-1500));
 }
 
 // ── Run ──────────────────────────────────────────────────────────────────────
@@ -1203,8 +1210,11 @@ async function main() {
                   `${open.n ? "another push batch is open; " : ""}${lease.n ? "a trim or refill lease is held" : ""}`);
     process.exit(1);
   }
-  FREE = (await one(`SELECT domain FROM freemail_domains ORDER BY domain LIMIT 1`))?.domain;
-  if (!FREE) { console.error("Refusing to run: freemail_domains is empty."); process.exit(1); }
+  // The B2C addresses: a freemail domain of the "other" bucket (espBucket reads the domain on B2C), and one of Gmail's.
+  const freemail = (await all(`SELECT domain FROM freemail_domains ORDER BY domain`)).map((r) => String(r.domain));
+  FREE = freemail.find((d) => espBucket(null, "b2c", `x@${d}`) === "other") ?? null;
+  GMAIL_FREE = freemail.find((d) => espBucket(null, "b2c", `x@${d}`) === "gmail") ?? null;
+  if (!FREE || !GMAIL_FREE) { console.error("Refusing to run: freemail_domains needs one of Gmail's domains and one of another provider's."); process.exit(1); }
   for (const k of SETTING_KEYS) settingsBefore.set(k, (await one(`SELECT value FROM enrich_settings WHERE key = $1`, [k]))?.value ?? null);
   rrStateBefore = await one(`SELECT * FROM rr_sync_state WHERE feed = 'exclusions' AND client_tag = ''`);
   let cleaned = false;

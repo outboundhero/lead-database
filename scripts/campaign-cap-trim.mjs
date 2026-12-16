@@ -78,14 +78,15 @@
 // Every swap needs the cap ON (the same limit, read again per campaign) and
 // REPLYROUTER_URL + HARD_RESET_FEED_KEY (it refuses without them); a client on
 // the switch's leave_out list, or whose ReplyRouter hard reset is running, is
-// left alone. So is a client with a live main campaign named for the
-// per-provider routing (TASK-5B Step 2, commit A: Proofpoint, Mimecast,
-// Barracuda, Cisco or Other SEGs on B2B, Gmail or Other (Legacy) on B2C), in
-// the plan, before each campaign's walk and in the undo: this swap still
-// routes by today's buckets, so run the swap from commit B for such a client
-// (scripts/lib/campaign-swap.mjs newSetWhy). The trim is not affected. A swap
-// holds the trim's lease and the refill's: the trim, the refill and the swap
-// never size a campaign at once.
+// left alone. Each waiting new lead, and each contact the undo puts back, goes
+// to the campaign of its own ESP bucket on its install (the per-provider
+// routing, TASK-5B Step 2: putBackTarget in scripts/lib/campaign-refill.mjs):
+// a lead held for an old SEGs that a Proofpoint campaign now shadows waits for
+// the Proofpoint one. A campaign renamed since the run read Bison's lists so
+// that its name gives another bucket (or none) is left for the next run,
+// before its walk: its waiting leads were matched to it by the old name. A
+// swap holds the trim's lease and the refill's: the trim, the refill and the
+// swap never size a campaign at once.
 //
 // Bison 429s hard under sustained load: a 429 is an instruction to wait (its
 // Retry-After, else 45 s), for every lane on that install. Each install is its
@@ -108,18 +109,19 @@ import {
   resetFeedConfig, standing, trimTarget,
 } from "./lib/campaign-cap-trim.mjs";
 import {
-  BATCH_MAX, CLIENTS_SQL, IN_FLIGHT_SQL, REFILL_LEASE_KEY, TARGET_MARKET_COLUMNS, WRITTEN_SQL,
-  batchCampaign, campaignKey, campaignSlots, chunks, heldTargets, insertBatchSql, normInstall, putBackTarget, questionVariableOf,
+  BACKLOG_LEAD_COLUMNS, BACKLOG_LEAD_JOIN, BATCH_MAX, CLIENTS_SQL, IN_FLIGHT_SQL, REFILL_LEASE_KEY, TARGET_MARKET_COLUMNS, WRITTEN_SQL,
+  batchCampaign, campaignKey, chunks, heldTargets, insertBatchSql, normInstall, putBackLookup, putBackTarget, questionVariableOf,
   roomOf, settleQueued, sidesOf,
 } from "./lib/campaign-refill.mjs";
 import {
   ATTACHED_SINCE_SQL, BUSY_ONE_SQL, BUSY_SQL, IDLE_PAGES, LAST_REMOVAL_SQL, MAX_PAGES, NEW_LEAD_SOURCES, OPEN_LEADS_SQL,
   PUT_BACK_SOURCES, RECENT_WORK_SQL, RECOUNT_TRIES, REMOVED_TODAY_SQL, RESTORED_DAYS, SWAP_DEFAULTS, SWAP_SKIP_STATUSES,
   SWAP_BATCHES_SQL, WAITING_NEW_SQL,
-  batchOutcome, countTrailing, inFlightTargets, newSetWhy, ourRecordsSql, readSwapSettings, swapKeepWhy, swapNeed, swapPushOptions,
+  batchOutcome, countTrailing, inFlightTargets, ourRecordsSql, readSwapSettings, swapKeepWhy, swapNeed, swapPushOptions,
   trimKeepWhy, undoPushOptions,
 } from "./lib/campaign-swap.mjs";
 import { eligibilitySql, fitCheckOn, scoringStatusFor } from "./lib/enrich/fit-push.mjs";
+import { suggestBucketFromName } from "./lib/esp-bucket.mjs";
 import { campaignTag, FINISHED_CAMPAIGN_STATUSES } from "./lib/push-attach.mjs";
 import { copyTag } from "./lib/questions/names.mjs";
 import { RR_GATE_SQL, readRrSettings, rrReadiness, rrSkipReason } from "./lib/replyrouter-lists.mjs";
@@ -1100,12 +1102,23 @@ async function swapWorld() {
 }
 
 /**
- * Why this swap leaves a client alone because of the per-provider routing
- * (TASK-5B Step 2, commit A), over the run's view of Bison; null when it need
- * not. `campaigns` replaces the client's campaigns as the world holds them.
+ * Why this run leaves a campaign alone because it was renamed since the run
+ * read Bison's lists so that its name gives another bucket on its install's
+ * side, or none (the per-provider routing, TASK-5B Step 2): its waiting leads
+ * were matched to it by the old name (putBackTarget, which also keeps a
+ * bespoke campaign's own leads), so they wait for the next run. null when the
+ * name gives the same, or the run did not know the campaign.
  */
-const newSetOf = (world, cl, campaigns = world.byTag.get(cl.tag) ?? []) =>
-  newSetWhy(campaigns, { tag: cl.tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
+function renamedWhy(world, cl, inst, campaign) {
+  const was = world.byKey.get(campaignKey(inst, campaign.id));
+  const side = sidesOf({ b2b: cl.b2b_instance, b2c: cl.b2c_instance }).get(normInstall(inst));
+  if (!was || !side || String(was.name ?? "") === String(campaign.name ?? "")) return null;
+  const before = suggestBucketFromName(was.name, side);
+  const now = suggestBucketFromName(campaign.name, side);
+  if (before === now) return null;
+  return `the campaign was renamed since the run read Bison's lists ("${String(was.name ?? "").trim()}" is now "${String(campaign.name ?? "").trim()}", ` +
+         `${before ?? "no bucket"} -> ${now ?? "no bucket"}): its new leads wait for the next run`;
+}
 
 /** How many new leads each campaign already has on its way, per lead and per the campaign it will really go to. */
 function inFlightByCampaign(open, tag, world) {
@@ -1127,7 +1140,8 @@ function inFlightByCampaign(open, tag, world) {
  * A client's new leads waiting at the cap, per campaign (campaignKey ->
  * { campaign, side, leads: [{ lead_id, held_at }] }), after every check a push
  * makes (filters false: the base gate only, for a client left alone), with
- * what is on its way and why the others wait.
+ * what is on its way and why the others wait. Each lead's campaign is the one
+ * of its own ESP bucket (putBackTarget, by its esp and address).
  */
 async function waitingOf(cl, world, { filters = true } = {}) {
   const tag = cl.tag;
@@ -1178,14 +1192,13 @@ async function waitingOf(cl, world, { filters = true } = {}) {
       await keep(`${copyTag(qv.name)} not written yet`, ok);
     }
   }
-  const sides = sidesOf({ b2b: cl.b2b_instance, b2c: cl.b2c_instance });
-  const slots = campaignSlots(world.byTag.get(tag) ?? [], { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
-  const lookup = { byKey: world.byKey, slots, sides, tag };
+  const lookup = putBackLookup(world.byTag.get(tag) ?? [], world.byKey, { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
+  const sides = lookup.sides;
   const byCampaign = new Map();
   for (const r of rows) {
     const [first] = heldTargets(r);
     if (!first) { note("no campaign recorded"); continue; }
-    const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, lookup);
+    const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, { esp: r.esp, email: r.email }, lookup);
     if (t.why) { note(t.why); continue; }
     const k = campaignKey(t.campaign.instance_url, t.campaign.id);
     if (!byCampaign.has(k)) byCampaign.set(k, { campaign: t.campaign, side: t.side, leads: [] });
@@ -1230,7 +1243,7 @@ async function swapPlan({ settings, cap, world, auto }) {
     const tag = cl.tag;
     const leftAlone = cl.block ? `${tag} cannot receive leads now (${cl.block})`
       : settings.leaveOut.includes(tag) ? `${tag} is on the swap's leave_out list (a hard reset)`
-      : newSetOf(world, cl);
+      : null;
     let reset = null;
     if (!leftAlone && FEED.ok) {
       try {
@@ -1383,11 +1396,6 @@ async function swapCampaign(t, sw) {
 
   const cl = sw.world.clients.get(tag);
   if (!cl) return finish(t, "skipped", `no client ${tag}`);
-  // TASK-5B commit A: a client with a campaign named for the per-provider
-  // routing is left alone before anything is taken out, also when the plan
-  // was made before that name appeared (or by an older checkout).
-  const newSet = newSetOf(sw.world, cl);
-  if (newSet) return finish(t, "skipped", newSet);
   const [blk] = await read(`SELECT public.fn_client_receive_block($1) AS block`, [tag]);
   if (blk?.block) return finish(t, "skipped", `${tag} cannot receive leads now (${blk.block})`);
   let open;
@@ -1406,9 +1414,9 @@ async function swapCampaign(t, sw) {
     return finish(t, "skipped", cstatus === "paused" ? "the campaign is paused: none of its contacts may go" : `campaign is ${cstatus} now`);
   }
   if (isNurtureName(c.name) || campaignTag(c.name) !== tag) return finish(t, "skipped", "the campaign was renamed since the plan");
-  // ... and the campaign itself as read just now: renamed into the per-provider set since the run read Bison's lists.
-  const renamedNew = newSetOf(sw.world, cl, [{ ...c, instance_url: inst }]);
-  if (renamedNew) return finish(t, "skipped", renamedNew);
+  // Renamed since the run read Bison's lists to a name of another bucket: left alone before its walk (its waiting leads were matched by the old name).
+  const renamed = renamedWhy(sw.world, cl, inst, c);
+  if (renamed) return finish(t, "skipped", renamed);
   let total;
   try { total = campaignTotal(cr.json, cid); } catch (e) { return finish(t, "failed", e.message); }
   if (await recentlyWorked(t, sw.runId)) {
@@ -1670,8 +1678,8 @@ async function swapStatus() {
  * back where room allows, in the refill's put-back shape (backlog 'queued';
  * settled restored / waiting / dropped by the next swap or refill). New leads
  * already sent stay in. Needs the cap on and the reset feed; not the switch.
- * A client with a campaign named for the per-provider routing keeps its
- * contacts waiting (TASK-5B commit A, newSetWhy).
+ * Each contact goes back to the campaign of its own ESP bucket on its install
+ * (putBackTarget, by its lead's esp and address), as the refill puts back.
  */
 async function swapUndo() {
   if (!UUID_RE.test(UNDO)) { console.error("--swap-undo must name a swap run's id"); process.exitCode = 1; return; }
@@ -1695,10 +1703,11 @@ async function swapUndo() {
     log(`undo of swap ${UNDO}: ${plural(cancelled.length, "push batch")} of new leads cancelled (of ${batchIds.length}); new leads already sent stay in`);
     await settleSwaps();
     const world = await swapWorld();
+    // The contacts it took out, with their lead (by id, else by address): its esp and address route each one.
     const { rows: waiting } = await q(
-      `SELECT b.id::text AS id, b.client_tag, b.instance_url, b.campaign_id, b.email, coalesce(b.lead_id, l.id)::text AS lead_id
+      `SELECT b.id::text AS id, b.client_tag, b.instance_url, b.campaign_id, b.email, ${BACKLOG_LEAD_COLUMNS}
          FROM campaign_cap_backlog b JOIN campaign_cap_trims t ON t.id = b.trim_id
-         LEFT JOIN leads l ON b.lead_id IS NULL AND l.email = lower(b.email)
+         ${BACKLOG_LEAD_JOIN}
         WHERE t.run_id = $1 AND b.reason = 'swapped' AND b.status = 'waiting'
         ORDER BY b.id`, [UNDO]);
     const sum = { queued: 0, waiting: 0, batches: 0 };
@@ -1706,8 +1715,7 @@ async function swapUndo() {
     for (const r of waiting) { if (!byTag.has(r.client_tag)) byTag.set(r.client_tag, []); byTag.get(r.client_tag).push(r); }
     for (const [tag, rows] of byTag) {
       const cl = world.clients.get(tag) ?? (await read(CLIENTS_SQL, [[tag]]))[0];
-      // TASK-5B commit A: no put-back by today's buckets next to a campaign named for the per-provider routing.
-      const leftAlone = !cl ? `no client ${tag}` : cl.block ? `${tag} cannot receive leads now (${cl.block})` : newSetOf(world, cl);
+      const leftAlone = !cl ? `no client ${tag}` : cl.block ? `${tag} cannot receive leads now (${cl.block})` : null;
       let reset = null;
       if (!leftAlone) {
         try {
@@ -1716,14 +1724,13 @@ async function swapUndo() {
         } catch (e) { reset = `ReplyRouter's hard-reset status could not be read (${e.message})`; }
       }
       if (leftAlone ?? reset) { log(`  ${tag}: ${plural(rows.length, "contact")} stay waiting: ${leftAlone ?? reset}`); sum.waiting += rows.length; continue; }
-      const sides = sidesOf({ b2b: cl.b2b_instance, b2c: cl.b2c_instance });
-      const slots = campaignSlots(world.byTag.get(tag) ?? [], { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
+      const lookup = putBackLookup(world.byTag.get(tag) ?? [], world.byKey, { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
       const qv = await questionVariableOf(pool, tag);
       const written = qv ? new Set((await read(WRITTEN_SQL, [qv.id, rows.filter((r) => r.lead_id).map((r) => r.lead_id)])).map((r) => r.lead_id)) : null;
       const targets = new Map();
       for (const r of rows) {
         if (!r.lead_id || (written && !written.has(r.lead_id))) { sum.waiting++; continue; }
-        const t = putBackTarget(r, { byKey: world.byKey, slots, sides, tag });
+        const t = putBackTarget(r, { esp: r.esp, email: r.lead_email ?? r.email }, lookup);
         if (t.why) { sum.waiting++; continue; }
         const k = campaignKey(t.campaign.instance_url, t.campaign.id);
         if (!targets.has(k)) targets.set(k, { campaign: t.campaign, side: t.side, rows: [] });

@@ -13,7 +13,7 @@ import {
   readyRows,
   waitingWhy,
 } from "../../../scripts/lib/enrich/promote-push.mjs";
-import { autoPickCampaigns, type PickableCampaign } from "@/lib/bison/campaign-autopick";
+import { autoPickCampaigns, leftOutText, type PickableCampaign } from "@/lib/bison/campaign-autopick";
 import { isArchivedCampaign } from "@/lib/bison/campaign-meta";
 import { searchClientCampaigns, type BisonCampaignRow } from "@/lib/bison/client-campaigns";
 import { bisonInstances } from "@/lib/bison/keys";
@@ -41,11 +41,17 @@ import { sharingTx } from "@/lib/sharing/db";
 //     search that reported any error ("partial" included): 409, and nothing
 //     changes, so the leads stay queued and the next ask tries again.
 //   - The campaigns are picked exactly as the export popup pre-selects them
-//     (autoPickCampaigns over the client's live campaigns, all of them or
-//     none) and sent through the push route's own checks
-//     (src/lib/bison/push-batch-core.ts), stamping and side rule. Nothing
-//     picked, or a check refusing: every lead held with the reason, left for
-//     a push from Leads, Export, and never taken again.
+//     (autoPickCampaigns over the client's campaigns that are not archived:
+//     every campaign that takes a lead bucket, or none when two would take
+//     the same leads; TASK-5B Step 2, the per-provider buckets) and sent
+//     through the push route's own checks (src/lib/bison/push-batch-core.ts),
+//     stamping and side rule. The routing stamp is worked out over every
+//     campaign the pick looked at, the ones it left out included (a SEGs
+//     campaign on a B2C install, an old catch-all whose every bucket has a
+//     campaign of its own; they take no lead), and those are named in the
+//     answer (left_out) and the batch's audit line. Nothing picked, or a check
+//     refusing: every lead held with the reason, left for a push from Leads,
+//     Export, and never taken again.
 //   - A lead goes only to campaigns on its own side, as Clay put an inbox in
 //     the client's B2B or B2C install: when the picked campaigns cover one
 //     side only, the other side's leads are held ("no B2C campaign"). Mimecast
@@ -80,6 +86,12 @@ export interface PromotePushAnswer {
   /** Queued leads not ready yet (their round importing, or waiting for places). */
   waiting: number;
   note: string | null;
+  /**
+   * The client's campaigns the pick left unticked, with why, as the export
+   * popup names them (leftOutText, src/lib/bison/campaign-autopick.ts); null
+   * when none was, or when nothing was picked (held_why names them then).
+   */
+  left_out: string | null;
 }
 
 export type PromotePushResult =
@@ -184,7 +196,7 @@ export async function pushPromoted(
   const tag = normTag(rawTag);
   const answer = (o: Partial<PromotePushAnswer>): PromotePushResult => ({
     status: 200,
-    body: { tag, pushed: 0, batch: null, campaigns: 0, held: 0, held_why: null, dropped: 0, waiting: 0, note: null, ...o },
+    body: { tag, pushed: 0, batch: null, campaigns: 0, held: 0, held_why: null, dropped: 0, waiting: 0, note: null, left_out: null, ...o },
   });
   const off = (kept: number) => ({
     status: 409 as const,
@@ -265,13 +277,16 @@ export async function pushPromoted(
       // The campaigns, exactly as the export popup pre-selects them from the same search, and sends them.
       const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, ct);
       if (!pick.picked.length) return holdAll(`no campaign could be picked as the export popup picks them: ${pick.blocked ?? "none picked"}`);
+      const leftOut = pick.left.length > 0 ? leftOutText(pick.left) : null;
       const sent = pick.picked
         .filter((x) => !isArchivedCampaign(x))
         .map((x) => ({ id: x.id, name: x.name, instance_url: x.instance_url, workspace_name: x.workspace_name, status: x.status }));
       const checked = checkPushCampaigns(sent, instances);
       if ("error" in checked) return holdAll(checked.error);
       const campaigns: PushBatchCampaign[] = checked.campaigns;
-      const saved = stampCampaigns(campaigns, ct);
+      // The routing over every campaign the pick looked at (the client's main campaigns that are not archived, on its
+      // installs): the picked ones and the ones it left out, which take no lead.
+      const saved = stampCampaigns(campaigns, ct, [...pick.picked, ...pick.left.map((l) => l.campaign)]);
       const sided = sideAcrossInstalls(campaigns, tag);
       if ("error" in sided) return holdAll(sided.error);
 
@@ -338,7 +353,8 @@ export async function pushPromoted(
           c,
           "bison_push_batch_queued",
           `Queued Bison push batch ${batch} to ${campaigns.length} campaign(s): ${campaigns.map((x) => x.name || x.id).join(", ")} ` +
-            `(the automatic push of ${plural(pushIds.length, "lead")} ${tag}'s promotion added, forced${status === "scoring" ? ", waiting for fit scoring" : ""})`
+            `(the automatic push of ${plural(pushIds.length, "lead")} ${tag}'s promotion added, forced${status === "scoring" ? ", waiting for fit scoring" : ""})` +
+            (leftOut ? `. Left out: ${leftOut}` : "")
         );
         // The group these installs resolved, saved on the client as the push route saves it.
         const toSave = groupToSave({ group: (ct.group_no as number | null) ?? null, b2b: saved.b2b, b2c: saved.b2c }, sided.group);
@@ -366,6 +382,7 @@ export async function pushPromoted(
         dropped: list.filter((o) => o.state === "dropped").reduce((n, o) => n + o.rows.length, 0),
         waiting: await leftWaiting(),
         note: null,
+        left_out: leftOut,
       });
     },
     { timeoutMs: 120_000 }

@@ -6,13 +6,19 @@
 // contact (bounce_recovery_bison, outcome 'reset'), it may be loaded into
 // campaigns again, but no push brings it back to its own client: pushes leave
 // out leads already sent for the client. This step queues ordinary
-// selected-ids push batches (the refill's put-back shape) that send each such
-// contact into ITS client's other open campaign of the same kind on the
-// install where it bounced, never into the campaign it bounced in ("X"):
+// selected-ids push batches (one campaign each, as the refill's put-backs)
+// that send each such contact into ITS client's other open campaign of the
+// same kind on the install where it bounced, never into the campaign it
+// bounced in ("X"):
 //   - one batch per client and target campaign, naming only that campaign
-//     (with its side and ESP bucket), with no skipAlreadySent, labelled
-//     push_options.source REPUSH_SOURCE; X is never a target and never named,
-//     and the worker attaches only to the campaigns a batch names;
+//     with its side, its bucket (the campaign's role) and its routing stamp
+//     { v: 2, side, covers }: the lead buckets it takes among the client's
+//     campaigns on the install (TASK-5B Step 2, the per-provider routing).
+//     No skipAlreadySent; push_options.source REPUSH_SOURCE and
+//     push_options.routing 2 (the push worker's stale-script stop leaves a
+//     batch with that mark alone). X is never a target and never named, and
+//     the worker attaches a contact only to a campaign the batch names whose
+//     covers hold the contact's bucket;
 //   - the push worker runs the batches unchanged and still checks every lead
 //     (the client's rules, never-contact, ReplyRouter's lists, the cap).
 //
@@ -24,11 +30,19 @@
 //   install   one of the client's saved installs, and the address side
 //             (freemail = B2C) must be that install's side (else skipped).
 //   once      one entry per (client, lead) across installs.
-//   target    the client's main campaigns on the install ("TAG: …", not
-//             Nurture) whose Bison status is Active or Draft (paused,
-//             launching or unknown do not count), whose name carries a
-//             bucket word equal to the lead's ESP bucket, minus X. One: the
-//             target. None, or two or more: the contact waits.
+//   target    by the per-provider routing (TASK-5B Step 2). The contact's
+//             bucket is its ESP's on a B2B install and its address domain's
+//             on a B2C one (espBucket, on the install's side). S is the
+//             client's main campaigns on the install ("TAG: …", not Nurture,
+//             not finished: paused, launching and unknown count) whose name
+//             names a bucket on that side (a bespoke one never does), X
+//             included. Of S, the campaigns that take the contact's bucket
+//             by the receivers rule (its exact campaigns, else the old
+//             catch-all that covers it), minus X, the one whose Bison status
+//             is Active or Draft is the target. None, or two or more: the
+//             contact waits. So a contact whose own campaign exists but
+//             cannot take it (it bounced there, or it is paused under the
+//             SEG hold) waits, and never falls through to an open catch-all.
 //   skipped   no lead row; the push's base gate fails; never-contact; 'out' on
 //             any install; bounced again after the reset; ReplyRouter's lists
 //             for the client; a person removed it as a bad fit; replied or
@@ -60,7 +74,7 @@ import {
   IN_FLIGHT_SQL, TARGET_MARKET_COLUMNS, batchCampaign, campaignKey, chunks, insertBatchSql, isLiveMain, normInstall, roomOf, sidesOf,
 } from "./campaign-refill.mjs";
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
-import { legacyBucketFromName, legacyEspBucket } from "./esp-bucket.mjs";
+import { bucketLabel, espBucket, receivers, routingPlan, suggestBucketFromName } from "./esp-bucket.mjs";
 import { FINISHED_CAMPAIGN_STATUSES, campaignTag, inCampaign, verifyForced } from "./push-attach.mjs";
 import { copyTag } from "./questions/names.mjs";
 
@@ -87,7 +101,6 @@ export const READ_BACK_SAMPLE = 2;
 export const WHY_MAX = 300;
 /** Batch statuses a cancel may still flip (the Exports page's cancel route). */
 export const CANCELLABLE = Object.freeze(["pending", "gathering", "processing", "scoring"]);
-const BUCKET_NAMES = { seg: "SEG", outlook: "Outlook", default: "Google + Custom" };
 
 const lower = (v) => String(v ?? "").trim().toLowerCase();
 const upper = (v) => String(v ?? "").trim().toUpperCase();
@@ -164,23 +177,64 @@ export function isOpenMain(c, tag) {
 }
 
 /**
- * The campaign a contact goes back into: of the client's open main campaigns
- * on the install whose name carries a bucket word equal to the contact's ESP
- * bucket, the bounced campaign left out, exactly one; else { why } (it
- * waits). Pure.
+ * The set S a contact's target is chosen from, on one install: the client's
+ * main campaigns there ("TAG: …", not Nurture) that are not finished
+ * (isLiveMain: paused, launching and unknown count) and whose name names a
+ * bucket on the install's side (suggestBucketFromName: a bespoke campaign
+ * never qualifies). The campaign the contact bounced in is not left out.
+ * Pure.
  *
- * @param {{ install: string, tag: string, bounced: string | number, bucket: string, campaigns: any[] }} p
- * @returns {{ campaign: any } | { why: string, key: string }}
+ * @param {{ install: string, tag: string, side: string, campaigns: any[] }} p
+ * @returns {any[]} the caller's campaign objects, in their order
  */
-export function targetFor({ install, tag, bounced, bucket, campaigns }) {
+export function repushSet({ install, tag, side, campaigns }) {
   const dom = normInstall(install);
-  const list = (campaigns ?? []).filter((c) => normInstall(c?.instance_url) === dom && isOpenMain(c, tag)
-    && legacyBucketFromName(c.name) === bucket && String(c.id) !== String(bounced));
-  if (list.length === 1) return { campaign: list[0] };
-  if (!list.length) {
-    return { key: "no other open campaign of its kind", why: `no other open ${tag} campaign of its kind (${BUCKET_NAMES[bucket] ?? bucket}) on this install` };
+  return (campaigns ?? []).filter((c) => normInstall(c?.instance_url) === dom && isLiveMain(c, tag)
+    && suggestBucketFromName(c.name, side) !== null);
+}
+
+/**
+ * The campaign a contact goes back into, with the stamp of its batch (the
+ * per-provider routing, TASK-5B Step 2):
+ *   1. S is repushSet: the client's live main campaigns on the install whose
+ *      name names a bucket on `side`, the one it bounced in (X) included;
+ *   2. R is the campaigns of S that take the contact's bucket by the
+ *      receivers rule: its exact campaigns, else the old catch-all that
+ *      covers it (seg on B2B for the gateway buckets, default on B2C for
+ *      gmail and other);
+ *   3. the candidates are R without X, and the target is the single one that
+ *      is Active or Draft in Bison (OPEN_STATUSES). None: the contact waits
+ *      ("no other open campaign of its kind", naming any candidate that is
+ *      not open); two or more: it waits ("two campaigns could take it").
+ * As R is worked out with X and the paused campaigns in S, a contact whose
+ * own campaign exists but cannot take it now (it bounced there, or it is
+ * paused under the SEG hold) waits: it never falls through to an open
+ * catch-all. The target comes with its role and its covers over S (the lead
+ * buckets it takes there), which its batch is stamped with (repushCampaign).
+ * A campaign's role comes from its name only. Pure.
+ *
+ * @param {{ install: string, tag: string, bounced: string | number, bucket: string, side: string, campaigns: any[] }} p
+ *   bucket  the contact's lead bucket on `side` (bucketOf)
+ *   side    the install's side, "b2b" or "b2c" (installRuleOf's); any other value reads as B2B
+ * @returns {{ campaign: any, role: string, covers: string[] } | { why: string, key: string }}
+ */
+export function targetFor({ install, tag, bounced, bucket, side, campaigns }) {
+  const set = repushSet({ install, tag, side, campaigns });
+  // Copies with the name only: the role comes from the name, never from a field the campaign list carries.
+  const copies = set.map((c) => ({ name: c.name }));
+  const at = new Map(copies.map((x, i) => [x, i]));
+  const candidates = receivers(copies, bucket, side).map((x) => at.get(x)).filter((i) => String(set[i].id) !== String(bounced));
+  const open = candidates.filter((i) => isOpenMain(set[i], tag));
+  if (open.length === 1) {
+    const { role, covers } = routingPlan(copies, side).entries[open[0]];
+    return { campaign: set[open[0]], role, covers: [...covers] };
   }
-  return { key: "two campaigns could take it", why: `two campaigns could take it (${ids(list.map((c) => c.id))})` };
+  if (open.length > 1) return { key: "two campaigns could take it", why: `two campaigns could take it (${ids(open.map((i) => set[i].id))})` };
+  const shut = candidates.map((i) => set[i]).sort((a, b) => Number(a.id) - Number(b.id)).map((c) => `#${c.id} ${lower(c.status) || "no status"}`);
+  return {
+    key: "no other open campaign of its kind",
+    why: `no other open ${tag} campaign of its kind (${bucketLabel(bucket, side)}) on this install${shut.length ? ` (${shut.join(", ")})` : ""}`,
+  };
 }
 
 /**
@@ -379,19 +433,48 @@ export function undoWait({ batches, recordedQuietAt, now }) {
   return { ready: true, why: null, record: false, quietAt: new Date(quiet).toISOString() };
 }
 
-/** The push options of a put-back batch: no skipAlreadySent (every contact was sent to the client before). */
+/**
+ * The push options of a put-back batch: no skipAlreadySent (every contact was
+ * sent to the client before), and routing 2, the mark of a script that
+ * routes by the per-provider rules (TASK-5B commit B): the push worker
+ * cancels a put-back batch without it that names a per-provider campaign, as
+ * queued from a checkout older than that (staleScriptBatchReason,
+ * scripts/lib/push-side.mjs).
+ */
 export function repushPushOptions(runId) {
   return {
     includeAlreadyPushed: false, onlyNewSinceLast: false, retryFailed: false,
-    source: REPUSH_SOURCE, kind: REPUSH_KIND, run: runId, force: true,
+    source: REPUSH_SOURCE, kind: REPUSH_KIND, run: runId, force: true, routing: 2,
   };
 }
 
-/** The one campaign a put-back batch names: the bare install, its side and its bucket. */
-export const repushCampaign = (c, { side, bucket }) => batchCampaign(c, { side, bucket });
+/**
+ * The one campaign a put-back batch names: the bare install, its side, its
+ * bucket (the campaign's role) and its routing stamp { v: 2, side, covers }
+ * (the lead buckets it takes among the client's campaigns on the install:
+ * targetFor's). The push worker attaches a contact only when its bucket on
+ * that side is in the covers (routeLead, scripts/lib/push-side.mjs). Throws
+ * without a side or covers: a batch with a bucket and no routing stamp would
+ * be routed by the legacy rules.
+ *
+ * @param {any} c
+ * @param {{ side: string, bucket: string, covers: string[] }} stamp
+ */
+export function repushCampaign(c, { side, bucket, covers }) {
+  if (side !== "b2b" && side !== "b2c") throw new Error(`#${c?.id}: a put-back batch needs its campaign's side, not ${JSON.stringify(side)}`);
+  if (!Array.isArray(covers) || !covers.length) throw new Error(`#${c?.id}: a put-back batch needs the lead buckets its campaign takes`);
+  return { ...batchCampaign(c, { side }), ...(bucket ? { bucket } : {}), routing: { v: 2, side, covers: [...covers] } };
+}
 
-/** A lead's ESP bucket (the worker's own rule). */
-export const bucketOf = (esp) => legacyEspBucket(esp);
+/**
+ * A contact's lead bucket on the side of the install it goes back on, by the
+ * push worker's own rule (espBucket): from its ESP on a B2B install, from its
+ * address domain on a B2C one.
+ *
+ * @param {{ esp?: unknown, email?: unknown } | null | undefined} lead
+ * @param {string} side
+ */
+export const bucketOf = (lead, side) => espBucket(lead?.esp, side, lead?.email);
 
 /**
  * Takes contacts for the targets with room, oldest reset first, at most `max`
@@ -594,8 +677,9 @@ export const MARK_UNDONE_SQL =
  * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[], rowCount?: number | null }> }} db
  * @param {{ tag: string, runId: number, limit: number, keepFree: number, status: string,
  *           qv: { id: string, name: string } | null,
- *           targets: Array<{ campaign: any, side: string, bucket: string, total: number,
+ *           targets: Array<{ campaign: any, side: string, bucket: string, covers: string[], total: number,
  *                            contacts: Array<{ reset_id: string, instance_url: string, email: string, lead_id: string, bounced: string }> }> }} p
+ *   targets[].bucket and .covers are the target's role and covers (targetFor), its batch's stamp
  * @returns {Promise<Array<{ campaign: any, batchIds: string[], queued: any[], full: any[] }>>}
  */
 export async function queueClient(db, { tag, runId, limit, keepFree, status, qv, targets }) {
@@ -605,6 +689,7 @@ export async function queueClient(db, { tag, runId, limit, keepFree, status, qv,
   const out = [];
   for (const t of targets) {
     const c = t.campaign;
+    const named = repushCampaign(c, { side: t.side, bucket: t.bucket, covers: t.covers }); // before anything is written
     const install = normInstall(c.instance_url);
     const { rows: [fl] } = await db.query(IN_FLIGHT_ONE_SQL, [install, String(c.id)]);
     const busy = fl?.unknown === true;
@@ -627,7 +712,7 @@ export async function queueClient(db, { tag, runId, limit, keepFree, status, qv,
       if (mine.length !== part.length) throw new Error(`${tag} #${c.id}: ${part.length - mine.length} of ${part.length} contact(s) are no longer waiting`);
       const leadIds = [...new Set(part.map((x) => x.lead_id))];
       const { rows: [b] } = await db.query(insertBatchSql({ withVar: Boolean(qv) }), [
-        JSON.stringify([repushCampaign(c, { side: t.side, bucket: t.bucket })]), tm ? JSON.stringify(tm) : null, leadIds, tag,
+        JSON.stringify([named]), tm ? JSON.stringify(tm) : null, leadIds, tag,
         JSON.stringify(repushPushOptions(runId)), status, ...(qv ? [qv.id, qv.name] : []),
       ]);
       if (!b?.id) throw new Error(`${tag} #${c.id}: the push batch was not inserted`);

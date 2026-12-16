@@ -7,6 +7,9 @@ import { Button } from "@/components/ui/button";
 import { X, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import { useHasPermission } from "@/lib/context/role-context";
+import { INSTALL_SIDE } from "@/lib/bison/campaign-autopick";
+import { bucketLabel } from "@/lib/bison/esp-bucket";
+import type { PushSide } from "@/lib/bison/push-stamp";
 import { copyTag } from "../../../scripts/lib/questions/names.mjs";
 
 interface PushBatchCampaign {
@@ -39,9 +42,31 @@ interface PushBatch {
   question_variable_name?: string | null;
 }
 
+interface CampaignTotal {
+  id: number | string;
+  name: string;
+  bucket: string | null;
+  /** The campaign's side as the batch stores it; null (or absent, from an older web app) when it has none. */
+  side?: string | null;
+  instance_url?: string;
+  leads: number;
+}
+
 interface CampaignTotals {
-  totals: { id: number | string; name: string; bucket: string | null; leads: number }[];
+  totals: CampaignTotal[];
   skippedNoBucketCampaign: number;
+}
+
+/**
+ * The side a total's bucket is named in (TASK-5B Step 2): the campaign's own
+ * side, else its install's fixed side (INSTALL_SIDE), else none. "default"
+ * reads "Google + Custom" on B2B and with no side, "old catch-all" on B2C
+ * (bucketLabel, src/lib/bison/esp-bucket.ts).
+ */
+function totalSide(t: CampaignTotal): PushSide | null {
+  if (t.side === "b2b" || t.side === "b2c") return t.side;
+  const install = String(t.instance_url ?? "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  return INSTALL_SIDE[install] ?? null;
 }
 
 interface ErrorGroup {
@@ -200,9 +225,12 @@ export function PushBatchesPanel() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) toast.error(data.error ?? "Failed to retry");
       else {
+        // leftOut: failed contacts in pushes queued before the per-provider routing, which the route never retries.
+        const leftOut = Number(data.leftOut) || 0;
         toast.success(
           `${Number(data.requeued).toLocaleString()} contact(s) requeued` +
-            (all && data.batches > 1 ? ` across ${data.batches} pushes` : "")
+            (all && data.batches > 1 ? ` across ${data.batches} pushes` : "") +
+            (leftOut > 0 ? `; ${leftOut.toLocaleString()} in pushes queued before the per-provider routing left as they are` : "")
         );
         if (errorsFor) setErrorsFor(null);
       }
@@ -445,7 +473,7 @@ export function PushBatchesPanel() {
                           <span className="font-medium">{t.leads.toLocaleString()}</span> →{" "}
                           {t.name}
                           {t.bucket ? (
-                            <span className="text-muted-foreground"> ({t.bucket === "default" ? "google + custom" : t.bucket})</span>
+                            <span className="text-muted-foreground"> ({bucketLabel(t.bucket, totalSide(t))})</span>
                           ) : null}
                         </p>
                       ))}

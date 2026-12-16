@@ -16,18 +16,33 @@
 //   4. reused leads a push held back from it at the cap (ours, and
 //      ReplyRouter's hard-reset import's), oldest first;
 //   5. only with "new_leads" on: the client's other database leads.
-// New leads (2 and 5) are of the campaign's side (B2B/B2C install) and ESP
-// bucket, by the client's rules, never sent to the client, not tried for it in
-// the last RETRY_DAYS, not held. A contact whose campaign is archived or
-// finished goes to the client's one live campaign of the same install and
-// bucket instead; with none, or two, it waits. New leads only ever go to a
-// slot's single live campaign.
+// The per-provider routing (TASK-5B Step 2, commit B) decides where each one
+// goes, by the rules in scripts/lib/esp-bucket.mjs, on the side of the
+// campaign's install (B2B by leads.esp, B2C by the address):
+//   - a slot is one role on one install (campaignSlots): the client's one live
+//     main campaign of that role there, and the lead buckets it alone receives
+//     among the client's live main campaigns on the install (the receivers
+//     rule: paused ones count, so a catch-all never takes a bucket whose own
+//     campaign exists). A lead bucket two campaigns receive is no slot's.
+//   - new leads (2 and 5) go only to a slot's single campaign: leads of its
+//     side whose bucket is one of the slot's (leadBucketSql), less the buckets
+//     the default ESP exclusion leaves out (Mimecast), by the client's rules,
+//     never sent to the client, not tried for it in the last RETRY_DAYS, not
+//     held. Their batch carries the slot's routing stamp.
+//   - a contact put back (1, 3 and 4) goes one at a time (putBackTarget): to
+//     its own campaign while that still receives the contact's bucket or names
+//     none (a bespoke campaign keeps its contacts), else to the one live
+//     campaign of the install that receives it, also when its own is archived
+//     or finished; with none, or two, it waits. The put-back batch names that
+//     one campaign with no bucket: the choice is made here, per contact.
 
 import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
 import { CAP_REASON } from "./campaign-cap.mjs";
 import { isNurtureName } from "./campaign-cap-trim.mjs";
 import { NEW_LEAD_SOURCES, REFILL_SOURCE } from "./cap-push-sources.mjs";
-import { GMAIL_DOMAINS, OTHER_SEG_PATTERNS, OUTLOOK_DOMAIN_RE, OUTLOOK_RE, SEG_PATTERNS, legacyBucketFromName } from "./esp-bucket.mjs";
+import {
+  GMAIL_DOMAINS, OTHER_SEG_PATTERNS, OUTLOOK_DOMAIN_RE, OUTLOOK_RE, bucketLabel, espBucket, receivers, routingPlan, suggestBucketFromName,
+} from "./esp-bucket.mjs";
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
 import { campaignTag, FINISHED_CAMPAIGN_STATUSES } from "./push-attach.mjs";
 import { loadQuestionSettings, questionSwitchOn } from "./questions/settings.mjs";
@@ -62,7 +77,6 @@ export const TARGET_MARKET_COLUMNS =
   "countries, include_locations, exclude_locations, exclude_industries, exclude_keywords, require_location, allow_inferred_location, commercial_cleaning";
 /** A line in one of these needs nothing more this cycle; 'busy' and 'failed' are tried again on the next run. */
 export const FINAL_LINE_STATUSES = new Set(["queued", "full", "nothing", "skipped"]);
-const BUCKET_NAMES = { seg: "SEG", outlook: "Outlook", default: "Google + Custom" };
 
 /**
  * The switch as the refill uses it. Off unless "enabled" is exactly true; new
@@ -120,18 +134,6 @@ const reEscape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const sqlText = (s) => `'${String(s).replace(/'/g, "''")}'`;
 
 /**
- * A lead's ESP bucket in SQL, exactly as legacyEspBucket() decides it:
- * Microsoft's first, then the security gateways, else default.
- *
- * @param {string} [col]
- */
-export function bucketSql(col = "l.esp") {
-  const v = `lower(coalesce(${col}, ''))`;
-  return `(CASE WHEN ${v} ~ ${sqlText(OUTLOOK_RE.source)} THEN 'outlook' ` +
-         `WHEN ${v} ~ ${sqlText(SEG_PATTERNS.map(reEscape).join("|"))} THEN 'seg' ELSE 'default' END)`;
-}
-
-/**
  * The B2B gateways that get campaigns of their own, in the order espBucket()
  * tests them, each with the words of an ESP value that name it. Every other
  * gateway word (OTHER_SEG_PATTERNS) is other_segs.
@@ -142,6 +144,21 @@ const NAMED_GATEWAYS = Object.freeze([
   ["barracuda", Object.freeze(["barracuda"])],
   ["cisco", Object.freeze(["cisco", "ironport"])],
 ]);
+
+/**
+ * The lead buckets the refill reads no new leads for, per side, while
+ * DEFAULT_ESP_EXCLUDE leaves their ESP out (TASK-5B Q2: Mimecast stays left
+ * out by default): the bucket of each excluded value, when that bucket is
+ * one gateway's own (mimecast for "Mimecast"). A slot whose lead buckets are
+ * all here runs no new-lead statement. On B2C a lead's bucket comes from its
+ * address, so the exclusion empties none there (the statement still leaves
+ * the excluded ESP out, by the client's conditions).
+ */
+export const EXCLUDED_NEW_BUCKETS = Object.freeze({
+  b2b: Object.freeze([...new Set(DEFAULT_ESP_EXCLUDE.map((v) => espBucket(v, "b2b")))]
+    .filter((b) => NAMED_GATEWAYS.some(([g]) => g === b))),
+  b2c: Object.freeze([]),
+});
 
 /** "WHEN <v> holds one of the words THEN '<bucket>' ", or nothing for no words (an empty pattern would match every value). */
 const whenAnyOf = (v, words, bucket) => (words.length ? `WHEN ${v} ~ ${sqlText(words.map(reEscape).join("|"))} THEN '${bucket}' ` : "");
@@ -164,8 +181,8 @@ const whenAnyOf = (v, words, bucket) => (words.length ? `WHEN ${v} ~ ${sqlText(w
  * never B2C, and on a database with an ICU locale (the local one) lower()
  * turns "İ" into "i" plus a combining dot, as JavaScript does.
  * scripts/test-campaign-refill.mjs checks both against the database. Any side
- * but "b2c" reads as B2B, as in espBucket. In commit A only that test calls
- * it; commit B's new-lead statement filters on it.
+ * but "b2c" reads as B2B, as in espBucket. The new-lead statement
+ * (newLeadsSql) filters on it.
  *
  * @param {string} side  "b2b" or "b2c"
  */
@@ -202,60 +219,169 @@ export function sidesOf({ b2b, b2c }) {
 }
 
 /**
- * The client's current campaign per install and ESP bucket (a "slot"): its
- * one live main campaign there, or, with two or more, none (which one is meant
- * is the team's call, as the export popup leaves it). A campaign whose name
- * names no bucket counts as Google + Custom, as the push worker routes it.
- * Pure.
+ * The client's live main campaigns (isLiveMain: paused ones count) on each of
+ * its installs: install -> campaigns, every install of the client listed
+ * (none there: an empty list). The set S the receivers rule runs over for the
+ * slots and the put-backs. Pure.
  *
- * @param {any[]} campaigns  every campaign read from Bison, each with instance_url
+ * @param {any[]} campaigns  the campaigns read from Bison, each with instance_url
  * @param {{ tag: string, b2b?: string | null, b2c?: string | null }} client
- * @returns {Map<string, { install: string, side: string, bucket: string, campaign: any | null, ambiguous?: any[] }>}
+ * @returns {Map<string, any[]>}
  */
-export function campaignSlots(campaigns, { tag, b2b, b2c }) {
-  const sides = sidesOf({ b2b, b2c });
-  const found = new Map();
-  for (const c of campaigns) {
-    const install = normInstall(c?.instance_url);
-    const side = sides.get(install);
-    if (!side || !isLiveMain(c, tag)) continue;
-    const bucket = legacyBucketFromName(c.name) ?? "default";
-    const k = slotKey(install, bucket);
-    if (!found.has(k)) found.set(k, { install, side, bucket, list: [] });
-    found.get(k).list.push(c);
-  }
-  const out = new Map();
-  for (const [k, s] of found) {
-    out.set(k, s.list.length === 1
-      ? { install: s.install, side: s.side, bucket: s.bucket, campaign: s.list[0] }
-      : { install: s.install, side: s.side, bucket: s.bucket, campaign: null, ambiguous: [...s.list].sort((a, b) => Number(a.id) - Number(b.id)) });
+export function liveMains(campaigns, { tag, b2b, b2c }) {
+  const out = new Map([...sidesOf({ b2b, b2c }).keys()].map((install) => [install, []]));
+  for (const c of Array.isArray(campaigns) ? campaigns : []) {
+    const list = out.get(normInstall(c?.instance_url));
+    if (list && isLiveMain(c, tag)) list.push(c);
   }
   return out;
 }
 
 /**
- * Where a contact taken out of (or held back from) a campaign goes back: the
- * campaign itself while it is one of the client's live main campaigns on one
- * of its installs; else the one live campaign of the same install and bucket;
- * else { why } (it waits). Pure.
+ * Each campaign's role and covers on one install, by its name only: the
+ * receivers rule (routingPlan) over copies that carry just the name, so no
+ * other field of a Bison row is ever read as a bucket. In the list's order.
+ */
+function planByName(list, side) {
+  return routingPlan(list.map((c) => ({ name: c?.name })), side).entries.map((e, i) => ({ campaign: list[i], role: e.role, covers: e.covers }));
+}
+
+/** The campaigns of one install that receive lead bucket `bucket` (receivers), by their names only, as planByName reads them. */
+function receiversByName(list, bucket, side) {
+  const copies = list.map((c) => ({ name: c?.name }));
+  const takers = new Set(receivers(copies, bucket, side));
+  return list.filter((_, i) => takers.has(copies[i]));
+}
+
+/**
+ * The client's slots (TASK-5B Step 2): per install and role, its one live
+ * main campaign of that role there, with the lead buckets it alone receives
+ * (covers) among the client's live main campaigns on the install, paused
+ * ones included. The receivers of a lead bucket share one role, so a role
+ * held by one campaign receives its buckets alone. Two or more campaigns of
+ * one role make no campaign (which one is meant is the team's call, as the
+ * export popup leaves it): ambiguous lists them, clash the lead buckets they
+ * share (none for campaigns that take no lead), and covers is empty. A
+ * campaign whose name names no bucket has its side's default role
+ * (google_custom on B2B, the old catch-all on B2C). Pure.
+ *
+ * @param {any[]} campaigns  the campaigns read from Bison, each with instance_url
+ * @param {{ tag: string, b2b?: string | null, b2c?: string | null }} client
+ * @returns {Map<string, { install: string, side: string, bucket: string, campaign: any | null, covers: string[],
+ *                         ambiguous?: any[], clash?: string[] }>}  keyed by slotKey(install, role); bucket is the role
+ */
+export function campaignSlots(campaigns, { tag, b2b, b2c }) {
+  const sides = sidesOf({ b2b, b2c });
+  const out = new Map();
+  for (const [install, list] of liveMains(campaigns, { tag, b2b, b2c })) {
+    const side = sides.get(install);
+    const byRole = new Map();
+    for (const e of planByName(list, side)) {
+      if (!byRole.has(e.role)) byRole.set(e.role, []);
+      byRole.get(e.role).push(e);
+    }
+    for (const [role, es] of byRole) {
+      out.set(slotKey(install, role), es.length === 1
+        ? { install, side, bucket: role, campaign: es[0].campaign, covers: [...es[0].covers] }
+        : { install, side, bucket: role, campaign: null, covers: [], clash: [...es[0].covers],
+            ambiguous: es.map((e) => e.campaign).sort((a, b) => Number(a.id) - Number(b.id)) });
+    }
+  }
+  return out;
+}
+
+/**
+ * The lead buckets a slot's new leads are read for: the ones it alone
+ * receives, less those the default ESP exclusion leaves out on its side
+ * (EXCLUDED_NEW_BUCKETS). Empty for an ambiguous slot. A slot with none runs
+ * no new-lead statement. Pure.
+ *
+ * @param {{ side?: string, campaign?: any, covers?: string[] } | null | undefined} slot
+ * @returns {string[]}
+ */
+export function newLeadBuckets(slot) {
+  if (!slot?.campaign || !Array.isArray(slot.covers)) return [];
+  const out = EXCLUDED_NEW_BUCKETS[slot.side === "b2c" ? "b2c" : "b2b"];
+  return slot.covers.filter((b) => !out.includes(b));
+}
+
+/**
+ * Why a slot's campaign gets no new leads, for its line, or null when it does
+ * (or has no campaign): it takes no lead at all (a SEGs or gateway name on a
+ * B2C install; an old catch-all whose every bucket has a campaign of its own),
+ * or every bucket it takes is left out by default. Pure.
+ *
+ * @param {{ side?: string, bucket?: string, campaign?: any, covers?: string[] } | null | undefined} slot
+ * @returns {string | null}
+ */
+export function noNewLeadsWhy(slot) {
+  if (!slot?.campaign || newLeadBuckets(slot).length) return null;
+  const covers = Array.isArray(slot.covers) ? slot.covers : [];
+  if (!covers.length) {
+    return `new leads: none (${slot.side === "b2c" && slot.bucket === "seg" ? "takes no lead on a B2C install" : "every lead it would take has a campaign of its own"})`;
+  }
+  return `new leads: none (${covers.map((b) => bucketLabel(b, slot.side)).join(", ")} left out by default, as on the Leads page)`;
+}
+
+/**
+ * What putBackTarget reads for one client: every campaign read from Bison
+ * (byKey, campaignKey -> campaign), the client's installs with their sides,
+ * and its live main campaigns on each (liveMains). Pure.
+ *
+ * @param {any[]} campaigns  the client's campaigns read from Bison (at least its "TAG: …" ones), each with instance_url
+ * @param {Map<string, any>} byKey
+ * @param {{ tag: string, b2b?: string | null, b2c?: string | null }} client
+ */
+export function putBackLookup(campaigns, byKey, { tag, b2b, b2c }) {
+  return { byKey, sides: sidesOf({ b2b, b2c }), tag, live: liveMains(campaigns, { tag, b2b, b2c }) };
+}
+
+/**
+ * Where a contact taken out of (or held back from) a campaign goes back, one
+ * contact at a time by the per-provider rules (TASK-5B Step 2). Its bucket is
+ * espBucket(lead.esp, side, lead.email) on the side of its campaign's
+ * install, and the campaigns that may take it are that bucket's receivers
+ * among the client's live main campaigns there, paused ones included
+ * (receivers: the exact campaign of the bucket, else the old catch-all that
+ * covers it):
+ *   1. its own campaign, while that is one of the client's live main
+ *      campaigns and either receives the bucket or names no bucket (a bespoke
+ *      campaign keeps its contacts, as always);
+ *   2. else the one campaign that receives it (instead: true), also when its
+ *      own campaign is archived or finished; so a contact held for an old
+ *      SEGs that a Proofpoint campaign now shadows goes to the Proofpoint one,
+ *      and a renamed campaign keeps only the contacts its new name takes;
+ *   3. else { why }: it waits (none, or two, could take it), as it does when
+ *      its campaign is gone from Bison, off the client's installs, or no
+ *      longer one of the client's main campaigns.
+ * Pure.
  *
  * @param {{ instance_url: string, campaign_id: string | number }} ref
- * @param {{ byKey: Map<string, any>, slots: Map<string, any>, sides: Map<string, string>, tag: string }} ctx
+ * @param {{ esp?: unknown, email?: unknown } | null | undefined} lead  the contact's leads.esp and leads.email
+ * @param {{ byKey: Map<string, any>, sides: Map<string, string>, tag: string, live: Map<string, any[]> }} ctx  putBackLookup's
+ * @returns {{ campaign: any, side: string, instead: boolean } | { why: string }}
  */
-export function putBackTarget(ref, { byKey, slots, sides, tag }) {
-  const install = normInstall(ref.instance_url);
-  const c = byKey.get(campaignKey(install, ref.campaign_id));
+export function putBackTarget(ref, lead, { byKey, sides, tag, live }) {
+  const install = normInstall(ref?.instance_url);
+  const c = byKey.get(campaignKey(install, ref?.campaign_id));
   if (!c) return { why: "its campaign is no longer in Bison" };
   const side = sides.get(install);
   if (!side) return { why: `its campaign is not on ${tag}'s installs` };
-  if (isLiveMain(c, tag)) return { campaign: c, side, instead: false };
-  if (campaignTag(c.name) !== tag || isNurtureName(c.name)) return { why: "its campaign is not one of the client's main campaigns now" };
-  const bucket = legacyBucketFromName(c.name) ?? "default";
-  const status = String(c.status ?? "").trim().toLowerCase() || "finished";
-  const s = slots.get(slotKey(install, bucket));
-  if (s?.campaign) return { campaign: s.campaign, side: s.side, instead: true };
-  if (s?.ambiguous) return { why: `its campaign is ${status}, and two campaigns could take its place (${s.ambiguous.map((x) => `#${x.id}`).join(", ")})` };
-  return { why: `its campaign is ${status}, and ${tag} has no live ${BUCKET_NAMES[bucket]} campaign on that install` };
+  const own = isLiveMain(c, tag);
+  if (!own && (campaignTag(c.name) !== tag || isNurtureName(c.name))) return { why: "its campaign is not one of the client's main campaigns now" };
+  if (own && suggestBucketFromName(c.name, side) === null) return { campaign: c, side, instead: false };
+  const bucket = espBucket(lead?.esp, side, lead?.email);
+  const takers = receiversByName(live?.get(install) ?? [], bucket, side);
+  const key = campaignKey(install, c.id);
+  if (own && takers.some((x) => campaignKey(x.instance_url, x.id) === key)) return { campaign: c, side, instead: false };
+  if (takers.length === 1) return { campaign: takers[0], side, instead: true };
+  const label = bucketLabel(bucket, side);
+  const now = own ? `its campaign takes no ${label} lead now` : `its campaign is ${String(c.status ?? "").trim().toLowerCase() || "finished"}`;
+  if (takers.length > 1) {
+    const ids = takers.map((x) => x.id).sort((a, b) => Number(a) - Number(b)).map((id) => `#${id}`).join(", ");
+    return { why: `${now}, and ${takers.length === 2 ? "two" : takers.length} campaigns could take it (${ids})` };
+  }
+  return { why: `${now}, and ${tag} has no live ${label} campaign on that install` };
 }
 
 /**
@@ -301,21 +427,38 @@ export function queuedOutcome({ batchStatus, item }) {
   return { status: "dropped", why: err || (item.status === "failed" ? "the push failed" : "the push skipped it") };
 }
 
-/** The push options of a refill batch. A put-back must not leave out a lead sent to the client before (a trimmed contact was). */
+/**
+ * The push options of a refill batch. A put-back must not leave out a lead
+ * sent to the client before (a trimmed contact was). routing: 2 marks a batch
+ * queued by the per-provider routing (TASK-5B commit B): the push worker
+ * cancels a refill batch without it that names a campaign of the new set
+ * (staleScriptBatchReason, scripts/lib/push-side.mjs), as one queued by a
+ * script from an older checkout.
+ */
 export function refillPushOptions({ kind, cycle, runId }) {
   return {
     includeAlreadyPushed: false, onlyNewSinceLast: false, retryFailed: false,
-    source: REFILL_SOURCE, kind, cycle, run: runId, force: true,
+    source: REFILL_SOURCE, kind, cycle, run: runId, force: true, routing: 2,
     ...(kind === "new" ? { skipAlreadySent: true } : {}),
   };
 }
 
 /**
- * A campaign as a refill batch names it. A put-back names no bucket, so the
- * worker routes no lead elsewhere by its ESP; new leads name the slot's bucket.
+ * A campaign as a refill batch names it. A put-back names no bucket and no
+ * routing, so the worker sends every lead of it to that campaign: the choice
+ * was made per contact (putBackTarget), and a stamp would turn a later ESP
+ * change into a skip that loses the hold. New leads name the slot's role and
+ * its routing stamp, { v: 2, side, covers }: the worker attaches a lead only
+ * when its bucket is one of covers.
+ *
+ * @param {{ id: string | number, name?: string, instance_url: string }} c
+ * @param {{ side: string, bucket?: string | null, routing?: { v: 2, side: string, covers: string[] } | null }} opts
  */
-export function batchCampaign(c, { side, bucket = null }) {
-  return { id: String(c.id), name: String(c.name ?? ""), instance_url: normInstall(c.instance_url), side, ...(bucket ? { bucket } : {}) };
+export function batchCampaign(c, { side, bucket = null, routing = null }) {
+  return {
+    id: String(c.id), name: String(c.name ?? ""), instance_url: normInstall(c.instance_url), side,
+    ...(bucket ? { bucket } : {}), ...(routing ? { routing } : {}),
+  };
 }
 
 /** Splits ids into batches of at most BATCH_MAX. */
@@ -335,16 +478,35 @@ export const CLIENTS_SQL =
     ORDER BY 1`;
 
 /**
+ * A campaign_cap_backlog row's lead (the row read as `b`): by the row's lead
+ * id, or by its address when the row has none (the trim had none). Two LEFT
+ * JOINs, each through an index (the primary key; leads_email_key, as the
+ * swap's ourRecordsSql reads it). With BACKLOG_LEAD_COLUMNS.
+ */
+export const BACKLOG_LEAD_JOIN =
+  `LEFT JOIN leads li ON li.id = b.lead_id
+     LEFT JOIN leads la ON b.lead_id IS NULL AND la.email = lower(b.email)`;
+
+/**
+ * What a backlog row's lead gives the put-back (BACKLOG_LEAD_JOIN): our lead
+ * id (null when the address is not in the lead database), its address
+ * (lead_email; the row's own email is the address as Bison spelled it) and
+ * its ESP, which putBackTarget routes the contact by.
+ */
+export const BACKLOG_LEAD_COLUMNS =
+  `coalesce(b.lead_id, la.id)::text AS lead_id, coalesce(li.email, la.email) AS lead_email, coalesce(li.esp, la.esp) AS esp`;
+
+/**
  * A client's contacts the trim or the swap took out, waiting to go back
  * (reason one of $2, BACKLOG_REASONS: a reason added later is never put back by
  * accident), oldest removal first, with our lead id (found by address when the
- * trim had none).
+ * trim had none), and that lead's address and ESP.
  */
 export const TRIMMED_SQL =
   `SELECT b.id::text AS id, b.instance_url, b.campaign_id, b.bison_lead_id::text AS bison_lead_id, b.email, b.reason,
-          coalesce(b.lead_id, l.id)::text AS lead_id
+          ${BACKLOG_LEAD_COLUMNS}
      FROM campaign_cap_backlog b
-     LEFT JOIN leads l ON b.lead_id IS NULL AND l.email = lower(b.email)
+     ${BACKLOG_LEAD_JOIN}
     WHERE b.client_tag = $1 AND b.status = 'waiting' AND b.reason = ANY ($2::text[])
     ORDER BY b.id`;
 
@@ -352,7 +514,8 @@ export const TRIMMED_SQL =
  * A client's leads held back at the cap, whose latest item for the client is
  * still that hold, and that a push would still take (the worker's base gate:
  * an address, not bounced, valid or unchecked); oldest first, with the hold's
- * A3 mark (origin) and its batch's source (src), so new leads go first. $2 =
+ * A3 mark (origin) and its batch's source (src), so new leads go first, and
+ * the lead's address and ESP, which putBackTarget routes it by. $2 =
  * CAP_REASON. A hold in a bounce-recovery put-back (push_options.source
  * REPUSH_SOURCE) is never taken: that step settles its own holds, and the
  * slot's one live campaign could be the campaign the contact bounced in.
@@ -377,7 +540,8 @@ export const HELD_SQL =
       WHERE strpos(coalesce(i.error, ''), $2) > 0
       ORDER BY i.lead_id, b.created_at DESC
    )
-   SELECT h.lead_id::text AS lead_id, h.batch_id::text AS batch_id, h.target_campaigns, h.error, h.created_at, h.origin, h.src
+   SELECT h.lead_id::text AS lead_id, h.batch_id::text AS batch_id, h.target_campaigns, h.error, h.created_at, h.origin, h.src,
+          l.email, l.esp
      FROM h JOIN leads l ON l.id = h.lead_id
     WHERE ${ELIGIBLE}
       AND NOT EXISTS (SELECT 1 FROM push_items i2 JOIN push_batches b2 ON b2.id = i2.batch_id
@@ -424,24 +588,26 @@ export const NEW_PULL_SQL =
     AND (SELECT min(h.created_at) FROM lead_history h WHERE h.lead_id = l.id AND h.event_type = 'created') >= now() - interval '${NEW_PULL_DAYS} days')`;
 
 /**
- * New leads for one client, side and bucket. conds: fn_lead_filter_conditions
+ * New leads for one client, side and slot. conds: fn_lead_filter_conditions
  * of {applyClientTargeting, emailSide, esp exclude} (trusted SQL, as the push
- * worker's gather joins them). $1 tag, $2 bucket, $3 RETRY_DAYS, $4 CAP_REASON,
- * $5 the last id read (or null), $6 how many, $7 the question variable's id.
+ * worker's gather joins them). side: the slot's install's side, which the
+ * lead's bucket is read on (leadBucketSql). $1 tag, $2 the slot's lead
+ * buckets (newLeadBuckets: a text[]), $3 RETRY_DAYS, $4 CAP_REASON, $5 the
+ * last id read (or null), $6 how many, $7 the question variable's id.
  * fresh true: only new pulls (NEW_PULL_SQL), the refill's second lane; false:
  * only the others, its last lane; unset: both.
  *
  * @param {string[]} conds
- * @param {{ withVar?: boolean, fresh?: boolean }} [opts]
+ * @param {{ side?: string, withVar?: boolean, fresh?: boolean }} [opts]
  */
-export function newLeadsSql(conds, { withVar = false, fresh } = {}) {
+export function newLeadsSql(conds, { side, withVar = false, fresh } = {}) {
   const where = conds.length ? conds.join(" AND ") : "TRUE";
   const pull = fresh === true ? ` AND ${NEW_PULL_SQL}` : fresh === false ? ` AND NOT coalesce(${NEW_PULL_SQL}, false)` : "";
   return `WITH pend AS (
       SELECT DISTINCT t.id FROM push_batches pb CROSS JOIN LATERAL unnest(pb.selected_ids) AS t(id)
        WHERE pb.client_tag = $1 AND pb.status IN ('pending', 'scoring', 'gathering'))
     SELECT l.id::text AS id FROM leads l
-     WHERE ${where} AND ${ELIGIBLE} AND ${bucketSql("l.esp")} = $2${pull}
+     WHERE ${where} AND ${ELIGIBLE} AND ${leadBucketSql(side)} = ANY ($2::text[])${pull}
        AND NOT EXISTS (SELECT 1 FROM push_items pi JOIN push_batches pb ON pb.id = pi.batch_id
                         WHERE pi.lead_id = l.id AND pb.client_tag = $1
                           AND (pi.status IN ('sent', 'pending', 'pushing')

@@ -11,7 +11,7 @@ import {
 import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { isNurtureCampaign } from "@/lib/bison/campaigns";
-import { autoPickCampaigns, isClientCampaign, type ClientInstalls } from "@/lib/bison/campaign-autopick";
+import { autoPickCampaigns, isClientCampaign, leftOutText, type ClientInstalls } from "@/lib/bison/campaign-autopick";
 import { sideCoverage } from "@/lib/bison/side-coverage";
 import {
   byNewestCampaign, campaignLeadCount, campaignStatus, campaignStatusLabel,
@@ -375,7 +375,9 @@ export function ColumnSelector({
   // already selected so I just press the push button"). Once per opening, on
   // the client's own list loaded after the popup opened (the component stays
   // mounted, so an older list may still be in state), and only while nothing
-  // is ticked. All or none, with the reason shown: see campaign-autopick.ts.
+  // is ticked. Every campaign that takes a lead, or none when two would take
+  // the same leads, with the reason shown; the campaigns left unticked are
+  // named with why: see campaign-autopick.ts.
   useEffect(() => {
     if (!open || destination !== "bison" || !detectedTag || autoPickDoneRef.current) return;
     if (campaignsLoading || campaignsError || clientInstalls === null || tagScope !== detectedTag) return;
@@ -383,14 +385,15 @@ export function ColumnSelector({
     if (load.term !== detectedTag || load.at < openedAtRef.current) return;
     autoPickDoneRef.current = true;
     if (selectedCampaignKeys.size > 0) return;
-    const { picked, blocked } = autoPickCampaigns(load.list, detectedTag, clientInstalls.get(detectedTag));
+    const { picked, blocked, left } = autoPickCampaigns(load.list, detectedTag, clientInstalls.get(detectedTag));
     if (picked.length > 0) {
       setSelectedCampaignKeys(new Set(picked.map(campaignKey)));
       const installs = new Set(picked.map((c) => c.instance_url)).size;
       setAutoPickNote({
         picked: true,
         text: `Pre-selected ${detectedTag}'s ${picked.length} campaign${picked.length === 1 ? "" : "s"}` +
-          `${installs > 1 ? ` on ${installs} installs` : ""}. Untick any you don't want.`,
+          `${installs > 1 ? ` on ${installs} installs` : ""}. Untick any you don't want.` +
+          (left.length > 0 ? ` Left out: ${leftOutText(left)}.` : ""),
       });
     } else {
       setAutoPickNote({ picked: false, text: `Not pre-selected: ${blocked}.` });

@@ -7,6 +7,13 @@
 // are in scripts/lib/bounce-recovery-repush.mjs; the log is the
 // bounce_recovery_repush table.
 //
+// A contact goes into the campaign of its own ESP bucket by the per-provider
+// routing (TASK-5B Step 2: targetFor), and each batch carries that campaign's
+// routing stamp. Run it from an up-to-date checkout (git pull first): the
+// push worker cancels a put-back batch from a checkout older than that
+// routing which names a per-provider campaign (Proofpoint, Gmail, ...), and
+// its contacts wait again.
+//
 // Usage:
 //   node --env-file=.env.local scripts/bounce-recovery-repush.mjs [--install <domain>] [--client TAG[,TAG]] [--max N] [--check-live N]
 //        dry run: reads the database and each install's campaign list (GETs
@@ -307,7 +314,8 @@ async function repush() {
     const held = placesOf.get(key);
     if (seen.has(key) || (held && (held.instance_url !== c.instance_url || held.email !== c.email))) { tallies.covered++; continue; }
     seen.add(key);
-    standing.push({ c, tag: who.tag, client: who.client, side: rule.side, bounced: String(bounced), bucket: bucketOf(c.esp) });
+    // Its lead bucket on the install's side: from its ESP on B2B, from its address on B2C.
+    standing.push({ c, tag: who.tag, client: who.client, side: rule.side, bounced: String(bounced), bucket: bucketOf({ esp: c.esp, email: c.email }, rule.side) });
   }
 
   // 5. Per client: ReplyRouter's lists, our copies, can it receive, its hard reset, what is on its way, the target.
@@ -348,10 +356,11 @@ async function repush() {
       if (!rs.ok) { settleOn(c, tag, wait("ReplyRouter's hard-reset status could not be read", clip(`ReplyRouter's hard-reset status could not be read (${rs.why})`))); continue; }
       if (rs.open.length) { settleOn(c, tag, wait("ReplyRouter hard reset running", `ReplyRouter hard reset running for ${tag} (#${rs.open.map((o) => o.resetId).join(", #")})`)); continue; }
       if (info.flight.has(c.lead_id)) { settleOn(c, tag, wait("already on its way in another push for the client", `already on its way in another push for ${tag}`)); continue; }
-      const t = targetFor({ install: c.instance_url, tag, bounced: s.bounced, bucket: s.bucket, campaigns: campaignsOf(c.instance_url) });
+      const t = targetFor({ install: c.instance_url, tag, bounced: s.bounced, bucket: s.bucket, side: s.side, campaigns: campaignsOf(c.instance_url) });
       if (!t.campaign) { settleOn(c, tag, wait(t.key, t.why)); continue; }
       if (info.written && !info.written.has(c.lead_id)) { settleOn(c, tag, wait("question variable not written yet", `${copyTag(info.qv.name)} not written yet`)); continue; }
-      withTarget.push({ ...s, target: t.campaign, targetKey: campaignKey(t.campaign.instance_url, t.campaign.id) });
+      // The batch's stamp comes from the target: its role and covers over the client's campaigns there.
+      withTarget.push({ ...s, target: t.campaign, role: t.role, covers: t.covers, targetKey: campaignKey(t.campaign.instance_url, t.campaign.id) });
     }
   }
 
@@ -376,7 +385,10 @@ async function repush() {
   for (const s of pick.overMax) settleOn(s.c, s.tag, wait("not taken this run (--max)", `not taken this run (--max ${MAX})`));
   counts.targets = [...new Set(pick.taken.map((s) => s.targetKey))].map((k) => {
     const s = pick.taken.find((x) => x.targetKey === k);
-    return { client: s.tag, install: normInstall(s.target.instance_url), campaign: String(s.target.id), name: String(s.target.name ?? ""), room: room.get(k), taken: pick.taken.filter((x) => x.targetKey === k).length };
+    return {
+      client: s.tag, install: normInstall(s.target.instance_url), campaign: String(s.target.id), name: String(s.target.name ?? ""),
+      bucket: s.role, covers: s.covers, room: room.get(k), taken: pick.taken.filter((x) => x.targetKey === k).length,
+    };
   });
 
   // 7. The live read: only for contacts with a target and room (a dry run reads --check-live N of them).
@@ -419,7 +431,7 @@ async function repush() {
   for (const s of toQueue) {
     if (!byTarget.has(s.tag)) byTarget.set(s.tag, new Map());
     const m = byTarget.get(s.tag);
-    if (!m.has(s.targetKey)) m.set(s.targetKey, { campaign: s.target, side: s.side, bucket: s.bucket, total: Number(s.target.total_leads), contacts: [] });
+    if (!m.has(s.targetKey)) m.set(s.targetKey, { campaign: s.target, side: s.side, bucket: s.role, covers: s.covers, total: Number(s.target.total_leads), contacts: [] });
     m.get(s.targetKey).contacts.push(s);
   }
   counts.batches = 0;
@@ -504,7 +516,9 @@ async function finish() {
       const s = Object.entries(pc.skipped).map(([k, n]) => `${fmt(n)} ${k}`).join("; ");
       console.log(`  ${tag}: ${COMMIT ? "queued" : "would queue"} ${fmt(pc.queued)}${w ? `; waiting: ${w}` : ""}${s ? `; skipped: ${s}` : ""}`);
     }
-    for (const x of counts.targets ?? []) console.log(`  target ${x.client} #${x.campaign} on ${x.install} (${x.name}): room ${fmt(x.room)}, taken ${fmt(x.taken)}`);
+    for (const x of counts.targets ?? []) {
+      console.log(`  target ${x.client} #${x.campaign} on ${x.install} (${x.name}; takes ${(x.covers ?? []).join(", ")}): room ${fmt(x.room)}, taken ${fmt(x.taken)}`);
+    }
   }
   if (runId) {
     await finishRun(pool, runId, counts, Object.keys(counts.queueErrors ?? {}).length ? `queue errors: ${Object.keys(counts.queueErrors).join("; ")}` : null);

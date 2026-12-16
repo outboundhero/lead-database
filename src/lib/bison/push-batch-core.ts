@@ -1,5 +1,5 @@
 import { isNurtureCampaign } from "./campaigns";
-import type { EspBucket } from "./esp-bucket";
+import { ALL_BUCKETS, type RoleBucket, type Routing } from "./esp-bucket";
 import { normalizeDomain, type BisonInstance } from "./keys";
 import type { PushSide } from "./push-stamp";
 import { BISON_GROUPS, sideCampaignsByInstall } from "../../../scripts/lib/bison-groups.mjs";
@@ -11,6 +11,8 @@ import { BISON_GROUPS, sideCampaignsByInstall } from "../../../scripts/lib/bison
 // session and role, its reads and writes, the question variable, the fit
 // gate's status and the 24-hour double-push guard (a forced push skips it).
 
+// A pick of the per-provider set is at most its 7 B2B and 3 B2C campaigns
+// (src/lib/bison/campaign-autopick.ts).
 export const MAX_CAMPAIGNS = 10;
 export const MAX_SELECTED_IDS = 100000;
 
@@ -21,11 +23,17 @@ export interface PushBatchCampaign {
   name?: string;
   instance_url: string;
   workspace_name?: string;
-  // ESP routing (client req #9): when any campaign in the batch carries a
-  // bucket, each lead is attached ONLY to the campaign matching its email
-  // provider — outlook (Microsoft/Outlook), seg (security gateways), default
-  // (Google/custom/everything else). Bucket-less batches attach to all.
-  bucket?: EspBucket;
+  // ESP routing (client req #9; TASK-5B Step 2, the per-provider buckets,
+  // src/lib/bison/esp-bucket.ts). bucket is the campaign's role on its
+  // install's side (B2B: google_custom, outlook, proofpoint, mimecast,
+  // barracuda, cisco, other_segs, or the old seg catch-all; B2C: gmail,
+  // outlook, other, or the old default catch-all), and routing lists the
+  // lead buckets it takes. Both are written by stampCampaigns
+  // (src/lib/bison/push-stamp.ts): each lead is attached ONLY to the
+  // campaigns of its side whose routing covers its bucket, and a batch
+  // stamped with neither attaches every lead to every campaign of its side.
+  bucket?: RoleBucket;
+  routing?: Routing;
   // WORKSPACE ROUTING: which of the client's two Bison installs this campaign
   // belongs to. Business emails are sent from the B2B install and personal
   // ones from the B2C install, so a lead must only attach to campaigns on its
@@ -43,11 +51,15 @@ export const TARGET_MARKET_COLUMNS =
 
 /**
  * The campaigns a push names, checked as the route checks them: one to
- * MAX_CAMPAIGNS (every one gets every lead, so the fan-out is bounded), each
- * with an all-digits id, on one of the configured installs, not Nurture and
- * not archived. Returns them as a batch stores them (the install as a bare
- * domain, a bucket only when it is one of the three; a side sent by the caller
- * is dropped), or the first refusal.
+ * MAX_CAMPAIGNS (in a batch with no buckets every one gets every lead of its
+ * side, so the fan-out is bounded), each with an all-digits id, on one of the
+ * configured installs, not Nurture and not archived. Returns them as a batch
+ * stores them, or the first refusal: the install as a bare domain, and a
+ * bucket only when it is one of the bucket ids (ALL_BUCKETS). That allow-list
+ * is for API callers: no screen of the app posts a bucket. Any other value is
+ * dropped silently, as it always was (no 400), and stampCampaigns drops a
+ * bucket that is not valid on the campaign's side. A side or a routing stamp
+ * sent by the caller is dropped too: stampCampaigns writes both.
  */
 export function checkPushCampaigns(input: unknown, instances: BisonInstance[]): { campaigns: PushBatchCampaign[] } | { error: string } {
   if (!Array.isArray(input) || input.length === 0) {
@@ -83,7 +95,7 @@ export function checkPushCampaigns(input: unknown, instances: BisonInstance[]): 
       name: typeof c.name === "string" ? c.name : undefined,
       instance_url: domain,
       workspace_name: typeof c.workspace_name === "string" ? c.workspace_name : undefined,
-      ...(c.bucket === "outlook" || c.bucket === "seg" || c.bucket === "default" ? { bucket: c.bucket } : {}),
+      ...(typeof c.bucket === "string" && (ALL_BUCKETS as readonly string[]).includes(c.bucket) ? { bucket: c.bucket as RoleBucket } : {}),
     });
   }
   return { campaigns };

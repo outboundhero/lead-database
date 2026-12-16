@@ -31,12 +31,14 @@
 // the real intakeKeyStatus().
 //
 //   W. wiring: the middleware, the moved campaign search, the pick, the stamping
+//      and its routing (TASK-5B Step 2: the share's hold, read by the worker)
 //   K. the worker route's key and body
 //   S. share pushes: off, nothing queued, cannot receive, not on the push list,
 //      a search error, nothing picked, the happy path, a second call, one side
 //      picked, the fit gate, more than 25,000 rows, held rows retried and aged out
 //   P. Push shared: the dry run, older shares, held ones, the audit
-//   G. the push route: the 24-hour guard, the stamping, the side split
+//   G. the push route: the 24-hour guard, the stamping, the side split, the
+//      bucket allow-list
 //   R. the push worker: the stop rule, the cancel, the gather with skipAlreadySent
 //   T. the settings route's three keys
 //   V. the Sharing page's routes and the share step's actions
@@ -48,6 +50,7 @@ import { readFileSync } from "node:fs";
 import { createRequire, register } from "node:module";
 import { pathToFileURL } from "node:url";
 import { settingsFrom } from "./lib/enrich/settings.mjs";
+import { campaignsForLead, routeLead } from "./lib/push-side.mjs";
 
 const url = process.env.DATABASE_URL;
 if (!url || !["127.0.0.1", "localhost"].includes(new URL(url).hostname)) {
@@ -425,9 +428,104 @@ async function partW() {
     p1.blocked === null && same(p1.bySide.b2b.map((c) => c.id), [11, 12]) && same(p1.bySide.b2c.map((c) => c.id), [21]) && p1.notLive === 2, JSON.stringify(p1));
   check("... and the same list with the paused one live picks nothing, as the export popup would",
     pickShareCampaigns(rows.map((c) => ({ ...c, status: "active" })), B, installs).blocked?.includes("Outlook campaigns on"));
-  check("each picked campaign carries its side and its bucket from the name",
+  // TASK-5B Step 2: a B2B "Google + Custom" is google_custom; on B2C it stays the old catch-all (default).
+  check("each picked campaign carries its side and its bucket from the name, on its install's side",
     p1.bySide.b2b.every((c) => c.side === "b2b") && p1.bySide.b2c.every((c) => c.side === "b2c") &&
-      p1.bySide.b2b.find((c) => c.id === 12)?.bucket === "outlook" && p1.bySide.b2b.find((c) => c.id === 11)?.bucket === "default");
+      p1.bySide.b2b.find((c) => c.id === 12)?.bucket === "outlook" && p1.bySide.b2b.find((c) => c.id === 11)?.bucket === "google_custom" &&
+      p1.bySide.b2c.find((c) => c.id === 21)?.bucket === "default", JSON.stringify(p1.bySide));
+  check("... and its routing stamp: the lead buckets it takes (the B2C catch-all gmail and other, as no Gmail or Other (Legacy) campaign exists)",
+    same(p1.bySide.b2b.map((c) => [c.id, c.routing]), [[11, { v: 2, side: "b2b", covers: ["google_custom"] }], [12, { v: 2, side: "b2b", covers: ["outlook"] }]]) &&
+      same(p1.bySide.b2c.map((c) => [c.id, c.routing]), [[21, { v: 2, side: "b2c", covers: ["gmail", "other"] }]]), JSON.stringify(p1.bySide));
+  check("... nothing Active or Draft was left out by the pick", p1.leftOut === null);
+
+  // The hold (TASK-5B Step 2): an Active old SEGs next to a Proofpoint campaign paused by the SEG hold. The share picks
+  // over Active or Draft only, but works the routing out over the client's campaigns that are not archived, paused ones
+  // included, so the old SEGs never takes the leads the paused Proofpoint campaign is for.
+  const holdRows = [
+    { ...camp(51, `${B}: SEGs (Cleaning Client)`), instance_url: B2B2 },
+    { ...camp(52, `${B}: Proofpoint (Cleaning Client)`, "paused"), instance_url: B2B2 },
+    { ...camp(53, `${B}: Google + Custom (Cleaning Client)`), instance_url: B2B2 },
+    { ...camp(54, `${B}: Mimecast (Cleaning Client)`, "archived"), instance_url: B2B2 },
+    { ...camp(55, `${B}: Barracuda [Nurture 1] (Cleaning Client)`, "paused"), instance_url: B2B2 },
+    { ...camp(56, "SPTEST_BX: Cisco (Cleaning Client)", "paused"), instance_url: B2B2 },
+  ];
+  const ph = pickShareCampaigns(holdRows, B, installs);
+  check("a share with an Active old SEGs and a paused Proofpoint: the old SEGs and Google + Custom are picked, the paused one is not",
+    ph.blocked === null && same(ph.bySide.b2b.map((c) => [c.id, c.bucket]), [[51, "seg"], [53, "google_custom"]]) && ph.bySide.b2c.length === 0,
+    JSON.stringify(ph));
+  check("... the share's covers leave proofpoint out (the archived Mimecast, the Nurture Barracuda and another client's Cisco are no campaigns of the set)",
+    same(ph.bySide.b2b.map((c) => [c.id, c.routing]), [
+      [51, { v: 2, side: "b2b", covers: ["mimecast", "barracuda", "cisco", "other_segs"] }],
+      [53, { v: 2, side: "b2b", covers: ["google_custom"] }],
+    ]), JSON.stringify(ph.bySide.b2b));
+  // The push worker reads the batch as it reads every batch (scripts/lib/push-side.mjs, commit A).
+  const freemail = new Set(["gmail.com", "yahoo.com", "aol.com"]);
+  const instanceSide = new Map([[`${B}|${B2B2}`, "b2b"], [`${B}|${B2C2}`, "b2c"]]);
+  const routed = (batch, esp, email) => {
+    const side = campaignsForLead({ campaigns: batch, email, clientTag: B, freemailDomains: freemail, instanceSide });
+    const r = routeLead({ campaigns: batch, sideTargets: side.targets, esp, email, clientTag: B, instanceSide, addressSide: side.side });
+    return { ids: r.targets.map((c) => c.id), bucket: r.bucket, mode: r.mode };
+  };
+  const rp = routed(ph.bySide.b2b, "Proofpoint", biz("hold-pp"));
+  const rm = routed(ph.bySide.b2b, "Mimecast", biz("hold-mc"));
+  const rg = routed(ph.bySide.b2b, "Google", biz("hold-gc"));
+  check("... so the worker skips a Proofpoint lead (no campaign for the \"proofpoint\" bucket: the share holds it and tries again), " +
+    "and sends a Mimecast lead to the old SEGs and a Google one to Google + Custom",
+    same(rp, { ids: [], bucket: "proofpoint", mode: "v2" }) && same(rm, { ids: [51], bucket: "mimecast", mode: "v2" }) &&
+      same(rg, { ids: [53], bucket: "google_custom", mode: "v2" }), JSON.stringify({ rp, rm, rg }));
+  const ph2 = pickShareCampaigns(holdRows.map((c) => (c.id === 52 ? { ...c, status: "active" } : c)), B, installs);
+  check("... and once the Proofpoint campaign is Active it is picked and takes its own leads; the old SEGs still takes the other gateways",
+    same(ph2.bySide.b2b.map((c) => [c.id, c.routing?.covers]), [[51, ["mimecast", "barracuda", "cisco", "other_segs"]], [52, ["proofpoint"]], [53, ["google_custom"]]]) &&
+      same(routed(ph2.bySide.b2b, "Proofpoint", biz("hold-pp")).ids, [52]), JSON.stringify(ph2.bySide.b2b));
+  const pl = pickShareCampaigns([
+    { ...camp(61, `${B}: Google + Custom (Cleaning Client)`), instance_url: B2B2 },
+    { ...camp(62, `${B}: SEGs (Cleaning Client)`), instance_url: B2C2 },
+  ], B, installs);
+  check("an Active SEGs campaign on the B2C install takes no lead: left out of the pick and named in leftOut, as the popup names it",
+    pl.blocked === null && same(pl.bySide.b2b.map((c) => c.id), [61]) && pl.bySide.b2c.length === 0 &&
+      pl.leftOut === `${B}: SEGs (Cleaning Client) on ${B2C2} (takes no lead on a B2C install)`, JSON.stringify(pl));
+
+  // The changeover in the order ReplyRouter's written plan makes it, seen by a share at each step: never a clash.
+  // B2B: the four gateway drafts are made first, then "SEGs" is renamed "Other SEGs". A share takes Draft campaigns too.
+  const coversOf = (p) => [...p.bySide.b2b, ...p.bySide.b2c].map((c) => [c.id, c.routing?.covers ?? null]);
+  const b2bBase = [
+    { ...camp(71, `${B}: Google + Custom (Cleaning Client)`), instance_url: B2B2 },
+    { ...camp(72, `${B}: Outlook (Cleaning Client)`), instance_url: B2B2 },
+    { ...camp(73, `${B}: SEGs (Cleaning Client)`), instance_url: B2B2 },
+  ];
+  const drafts = ["Proofpoint", "Mimecast", "Barracuda", "Cisco"].map((g, i) => ({ ...camp(74 + i, `${B}: ${g} (Cleaning Client)`, "draft"), instance_url: B2B2 }));
+  const b2bStep1 = pickShareCampaigns([...b2bBase, ...drafts], B, installs);
+  const b2bStep2 = pickShareCampaigns([...b2bBase.map((c) => (c.id === 73 ? { ...c, name: `${B}: Other SEGs (Cleaning Client)` } : c)), ...drafts], B, installs);
+  const b2bWant = [[71, ["google_custom"]], [72, ["outlook"]], [73, ["other_segs"]], [74, ["proofpoint"]], [75, ["mimecast"]], [76, ["barracuda"]], [77, ["cisco"]]];
+  check("B2B changeover, the four gateway drafts made: the share takes all seven, the old SEGs keeps only Other SEGs' leads",
+    b2bStep1.blocked === null && same(coversOf(b2bStep1), b2bWant) && b2bStep1.bySide.b2b.find((c) => c.id === 73)?.bucket === "seg", JSON.stringify(coversOf(b2bStep1)));
+  check("... then SEGs renamed Other SEGs: the same covers, now an exact Other SEGs campaign",
+    b2bStep2.blocked === null && same(coversOf(b2bStep2), b2bWant) && b2bStep2.bySide.b2b.find((c) => c.id === 73)?.bucket === "other_segs", JSON.stringify(coversOf(b2bStep2)));
+  // B2C: per client, SEGs is renamed "Other (Legacy)" first, then "Google + Custom" is renamed "Gmail".
+  const b2cOld = [
+    { ...camp(81, `${B}: Google + Custom (Cleaning Client)`), instance_url: B2C2 },
+    { ...camp(82, `${B}: Outlook (Cleaning Client)`), instance_url: B2C2 },
+    { ...camp(83, `${B}: SEGs (Cleaning Client)`), instance_url: B2C2 },
+  ];
+  const renamedTo = (list, id, name) => list.map((c) => (c.id === id ? { ...c, name: `${B}: ${name} (Cleaning Client)` } : c));
+  const b2cStep0 = pickShareCampaigns(b2cOld, B, installs);
+  const b2cStep1 = pickShareCampaigns(renamedTo(b2cOld, 83, "Other (Legacy)"), B, installs);
+  const b2cStep2 = pickShareCampaigns(renamedTo(renamedTo(b2cOld, 83, "Other (Legacy)"), 81, "Gmail"), B, installs);
+  check("B2C changeover, before: the old Google + Custom takes gmail and other, the SEGs nothing (left out)",
+    same(coversOf(b2cStep0), [[81, ["gmail", "other"]], [82, ["outlook"]]]) && /SEGs \(Cleaning Client\) on personal\.outboundclean\.com \(takes no lead on a B2C install\)/.test(b2cStep0.leftOut ?? ""),
+    JSON.stringify([coversOf(b2cStep0), b2cStep0.leftOut]));
+  check("... SEGs renamed Other (Legacy) first: Google + Custom + Outlook + Other (Legacy), the old catch-all keeps only gmail",
+    b2cStep1.blocked === null && same(coversOf(b2cStep1), [[81, ["gmail"]], [82, ["outlook"]], [83, ["other"]]]) && b2cStep1.leftOut === null &&
+      same(b2cStep1.bySide.b2c.map((c) => c.bucket), ["default", "outlook", "other"]), JSON.stringify(coversOf(b2cStep1)));
+  check("... then Google + Custom renamed Gmail: Gmail + Outlook + Other (Legacy), each its own bucket",
+    b2cStep2.blocked === null && same(coversOf(b2cStep2), [[81, ["gmail"]], [82, ["outlook"]], [83, ["other"]]]) &&
+      same(b2cStep2.bySide.b2c.map((c) => c.bucket), ["gmail", "outlook", "other"]), JSON.stringify(coversOf(b2cStep2)));
+  const b2cHeld = pickShareCampaigns(renamedTo(b2cOld, 83, "Other (Legacy)").map((c) => (c.id === 83 ? { ...c, status: "paused" } : c)), B, installs);
+  const ra = routed(b2cHeld.bySide.b2c, null, free("hold-aol").replace("@gmail.com", "@aol.com"));
+  const rgm = routed(b2cHeld.bySide.b2c, null, free("hold-gm"));
+  check("... and while the renamed Other (Legacy) is paused, a share holds its leads (an aol lead: no campaign for the \"other\" bucket), never the old catch-all",
+    same(coversOf(b2cHeld), [[81, ["gmail"]], [82, ["outlook"]]]) && same(ra, { ids: [], bucket: "other", mode: "v2" }) && same(rgm, { ids: [81], bucket: "gmail", mode: "v2" }),
+    JSON.stringify({ covers: coversOf(b2cHeld), ra, rgm }));
   const p2 = pickShareCampaigns([{ ...camp(31, "SPTEST_Z: Main"), instance_url: B2B2 }], B, installs);
   check("nothing named for the client: blocked with the popup's reason", p2.blocked === `no campaign is named "${B}: …"` && !p2.bySide.b2b.length);
   const p3 = pickShareCampaigns([{ ...camp(32, `${B}: Main`, "paused"), instance_url: B2B2 }], B, installs);
@@ -440,6 +538,13 @@ async function partW() {
   const saved = stamp.stampCampaigns(cs, { b2b_instance: `https://${B2B2}/`, b2c_instance: B2C2 });
   check("the shared stamping: a bucket from the name unless one was given, a side from the saved installs, none off them",
     same(saved, { b2b: B2B2, b2c: B2C2 }) && cs[0].bucket === "seg" && cs[0].side === "b2b" && cs[1].bucket === "outlook" && cs[1].side === "b2c" && !cs[2].side && !cs[2].bucket);
+  check("... and each campaign's routing on its install's side: the old SEGs takes the five gateways, the given Outlook its own, " +
+    "the one off the saved installs its install's default",
+    same(cs.map((c) => c.routing), [
+      { v: 2, side: "b2b", covers: ["proofpoint", "mimecast", "barracuda", "cisco", "other_segs"] },
+      { v: 2, side: "b2c", covers: ["outlook"] },
+      { v: 2, side: "b2b", covers: ["google_custom"] },
+    ]), JSON.stringify(cs));
   const pb = source("src/app/api/bison/push-batch/route.ts");
   check("the push route stamps and splits through it", pb.includes("stampCampaigns(campaigns, tagRow)") && pb.includes("idsOfSide(getPool(), selectedIds!, emailSide)") &&
     !pb.includes("suggestBucketFromName"));
@@ -551,8 +656,13 @@ async function partS(auto) {
     bs.every((b) => b.client_tag === B && b.filters === null && b.created_by === null && b.status === "pending" && b.push_options?.skipAlreadySent === true &&
       Object.keys(b.push_options).length === 2 && b.target_market?.include_locations?.[0]?.state === "AZ"));
   check("... the B2B batch's campaigns: the Active and the Draft one on the B2B install, stamped; the paused one left out",
-    same(sb2b.campaigns.map((c) => [c.id, c.instance_url, c.side, c.bucket ?? null]), [[9101, B2B2, "b2b", "default"], [9102, B2B2, "b2b", "outlook"]]) &&
+    same(sb2b.campaigns.map((c) => [c.id, c.instance_url, c.side, c.bucket ?? null]), [[9101, B2B2, "b2b", "google_custom"], [9102, B2B2, "b2b", "outlook"]]) &&
       same(byKey["share/b2c"].campaigns.map((c) => [c.id, c.side]), [[9201, "b2c"]]), JSON.stringify(sb2b.campaigns));
+  check("... with their routing stamps as stored: each B2B campaign its own bucket (the paused Outlook twin is in the set, so outlook stays " +
+    "with the batch's Outlook), the B2C Google + Custom the old catch-all's gmail and other; the top-up batch the same",
+    same(sb2b.campaigns.map((c) => [c.id, c.routing]), [[9101, { v: 2, side: "b2b", covers: ["google_custom"] }], [9102, { v: 2, side: "b2b", covers: ["outlook"] }]]) &&
+      same(byKey["share/b2c"].campaigns.map((c) => [c.id, c.bucket, c.routing]), [[9201, "default", { v: 2, side: "b2c", covers: ["gmail", "other"] }]]) &&
+      same(byKey["topup/b2b"].campaigns, sb2b.campaigns), JSON.stringify(bs.map((b) => b.campaigns)));
   const rows = await all(`SELECT id::text AS id, push_state, push_note, push_batch_id, pushed_at FROM lead_shares WHERE receiver_tag = $1`, [B]);
   const rowOf = (id) => rows.find((r) => r.id === id);
   check("... and in the same transaction each share is marked pushed with its own batch",
@@ -702,8 +812,9 @@ async function partG(batchRoute) {
   check("... and the answer names them", Array.isArray(g1.body.sharePushes) && g1.body.sharePushes.length === 3 &&
     g1.body.sharePushes.every((s) => ["share", "topup"].includes(s.source) && s.id && s.status === "pending"));
   const stored = await one(`SELECT campaigns, push_options FROM push_batches WHERE id = $1`, [g1.body.batchId]);
-  check("... its campaign stamped as before: side from the saved installs, bucket from the name", stored.campaigns[0].side === "b2b" &&
-    stored.campaigns[0].bucket === "default" && stored.push_options === null);
+  check("... its campaign stamped: side from the saved installs, bucket from the name (a B2B Google + Custom is google_custom), and its routing",
+    stored.campaigns[0].side === "b2b" && stored.campaigns[0].bucket === "google_custom" &&
+      same(stored.campaigns[0].routing, { v: 2, side: "b2b", covers: ["google_custom"] }) && stored.push_options === null, JSON.stringify(stored.campaigns));
   const g2 = await call(batchRoute.POST, { body: body() });
   check("a second popup push still clashes with the first (409), naming it, not a share push",
     g2.status === 409 && g2.body.duplicateOf?.id === g1.body.batchId && Array.isArray(g2.body.sharePushes), JSON.stringify(g2.body).slice(0, 300));
@@ -733,6 +844,39 @@ async function partG(batchRoute) {
   const g6 = await call(batchRoute.POST, { body: { campaigns: [{ id: 9801, name: `${H}: Main`, instance_url: B2B2 }], selectedIds: [ctx.lb[1]], clientTag: H } });
   check("recent swap, refill and ReplyRouter hard-reset batches of the client never clash: the popup push goes through (no 409)",
     g6.status === 200 && typeof g6.body.batchId === "string", JSON.stringify(g6.body).slice(0, 300));
+
+  // The bucket allow-list (TASK-5B Step 2, src/lib/bison/push-batch-core.ts), for API callers: no screen posts a bucket.
+  // A bucket id is kept when it is valid on the campaign's side; any other value is dropped (silently, never a 400)
+  // and the name decides. A caller's side and routing never survive: the stamp writes both.
+  const warned = [];
+  const realWarn = console.warn;
+  console.warn = (...a) => warned.push(a.map(String).join(" ")); // the stamp logs a bucket it drops; keep the line to check it
+  const g7 = await call(batchRoute.POST, {
+    body: {
+      campaigns: [
+        { id: 9101, name: `${B}: Google + Custom`, instance_url: B2B2, bucket: "SEGs", side: "b2c", routing: { v: 2, side: "b2c", covers: ["gmail"] } },
+        { id: 9102, name: `${B}: Outlook`, instance_url: B2B2, bucket: "gmail" },
+        { id: 9104, name: `${B}: Spring Event Ask`, instance_url: B2B2, bucket: "mimecast" },
+        { id: 9201, name: `${B}: Google + Custom`, instance_url: B2C2, bucket: 7 },
+      ],
+      selectedIds: ids,
+      clientTag: B,
+      force: true,
+    },
+  }).finally(() => {
+    console.warn = realWarn;
+  });
+  const s7 = g7.status === 200 ? await one(`SELECT campaigns FROM push_batches WHERE id = $1`, [g7.body.batchId]) : null;
+  check("the allow-list: \"SEGs\" (not a bucket id) and 7 dropped silently, gmail (an id, but not a B2B one) dropped by the stamp, " +
+    "a valid B2B id kept over a bespoke name; the caller's side and routing replaced",
+    g7.status === 200 && same(s7?.campaigns.map((c) => [c.id, c.side ?? null, c.bucket ?? null, c.routing ?? null]), [
+      [9101, "b2b", "google_custom", { v: 2, side: "b2b", covers: ["google_custom"] }],
+      [9102, "b2b", "outlook", { v: 2, side: "b2b", covers: ["outlook"] }],
+      [9104, "b2b", "mimecast", { v: 2, side: "b2b", covers: ["mimecast"] }],
+      [9201, "b2c", "default", { v: 2, side: "b2c", covers: ["gmail", "other"] }],
+    ]), JSON.stringify(g7.status === 200 ? s7?.campaigns : g7.body));
+  check("... and only the id that is not valid on its side is logged", warned.length === 1 &&
+    /^\[push-stamp\] campaign 9102 on app\.facilityreach\.com: bucket "gmail" is not a B2B bucket, so its name decides$/.test(warned[0]), JSON.stringify(warned));
 }
 
 // ── R. The push worker ──────────────────────────────────────────────────────

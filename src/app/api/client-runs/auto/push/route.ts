@@ -14,7 +14,9 @@ import { pushRunLeads } from "@/lib/client-runs/push";
 // characters) this is off and every call is refused.
 //
 // Answers, always JSON (src/lib/client-runs/push.ts does the work):
-//   200 {run, tag, pushed, batch, campaigns, held, held_why, dropped, rounds, waiting, note}
+//   200 {run, tag, pushed, batch, campaigns, held, held_why, dropped, rounds, waiting, note, left_out}
+//       left_out: the client's campaigns the pick left unticked, with why
+//       (TASK-5B Step 2, the per-provider buckets: they take no lead), or null
 //   404 no such run
 //   409 {error}  a preview or closed run, its push step not going, the push
 //                off for the client, no Bison keys, or the campaign search

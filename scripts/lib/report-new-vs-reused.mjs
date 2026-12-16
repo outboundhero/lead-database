@@ -41,9 +41,10 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { installRole } from "./bison-groups.mjs";
 import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
 import { heldTargets, normInstall, REFILL_SOURCE } from "./campaign-refill.mjs";
-import { legacyBucketFromName } from "./esp-bucket.mjs";
+import { campaignRole } from "./esp-bucket.mjs";
 
 // ── Settings that are the design's defaults (decisions D15-D20) ──────────────
 
@@ -473,6 +474,30 @@ export function bisonIdOn(inst, item, items = []) {
   return null;
 }
 
+/**
+ * A campaign's bucket in the report: its role under the per-provider routing
+ * (TASK-5B Step 2, campaignRole in esp-bucket.mjs), read from its name on the
+ * side of its install (installRole). An install in no Bison group reads as
+ * B2B, as the routing reads an unknown side. A name that names no bucket gets
+ * the side's default: google_custom on B2B, the old catch-all default on B2C.
+ * So "TAG: Gmail + Others" is google_custom on a B2B install and default on a
+ * B2C one, and "TAG: Gmail" is gmail on B2C.
+ *
+ * @param {string} name     the campaign's name at push time
+ * @param {string} inst     its install (any form normInstall reads)
+ * @returns {string}
+ */
+export function campaignBucket(name, inst) {
+  return campaignRole({ name }, installRole(normInstall(inst))?.side ?? "b2b");
+}
+
+/** The install of a campaign key ("inst#cid"). */
+const installOfKey = (key) => {
+  const s = String(key ?? "");
+  const at = s.lastIndexOf("#");
+  return at < 0 ? s : s.slice(0, at);
+};
+
 /** The campaign's name at push time: from this batch, else any batch of the client naming it. */
 function campaignName(key, batch, recItems, batches) {
   if (batch?.campaigns.has(key)) return batch.campaigns.get(key);
@@ -498,7 +523,7 @@ export function makeUnit({ leadId, rec, lead, batches, target, item, state, samp
     inst: target.inst,
     cid: target.cid,
     name,
-    bucket: legacyBucketFromName(name) ?? "default",
+    bucket: campaignBucket(name, target.inst),
     group: rec.group,
     kind: rec.group === "new" ? rec.kind : "reused",
     placed_by: b?.kind ?? "other",
@@ -1020,7 +1045,7 @@ export function campaignRows(units) {
       headline: newcombe(neu.headline_x, neu.headline_n, reused.headline_x, reused.headline_n),
       bounce: newcombe(neu.bounce_x, neu.contacted, reused.bounce_x, reused.contacted),
     };
-    const base = { tag, campaign: key, name, bucket: legacyBucketFromName(name) ?? "default" };
+    const base = { tag, campaign: key, name, bucket: campaignBucket(name, list.find((u) => u.inst)?.inst ?? installOfKey(key)) };
     rows.push({ ...base, group: "new", kind: "all", ...neu, diff });
     for (const [kind, part] of [...groupBy(list.filter((u) => u.group === "new"), (u) => u.kind)].sort()) rows.push({ ...base, group: "new", kind, ...cellOf(part) });
     rows.push({ ...base, group: "reused", kind: "sample", ...reused });

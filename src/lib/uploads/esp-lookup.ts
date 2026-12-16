@@ -10,14 +10,22 @@ import dns from "node:dns/promises";
 // free answer: the mail exchanger's hostname names the provider.
 //
 // Validated 2026-09-18 on the client's file: 40 domains in 2.5 s → Microsoft 17,
-// Proofpoint 13, Google 3, Mimecast 2, Custom 5. Values use the same seven
-// labels Bison writes, so the ESP chip (exact match) and espBucket() work
-// unchanged. A lookup failure yields null (unknown), never a guess.
+// Proofpoint 13, Google 3, Mimecast 2, Custom 5. Values are the labels Bison
+// writes (Mimecast, Proofpoint, Barracuda, Google, Microsoft, Zoho, Custom),
+// plus Cisco (TASK-5B Step 2, the per-provider routing): Bison's own provider
+// tag has no Cisco value, so a domain behind Cisco's gateway (Cisco Secure
+// Email, formerly IronPort; its hosted MX hosts end in iphmx.com) is labelled
+// only by this lookup (scripts/backfill-cisco-esp.mts runs it over the leads
+// already stored) or by a file's own ESP column (normalizeEspLabel). The ESP
+// chip matches exactly (ESP_VALUES lists Cisco) and espBucket() reads each
+// label. A lookup failure yields null (unknown), never a guess.
 
 const PATTERNS: Array<[RegExp, string]> = [
   [/mimecast/i, "Mimecast"],
   [/pphosted|proofpoint/i, "Proofpoint"],
   [/barracuda/i, "Barracuda"],
+  // A whole word only: "cisco" inside "sanfrancisco" is not Cisco.
+  [/iphmx|ironport|\bcisco\b/i, "Cisco"],
   [/google|googlemail|aspmx/i, "Google"],
   [/outlook|office365|microsoft|hotmail/i, "Microsoft"],
   [/zoho/i, "Zoho"],
@@ -26,9 +34,10 @@ const PATTERNS: Array<[RegExp, string]> = [
 export function classifyMx(exchanges: string[]): string | null {
   if (exchanges.length === 0) return null;
   const joined = exchanges.join(" ").toLowerCase();
-  // Security gateways front the real provider, so test them first: a domain
-  // whose MX is mimecast.com but whose mail lives in Microsoft is "Mimecast"
-  // for deliverability purposes (that is what Bison's tag says too).
+  // Security gateways (Mimecast, Proofpoint, Barracuda, Cisco) front the real
+  // provider, so test them first: a domain whose MX is mimecast.com but whose
+  // mail lives in Microsoft is "Mimecast" for deliverability purposes (that is
+  // what Bison's tag says too).
   for (const [re, label] of PATTERNS) if (re.test(joined)) return label;
   return "Custom";
 }

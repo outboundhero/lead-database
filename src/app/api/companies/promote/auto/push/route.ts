@@ -14,7 +14,9 @@ import { pushPromoted } from "@/lib/companies/promote-push";
 // refused.
 //
 // Answers, always JSON (src/lib/companies/promote-push.ts does the work):
-//   200 {tag, pushed, batch, campaigns, held, held_why, dropped, waiting, note}
+//   200 {tag, pushed, batch, campaigns, held, held_why, dropped, waiting, note, left_out}
+//       left_out: the client's campaigns the pick left unticked, with why
+//       (TASK-5B Step 2, the per-provider buckets: they take no lead), or null
 //   409 {error, kept}  the push is off for the client, migration 140 is not
 //                      applied, no Bison keys, or the campaign search reported
 //                      an error: nothing changed, the leads stay queued

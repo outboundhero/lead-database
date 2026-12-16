@@ -1,5 +1,5 @@
-// The ESP bucket library for TASK-5B Step 2, commit A: its two twins, the new
-// side-aware rules, and every writer switched to the legacy names.
+// The ESP bucket library for TASK-5B Step 2: its two twins, the new
+// side-aware rules, and (from commit B) every writer on the new rules.
 //
 //   npx tsx scripts/test-esp-bucket.mts
 //
@@ -15,9 +15,12 @@
 //      a new campaign name.
 //   D. Null and junk input never throw (the worker routes every lead through
 //      these functions).
-//   E. The source. In commit A every writer calls the legacy names, and no
-//      call of the new espBucket or suggestBucketFromName in src/ or scripts/
-//      leaves out the side.
+//   E. The source. In commit B no writer calls the legacy names any more:
+//      outside the tests only the worker's reader of old stamps, the name
+//      audit and the unmounted send-to-Bison wizard do. The web paths stamp
+//      through stampCampaigns only (the push route also without a client
+//      tag), and no call of the new espBucket or suggestBucketFromName in src/
+//      or scripts/ leaves out the side.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,7 +59,7 @@ const SIDES = ["b2b", "b2c"] as const;
 const ODD_SIDES: unknown[] = [undefined, null, "", "B2C", "b2c ", "x", 1, {}];
 const ALL_SIDES: unknown[] = [...SIDES, ...ODD_SIDES];
 
-// ESP values. First the 17 of the refill's bucketSql check (scripts/test-campaign-refill.mjs).
+// ESP values. First the 17 of the refill's leadBucketSql check (scripts/test-campaign-refill.mjs).
 const REFILL_ESPS = ["Google", "Custom", "Zoho", null, "", "Microsoft / Outlook", "Office 365", "Exchange Online", "Mimecast", "Proofpoint",
   "Barracuda", "Trend Micro Email", "Cisco IronPort", "mx layer", "Area 1 Security", "Something else", "O365"];
 // Bison's ESP tags as the three importers fold them (src/lib/uploads/parse-bison.ts,
@@ -285,7 +288,7 @@ for (const [label, m] of TWINS) {
   eq(`${label}: legacyEspBucket gives today's answers`, LEGACY_ESP.map(([e]) => m.legacyEspBucket(e)), LEGACY_ESP.map(([, w]) => w));
   eq(`${label}: legacyBucketFromName gives today's answers`, LEGACY_NAMES.map(([n]) => m.legacyBucketFromName(n)), LEGACY_NAMES.map(([, w]) => w));
 }
-eq("SEG_PATTERNS and OUTLOOK_RE are today's (the refill's bucketSql builds its SQL from them)", [T.SEG_PATTERNS, T.OUTLOOK_RE.source], [[
+eq("SEG_PATTERNS and OUTLOOK_RE are today's (the legacy rule reads both; the refill's leadBucketSql reads OUTLOOK_RE)", [T.SEG_PATTERNS, T.OUTLOOK_RE.source], [[
   "mimecast", "proofpoint", "barracuda", "ironscales", "abnormal", "avanan", "sophos", "trend micro", "trendmicro", "cisco", "ironport", "messagelabs",
   "symantec", "broadcom", "fortinet", "fortimail", "trustwave", "mxlogic", "mx layer", "spamtitan", "mailguard", "perception point", "agari", "area 1",
   "greathorn", "zerospam", "libraesva", "hornetsecurity", "retarus", "vipre",
@@ -627,31 +630,44 @@ for (const [label, m] of TWINS) {
 
 // ── E. The source ────────────────────────────────────────────────────────────
 
-console.log("\nE. the source: commit A");
-// Every writer keeps today's behaviour by calling the legacy names: a batch queued
-// from commit A carries no routing stamp and no new bucket id. Commit B turns this list around.
-const A_WRITERS: Array<[string, string[]]> = [
-  ["src/lib/bison/push-stamp.ts", ["legacyBucketFromName"]],
-  ["src/lib/bison/campaign-autopick.ts", ["legacyBucketFromName"]],
-  ["src/components/exports/send-to-bison-wizard.tsx", ["legacyBucketFromName"]],
-  ["scripts/lib/campaign-refill.mjs", ["legacyBucketFromName"]],
-  ["scripts/campaign-refill.mjs", ["legacyBucketFromName"]],
-  ["scripts/lib/bounce-recovery-repush.mjs", ["legacyBucketFromName", "legacyEspBucket"]],
-  ["scripts/lib/report-new-vs-reused.mjs", ["legacyBucketFromName"]],
-];
-// The web paths that stamp through stampCampaigns (push-stamp.ts) and nothing else.
-const A_STAMPERS = ["src/app/api/bison/push-batch/route.ts", "src/lib/sharing/pick.ts", "src/lib/companies/promote-push.ts", "src/lib/client-runs/push.ts"];
-const NEW_ROUTING = ["espBucket", "suggestBucketFromName", "campaignRole", "receivers", "routingPlan"];
-for (const [file, legacy] of A_WRITERS) {
-  const names = callsIn(file).map((c) => c.name);
-  eq(`${file}: calls ${legacy.join(" and ")}, and none of the new routing functions`,
-    { missing: legacy.filter((n) => !names.includes(n)), routing: NEW_ROUTING.filter((n) => names.includes(n)) }, { missing: [], routing: [] });
+console.log("\nE. the source: commit B");
+// Commit B moves every writer to the new rules: the web stamp and autopick, the refill,
+// the swap, the bounce re-push and the report. Outside the tests the legacy names are
+// called only by the worker's reader of batches stamped before B, by the name audit
+// (it prints today's role beside the new one) and by the send-to-Bison wizard, which
+// nothing mounts and which is left as it is.
+const LEGACY_FNS = ["legacyBucketFromName", "legacyEspBucket"];
+const LEGACY_CALLERS = ["scripts/lib/push-side.mjs", "scripts/report-esp-routing.mjs", "src/components/exports/send-to-bison-wizard.tsx"];
+const legacyCalls: string[] = [];
+for (const file of [...walk("src"), ...walk("scripts")]) {
+  if (/^scripts\/test-/.test(file) || LEGACY_CALLERS.includes(file)) continue;
+  const text = read(file);
+  if (!LEGACY_FNS.some((n) => text.includes(n))) continue;
+  for (const c of callsIn(file, text)) if (LEGACY_FNS.includes(c.name)) legacyCalls.push(`${file}:${c.line} ${c.name}`);
 }
-for (const file of A_STAMPERS) {
-  const names = callsIn(file).map((c) => c.name);
+eq("no writer calls the legacy names (only the worker's reader, the name audit and the unmounted wizard do)", legacyCalls, []);
+const NEW_ROUTING = ["espBucket", "suggestBucketFromName", "campaignRole", "receivers", "routingPlan"];
+const callsOf = (file: string) => callsIn(file).map((c) => c.name);
+eq("the wizard is left on legacyBucketFromName, with none of the new routing functions",
+  { legacy: callsOf("src/components/exports/send-to-bison-wizard.tsx").includes("legacyBucketFromName"),
+    routing: NEW_ROUTING.filter((n) => callsOf("src/components/exports/send-to-bison-wizard.tsx").includes(n)) }, { legacy: true, routing: [] });
+// The web writers' own rules: the stamp and autopick plan the routing with routingPlan.
+const B_WEB: Array<[string, string[]]> = [
+  ["src/lib/bison/push-stamp.ts", ["routingPlan", "suggestBucketFromName"]],
+  ["src/lib/bison/campaign-autopick.ts", ["routingPlan", "bucketLabel"]],
+];
+for (const [file, uses] of B_WEB) eq(`${file}: calls ${uses.join(" and ")}`, uses.filter((n) => !callsOf(file).includes(n)), []);
+// The web paths that stamp through stampCampaigns (push-stamp.ts) and nothing else.
+const STAMPERS = ["src/app/api/bison/push-batch/route.ts", "src/lib/sharing/pick.ts", "src/lib/companies/promote-push.ts", "src/lib/client-runs/push.ts"];
+for (const file of STAMPERS) {
+  const names = callsOf(file);
   eq(`${file}: stamps through stampCampaigns only`, { stamps: names.includes("stampCampaigns"), routing: NEW_ROUTING.filter((n) => names.includes(n)) },
     { stamps: true, routing: [] });
 }
+const ROUTE = "src/app/api/bison/push-batch/route.ts";
+eq("the push route stamps with the client's saved installs, and a push without a client tag with none",
+  { tagged: read(ROUTE).includes("stampCampaigns(campaigns, tagRow)"), tagless: read(ROUTE).includes("stampCampaigns(campaigns, {})"),
+    calls: callsOf(ROUTE).filter((n) => n === "stampCampaigns").length }, { tagged: true, tagless: true, calls: 2 });
 const SIDED = ["espBucket", "suggestBucketFromName"];
 const missingSide: string[] = [];
 let sidedCalls = 0;

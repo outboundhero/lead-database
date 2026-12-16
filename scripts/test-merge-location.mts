@@ -1,6 +1,9 @@
 // Unit checks for the city/state merge rule and the "is this an extra
 // location?" judgement (src/lib/uploads/import-rows.ts: decidePlace, samePlace,
-// isImportableEmail). No database. Run: npx tsx scripts/test-merge-location.mts
+// isImportableEmail), the ESP labels of an import (normalizeEspLabel and the
+// MX classifier, classifyMx), and the pure rules of the Cisco backfill
+// (scripts/backfill-cisco-esp.mts). No database, no DNS. Run:
+// npx tsx scripts/test-merge-location.mts
 //
 // The cases come from the 2026-09-18 review of the import engine, which found
 // that filling city and state independently invents places that do not exist
@@ -9,6 +12,9 @@
 import { decidePlace, samePlace, isImportableEmail, mergeTags, type ExistingPlace, type PlaceInput } from "../src/lib/uploads/import-rows";
 import { normalizeRow, cleanCompanyName } from "../src/lib/uploads/normalize-row";
 import { normalizeEspLabel } from "../src/lib/uploads/constants";
+import { classifyMx } from "../src/lib/uploads/esp-lookup";
+// scripts/backfill-cisco-esp.mts: an ES module's ".mjs" names its ".mts" source (TypeScript and tsx both read it so).
+import * as BF from "./backfill-cisco-esp.mjs";
 
 let failed = 0, passed = 0;
 function eq(name: string, got: unknown, want: unknown) {
@@ -80,9 +86,143 @@ eq("bad date dropped", n2.created_at, undefined);
 eq("emails_sent 12", n2.emails_sent, 12);
 eq("category_confidence 0.4", n2.category_confidence, 0.4);
 eq("cleanCompanyName('|') → undefined", cleanCompanyName("|"), undefined);
-for (const [e, want] of [["Office 365", "Microsoft"], ["gmail", "Google"], ["Proofpoint Essentials", "Proofpoint"], ["mimecast", "Mimecast"], ["other", "Custom"], ["Fastmail", null]] as const) {
+for (const [e, want] of [["Office 365", "Microsoft"], ["gmail", "Google"], ["Proofpoint Essentials", "Proofpoint"], ["mimecast", "Mimecast"], ["other", "Custom"], ["Fastmail", null],
+  // Cisco (TASK-5B Step 2): Cisco Secure Email, formerly IronPort, whose hosted MX hosts end in iphmx.com.
+  ["Cisco", "Cisco"], ["cisco", "Cisco"], ["Cisco IronPort", "Cisco"], ["IronPort", "Cisco"], ["iphmx", "Cisco"], ["mx1.example-com.iphmx.com", "Cisco"],
+  // "cisco" counts only as a whole word; the gateways still come before Microsoft and Google.
+  ["San Francisco Mail", null], ["Cisco (Office 365)", "Cisco"], ["Mimecast + Cisco", "Mimecast"]] as const) {
   eq(`normalizeEspLabel(${JSON.stringify(e)})`, normalizeEspLabel(e), want);
 }
+
+console.log("classifyMx: an upload's MX lookup, by the domain's mail exchangers (esp-lookup.ts)");
+for (const [hosts, want, why] of [
+  [[], null, "no MX host: unknown, never a guess"],
+  [["mx1.example-com.iphmx.com"], "Cisco", "an iphmx host is Cisco's hosted gateway"],
+  [["mx2.example-com.iphmx.com", "mx1.example-com.iphmx.com"], "Cisco", "two iphmx hosts"],
+  [["esa1.ironport.example.com"], "Cisco", "an IronPort host"],
+  [["mx.cisco.example.com"], "Cisco", "\"cisco\" as a whole word"],
+  [["example-com.mail.protection.outlook.com", "mx1.example-com.iphmx.com"], "Cisco", "a gateway is tested before Microsoft"],
+  [["aspmx.l.google.com", "mx1.example-com.iphmx.com"], "Cisco", "a gateway is tested before Google"],
+  [["us-smtp-inbound-1.mimecast.com", "mx1.example-com.iphmx.com"], "Mimecast", "the gateways keep their order: Mimecast before Cisco"],
+  [["mx0a-0000.pphosted.com", "mx1.example-com.iphmx.com"], "Proofpoint", "Proofpoint before Cisco"],
+  [["d0.ess.barracudanetworks.com", "mx1.example-com.iphmx.com"], "Barracuda", "Barracuda before Cisco"],
+  [["mail.sanfrancisco-example.com"], "Custom", "\"cisco\" inside \"sanfrancisco\" is not Cisco"],
+  [["example-com.mail.protection.outlook.com"], "Microsoft", "Microsoft unchanged"],
+  [["aspmx.l.google.com"], "Google", "Google unchanged"],
+  [["mx.zoho.com"], "Zoho", "Zoho unchanged"],
+  [["mail.example.com"], "Custom", "a host that names nobody: Custom"],
+] as const) {
+  eq(`classifyMx(${JSON.stringify(hosts)}): ${why}`, classifyMx([...hosts]), want);
+}
+
+console.log("the Cisco backfill's pure rules (scripts/backfill-cisco-esp.mts; its lookups and its database are never reached here)");
+eq("no options: a dry run", BF.parseArgs([]), { apply: false, fillNull: false, help: false });
+eq("--apply, and --apply --fill-null", [BF.parseArgs(["--apply"]), BF.parseArgs(["--fill-null", "--apply"])],
+  [{ apply: true, fillNull: false, help: false }, { apply: true, fillNull: true, help: false }]);
+eq("-h and --help", [BF.parseArgs(["-h"]), BF.parseArgs(["--help"])].map((o) => "help" in o && o.help), [true, true]);
+eq("refused: --fill-null without --apply, a value on a flag, unknown options and stray words",
+  [BF.parseArgs(["--fill-null"]), BF.parseArgs(["--apply=yes"]), BF.parseArgs(["--tag=ABC"]), BF.parseArgs(["now"])].map((o) => ("error" in o ? o.error : null)),
+  ["--fill-null writes only with --apply (a dry run always shows what it would write)", "--apply takes no value", "unknown option --tag=ABC", "unknown argument now"]);
+eq("the write is the design's: 'Cisco' only, over NULL or 'Custom' only, by id",
+  BF.WRITE_CISCO_SQL, "UPDATE leads SET esp = 'Cisco' WHERE id = ANY($1::uuid[]) AND (esp IS NULL OR esp = 'Custom')");
+eq("--fill-null's write fills NULLs only", BF.WRITE_NULL_SQL, "UPDATE leads SET esp = $2 WHERE id = ANY($1::uuid[]) AND esp IS NULL");
+eq("writes go in chunks of 5,000", BF.CHUNK, 5000);
+const reads = [BF.scopePageSql(false), BF.scopePageSql(true), BF.AFFECTED_CLIENTS_SQL, BF.OPEN_ROUTED_SQL, BF.CLIENT_COUNTS_SQL, BF.LEAD_TOTALS_SQL];
+eq("every other statement only reads", reads.filter((s) => /\b(UPDATE|INSERT|DELETE|TRUNCATE|ALTER|DROP|CREATE)\b/i.test(s)).length, 0);
+eq("the scope: esp NULL or 'Custom', an email, a domain that is not freemail (the emailSide split), by id",
+  ["(l.esp IS NULL OR l.esp = 'Custom')", "l.email IS NOT NULL AND l.email <> ''",
+    "split_part(lower(l.email), '@', 2) NOT IN (SELECT domain FROM freemail_domains)", "ORDER BY l.id"].filter((p) => !BF.scopePageSql(true).includes(p)), []);
+eq("the scope's first page has no id to start after; the later ones start after the last id read",
+  [/\$2/.test(BF.scopePageSql(false)), BF.scopePageSql(true).includes("l.id > $1::uuid"), BF.scopePageSql(true).includes("LIMIT $2")], [false, true, true]);
+eq("the precondition reads the open batches that carry a bucket or a routing stamp, of any source",
+  ["b.status IN ('pending', 'scoring', 'gathering', 'processing')", "c ? 'bucket' OR c ? 'routing'", "p.status IN ('pending', 'pushing')",
+    "coalesce(b.selected_ids, '{}'::uuid[]) && $1::uuid[]"].filter((p) => !BF.OPEN_ROUTED_SQL.includes(p)), []);
+eq("lookupDomain: trimmed and lower case; null for no domain",
+  [" Example.COM ", "example.com", "localhost", "", null, "exa mple.com", ".com", "example."].map(BF.lookupDomain),
+  ["example.com", "example.com", null, null, null, null, null, null]);
+eq("ciscoMxWord: iphmx before ironport before cisco; null for none",
+  [["mx1.x.iphmx.com", "esa.ironport.example"], ["esa.ironport.example"], ["mx.cisco.example"], ["mail.sanfrancisco.example"], []].map((h) => BF.ciscoMxWord(h)),
+  ["iphmx", "ironport", "cisco", null, null]);
+eq("chunks: pieces of at most the size, in order", [BF.chunks([1, 2, 3, 4, 5], 2), BF.chunks([], 2), BF.chunks(Array.from({ length: 10_001 }, (_, i) => i)).map((c) => c.length)],
+  [[[1, 2], [3, 4], [5]], [], [5000, 5000, 1]]);
+
+// A tally over two pages: each domain counted once under its label, Cisco leads kept for the
+// write, NULLs with other labels kept only with --fill-null, unresolved and no-domain leads apart.
+const labels = new Map<string, string | null>([["cisco-one.example.com", "Cisco"], ["google-one.example.com", "Google"], ["gone.example.com", null], ["custom-one.example.com", "Custom"]]);
+const page1 = [
+  { id: "L1", domain: "cisco-one.example.com", is_null: true }, { id: "L2", domain: " Cisco-One.example.com ", is_null: false },
+  { id: "L3", domain: "google-one.example.com", is_null: true }, { id: "L4", domain: "google-one.example.com", is_null: false },
+];
+const page2 = [
+  { id: "L5", domain: "cisco-one.example.com", is_null: true }, { id: "L6", domain: "gone.example.com", is_null: true },
+  { id: "L7", domain: "nodot", is_null: true }, { id: "L8", domain: "custom-one.example.com", is_null: true },
+];
+for (const fillNull of [false, true]) {
+  const tally = BF.emptyTally();
+  const seen = new Set<string>();
+  BF.tallyPage(tally, page1, labels, seen, { fillNull });
+  BF.tallyPage(tally, page2, labels, seen, { fillNull });
+  eq(`a tally${fillNull ? " with --fill-null" : ""}: leads, NULL / Custom, domains once each, no-domain leads`,
+    [tally.leads, tally.nulls, tally.customs, tally.domains, tally.noDomain], [8, 6, 2, 4, 1]);
+  eq(`a tally${fillNull ? " with --fill-null" : ""}: per label, domains and leads (NULL / Custom)`,
+    Object.fromEntries([...tally.byLabel].map(([l, c]) => [l, [c.domains, c.leads, c.nulls, c.customs]])),
+    { Cisco: [1, 3, 2, 1], Google: [1, 2, 1, 1], unresolved: [1, 2, 2, 0], Custom: [1, 1, 1, 0] });
+  eq(`a tally${fillNull ? " with --fill-null" : ""}: the Cisco leads (NULL and Custom) and domains`, [tally.cisco, tally.ciscoDomains], [["L1", "L2", "L5"], ["cisco-one.example.com"]]);
+  eq(`a tally${fillNull ? " with --fill-null" : ""}: NULLs with another label ${fillNull ? "are kept for --fill-null (never a Custom one, never an unresolved one)" : "are not kept"}`,
+    Object.fromEntries(tally.fill), fillNull ? { Google: ["L3"], Custom: ["L8"] } : {});
+  eq(`a tally${fillNull ? " with --fill-null" : ""}: the order labels are shown in (Cisco first, unresolved last)`, BF.labelOrder(tally.byLabel), ["Cisco", "Google", "Custom", "unresolved"]);
+}
+
+// The precondition: which open routed batches stop an --apply.
+const batch = (over: Partial<BF.OpenBatch>): BF.OpenBatch => ({
+  id: "b", status: "processing", client_tag: null, source: "", ungathered: false, open_items: false, holds_lead: false, lists_lead: false, ...over,
+});
+const affected = new Set(["ABC"]);
+const blocking = BF.blockingBatches([
+  batch({ id: "holds", client_tag: "QQQ", source: "refill", open_items: true, holds_lead: true }),
+  batch({ id: "lists", status: "pending", ungathered: true, lists_lead: true }),
+  batch({ id: "abc-items", client_tag: "abc", source: "promote", open_items: true }),
+  batch({ id: "abc-ungathered", client_tag: "ABC", status: "scoring", ungathered: true }),
+  batch({ id: "abc-idle", client_tag: "ABC", status: "processing" }),
+  batch({ id: "other-client", client_tag: "QQQ", source: "share", open_items: true }),
+  batch({ id: "no-client-items", open_items: true }),
+], affected);
+eq("blocking: a batch holding or listing a changing lead (any client), and an affected client's batch with open items or ids not gathered",
+  blocking.map((b) => [b.id, b.why]), [
+    ["holds", "a lead that changes is in one of its pending or pushing items"],
+    ["lists", "a lead that changes is among the ids it has not gathered yet"],
+    ["abc-items", "its client's leads change and it has pending or pushing items"],
+    ["abc-ungathered", "its client's leads change and it has not finished gathering"],
+  ]);
+eq("the blocking batches print as counts, by client, source, status and why (no batch ids), in text order", BF.blockingLines(blocking), [
+  "1 batch (ABC, export, scoring: its client's leads change and it has not finished gathering)",
+  "1 batch (ABC, promote, processing: its client's leads change and it has pending or pushing items)",
+  "1 batch (QQQ, refill, processing: a lead that changes is in one of its pending or pushing items)",
+  "1 batch (no client, export, pending: a lead that changes is among the ids it has not gathered yet)",
+]);
+
+// The report: counts only, never an address, a domain or a lead id.
+const tally = BF.emptyTally();
+BF.tallyPage(tally, [...page1, ...page2], labels, new Set());
+const summary = BF.renderSummary({
+  apply: false, fillNull: false, tally, words: new Map([["iphmx", 1]]), clients: [{ tag: "ABC", sent: 2, not_sent: 1 }],
+  totals: { leads: 3, never_sent: 1, no_client_tag: 0 }, blocking, checkedBatches: 7,
+});
+eq("the report never prints a domain, an address or a lead id", ["example.com", "@", "L1", "L5", "nodot"].filter((s) => summary.includes(s)), []);
+const squash = (s: string) => s.split("\n").map((l) => l.replace(/\s+/g, " ").trim());
+eq("the report's lines", [
+  "Cisco ESP backfill (TASK-5B Step 2): a dry run, nothing written",
+  "leads 8 (NULL 6, Custom 2)",
+  "Cisco 1 domain, 3 leads: 2 / 1 <- written by --apply",
+  "unresolved 1 domain, 2 leads: 2 / 0 (left as they are)",
+  "CISCO: 3 leads to write, on 1 domain",
+  "domains by the word of their MX iphmx 1, ironport 0, cisco 0, none on a second lookup 0",
+  "ABC 2 / 1",
+  "refused: 4 batches would be changed under; wait for them to finish",
+].filter((l) => !squash(summary).includes(l)), []);
+eq("with nothing blocking, the dry run says an --apply could go ahead", squash(BF.renderSummary({
+  apply: false, fillNull: false, tally: BF.emptyTally(), words: new Map(), clients: [], totals: { leads: 0, never_sent: 0, no_client_tag: 0 }, blocking: [], checkedBatches: 0,
+})).includes("holds: an --apply could go ahead now"), true);
 
 console.log("tags union (JS twin of fn_merge_tags)");
 eq("Outlook,JPC + JPDET", mergeTags("Outlook,JPC", "JPDET"), "Outlook,JPC,JPDET");

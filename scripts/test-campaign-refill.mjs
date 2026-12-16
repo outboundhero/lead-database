@@ -4,12 +4,14 @@
 // made-up Bison and a made-up ReplyRouter hard-reset feed, and its batches
 // pushed by the real push worker.
 //
-// LOCAL DATABASE ONLY, with 145 and 146 applied: made-up clients XQ8A to XQ8G
-// (named "Made-up xq8 ..."), made-up leads (xq8-…@xq8.xxtest.example and
-// xq8-…@ one freemail domain), all in Wyoming, which no other local lead may
-// be in; made-up pushes, trims and refill runs, all removed at the end (and
-// any a cut-off run left). The switches campaign_cap, campaign_refill,
-// question_variables and fit_gate are put back as they were.
+// LOCAL DATABASE ONLY, with 145 and 146 applied: made-up clients XQ8A to XQ8I
+// (named "Made-up xq8 ..."), made-up leads (xq8-…@xq8.xxtest.example, and
+// xq8-… at freemail domains read from freemail_domains: one of Gmail's, one of
+// the Outlook family's and one of any other provider's), all in Wyoming or
+// Vermont, which no other local lead may be in; made-up pushes, trims and
+// refill runs, all removed at the end (and any a cut-off run left). The
+// switches campaign_cap, campaign_refill, question_variables and fit_gate are
+// put back as they were.
 //
 //   node --env-file=.env.local scripts/test-campaign-refill.mjs
 //
@@ -21,7 +23,14 @@
 // in a file: campaign lists, counts, leads, attaches) and a made-up ReplyRouter
 // feed. Every other address is refused and counted. No real key is read.
 //
-//   P. the rules, one by one
+//   P. the rules, one by one, with the per-provider routing (TASK-5B Step 2,
+//      commit B): the slots by role and the lead buckets each alone receives,
+//      the per-contact put-back through both changeovers in Reply Router's
+//      order (B2B: the four gateway campaigns made next to the old SEGs, then
+//      SEGs renamed Other SEGs; B2C: SEGs renamed Other (Legacy), then the old
+//      catch-all renamed Gmail) and the other order's states, archived and
+//      bespoke campaigns, the slots that run no new-lead statement, the SQL of
+//      a lead's bucket against espBucket, and commit B's mark
 //   G. the guards: off, the cap off, no feed, the lease
 //   V. the preview: what it would queue, nothing queued
 //   L. a live cycle: put-backs new first (held new leads, then trimmed and
@@ -30,10 +39,15 @@
 //      client's question variable, the fit gate, every line; the same day
 //      again; the next day (a reset ended); a finished cycle. Before it: the
 //      batch-by-batch HELD_SQL gives the old join's rows, and the backlog is
-//      read by reason
+//      read by reason, each with its lead's address and ESP
 //   N. the next cycle with new leads: what settled since (restored, waiting,
 //      dropped), then new leads by side, bucket, rules, sent, retry window,
-//      Mimecast, suppression and a per-campaign limit
+//      Mimecast, suppression and a per-campaign limit, with routing stamps
+//   B. the per-provider routing end to end, both changeovers each in two
+//      steps (a rename between two cycles): every held and trimmed contact to
+//      the campaign of its own bucket, new leads by each slot's lead buckets
+//      and stamped with them, the Mimecast campaign and a SEGs one on B2C
+//      given no new lead, the lines
 //   E. end to end: the push worker takes a refill's batches (a trimmed contact
 //      sent before goes back in; a bounced one is refused; one is held at the
 //      cap again) and the next run settles each
@@ -49,16 +63,18 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { checker, dropPaidKeys, localDatabaseUrl } from "./fixtures/test-support.mjs";
 import { CAP_REASON } from "./lib/campaign-cap.mjs";
-import { GATEWAY_BUCKETS, LEAD_BUCKETS, SEG_PATTERNS, espBucket, legacyEspBucket } from "./lib/esp-bucket.mjs";
+import { GATEWAY_BUCKETS, GMAIL_DOMAINS, LEAD_BUCKETS, SEG_PATTERNS, espBucket, legacyEspBucket } from "./lib/esp-bucket.mjs";
 import { copyTag } from "./lib/questions/names.mjs";
 import {
-  BACKLOG_REASONS, BATCH_MAX, DEFAULT_DAYS, DEFAULT_ESP_EXCLUDE, FINAL_LINE_STATUSES, HELD_SQL, NEW_PULL_DAYS, NEW_PULL_SQL, REFILL_LEASE_KEY,
-  REFILL_SOURCE, RETRY_DAYS, TARGET_MARKET_COLUMNS, TRIMMED_SQL,
-  batchCampaign, bucketSql, campaignSlots, chunks, cycleDate, heldIsNew, heldTargets, leadBucketSql, listInstallCampaigns, newLeadsSql, putBackTarget,
-  queuedOutcome, refillPushOptions, refillSettings, roomOf, sidesOf,
+  BACKLOG_REASONS, BATCH_MAX, DEFAULT_DAYS, DEFAULT_ESP_EXCLUDE, EXCLUDED_NEW_BUCKETS, FINAL_LINE_STATUSES, HELD_SQL, NEW_PULL_DAYS, NEW_PULL_SQL,
+  REFILL_LEASE_KEY, REFILL_SOURCE, RETRY_DAYS, TARGET_MARKET_COLUMNS, TRIMMED_SQL,
+  batchCampaign, campaignSlots, chunks, cycleDate, heldIsNew, heldTargets, leadBucketSql, listInstallCampaigns, liveMains, newLeadBuckets, newLeadsSql,
+  noNewLeadsWhy, putBackLookup, putBackTarget, queuedOutcome, refillPushOptions, refillSettings, roomOf,
 } from "./lib/campaign-refill.mjs";
 import { REPUSH_SOURCE } from "./lib/bounce-recovery-source.mjs";
+import { NEW_LEAD_SOURCES } from "./lib/cap-push-sources.mjs";
 import { ELIGIBLE } from "./lib/enrich/fit-push.mjs";
+import { STALE_SCRIPT_REASON, staleScriptBatchReason } from "./lib/push-side.mjs";
 
 // HELD_SQL as it was before the batch-by-batch rewrite (2026-12-14): the plain
 // join, kept here so the test shows the rewrite returns the same rows.
@@ -97,7 +113,7 @@ const RRH = "rr-feed8.xxtest.example";
 const RR_KEY = `xq8-made-up-feed-key-${RUN}`;
 const KEYS = { [B2B]: `xq8-key-b2b-${RUN}`, [B2C]: `xq8-key-b2c-${RUN}`, [E2E]: `xq8-key-e2e-${RUN}` };
 const LIMIT = 40;
-const TAGS = ["XQ8A", "XQ8B", "XQ8C", "XQ8D", "XQ8E", "XQ8F", "XQ8G"];
+const TAGS = ["XQ8A", "XQ8B", "XQ8C", "XQ8D", "XQ8E", "XQ8F", "XQ8G", "XQ8H", "XQ8I"];
 const VAR_NAME = `xq8 hook ${RUN}`;
 
 let parentRefused = 0;
@@ -224,9 +240,15 @@ function worker(step) {
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
-let FREE = null;                     // a freemail domain from freemail_domains (B2C addresses)
+let FREE = null;                     // a freemail domain from freemail_domains (B2C addresses), of the "other" bucket
+let GMAIL_FREE = null;               // ... one of Gmail's (GMAIL_DOMAINS)
+let OUTLOOK_FREE = null;             // ... one of the Outlook family's (OUTLOOK_DOMAIN_RE)
 const leadId = (n) => `${RUN}00-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const emailOf = (n, b2c = false) => `xq8-${RUN}-${n}@${b2c ? FREE : HOST}`;
+/** A made-up address at a given domain (the B2C leads of part B). */
+const emailAt = (n, domain) => `xq8-${RUN}-${n}@${domain}`;
+/** The domains this test's leads use (cleanup). */
+const leadDomains = () => [HOST, FREE, GMAIL_FREE, OUTLOOK_FREE].filter(Boolean);
 
 async function client(tag, { status = "Active", b2b = B2B, b2c = B2C, type = "Cleaning", places = [{ country: "US", state: "WY" }] } = {}) {
   await pool.query(
@@ -236,13 +258,13 @@ async function client(tag, { status = "Active", b2b = B2B, b2c = B2C, type = "Cl
     `INSERT INTO client_targeting (client_tag, countries, include_locations, require_location) VALUES ($1, ARRAY['US'], $2::jsonb, true)`,
     [tag, JSON.stringify(places)]);
 }
-/** A lead of ours, with a fixed id (so the order new leads are read in is known). */
-async function lead(n, { b2c = false, esp = "Google", state = "WY", validation = "valid", locationStatus = "resolved", source = null } = {}) {
+/** A lead of ours, with a fixed id (so the order new leads are read in is known). email: an address of its own (else emailOf). */
+async function lead(n, { b2c = false, esp = "Google", state = "WY", validation = "valid", locationStatus = "resolved", source = null, email = null } = {}) {
   await pool.query(
     `INSERT INTO leads (id, email, first_name, last_name, title, company, city, state, state_code, country_code, location_status, email_type,
                         validation_status, esp, source)
      VALUES ($1, $2, 'Madeup', 'Xq8', 'Owner', 'Xq8 Co ' || $3, 'Cheyenne', $4, $4, 'US', $5, 'personal', $6, $7, $8)`,
-    [leadId(n), emailOf(n, b2c), String(n), state, locationStatus, validation, esp, source]);
+    [leadId(n), email ?? emailOf(n, b2c), String(n), state, locationStatus, validation, esp, source]);
   return leadId(n);
 }
 async function batch(tag, campaigns, { status = "complete", daysAgo = 3, options = null, selected = null } = {}) {
@@ -252,10 +274,10 @@ async function batch(tag, campaigns, { status = "complete", daysAgo = 3, options
      RETURNING id`,
     [JSON.stringify(campaigns), tag, status, options ? JSON.stringify(options) : null, selected, daysAgo])).id;
 }
-async function item(batchId, n, { status = "sent", error = null, targets = null, b2c = false } = {}) {
+async function item(batchId, n, { status = "sent", error = null, targets = null, b2c = false, email = null } = {}) {
   await pool.query(
     `INSERT INTO push_items (batch_id, lead_id, email, status, error, target_campaigns) VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
-    [batchId, leadId(n), emailOf(n, b2c), status, error, targets ? JSON.stringify(targets) : null]);
+    [batchId, leadId(n), email ?? emailOf(n, b2c), status, error, targets ? JSON.stringify(targets) : null]);
 }
 const camp = (inst, id, extra = {}) => ({ id: String(id), name: `made-up ${id}`, instance_url: inst, ...extra });
 let TRIM_RUN = null;
@@ -271,11 +293,11 @@ async function trimRow(tag, inst, cid) {
   return trimOf.get(k);
 }
 /** A trimmed contact waiting to go back. withLead false: the row has no lead id (found by address, or not at all). */
-async function trimmed(tag, inst, cid, n, { bid = 90_000 + n, b2c = false, withLead = true } = {}) {
+async function trimmed(tag, inst, cid, n, { bid = 90_000 + n, b2c = false, withLead = true, email = null } = {}) {
   return (await one(
     `INSERT INTO campaign_cap_backlog (trim_id, client_tag, instance_url, campaign_id, bison_lead_id, email, lead_id, status, removed_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, 'waiting', now() - interval '5 days') RETURNING id::text AS id`,
-    [await trimRow(tag, inst, cid), tag, inst, String(cid), bid, emailOf(n, b2c), withLead ? leadId(n) : null])).id;
+    [await trimRow(tag, inst, cid), tag, inst, String(cid), bid, email ?? emailOf(n, b2c), withLead ? leadId(n) : null])).id;
 }
 const backlog = async (n) => one(`SELECT * FROM campaign_cap_backlog WHERE email = $1 AND client_tag LIKE 'XQ8%' ORDER BY id DESC LIMIT 1`, [emailOf(n)])
   .then((r) => r ?? one(`SELECT * FROM campaign_cap_backlog WHERE email = $1 ORDER BY id DESC LIMIT 1`, [emailOf(n, true)]));
@@ -318,7 +340,7 @@ async function cleanup() {
   await pool.query(`DELETE FROM client_targeting WHERE client_tag = ANY ($1)`, [tags]);
   await pool.query(`DELETE FROM client_tags WHERE tag = ANY ($1) AND name LIKE 'Made-up xq8%'`, [tags]);
   await pool.query(`DELETE FROM suppressed_emails WHERE email LIKE 'xq8-%'`);
-  await pool.query(`DELETE FROM leads WHERE email LIKE 'xq8-%' AND (email LIKE $1 OR email LIKE $2)`, [`%@${HOST}`, `%@${FREE ?? HOST}`]);
+  await pool.query(`DELETE FROM leads WHERE email LIKE 'xq8-%' AND split_part(email, '@', 2) = ANY ($1::text[])`, [leadDomains()]);
   await pool.query(`DELETE FROM worker_locks WHERE key = $1`, [REFILL_LEASE_KEY]);
 }
 
@@ -345,10 +367,6 @@ async function partP() {
     "Cisco", "IronPort", "Cisco Secure Email", "Yahoo", "Microsoft", "Office365", "Mimecast (Microsoft 365)", "Mimecast / Proofpoint",
     "Proofpoint + Barracuda", "Barracuda + Cisco", "Cisco + Sophos", "Sophos + Mimecast", " MIMECAST ", "Francisco Mail",
     ...SEG_PATTERNS, ...SEG_PATTERNS.map((s) => s.toUpperCase())])];
-  const { rows } = await pool.query(`SELECT x.esp, ${bucketSql("x.esp")} AS bucket FROM unnest($1::text[]) WITH ORDINALITY AS x(esp, i) ORDER BY i`, [esps]);
-  const bad = rows.filter((r) => r.bucket !== legacyEspBucket(r.esp));
-  check("bucketSql: the database's bucket for an ESP value is exactly legacyEspBucket()'s (the rules every writer still uses)",
-    rows.length === esps.length && bad.length === 0, JSON.stringify(bad));
 
   // leadBucketSql, the per-provider rules' SQL (TASK-5B Step 2), against espBucket(esp, side, email) on every ESP
   // value, address and side. B2C reads the address with the emailSide split's own expression, taken here from
@@ -376,7 +394,7 @@ async function partP() {
   const sides = ["b2b", "b2c", null, undefined, "B2C", "x"];
   const pairs = esps.flatMap((esp) => emails.map((email) => ({ esp, email })));
   const { rows: lb } = await pool.query(
-    `SELECT ${sides.map((s, k) => `${leadBucketSql(s)} AS s${k}`).join(", ")}, ${bucketSql("l.esp")} AS legacy,
+    `SELECT ${sides.map((s, k) => `${leadBucketSql(s)} AS s${k}`).join(", ")},
             coalesce(${sideConds.length === 1 ? sideConds[0] : "false"}, false) AS b2c, ${split ?? "NULL::text"} AS domain
        FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS l(esp, email, i) ORDER BY l.i`,
     [pairs.map((p) => p.esp), pairs.map((p) => p.email)]);
@@ -396,8 +414,9 @@ async function partP() {
       else if (email === null || email === email.trim()) miss.bare.push(row);
     });
     if (r.b2c && r.domain !== jsDomain(email)) miss.domain.push({ email, sql: r.domain, js: jsDomain(email) });
-    const refines = r.legacy === "outlook" ? r.s0 === "outlook" : r.legacy === "seg" ? GATEWAY_BUCKETS.includes(r.s0) : r.s0 === "google_custom";
-    if (!refines) miss.refine.push({ esp, legacy: r.legacy, b2b: r.s0 });
+    const legacy = legacyEspBucket(esp);
+    const refines = legacy === "outlook" ? r.s0 === "outlook" : legacy === "seg" ? GATEWAY_BUCKETS.includes(r.s0) : r.s0 === "google_custom";
+    if (!refines) miss.refine.push({ esp, legacy, b2b: r.s0 });
   });
   const b2cOf = new Map(emails.map((e, j) => [e, lb[j]?.b2c === true]));
   check("leadBucketSql(side) is espBucket(esp, side, email) on every ESP value and address, on B2B and on any side that is not \"b2c\"",
@@ -409,7 +428,7 @@ async function partP() {
   check("the emailSide split calls B2C every freemail address, also padded at the start, in capitals, with an \"İ\" before the \"@\" or a third \"@\" part, and none whose domain ends in a space, tab, newline or NBSP (freemail_domains holds bare domains)",
     edge.b2c.every((e) => b2cOf.get(e)) && edge.notB2c.every((e) => b2cOf.get(e) === false) && freemail.every((d) => b2cOf.get(`x@${d}`) && b2cOf.get(`X@${d.toUpperCase()}`)),
     JSON.stringify([...b2cOf].filter(([e]) => [...edge.b2c, ...edge.notB2c].includes(e))));
-  check("leadBucketSql(\"b2b\") refines bucketSql: outlook stays outlook, seg becomes one of the five gateway buckets, default becomes google_custom",
+  check("leadBucketSql(\"b2b\") refines the legacy rule (legacyEspBucket): outlook stays outlook, seg becomes one of the five gateway buckets, default becomes google_custom",
     miss.refine.length === 0, JSON.stringify(miss.refine.slice(0, 5)));
   check("... and these fixtures reach every lead bucket of both sides",
     LEAD_BUCKETS.b2b.every((b) => lb.some((r) => r.s0 === b)) && LEAD_BUCKETS.b2c.every((b) => lb.some((r) => r.b2c && r.s1 === b)));
@@ -425,22 +444,133 @@ async function partP() {
     { id: 8, name: "ABC: Google", status: "active", instance_url: "z.example" },
     { id: 9, name: "ABCD: Google", status: "active", instance_url: "b.example" },
   ];
-  const slots = campaignSlots(cs, { tag: "ABC", b2b: "https://b.example/", b2c: "c.example" });
-  check("campaignSlots: one live main campaign per install and bucket; two = none (which one is the team's call); Nurture, archived, other installs and other clients are no slot",
-    slots.get("b.example|default")?.campaign?.id === 1 && slots.get("b.example|outlook")?.campaign?.id === 2 &&
+  const ABC = { tag: "ABC", b2b: "https://b.example/", b2c: "c.example" };
+  const GATES = ["proofpoint", "mimecast", "barracuda", "cisco", "other_segs"];
+  const slots = campaignSlots(cs, ABC);
+  check("campaignSlots: per install and role, the one live main campaign of that role with the lead buckets it alone receives; two of one role = none " +
+      "(which one is the team's call), with the buckets they share; Nurture, archived, other installs and other clients are no slot",
+    slots.get("b.example|google_custom")?.campaign?.id === 1 && same(slots.get("b.example|google_custom")?.covers, ["google_custom"]) &&
+      slots.get("b.example|outlook")?.campaign?.id === 2 && same(slots.get("b.example|outlook")?.covers, ["outlook"]) &&
       slots.get("b.example|seg")?.campaign === null && same(slots.get("b.example|seg")?.ambiguous.map((x) => x.id), [3, 4]) &&
-      slots.get("c.example|default")?.campaign?.id === 7 && slots.get("c.example|default")?.side === "b2c" && slots.size === 4);
+      same(slots.get("b.example|seg")?.clash, GATES) && same(slots.get("b.example|seg")?.covers, []) &&
+      slots.get("c.example|default")?.campaign?.id === 7 && slots.get("c.example|default")?.side === "b2c" &&
+      same(slots.get("c.example|default")?.covers, ["gmail", "other"]) && slots.size === 4 && !slots.has("b.example|default"),
+    JSON.stringify([...slots].map(([k, s]) => [k, s.campaign?.id ?? null, s.covers, s.clash ?? null])));
+  check("liveMains: the client's live main campaigns per install (paused and draft ones count), every install listed",
+    same([...liveMains(cs, ABC)].map(([i, l]) => [i, l.map((c) => c.id)]), [["b.example", [1, 2, 3, 4]], ["c.example", [7]]]) &&
+      same([...liveMains([], ABC)], [["b.example", []], ["c.example", []]]));
   const byKey = new Map(cs.map((c) => [`${c.instance_url}#${c.id}`, c]));
-  const ctx = { byKey, slots, sides: sidesOf({ b2b: "b.example", b2c: "c.example" }), tag: "ABC" };
-  const pb = (instance_url, campaign_id) => putBackTarget({ instance_url, campaign_id }, ctx);
-  check("putBackTarget: its own campaign while live; an archived one's place goes to the one live campaign of its install and bucket",
-    pb("b.example", 2).campaign?.id === 2 && pb("b.example", 6).campaign?.id === 1 && pb("b.example", 6).instead === true &&
-      pb("HTTPS://B.EXAMPLE/x", 1).campaign?.id === 1);
-  check("... else it waits, with why: gone, two could take its place, not on the client's installs, not the client's main campaign",
+  const ctx = putBackLookup(cs, byKey, ABC);
+  const GOOGLE = { esp: "Google", email: "x@acme.example" };
+  const pb = (instance_url, campaign_id, lead = GOOGLE) => putBackTarget({ instance_url, campaign_id }, lead, ctx);
+  check("putBackTarget: its own campaign while live and it receives the contact's bucket; an archived one's contact goes to the one live campaign that receives its bucket",
+    pb("b.example", 2, { esp: "Microsoft / Outlook" }).campaign?.id === 2 && pb("b.example", 6).campaign?.id === 1 && pb("b.example", 6).instead === true &&
+      pb("HTTPS://B.EXAMPLE/x", 1).campaign?.id === 1 && pb("b.example", 1).instead === false && pb("b.example", 1).side === "b2b");
+  const old30 = { ...ctx, byKey: new Map([...byKey, ["b.example#30", { id: 30, name: "ABC: SEGs old", status: "completed", instance_url: "b.example" }]]) };
+  const why30 = putBackTarget({ instance_url: "b.example", campaign_id: 30 }, { esp: "Proofpoint" }, old30).why;
+  check("... else it waits, with why: gone, two could take it, not on the client's installs, not the client's main campaign",
     /no longer in Bison/.test(pb("b.example", 77).why) && /not on ABC's installs/.test(pb("z.example", 8).why) &&
       /not one of the client's main campaigns/.test(pb("b.example", 5).why) && /not one of the client's main campaigns/.test(pb("b.example", 9).why) &&
-      /two campaigns could take its place \(#3, #4\)/.test(putBackTarget({ instance_url: "b.example", campaign_id: 30 },
-        { ...ctx, byKey: new Map([...byKey, ["b.example#30", { id: 30, name: "ABC: SEGs old", status: "completed", instance_url: "b.example" }]]) }).why));
+      why30 === "its campaign is completed, and two campaigns could take it (#3, #4)", why30);
+
+  // The per-provider routing (TASK-5B Step 2, commit B) through both changeovers, in Reply Router's order (B2B: the four
+  // gateway campaigns made next to the old SEGs, then SEGs renamed Other SEGs; B2C: SEGs renamed Other (Legacy), then the
+  // old catch-all renamed Gmail), and the other order's states. A rename keeps the campaign's id. B2B contacts go by
+  // their ESP, B2C ones by their address (their ESP is not read: these B2C leads carry misleading ones).
+  const L = {
+    pp: { esp: "Proofpoint" }, mc: { esp: "Mimecast" }, bc: { esp: "Barracuda" }, ip: { esp: "Cisco IronPort" }, so: { esp: "Sophos" },
+    tm: { esp: "Trend Micro" }, go: { esp: "Google" }, ms: { esp: "Microsoft / Outlook" },
+    gm: { esp: "Microsoft / Outlook", email: `x@${GMAIL_DOMAINS[0]}` }, ot: { esp: "Google", email: "x@freemail.example" },
+    ho: { esp: "Proofpoint", email: "x@hotmail.example" },
+  };
+  const B = "b.example";
+  const C = "c.example";
+  /** A client's campaigns ([id, name after "ABC: ", status, install]) and what the refill makes of them. */
+  const world = (list) => {
+    const camps = list.map(([id, name, status = "active", inst = B]) => ({ id, name: `ABC: ${name}`, status, instance_url: inst }));
+    const look = putBackLookup(camps, new Map(camps.map((c) => [`${c.instance_url}#${c.id}`, c])), ABC);
+    const sl = campaignSlots(camps, ABC);
+    return {
+      to: (id, l) => {
+        const t = putBackTarget({ instance_url: camps.find((x) => x.id === id)?.instance_url ?? B, campaign_id: id }, l, look);
+        return t.campaign ? t.campaign.id : t.why;
+      },
+      slot: (inst, role) => sl.get(`${inst}|${role}`) ?? null,
+      roles: (inst) => [...sl.values()].filter((s) => s.install === inst).map((s) => [s.bucket, s.campaign?.id ?? null, s.covers]),
+    };
+  };
+  const rename = (list, names) => list.map(([id, n, ...rest]) => [id, names[id] ?? n, ...rest]);
+  const b2bStart = [[1, "Google + Custom (Cleaning Client)"], [2, "Outlook (Cleaning Client)"], [3, "SEGs (Cleaning Client)"]];
+  const drafts = [[4, "Proofpoint (Cleaning Client)", "draft"], [5, "Mimecast (Cleaning Client)", "draft"], [6, "Barracuda (Cleaning Client)", "paused"],
+    [7, "Cisco (Cleaning Client)", "draft"]];
+  const w0 = world(b2bStart);
+  check("B2B before the changeover: the old SEGs takes every gateway (Proofpoint, IronPort, the rest); a Google contact held for it goes to Google + Custom; " +
+      "its new leads leave Mimecast out",
+    w0.to(3, L.pp) === 3 && w0.to(3, L.ip) === 3 && w0.to(3, L.so) === 3 && w0.to(3, L.go) === 1 && w0.to(1, L.ms) === 2 &&
+      same(w0.slot(B, "seg")?.covers, GATES) && same(newLeadBuckets(w0.slot(B, "seg")), ["proofpoint", "barracuda", "cisco", "other_segs"]));
+  const w1 = world([...b2bStart, ...drafts]);
+  check("B2B, the four gateway campaigns made next to the old SEGs (Reply Router's first step): each gateway's contact goes to its own (a paused one too); " +
+      "the old SEGs keeps only the other gateways",
+    w1.to(3, L.pp) === 4 && w1.to(3, L.mc) === 5 && w1.to(3, L.bc) === 6 && w1.to(3, L.ip) === 7 && w1.to(3, L.so) === 3 && w1.to(3, L.tm) === 3 &&
+      same(w1.roles(B), [["google_custom", 1, ["google_custom"]], ["outlook", 2, ["outlook"]], ["seg", 3, ["other_segs"]], ["proofpoint", 4, ["proofpoint"]],
+        ["mimecast", 5, ["mimecast"]], ["barracuda", 6, ["barracuda"]], ["cisco", 7, ["cisco"]]]),
+    JSON.stringify(w1.roles(B)));
+  check("... the old SEGs' new leads are only those other gateways; the Mimecast campaign's none while Mimecast is left out by default, and its line says so",
+    same(newLeadBuckets(w1.slot(B, "seg")), ["other_segs"]) && same(newLeadBuckets(w1.slot(B, "mimecast")), []) &&
+      noNewLeadsWhy(w1.slot(B, "mimecast")) === "new leads: none (Mimecast left out by default, as on the Leads page)" &&
+      noNewLeadsWhy(w1.slot(B, "seg")) === null && same(newLeadBuckets(w1.slot(B, "proofpoint")), ["proofpoint"]));
+  const w2 = world(rename([...b2bStart, ...drafts], { 3: "Other SEGs (Cleaning Client)" }));
+  check("B2B, the old SEGs renamed Other SEGs (same id; Reply Router's second step): its Proofpoint and Mimecast contacts go to their own campaigns, " +
+      "never Other SEGs; the other gateways stay",
+    w2.to(3, L.pp) === 4 && w2.to(3, L.mc) === 5 && w2.to(3, L.so) === 3 && w2.to(3, L.tm) === 3 &&
+      same(w2.slot(B, "other_segs")?.covers, ["other_segs"]) && w2.slot(B, "seg") === null);
+  const w3 = world(rename(b2bStart, { 3: "Other SEGs (Cleaning Client)" }));
+  check("... renamed before the gateway campaigns exist (the other order): a Proofpoint contact waits, as no campaign takes it",
+    w3.to(3, L.pp) === "its campaign takes no Proofpoint lead now, and ABC has no live Proofpoint campaign on that install", w3.to(3, L.pp));
+  const w4 = world([...rename([...b2bStart, ...drafts], { 3: "Other SEGs (Cleaning Client)" }), [8, "SEGs (June)", "archived"]]);
+  check("an archived old SEGs: each contact goes to its own bucket's campaign (Mimecast, Cisco, Other SEGs, Google + Custom, Outlook), instead of all waiting",
+    w4.to(8, L.mc) === 5 && w4.to(8, L.ip) === 7 && w4.to(8, L.so) === 3 && w4.to(8, L.go) === 1 && w4.to(8, L.ms) === 2);
+  const w5 = world([...b2bStart, [9, "Spring Event Ask"], [10, "Golf Tournament Ask", "archived"]]);
+  check("a bespoke campaign keeps its contacts, whatever their bucket; an archived bespoke one's contact waits when two campaigns could take it " +
+      "(a bespoke one counts as Google + Custom), and goes by its bucket otherwise",
+    w5.to(9, L.pp) === 9 && w5.to(9, L.go) === 9 && w5.to(9, L.ms) === 9 &&
+      w5.to(10, L.go) === "its campaign is archived, and two campaigns could take it (#1, #9)" && w5.to(10, L.pp) === 3 &&
+      w5.slot(B, "google_custom")?.campaign === null && same(w5.slot(B, "google_custom")?.ambiguous.map((c) => c.id), [1, 9]) &&
+      same(newLeadBuckets(w5.slot(B, "google_custom")), []) && noNewLeadsWhy(w5.slot(B, "google_custom")) === null, w5.to(10, L.go));
+  const b2cStart = [[11, "Google + Custom (Cleaning Client)", "active", C], [12, "Outlook (Cleaning Client)", "active", C],
+    [13, "SEGs (Cleaning Client)", "active", C]];
+  const v0 = world(b2cStart);
+  check("B2C before the changeover: the old catch-all takes gmail and every other address, Outlook the Outlook family; the SEGs campaign takes nothing, " +
+      "so its contacts go by their address, and it runs no new-lead statement",
+    v0.to(11, L.gm) === 11 && v0.to(11, L.ot) === 11 && v0.to(11, L.ho) === 12 && v0.to(13, L.ot) === 11 && v0.to(13, L.gm) === 11 &&
+      same(v0.slot(C, "seg")?.covers, []) && same(newLeadBuckets(v0.slot(C, "seg")), []) &&
+      noNewLeadsWhy(v0.slot(C, "seg")) === "new leads: none (takes no lead on a B2C install)");
+  const v1 = world(rename(b2cStart, { 13: "Other (Legacy) (Cleaning Client)" }));
+  check("B2C, the old SEGs renamed Other (Legacy) (Reply Router's first step): the old catch-all keeps only gmail; its other addresses go to Other (Legacy), " +
+      "and Other (Legacy)'s gmail ones to the old catch-all",
+    v1.to(11, L.gm) === 11 && v1.to(11, L.ot) === 13 && v1.to(13, L.gm) === 11 && v1.to(13, L.ot) === 13 && v1.to(11, L.ho) === 12 &&
+      same(v1.roles(C), [["default", 11, ["gmail"]], ["outlook", 12, ["outlook"]], ["other", 13, ["other"]]]), JSON.stringify(v1.roles(C)));
+  const v2 = world(rename(b2cStart, { 11: "Gmail (Cleaning Client)", 13: "Other (Legacy) (Cleaning Client)" }));
+  check("B2C, the old catch-all renamed Gmail (same id; the second step): its other addresses go to Other (Legacy), its gmail ones stay",
+    v2.to(11, L.gm) === 11 && v2.to(11, L.ot) === 13 && v2.to(13, L.gm) === 11 && v2.to(13, L.ho) === 12 &&
+      same(v2.roles(C), [["gmail", 11, ["gmail"]], ["outlook", 12, ["outlook"]], ["other", 13, ["other"]]]), JSON.stringify(v2.roles(C)));
+  const v3 = world(rename(b2cStart, { 11: "Gmail (Cleaning Client)" }));
+  check("... renamed Gmail before Other (Legacy) exists (the other order): an other address waits",
+    v3.to(11, L.ot) === "its campaign takes no Other (Legacy) lead now, and ABC has no live Other (Legacy) campaign on that install", v3.to(11, L.ot));
+  const v4 = world([...b2cStart, [14, "Gmail (Cleaning Client)", "active", C]]);
+  const v5 = world([...rename(b2cStart, { 13: "Other (Legacy) (Cleaning Client)" }), [14, "Gmail (Cleaning Client)", "active", C]]);
+  check("B2C, a new Gmail next to the old catch-all (the other order): gmail contacts go to Gmail, the rest stay; with Other (Legacy) too the old catch-all " +
+      "is shadowed: its contacts go by address, and it runs no new-lead statement",
+    v4.to(11, L.gm) === 14 && v4.to(11, L.ot) === 11 && same(v4.slot(C, "default")?.covers, ["other"]) &&
+      v5.to(11, L.gm) === 14 && v5.to(11, L.ot) === 13 && same(v5.slot(C, "default")?.covers, []) &&
+      noNewLeadsWhy(v5.slot(C, "default")) === "new leads: none (every lead it would take has a campaign of its own)");
+  const v6 = world([...b2cStart, [15, "SEGs (June)", "active", C]]);
+  check("two SEGs campaigns on B2C: one slot with no campaign, sharing no bucket (they take none)",
+    v6.slot(C, "seg")?.campaign === null && same(v6.slot(C, "seg")?.clash, []) && same(v6.slot(C, "seg")?.ambiguous.map((c) => c.id), [13, 15]));
+  check("the buckets the refill reads no new leads for: the gateway bucket of each value the default exclusion leaves out (mimecast) on B2B, none on B2C",
+    sameJson(EXCLUDED_NEW_BUCKETS, { b2b: ["mimecast"], b2c: [] }) && same(DEFAULT_ESP_EXCLUDE.map((v) => espBucket(v, "b2b")), ["mimecast"]) &&
+      same(newLeadBuckets(null), []) && same(newLeadBuckets({ side: "b2b", campaign: {}, covers: ["mimecast", "proofpoint"] }), ["proofpoint"]) &&
+      same(newLeadBuckets({ side: "b2c", campaign: {}, covers: ["gmail", "other"] }), ["gmail", "other"]));
   check("heldTargets: every target for the cap reason; with several, only those the cap held; nothing without a recorded campaign",
     same(heldTargets({ error: CAP_REASON, target_campaigns: [{ id: 501, instance_url: "https://B.example" }] }), [{ id: "501", instance_url: "b.example" }]) &&
       same(heldTargets({ error: `#502: ${CAP_REASON}; #503: Bison: the lead is bounced in this workspace`,
@@ -460,11 +590,19 @@ async function partP() {
       o("pending", null).status === null && o("scoring", null).status === null && /left it out/.test(o("processing", null).why));
   const pOpt = refillPushOptions({ kind: "putback", cycle: "2026-12-15", runId: "r" });
   const nOpt = refillPushOptions({ kind: "new", cycle: "2026-12-15", runId: "r" });
-  check("a put-back batch never leaves out a lead sent to the client before; a new-leads batch does (skipAlreadySent)",
-    pOpt.source === "refill" && !("skipAlreadySent" in pOpt) && nOpt.skipAlreadySent === true && pOpt.force === true && pOpt.kind === "putback" && nOpt.kind === "new");
-  check("batchCampaign: the bare install, a side, and a bucket only for new leads (a put-back is never routed elsewhere by ESP)",
+  check("a put-back batch never leaves out a lead sent to the client before; a new-leads batch does (skipAlreadySent); both carry commit B's mark (routing 2)",
+    pOpt.source === "refill" && !("skipAlreadySent" in pOpt) && nOpt.skipAlreadySent === true && pOpt.force === true && pOpt.kind === "putback" && nOpt.kind === "new" &&
+      pOpt.routing === 2 && nOpt.routing === 2);
+  const ppCampaign = { id: "13", name: "ABC: Proofpoint (Cleaning Client)", instance_url: "b.example", side: "b2b" };
+  check("... so the push worker's stop for scripts from older checkouts lets both through, also naming a campaign of the new set; without the mark it cancels them",
+    staleScriptBatchReason({ push_options: pOpt, campaigns: [ppCampaign] }) === null && staleScriptBatchReason({ push_options: nOpt, campaigns: [ppCampaign] }) === null &&
+      staleScriptBatchReason({ push_options: { ...pOpt, routing: undefined }, campaigns: [ppCampaign] }) === STALE_SCRIPT_REASON);
+  const stamp = { v: 2, side: "b2b", covers: ["other_segs"] };
+  check("batchCampaign: the bare install and a side; for new leads the slot's role and its routing stamp too (a put-back is never routed elsewhere by ESP)",
     same(batchCampaign({ id: 5, name: "X", instance_url: "HTTPS://A.example/" }, { side: "b2b" }), { id: "5", name: "X", instance_url: "a.example", side: "b2b" }) &&
-      batchCampaign({ id: 5, instance_url: "a" }, { side: "b2c", bucket: "seg" }).bucket === "seg");
+      batchCampaign({ id: 5, instance_url: "a" }, { side: "b2c", bucket: "seg" }).bucket === "seg" &&
+      same(batchCampaign({ id: 5, name: "X", instance_url: "a" }, { side: "b2b", bucket: "seg", routing: stamp }),
+        { id: "5", name: "X", instance_url: "a", side: "b2b", bucket: "seg", routing: stamp }));
   check("heldIsNew: a hold marked new (A3), or in a promotion or swap push, is a new lead; any other is reused",
     heldIsNew({ origin: "new", src: "" }) && heldIsNew({ origin: "reused", src: "promote" }) && heldIsNew({ origin: null, src: "swap" }) &&
       !heldIsNew({ origin: "reused", src: "" }) && !heldIsNew({ origin: null, src: "refill" }) && !heldIsNew({ origin: null, src: "hard_reset" }) && !heldIsNew(null));
@@ -473,6 +611,9 @@ async function partP() {
   check("newLeadsSql: the new-pull lane takes only A3's new pulls, the last lane only the rest, unset both (as before)",
     newLeadsSql([], { fresh: true }).includes(NEW_PULL_SQL) && newLeadsSql([], { fresh: false }).includes(`NOT coalesce(${NEW_PULL_SQL}, false)`) &&
       !newLeadsSql([]).includes(NEW_PULL_SQL) && /'email bison'/.test(NEW_PULL_SQL) && /event_type = 'created'/.test(NEW_PULL_SQL));
+  check("... and a lead whose bucket, read on the slot's side (leadBucketSql), is one of the slot's lead buckets ($2, a list)",
+    newLeadsSql([], { side: "b2c" }).includes(`${leadBucketSql("b2c")} = ANY ($2::text[])`) &&
+      newLeadsSql([], { side: "b2b", fresh: true }).includes(`${leadBucketSql("b2b")} = ANY ($2::text[])`) && !newLeadsSql([], { side: "b2c" }).includes("l.esp"));
   check("chunks: batches of at most 25,000", BATCH_MAX === 25_000 && chunks(Array.from({ length: 50_001 }, (_, i) => i)).map((c) => c.length).join() === "25000,25000,1" && chunks([]).length === 0);
   const filtersTs = readFileSync(fileURLToPath(new URL("../src/types/filters.ts", import.meta.url)), "utf8");
   const coreTs = readFileSync(fileURLToPath(new URL("../src/lib/bison/push-batch-core.ts", import.meta.url)), "utf8");
@@ -649,6 +790,17 @@ async function partH() {
   const marks = Object.fromEntries(a.map((r) => [Number(r.lead_id.slice(-12)), heldIsNew(r) ? "new" : "reused"]));
   check("... with each hold's A3 mark and its batch's source: a fresh pull's hold is new, the Email Bison copy's reused",
     marks[121] === "new" && marks[126] === "new" && marks[127] === "reused" && a.every((r) => "origin" in r && "src" in r), JSON.stringify(marks));
+  const heldBy = new Map(a.map((r) => [Number(r.lead_id.slice(-12)), r]));
+  check("... and each held lead's address and ESP, which its put-back is routed by (TASK-5B Step 2)",
+    heldBy.get(121)?.email === emailOf(121) && heldBy.get(121)?.esp === "Google" && heldBy.get(123)?.esp === "Microsoft / Outlook" &&
+      heldBy.get(124)?.email === emailOf(124, true), JSON.stringify([heldBy.get(123), heldBy.get(124)]));
+  const tr = await all(TRIMMED_SQL, ["XQ8A", [...BACKLOG_REASONS]]);
+  const trOf = (n) => tr.find((r) => r.email === emailOf(n)) ?? null;
+  check("TRIMMED_SQL gives each contact's lead with its address and ESP: by the row's lead id, else by its address; none for an address not in the lead database",
+    trOf(101)?.lead_id === leadId(101) && trOf(101)?.lead_email === emailOf(101) && trOf(101)?.esp === "Google" &&
+      trOf(109)?.esp === "Microsoft / Outlook" && trOf(106)?.lead_id === leadId(106) && trOf(106)?.lead_email === emailOf(106) && trOf(106)?.esp === "Google" &&
+      trOf(107) !== null && trOf(107).lead_id === null && trOf(107).lead_email === null && trOf(107).esp === null,
+    JSON.stringify([trOf(101), trOf(106), trOf(107)]));
   const swapped = (await one(
     `INSERT INTO campaign_cap_backlog (trim_id, client_tag, instance_url, campaign_id, bison_lead_id, email, lead_id, status, reason, removed_at)
      VALUES ($1, 'XQ8A', $2, '501', 99999, $3, $4, 'waiting', 'swapped', now()) RETURNING id::text AS id`,
@@ -679,9 +831,11 @@ async function partL({ varId }) {
     b501 && !nsOf(b501).some((n) => [107, 108, 125].includes(n)) &&
       sameJson(lines.get("XQ8A")?.waiting, { "trimmed: not in the lead database": 1, "trimmed: already on its way in another push": 1 }),
     JSON.stringify(lines.get("XQ8A")?.waiting));
-  check("... the batch as a push names it: the campaign with its side and no bucket, no skipAlreadySent, pending, the client's rules kept, no creator",
+  check("... the batch as a push names it: the campaign with its side and no bucket or routing stamp, no skipAlreadySent, commit B's mark, pending, " +
+      "the client's rules kept, no creator",
     b501 && sameJson(b501.campaigns, [{ id: "501", name: "XQ8A: Google + Custom (Made-up)", instance_url: B2B, side: "b2b" }]) &&
       b501.push_options?.kind === "putback" && !("skipAlreadySent" in (b501.push_options ?? {})) && b501.push_options?.cycle === "2026-12-15" &&
+      b501.push_options?.routing === 2 &&
       b501.push_options?.run === run?.id && b501.status === "pending" && b501.created_by === null && b501.filters === null &&
       Array.isArray(b501.target_market?.include_locations) && b501.question_variable_id === null,
     JSON.stringify(b501));
@@ -706,10 +860,11 @@ async function partL({ varId }) {
   const g = await refillBatches("XQ8G");
   check("XQ8G is under the fit gate: its batch starts 'scoring', as any push of the client would",
     g.length === 1 && g[0].status === "scoring" && same(nsOf(g[0]), [151]));
-  check("XQ8C cannot receive (churned): left alone, with what waits; XQ8E's two live Google campaigns: new leads go to neither",
+  check("XQ8C cannot receive (churned): left alone, with what waits; XQ8E's two live Google campaigns: new leads go to neither (the line names their label)",
     lines.get("XQ8C")?.status === "skipped" && /cannot receive leads now \(status Churned\)/.test(lines.get("XQ8C")?.why ?? "") &&
       (await refillBatches("XQ8C")).length === 0 && lines.get("XQ8E#531")?.status === "skipped" && lines.get("XQ8E#532")?.status === "skipped" &&
-      /2 live default campaigns/.test(lines.get("XQ8E#531")?.why ?? ""));
+      lines.get("XQ8E#531")?.why === "XQ8E has 2 live Google + Custom campaigns on this install (#531, #532): new leads go to none of them" &&
+      lines.get("XQ8E#531")?.bucket === "google_custom", JSON.stringify(lines.get("XQ8E#531")));
   const audits = await all(`SELECT details FROM audit_logs WHERE action = 'bison_push_batch_queued' AND details LIKE ANY ($1::text[])`,
     [[...a, ...d, ...g].map((b) => `Queued Bison push batch ${b.id}%`)]);
   check("every batch has an audit line saying it is the refill's",
@@ -801,13 +956,19 @@ async function partN() {
   check("... new leads left out: suppressed, sent before, tried in the last 30 days, Mimecast, not valid, outside the client's places, another bucket or side, an unsupported place; one tried 40 days ago may go",
     !nb.some((b) => nsOf(b).some((n) => [189, 190, 191, 192, 195, 196, 199].includes(n))) && !nsOf(of("501", "new")).includes(198) &&
       !nsOf(of("501", "new")).includes(197));
-  check("... a new-leads batch names the slot's bucket and leaves out leads sent to the client (skipAlreadySent)",
-    of("501", "new")?.campaigns[0].bucket === "default" && of("501", "new")?.push_options?.skipAlreadySent === true &&
-      of("501", "new")?.campaigns[0].side === "b2b");
+  check("... a new-leads batch names the slot's role (Google + Custom on B2B is google_custom) and its routing stamp, and leaves out leads sent to the client (skipAlreadySent)",
+    of("501", "new")?.campaigns[0].bucket === "google_custom" && of("501", "new")?.push_options?.skipAlreadySent === true &&
+      of("501", "new")?.campaigns[0].side === "b2b" && sameJson(of("501", "new")?.campaigns[0].routing, { v: 2, side: "b2b", covers: ["google_custom"] }),
+    JSON.stringify(of("501", "new")?.campaigns));
   check("#503 (now room 40 - 30 - 1 = 9): the gateway lead, not the Mimecast one; #601 (B2C): the B2C lead (not ReplyRouter's held one, still on its way)",
     same(nsOf(of("503", "new")), [193]) && of("503", "new")?.campaigns[0].bucket === "seg" && same(nsOf(of("601", "new")), [197]) &&
       of("601", "new")?.campaigns[0].side === "b2c" && !of("601", "putback"),
     JSON.stringify([nsOf(of("503", "new")), nsOf(of("601", "new")), nsOf(of("601", "putback"))]));
+  check("... the old SEGs (no gateway campaign of its own yet) is stamped with every gateway bucket, the old B2C catch-all with gmail and other; every batch carries commit B's mark",
+    sameJson(of("503", "new")?.campaigns[0].routing, { v: 2, side: "b2b", covers: GATEWAY_BUCKETS }) &&
+      of("601", "new")?.campaigns[0].bucket === "default" && sameJson(of("601", "new")?.campaigns[0].routing, { v: 2, side: "b2c", covers: ["gmail", "other"] }) &&
+      nb.length > 0 && nb.every((b) => b.push_options?.routing === 2),
+    JSON.stringify([of("503", "new")?.campaigns, of("601", "new")?.campaigns]));
   const t110 = await backlog(110);
   const t109 = await backlog(109);
   check("... #502 (room 2) new first: its held new lead and a new pull (its Outlook bucket) take the room; the trimmed contacts its cancelled put-back left wait",
@@ -819,6 +980,167 @@ async function partN() {
     (await runOf("2026-12-15")).finished_at !== null && ![...lines.keys()].some((k) => !k.startsWith("XQ8A")) && run?.finished_at === null);
 }
 
+// ── B. The per-provider routing, end to end (TASK-5B Step 2, commit B) ───────
+
+/**
+ * Two clients through Reply Router's changeover, each in two steps: a rename
+ * (same campaign id) between two cycles, the first cycle's batches cancelled
+ * so its contacts and new leads are placed again. Their leads are in Vermont,
+ * of buckets no other client's Vermont leads have, so no other fixture is a
+ * new lead here; their Google + Custom and Outlook campaigns are full or
+ * ambiguous, so the other clients' Vermont leads never are either.
+ *   XQ8H, B2B: the four gateway campaigns made next to the old SEGs (Mimecast
+ *     and Proofpoint drafts, Barracuda paused, Cisco a draft), an archived
+ *     old SEGs, a bespoke campaign; then SEGs renamed Other SEGs.
+ *   XQ8I, B2C: the old SEGs already renamed Other (Legacy), the old catch-all
+ *     not yet, a second old SEGs (it takes nothing); then the old catch-all
+ *     renamed Gmail.
+ */
+async function partB() {
+  section("B. The per-provider routing end to end: both changeovers in Reply Router's order, a rename between two cycles (TASK-5B Step 2, commit B)");
+  editState((s) => {
+    const c = (inst, id, name, status, total) => { s.installs[inst].campaigns[String(id)] = { name, status, total, members: [] }; };
+    c(B2B, 801, "XQ8H: Google + Custom (Made-up)", "active", 40);
+    c(B2B, 802, "XQ8H: Outlook (Made-up)", "active", 40);
+    c(B2B, 803, "XQ8H: SEGs (Made-up)", "active", 30);
+    c(B2B, 804, "XQ8H: Proofpoint (Made-up)", "draft", 0);
+    c(B2B, 805, "XQ8H: Mimecast (Made-up)", "draft", 0);
+    c(B2B, 806, "XQ8H: Barracuda (Made-up)", "paused", 0);
+    c(B2B, 807, "XQ8H: Cisco (Made-up)", "draft", 0);
+    c(B2B, 808, "XQ8H: Old SEGs (Made-up)", "archived", 25);
+    c(B2B, 809, "XQ8H: Spring Event Ask", "active", 10);
+    c(B2C, 901, "XQ8I: Google + Custom (Made-up)", "active", 30);
+    c(B2C, 902, "XQ8I: Outlook (Made-up)", "active", 30);
+    c(B2C, 903, "XQ8I: Other (Legacy) (Made-up)", "active", 30);
+    c(B2C, 904, "XQ8I: SEGs (June)", "active", 5);
+  });
+  // XQ8H's leads, by ESP: held (401-403), trimmed (411-416), new (421-425).
+  const ESP = { 401: "Proofpoint", 402: "Sophos Email", 403: "Mimecast", 411: "Barracuda", 412: "Cisco IronPort", 413: "Mimecast", 414: "Trend Micro",
+    415: "Proofpoint", 416: "Google", 421: "Sophos", 422: "Proofpoint", 423: "mimecast", 424: "Mimecast", 425: "Barracuda" };
+  for (const [n, esp] of Object.entries(ESP)) await lead(Number(n), { esp, state: "VT" });
+  // XQ8I's leads, by address (B2C reads no ESP): held (451-453), trimmed (461-463), new (471-473).
+  const DOM = { 451: GMAIL_FREE, 452: FREE, 453: OUTLOOK_FREE, 461: FREE, 462: GMAIL_FREE, 463: FREE, 471: GMAIL_FREE, 472: FREE, 473: OUTLOOK_FREE };
+  const mailOf = (n) => emailAt(n, DOM[n]);
+  for (const n of Object.keys(DOM).map(Number)) await lead(n, { state: "VT", email: mailOf(n) });
+  // The trimmed contacts were sent to their client long ago; the held ones were held at the cap by a promotion push (new leads).
+  const sentH = await batch("XQ8H", [camp(B2B, 803)], { daysAgo: 60 });
+  for (const n of [411, 412, 413, 414, 415, 416]) await item(sentH, n);
+  const sentI = await batch("XQ8I", [camp(B2C, 901, { side: "b2c" })], { daysAgo: 60 });
+  for (const n of [461, 462, 463]) await item(sentI, n, { email: mailOf(n) });
+  const promote = { source: NEW_LEAD_SOURCES[0] };
+  const heldH = await batch("XQ8H", [camp(B2B, 803)], { daysAgo: 3, options: promote });
+  for (const n of [401, 402, 403]) await item(heldH, n, { status: "skipped", error: CAP_REASON, targets: [{ id: "803", instance_url: B2B }] });
+  const heldI = await batch("XQ8I", [camp(B2C, 901, { side: "b2c" })], { daysAgo: 3, options: promote });
+  for (const n of [451, 452, 453]) await item(heldI, n, { status: "skipped", error: CAP_REASON, targets: [{ id: "901", instance_url: B2C }], email: mailOf(n) });
+  await trimmed("XQ8H", B2B, 803, 411);
+  await trimmed("XQ8H", B2B, 803, 412, { withLead: false });             // found by its address
+  for (const n of [413, 414, 416]) await trimmed("XQ8H", B2B, 808, n);   // the archived old SEGs'
+  await trimmed("XQ8H", B2B, 809, 415);                                   // the bespoke campaign's
+  await trimmed("XQ8I", B2C, 901, 461, { email: mailOf(461) });
+  await trimmed("XQ8I", B2C, 903, 462, { email: mailOf(462) });
+  await trimmed("XQ8I", B2C, 904, 463, { email: mailOf(463) });
+  await setSetting("campaign_refill", { enabled: true, new_leads: true });
+
+  const B_TAGS = "--client=XQ8H,XQ8I";
+  const ofCycle = async (tag, cycle) => (await refillBatches(tag)).filter((b) => b.push_options?.cycle === cycle);
+  const pick = (list, cid, kind) => list.find((b) => b.campaigns[0].id === cid && b.push_options?.kind === kind) ?? null;
+  const shown = (list) => JSON.stringify(list.map((b) => [b.campaigns[0].id, b.push_options?.kind, nsOf(b)]));
+  const camp0 = (b) => b?.campaigns?.[0] ?? null;
+
+  // ── Step one (cycle 2026-11-01) ──
+  const b1 = refill("B1", ["--today=2026-11-01", B_TAGS]);
+  const run1 = await runOf("2026-11-01");
+  const lines1 = run1 ? await linesOf(run1.id) : new Map();
+  const h1 = await ofCycle("XQ8H", "2026-11-01");
+  const i1 = await ofCycle("XQ8I", "2026-11-01");
+  check("B1 (XQ8H, B2B: the old SEGs next to the four new gateway campaigns): each held or trimmed contact goes to the campaign of its own bucket: " +
+      "Proofpoint to the Proofpoint draft, Mimecast to the Mimecast draft (the archived SEGs' one too), Barracuda to the paused Barracuda campaign, " +
+      "IronPort (found by address) to Cisco, every other gateway to the old SEGs",
+    b1.status === 0 && same(nsOf(pick(h1, "804", "putback")), [401]) && same(nsOf(pick(h1, "803", "putback")), [402, 414]) &&
+      same(nsOf(pick(h1, "805", "putback")), [403, 413]) && same(nsOf(pick(h1, "806", "putback")), [411]) && same(nsOf(pick(h1, "807", "putback")), [412]),
+    shown(h1) + b1.out.slice(-1500));
+  check("... the bespoke campaign keeps its contact (a Proofpoint one); the archived SEGs' Google contact waits, as two live campaigns could take it",
+    same(nsOf(pick(h1, "809", "putback")), [415]) && !h1.some((b) => nsOf(b).includes(416)) &&
+      sameJson(lines1.get("XQ8H")?.waiting, { "trimmed: its campaign is archived, and two campaigns could take it (#801, #809)": 1 }),
+    JSON.stringify(lines1.get("XQ8H")));
+  const putbacks = [...h1, ...i1].filter((b) => b.push_options?.kind === "putback");
+  check("... every put-back batch names its one campaign with its side and no bucket or routing stamp (the routing was decided per contact)",
+    putbacks.length === 9 && putbacks.every((b) => b.campaigns.length === 1 && !("bucket" in b.campaigns[0]) && !("routing" in b.campaigns[0]) &&
+      b.campaigns[0].side === (b.client_tag === "XQ8I" ? "b2c" : "b2b")), shown(putbacks));
+  check("... new leads by the lead buckets each slot alone receives: the old SEGs only the gateways with no campaign of their own (Sophos), " +
+      "Proofpoint and Barracuda theirs; each batch carries the slot's role and its routing stamp",
+    same(nsOf(pick(h1, "803", "new")), [421]) && sameJson(camp0(pick(h1, "803", "new")),
+      { id: "803", name: "XQ8H: SEGs (Made-up)", instance_url: B2B, side: "b2b", bucket: "seg", routing: { v: 2, side: "b2b", covers: ["other_segs"] } }) &&
+      same(nsOf(pick(h1, "804", "new")), [422]) && camp0(pick(h1, "804", "new"))?.bucket === "proofpoint" &&
+      sameJson(camp0(pick(h1, "804", "new"))?.routing, { v: 2, side: "b2b", covers: ["proofpoint"] }) &&
+      same(nsOf(pick(h1, "806", "new")), [425]) && sameJson(camp0(pick(h1, "806", "new"))?.routing, { v: 2, side: "b2b", covers: ["barracuda"] }),
+    shown(h1.filter((b) => b.push_options?.kind === "new")));
+  check("... no new lead for the Mimecast campaign while Mimecast is left out by default (its line says so), and none for the old SEGs from Mimecast: " +
+      "a Mimecast ESP in lower case gets past the exact exclusion, and still no campaign takes it",
+    !pick(h1, "805", "new") && !h1.some((b) => nsOf(b).some((n) => [423, 424].includes(n))) && lines1.get("XQ8H#805")?.new_leads === 0 &&
+      lines1.get("XQ8H#805")?.why === "new leads: none (Mimecast left out by default, as on the Leads page)" && lines1.get("XQ8H#805")?.bucket === "mimecast",
+    JSON.stringify(lines1.get("XQ8H#805")));
+  check("... two live Google + Custom campaigns (one bespoke): new leads go to neither, the line names the label; the full Outlook one is full; " +
+      "each line's bucket is its campaign's role",
+    lines1.get("XQ8H#801")?.status === "skipped" && lines1.get("XQ8H#801")?.bucket === "google_custom" &&
+      lines1.get("XQ8H#801")?.why === "XQ8H has 2 live Google + Custom campaigns on this install (#801, #809): new leads go to none of them" &&
+      lines1.get("XQ8H#809")?.status === "queued" && lines1.get("XQ8H#809")?.bucket === "google_custom" && lines1.get("XQ8H#802")?.status === "full" &&
+      lines1.get("XQ8H#803")?.bucket === "seg" && lines1.get("XQ8H#804")?.bucket === "proofpoint" && lines1.get("XQ8H#806")?.bucket === "barracuda" &&
+      lines1.get("XQ8H#807")?.bucket === "cisco", JSON.stringify([lines1.get("XQ8H#801"), lines1.get("XQ8H#809")]));
+  check("B1 (XQ8I, B2C: the old SEGs already renamed Other (Legacy), the old catch-all not yet Gmail): by address, gmail stays with the old catch-all, " +
+      "every other freemail address goes to Other (Legacy), an Outlook-family one to Outlook; the second SEGs' contact goes by its address too",
+    same(nsOf(pick(i1, "901", "putback")), [451, 462]) && same(nsOf(pick(i1, "903", "putback")), [452, 461, 463]) &&
+      same(nsOf(pick(i1, "902", "putback")), [453]), shown(i1));
+  check("... new leads: the old catch-all only gmail ones (stamped as the old catch-all, covering gmail), Other (Legacy) the other addresses, Outlook its own; " +
+      "the SEGs campaign on B2C runs no new-lead statement (its line says why)",
+    same(nsOf(pick(i1, "901", "new")), [471]) && sameJson(camp0(pick(i1, "901", "new")),
+      { id: "901", name: "XQ8I: Google + Custom (Made-up)", instance_url: B2C, side: "b2c", bucket: "default", routing: { v: 2, side: "b2c", covers: ["gmail"] } }) &&
+      same(nsOf(pick(i1, "903", "new")), [472]) && camp0(pick(i1, "903", "new"))?.bucket === "other" &&
+      sameJson(camp0(pick(i1, "903", "new"))?.routing, { v: 2, side: "b2c", covers: ["other"] }) && same(nsOf(pick(i1, "902", "new")), [473]) &&
+      !i1.some((b) => b.campaigns[0].id === "904") && lines1.get("XQ8I#904")?.status === "nothing" && lines1.get("XQ8I#904")?.bucket === "seg" &&
+      lines1.get("XQ8I#904")?.why === "new leads: none (takes no lead on a B2C install)",
+    shown(i1) + JSON.stringify(lines1.get("XQ8I#904")));
+  const named = h1.find((b) => b.campaigns[0].id === "804");
+  check("every batch of the run carries commit B's mark (push_options.routing 2), so the push worker's stale-script stop lets it through; " +
+      "without the mark, one naming the Proofpoint campaign would be cancelled",
+    [...h1, ...i1].length === 15 && [...h1, ...i1].every((b) => b.push_options?.routing === 2 && staleScriptBatchReason(b, () => null) === null) &&
+      named && staleScriptBatchReason({ ...named, push_options: { ...named.push_options, routing: null } }, () => null) === STALE_SCRIPT_REASON);
+
+  // ── Step two (cycle 2026-11-15): the renames, the first step's batches cancelled ──
+  await pool.query(`UPDATE push_batches SET status = 'cancelled', completed_at = now()
+                     WHERE client_tag = ANY ($1) AND push_options->>'source' = 'refill' AND status = 'pending'`, [["XQ8H", "XQ8I"]]);
+  editState((s) => {
+    s.installs[B2B].campaigns["803"].name = "XQ8H: Other SEGs (Made-up)";
+    s.installs[B2C].campaigns["901"].name = "XQ8I: Gmail (Made-up)";
+  });
+  const b2 = refill("B2", ["--today=2026-11-15", B_TAGS]);
+  const run2 = await runOf("2026-11-15");
+  const lines2 = run2 ? await linesOf(run2.id) : new Map();
+  const h2 = await ofCycle("XQ8H", "2026-11-15");
+  const i2 = await ofCycle("XQ8I", "2026-11-15");
+  const step2 = new Set([...h2, ...i2].map((b) => b.id));
+  const rows2 = await all(`SELECT email, status, refill_batch_id::text AS batch FROM campaign_cap_backlog WHERE client_tag = ANY ($1)`, [["XQ8H", "XQ8I"]]);
+  const waits416 = rows2.find((r) => r.email === emailOf(416));
+  check("B2 first settles the cancelled put-backs (their trimmed contacts wait again), then places everything again: each trimmed contact queued on this step's batches",
+    b2.status === 0 && /, 8 waiting again/.test(b2.out) && h2.length === 9 && i2.length === 6 && rows2.length === 9 &&
+      rows2.filter((r) => r !== waits416).every((r) => r.status === "queued" && step2.has(r.batch)) && waits416?.status === "waiting",
+    shown([...h2, ...i2]) + JSON.stringify(rows2) + b2.out.slice(-1500));
+  check("B2 (XQ8H: the old SEGs renamed Other SEGs, same id): its Proofpoint and Mimecast contacts go to their own campaigns, never Other SEGs; " +
+      "its other gateways stay; the archived SEGs' contacts each to their own",
+    same(nsOf(pick(h2, "804", "putback")), [401]) && same(nsOf(pick(h2, "803", "putback")), [402, 414]) && same(nsOf(pick(h2, "805", "putback")), [403, 413]) &&
+      same(nsOf(pick(h2, "806", "putback")), [411]) && same(nsOf(pick(h2, "807", "putback")), [412]) && same(nsOf(pick(h2, "809", "putback")), [415]),
+    shown(h2));
+  check("... Other SEGs' new leads are stamped with its own role now (other_segs, covering other_segs), and so is its line",
+    same(nsOf(pick(h2, "803", "new")), [421]) && sameJson(camp0(pick(h2, "803", "new")),
+      { id: "803", name: "XQ8H: Other SEGs (Made-up)", instance_url: B2B, side: "b2b", bucket: "other_segs", routing: { v: 2, side: "b2b", covers: ["other_segs"] } }) &&
+      lines2.get("XQ8H#803")?.bucket === "other_segs", JSON.stringify(camp0(pick(h2, "803", "new"))));
+  check("B2 (XQ8I: the old catch-all renamed Gmail, same id): its other addresses go to Other (Legacy), its gmail ones stay; new gmail leads are stamped gmail",
+    same(nsOf(pick(i2, "901", "putback")), [451, 462]) && same(nsOf(pick(i2, "903", "putback")), [452, 461, 463]) && same(nsOf(pick(i2, "902", "putback")), [453]) &&
+      same(nsOf(pick(i2, "901", "new")), [471]) && camp0(pick(i2, "901", "new"))?.bucket === "gmail" &&
+      sameJson(camp0(pick(i2, "901", "new"))?.routing, { v: 2, side: "b2c", covers: ["gmail"] }) && lines2.get("XQ8I#901")?.bucket === "gmail",
+    shown(i2));
+}
+
 // ── E. End to end, through the push worker ───────────────────────────────────
 
 async function partE() {
@@ -826,7 +1148,8 @@ async function partE() {
   await setSetting("fit_gate", settingsBefore.get("fit_gate") ?? null);           // the gate off again before the worker runs
   await pool.query(`UPDATE push_batches SET status = 'cancelled' WHERE client_tag = 'XQ8G'`);
   const old = await batch("XQ8F", [camp(E2E, 701)], { daysAgo: 30 });
-  for (const n of [301, 302, 303, 304, 305, 306]) await lead(n, { state: "VT" });
+  // #702's trimmed contacts are Outlook leads: each contact goes back by its own bucket (TASK-5B Step 2), so a Google one would go to #701.
+  for (const n of [301, 302, 303, 304, 305, 306]) await lead(n, { state: "VT", esp: [305, 306].includes(n) ? "Microsoft / Outlook" : "Google" });
   for (const n of [301, 302, 303]) { await item(old, n); await trimmed("XQ8F", E2E, 701, n); }
   for (const n of [305, 306]) { await item(old, n); await trimmed("XQ8F", E2E, 702, n); }
   const hb = await batch("XQ8F", [camp(E2E, 701)], { daysAgo: 5 });
@@ -903,8 +1226,16 @@ async function main() {
                   `${open.n ? "another push batch is open; " : ""}${lease.n ? "a refill lease is held" : ""}`);
     process.exit(1);
   }
-  FREE = (await one(`SELECT domain FROM freemail_domains ORDER BY domain LIMIT 1`))?.domain;
-  if (!FREE) { console.error("Refusing to run: freemail_domains is empty."); process.exit(1); }
+  // The B2C addresses: a freemail domain of each B2C bucket (espBucket reads the domain on B2C), the "other" one for the older fixtures.
+  const freemail = (await all(`SELECT domain FROM freemail_domains ORDER BY domain`)).map((r) => String(r.domain));
+  const b2cBucketOf = (domain) => espBucket(null, "b2c", `x@${domain}`);
+  FREE = freemail.find((d) => b2cBucketOf(d) === "other") ?? null;
+  GMAIL_FREE = freemail.find((d) => b2cBucketOf(d) === "gmail") ?? null;
+  OUTLOOK_FREE = freemail.find((d) => b2cBucketOf(d) === "outlook") ?? null;
+  if (!FREE || !GMAIL_FREE || !OUTLOOK_FREE) {
+    console.error("Refusing to run: freemail_domains needs one of Gmail's domains, one of the Outlook family's and one of any other provider's.");
+    process.exit(1);
+  }
   for (const k of SETTING_KEYS) settingsBefore.set(k, (await one(`SELECT value FROM enrich_settings WHERE key = $1`, [k]))?.value ?? null);
   let cleaned = false;
   try {
@@ -916,6 +1247,7 @@ async function main() {
     await partH();
     await partL(seeded);
     await partN();
+    await partB();
     await partE();
     await partR();
   } catch (e) {

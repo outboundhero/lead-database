@@ -43,7 +43,8 @@
 //      cells and the audit, a second ask, a second round, a round still
 //      importing, the worker's gather
 //   B. no campaign named for the client: every lead held with the reason
-//   C. B2B campaigns only: the B2C lead held, the B2B one pushed
+//   C. B2B campaigns only: the B2C lead held, the B2B one pushed; the client's
+//      SEGs campaign on its B2C install left out of the pick and named
 //   D. the client's question variable: held
 //   L. placed at once: a round's new leads placed by the location job's own
 //      code before the batch's final status, ready and pushed with no location
@@ -51,7 +52,8 @@
 //      holding it, a failed placement leaving its round to the old rule, and
 //      the location cron writing for the same leads what the promotion wrote
 //   E. errors: no Bison keys, a campaign search error, the route's key and body
-//   W. the worker: the ask, its address, the log line, the wiring
+//   W. the worker: the ask, its address, the log line, the wiring; the shared
+//      core's checks and its bucket allow-list
 //   P. the fit panel
 //   N. nothing reached the network, everything removed
 
@@ -116,6 +118,8 @@ net.plan[B2B] = [
 ];
 net.plan[B2C] = [
   camp(911, `${A}: Google + Custom`), camp(915, `${D}: Google + Custom`), camp(916, `${A}: Archived one`, "archived"), camp(917, `${E}: Google + Custom`),
+  // C's only B2C campaign: a SEGs one, which takes no lead on a B2C install (TASK-5B Step 2), so the pick leaves it out.
+  camp(918, `${C}: SEGs (Cleaning Client)`),
 ];
 globalThis.fetch = async (input, init = {}) => {
   const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
@@ -552,12 +556,18 @@ async function partA(ctx) {
     b?.client_tag === A && b.email_side === null && b.filters === null && b.range_from === null && b.range_to === null && b.max_leads === null &&
       b.created_by === null && b.status === "pending" && b.question_variable_id === null, JSON.stringify(b));
   const byId = Object.fromEntries((b?.campaigns ?? []).map((x) => [String(x.id), x]));
+  // TASK-5B Step 2: a B2B "Google + Custom" is google_custom; on B2C it stays the old catch-all (default).
   check("its campaigns: the popup's pick (every APTEST_A campaign, not Nurture, not archived, not another client's), stamped as the route stamps them",
     same(sorted(Object.keys(byId)), ["901", "902", "911"]) &&
       byId["901"].instance_url === B2B && byId["901"].side === "b2b" && byId["901"].bucket === "outlook" && byId["901"].name === `${A}: Outlook` &&
-      byId["902"].side === "b2b" && byId["902"].bucket === "default" && byId["911"].instance_url === B2C && byId["911"].side === "b2c" &&
+      byId["902"].side === "b2b" && byId["902"].bucket === "google_custom" && byId["911"].instance_url === B2C && byId["911"].side === "b2c" &&
       byId["911"].bucket === "default" && !("status" in byId["901"]),
     JSON.stringify(b?.campaigns));
+  check("... each with its routing stamp on its install's side: the lead buckets it takes (the B2C catch-all gmail and other)",
+    same(["901", "902", "911"].map((id) => byId[id]?.routing), [
+      { v: 2, side: "b2b", covers: ["outlook"] }, { v: 2, side: "b2b", covers: ["google_custom"] }, { v: 2, side: "b2c", covers: ["gmail", "other"] },
+    ]), JSON.stringify(b?.campaigns));
+  check("... and nothing the pick looked at was left out", p1.body.left_out === null, JSON.stringify(p1.body));
   const tm = await one(`SELECT countries, require_location FROM client_targeting WHERE client_tag = $1`, [A]);
   check("its target market is the client's rules as they were", same(b?.target_market?.countries, tm.countries) && b.target_market.require_location === tm.require_location,
     JSON.stringify(b?.target_market));
@@ -786,10 +796,16 @@ async function partC(ctx) {
   check("the business inbox is pushed to the B2B campaign; the freemail one held: no B2C campaign",
     p.status === 200 && p.body.pushed === 1 && p.body.held === 1 && /no B2C campaign of APTEST_C was picked/.test(p.body.held_why ?? "") &&
       same(batch?.selected_ids, [await leadIdOf(c1)]) && same(batch.campaigns.map((x) => [x.id, x.side, x.instance_url]), [[903, "b2b", B2B]]) &&
-      !("bucket" in batch.campaigns[0]),
+      !("bucket" in batch.campaigns[0]) && !("routing" in batch.campaigns[0]),
     JSON.stringify({ p: p.body, batch }));
   check("... the freemail contact held with that reason", (await stateOf(c2)).auto_push_state === "held" &&
     /no B2C campaign/.test((await stateOf(c2)).auto_push_note ?? ""));
+  // TASK-5B Step 2: C's only B2C campaign is a SEGs one, which takes no lead there. The pick leaves it out and names it.
+  const leftOut = `${C}: SEGs (Cleaning Client) on ${B2C} (takes no lead on a B2C install)`;
+  check("a SEGs campaign on the B2C install is left out of the pick (so the B2C lead is held), and the answer names it", p.body.left_out === leftOut,
+    JSON.stringify(p.body));
+  const queued = await one(`SELECT details FROM audit_logs WHERE action = 'bison_push_batch_queued' AND strpos(details, $1) > 0`, [batch?.id ?? "none"]);
+  check("... as does the batch's audit line", (queued?.details ?? "").endsWith(`. Left out: ${leftOut}`), JSON.stringify(queued));
 }
 
 // ── D. The client's question variable ───────────────────────────────────────
@@ -1051,6 +1067,22 @@ async function partW() {
       checkPushCampaigns([], []).error === "campaigns is required (at least one campaign)" &&
       /Nurture campaign/.test(checkPushCampaigns([{ id: 1, name: "X: a [Nurture]", instance_url: B2B }], [{ domain: B2B, key: "k" }]).error ?? "") &&
       selectedIdsError(["not-a-uuid"]) === "selectedIds must be uuid strings" && selectedIdsError(undefined) === null);
+  // The bucket allow-list (TASK-5B Step 2), for API callers: every bucket id of both sides and the two old catch-alls is
+  // kept (stampCampaigns then drops one that is not valid on the campaign's side); anything else is dropped silently,
+  // never a 400; a caller's side and routing stamp are always dropped.
+  const { ALL_BUCKETS } = await srcModule("lib/bison/esp-bucket.ts");
+  const ids = ["google_custom", "outlook", "proofpoint", "mimecast", "barracuda", "cisco", "other_segs", "gmail", "other", "seg", "default"];
+  const one1 = (extra) => checkPushCampaigns([{ id: 1, name: "X: a", instance_url: B2B, ...extra }], [{ domain: B2B, key: "k" }]);
+  check("the allow-list: the eleven bucket ids kept as sent",
+    same([...ALL_BUCKETS], ids) && ids.every((bk) => one1({ bucket: bk }).campaigns?.[0]?.bucket === bk), JSON.stringify(ALL_BUCKETS));
+  check("... anything else dropped silently (no error): a label, another case, a word, a number, null, empty",
+    ["SEGs", "Outlook", "google", 7, null, ""].every((bk) => {
+      const r = one1({ bucket: bk });
+      return "campaigns" in r && !("bucket" in r.campaigns[0]);
+    }));
+  const sr = one1({ bucket: "gmail", side: "b2c", routing: { v: 2, side: "b2c", covers: ["gmail"] } });
+  check("... and a caller's side and routing never kept", "campaigns" in sr && sr.campaigns[0].bucket === "gmail" && !("side" in sr.campaigns[0]) &&
+    !("routing" in sr.campaigns[0]), JSON.stringify(sr));
   check("the note helper replaces the push sentence, never stacks them", notePush(notePush("Added.", QUEUED_SENTENCE), `${PUSH_NOTE.pushed}: x.`) === `Added. ${PUSH_NOTE.pushed}: x.`);
 }
 

@@ -470,10 +470,13 @@ scripts/backfill-email-type.mjs            — One-off classification backfill (
 scripts/sync-bison-leads.mjs               — THE Bison mirror sync (shards, cursors, watermark, --pace)
 scripts/backfill-bison-custom-vars.mjs     — per-email cv fetch (targeted; bulk goes through the mirror)
 scripts/refresh-location-coverage.mjs      — precomputes client_location_coverage (npm run coverage-refresh)
-src/lib/bison/esp-bucket.ts                — suggestBucketFromName + espBucket (campaign routing)
+src/lib/bison/esp-bucket.ts                — the per-provider routing rules: espBucket, suggestBucketFromName, receivers/routingPlan, bucketLabel (campaign routing)
+scripts/lib/esp-bucket.mjs                 — its twin, the copy the push worker and the scripts read (test-esp-bucket.mts keeps them equal)
+scripts/report-esp-routing.mjs             — read-only name audit of the per-provider routing; --planned simulates Reply Router's plan step by step
+scripts/backfill-cisco-esp.mts             — labels Cisco-gateway B2B leads 'Cisco' by MX (a dry run unless --apply)
 src/lib/db/pool.ts                         — shared pg pool for routes that bypass PostgREST
 src/lib/google/sheets.ts                   — service-account Sheets reader, READONLY scope only
-src/app/api/bison/push-batch/route.ts      — queues a push; STAMPS side + bucket on campaigns
+src/app/api/bison/push-batch/route.ts      — queues a push; STAMPS side, bucket and routing on campaigns
 src/app/api/bison/push-forecast/route.ts   — net-new vs chosen campaigns (bison_leads.campaign_ids)
 src/app/api/bison/push-stats/route.ts      — per-client push memory incl. lifetime block
 src/app/api/leads/suppress/route.ts        — never-contact: POST suppress, DELETE unsuppress
@@ -490,7 +493,7 @@ scripts/lib/share/                         - The share step: discover, wait, dec
 scripts/share-seed.mjs                     - Lists the leads of imports made before lead lists, one share job each, preview only
 src/lib/sharing/push.ts                    - One receiver's share push: receive check, campaign pick, sides, batches
 src/lib/bison/client-campaigns.ts          - The client-scoped live campaign search (export popup and share push)
-src/lib/bison/push-stamp.ts                - Side and bucket stamping and the freemail split (push route and share push)
+src/lib/bison/push-stamp.ts                - Side, bucket and routing stamping (stampCampaigns) and the freemail split (push route, share push, promotion push, client runs)
 src/app/(app)/leads/sharing/page.tsx       - The Sharing page (Jobs, Clients, Held, Low places, Backfill, General inboxes)
 src/app/api/sharing/push/auto/route.ts     - The worker's share push (Bearer SHARE_PUSH_KEY, outside the session middleware)
 scripts/topup-worker.mjs                   - Hourly cron: top-up cancel, weekly pass, pulls, never-contact sweep (scripts/lib/topup/)
@@ -649,13 +652,25 @@ everything else is re-checked and the valid ones come back.
   `scripts/lib/bounce-recovery-repush.mjs`). After the reset no push sends a
   contact back to its own client, because pushes leave out leads already sent
   for the client. This step queues ordinary push batches, one per client and
-  target campaign, naming only that campaign (`push_options.source`
-  `bounce_recovery`, no skipAlreadySent). The push worker runs them unchanged.
-  Run by hand; no Railway job.
-  - Target: the client's other "TAG: …" campaign (not Nurture) on the install
-    where it bounced, Active or Draft in Bison, whose name's bucket word is the
-    contact's ESP bucket. Never the campaign it bounced in (kept as first
-    seen). None, or two: it waits.
+  target campaign, naming only that campaign with its role and routing stamp
+  (`push_options.source` `bounce_recovery`, `routing: 2`, no skipAlreadySent).
+  The push worker runs them unchanged. Run by hand; no Railway job; run it from
+  an up-to-date checkout (`git pull` first): the worker cancels a put-back batch
+  from a checkout older than the per-provider routing that names a
+  per-provider campaign, and its contacts wait again.
+  - Target, by the per-provider routing (TASK-5B Step 2, `targetFor`): the
+    contact's bucket is `espBucket` on the install's side (its ESP on B2B, its
+    address on B2C). S is the client's "TAG: …" main campaigns on the install
+    where it bounced (not Nurture, not finished: paused, launching and unknown
+    count) whose name names a bucket (a bespoke one never does), the one it
+    bounced in included. The receivers of the contact's bucket in S (its exact
+    campaigns, else the old catch-all covering it), minus the one it bounced
+    in, give the candidates; the target is the single one that is Active or
+    Draft. None (the reason names any candidate that is not open), or two: it
+    waits. So a contact whose own campaign exists but is paused (the SEG hold),
+    or is the one it bounced in, waits and never falls through to an open
+    catch-all. The batch is stamped with the target's role and its covers over
+    S.
   - Skipped for good: the client already emailed it from another campaign
     (live read there, our copy of its other installs), it ever replied or
     showed interest, the address side is not the install's, the install is not
@@ -944,7 +959,10 @@ migration, cron or page.
   - `--out` (default `~/database-outboundhero-data/a8-report/<UTC date>`):
     `summary.md`, `summary.json`, `by-campaign.csv`, `pooled.csv`, `funnel.csv`
     (new leads only, our records), `units.csv`, and copies of the sample and of
-    each placement's record.
+    each placement's record. A campaign's `bucket` is its role under the
+    per-provider routing (TASK-5B Step 2), read from its name at push time on
+    its install's side (an install in no group reads as B2B): "TAG: Gmail +
+    Others" is google_custom on B2B and the old catch-all default on B2C.
   - `--state` (default `…/a8-report/state`): `sample.jsonl`, `seen.json` (each
     placement's last-seen entry) and `batch-scans.json`.
 - **Runs:** run it once (even with `--no-bison`) before A6's swap first takes
@@ -952,7 +970,7 @@ migration, cron or page.
   `--tag <one client> --max-reads 200`, with 5 contacts checked by hand in
   Bison; then weekly. `--no-bison` reads our records only. A SIGINT writes the
   report from what was read; run the same `--out` again to carry on.
-- Test: `scripts/test-report-new-vs-reused.mjs` (142 checks). Parts A-F are pure,
+- Test: `scripts/test-report-new-vs-reused.mjs` (146 checks). Parts A-F are pure,
   with a fake Bison behind `bisonClient`. Parts G-H use the local database only,
   under the lock, with made-up clients. They run the script end to end over two
   weeks: the sample stays frozen, gone placements are kept, and a resumed run
@@ -1354,6 +1372,11 @@ someone clicks Run now.
   Bison's `total_leads` and its room under the cap's limit
   (`enrich_settings.campaign_cap`); answers ok, `no_campaign` or `full` (a
   person must act), or `search_error`/`no_size`/`no_bison_keys` (tried again).
+  Only the picked campaigns are measured (TASK-5B Step 2): one the pick leaves
+  out takes no new lead (an old catch-all every bucket of which has a campaign
+  of its own, a SEGs campaign on a B2C install), so a full one no longer stops a
+  run from buying; the answer names them (`left_out`), as the run's push answer
+  and the batch's audit line do.
   Both routes are under `api/client-runs/auto`, outside the session middleware
   like every worker route: a Bearer `AIARK_AUTO_ADD_KEY` checked by
   `intakeKeyStatus` (constant time, off under 32 characters). The worker asks
@@ -1515,29 +1538,121 @@ off. Guard env-var defaults with `Number.isFinite`.
 
 ## ⚠ Campaign routing: side + bucket (read before touching pushes)
 
-Routing has **two independent axes**, both stamped onto the campaign objects at
-**queue time** and matched against the lead at **attach time**. Nothing about
+Routing is stamped onto the campaign objects of a batch (`push_batches.campaigns`)
+at **queue time** and matched against each lead at **attach time**. Nothing about
 routing is decided by the database, and a lead is never re-homed: no match means
 it is skipped with a reason.
 
-| Axis | Means | Decided by |
+| Stamp | Means | Decided by |
 |---|---|---|
 | `side` | which of the client's two installs (b2b / b2c) | the campaign's **install** vs `client_tags.b2b_instance` / `b2c_instance` |
-| `bucket` | which campaign inside that install (`seg` / `outlook` / `default`) | the campaign **NAME**, via `suggestBucketFromName` |
+| `bucket` | the campaign's role inside that install | the label of the campaign **NAME**, on its install's side (`suggestBucketFromName`) |
+| `routing` | `{v: 2, side, covers}`: the lead buckets the campaign takes | the receivers rule over the client's campaigns on that install (`routingPlan`) |
 
-**Stamping** — [push-batch/route.ts](src/app/api/bison/push-batch/route.ts) — runs
-only inside `if (body.clientTag !== undefined)`. A caller-supplied bucket wins;
-otherwise the name is parsed ([esp-bucket.ts](src/lib/bison/esp-bucket.ts)):
-`\bsegs?\b|gateway` → `seg`, `outlook|microsoft|o365` → `outlook`,
-`google|gmail|custom|gsuite|workspace` → `default`, else **no bucket**. Adding
-"Gmail + Others" to the naming convention cut unlabelled main campaigns from
-165/1,158 to 34, and those 34 are genuinely bespoke.
+### The per-provider buckets (TASK-5B Step 2)
+
+Shipped in two commits: commit A taught the push worker to read the new stamps
+while every writer kept writing the old ones; commit B moved every writer to
+them. The rules live in [scripts/lib/esp-bucket.mjs](scripts/lib/esp-bucket.mjs)
+(the worker and the scripts) and its hand-kept twin
+[esp-bucket.ts](src/lib/bison/esp-bucket.ts) (browser code does not import from
+scripts/); `scripts/test-esp-bucket.mts` keeps their lists and answers equal.
+The old three-bucket functions stay as `legacyEspBucket` and
+`legacyBucketFromName`, for batches queued before commit B (and the unmounted
+send-to-Bison wizard).
+
+**A lead's bucket** is read on the side of the campaign's **install**, never of
+the lead's address (`espBucket(esp, side, email)`):
+- **B2B, from `leads.esp`:** `google_custom` (Google, Zoho, Custom, Yahoo, NULL,
+  anything unknown), `outlook` (Microsoft, tested first), `proofpoint`,
+  `mimecast`, `barracuda`, `cisco` (IronPort too) and `other_segs` (every other
+  gateway word). It refines the old rule exactly: outlook stays outlook, seg
+  splits into the five gateway buckets, default becomes google_custom.
+- **B2C, from the address domain** (`leads.esp` is not read): `gmail`
+  (gmail.com, googlemail.com), `outlook` (outlook, hotmail, live or msn as the
+  domain's first label: hotmail.co.uk counts, windowslive.com does not) and
+  `other`.
+
+So a gmail lead pushed to a client that has only its B2B install saved is
+bucketed by its ESP and goes to Google + Custom.
+
+**A campaign's role** comes from the **label** of its name only
+(`campaignLabel`): the text after the first ":", with every "(… Client)" and
+every "[… Nurture …]" group removed wherever it stands ("TAG: Gmail (Custom
+Homes Client) (2)" reads "gmail (2)"). The first rule that matches wins:
+
+| Label | On a B2B install | On a B2C install |
+|---|---|---|
+| Mimecast, Proofpoint, Barracuda, Cisco or IronPort (whole words) | that gateway | `seg` (takes nothing) |
+| "Other SEGs", "Other Gateways" | `other_segs` | `seg` |
+| a bare "SEGs" or "Gateway(s)" | `seg`, the old catch-all | `seg` |
+| Outlook, Microsoft, O365 | `outlook` | `outlook` |
+| the word Gmail, with none of Google, Custom, Other(s), GSuite, Workspace | `google_custom` | `gmail` |
+| Google, Gmail, Custom, GSuite, Workspace | `google_custom` | `default`, the old catch-all |
+| starts with Other(s), or has "(Legacy)" | none | `other` |
+| anything else (bespoke) | none: counts as `google_custom` | none: counts as `default` |
+
+**The receivers rule** (`receivers`, `routingPlan`), over a set S of campaigns
+on one install: a lead bucket goes to the campaigns whose role is that bucket;
+with none, to the old catch-alls that cover it (`seg` on B2B covers the five
+gateway buckets, `default` on B2C covers gmail and other); else to nobody. Most
+specific wins, so an old catch-all and the new campaigns stand side by side
+while ReplyRouter builds the new set. A campaign's `covers` are the lead
+buckets it receives. A **clash** is a lead bucket with two or more receivers:
+two Outlook campaigns, an old and a new Google + Custom, a bespoke campaign
+next to Google + Custom on B2B, two old SEGs while a gateway has no campaign of
+its own. ReplyRouter's order avoids every clash: on B2B the four gateway
+campaigns (Proofpoint, Mimecast, Barracuda, Cisco) are made first as drafts,
+then "SEGs" is renamed "Other SEGs"; on B2C "SEGs" is renamed "Other (Legacy)"
+first, then "Google + Custom" is renamed "Gmail". Never leave two non-archived
+main campaigns of one exact bucket on one install (paused, completed and
+stopped ones count).
+
+**The stamp.** Every web writer stamps through `stampCampaigns(campaigns,
+installs, shadow?)` ([push-stamp.ts](src/lib/bison/push-stamp.ts)): the push
+route (with the client's saved installs; a push without a client tag with none,
+so it is routed too, by its install's side), the share push, the promotion push
+and client runs.
+- `side` from the saved installs, as before.
+- `bucket` = the campaign's role, only when its name (or a caller's bucket that
+  is valid on its side) names one. `checkPushCampaigns` keeps a caller's bucket
+  only when it is a bucket id (`ALL_BUCKETS`, for API callers: no screen posts
+  one; anything else is dropped silently, as always), and the stamp drops one
+  that is not valid on the campaign's side (with a log line): the name decides.
+  A caller's side or routing is never kept.
+- `routing` on every campaign: `routing.side` is its side, else its install's
+  fixed side (`installRole`), else b2b. It is a field of its own because `side`
+  also drives the worker's one-install split.
+- A batch none of whose campaigns (nor the shadow's rows on its installs) names
+  a bucket stays unrouted: no bucket, no routing, every lead to every campaign
+  of its side.
+
+The covers are worked out over a set S per flow (`shadow` adds the campaigns
+the batch leaves out):
+
+| Flow | S, per install | What goes into the batch |
+|---|---|---|
+| Export popup (push route) | the ticked campaigns | the ticked campaigns |
+| Promotion push, client run | the pick and the campaigns it left out | autopick's pick |
+| Share | the client's non-archived main campaigns, paused ones included | autopick over Active or Draft only |
+| Refill, new leads | the client's live mains (not finished; paused count) | one slot campaign |
+| Refill, swap and swap-undo put-backs | the same live mains | a campaign chosen per contact (`putBackTarget`), no stamp |
+| Bounce re-push | the live mains whose name names a bucket | the single Active or Draft receiver (`targetFor`) |
+
+⚠ **The hold.** When a lead bucket's own campaign is in S but not in the batch
+(a Proofpoint campaign paused under the SEG hold, which a share leaves out), no
+campaign of the batch covers that bucket. The worker skips the lead with `no
+campaign for the "proofpoint" bucket`: a share holds it and tries it again, the
+refill and the re-push leave it waiting. It never goes to an Active old SEGs.
+Only in the export popup are the operator's ticks the whole S: an unticked
+Proofpoint campaign leaves its leads to a ticked old SEGs.
 
 **Matching** — [push-worker.mjs](scripts/push-worker.mjs) via
-`campaignsForLead` in [push-side.mjs](scripts/lib/push-side.mjs). The lead's side
-is its ADDRESS domain (on `freemail_domains` → b2c, else b2b; never `email_type`);
-its bucket is `espBucket(lead.esp)`. A campaign's side is its stamp, else its
-install against the client's saved installs.
+`campaignsForLead`, then `routeLead`, both in
+[push-side.mjs](scripts/lib/push-side.mjs). The lead's side is its ADDRESS
+domain (on `freemail_domains` → b2c, else b2b; never `email_type`). A
+campaign's side is its stamp, else its install against the client's saved
+installs.
 
 - **Two installs in the batch:** only the campaigns of the lead's side. A campaign
   whose side can't be resolved refuses the lead: never both workspaces.
@@ -1549,14 +1664,77 @@ install against the client's saved installs.
   clients' B2B mains were all archived in Bison (2026-12-07/08), the popup could
   tick only the B2C set, and that push put business addresses into the B2C workspace. The export
   popup warns before such a push ([side-coverage.ts](src/lib/bison/side-coverage.ts)).
-- **Then the bucket:** `!routed || (c.bucket ?? "default") === bucket`. No target
-  left → skipped with the reason, never "send it somewhere".
+- **Then the ESP** (`routeLead`), one reading per batch:
+  - **unrouted** (no bucket, no routing stamp): every campaign of the lead's side;
+  - **stamped** (a campaign carries `routing`: every routed batch written from
+    commit B on): the campaigns whose `routing.covers` holds `espBucket(esp,
+    routing.side, email)`. Nothing is inferred: a campaign with no stamp takes
+    no lead;
+  - **buckets, no stamp, and a name of the new set** (Proofpoint, Mimecast,
+    Barracuda, Cisco, Other SEGs, Gmail, Other (Legacy): a reverted commit B,
+    or a script run from an old checkout): covers from the batch's own names,
+    then the stamped rule, so "default" never goes into a gateway campaign;
+  - **every other batch with buckets** (queued before commit B): the old rule
+    exactly, `legacyEspBucket(esp)` against `c.bucket ?? "default"`.
 
-⚠ **The bucket flag is per-BATCH, not per-campaign.** If *any* campaign in the
-batch carries a bucket, every bucket-less campaign in that batch is treated as
-`default`. Targets are then de-duplicated by `instance_url|id` — a campaign listed
-twice is attached twice and Bison rejects the second as "already in another
-sequence", turning a clean push into a partial failure.
+  No target left → skipped with the reason, never "send it somewhere". The
+  reasons (`no campaign for the "<bucket>" bucket`, and the side ones) are kept
+  byte-identical: `scripts/lib/share/settle.mjs` and the campaign-totals route
+  parse them.
+
+⚠ **In a batch without routing stamps the bucket flag is per-BATCH, not
+per-campaign.** If *any* campaign in the batch carries a bucket, every
+bucket-less campaign in that batch is treated as `default`. Targets are
+de-duplicated by `instance_url|id` — a campaign attached twice would be refused
+by Bison the second time as "already in another sequence", turning a clean push
+into a partial failure.
+
+**Script batches.** The refill, the swap (and its undo) and the bounce re-push
+mark their batches `push_options.routing = 2`. Before gathering, the worker
+cancels such a batch without the mark that names a campaign of the new set
+(`staleScriptBatchReason`: "Cancelled: queued by a script older than the
+per-provider routing (TASK-5B commit B): run it from an up-to-date checkout").
+Nothing is lost: a held lead keeps its hold, a trimmed or re-push contact waits
+again. Run hand-run scripts from an up-to-date checkout (`git pull` first).
+`scripts/queue-repush.mts` refuses a template whose campaigns carry buckets but
+no routing stamp, copies a stamped one as it is, and never takes a refill, swap
+or re-push batch as its template (each names the one campaign its script chose).
+
+**Retry** (`POST /api/bison/push-batches/retry`) leaves out routed batches with
+no routing stamp (a bucket on a campaign, a stamp on none: queued before commit
+B). Their buckets were read from the names of the time and a retry reuses the
+targets saved on their items, so a lead could go into a campaign renamed since
+("SEGs" → "Other SEGs"). `{batchId}` answers 409; `{all: true}` skips them and
+answers `leftOut` (their failed contacts), which the Exports page's toast names.
+Push those leads again from Leads, Export.
+
+**The Exports page's routing totals** name each bucket with `bucketLabel(bucket,
+side)`: the campaign-totals route returns each campaign's stamped `side`, else
+the panel uses its install's fixed side (`default` reads "Google + Custom" on
+B2B, "old catch-all" on B2C).
+
+**Mimecast** stays left out by default everywhere it was (TASK-5B Q2): the
+Leads page's ESP chip (`src/types/filters.ts`), the refill, the database
+backfill (`scripts/lib/backfill/decide.mjs`), the share rule (134), client runs
+and the promotion push. A Mimecast campaign fills only from pushes with the chip
+removed (or selected rows), and the refill reads no new leads for it.
+
+**Deploy.** A push worker prints `routing reader: per-provider v2 (TASK-5B
+commit A)` at start-up; commit B's stamps need that reader on every push-worker
+service. Commit B changed no file the worker loads. The refill and the swap run
+commit B's rules only once the services that run them run the new commit.
+
+**Tests** (no CI runs them: run them by hand before each push):
+`npx tsx scripts/test-esp-bucket.mts` (the twins equal, the expected answers, and
+a source check: no writer calls the legacy names, every call passes the side),
+`npx tsx scripts/test-push-side.mts` (`routeLead`'s readings, the stale-script
+stop), `npx tsx scripts/test-campaign-autopick.mts` (autopick, the stamp, the
+hold, both changeovers in ReplyRouter's order), `node
+scripts/test-report-esp-routing.mjs` (the audit and `--planned`, offline), and on
+the local database under the shared lock `test-routing-worker.mjs`,
+`test-campaign-refill.mjs`, `test-campaign-swap.mjs`, `test-share-push.mjs`,
+`test-share-gaps.mjs` (the retry route), `test-auto-push.mjs`,
+`test-bounce-recovery-repush.mjs` and `test-report-new-vs-reused.mjs`.
 
 **Why this exists:** until 2026-08-26 only the wizard labelled campaigns and the
 export popup sent none — and the worker's unlabelled fallback is *attach to every
@@ -1568,6 +1746,75 @@ campaign*. So 100% of those batches' leads landed in **both** workspaces, in
 narrows the id list itself with the freemail split and returns **400** rather
 than let an empty subset fall through — empty `selected_ids` + null filters would
 gather the ENTIRE table.
+
+### Cisco in `leads.esp` (TASK-5B Step 2)
+
+Bison's own provider tag has no Cisco value, so before this a lead behind Cisco's
+gateway (Cisco Secure Email, formerly IronPort; its hosted MX hosts end in
+iphmx.com) sat in `leads.esp` as 'Custom' or NULL and went to Google + Custom.
+The Bison importers' tag lists (`ESP_TAGS`) are unchanged.
+- **Uploads:** `classifyMx` ([esp-lookup.ts](src/lib/uploads/esp-lookup.ts))
+  labels an MX host holding iphmx, ironport or the whole word cisco as 'Cisco',
+  after Mimecast, Proofpoint and Barracuda and before Google and Microsoft
+  ("sanfrancisco" stays Custom); `normalizeEspLabel`
+  ([constants.ts](src/lib/uploads/constants.ts)) folds a file's own ESP column
+  the same way. `espBucket` reads Cisco as `cisco` on B2B (the old SEGs takes it
+  until the client has a Cisco campaign).
+- **Leads already stored:** `npx tsx scripts/backfill-cisco-esp.mts`
+  (`DATABASE_URL` from the environment). Scope: esp NULL or 'Custom', an email,
+  a domain not on `freemail_domains` (the B2B side); each distinct domain is
+  looked up once, as an upload looks it up (40 at a time, 2.5 s). The **dry
+  run is the default** and prints counts only: the scope, the leads and domains
+  per detected label, the Cisco domains by the word in their MX hosts, per
+  client the Cisco leads already sent for it and those never sent, and whether
+  an apply could go ahead now. `--apply` writes 'Cisco' and nothing else
+  (`… WHERE id = ANY($1) AND (esp IS NULL OR esp = 'Custom')`, 5,000 per
+  transaction, safe to run again). `--fill-null` (only with `--apply`, off by
+  default) also writes the other MX results into NULLs, which moves leads
+  between campaigns: a decision of its own, and a big write.
+- **Precondition**, read-only, checked before the first write and again before
+  every chunk: no open push batch with a bucket or a routing stamp, of any
+  source, may hold a changing lead in a pending or pushing item or among ids
+  not gathered yet, and no such batch of an affected client may still be open.
+  A lead whose ESP changes under such a batch can be skipped, and promotion and
+  client-run contacts are not taken again.
+- **It goes stale:** bison-sync inserts leads with no esp (they route to Google
+  + Custom), so run it again after each Step 3 wave. Apply only once the open
+  question Q3 is answered yes.
+
+### The name audit: `scripts/report-esp-routing.mjs` (read-only)
+
+```
+node --env-file=.env.local scripts/report-esp-routing.mjs [--tag=ABC[,XYZ]] [--planned=<plan.csv>] [--json]
+node scripts/report-esp-routing.mjs --from-file=<path> [--tag=ABC[,XYZ]] [--planned=<plan.csv>] [--json]
+```
+
+It reads every page of every install's campaign list (`EMAILBISON_KEYS`; a list
+it could not read to the end stops the run) or a saved list (`--from-file`), and
+writes nothing. Per client and install it shows every live main campaign ("TAG:
+…", not Nurture, not archived; paused, completed and stopped count) with its role
+under the old rules and the new ones (and whether they differ), who takes each
+lead bucket and the buckets nobody takes, the new autopick verdict (picked, left
+out with why, clashes) beside the old one, and every live name that already
+reads as a campaign of the new set.
+
+**`--planned=<plan.csv>`** applies ReplyRouter's written plan to a copy of the
+list, one step at a time, and runs the audit after each step. One row per
+campaign, header `install,client,action,campaign id,status now,leads now,current
+name,new name`: `install` a short name (outboundhero, cleaningoutbound,
+facilityreach, outboundclean) or a domain; `action` "rename" (an existing
+campaign, by id, status and current name) or "create as draft" / "create";
+optional `batch` and/or `step` columns order the steps (without them each
+client's rows on one install are one step, in file order). Every row is checked
+first: the campaign is on that install with that name and status, a created name
+is not taken, every name carries the row's client tag, nothing is renamed or
+created twice, no two campaigns of an install end with one name. Any problem
+exits 1 before anything is simulated, with every problem and its line. Per step
+it shows the rows, who takes each lead bucket on the installs the step touched,
+and the unreceived buckets and clashes the starting list did not have; then
+totals and each client's autopick verdict at the start and at the end. Run it on
+the plan before ReplyRouter starts and after each batch of its changes: a clash
+or a new unreceived bucket means stop and fix it first.
 
 ## The Bison lead mirror (`bison_leads`) — migrations 089/090/094/095
 
@@ -1713,7 +1960,8 @@ share one computation, scripts/lib/coverage.mjs. Details in "Weekly top-up".
 
 ## Campaign pickers show status, date and size (2026-10-06)
 
-Both pickers (export popup, Send-to-Bison wizard) render each campaign's Bison
+Both pickers (export popup, Send-to-Bison wizard; nothing mounts the wizard
+now) render each campaign's Bison
 `status`, `created_at` and `total_leads` beside its name, sort **newest
 first**, and hide **archived** campaigns by default (popup: toggle; wizard:
 excluded, and never suggested). Helpers in
@@ -1725,14 +1973,33 @@ name-only rows made them indistinguishable. Both routes already passed the
 whole Bison row through; nothing displayed it.
 
 **The export popup pre-selects the client's campaigns (2026-11-18, client
-request).** With a client selected, the popup ticks ALL of its campaigns or
-NONE, and says why it ticked none
+request; the per-provider rule since TASK-5B Step 2).** With a client selected,
+the popup ticks every campaign of the client's that takes a lead, names the ones
+it left out and why, or ticks NONE on a clash and says why
 ([campaign-autopick.ts](src/lib/bison/campaign-autopick.ts), covered by
-`scripts/test-campaign-autopick.mts`): name `TAG: …` exactly, not Nurture or
-archived, on the client's saved installs (else one Bison group), at most one
-campaign per install and ESP bucket (two would each get the same leads, and
-Bison refuses the second). Checked on the 396 pushes of the 60 days before: it
-ticks exactly the operator's choice for 388; the 8 others fall back to manual.
+`scripts/test-campaign-autopick.mts`). The client's campaigns: name `TAG: …`
+exactly, not Nurture or archived (paused, completed and stopped count), on the
+client's saved installs (else one Bison group). Per install, on its side (the
+saved installs, else `INSTALL_SIDE`, a copy of `bison-groups.mjs`), the
+receivers rule over their names (see "Campaign routing"):
+- a **clash** (a lead bucket with two or more receivers: two would each get the
+  same leads, and Bison refuses the second) ticks nothing. Clashes are counted
+  once per install and set of receivers: "2 Outlook campaigns on <install>, so
+  tick the ones to use";
+- otherwise every campaign that receives a lead bucket is ticked, and the rest
+  are named in the note ("Left out: TAG: SEGs (Cleaning Client) on <install>
+  (takes no lead on a B2C install)"; an old catch-all every bucket of which has
+  a campaign of its own: "every lead it would take has a campaign of its own");
+- nothing to tick and no clash (the client's only campaign is a SEGs on a B2C
+  install): nothing ticked, and the reason names them.
+
+A pick is at most the 7 B2B and 3 B2C campaigns (MAX_CAMPAIGNS, 10). The
+promotion push, client runs and shares pick the same way (shares over Active or
+Draft only); the promotion push and client runs name the left-out campaigns in
+their answers (`left_out`) and the batch's audit line. The first rule (all of
+the client's campaigns or none, one per install and old bucket) was checked on
+the 396 pushes of the 60 days before 2026-11-18: it ticked exactly the operator's
+choice for 388; the 8 others fell back to manual.
 The client scope of the list matches `TAG:` exactly too: the old bare prefix
 listed other clients' campaigns (JPC showed JPCA's, JPC&A's and five more; SI
 showed SINY's), and "All" would have ticked them. No push ever did.
@@ -1866,7 +2133,11 @@ Send-to-Bison wizard (send-to-bison-wizard.tsx): pick client tag ->
 /api/bison/send-preview returns EXACT b2b/b2c split counts + candidate
 campaigns per side (suggested = newest TAG-prefixed non-Nurture) -> reconfirm
 -> two /api/bison/push-batch calls (one per side, emailSide + clientTag stored
-on push_batches). push-worker attaches the client tag to leads in Bison
+on push_batches). ⚠ Nothing mounts the wizard now: no file imports
+`SendToBisonWizard` (only `scripts/test-client-roster.mjs` reads its source),
+and `/api/bison/send-preview` serves only it. It keeps the old name rule
+(`legacyBucketFromName`: the per-provider routing only renamed its import), and
+deleting it is a cleanup of its own. push-worker attaches the client tag to leads in Bison
 (leadPayload tags[], merging existing leads.tags) — UNVERIFIED against live
 Bison tag field; confirm on the first real send. Saved searches carry an
 optional client_tag (filter_presets.client_tag; PUT to update in place).
@@ -2848,13 +3119,15 @@ place becomes an extra location is judged against the primary AFTER that
 write, so a place that just became the primary is never stored twice.
 Cities decide when both sides have one (a code conflict — Portland OR vs ME —
 still splits); otherwise states; with nothing comparable the row's place is
-kept as an extra rather than dropped. 32 unit cases:
+kept as an extra rather than dropped. Unit cases (with the ESP labels, Cisco
+included, and the Cisco backfill's pure rules):
 `npx tsx scripts/test-merge-location.mts`.
 
 Also at import: `category_source = 'upload'` when a category is present (105
 extends the leads CHECK, **107 the companies one** — `fn_sync_companies` copies
 it and would have aborted); **ESP via MX lookup** (`esp-lookup.ts`, 40-way
-concurrent, 2.5 s timeout, process-wide cache, same seven labels Bison writes)
+concurrent, 2.5 s timeout, process-wide cache, the seven labels Bison writes,
+plus Cisco since TASK-5B: see "Cisco in `leads.esp`")
 — before this every ESP value in the database came from Bison's tags and an
 upload left it NULL, which routes Mimecast/Proofpoint mailboxes to the
 "default" campaign bucket; websites normalised to bare domains; titles kept
@@ -3385,10 +3658,13 @@ Facts this relies on (measured 2026-09-16):
 - The ESP chip is **not hideable** any more, and a one-time stamp un-hides it
   for anyone who had hidden it — a hidden chip would be a filter the operator
   can neither see nor remove (hiding never clears a value).
-- Mimecast heads the **SEG** routing bucket (`espBucket`), ~17% of that bucket.
-  With the default on, SEG campaigns receive Mimecast only when the operator
-  removes the chip before queueing. Selected-row actions (Export Selected, push
-  from a selection) and already-queued batches ignore/keep their own filters.
+- Mimecast headed the old **SEG** routing bucket, ~17% of it; under the
+  per-provider routing (TASK-5B) it is a B2B bucket of its own (`espBucket`:
+  mimecast), which the old SEGs catch-all takes until the client has a Mimecast
+  campaign. The default stays (Q2). With it on, those campaigns receive Mimecast
+  only when the operator removes the chip before queueing, and the refill reads
+  no new leads for a Mimecast campaign. Selected-row actions (Export Selected,
+  push from a selection) and already-queued batches ignore/keep their own filters.
 - Stored payloads are not rewritten: every existing preset, shared search and
   push batch already carries an `esp` key, so `normalizeFilterState` leaves them
   alone; only a payload with **no** esp key gets the default injected.
@@ -7685,6 +7961,10 @@ owner's OK in the rollout file.
     (src/lib/bison/client-campaigns.ts, moved out of the campaigns route, no cache),
     keeps Active or Draft campaigns, then picks with `autoPickCampaigns`
     (src/lib/sharing/pick.ts). Nothing picked holds every row with the pick's reason.
+    The routing stamp is worked out over the client's main campaigns that are not
+    archived, paused ones included (TASK-5B Step 2): while a bucket's own campaign
+    is paused (the SEG hold), its leads are held and tried again, never sent to an
+    Active old catch-all (see "Campaign routing").
   - A lead goes only to picked campaigns on its own side's install; a side with none
     holds its leads ("no B2C campaign" or "no B2B campaign"). That is stricter than
     "every saved install" and avoids the one-install misplacement of 117.
@@ -7771,11 +8051,14 @@ owner's OK in the rollout file.
   from the Sharing page (Held tab), not from here"), and `{all: true}` requeues only
   other pushes' failed items. A share is pushed again only from the Sharing page, in
   a new push with `skipAlreadySent`, so a lead sent before is never gathered again.
+  It also leaves out routed pushes queued before the routing stamps (see "Campaign
+  routing").
 - Unchanged from before: `skipAlreadySent` leaves out only leads with a `sent` item,
   so a routine export-popup push of the same client can gather a lead that a share
   push holds pending; Bison's own sequence refusal stops the second attach.
-- src/lib/bison/push-stamp.ts holds the side and bucket stamping and the freemail
-  split, shared by the push route and the share push.
+- src/lib/bison/push-stamp.ts holds the side, bucket and routing stamping
+  (`stampCampaigns`) and the freemail split, shared by the push route, the share
+  push, the promotion push and client runs.
 
 ### The Sharing page and its routes
 
@@ -8346,10 +8629,13 @@ the client's campaigns, the way an Exports push of those rows would.
 - **The push** (`src/lib/companies/promote-push.ts`): the client's campaigns read live
   with the export popup's own search (any error, "partial" included: 409, the leads stay
   queued for the next ask), picked exactly as the popup pre-selects them
-  (`autoPickCampaigns`, all of the client's or none), then sent through the push route's
+  (`autoPickCampaigns`: every campaign that takes a lead bucket, or none on a clash;
+  TASK-5B Step 2), then sent through the push route's
   own checks, now in `src/lib/bison/push-batch-core.ts` and used by the route too
   (campaign ids, installs, Nurture, archived, lead ids, the sides across installs, the
-  group to save), and stamped as the route stamps them. In one transaction under
+  group to save), and stamped as the route stamps them, the routing worked out over the
+  pick and the campaigns it left out. Those are named in the answer (`left_out`) and at
+  the end of the batch's audit line ("Left out: …"). In one transaction under
   `pg_advisory_xact_lock(hashtext('promote-push:' || tag))` it queues ONE `push_batches`
   row: those campaigns, exactly the ready lead ids (at most 25,000), the client's tag, no
   email side, no filters, `created_by` NULL, the fit gate's status, and `push_options`
@@ -8363,7 +8649,7 @@ the client's campaigns, the way an Exports push of those rows would.
   `promotion_push_held` or `promotion_push_dropped` audit row, and the fit panel's "Into
   campaigns" line with the last held reason). Held, left for a push from Leads, Export
   and never taken again: nothing picked (the popup's own reason, for example no
-  campaign named "TAG: …", or two in one install and bucket), a route check refusing, no
+  campaign named "TAG: …", or two taking the same lead bucket on one install), a route check refusing, no
   picked campaign on the lead's B2B or B2C side (Clay put a freemail inbox in the B2C
   install), a Mimecast address (the Leads page and shares leave Mimecast out by
   default), the client's question variable (its new leads have no value written for
@@ -8631,8 +8917,13 @@ node scripts/campaign-cap-trim.mjs --swap-undo=<run id>
   a push makes: the base gate, the client's rules and never-contact (the worker's
   per-client statement, with the fit gate's check while it applies),
   ReplyRouter's lists while their check is on, a written question value when the
-  client's pushes send one. An archived campaign's leads go to the slot's one
-  live campaign (`putBackTarget`).
+  client's pushes send one. Each lead waits for, and goes to, the campaign of its
+  own ESP bucket (`putBackTarget`, by its `esp` and address; TASK-5B Step 2): its
+  campaign while that is live and still takes the lead's bucket (or names none),
+  else the one live main campaign of the install that takes it, also when its own
+  is archived or finished. So a lead held for an old SEGs that a Proofpoint
+  campaign now shadows goes to the Proofpoint one, and a renamed campaign keeps
+  only the leads its new name takes. None, or two: it waits.
 - **How many leave:** need = live `total_leads` + new leads already on their way
   (counted per lead, for the campaign each will really go to: its side and ESP
   bucket) + waiting − the cap. Left alone this run, with why: busy (an open push
@@ -8664,10 +8955,12 @@ node scripts/campaign-cap-trim.mjs --swap-undo=<run id>
   put-back's), busy and in-flight are read again, and the waiting leads go in,
   oldest hold first, up to the room, as one push batch: the campaign with its
   side and no bucket, `push_options {source: 'swap', kind: 'new', run, trim_id,
-  force, skipAlreadySent}`, the client's rules and question variable, the fit
-  gate's status, one audit line. What the worker holds again waits for the next
-  run (need is worked out again from the live count, so a count that lagged
-  costs no extra removal).
+  force, skipAlreadySent, routing: 2}`, the client's rules and question variable,
+  the fit gate's status, one audit line. What the worker holds again waits for
+  the next run (need is worked out again from the live count, so a count that
+  lagged costs no extra removal). A campaign renamed since the run read Bison's
+  lists so that its name gives another bucket (or none) is left for the next
+  run, before its walk: its waiting leads were matched to it by the old name.
 - **The swap and the refill never run at once:** a swap holds the trim's lease
   (`campaign-cap-trim`) and the refill's (`campaign-refill`).
 - **Record (160):** `campaign_cap_trim_runs.kind = 'swap'` (+ `settings`,
@@ -8677,8 +8970,10 @@ node scripts/campaign-cap-trim.mjs --swap-undo=<run id>
   each contact in `campaign_cap_backlog` with reason `swapped` (`trim_id` points
   at the swap's campaign row). The refill puts them back after new leads.
 - **Undo:** `--swap-undo` cancels the run's swap batches still open and queues
-  the contacts it took out back as room allows, in the refill's put-back shape
-  (source `refill`, `swap_undo: <run>`); the next swap or refill settles them.
+  the contacts it took out back as room allows, each to the campaign of its own
+  ESP bucket (`putBackTarget`, the lead found by id or address), in the refill's
+  put-back shape (source `refill`, `swap_undo: <run>`, `routing: 2`); the next
+  swap or refill settles them.
   New leads already sent stay in. A removal itself cannot be undone in Bison;
   every removed contact was never emailed there.
 - **The push route's 24-hour guard** leaves out `swap`, `refill` and
@@ -8691,15 +8986,17 @@ node scripts/campaign-cap-trim.mjs --swap-undo=<run id>
   two removed contacts, the batch's new leads); the rest; then the Railway cron.
 - **Tests:** `DATABASE_URL=<local> node scripts/test-campaign-swap.mjs` (local
   database only, 144-146, 152, 155 and 160 applied, under the shared lock, no
-  other push batch open; made-up clients `SWQA` to `SWQG`, leads in West
+  other push batch open; made-up clients `SWQA` to `SWQH`, leads in West
   Virginia; a made-up Bison on three installs that can make a removal wait past
   the read window, let its count trail a removal, or change the database at a
-  given call; no network; about 45 s): every rule; the plan with every reason a
+  given call; no network; about 50 s): every rule; the plan with every reason a
   campaign is left alone and every keep reason; the guards and both leases;
   exactly need, newest first, the record, a slow page read and a late 429 (picks
   read again, never removed late), the batch and its shape,
   leave_out and the switch changed mid-run, the page budget, the day's limit, a
-  person's confirm; `--status`; the undo; the trim's D9 rules; and end to end
+  person's confirm; `--status`; the undo; the trim's D9 rules; the per-provider
+  routing (each waiting lead and each contact of the undo by its own bucket, a
+  campaign renamed mid-run, `routing: 2` on every batch); and end to end
   through the real push worker (new leads in and marked new, a trailing count,
   a lead held again, a busy push under the lock, the settle).
 
@@ -8751,7 +9048,8 @@ leads). It never runs while a swap does: the swap holds its lease.
   4. reused leads a push held back at the cap (ours, and ReplyRouter's
      hard-reset import's), oldest first;
   5. with `new_leads` on, the client's other database leads.
-  New leads (2 and 5) are of the campaign's side and ESP bucket:
+  New leads (2 and 5) go only to a slot's one campaign, and are of its side and
+  of the lead buckets the slot is read for (`leadBucketSql(side) = ANY(…)`, below):
   `fn_lead_filter_conditions` with the client's rules (`applyClientTargeting`),
   the side, Mimecast left out (the Leads page's default), the push's base gate,
   never sent to the client, nothing tried for it in the last 30 days, not held;
@@ -8759,20 +9057,36 @@ leads). It never runs while a swap does: the swap holds its lease.
   leads are read batch by batch (`HELD_SQL`, 2026-12-14: the plain join it
   replaced scanned the whole 263 MB claim index and about 0.86M skipped items of
   every client, for each client; same rows).
-- **Where a contact goes back:** its own campaign while it is a live main
-  campaign of the client; else (archived, finished) the client's one live
-  campaign of the same install and ESP bucket; with none, or two, it waits.
-  New leads only go to a slot's single live campaign; a slot with two live
-  campaigns (a March and a June set) gets none, as the export popup leaves it.
+- **Slots, by the per-provider routing** (TASK-5B Step 2, `campaignSlots`): one
+  per install and role, the client's one live main campaign of that role, with
+  the lead buckets it alone receives among the client's live main campaigns on
+  the install (paused ones count, so an old catch-all never takes a bucket whose
+  own campaign exists). Two live campaigns of one role (a March and a June set,
+  or a bespoke campaign next to Google + Custom on B2B) make no slot: new leads go
+  to neither, as the export popup leaves it. A slot whose buckets are none (a
+  SEGs campaign on a B2C install, an old catch-all every bucket of which has its
+  own campaign) or only Mimecast (left out by default) runs no new-lead
+  statement, and its line says why. A line's bucket is its campaign's role.
+- **Where a contact goes back** (held or trimmed), one contact at a time
+  (`putBackTarget`, by its lead's `esp` and address; `HELD_SQL` and `TRIMMED_SQL`
+  return both, `TRIMMED_SQL` finding the lead by id, else by address): its own
+  campaign while that is a live main campaign of the client and takes the
+  contact's bucket, or names no bucket (a bespoke campaign keeps its contacts);
+  else the one live main campaign of the install that takes the bucket, also
+  when its own is archived or finished; with none, or two, it waits with why. So
+  after ReplyRouter renames "SEGs" to "Other SEGs", a Proofpoint contact held for
+  it goes to the Proofpoint campaign, never to Other SEGs.
 - **The batches** (at most 25,000 ids each), as the promotion push makes them:
   no creator, the client's rules kept (`target_market`), forced, the fit gate's
   status (`scoring` for a gated client), the client's question variable when its
   pushes send one (then only leads with a written value go; the rest wait), one
-  audit line each. A put-back names the campaign with its side and no bucket and
-  carries no `skipAlreadySent` (a trimmed contact was sent before); a new-leads
-  batch names the slot's bucket and carries `skipAlreadySent`. One transaction
-  per campaign writes its batches, marks its trimmed contacts `queued` and its
-  line, under an advisory lock on the client.
+  audit line each, `push_options.routing = 2`. A put-back names the campaign with
+  its side and no bucket or routing stamp (the routing was decided per contact)
+  and carries no `skipAlreadySent` (a trimmed contact was sent before); a
+  new-leads batch names the slot's role and its routing stamp (`{v: 2, side,
+  covers}`: the slot's lead buckets) and carries `skipAlreadySent`. One
+  transaction per campaign writes its batches, marks its trimmed contacts
+  `queued` and its line, under an advisory lock on the client.
 - **Report:** `campaign_refill_lines`, one per client and campaign (and one per
   client left out as a whole): room, in flight, trimmed / held / new, what waits
   and why, batch ids, status `queued` / `full` / `nothing` / `skipped` / `busy` /
@@ -8783,16 +9097,21 @@ leads). It never runs while a swap does: the swap holds its lease.
   contacts only where room appears.
 - **Tests:** `node --env-file=.env.local scripts/test-campaign-refill.mjs`
   (local database only, 145, 146, 152 and 160 applied, under the shared lock, no other
-  push batch open; made-up clients `XQ8A` to `XQ8G`, leads in Wyoming and
+  push batch open; made-up clients `XQ8A` to `XQ8I`, leads in Wyoming and
   Vermont, a made-up Bison on three installs keeping its state in a file, a
-  made-up ReplyRouter feed; the cap is 40; no network; about 5 s): the rules one
-  by one (the SQL bucket checked against `espBucket` in the database, the copied
+  made-up ReplyRouter feed; the cap is 40; no network; about 7 s): the rules one
+  by one (`leadBucketSql(side)` checked against `espBucket(esp, side, email)` in
+  the database, the slots and put-backs through both changeovers, the copied
   constants against their TypeScript sources); the guards; a preview; the
   batch-by-batch `HELD_SQL` against the old join (same rows) and the backlog read
   by reason; a live cycle (the new-first order, retargeting, room, in-flight,
   question variable, fit gate, churned, ambiguous, busy, the same day again, the
   next day, a finished cycle); the next cycle (settling, new pulls ahead of
-  trimmed contacts, new leads by every rule, a per-campaign limit); and end to
+  trimmed contacts, new leads by every rule, a per-campaign limit); two cycles
+  with ReplyRouter's renames between them (B2B: the old SEGs next to the four
+  gateway campaigns, then renamed Other SEGs; B2C: SEGs already Other (Legacy),
+  then Google + Custom renamed Gmail; held and trimmed contacts, the stamps, an
+  archived old SEGs, a bespoke campaign); and end to
   end through the real push worker (a trimmed contact sent before goes back in,
   a bounced one is refused, one is held at the cap again), settled by the next
   run.

@@ -224,7 +224,27 @@ section("C. Placements and waits");
   const u102 = units.find((u) => u.cid === "102");
   check("a new lead's units: one per campaign placed", units.length === 2 && u101?.state === "placed" && u102?.state === "placed", JSON.stringify(units.map((u) => [u.cid, u.state])));
   check("a unit keeps the first push's kind and what placed it (a swap)", u102?.kind === "promote" && u102?.placed_by === "swap" && u101?.placed_by === "promote");
-  check("a unit's name, bucket, source and type", u102?.name === `${KA}: Outlook` && u102?.bucket === "outlook" && u101?.bucket === "default" && u101?.origin_source === "AI Ark" && u101?.email_type === "personal");
+  // The bucket is the campaign's role under the per-provider routing (TASK-5B Step 2),
+  // on the side of its install: I1 is in no Bison group, so it reads as B2B, where
+  // "Gmail + Others" is google_custom (the legacy rule called it default).
+  check("a unit's name, bucket, source and type", u102?.name === `${KA}: Outlook` && u102?.bucket === "outlook" && u101?.bucket === "google_custom" && u101?.origin_source === "AI Ark" && u101?.email_type === "personal");
+  // The four installs of the two Bison groups (scripts/lib/bison-groups.mjs), each with its fixed side.
+  const G1B = "app.outboundhero.co";
+  const G1C = "personal.cleaningoutbound.com";
+  const G2C = "personal.outboundclean.com";
+  const buckets = [
+    [`${KA}: Gmail + Others`, I1, "google_custom"], [`${KA}: Gmail + Others`, G1B, "google_custom"], [`${KA}: Gmail + Others`, G1C, "default"],
+    [`${KA}: Gmail`, `https://${G1C}/`, "gmail"], [`${KA}: Gmail`, G1B, "google_custom"], [`${KA}: Other (Legacy) (Cleaning Client)`, G2C, "other"],
+    [`${KA}: Other (Legacy) (Cleaning Client)`, I1, "google_custom"], [`${KA}: SEGs (Cleaning Client)`, G1B, "seg"], [`${KA}: SEGs (Cleaning Client)`, G1C, "seg"],
+    [`${KA}: Mimecast (Cleaning Client)`, G1B, "mimecast"], [`${KA}: Cisco (Cleaning Client)`, I1, "cisco"], [`${KA}: Outlook`, G2C, "outlook"],
+    [`${KA}: Spring Ask`, G1B, "google_custom"], [`${KA}: Spring Ask`, G2C, "default"], ["", I1, "google_custom"],
+  ];
+  check("a campaign's bucket is its role on its install's side (an install in no group reads as B2B; a name naming none gets the side's default)",
+    buckets.every(([name, inst, want]) => R.campaignBucket(name, inst) === want), JSON.stringify(buckets.map(([name, inst]) => R.campaignBucket(name, inst))));
+  const onB2c = R.makeUnit({ leadId: N, rec, lead: null, batches: bm, target: { inst: G1C, cid: "102", key: `${G1C}#102` }, item: its[0], state: "placed" });
+  check("a unit on a B2C install is read with the B2C rules (a name with no bucket word is the old catch-all there)",
+    onB2c.bucket === "default" && R.makeUnit({ leadId: N, rec, lead: null, batches: bm, target: { inst: I1, cid: "102", key: `${I1}#102` }, item: its[0], state: "placed" }).bucket === "outlook",
+    JSON.stringify(onB2c));
   check("a unit's Bison id is the install's", u102?.bison_id === "8801");
   const W = lead();
   const wi = [itemRow(promo, W, { origin: "new", status: "skipped", attached_ids: [], error: CAP_REASON, target_campaigns: [{ id: "101", instance_url: I1 }, { id: "102", instance_url: I1 }] })];
@@ -433,6 +453,13 @@ section("E. Measures and statistics");
   const r101 = rows.find((r) => r.campaign === `${I1}#101` && r.group === "new" && r.kind === "all");
   check("per campaign: new minus reused with Newcombe's interval, small cells flagged",
     close(r101?.diff.headline.d, 0.1 - 0.15) && r101?.small === true && rows.find((r) => r.campaign === `${I1}#101` && r.group === "reused")?.small === false);
+  // The bucket per campaign is read on its install: the units' own install, else the install in its key.
+  const bucketOne = (over) => R.campaignRows([{ ...units[0], state: "placed", outcome: "in_campaign", at: "2026-12-01T00:00:00.000Z", name: `${KA}: Gmail`, ...over }])[0]?.bucket;
+  check("per campaign: the bucket is the campaign's role on its install's side (B2B here: Gmail is google_custom)",
+    rows.length > 0 && rows.every((r) => r.bucket === "google_custom"), JSON.stringify([...new Set(rows.map((r) => r.bucket))]));
+  check("per campaign: a Gmail campaign on a B2C install is gmail, by the units' install or else the key's",
+    bucketOne({ campaign: "personal.cleaningoutbound.com#7" }) === "gmail" && bucketOne({ campaign: "personal.cleaningoutbound.com#7", inst: "personal.cleaningoutbound.com" }) === "gmail"
+      && bucketOne({ campaign: `${I1}#7` }) === "google_custom", JSON.stringify([bucketOne({ campaign: "personal.cleaningoutbound.com#7" }), bucketOne({ campaign: `${I1}#7` })]));
 }
 
 // ── F. Files and folders ─────────────────────────────────────────────────────

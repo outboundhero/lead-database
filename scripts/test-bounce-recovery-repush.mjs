@@ -8,7 +8,7 @@
 //
 // LOCAL DATABASE ONLY, with 150, 151 and 154 applied (it applies the
 // bounce_recovery_repush migration, twice, and leaves it applied). Made-up
-// clients RPQA to RPQJ (named "Made-up rpq ..."), made-up installs
+// clients RPQA to RPQK (named "Made-up rpq ..."), made-up installs
 // (rpq-*.xxtest.example), made-up leads (rpq-<run>-<n>@rpq.xxtest.example, and
 // rpq-<run>-<n>@ one freemail domain), all in North Dakota, which no other
 // local lead may be in. Everything it writes is removed at the start and at the
@@ -28,16 +28,22 @@
 // loader, inside a transaction that is rolled back. No real key is read.
 //
 //   A. the migration twice; the table, its two unique keys, the run kinds, the removal reason
-//   P. the rules, one by one
+//   P. the rules, one by one; the target and its batch's stamp by the per-provider routing
+//      (TASK-5B Step 2): the design's re-push cases and DECISION 2's changeover states on B2B and
+//      B2C, each contact also through the push worker's routing (campaignsForLead, routeLead)
 //   D. the dry run (writes nothing), --check-live, --max, every refusal, the lease
 //   M. a commit run: who is queued, skipped or waits, and why; the batches' shape; the log; --report
-//   Q. the queue's transaction: a row that is no longer waiting rolls the client back
+//   Q. the queue's transaction: a row that is no longer waiting rolls the client back; a target
+//      without its routing covers is refused before anything is written
 //   I. a second run queues nothing new; the same contact for the same client on a second install
 //      is covered; a cancelled push goes back to waiting; repush_keep_free
 //   E. end to end through the push worker, then the settle (placed after the read-back, refused,
 //      left out, held at the cap, not added by Bison, 'out' since)
 //   U. the undo: the wait, the inserted-row count and a clash, the removal worker's live reply
 //      check, undone rows never queued again
+//   C. the per-provider changeover end to end on B2B (the gateway drafts first, then the old SEGs
+//      renamed Other SEGs), through the push worker: each batch's stamp, and a contact that waited
+//      going to its own campaign once it exists
 //   H. the refill's held leads leave a put-back's holds alone; what an undo counts as on its way
 //   R. the Exports page's Retry leaves put-back batches alone
 //   Z. nothing reached the network, everything removed
@@ -55,9 +61,10 @@ import { undoRemovalVerdict } from "./lib/bison/fit-removal.mjs";
 import { CAP_REASON } from "./lib/campaign-cap.mjs";
 import { HELD_SQL } from "./lib/campaign-refill.mjs";
 import {
-  CANCELLABLE, OPEN_STATUSES, REMOVAL_REASON, REPUSH_LEASE_KEY, REPUSH_MAX, REPUSH_SOURCE, RUN_BATCHES_SQL, allocate, clientEntriesVerdict, clientOf, clip, copyVerdict,
-  installRuleOf, isOpenMain, liveVerdict, ownerOf, queueClient, readBack, repushCampaign, repushPushOptions, settleOutcome, targetFor, undoWait,
+  CANCELLABLE, OPEN_STATUSES, REMOVAL_REASON, REPUSH_LEASE_KEY, REPUSH_MAX, REPUSH_SOURCE, RUN_BATCHES_SQL, allocate, bucketOf, clientEntriesVerdict, clientOf, clip,
+  copyVerdict, installRuleOf, isOpenMain, liveVerdict, ownerOf, queueClient, readBack, repushCampaign, repushPushOptions, repushSet, settleOutcome, targetFor, undoWait,
 } from "./lib/bounce-recovery-repush.mjs";
+import { STALE_SCRIPT_REASON, campaignsForLead, routeLead, staleScriptBatchReason } from "./lib/push-side.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -82,7 +89,7 @@ const RRH = "rpq-rr.xxtest.example";       // the made-up ReplyRouter
 const RR_KEY = `rpq-made-up-feed-key-${RUN}`;
 const KEYS = { [B2B]: `rpq-key-b2b-${RUN}`, [B2C]: `rpq-key-b2c-${RUN}`, [B2B2]: `rpq-key-b2b2-${RUN}`, [E2E]: `rpq-key-e2e-${RUN}` };
 const LIMIT = 40;
-const TAGS = ["RPQA", "RPQB", "RPQC", "RPQD", "RPQE", "RPQF", "RPQG", "RPQH", "RPQJ"];
+const TAGS = ["RPQA", "RPQB", "RPQC", "RPQD", "RPQE", "RPQF", "RPQG", "RPQH", "RPQJ", "RPQK"];
 const VAR_NAME = `rpq hook ${RUN}`;
 const SETTING_KEYS = ["bounce_recovery", "campaign_cap", "question_variables", "replyrouter_lists"];
 
@@ -407,6 +414,33 @@ async function partA() {
 
 // ── P. The rules ─────────────────────────────────────────────────────────────
 
+/** Freemail domains for the push worker's side split in the pure checks below (the database's own list is not read there). */
+const PURE_FREEMAIL = new Set(["gmail.com", "googlemail.com", "yahoo.com", "aol.com", "hotmail.com", "hotmail.co.uk", "outlook.com"]);
+
+/**
+ * One contact through the re-push and then through the push worker's routing, without a database:
+ * its bucket on the install's side (bucketOf), its target (targetFor), the batch's one campaign
+ * (repushCampaign) and, as the worker reads that batch (campaignsForLead, then routeLead), the
+ * campaigns it attaches the contact to. The client "tag" has b.example saved as B2B and c.example as B2C.
+ */
+function viaRepush({ campaigns, install, side, tag, bounced, esp = null, email }) {
+  const bucket = bucketOf({ esp, email }, side);
+  const t = targetFor({ install, tag, bounced, bucket, side, campaigns });
+  if (!t.campaign) return { bucket, to: null, key: t.key, why: t.why };
+  const batch = [repushCampaign(t.campaign, { side, bucket: t.role, covers: t.covers })];
+  const w = workerOf(batch, tag, esp, email);
+  return { bucket, to: t.campaign.id, role: t.role, covers: t.covers, batch, pushed: w.to, mode: w.mode };
+}
+
+/** The campaign ids the push worker attaches one lead of this batch to (campaignsForLead, then routeLead), and how it read the batch. */
+function workerOf(batch, tag, esp, email) {
+  const instanceSide = new Map([[`${tag}|b.example`, "b2b"], [`${tag}|c.example`, "b2c"]]);
+  const pick = campaignsForLead({ campaigns: batch, email, clientTag: tag, freemailDomains: PURE_FREEMAIL, instanceSide });
+  if (pick.refuse !== undefined) return { to: [], mode: "refused" };
+  const r = routeLead({ campaigns: batch, sideTargets: pick.targets, esp, email, clientTag: tag, instanceSide, addressSide: pick.side, installSideOf: () => null });
+  return { to: r.targets.map((c) => Number(c.id)), mode: r.mode };
+}
+
 async function partP() {
   section("P. The rules (scripts/lib/bounce-recovery-repush.mjs)");
   const sw = await readSwitch({ query: async () => ({ rows: [{ value: { enabled: true, repush: "true", repush_keep_free: -1 } }] }) });
@@ -429,18 +463,114 @@ async function partP() {
     { id: 10, name: "XYZ: Google + Custom", status: "active", instance_url: "b.example" },
     { id: 11, name: "ABC: SEGs C", status: "archived", instance_url: "b.example" },
   ];
-  const tf = (bounced, bucket, list = cs) => targetFor({ install: "b.example", tag: "ABC", bounced, bucket, campaigns: list });
-  check("targetFor: the client's other open campaign of the contact's bucket on that install; never the one it bounced in",
-    tf(1, "default").campaign?.id === 2 && tf(2, "default").campaign?.id === 1 && tf(99, "default").campaign === undefined && /two campaigns could take it \(#1, #2\)/.test(tf(99, "default").why));
-  check("... only Active or Draft count (a paused or launching one never; isLiveMain alone would let them through)",
-    /no other open ABC campaign of its kind \(Outlook\)/.test(tf(4, "outlook").why) && tf(11, "seg").campaign?.id === 5 && isOpenMain(cs[2], "ABC") === false &&
-      OPEN_STATUSES.has("active") && OPEN_STATUSES.has("draft") && OPEN_STATUSES.size === 2);
-  check("... the name must carry a bucket word (the bespoke 'Golf Tournament Ask' never), never Nurture, never another install or client",
-    tf(1, "default", cs.filter((c) => c.id !== 2)).campaign === undefined && tf(5, "seg").why?.includes("no other open") &&
-      targetFor({ install: "c.example", tag: "ABC", bounced: 1, bucket: "default", campaigns: cs }).campaign?.id === 9);
-  check("... the bucket is the contact's ESP bucket: an Outlook contact goes to the open Outlook campaign, a default one never does",
-    tf(1, "outlook").campaign?.id === 4 && /two campaigns could take it \(#1, #2\)/.test(tf(4, "default").why ?? "") &&
-      tf(1, "seg").campaign?.id === 5);
+  const tf = (bounced, bucket, list = cs) => targetFor({ install: "b.example", tag: "ABC", bounced, bucket, side: "b2b", campaigns: list });
+  const GATEWAYS = ["proofpoint", "mimecast", "barracuda", "cisco", "other_segs"];
+  // The design's "Re-push target" cases (TASK-5B Step 2, §5), one by one.
+  check("targetFor: tf(1, outlook) gives #4: the paused #3 and the active #4 both take Outlook, and only #4 is open",
+    tf(1, "outlook").campaign?.id === 4);
+  check("... a gateway contact bounced in the archived #11 gives #5: the old SEGs #5 (active) and #6 (launching) take every gateway, only #5 is open",
+    GATEWAYS.every((b) => tf(11, b).campaign?.id === 5));
+  check("... tf(4, outlook) waits: its one other Outlook campaign, #3, is paused (named in the reason)",
+    tf(4, "outlook").campaign === undefined && tf(4, "outlook").key === "no other open campaign of its kind" &&
+      /no other open ABC campaign of its kind \(Outlook\) on this install \(#3 paused\)/.test(tf(4, "outlook").why), tf(4, "outlook").why);
+  check("... tf(99, google_custom) waits: two campaigns could take it (#1, #2)",
+    tf(99, "google_custom").campaign === undefined && tf(99, "google_custom").key === "two campaigns could take it" &&
+      /two campaigns could take it \(#1, #2\)/.test(tf(99, "google_custom").why));
+  const no2 = tf(1, "google_custom", cs.filter((c) => c.id !== 2));
+  check("... without #2, tf(1, google_custom) has no target: the bespoke #7 ('Golf Tournament Ask') never qualifies",
+    no2.campaign === undefined && /no other open ABC campaign of its kind \(Google \+ Custom\) on this install$/.test(no2.why ?? ""), no2.why);
+  check("... never the campaign it bounced in; only Active or Draft count (a paused or launching one never; isLiveMain alone would let them through)",
+    tf(1, "google_custom").campaign?.id === 2 && tf(2, "google_custom").campaign?.id === 1 && /no other open ABC campaign of its kind \(Mimecast\) on this install \(#6 launching\)/.test(tf(5, "mimecast").why ?? "") &&
+      isOpenMain(cs[2], "ABC") === false && OPEN_STATUSES.has("active") && OPEN_STATUSES.has("draft") && OPEN_STATUSES.size === 2);
+  check("... S is the client's live main campaigns on the install whose name names a bucket: never Nurture, another install or client, archived, or bespoke",
+    same(repushSet({ install: "b.example", tag: "ABC", side: "b2b", campaigns: cs }).map((c) => c.id), [1, 2, 3, 4, 5, 6]) &&
+      targetFor({ install: "c.example", tag: "ABC", bounced: 1, bucket: "gmail", side: "b2c", campaigns: cs }).campaign?.id === 9);
+  check("... with the target, its batch's stamp: its role and its covers over S (the old SEGs #5 the five gateways, Outlook #4 and Google + Custom #2 their own)",
+    tf(11, "proofpoint").role === "seg" && same(tf(11, "proofpoint").covers, GATEWAYS) && tf(1, "outlook").role === "outlook" && same(tf(1, "outlook").covers, ["outlook"]) &&
+      tf(1, "google_custom").role === "google_custom" && same(tf(1, "google_custom").covers, ["google_custom"]));
+  check("... a bucket that is not a lead bucket of the side (an old catch-all's id) has no campaign: it waits",
+    tf(1, "seg").campaign === undefined && tf(1, "default").campaign === undefined &&
+      targetFor({ install: "b.example", tag: "ABC", bounced: 1, bucket: "gmail", side: "b2b", campaigns: cs }).campaign === undefined);
+  check("bucketOf: on a B2B install from the ESP (Microsoft first, the four named gateways, every other gateway, else Google + Custom)",
+    same(["Microsoft / Outlook", "Proofpoint", "Mimecast", "Barracuda", "Cisco IronPort", "Sophos", "Google", "Custom", null]
+      .map((esp) => bucketOf({ esp, email: "a@gmail.com" }, "b2b")),
+    ["outlook", "proofpoint", "mimecast", "barracuda", "cisco", "other_segs", "google_custom", "google_custom", "google_custom"]));
+  check("... on a B2C install from the address, whatever the ESP (gmail and googlemail Gmail, the Outlook family Outlook, the rest Other); null is fine",
+    same(["a@gmail.com", " A@GoogleMail.com ", "a@hotmail.co.uk", "a@outlook.com", "a@yahoo.com", "a@aol.com", null]
+      .map((email) => bucketOf({ esp: "Proofpoint", email }, "b2c")), ["gmail", "gmail", "outlook", "outlook", "other", "other", "other"]) &&
+      bucketOf(null, "b2b") === "google_custom" && bucketOf(undefined, "b2c") === "other");
+
+  // DECISION 2's changeover (Reply Router's written plan), contact by contact: the target, its batch's stamp, and the
+  // campaign the push worker then attaches the contact to. B2B: the four gateway drafts first, then "SEGs" is renamed
+  // "Other SEGs". B2C: "SEGs" is renamed "Other (Legacy)" first, then "Google + Custom" is renamed "Gmail".
+  const q = (id, name, status = "active", install = "b.example") => ({ id, name: `QQQ: ${name} (Cleaning Client)`, status, instance_url: install });
+  const withStatus = (list, id, status) => list.map((c) => (c.id === id ? { ...c, status } : c));
+  const b2bBefore = [q(21, "Google + Custom"), q(22, "Outlook"), q(23, "SEGs")];
+  const b2bProofpoint = [...b2bBefore, q(24, "Proofpoint", "draft")];
+  const b2bFour = [...b2bProofpoint, q(25, "Mimecast", "draft"), q(26, "Barracuda", "draft"), q(27, "Cisco", "draft")];
+  const b2bAfter = b2bFour.map((c) => (c.id === 23 ? q(23, "Other SEGs") : c));
+  const b2b = (campaigns, bounced, esp) => viaRepush({ campaigns, install: "b.example", side: "b2b", tag: "QQQ", bounced, esp, email: "a@qqq-co.example" });
+  const pp = b2b(b2bProofpoint, 23, "Proofpoint");
+  check("changeover, B2B old SEGs + a Proofpoint draft: a Proofpoint contact bounced in the old SEGs goes to the draft (stamp proofpoint, covers proofpoint), and the worker attaches it there",
+    pp.to === 24 && pp.role === "proofpoint" && same(pp.covers, ["proofpoint"]) && same(pp.pushed, [24]) && pp.mode === "v2", JSON.stringify(pp));
+  const mcSeg = b2b(b2bProofpoint, 23, "Mimecast");
+  const mcGc = b2b(b2bProofpoint, 21, "Mimecast");
+  check("... a Mimecast contact bounced in the old SEGs waits (nothing else takes Mimecast); bounced in Google + Custom it goes to the old SEGs, whose stamp leaves Proofpoint out",
+    mcSeg.to === null && /no other open QQQ campaign of its kind \(Mimecast\) on this install$/.test(mcSeg.why ?? "") &&
+      mcGc.to === 23 && mcGc.role === "seg" && same(mcGc.covers, ["mimecast", "barracuda", "cisco", "other_segs"]) && same(mcGc.pushed, [23]) &&
+      same(workerOf(mcGc.batch, "QQQ", "Proofpoint", "a@qqq-co.example").to, []), JSON.stringify([mcSeg, mcGc]));
+  const ppX = b2b(b2bProofpoint, 24, "Proofpoint");
+  check("... a Proofpoint contact that bounced in the Proofpoint draft itself waits: that is its own campaign, so it never falls through to the open old SEGs",
+    ppX.to === null && /no other open QQQ campaign of its kind \(Proofpoint\) on this install$/.test(ppX.why ?? ""), JSON.stringify(ppX));
+  const held = b2b(withStatus(b2bProofpoint, 24, "paused"), 21, "Proofpoint");
+  check("... the SEG hold: with the Proofpoint campaign paused, a Proofpoint contact waits (#24 paused), never the open old SEGs",
+    held.to === null && held.key === "no other open campaign of its kind" && /\(Proofpoint\) on this install \(#24 paused\)/.test(held.why ?? ""), JSON.stringify(held));
+  const four = [["Proofpoint", 24], ["Mimecast", 25], ["Barracuda", 26], ["Cisco IronPort", 27]].map(([esp, id]) => [b2b(b2bFour, 23, esp), id]);
+  const sophosGc = b2b(b2bFour, 21, "Sophos");
+  check("... all four drafts: a gateway contact bounced in the old SEGs goes to its own draft; a Sophos one waits there; from Google + Custom the old SEGs takes Sophos only",
+    four.every(([r, id]) => r.to === id && same(r.covers, [r.role]) && same(r.pushed, [id])) && b2b(b2bFour, 23, "Sophos").to === null &&
+      sophosGc.to === 23 && sophosGc.role === "seg" && same(sophosGc.covers, ["other_segs"]) && same(sophosGc.pushed, [23]) &&
+      same(workerOf(sophosGc.batch, "QQQ", "Mimecast", "a@qqq-co.example").to, []), JSON.stringify(four.map(([r]) => r.to)));
+  const ppAfter = b2b(b2bAfter, 23, "Proofpoint");
+  const sophosAfter = b2b(b2bAfter, 21, "Sophos");
+  check("changeover, B2B Other SEGs + the four: a gateway contact bounced in Other SEGs (the old SEGs renamed) goes to its own campaign; a Sophos one waits there; from Google + Custom it goes to Other SEGs (stamp other_segs)",
+    ppAfter.to === 24 && same(ppAfter.pushed, [24]) && b2b(b2bAfter, 23, "Barracuda").to === 26 && b2b(b2bAfter, 23, "Sophos").to === null &&
+      sophosAfter.to === 23 && sophosAfter.role === "other_segs" && same(sophosAfter.covers, ["other_segs"]) && same(sophosAfter.pushed, [23]),
+    JSON.stringify([ppAfter, sophosAfter]));
+  const gap = b2b([q(21, "Google + Custom"), q(22, "Outlook"), q(23, "Other SEGs")], 21, "Proofpoint");
+  check("... the other order's gap (the old SEGs renamed Other SEGs before any gateway campaign exists): a Proofpoint contact waits, never Other SEGs",
+    gap.to === null && /\(Proofpoint\) on this install$/.test(gap.why ?? ""), JSON.stringify(gap));
+
+  const b2cBefore = [q(31, "Google + Custom", "active", "c.example"), q(32, "Outlook", "active", "c.example"), q(33, "SEGs", "active", "c.example")];
+  const b2cMiddle = b2cBefore.map((c) => (c.id === 33 ? q(33, "Other (Legacy)", "active", "c.example") : c));
+  const b2cAfter = b2cMiddle.map((c) => (c.id === 31 ? q(31, "Gmail", "active", "c.example") : c));
+  const b2c = (campaigns, bounced, email) => viaRepush({ campaigns, install: "c.example", side: "b2c", tag: "QQQ", bounced, esp: "Proofpoint", email });
+  const yBefore = b2c(b2cBefore, 32, "a@yahoo.com");
+  check("changeover, B2C before (Google + Custom, Outlook, SEGs): the SEGs takes no B2C lead; a yahoo contact bounced in Outlook goes to Google + Custom (the old catch-all: gmail and other)",
+    yBefore.to === 31 && yBefore.role === "default" && same(yBefore.covers, ["gmail", "other"]) && same(yBefore.pushed, [31]) &&
+      b2c(b2cBefore, 31, "a@yahoo.com").to === null && b2c(b2cBefore, 31, "a@hotmail.co.uk").to === 32, JSON.stringify(yBefore));
+  const yMid = b2c(b2cMiddle, 31, "a@yahoo.com");
+  const gMid = b2c(b2cMiddle, 33, "a@gmail.com");
+  check("changeover, B2C Google + Custom + Outlook + Other (Legacy): a yahoo contact bounced in Google + Custom goes to Other (Legacy); a gmail one waits; from Other (Legacy) a gmail one goes to Google + Custom, which now takes gmail only",
+    yMid.to === 33 && yMid.role === "other" && same(yMid.covers, ["other"]) && same(yMid.pushed, [33]) && b2c(b2cMiddle, 31, "a@gmail.com").to === null &&
+      gMid.to === 31 && gMid.role === "default" && same(gMid.covers, ["gmail"]) && same(gMid.pushed, [31]) &&
+      same(workerOf(gMid.batch, "QQQ", null, "a@yahoo.com").to, []), JSON.stringify([yMid, gMid]));
+  const yX = b2c(b2cMiddle, 33, "a@yahoo.com");
+  check("... a yahoo contact that bounced in Other (Legacy) itself waits: never the open old catch-all Google + Custom",
+    yX.to === null && /no other open QQQ campaign of its kind \(Other \(Legacy\)\) on this install$/.test(yX.why ?? ""), JSON.stringify(yX));
+  const yHeld = b2c(withStatus(b2cMiddle, 33, "paused"), 32, "a@yahoo.com");
+  check("... the hold: with Other (Legacy) paused, a yahoo contact waits (#33 paused), never the open old catch-all",
+    yHeld.to === null && /\(Other \(Legacy\)\) on this install \(#33 paused\)/.test(yHeld.why ?? ""), JSON.stringify(yHeld));
+  const gAfter = b2c(b2cAfter, 33, "a@gmail.com");
+  const yAfter = b2c(b2cAfter, 31, "a@yahoo.com");
+  check("changeover, B2C Gmail + Outlook + Other (Legacy): a gmail contact bounced in Other (Legacy) goes to Gmail; a yahoo one bounced in Gmail (the old catch-all renamed) goes to Other (Legacy); a gmail one bounced in Gmail waits",
+    gAfter.to === 31 && gAfter.role === "gmail" && same(gAfter.covers, ["gmail"]) && same(gAfter.pushed, [31]) &&
+      yAfter.to === 33 && yAfter.role === "other" && same(yAfter.pushed, [33]) && b2c(b2cAfter, 31, "a@gmail.com").to === null &&
+      b2c(b2cAfter, 33, "a@googlemail.com").to === 31, JSON.stringify([gAfter, yAfter]));
+  const ppBatch = { push_options: repushPushOptions(7), campaigns: pp.batch };
+  check("the push worker's stale-script stop leaves a put-back batch with the routing mark alone, also when it names a per-provider campaign; without the mark it is cancelled",
+    staleScriptBatchReason(ppBatch, () => null) === null &&
+      staleScriptBatchReason({ ...ppBatch, push_options: { ...ppBatch.push_options, routing: undefined } }, () => null) === STALE_SCRIPT_REASON);
 
   const byKey = new Map(cs.map((c) => [`${c.instance_url}#${c.id}`, c]));
   const clients = new Map([["ABC", { tag: "ABC", b2b_instance: "b.example", b2c_instance: "c.example", block: null }], ["XYZ", { tag: "XYZ", b2b_instance: "b.example", b2c_instance: null, block: null }]]);
@@ -534,10 +664,16 @@ async function partP() {
   check("... a run with no batch: ready", uw([]).ready === true);
 
   const opts = repushPushOptions(42);
-  check("the batch: one campaign with its bare install, side and bucket; push options with source and run, never skipAlreadySent",
-    sameJson(opts, { includeAlreadyPushed: false, onlyNewSinceLast: false, retryFailed: false, source: "bounce_recovery", kind: "repush", run: 42, force: true }) &&
-      !("skipAlreadySent" in opts) && sameJson(repushCampaign({ id: 5, name: "ABC: SEGs A", instance_url: "HTTPS://B.example/" }, { side: "b2b", bucket: "seg" }),
-      { id: "5", name: "ABC: SEGs A", instance_url: "b.example", side: "b2b", bucket: "seg" }));
+  check("the batch: one campaign with its bare install, side, role and routing stamp; push options with source, run and the routing mark 2, never skipAlreadySent",
+    sameJson(opts, { includeAlreadyPushed: false, onlyNewSinceLast: false, retryFailed: false, source: "bounce_recovery", kind: "repush", run: 42, force: true, routing: 2 }) &&
+      !("skipAlreadySent" in opts) &&
+      sameJson(repushCampaign({ id: 5, name: "ABC: SEGs A", instance_url: "HTTPS://B.example/" }, { side: "b2b", bucket: "seg", covers: ["mimecast", "other_segs"] }),
+        { id: "5", name: "ABC: SEGs A", instance_url: "b.example", side: "b2b", bucket: "seg", routing: { v: 2, side: "b2b", covers: ["mimecast", "other_segs"] } }));
+  const thrown = (fn) => { try { fn(); return ""; } catch (e) { return String(e?.message ?? e); } };
+  check("... a campaign without covers or without a side is refused (a bucket with no routing stamp would be routed by the legacy rules)",
+    /the lead buckets its campaign takes/.test(thrown(() => repushCampaign({ id: 5, name: "ABC: SEGs A", instance_url: "b.example" }, { side: "b2b", bucket: "seg" }))) &&
+      /the lead buckets its campaign takes/.test(thrown(() => repushCampaign({ id: 5, name: "ABC: SEGs A", instance_url: "b.example" }, { side: "b2b", bucket: "seg", covers: [] }))) &&
+      /needs its campaign's side/.test(thrown(() => repushCampaign({ id: 5, name: "ABC: SEGs A", instance_url: "b.example" }, { side: null, bucket: "seg", covers: ["mimecast"] }))));
   const al = allocate([{ targetKey: "a", n: 1 }, { targetKey: "a", n: 2 }, { targetKey: "b", n: 3 }, { targetKey: "a", n: 4 }, { targetKey: "b", n: 5 }],
     new Map([["a", 2], ["b", 5]]), 3);
   check("allocate: oldest first into each target's room, at most --max in all",
@@ -782,11 +918,15 @@ async function partM(ctx) {
   const tm = await one(`SELECT countries, include_locations, exclude_locations, exclude_industries, exclude_keywords, require_location, allow_inferred_location, commercial_cleaning
                           FROM client_targeting WHERE client_tag = 'RPQA'`);
   const b102 = byCampaign.get("102");
-  check("the shape: the bare install, the side and the bucket; source bounce_recovery with the run, no skipAlreadySent; the tag as stored; no side, filters or creator",
-    sameJson(b102?.campaigns, [{ id: "102", name: "RPQA: Google + Custom (New)", instance_url: B2B, side: "b2b", bucket: "default" }]) &&
-      sameJson(b102?.push_options, repushPushOptions(MAIN_RUN)) && !("skipAlreadySent" in (b102?.push_options ?? {})) && b102?.client_tag === "RPQA" &&
-      b102?.email_side === null && b102?.filters === null && b102?.created_by === null && b102?.status === "pending" && sameJson(b102?.target_market, tm) &&
-      byCampaign.get("142")?.campaigns[0].bucket === "default", JSON.stringify(b102));
+  check("the shape: the bare install, the side, the target's role and routing stamp; source bounce_recovery with the run and the routing mark, no skipAlreadySent; the tag as stored; no side, filters or creator",
+    sameJson(b102?.campaigns, [{ id: "102", name: "RPQA: Google + Custom (New)", instance_url: B2B, side: "b2b", bucket: "google_custom",
+      routing: { v: 2, side: "b2b", covers: ["google_custom"] } }]) &&
+      sameJson(b102?.push_options, repushPushOptions(MAIN_RUN)) && b102?.push_options?.routing === 2 && !("skipAlreadySent" in (b102?.push_options ?? {})) &&
+      b102?.client_tag === "RPQA" && b102?.email_side === null && b102?.filters === null && b102?.created_by === null && b102?.status === "pending" &&
+      sameJson(b102?.target_market, tm) && byCampaign.get("142")?.campaigns[0].bucket === "google_custom", JSON.stringify(b102));
+  check("... every batch of the run carries a B2B routing stamp with its target's covers (each a Google + Custom campaign here: google_custom only) and the routing mark",
+    batches.every((b) => b.campaigns[0].routing?.v === 2 && b.campaigns[0].routing.side === "b2b" && same(b.campaigns[0].routing.covers, ["google_custom"]) &&
+      b.push_options?.routing === 2), JSON.stringify(batches.map((b) => b.campaigns)));
   const qb = byCampaign.get("182");
   check("RPQF sends its question variable: its batch names it, and only the lead with a written value went",
     qb?.question_variable_id === ctx.varId && qb?.question_variable_name === VAR_NAME && same(nsOf(qb), [51]));
@@ -820,7 +960,8 @@ async function partQ() {
     await queueClient(c, {
       tag: "RPQA", runId: MAIN_RUN, limit: LIMIT, keepFree: 0, status: "pending", qv: null,
       targets: [{
-        campaign: { id: 105, name: "RPQA: SEGs A", instance_url: B2B }, side: "b2b", bucket: "seg", total: 5,
+        campaign: { id: 105, name: "RPQA: SEGs A", instance_url: B2B }, side: "b2b", bucket: "seg",
+        covers: ["proofpoint", "mimecast", "barracuda", "cisco", "other_segs"], total: 5,
         contacts: [{ reset_id: r2.reset_id, instance_url: B2B, email: emailOf(2), lead_id: leadId(2), bounced: "102" }],
       }],
     });
@@ -834,6 +975,33 @@ async function partQ() {
   check("a contact no longer waiting: the queue throws and the client's transaction rolls back (no batch, the row unchanged)",
     /no longer waiting/.test(threw ?? "") && (await all(`SELECT id FROM push_batches WHERE client_tag = 'RPQA'`)).length === before &&
       (await rowOf(2))?.status === "queued", threw);
+
+  // Contact 3 (waiting) handed to the queue with a target that has no routing covers: refused before anything is written.
+  const r3 = await rowOf(3);
+  const c2 = await pool.connect();
+  let threw2 = null;
+  let inside = null;
+  try {
+    await c2.query("BEGIN");
+    try {
+      await queueClient(c2, {
+        tag: "RPQA", runId: MAIN_RUN, limit: LIMIT, keepFree: 0, status: "pending", qv: null,
+        targets: [{
+          campaign: { id: 104, name: "RPQA: Outlook (June)", instance_url: B2B }, side: "b2b", bucket: "outlook", total: 5,
+          contacts: [{ reset_id: r3.reset_id, instance_url: B2B, email: emailOf(3), lead_id: leadId(3), bounced: "104" }],
+        }],
+      });
+    } catch (e) {
+      threw2 = e.message;
+    }
+    inside = (await c2.query(`SELECT (SELECT count(*) FROM push_batches WHERE client_tag = 'RPQA')::int AS batches,
+                                     (SELECT status FROM bounce_recovery_repush WHERE id = $1) AS status`, [r3.id])).rows[0];
+  } finally {
+    await c2.query("ROLLBACK").catch(() => {});
+    c2.release();
+  }
+  check("a target without its routing covers: the queue throws before it writes anything (inside its transaction: no batch, the row still waiting)",
+    /the lead buckets its campaign takes/.test(threw2 ?? "") && inside?.batches === before && inside?.status === "waiting", JSON.stringify({ threw2, inside }));
 }
 
 // ── I. Again: idempotent, the second install, a cancel, keep free ────────────
@@ -892,6 +1060,11 @@ async function partE() {
   check("E1: three batches: #702 (81 to 85), #704 (86, 87: room 2), #706 (88 to 90)",
     e1.status === 0 && eb.length === 3 && same(nsOf(of("702")), [81, 82, 83, 84, 85]) && same(nsOf(of("704")), [86, 87]) && same(nsOf(of("706")), [88, 89, 90]),
     e1.all.slice(-1500));
+  check("... each carries its target's stamp: #702 Google + Custom, #704 Outlook, #706 an old SEGs taking the five gateways (the Proofpoint contacts' bucket among them)",
+    sameJson(of("702")?.campaigns[0].routing, { v: 2, side: "b2b", covers: ["google_custom"] }) && of("702")?.campaigns[0].bucket === "google_custom" &&
+      sameJson(of("704")?.campaigns[0].routing, { v: 2, side: "b2b", covers: ["outlook"] }) && of("706")?.campaigns[0].bucket === "seg" &&
+      sameJson(of("706")?.campaigns[0].routing, { v: 2, side: "b2b", covers: ["proofpoint", "mimecast", "barracuda", "cisco", "other_segs"] }),
+    JSON.stringify(eb.map((b) => b.campaigns[0])));
   await pool.query(`UPDATE leads SET is_bounced = true WHERE id = $1`, [leadId(83)]);
   editState((s) => { s.installs[E2E].campaigns["704"].total = 39; });     // one more contact got into #704 meanwhile
   let w = { status: 0, out: "" };
@@ -1015,6 +1188,76 @@ async function partU() {
   const u8 = repush("U8", ["--commit", "--max", "100", "--pace", "0"]);
   check("... and the next run does not queue them again", u8.status === 0 && (await rowOf(1))?.status === "queued" && (await rowOf(1))?.undone_at !== null &&
     u8.json?.tallies?.queued === 0, JSON.stringify(u8.json?.tallies));
+}
+
+// ── C. The per-provider changeover end to end (DECISION 2, B2B) ─────────────
+
+/** Runs the push worker on the end-to-end install until none of these batches is open (at most five passes). */
+async function drain(batches, step) {
+  let w = { status: 0, out: "" };
+  for (let i = 0; i < 5; i++) {
+    const open = await one(`SELECT count(*)::int AS n FROM push_batches WHERE id = ANY ($1::uuid[]) AND status IN ('pending', 'gathering', 'processing')`,
+      [batches.map((b) => b.id)]);
+    if (!open.n) break;
+    const r = worker(step);
+    w = { status: r.status, out: w.out + r.out };
+    if (r.status !== 0) break;
+  }
+  return w;
+}
+
+async function partC() {
+  section("C. The changeover end to end (B2B): the gateway drafts first, then the old SEGs renamed Other SEGs; the worker reads each batch's stamp");
+  await client("RPQK", { b2b: E2E, b2c: null });
+  editState((s) => {
+    for (const add of [
+      camp(E2E, 801, "RPQK: Google + Custom"), camp(E2E, 802, "RPQK: Outlook"), camp(E2E, 803, "RPQK: SEGs"), camp(E2E, 804, "RPQK: Proofpoint", "draft"),
+    ]) add(s);
+  });
+  // Bounced in the old SEGs #803: 111 (Proofpoint), 112 (Mimecast), 115 (Sophos). Bounced in Google + Custom #801: 113 (Mimecast), 114 (Sophos).
+  for (const [n, esp, x] of [[111, "Proofpoint", 803], [112, "Mimecast", 803], [113, "Mimecast", 801], [114, "Sophos", 801], [115, "Sophos", 803]]) {
+    await lead(n, { esp });
+    await reset(n, { inst: E2E, x });
+  }
+  const kb = async () => (await repushBatches()).filter((b) => b.client_tag === "RPQK");
+  const of = (list, cid) => list.find((b) => b.campaigns[0].id === cid);
+  const r = async (n) => rowOf(n, E2E);
+  const members = (cid) => readState().installs[E2E].campaigns[cid].members.map((x) => Number(x) - 80_000).sort((a, b) => a - b);
+
+  const c1 = repush("C1", ["--commit", "--max", "100", "--pace", "0", "--client", "RPQK"]);
+  const b1 = await kb();
+  check("C1, the old SEGs with a Proofpoint draft beside it: the Proofpoint contact goes to the draft #804 (stamp proofpoint); the Mimecast and Sophos ones from Google + Custom to the old SEGs #803",
+    c1.status === 0 && b1.length === 2 && same(nsOf(of(b1, "804")), [111]) && same(nsOf(of(b1, "803")), [113, 114]) &&
+      sameJson(of(b1, "804")?.campaigns, [{ id: "804", name: "RPQK: Proofpoint", instance_url: E2E, side: "b2b", bucket: "proofpoint",
+        routing: { v: 2, side: "b2b", covers: ["proofpoint"] } }]) && b1.every((b) => b.push_options?.routing === 2), c1.all.slice(-1500));
+  check("... the old SEGs' stamp leaves Proofpoint out: it has a campaign of its own now",
+    of(b1, "803")?.campaigns[0].bucket === "seg" && sameJson(of(b1, "803")?.campaigns[0].routing, { v: 2, side: "b2b", covers: ["mimecast", "barracuda", "cisco", "other_segs"] }),
+    JSON.stringify(of(b1, "803")?.campaigns));
+  check("... the Mimecast and Sophos contacts that bounced in the old SEGs wait: no other campaign on the install takes them",
+    (await r(112))?.status === "waiting" && /no other open RPQK campaign of its kind \(Mimecast\) on this install$/.test((await r(112))?.why ?? "") &&
+      (await r(115))?.status === "waiting" && /no other open RPQK campaign of its kind \(Other SEGs\) on this install$/.test((await r(115))?.why ?? ""),
+    JSON.stringify([(await r(112))?.why, (await r(115))?.why]));
+  const w1 = await drain(b1, "C-W1");
+  const items1 = new Map((await all(`SELECT lead_id::text AS id, status, error FROM push_items WHERE batch_id = ANY ($1::uuid[])`, [b1.map((b) => b.id)]))
+    .map((x) => [nOf(x.id), x]));
+  check("C-W1: the worker takes both batches (the routing mark: no stale-script cancel although #804 is named Proofpoint) and attaches by the stamps",
+    w1.status === 0 && [111, 113, 114].every((n) => items1.get(n)?.status === "sent") && same(members("804"), [111]) && same(members("803"), [113, 114]) &&
+      (await all(`SELECT status FROM push_batches WHERE id = ANY ($1::uuid[])`, [b1.map((b) => b.id)])).every((b) => b.status === "complete"),
+    `${JSON.stringify([...items1])} ${w1.out.slice(-1500)}`);
+
+  // Reply Router's next step: the other three gateway drafts, then the old SEGs renamed Other SEGs (the same campaign).
+  editState((s) => {
+    s.installs[E2E].campaigns["803"].name = "RPQK: Other SEGs";
+    for (const add of [camp(E2E, 805, "RPQK: Mimecast", "draft"), camp(E2E, 806, "RPQK: Barracuda", "draft"), camp(E2E, 807, "RPQK: Cisco", "draft")]) add(s);
+  });
+  const c2 = repush("C2", ["--commit", "--max", "100", "--pace", "0", "--client", "RPQK"]);
+  const b2 = (await kb()).filter((b) => !b1.some((x) => x.id === b.id));
+  check("C2, Other SEGs and the four: the waiting Mimecast contact goes to its own draft #805 (stamp mimecast); the Sophos one still waits (Other SEGs, where it bounced, is its only campaign)",
+    c2.status === 0 && b2.length === 1 && same(nsOf(of(b2, "805")), [112]) &&
+      sameJson(of(b2, "805")?.campaigns[0].routing, { v: 2, side: "b2b", covers: ["mimecast"] }) && of(b2, "805")?.campaigns[0].bucket === "mimecast" &&
+      (await r(112))?.status === "queued" && (await r(115))?.status === "waiting" && c2.json?.tallies?.queued === 1, c2.all.slice(-1500));
+  const w2 = await drain(b2, "C-W2");
+  check("C-W2: the worker puts it into #805", w2.status === 0 && same(members("805"), [112]) && same(members("803"), [113, 114]), w2.out.slice(-1500));
 }
 
 // ── H. The refill's held leads ───────────────────────────────────────────────
@@ -1168,6 +1411,7 @@ async function main() {
     await partI();
     await partE();
     await partU();
+    await partC();
     await partH();
     await partR();
   } catch (e) {

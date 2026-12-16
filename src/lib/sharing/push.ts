@@ -25,7 +25,11 @@ import type { SharePushAnswer, SharePushRefusal } from "./types";
 //     included, is a 409 and nothing changes: a list missing one install
 //     would send that install's leads nowhere, or to the other side;
 //   - the pick (src/lib/sharing/pick.ts): Active or Draft only, then the
-//     popup's all-or-none pre-selection. Nothing picked: every row held with
+//     popup's pre-selection (every campaign that takes a lead bucket, or none
+//     when two would take the same leads), with the routing stamp worked out
+//     over the client's campaigns that are not archived, paused ones included
+//     (TASK-5B Step 2: a bucket whose own campaign is paused is held, never
+//     sent to an Active old catch-all). Nothing picked: every row held with
 //     the pick's reason. A side with no picked campaign: its leads held ("no
 //     B2C campaign"), the other side's pushed;
 //   - leads the Bison mirror shows in the picked campaigns are dropped
@@ -321,6 +325,9 @@ export async function pushReceiverShares(
       if (inCampaign.length) notes.push(`${plural(inCampaign.length, "lead")} already in the picked campaigns`);
       if (gone.length) notes.push(`${plural(gone.length, "lead")} gone or with no email`);
       if (uncovered.length) notes.push(`the Bison mirror holds nothing for ${uncovered.join(", ")}, so leads already in campaigns there could not be left out`);
+      // The campaigns the pick left out (design §4: a B2C SEGs, or a catch-all whose
+      // every lead bucket has a campaign of its own), named as the popup names them.
+      if (pick.leftOut) notes.push(`left out: ${pick.leftOut}`);
       return answer({
         pushed: toPush.length,
         batches,

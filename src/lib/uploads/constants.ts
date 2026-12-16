@@ -16,13 +16,19 @@ export const BLANKISH_VALUES = ["", "--", "-", "there", "#ERROR!", "N/A", "n/a",
 const BLANKISH_SET = new Set(BLANKISH_VALUES.map((v) => v.toLowerCase()));
 export const isBlankish = (v: unknown): boolean => v == null || BLANKISH_SET.has(String(v).trim().toLowerCase());
 
-// The seven ESP labels Bison writes (the ESP chip matches exactly, the Mimecast
-// default exclusion and espBucket() depend on them). A file's own ESP column is
-// folded onto these; anything unrecognised is dropped so the MX lookup fills it.
+// The ESP labels: the seven Bison writes (Mimecast, Proofpoint, Barracuda,
+// Google, Microsoft, Zoho, Custom) and Cisco, which Bison's own provider tag
+// has no value for (the MX lookup, esp-lookup.ts, writes it too). The ESP chip
+// matches exactly, and the Mimecast default exclusion and espBucket() depend on
+// them. A file's own ESP column is folded onto these; anything unrecognised is
+// dropped so the MX lookup fills it.
 const ESP_LABELS: Array<[RegExp, string]> = [
   [/mimecast/i, "Mimecast"],
   [/pphosted|proofpoint/i, "Proofpoint"],
   [/barracuda/i, "Barracuda"],
+  // Cisco Secure Email, formerly IronPort; "cisco" as a whole word only, so
+  // "San Francisco" is not Cisco.
+  [/\bcisco\b|ironport|iphmx/i, "Cisco"],
   [/google|gmail|g ?suite|workspace/i, "Google"],
   [/outlook|office ?365|o365|microsoft|exchange|hotmail/i, "Microsoft"],
   [/zoho/i, "Zoho"],

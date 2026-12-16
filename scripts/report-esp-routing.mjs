@@ -24,8 +24,8 @@
 //     staleScriptBatchReason, scripts/lib/push-side.mjs). Rename each, or
 //     accept that, before A ships.
 //
-//   node --env-file=.env.local scripts/report-esp-routing.mjs [--tag=ABC[,XYZ]] [--json]
-//   node scripts/report-esp-routing.mjs --from-file=<path> [--tag=ABC[,XYZ]] [--json]
+//   node --env-file=.env.local scripts/report-esp-routing.mjs [--tag=ABC[,XYZ]] [--planned=<plan.csv>] [--json]
+//   node scripts/report-esp-routing.mjs --from-file=<path> [--tag=ABC[,XYZ]] [--planned=<plan.csv>] [--json]
 //
 // --from-file  read the campaigns from a file instead of Bison (offline):
 //                {"at": "<when they were read>",
@@ -35,12 +35,43 @@
 //              are read too).
 // --tag        only these clients. A client's tag is the text before the first
 //              ":" of its campaign names (campaignTag, scripts/lib/push-attach.mjs).
+//              With --planned, the plan's rows of other clients are left out.
+// --planned    Reply Router's written plan (the routing design, §7 steps 3 and
+//              4), applied step by step to a copy of the campaign list, with
+//              the audit run again after each step (below).
 // --json       the report as JSON, for machines; plain text otherwise.
 //
-// TODO (§7 step 3): --planned, which applies Reply Router's renames and new
-// campaigns one step at a time and audits the names after each step. It needs
-// his written procedure (§7 step 4), which does not exist yet; the option is
-// refused until then.
+// THE PLANNED CHANGES (--planned=<plan.csv>). Reply Router's plan is a CSV,
+// one row per campaign, with the header
+//   install,client,action,campaign id,status now,leads now,current name,new name
+// (header words in any case; "leads now" is never read):
+//   install   a short name (outboundhero, cleaningoutbound, facilityreach,
+//             outboundclean) or an install's domain
+//   client    the client's tag
+//   action    "rename" (an existing campaign, by its campaign id, status now
+//             and current name) or "create as draft" (also "create": a new
+//             campaign, by its new name)
+// Optional columns "batch" and/or "step" group the rows into steps, which
+// apply in ascending order (by batch, then step; numbers by value). With
+// neither, each client's rows on one install form a step, in the order the
+// file first names them. Inside a step the rows apply in file order.
+// Every row is first checked against the campaign list as read: a renamed
+// campaign must be on that install with that current name and status now
+// (names compared with runs of spaces made one and case ignored); a created
+// name must not be the name of a campaign of that install that is not
+// archived; every name must carry the row's client tag; no campaign is
+// renamed twice, no name is created twice on one install, and no two
+// campaigns of one install that are not archived end the plan with one name.
+// Any problem stops the run (exit 1) before anything is simulated, and the
+// report lists every problem with its line. Then the steps apply one at a time
+// to a copy of the list (a rename changes the name, a create adds a draft with
+// a made-up id: new-0001, …) and the audit runs after each step. The report
+// shows, per step, its rows, who takes each lead bucket on the client installs
+// it touched, and every lead bucket nobody takes and every clash that the
+// starting list did not have, per client and install, with totals and each
+// client's autopick verdict at the start and at the end. A client install
+// with no live main campaign at the start counts as one where nobody takes
+// any lead bucket, so creating its campaigns opens no gap.
 //
 // An install's side is its Bison group's (installRole,
 // scripts/lib/bison-groups.mjs). An install in no group is read as B2B, as
@@ -59,6 +90,7 @@
 
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
+import { parse as parseCsv } from "csv-parse/sync";
 import { BISON_GROUPS, installRole } from "./lib/bison-groups.mjs";
 import { isNurtureName } from "./lib/campaign-cap-trim.mjs";
 import { listInstallCampaigns, normInstall } from "./lib/campaign-refill.mjs";
@@ -68,8 +100,8 @@ import {
 import { campaignTag } from "./lib/push-attach.mjs";
 
 export const USAGE = `Usage:
-  node --env-file=.env.local scripts/report-esp-routing.mjs [--tag=ABC[,XYZ]] [--json]
-  node scripts/report-esp-routing.mjs --from-file=<path> [--tag=ABC[,XYZ]] [--json]
+  node --env-file=.env.local scripts/report-esp-routing.mjs [--tag=ABC[,XYZ]] [--planned=<plan.csv>] [--json]
+  node scripts/report-esp-routing.mjs --from-file=<path> [--tag=ABC[,XYZ]] [--planned=<plan.csv>] [--json]
 Read-only. See the head of scripts/report-esp-routing.mjs.
 `;
 
@@ -364,6 +396,458 @@ export function audit(list, { tags = null, at = null, source = null } = {}) {
   };
 }
 
+// ── The planned changes (--planned) ──────────────────────────────────────────
+
+/** The installs by the short names Reply Router's plan uses. A plan may also give an install's domain or URL. */
+export const INSTALL_SHORT_NAMES = Object.freeze({
+  outboundhero: "app.outboundhero.co",
+  cleaningoutbound: "personal.cleaningoutbound.com",
+  facilityreach: "app.facilityreach.com",
+  outboundclean: "personal.outboundclean.com",
+});
+
+/** The plan's columns as its header names them (any case; "_" reads as a space). "leads now" is never read. */
+export const PLAN_COLUMNS = Object.freeze(["install", "client", "action", "campaign id", "status now", "leads now", "current name", "new name"]);
+/** The optional columns that group a plan's rows into steps. */
+export const PLAN_STEP_COLUMNS = Object.freeze(["batch", "step"]);
+/** The status a created campaign starts in. */
+export const CREATED_STATUS = "draft";
+
+/** The columns a plan cannot do without: all of PLAN_COLUMNS but "leads now". */
+const PLAN_NEEDED = PLAN_COLUMNS.filter((c) => c !== "leads now");
+/** A row's action, by the words the plan may use for it. */
+const PLAN_ACTIONS = Object.freeze({ rename: "rename", "create as draft": "create", create: "create" });
+/** A plan cell's text: runs of spaces (tabs, line breaks, no-break spaces) made one, trimmed. */
+const cellText = (v) => String(v ?? "").replace(/\s+/g, " ").trim();
+/** Two campaign names are one name with runs of spaces made one and case ignored. */
+const sameName = (a, b) => cellText(a).toLowerCase() === cellText(b).toLowerCase();
+const nameKey = (install, name) => `${install}|${cellText(name).toLowerCase()}`;
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+/** A step's batch or step value: numbers by value first, then any other text in natural order. */
+const NUMBER_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)$/;
+const comparePart = (a, b) => {
+  const na = NUMBER_RE.test(a);
+  const nb = NUMBER_RE.test(b);
+  if (na && nb) return Number(a) - Number(b);
+  if (na !== nb) return na ? -1 : 1;
+  return a.localeCompare(b, "en", { numeric: true });
+};
+
+/**
+ * The install a plan row names: a short name (INSTALL_SHORT_NAMES), else an
+ * install's domain or URL read bare and lower case (normInstall). Pure.
+ *
+ * @param {unknown} text
+ * @returns {string}
+ */
+export function planInstall(text) {
+  const t = cellText(text).toLowerCase();
+  return hasOwn(INSTALL_SHORT_NAMES, t) ? INSTALL_SHORT_NAMES[t] : normInstall(t);
+}
+
+/**
+ * Reply Router's plan, read from its CSV text: { rows, steps, problems }.
+ *   rows      the rows that can be read, in file order: { line, install,
+ *             installText, client (upper case), action ("rename" or "create"),
+ *             id (a leading "#" dropped), status (lower case), currentName,
+ *             newName, batch, step }, each cell with runs of spaces made one;
+ *   steps     which of the optional columns the plan has: { batch, step };
+ *   problems  the rows that cannot be read ("line N: …": no install, no
+ *             client, no action or an unknown one, no batch or no step where
+ *             the plan has that column).
+ * Blank lines and rows of blank cells are passed over. Text that is not CSV,
+ * or a header without a needed column, throws; the text is never quoted. Pure.
+ *
+ * @param {string} text
+ */
+export function parsePlan(text) {
+  let records;
+  try {
+    records = parseCsv(String(text ?? ""), { bom: true, info: true, relax_column_count: true, skip_empty_lines: false });
+  } catch (e) {
+    const where = Number.isFinite(e?.lines) ? ` at line ${e.lines}` : "";
+    throw new Error(`not a readable CSV (${typeof e?.code === "string" ? e.code : "parse error"}${where})`);
+  }
+  if (!records.length) throw new Error("no header row: the plan is empty");
+  const header = records[0].record.map((h) => cellText(String(h ?? "").replace(/_/g, " ")).toLowerCase());
+  const col = {};
+  for (const name of [...PLAN_COLUMNS, ...PLAN_STEP_COLUMNS]) {
+    col[name] = header.indexOf(name);
+    if (col[name] >= 0 && header.indexOf(name, col[name] + 1) >= 0) throw new Error(`the header names "${name}" twice`);
+  }
+  const missing = PLAN_NEEDED.filter((c) => col[c] < 0);
+  if (missing.length) throw new Error(`the header has no ${missing.map((c) => `"${c}"`).join(", ")} column (expected ${PLAN_COLUMNS.join(",")})`);
+  const steps = { batch: col.batch >= 0, step: col.step >= 0 };
+
+  const rows = [];
+  const problems = [];
+  // A record's first line is the line after the end of the one before it.
+  let end = records[0].info.lines;
+  for (const { record, info } of records.slice(1)) {
+    const line = end + 1;
+    end = info.lines;
+    if (record.every((v) => cellText(v) === "")) continue;
+    const get = (name) => (col[name] >= 0 ? cellText(record[col[name]]) : "");
+    const actionText = get("action");
+    const actionKey = actionText.toLowerCase();
+    const row = {
+      line,
+      install: planInstall(get("install")),
+      installText: get("install"),
+      client: get("client").toUpperCase(),
+      action: hasOwn(PLAN_ACTIONS, actionKey) ? PLAN_ACTIONS[actionKey] : null,
+      id: get("campaign id").replace(/^#\s*/, ""),
+      status: get("status now").toLowerCase(),
+      currentName: get("current name"),
+      newName: get("new name"),
+      batch: get("batch"),
+      step: get("step"),
+    };
+    const bad = [];
+    if (!row.installText) bad.push("no install");
+    if (!row.client) bad.push("no client");
+    if (!actionText) bad.push("no action");
+    else if (!row.action) bad.push(`the action "${actionText}" is none of rename, create as draft, create`);
+    if (steps.batch && !row.batch) bad.push("no batch");
+    if (steps.step && !row.step) bad.push("no step");
+    if (bad.length) problems.push(`line ${line}: ${bad.join("; ")}`);
+    else rows.push(row);
+  }
+  return { rows, steps, problems };
+}
+
+/**
+ * The problems of a plan's rows against the campaign list as read
+ * (campaignRows' rows, archived and Nurture ones included), each "line N: …":
+ *   - an install that is in no Bison group and has no campaign in the list;
+ *   - a new name missing, or not carrying the row's client tag;
+ *   - a rename: no campaign id, no such campaign on that install, a current
+ *     name or a status now that is not the campaign's, a campaign of another
+ *     client, or a campaign renamed by an earlier row too;
+ *   - a create: a campaign of that install that is not archived has that name
+ *     already, or an earlier row creates it too;
+ *   - a renamed campaign that ends the plan with the name of another campaign
+ *     of its install that is not archived.
+ * Names are compared with runs of spaces made one and case ignored. Pure.
+ *
+ * @param {Array<Record<string, any>>} rows   parsePlan's rows
+ * @param {Array<{ install: string, id: string, name: string, status: string }>} start
+ * @returns {string[]}
+ */
+export function validatePlan(rows, start) {
+  const problems = [];
+  const byId = new Map(start.filter((c) => c.id).map((c) => [`${c.install}#${c.id}`, c]));
+  const known = new Set([...GROUP_INSTALLS, ...start.map((c) => c.install)]);
+  const renamedAt = new Map();
+  const createdAt = new Map();
+  const finalName = new Map(); // a renamed campaign -> { name, line }
+  const created = [];
+  for (const row of rows) {
+    const say = (text) => problems.push(`line ${row.line}: ${text}`);
+    if (!row.install || !known.has(row.install)) {
+      say(`the install "${row.installText}" is in no Bison group and has no campaign in the list`);
+      continue;
+    }
+    const newTag = campaignTag(row.newName);
+    if (!row.newName) say("no new name");
+    else if (newTag !== row.client) say(`the new name "${row.newName}" ${newTag ? `is ${newTag}'s` : "has no client tag"}, not ${row.client}'s`);
+    if (row.action === "rename") {
+      if (!row.id) {
+        say("no campaign id to rename");
+        continue;
+      }
+      const key = `${row.install}#${row.id}`;
+      const c = byId.get(key);
+      if (!c) {
+        say(`there is no campaign #${row.id} on ${row.install}`);
+        continue;
+      }
+      if (renamedAt.has(key)) say(`#${row.id} on ${row.install} is renamed on line ${renamedAt.get(key)} already`);
+      else renamedAt.set(key, row.line);
+      if (!sameName(row.currentName, c.name)) say(`#${row.id} is named "${c.name}", not "${row.currentName}"`);
+      const tag = campaignTag(c.name);
+      if (tag !== row.client) say(`#${row.id} is ${tag ? `${tag}'s` : "a campaign with no client tag"}, not ${row.client}'s`);
+      if (!row.status) say(`no status now for #${row.id}`);
+      else if (row.status !== c.status) say(`#${row.id} is ${c.status || "without a status"}, not ${row.status}`);
+      if (row.newName && !finalName.has(c)) finalName.set(c, { name: row.newName, line: row.line });
+    } else if (row.newName) {
+      const taken = start.find((c) => c.install === row.install && c.status !== "archived" && sameName(c.name, row.newName));
+      if (taken) say(`${row.install} has a campaign named "${taken.name}" already (#${taken.id || "?"}, ${taken.status || "no status"})`);
+      const key = nameKey(row.install, row.newName);
+      if (createdAt.has(key)) say(`"${row.newName}" is created on line ${createdAt.get(key)} already`);
+      else {
+        createdAt.set(key, row.line);
+        created.push({ install: row.install, name: row.newName, line: row.line });
+      }
+    }
+  }
+  // The end of the plan: a renamed campaign must not share its name with
+  // another campaign of its install that is not archived (one the plan leaves
+  // as it is, one it renames, or one it creates). Each pair is named once.
+  const renamed = [...finalName];
+  for (const [i, [c, to]] of renamed.entries()) {
+    if (c.status === "archived") continue;
+    const clash = [
+      ...start.filter((o) => o !== c && o.install === c.install && o.status !== "archived" && !finalName.has(o) && sameName(o.name, to.name))
+        .map((o) => `#${o.id || "?"}`),
+      ...renamed.slice(i + 1).filter(([o, oTo]) => o.install === c.install && o.status !== "archived" && sameName(oTo.name, to.name))
+        .map(([o, oTo]) => `#${o.id} (renamed on line ${oTo.line})`),
+      ...created.filter((n) => n.install === c.install && sameName(n.name, to.name)).map((n) => `the campaign created on line ${n.line}`),
+    ];
+    if (clash.length) problems.push(`line ${to.line}: after the plan "${to.name}" would also be the name of ${clash.join(", ")} on ${c.install}`);
+  }
+  return problems;
+}
+
+/**
+ * The plan's rows grouped into the steps they apply in: by the batch and/or
+ * step columns when the plan has them (ascending; numbers by value, then any
+ * other text in natural order), else one step per client and install, in the
+ * order the file first names them. Inside a step the rows keep their file
+ * order. Each step: { n, label, rows }. Pure.
+ *
+ * @param {Array<Record<string, any>>} rows   parsePlan's rows
+ * @param {{ batch?: boolean, step?: boolean }} [steps]   parsePlan's steps
+ */
+export function planSteps(rows, steps = {}) {
+  const grouped = Boolean(steps.batch || steps.step);
+  const groups = new Map();
+  for (const row of rows) {
+    const parts = grouped ? [...(steps.batch ? [row.batch] : []), ...(steps.step ? [row.step] : [])] : [row.client, row.install];
+    const key = JSON.stringify(parts);
+    if (!groups.has(key)) groups.set(key, { parts, rows: [] });
+    groups.get(key).rows.push(row);
+  }
+  const list = [...groups.values()];
+  if (grouped) {
+    list.sort((a, b) => {
+      for (let i = 0; i < a.parts.length; i++) {
+        const d = comparePart(a.parts[i], b.parts[i]);
+        if (d) return d;
+      }
+      return 0;
+    });
+  }
+  const labelOf = (parts) => {
+    if (!grouped) return `${parts[0]} on ${parts[1]}`;
+    const words = [...(steps.batch ? ["batch"] : []), ...(steps.step ? ["step"] : [])];
+    return words.map((w, i) => `${w} ${parts[i]}`).join(", ");
+  };
+  return list.map((g, i) => ({ n: i + 1, label: labelOf(g.parts), rows: g.rows }));
+}
+
+/**
+ * A copy of a campaign list (file rows: { inst, cid, name, status }) with plan
+ * rows applied in order: a rename gives the campaign of that install and id
+ * its new name; a create adds a draft with the next made-up id (new-0001,
+ * new-0002, …, counting on from `made`). Also what each row did. The list
+ * given is not changed. Pure.
+ *
+ * @param {Array<{ inst: string, cid: string, name: string, status: string }>} list
+ * @param {Array<Record<string, any>>} rows   parsePlan's rows, already checked (validatePlan)
+ * @param {number} [made]   campaigns created by the steps before
+ */
+export function applyPlanRows(list, rows, made = 0) {
+  const out = list.map((c) => ({ ...c }));
+  const applied = [];
+  for (const row of rows) {
+    const base = { line: row.line, action: row.action, client: row.client, install: row.install, to: row.newName };
+    if (row.action === "rename") {
+      const c = out.find((x) => x.inst === row.install && x.cid === row.id);
+      if (!c) continue;
+      applied.push({ ...base, id: c.cid, from: c.name, status: c.status });
+      c.name = row.newName;
+    } else {
+      made++;
+      const cid = `new-${String(made).padStart(4, "0")}`;
+      out.push({ inst: row.install, cid, name: row.newName, status: CREATED_STATUS });
+      applied.push({ ...base, id: cid, from: null, status: CREATED_STATUS });
+    }
+  }
+  return { list: out, applied, made };
+}
+
+/**
+ * Each client install of an audit: its side, the lead buckets nobody takes,
+ * and its clashes by lead bucket (the receivers' ids, and the clash).
+ */
+function stateOf(report) {
+  const state = new Map();
+  for (const c of report.clients) {
+    for (const x of c.installs) {
+      const clashes = new Map();
+      for (const k of x.clashes) for (const b of k.buckets) clashes.set(b, { ids: k.campaigns.map((m) => m.id).join(","), clash: k });
+      state.set(`${c.tag}|${x.install}`, { tag: c.tag, install: x.install, side: x.side, readAs: x.readAs, unreceived: x.unreceived, clashes, x });
+    }
+  }
+  return state;
+}
+
+const stateOrder = (a, b) => textOrder(a.tag, b.tag) || installOrder(a.install, b.install);
+
+/**
+ * The lead buckets nobody takes now, per client install, that somebody took at
+ * the start. A client install with no live main campaign (at the start, or
+ * now) is one where nobody takes any lead bucket of its side.
+ */
+function newGaps(start, now) {
+  const out = [];
+  for (const key of new Set([...start.keys(), ...now.keys()])) {
+    const s = start.get(key);
+    const n = now.get(key);
+    const { tag, install } = n ?? s;
+    const side = (n ?? s).side;
+    const readAs = (n ?? s).readAs;
+    const before = s ? s.unreceived : LEAD_BUCKETS[readAs];
+    const after = n ? n.unreceived : LEAD_BUCKETS[readAs];
+    const buckets = after.filter((b) => !before.includes(b));
+    if (buckets.length) out.push({ tag, install, side, buckets, labels: buckets.map((b) => bucketLabel(b, readAs)) });
+  }
+  return out.sort(stateOrder);
+}
+
+/**
+ * The clashes now that the start did not have: per client install, the lead
+ * buckets whose receivers are two or more campaigns and were not exactly those
+ * campaigns at the start, grouped by their receivers, as the audit groups them.
+ */
+function newClashes(start, now) {
+  const out = [];
+  for (const [key, n] of now) {
+    const s = start.get(key);
+    const groups = new Map();
+    for (const [bucket, { ids, clash }] of n.clashes) {
+      if (s?.clashes.get(bucket)?.ids === ids) continue;
+      if (!groups.has(ids)) groups.set(ids, { clash, buckets: [] });
+      groups.get(ids).buckets.push(bucket);
+    }
+    for (const { clash, buckets } of groups.values()) {
+      out.push({
+        tag: n.tag, install: n.install, side: n.side, role: clash.role, label: clash.label, buckets,
+        labels: buckets.map((b) => bucketLabel(b, n.readAs)), campaigns: clash.campaigns, message: clash.message,
+      });
+    }
+  }
+  return out.sort(stateOrder);
+}
+
+/** Who takes each lead bucket on one client install of an audit (null when it has no live main campaign). */
+function occupancyOf(report, tag, install) {
+  const x = report.clients.find((c) => c.tag === tag)?.installs.find((i) => i.install === install) ?? null;
+  if (!x) return { tag, install, side: installRole(install)?.side ?? null, buckets: null, left: [] };
+  return {
+    tag, install, side: x.side,
+    buckets: x.buckets.map((b) => ({ bucket: b.bucket, label: b.label, via: b.via, campaigns: b.campaigns.map(brief) })),
+    left: x.left.map((l) => ({ ...brief(l), why: l.why })),
+  };
+}
+
+/** The new autopick verdict (§4) of each of these clients in an audit. */
+function verdictsOf(report, tags) {
+  return tags.map((tag) => {
+    const c = report.clients.find((k) => k.tag === tag);
+    if (!c) return { tag, blocked: `${tag} has no live main campaign`, picked: 0, installs: 0, left: 0 };
+    return {
+      tag, blocked: c.autopick.blocked, picked: c.autopick.picked.length,
+      installs: new Set(c.autopick.picked.map((p) => p.install)).size, left: c.autopick.left.length,
+    };
+  });
+}
+
+/**
+ * Reply Router's plan (parsePlan's answer) over a campaign list (a file's
+ * "campaigns", or every install's rows from Bison): its rows are checked
+ * (validatePlan); when nothing is wrong its steps apply one at a time to a
+ * copy of the list, and the audit runs after each step. With `tags`, only
+ * those clients' rows apply and only those clients are audited. Answers
+ *   ok, problems   nothing is simulated when there is a problem;
+ *   plan           the file, the rows (renames, creates), how they group, the
+ *                  rows of other clients left out;
+ *   steps          per step: its rows (each create with its made-up id), who
+ *                  takes each lead bucket on the client installs it touched,
+ *                  and every lead bucket nobody takes and every clash that the
+ *                  starting list did not have, per client install;
+ *   start, end     each plan client's autopick verdict before and after;
+ *   totals         the counts.
+ * Pure.
+ *
+ * @param {unknown} list
+ * @param {ReturnType<typeof parsePlan>} plan
+ * @param {{ tags?: string[] | null, at?: string | null, source?: string | null, file?: string | null }} [opts]
+ */
+export function planReport(list, plan, { tags = null, at = null, source = null, file = null } = {}) {
+  const wanted = Array.isArray(tags) ? [...new Set(tags.map((t) => String(t ?? "").trim().toUpperCase()).filter(Boolean))] : [];
+  const want = wanted.length ? new Set(wanted) : null;
+  const start = campaignRows(list).rows;
+  const rows = want ? plan.rows.filter((r) => want.has(r.client)) : plan.rows;
+  // In line order (the sort keeps the order of the problems of one line).
+  const lineOf = (problem) => Number(/^line (\d+)/.exec(problem)?.[1] ?? 0);
+  const problems = [...plan.problems, ...validatePlan(rows, start)].sort((a, b) => lineOf(a) - lineOf(b));
+  const steps = problems.length ? [] : planSteps(rows, plan.steps);
+  const head = {
+    source, at, tags: want ? wanted : null,
+    plan: {
+      file,
+      rows: rows.length,
+      renames: rows.filter((r) => r.action === "rename").length,
+      creates: rows.filter((r) => r.action === "create").length,
+      steps: steps.length,
+      groupedBy: plan.steps.batch || plan.steps.step ? PLAN_STEP_COLUMNS.filter((c) => plan.steps[c]) : ["client", "install"],
+      otherClients: plan.rows.length - rows.length,
+    },
+    ok: problems.length === 0,
+    problems,
+  };
+  if (problems.length) return { ...head, steps: [], start: [], end: [], totals: null };
+
+  const auditOpts = { tags: want ? wanted : null };
+  let working = start.map((c) => ({ inst: c.install, cid: c.id, name: c.name, status: c.status }));
+  const before = audit(working, auditOpts);
+  const startState = stateOf(before);
+  const out = [];
+  let made = 0;
+  let after = before;
+  for (const step of steps) {
+    const done = applyPlanRows(working, step.rows, made);
+    working = done.list;
+    made = done.made;
+    after = audit(working, auditOpts);
+    const state = stateOf(after);
+    const touched = [...new Map(step.rows.map((r) => [`${r.client}|${r.install}`, [r.client, r.install]])).values()]
+      .sort(([ta, ia], [tb, ib]) => textOrder(ta, tb) || installOrder(ia, ib));
+    out.push({
+      n: step.n,
+      label: step.label,
+      rows: done.applied,
+      touched: touched.map(([tag, install]) => occupancyOf(after, tag, install)),
+      newUnreceived: newGaps(startState, state),
+      newClashes: newClashes(startState, state),
+    });
+  }
+  const clients = [...new Set(rows.map((r) => r.client))].sort(textOrder);
+  const end = verdictsOf(after, clients);
+  const last = out[out.length - 1] ?? { newUnreceived: [], newClashes: [] };
+  const gapCount = (s) => s.newUnreceived.reduce((n, g) => n + g.buckets.length, 0);
+  return {
+    ...head,
+    start: verdictsOf(before, clients),
+    end,
+    steps: out,
+    totals: {
+      steps: out.length,
+      clients: clients.length,
+      stepsWithNewGaps: out.filter((s) => s.newUnreceived.length > 0).length,
+      stepsWithNewClashes: out.filter((s) => s.newClashes.length > 0).length,
+      mostNewGaps: out.reduce((n, s) => Math.max(n, gapCount(s)), 0),
+      newGapsAtEnd: gapCount(last),
+      newClashesAtEnd: last.newClashes.length,
+      pickAtEnd: end.filter((v) => v.blocked === null).length,
+      blockedAtEnd: end.filter((v) => v.blocked !== null).length,
+      mostPickedAtEnd: end.reduce((n, v) => Math.max(n, v.picked), 0),
+    },
+  };
+}
+
 // ── Text ─────────────────────────────────────────────────────────────────────
 
 const plural = (n, word, words = `${word}s`) => `${n} ${n === 1 ? word : words}`;
@@ -477,17 +961,99 @@ export function renderText(report) {
   return `${out.join("\n")}\n`;
 }
 
+/**
+ * The plan's report (planReport) as plain text, for people: the plan and the
+ * summary, then each step (its rows, who takes each lead bucket on the client
+ * installs it touched, and its new gaps and clashes), then each plan client's
+ * autopick verdict at the start and at the end. When the plan does not match
+ * the campaign list: its problems, and nothing else. Pure.
+ *
+ * @param {ReturnType<typeof planReport>} report
+ * @returns {string}
+ */
+export function renderPlanText(report) {
+  const out = [];
+  const say = (s = "") => out.push(s);
+  const p = report.plan;
+  const row = (label, value) => say(`  ${label.padEnd(36)}${value}`);
+  const ids = (list) => list.map(idText).join(", ");
+
+  say("ESP routing name audit, TASK-5B Step 2: Reply Router's planned changes (read-only)");
+  say(`Campaigns: ${report.source ?? "(source not given)"}${report.at ? `, read ${report.at}` : ""}`);
+  say(`Plan: ${p.file ?? "(file not given)"}: ${plural(p.rows, "row")} (${plural(p.renames, "rename")}, ${plural(p.creates, "create")})`
+    + (report.ok ? ` in ${plural(p.steps, "step")}, grouped by ${p.groupedBy.join(" and ")}` : ""));
+  say(`Clients: ${report.tags ? report.tags.join(", ") : "every client of the plan"}${p.otherClients ? ` (${plural(p.otherClients, "row")} of other clients left out)` : ""}`);
+  if (!report.ok) {
+    say();
+    say(`THE PLAN DOES NOT MATCH THE CAMPAIGN LIST (${plural(report.problems.length, "problem")}), SO NOTHING WAS SIMULATED`);
+    for (const problem of report.problems) say(`  ${problem}`);
+    return `${out.join("\n")}\n`;
+  }
+
+  const t = report.totals;
+  say();
+  say("SUMMARY");
+  row("steps", `${t.steps}, for ${plural(t.clients, "client")}`);
+  row("steps that open a gap", `${t.stepsWithNewGaps} (at most ${plural(t.mostNewGaps, "lead bucket")} nobody takes at once)`);
+  row("steps that open a clash", `${t.stepsWithNewClashes}`);
+  row("still open at the end", `${plural(t.newGapsAtEnd, "lead bucket")} nobody takes, ${plural(t.newClashesAtEnd, "clash", "clashes")}`);
+  row("new autopick at the end", `picks for ${plural(t.pickAtEnd, "client")} (at most ${plural(t.mostPickedAtEnd, "campaign")}); blocked: ${t.blockedAtEnd}`);
+  say("  A gap or a clash here is one the starting list did not have.");
+
+  for (const s of report.steps) {
+    say();
+    say(`STEP ${s.n} OF ${t.steps}: ${s.label} (${plural(s.rows.length, "row")})`);
+    for (const r of s.rows) {
+      say(r.action === "rename"
+        ? `  rename  ${r.client} on ${r.install} ${idText(r)} (${r.status || "?"}): ${r.from} -> ${r.to}`
+        : `  create  ${r.client} on ${r.install} ${idText(r)} (${r.status}): ${r.to}`);
+    }
+    for (const o of s.touched) {
+      const where = `${o.tag} on ${o.install} (${o.side ? SIDE_WORD[o.side] : "side unknown, read as B2B"})`;
+      if (o.buckets === null) {
+        say(`  ${where}: no live main campaign after this step`);
+        continue;
+      }
+      say(`  ${where} after this step:`);
+      const labelW = widest(o.buckets.map((b) => b.label));
+      for (const b of o.buckets) {
+        const who = b.campaigns.length === 0 ? NOBODY
+          : `${b.campaigns.map((k) => `${idText(k)} ${k.name}`).join("; ")}${b.via === "catch-all" ? " [old catch-all]" : ""}${b.campaigns.length > 1 ? " <- CLASH" : ""}`;
+        say(`      ${b.label.padEnd(labelW)}  ${who}`);
+      }
+      for (const l of o.left) say(`      left out: ${idText(l)} ${l.name}: ${l.why}`);
+    }
+    if (s.newUnreceived.length === 0 && s.newClashes.length === 0) say("  no new gap and no new clash");
+    for (const g of s.newUnreceived) say(`  NEW GAP: ${g.tag} on ${g.install}: nobody takes ${g.labels.join(", ")}`);
+    for (const k of s.newClashes) say(`  NEW CLASH: ${k.tag}: ${k.message} (${ids(k.campaigns)}), over ${k.labels.join(", ")}`);
+  }
+
+  say();
+  say("EACH CLIENT'S NEW AUTOPICK, AT THE START AND AT THE END");
+  const verdict = (v) => (v.blocked !== null ? `blocked: ${v.blocked}`
+    : `picks ${plural(v.picked, "campaign")} on ${plural(v.installs, "install")}${v.left ? `, leaves out ${v.left}` : ""}`);
+  for (const [i, v] of report.end.entries()) {
+    say(`  ${v.tag}`);
+    say(`    at the start: ${verdict(report.start[i])}`);
+    say(`    at the end:   ${verdict(v)}`);
+  }
+  return `${out.join("\n")}\n`;
+}
+
 // ── Input ────────────────────────────────────────────────────────────────────
 
 /**
- * The command line: { fromFile, tags, json, help } or { error }. --from-file
- * and --tag take "=value" or the next argument; tags are upper-cased, and
- * several --tag options add up. --planned is refused (not built yet).
+ * The command line: { fromFile, tags, json, help, planned } or { error }.
+ * --from-file, --tag and --planned take "=value" or the next argument; tags
+ * are upper-cased, and several --tag options add up.
  *
  * @param {string[]} argv
  */
 export function parseArgs(argv) {
-  const opts = { fromFile: /** @type {string | null} */ (null), tags: /** @type {string[] | null} */ (null), json: false, help: false };
+  const opts = {
+    fromFile: /** @type {string | null} */ (null), tags: /** @type {string[] | null} */ (null), json: false, help: false,
+    planned: /** @type {string | null} */ (null),
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-h" || a === "--help") {
@@ -497,20 +1063,20 @@ export function parseArgs(argv) {
     const m = /^--([a-z-]+)(?:=([\s\S]*))?$/.exec(a);
     if (!m) return { error: `unknown argument ${a}` };
     const [, name, inline] = m;
-    if (name === "planned") {
-      return { error: "--planned is not built yet: it needs Reply Router's written procedure (the routing design, §7 step 4)" };
-    }
     if (name === "json") {
       if (inline !== undefined) return { error: "--json takes no value" };
       opts.json = true;
       continue;
     }
-    if (name !== "from-file" && name !== "tag") return { error: `unknown option --${name}` };
+    if (name !== "from-file" && name !== "tag" && name !== "planned") return { error: `unknown option --${name}` };
     const v = inline ?? argv[++i];
     if (v === undefined || v.trim() === "" || (inline === undefined && v.startsWith("--"))) return { error: `--${name} needs a value` };
     if (name === "from-file") {
       if (opts.fromFile !== null) return { error: "--from-file given twice" };
       opts.fromFile = v;
+    } else if (name === "planned") {
+      if (opts.planned !== null) return { error: "--planned given twice" };
+      opts.planned = v;
     } else {
       const tags = v.split(",").map((t) => t.trim().toUpperCase()).filter(Boolean);
       if (!tags.length) return { error: "--tag needs a client tag" };
@@ -598,6 +1164,21 @@ async function main() {
     process.stdout.write(USAGE);
     return;
   }
+  // The plan is read first, so a broken one stops the run before any read of Bison.
+  let plan = null;
+  if (opts.planned !== null) {
+    let text;
+    try {
+      text = fs.readFileSync(opts.planned, "utf8");
+    } catch (e) {
+      die(`cannot read ${opts.planned} (${e?.code ?? "error"})`);
+    }
+    try {
+      plan = parsePlan(text);
+    } catch (e) {
+      die(`${opts.planned}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
   let list;
   let at;
   let source;
@@ -627,6 +1208,16 @@ async function main() {
     at = new Date().toISOString();
     list = await readLiveCampaigns({ keys, log: (m) => console.error(m) });
     source = "Bison, every page of every install";
+  }
+  if (plan !== null) {
+    const report = planReport(list, plan, { tags: opts.tags, at, source, file: opts.planned });
+    process.stdout.write(opts.json ? `${JSON.stringify(report, null, 2)}\n` : renderPlanText(report));
+    if (!report.ok) {
+      // An exit code rather than process.exit, so the report on stdout is written out in full first.
+      console.error(`report-esp-routing: the plan does not match the campaign list (${plural(report.problems.length, "problem")}), so nothing was simulated`);
+      process.exitCode = 1;
+    }
+    return;
   }
   const report = audit(list, { tags: opts.tags, at, source });
   process.stdout.write(opts.json ? `${JSON.stringify(report, null, 2)}\n` : renderText(report));

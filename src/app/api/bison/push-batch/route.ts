@@ -27,8 +27,11 @@ import { copyTag } from "../../../../../scripts/lib/questions/names.mjs";
 // Queue an async Bison push batch. Unlike the synchronous /api/bison/push
 // (kept for targeted client "pulls"), this only validates + inserts a
 // push_batches row and returns immediately — scripts/push-worker.mjs gathers
-// the leads into push_items and does the create/attach work. Every selected
-// campaign gets EVERY lead; campaigns may span multiple Bison instances.
+// the leads into push_items and does the create/attach work. Each lead goes
+// to the selected campaigns of its own side that its ESP bucket routes it to
+// (the stamps below); a batch none of whose campaigns names a bucket gives
+// every lead to every campaign of its side. Campaigns may span multiple
+// Bison instances.
 //
 // The checks that need no session (the campaigns, the lead ids, the sides
 // across installs, the group to save) live in src/lib/bison/push-batch-core.ts,
@@ -110,8 +113,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  // Campaigns — every one gets every lead, so keep the fan-out bounded
-  // (checkPushCampaigns: an id, one of our installs, not Nurture, not archived).
+  // Campaigns — an unrouted batch gives every one every lead, so keep the
+  // fan-out bounded (checkPushCampaigns: an id, one of our installs, not
+  // Nurture, not archived).
   const checkedCampaigns = checkPushCampaigns(body.campaigns, instances);
   if ("error" in checkedCampaigns) return NextResponse.json({ error: checkedCampaigns.error }, { status: 400 });
   const campaigns: PushBatchCampaign[] = checkedCampaigns.campaigns;
@@ -189,18 +193,32 @@ export async function POST(request: NextRequest) {
     // consequence: 100% of sent leads on those batches landed in BOTH the B2B
     // and the B2C workspace, and in 2.33-5.98 campaigns each, instead of one.
     //
-    //   side   — which workspace, from the campaign's install vs this client's
-    //            b2b/b2c instances. Business emails go to the B2B install,
-    //            personal ones to the B2C install.
-    //   bucket — which campaign within that workspace, from the campaign NAME
-    //            ("JPCA: SEGs" -> seg). A caller-supplied bucket still wins, so
-    //            the wizard's explicit choice is never overridden.
+    //   side    — which workspace, from the campaign's install vs this client's
+    //             b2b/b2c instances. Business emails go to the B2B install,
+    //             personal ones to the B2C install.
+    //   bucket  — which campaign within that workspace (TASK-5B Step 2, the
+    //             per-provider buckets): the campaign's role from the label of
+    //             its NAME on its install's side ("TAG: Mimecast (Cleaning
+    //             Client)" -> mimecast on B2B). A bucket an API caller sent
+    //             still wins when it is valid on that side.
+    //   routing — the lead buckets each campaign takes, by the receivers rule
+    //             over the ticked campaigns of its install: here the operator's
+    //             ticks are the whole set, so an unticked Proofpoint campaign
+    //             leaves its leads to a ticked old SEGs.
     // The stamping itself is src/lib/bison/push-stamp.ts, shared with the
-    // share push. No side when the campaign is on neither of this client's
-    // instances: the worker then leaves that campaign open to any lead rather
-    // than silently dropping it.
+    // share push, the automatic push of promoted leads and client runs. No
+    // side when the campaign is on neither of this client's instances: the
+    // worker then leaves that campaign open to any lead of either side rather
+    // than silently dropping it (its routing takes its install's own side).
     const { b2b, b2c } = stampCampaigns(campaigns, tagRow);
     savedMapping = { group: (tagRow.group_no as number | null) ?? null, b2b, b2c };
+  } else {
+    // A push without a client tag is stamped too, with no saved installs: no
+    // side, and each campaign's routing on its install's own side. Such a push
+    // names one install (sideAcrossInstalls refuses two), and without this
+    // every lead would attach to every ticked campaign there: up to the seven
+    // B2B campaigns of the per-provider set.
+    stampCampaigns(campaigns, {});
   }
 
   // QUESTION VARIABLE (migration 139; ships off). The export popup sends the
