@@ -3,7 +3,7 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AlertTriangle, Gauge, Info, KeyRound, Loader2, MailCheck, RefreshCw, Search, Settings2, Store, UserSearch } from "lucide-react";
+import { AlertTriangle, Download, Gauge, Info, KeyRound, Loader2, MailCheck, RefreshCw, Search, Settings2, Store, UserSearch } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { AccessDenied } from "@/components/layout/access-denied";
@@ -17,6 +17,7 @@ import { FitPanel } from "@/components/companies/fit-panel";
 import { LeadRunsCard } from "@/components/client-runs/lead-runs-card";
 import type { CompaniesSetup, CompanyCounts, CompanyRun, CompanyWorker, PeopleRun, PeopleSetup } from "@/lib/companies/types";
 import { aiArkHref } from "@/lib/aiark/sections";
+import { pullHref } from "@/lib/pull/href";
 
 // The Companies tab: pick a client and see its companies and people as the
 // pipeline works them: the counts, the fit scoring and every company listed
@@ -315,11 +316,17 @@ function CompaniesTab() {
           <KeysList people={people} />
           <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-card p-4 text-[13px] shadow-ios">
             <p className="min-w-0 flex-1 leading-relaxed">
-              <span className="font-semibold">Pulls are on the AI Ark tab.</span> Pull companies into {tag}&apos;s Companies table, and find people for
-              its People table, from an AI Ark search. Clay&apos;s own searches (Find Companies and Find People from LinkedIn (Clay)) start on the
-              Clay tab, from the client&apos;s tables.
+              <span className="font-semibold">The one pull is on the Clay tab:</span> one size and one click for AI Ark&apos;s and Clay&apos;s company
+              searches, then Clay&apos;s people in {tag}&apos;s places and at its companies. AI Ark&apos;s own pulls stay on the AI Ark tab (Pull companies
+              into {tag}&apos;s Companies table, Find people for its People table), and Clay&apos;s own searches (Find Companies and Find People from
+              LinkedIn (Clay)) on the Clay tab, from the client&apos;s tables.
             </p>
             <Button size="sm" asChild>
+              <Link href={pullHref(tag)}>
+                <Download /> The one pull
+              </Link>
+            </Button>
+            <Button size="sm" variant="outline" asChild>
               <Link href={aiArkHref(tag, "pull-companies")}>
                 <Search /> Pull companies
               </Link>

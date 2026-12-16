@@ -157,7 +157,13 @@
 //      the history: the pull as one entry with its stages and its good emails
 //      counted now, every kind merged newest first with its own actions, each
 //      chip's group, 20 a page; the run page's words for a pull and the lead
-//      runs' list by trigger
+//      runs' list by trigger; the Clay tab's one section (C2 stage 9) on those
+//      answers: the split it shows is the click's, its rows, cost box and
+//      confirm drawn from the plan, the click it sends (201, a second click
+//      409, the plan moved 409 changed), the receive block named in its second
+//      confirm and sent with the click (a block that came after the page read
+//      the plan: 409 receive_block), an open pull as its button row draws it,
+//      the history's pace and its Cancel through the history's own route
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -3048,6 +3054,93 @@ async function partV() {
     check("the lead runs' list keeps one trigger: the pull under pull, none under Run now; another trigger is refused",
       list.history.some((x) => x.id === va.id) && listNone.history.every((x) => x.trigger === "run_now") && !listNone.history.some((x) => x.id === va.id) && listBad.status === 400,
       JSON.stringify({ pull: list.history?.map((x) => x.id), runNow: listNone.history?.length }));
+
+    section("V9. The Clay tab's one section on these answers (C2 stage 9): what the card draws, the click it sends, the receive block's confirm, an open pull as its button row draws it, the history's pace and its Cancel");
+    const page = await LOADER.srcModule("lib/pull/page.ts");
+    const pparts = await LOADER.srcModule("components/pull/pull-parts.tsx");
+    const React9 = await import(pathToFileURL(require.resolve("react")).href);
+    const { renderToStaticMarkup: render9 } = await import(pathToFileURL(require.resolve("react-dom/server")).href);
+    const html9 = (C, props) => render9(React9.createElement(C, props));
+    /** Text as React writes it into the markup. */
+    const esc = (x) => String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;");
+    const cancelRoute = (await LOADER.route("client-runs/cancel")).POST;
+    const openOf = async (t) => (await one(`SELECT id::text AS id FROM client_runs WHERE client_tag = $1 AND status = ANY($2::text[])`, [t, [...OPEN_STATUSES]]))?.id ?? null;
+    const p9 = (await plan({ tag: VA, mode: "demo" })).body;
+    check("the split the card shows under the size is the click's own: the route's shares from its size and split; nothing in the way",
+      same(page.splitOf(p9.size, p9.settings.split, p9.settings), p9.plan.shares) && page.pullRefusal(p9, { size: p9.size, mode: "demo" }) === null &&
+        same(page.splitOf(1001, p9.settings.split, p9.settings), (await plan({ tag: VA, mode: "demo", size: "1001" })).body.plan.shares),
+      JSON.stringify({ shares: p9.plan.shares, blockers: p9.blockers }));
+    const stagesHtml = html9(pparts.StageList, { answer: p9, aiArkLink: "/leads/ai-ark", onOpenClay: () => {} });
+    check("its three rows as drawn: every stage with its chip and what it would use, from the route's plan",
+      same(page.stageRows(p9).map((x) => x.stages.map((st) => st.stage)), [["aiark_companies", "clay_companies"], ["run1"], ["run2"]]) &&
+        PULL_STAGES.every((k) => stagesHtml.includes(esc(p9.plan.stages[k].label)) && stagesHtml.includes(esc(page.stageSizeWords(p9.plan.stages[k])))) &&
+        stagesHtml.split(">Will run<").length - 1 === PULL_STAGES.filter((k) => p9.plan.stages[k].will === "run").length,
+      stagesHtml.slice(0, 600));
+    const box9 = page.costBox(p9);
+    const boxHtml = html9(pparts.CostBoxView, { box: box9 });
+    const ask9 = page.confirmText(p9);
+    check("the cost box and the one confirm from the route's answer: AI Ark's companies in credits with its brake, each Clay stage's results, the total, what follows; drawn as said",
+      box9.aiark[0].startsWith(`Up to ${p9.plan.stages.aiark_companies.size} companies: about `) && box9.aiark[0].includes(`at most ${p9.aiark.brake} AI Ark credits`) &&
+        box9.after[1] === `People inside ${VA}'s area then go to the email finders: about 2.9 paid calls a person.` &&
+        [...box9.warnings, ...box9.aiark, ...box9.clay, ...box9.run2, ...box9.after].every((l) => boxHtml.includes(esc(l))) &&
+        ask9.startsWith(`Pull up to 500 for ${VA} on the stand-ins (demo)?`) && PULL_STAGES.every((k) => ask9.includes(`${p9.plan.stages[k].label}: up to `)) &&
+        ask9.includes(`In all (made up): up to ${page.clayTotal(p9)} of Clay's search results`),
+      JSON.stringify({ box9, ask9 }));
+    const body9 = page.clickBody(p9);
+    const changed9 = await click({ ...body9, versions: { ...body9.versions, clay_companies: "a version this plan never had" } });
+    check("the plan moved since the card read it: 409 changed, said as read it again and click again; nothing made",
+      changed9.status === 409 && page.clickOutcome(changed9.status, changed9.body, body9).kind === "changed" &&
+        page.clickOutcome(changed9.status, changed9.body, body9).message.endsWith("It was read again: check it and click again.") && (await openOf(VA)) === null,
+      JSON.stringify(changed9.body));
+    T.audits.length = 0;
+    const made9 = await click(body9);
+    const out9 = page.clickOutcome(made9.status, made9.body, body9);
+    const again9 = await click(page.clickBody((await plan({ tag: VA, mode: "demo" })).body));
+    check("the click the card sends (the plan's size, mode and versions, no block): 201, queued in its words; a second click gets the pull going back, said so, nothing more made",
+      same(body9, { tag: VA, size: 500, mode: "demo", versions: p9.plan.versions, receive_block: null }) && made9.status === 201 && out9.kind === "started" &&
+        out9.message.startsWith("Pull of up to 500 queued on the stand-ins (demo)") && again9.status === 409 && page.clickOutcome(again9.status, again9.body, body9).kind === "open" &&
+        T.audits.length === 1 && (await openOf(VA)) === made9.body.run?.id,
+      JSON.stringify([made9.body, again9.body]));
+    await look(made9.body.run.id);
+    const open9 = (await plan({ tag: VA, mode: "demo" })).body;
+    const rows9 = page.progressRows(open9.progress);
+    const progHtml = html9(pparts.ProgressView, { progress: open9.progress, onCancel: () => {} });
+    check("the pull going, as the button row draws it: each stage's chip and line, the run page and the tables, Cancel the pull; the button saying one at a time",
+      open9.open?.id === made9.body.run.id && rows9.length === 4 && rows9.every((x, i) => x.stage === PULL_STAGES[i] && x.chip.label === page.STATE_CHIP[open9.progress.stages[i].state].label) &&
+        rows9[0].chip.label === "Going" && rows9.every((x) => progHtml.includes(esc(x.text))) && progHtml.includes("Cancel the pull") &&
+        progHtml.includes(`href="/leads/runs/${made9.body.run.id}"`) && progHtml.includes(`href="${open9.progress.links.companies}"`) &&
+        page.pullRefusal(open9, { size: 500, mode: "demo" }) === `A pull of ${VA}'s is going: one at a time. The next one can start once it has ended.`,
+      JSON.stringify(rows9));
+    const h9 = (await history({ tag: VA })).body;
+    const e9 = h9.entries.find((x) => x.id === made9.body.run.id);
+    check("the history while it goes: read every 5 s; the pull's entry with its Cancel (one of the history's own routes), drawn with it, its confirm Cancel the pull's",
+      page.historyPollMs(h9) === 5000 && e9?.open === true && page.actionAllowed(e9.cancel) && e9.cancel.route === "/api/client-runs/cancel" &&
+        html9(pparts.HistoryEntryRow, { entry: e9, onAct: () => {} }).includes("Cancel the pull") && page.actionConfirm(e9, "cancel") === page.cancelRunConfirm(VA, "pull"),
+      JSON.stringify(e9));
+    const cancelled9 = await LOADER.call(cancelRoute, { body: e9.cancel.body });
+    const h9b = (await history({ tag: VA })).body;
+    const after9 = (await plan({ tag: VA, mode: "demo" })).body;
+    check("its Cancel as the history's button sends it: the pull cancelled; the history read every 20 s again; the card's button free",
+      cancelled9.status === 200 && cancelled9.body.cancelled === true && (await runRow(made9.body.run.id)).status === "cancelled" && page.historyPollMs(h9b) === 20000 &&
+        after9.open === null && same(after9.blockers, []) && page.pullRefusal(after9, { size: after9.size, mode: "demo" }) === null,
+      JSON.stringify({ cancel: cancelled9.body, blockers: after9.blockers }));
+    // A block that came after the card read the plan, then the block shown and named.
+    await pool.query(`UPDATE client_tags SET status = 'Active' WHERE tag = $1`, [VB]);
+    const pbFree = (await plan({ tag: VB, mode: "demo" })).body;
+    await pool.query(`UPDATE client_tags SET status = 'Paused' WHERE tag = $1`, [VB]);
+    const late = await click(page.clickBody(pbFree));
+    const pb = (await plan({ tag: VB, mode: "demo" })).body;
+    const bodyB = page.clickBody(pb);
+    const madeB = await click(bodyB);
+    check("a client that can't receive leads: a block that came after the card read the plan is refused (409 receive_block, read again); then the card names it, the second confirm names it, the click sends it, and the pull starts",
+      pbFree.receive.block === null && page.receiveConfirm(pbFree) === null && late.status === 409 && page.clickOutcome(late.status, late.body, page.clickBody(pbFree)).kind === "block" &&
+        pb.receive.block === "status Paused" &&
+        page.receiveConfirm(pb) === `${VB} can't receive leads now (status Paused). A pull only fills the database: nothing goes into campaigns. Pull anyway?` &&
+        bodyB.receive_block === "status Paused" && madeB.status === 201 && page.clickOutcome(madeB.status, madeB.body, bodyB).kind === "started",
+      JSON.stringify({ free: pbFree.receive, late: late.body, receive: pb.receive, made: madeB.body }));
+    const cancelB = await LOADER.call(cancelRoute, { body: { id: madeB.body.run.id } });
+    check("... and is cancelled the same way", cancelB.status === 200 && (await openOf(VB)) === null, JSON.stringify(cancelB.body));
+    await pool.query(`UPDATE client_tags SET status = 'Churned' WHERE tag = $1`, [VB]);
   } finally {
     for (const t of [VA, VB, VH]) {
       await cancelEngines(t);

@@ -58,11 +58,20 @@
 //   M11. who may call the routes
 //   M12. the key never printed, answered, stored or audited; the scraper
 //       app's own words kept without an address or the key
+//   M13. the Maps pull on the Clay tab's one section (C2 stage 9b), on these
+//       answers: the button in every state (not connected, blocked, ready, a
+//       start still waiting, preparing, scraping, delivering, and the newest
+//       that ended: done, failed, cancelled, refused) with its words and its
+//       pace, drawn; Cancel drawn only while it can be; the confirm from the
+//       dry run; each start's answer as its toast says it; never the key or
+//       the address in anything it shows
 
 import http from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import pg from "pg";
-import { dropPaidKeys, localDatabaseUrl, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
+import { dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -246,6 +255,10 @@ const disconnect = () => {
 
 // ── The routes ──────────────────────────────────────────────────────────────
 
+// The one section's parts are drawn once (M13): next/link as a plain link, React from this checkout.
+const require = createRequire(import.meta.url);
+ROUTE_STUBS["next/link"] = `import { createElement } from "${pathToFileURL(require.resolve("react")).href}";
+export default function Link({ href, children, prefetch, replace, scroll, ...rest }) { void prefetch; void replace; void scroll; return createElement("a", { href: String(href), ...rest }, children); }`;
 const LOADER = routeLoader(randomUUID());
 const T = LOADER.T;
 const answers = [];
@@ -742,6 +755,77 @@ async function main() {
     everything.every((x) => !x.includes(KEY) && !x.includes(BASE)) && gm.requests.filter((q) => q.auth !== null).every((q) => q.auth === `Bearer ${KEY}`),
     everything.map((x) => [x.includes(KEY), x.includes(BASE)]).join(";"));
   check("nothing tried to reach a network but the stand-in", refused === 0, `${refused} refused`);
+
+  section("M13. The Maps pull on the Clay tab's one section, on these answers: the button in every state and status, its pace, its confirm from the dry run, a start's answer, drawn; never the key or the address");
+  const page = await LOADER.srcModule("lib/pull/page.ts");
+  const pparts = await LOADER.srcModule("components/pull/pull-parts.tsx");
+  const React = await import(pathToFileURL(require.resolve("react")).href);
+  const { renderToStaticMarkup } = await import(pathToFileURL(require.resolve("react-dom/server")).href);
+  /** Every text the section would show, to look for the key and the address at the end. */
+  const shown = [];
+  const keep = (x) => {
+    shown.push(typeof x === "string" ? x : JSON.stringify(x));
+    return x;
+  };
+  const html = (C, props) => keep(renderToStaticMarkup(React.createElement(C, props)));
+  const esc = (x) => String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;");
+  const view = (st) => keep(page.mapsButtonView(st));
+  const noop = () => {};
+
+  const vNc = view(s0);
+  const ncHtml = html(pparts.MapsDetails, { state: s0, onCancel: noop });
+  check("not connected: the button disabled as Not connected yet with the route's words (the variables named, never a value), nothing polled; drawn so",
+    vNc.disabled === true && vNc.label === "Not connected yet" && vNc.action === null && vNc.why === s0.why && page.mapsPollMs(s0) === null && ncHtml.includes(esc(s0.why)) &&
+      ncHtml.includes('data-maps-state="not_connected"'), JSON.stringify(vNc));
+  const blockedStates = [notClient.s, churned.s, held.s];
+  check("blocked (not a client, churned, held by the scraper cards job): disabled with the first check's words, drawn; nothing polled",
+    blockedStates.every((st) => {
+      const x = view(st);
+      return x.disabled && x.action === null && x.label === "Maps pull" && x.why === st.blockers[0].words && page.mapsPollMs(st) === null &&
+        html(pparts.MapsDetails, { state: st }).includes(esc(st.blockers[0].words));
+    }), JSON.stringify(blockedStates.map((st) => [st.state, st.why])));
+  check("ready: a click reads the dry run first; a note (off the company pulls' list) drawn beside it; nothing polled",
+    same(view(aOk), { disabled: false, label: "Maps pull", action: "preview", why: null }) && page.mapsPollMs(aOk) === null &&
+      html(pparts.MapsDetails, { state: aOk }).includes(esc(aOk.notes[0])), JSON.stringify(aOk.notes));
+  const openStates = [[sOpen, "preparing"], [sScr, "scraping"], [sDel, "delivering"], [sLost, "delivering"], [gState, "scraping"]];
+  check("open (preparing, scraping, delivering, and a run followed from the scraper app): disabled, labelled with its status and its words, read every 60 s; Cancel drawn only while scraping or delivering, the note while preparing",
+    openStates.every(([st, status]) => {
+      const x = view(st);
+      const h = html(pparts.MapsDetails, { state: st, onCancel: noop });
+      return x.disabled && x.label === `Maps pull: ${status}` && x.why === st.open.words && page.mapsPollMs(st) === 60000 && h.includes(esc(st.open.words)) &&
+        h.includes(`data-maps-status="${status}"`) && h.includes("Cancel the Maps pull") === (status !== "preparing");
+    }) && html(pparts.MapsDetails, { state: sOpen, onCancel: noop }).includes(esc(sOpen.open.cancelNote)),
+    JSON.stringify(openStates.map(([st]) => [st.state, st.label, st.open?.status])));
+  check("a start still waiting for its answer (15 minutes on): a click sends the same request again (never a second run); read every 30 s while it waits",
+    sLate.open.status === "starting" && same(view(sLate), { disabled: false, label: "Maps pull: starting", action: "again", why: sLate.open.words }) && page.mapsPollMs(sLate) === 30000,
+    JSON.stringify(sLate.open));
+  const endA = (await state(A)).body;
+  const endE = (await state(E)).body;
+  const ended = [...endA.runs, ...endE.runs].filter((r) => !r.open);
+  const endedStatuses = [...new Set(ended.map((r) => r.status))].sort();
+  check("ended: done, failed (each code), cancelled, refused: each drawn as the newest that ended, with its chip and its line; the button free again; nothing polled",
+    same(endedStatuses, ["cancelled", "done", "failed", "refused"]) &&
+      ended.every((r) => {
+        const st = { ...endA, state: "ready", open: null, last: r };
+        const h = html(pparts.MapsDetails, { state: st });
+        return !view(st).disabled && page.mapsPollMs(st) === null && h.includes(`data-maps-status="${r.status}"`) && h.includes(esc(r.statusLabel)) &&
+          h.includes(esc(page.mapsRunLine(r))) && Boolean(page.MAPS_TONE[r.status]);
+      }), JSON.stringify(endedStatuses));
+  const ask = keep(page.mapsConfirmText(A, pv.body));
+  check("the Maps confirm from the dry run the route answered: its searches, what the exclusion list and the towns leave out, towns from onboarding, the inbound URL, no run there yet; none when the card has no active URL (its why shown instead)",
+    ask.includes("50 searches: 10 keywords in 5 towns") && ask.includes(`2 categories; 10 keywords (1 more left out by ${A}'s exclusion list); 5 towns (1 with no Google location, skipped).`) &&
+      ask.includes(`Its towns come from ${A}'s onboarding places.`) && ask.includes("It has no run in the scraper app yet.") && page.mapsConfirmText(A, pv0) === null &&
+      pv0.why === `${A}'s scraper card has no active URL, so its places would wait in the scraper app.`, ask);
+  check("a start's answer as its toast says it: made (201), followed (409 run_open), each refusal and each no answer in the route's own words, the same request answered again (200)",
+    same(keep(page.mapsStartOutcome(s1.status, s1.body)), { tone: "success", message: "Maps pull started: the scraper app is preparing its searches (50 searches: 10 keywords in 5 towns)." }) &&
+      same(keep(page.mapsStartOutcome(again.status, again.body)), { tone: "info", message: again.body.error }) &&
+      got7.every((x) => same(keep(page.mapsStartOutcome(x.status, { error: x.error, code: x.code })), { tone: "error", message: x.error })) &&
+      got8.every((x) => same(keep(page.mapsStartOutcome(x.status, { retrying: x.retrying, error: x.words })), { tone: "warning", message: x.words })) &&
+      same(keep(page.mapsStartOutcome(clickAgain.status, clickAgain.body)), { tone: "info", message: "The scraper app had this start already: its run is followed here." }),
+    JSON.stringify([s1.status, again.status, clickAgain.status]));
+  const allShown = shown.join("\n");
+  check("the key and the scraper app's address appear in nothing the section would show", shown.length > 30 && !allShown.includes(KEY) && !allShown.includes(BASE) && !allShown.includes("127.0.0.1"),
+    `${shown.length} texts`);
 }
 
 const MAPS_WORDS = { done: "Every place it found has been delivered." };

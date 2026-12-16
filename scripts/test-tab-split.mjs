@@ -42,6 +42,17 @@
 //      reason below); a Find People pull's job types; the Start's Last pull line ("Clay
 //      may have more." only when a search was not read to its end); the largest pull now
 //      (the smaller of the size limit and the room); the Pull card's words
+//   K. the one pull's section on the Clay tab (C2 stages 9a and 9b, beside the two
+//      Find sheets, which stay): ?client=TAG&clay=pull (pullHref) and the Pull
+//      buttons open it; its card reads GET /api/pull for the size and mode on screen,
+//      clicks with one confirm (and a second naming a receive block), shows an open
+//      pull's progress with Cancel the pull; the Maps pull beside the button through
+//      this app's own routes only (never the scraper app's address or key in the
+//      browser's code); the history through its own routes and buttons; and
+//      src/lib/pull/page.ts run for real: the split as the click cuts it (pullSizes),
+//      the stages and what each asks, run 2's left-out words (refusals.mjs's), the
+//      cost box, the confirms, the click's body and answers, the Maps button in every
+//      state with its pace and its confirm, the history's pace, buttons and confirms
 //
 // Placeholder tags and made-up numbers only: the repo is public.
 //
@@ -209,7 +220,10 @@ section("E. The Companies tab and every link");
 const companies = source(COMPANIES);
 check("the Companies tab's Pull companies and Find people open the AI Ark tab's sections",
   companies.includes('<Link href={aiArkHref(tag, "pull-companies")}>') && companies.includes('<Link href={aiArkHref(tag, "find-people")}>') &&
-    companies.includes("Pulls are on the AI Ark tab.") && !companies.includes("/leads/clay?client="));
+    companies.includes("AI Ark&apos;s own pulls stay on the AI Ark tab") && !companies.includes("/leads/clay?client="));
+check("... and the one pull, on the Clay tab, is linked first (pullHref: the section's own address)",
+  companies.includes('import { pullHref } from "@/lib/pull/href";') && companies.includes("<Link href={pullHref(tag)}>") &&
+    companies.includes("The one pull is on the Clay tab:") && companies.indexOf("<Link href={pullHref(tag)}>") < companies.indexOf('<Link href={aiArkHref(tag, "pull-companies")}>'));
 const clayPullLinks = filesUnder("src").filter(([, text]) => /\/leads\/clay\?[^"'`\s]*pull=/.test(text)).map(([p]) => p);
 check("no link anywhere opens a pull on the Clay tab", clayPullLinks.length === 0, clayPullLinks.join(", "));
 check("the rows route's refusal names the AI Ark tab",
@@ -680,6 +694,365 @@ const startMjs = source("scripts/lib/clay/start.mjs");
 check("the poll's fields (CLAY_RUN_FIELDS) carry progress.read, progress.ended and run 1's job types with their words",
   startMjs.includes('${runByQuery("read")} AS read, ${runByQuery("ended")} AS ended, ${QUERY_ROLES_FIELD} AS query_roles,') &&
     startMjs.includes("r.filters #> '{sent,roles}'") && startMjs.includes("r.filters ->> 'phase' IS DISTINCT FROM 'at_companies'"));
+
+// ── K. The one pull's section on the Clay tab (C2 stages 9a and 9b) ─────────
+
+section("K. The one pull's section on the Clay tab, beside the Find sheets: its wiring, its words run for real, the Maps pull in every state, the history");
+const P = await loadTs("src/lib/pull/page.ts");
+const { pullHref } = await loadTs("src/lib/pull/href.ts");
+const { pullSizes } = await import("./lib/client-runs/settings.mjs");
+const { atCompaniesLeftOut } = await import("./lib/clay/refusals.mjs");
+const SECTION = "src/components/pull/pull-section.tsx";
+const PCARD = "src/components/pull/pull-card.tsx";
+const PPARTS = "src/components/pull/pull-parts.tsx";
+const MAPS_BUTTON = "src/components/pull/maps-pull-button.tsx";
+const PHISTORY = "src/components/pull/pull-history.tsx";
+const PPOLL = "src/components/pull/use-poll.ts";
+const sec = source(SECTION);
+const pcard = source(PCARD);
+const pparts = source(PPARTS);
+const mapsButton = source(MAPS_BUTTON);
+const phistory = source(PHISTORY);
+const ppoll = source(PPOLL);
+
+// The Clay tab.
+const sectionLink = new URL(pullHref(TG), "http://clay.test");
+check("the address the run page and the history link to (pullHref) is the section's own: ?client=TAG&clay=pull on the Clay tab, read at once; ?clay=companies|people still open the Find sheets",
+  sectionLink.pathname === "/leads/clay" && sectionLink.searchParams.get("client") === TG && sectionLink.searchParams.get("clay") === "pull" &&
+    clay.includes('const [onePull, setOnePull] = useState<{ open: boolean; tag: string | null }>(() => ({ open: params.get("clay") === "pull", tag: linkClient }));') &&
+    clay.includes('return { open: Boolean(linkClient) && (kind === "companies" || kind === "people"), tag: linkClient, kind: kind === "people" ? "people" : "companies" };'));
+check("the Pull button at the top (the table's client, else the bare one) and in both no-tables views (the bare client, or none: the section asks for one)",
+  clay.includes("onClick={() => setOnePull({ open: true, tag: table?.client_tag ?? bareTag ?? onePull.tag })}") &&
+    clay.includes("onClick={() => setOnePull({ open: true, tag: bareTag })}") && clay.includes("onClick={() => setOnePull({ open: true, tag: null })}") &&
+    (clay.match(/<Download \/> Pull\s*<\/Button>/g) ?? []).length === 2 && clay.includes("<Download /> Pull for a client"));
+check("the section mounted beside the two Find sheets, which stay: closing takes ?clay= out of the address; another client picked opens it for that one; a Clay stage's What it asks opens the client's Find sheet in its place; the finders with no key on the worker named",
+  clay.includes('import { PullSectionSheet } from "@/components/pull/pull-section";') && clay.includes("<PullSectionSheet") && clay.includes("open={onePull.open}") &&
+    clay.includes("tag={onePull.tag}") && clay.includes("onTag={(tag) => setOnePull({ open: true, tag })}") &&
+    clay.includes("if (onePull.tag) setClaySheet({ open: true, tag: onePull.tag, kind });") && clay.includes("missingFinders={worker?.online ? skippedKeys.map((k) => k.label) : []}") &&
+    countOf(clay, 'sp.delete("clay");') === 2 && clay.includes("<ClaySearchSheet") && countOf(clay, "<Search /> Find companies (Clay)") === 2 &&
+    countOf(clay, "<Search /> Find people (Clay)") === 2);
+
+check("a link in the section that stays on the Clay tab (a table) closes it, so the table shows; every link of the progress and the history does the same",
+  clay.includes("onFollow={() => setOnePull((s) => ({ ...s, open: false }))}") && countOf(source("src/components/pull/pull-parts.tsx"), "onClick={onFollow}") === 5 &&
+    source("src/components/pull/pull-card.tsx").includes("onFollow={onFollow}") && source("src/components/pull/pull-history.tsx").includes("onFollow={onFollow}"));
+
+// The section's own files.
+check("the section: one client's Pull card and its pulls, keyed by the client, in a sheet with the client picker; no client, it asks for one; each side reads again when the other changed something",
+  sec.includes("export function PullSectionSheet(") && sec.includes("<PullSection key={tag} tag={tag}") && sec.includes("<OnePullCard") && sec.includes("<PullHistory") &&
+    sec.includes("<ClientSelector clientTag={tag} onChange={onTag} />") && sec.includes("Pick a client to start.") && sec.includes("setHistoryKey((n) => n + 1);") &&
+    sec.includes("setPlanKey((n) => n + 1);"));
+check("the Pull card reads GET /api/pull for the size and mode on screen (at once, then 400 ms after a change; a newer read wins; a size out of range is not read), and every 20 s while a run is open",
+  pcard.includes("const r = await getJson<PullPlanAnswer & { error?: string }>(`/api/pull?${sp}`);") && pcard.includes("const sp = new URLSearchParams({ tag, mode });") &&
+    pcard.includes('if (size !== null) sp.set("size", String(size));') && pcard.includes("const TYPE_WAIT_MS = 400;") && pcard.includes("if (id !== reqId.current) return;") &&
+    pcard.includes("if (size !== null && sizeRefusal(size, range.current)) return;") && pcard.includes("const OPEN_POLL_MS = 20_000;") &&
+    pcard.includes("usePoll(answer?.ready && answer.open ? OPEN_POLL_MS : null"));
+check("the click: the one confirm, then the second naming a receive block, then POST /api/pull with clickBody (the plan's size, mode and versions, and the block shown), its answer in words",
+  /if \(!window\.confirm\(confirmText\(answer\)\)\) return;\s*const second = receiveConfirm\(answer\);\s*if \(second && !window\.confirm\(second\)\) return;\s*const body = clickBody\(answer\);/.test(pcard) &&
+    pcard.includes('const r = await postJson<PullStartAnswer>("/api/pull", body);') && pcard.includes("const out = clickOutcome(r.status, r.body, body);") &&
+    pcard.includes("disabled={Boolean(why) || starting}") && pcard.includes("const why = pullRefusal(answer, { size: shownSize, mode, loading });"));
+check("while a run is open: its progress in place of the stages and the button, Cancel the pull through /api/client-runs/cancel after its confirm; a lead run with its run page",
+  pcard.includes("<ProgressView progress={answer.progress} cancelling={cancelling} onCancel={cancelOpen} onFollow={onFollow} />") &&
+    pcard.includes('postJson<{ cancelled?: boolean; notes?: string[] }>("/api/client-runs/cancel", { id: run.id })') &&
+    pcard.includes("window.confirm(cancelRunConfirm(tag, run.trigger))") && pcard.includes("href={`/leads/runs/${open.id}`}"));
+check("before a click: the stages (What it asks opens the Find sheets; AI Ark's filters and Count matches on the AI Ark tab), From only when both engines' demo is ready, the sizes offered and a number, the split, the cost box, Clay's pause with Clear for admins",
+  pcard.includes('<StageList answer={answer} aiArkLink={aiArkHref(tag, "pull-companies")} onOpenClay={onOpenClay} />') && pcard.includes("{answer.modes.demo.ready && (") &&
+    pcard.includes("answer.settings.presets.map((n) =>") && pcard.includes("setSize(parseSize(e.target.value) ?? -1);") && pcard.includes("splitLine(shares, answer.settings.split)") &&
+    pcard.includes("<CostBoxView box={box} />") && pcard.includes('const canClear = useHasPermission("admin");') &&
+    pcard.includes('postJson<{ cleared?: boolean }>("/api/clay/search/pause/clear", { mode })') && pparts.includes("onOpenClay(clayKind)") &&
+    pparts.includes("Its company filters, and Count matches, on the AI Ark tab"));
+check("the Maps pull beside the button: its state from GET /api/pull and GET /api/pull/maps (read at mapsPollMs), a click reads the dry run and asks with its words before the start; cancel through /api/pull/maps/cancel, offered only while connected",
+  pcard.includes("setMaps(a.maps);") && pcard.includes("const mapsPull = useMapsPull(tag, maps, setMaps);") &&
+    pcard.includes("<MapsPullButton state={maps} busy={mapsPull.busy} onClick={mapsPull.click} />") && pcard.includes("<MapsDetails state={maps}") &&
+    mapsButton.includes("`/api/pull/maps?tag=${encodeURIComponent(tag)}`") && mapsButton.includes("usePoll(mapsPollMs(state), read);") &&
+    mapsButton.includes('postJson<MapsPreviewAnswer>("/api/pull/maps", { tag, dry_run: true }, 100_000)') && mapsButton.includes("ask = mapsConfirmText(tag, pv.body);") &&
+    mapsButton.includes("if (ask && window.confirm(ask)) await start();") && mapsButton.includes('postJson<MapsStartAnswer>("/api/pull/maps", { tag }, 160_000)') &&
+    mapsButton.includes('postJson<{ cancelled?: boolean }>("/api/pull/maps/cancel", { request_id: open.requestId }, 95_000)') &&
+    mapsButton.includes("window.confirm(mapsCancelConfirm(tag))") && pparts.includes("onCancel={state.connected ? onCancel : undefined}"));
+check("the history: GET /api/pull/history with the chip's group and the page's cursor, read at historyPollMs; its buttons call only the history's own routes, each after its confirm",
+  phistory.includes("const r = await getJson<PullHistoryAnswer>(`/api/pull/history?${sp}`);") && phistory.includes("const sp = new URLSearchParams({ tag, kind });") &&
+    phistory.includes('if (before) sp.set("before", before);') && phistory.includes("usePoll(answer ? historyPollMs(answer) : null, load);") &&
+    phistory.includes("if (!actionAllowed(a) || !window.confirm(actionConfirm(e, what))) return;") && phistory.includes("const r = await postJson<{ notes?: string[] }>(a.route, a.body, 95_000);") &&
+    phistory.includes('const chips: Array<"all" | PullHistoryGroup> = ["all", ...PULL_HISTORY_GROUPS];') && pparts.includes("{onAct && actionAllowed(entry.cancel) && (") &&
+    pparts.includes("{onAct && actionAllowed(entry.buy) && ("));
+check("each request gives up after 30 s (a Maps start or preview later: the scraper app has a minute to answer); a poll runs only while the page is shown, never two at once",
+  ppoll.includes("setTimeout(() => ctl.abort(), 30_000)") && ppoll.includes('document.visibilityState !== "visible"') && ppoll.includes("if (going ||"));
+const historyRoutes = [...new Set([...source("src/lib/pull/server.ts").matchAll(/route: "(\/api\/[^"]+)"/g)].map((m) => m[1]).filter((r) => r !== "/api/companies/count"))];
+check("the routes the history's buttons may call are exactly those its entries name (each tab's own cancel, and Buy)",
+  same([...historyRoutes].sort(), [...P.ACTION_ROUTES].sort()), JSON.stringify(historyRoutes));
+const pageCode = [SECTION, PCARD, PPARTS, MAPS_BUTTON, PHISTORY, PPOLL, "src/lib/pull/page.ts", CLAY].filter((p) => /process\.env|\/api\/database\/runs|https?:\/\//.test(codeOf(p)));
+check("the browser's code never reads the scraper app's address or key, nor calls it: every Maps call goes through this app's own routes", pageCode.length === 0, pageCode.join(", "));
+check("the AI Ark tab keeps its filters, its own pulls and Count matches (POST /api/companies/count); the Find sheets keep their start; the Clay counts' seam waits for C10's S7",
+  aiark.includes('import { PullPanels } from "@/components/aiark/pull-panels";') &&
+    ["companies/count", "companies/runs", "companies/people/runs", "clay/search/runs"].every((r) => source(`src/app/api/${r}/route.ts`).includes("export async function POST(")) &&
+    exists("src/components/clay/clay-search-sheet.tsx") && /clay: null;/.test(source("src/lib/pull/types.ts")));
+
+// src/lib/pull/page.ts, run for real.
+const SPLIT = { aiark_companies: 20, clay_companies: 20, run1: 30, run2: 30 };
+const splits = [
+  SPLIT, { aiark_companies: 0, clay_companies: 50, run1: 50, run2: 0 }, { aiark_companies: 33, clay_companies: 33, run1: 34, run2: 0 },
+  { aiark_companies: 25, clay_companies: 25, run1: 25, run2: 25 }, { aiark_companies: 100, clay_companies: 0, run1: 0, run2: 0 }, { aiark_companies: 10, clay_companies: 30, run1: 30, run2: 30 },
+];
+const splitDiff = [];
+for (const sp of splits) {
+  for (const n of [0, 1, 2, 3, 7, 99, 100, 101, 333, 500, 999, 1001, 2500, 49999, 50000, 50001, 2.5, -1]) {
+    if (!same(P.splitOf(n, sp), pullSizes(n, sp))) splitDiff.push([sp, n, P.splitOf(n, sp), pullSizes(n, sp)]);
+  }
+}
+check("the split under the size is the click's own (pullSizes): each share rounded down, the rest on the largest Clay share and never on a 0 share; nothing for a size out of range",
+  splitDiff.length === 0 && same(P.splitOf(500, SPLIT), { aiark_companies: 100, clay_companies: 100, run1: 150, run2: 150 }), JSON.stringify(splitDiff.slice(0, 3)));
+check("a size as typed: digits, with commas or spaces; anything else is no size, refused in words with the range",
+  P.parseSize("500") === 500 && P.parseSize("1,000") === 1000 && P.parseSize(" 2 500 ") === 2500 && ["", "abc", "1.5", "-3", "1e3", "5,0,0x"].every((x) => P.parseSize(x) === null) &&
+    P.sizeRefusal(1, { min: 1, max: 50000 }) === null && P.sizeRefusal(50000, { min: 1, max: 50000 }) === null &&
+    [0, 50001, -1, 2.5, null].every((x) => P.sizeRefusal(x, { min: 1, max: 50000 }) === "The size must be a whole number from 1 to 50,000."));
+check("the split's line under the size",
+  P.splitLine({ aiark_companies: 100, clay_companies: 100, run1: 150, run2: 150 }, SPLIT) ===
+    "AI Ark 100 companies · Clay companies 100 · run 1 150 · run 2 150 Clay results (split 20/20/30/30; what rounding leaves goes to the largest Clay share)");
+
+const PLABEL = {
+  aiark_companies: "AI Ark's company search", clay_companies: "Clay's Find Companies", run1: "Run 1 (people in the client's places)",
+  run2: "Run 2 (people at its companies with no good lead yet)",
+};
+const PSTEP = { aiark_companies: "companies_aiark", clay_companies: "companies_linkedin", run1: "people_linkedin", run2: "people_linkedin" };
+const RUN2_COUNTS = { passing: 40, firstPass: 3, noDomain: 10, goodLead: 8, inWork: 2, overlap: 0, recent: 4, blocked: 1, shared: 0, ready: 12, resuming: 2 };
+const stageOf = (stage, over = {}) => ({ stage, label: PLABEL[stage], step: PSTEP[stage], share: 100, size: 100, will: "run", code: null, reason: null, version: `v-${stage}`, plan: {}, ...over });
+const stagesOf = (over = {}) => ({
+  aiark_companies: stageOf("aiark_companies", { plan: { searches: 2, part_size: 1000, filters_from: "saved", notes: [] } }),
+  clay_companies: stageOf("clay_companies", { plan: { queries: 1, lists_from: "clay", notes: [] } }),
+  run1: stageOf("run1", { share: 150, size: 150, plan: { queries: 4, lists_from: "standard", people_per_company: 3, notes: [] } }),
+  run2: stageOf("run2", {
+    share: 150, size: 150,
+    plan: { ready: 12, counts: RUN2_COUNTS, asked_now: 12, roles: [{ role: "facility_office", label: "Facilities and office" }, { role: "ceo", label: "Owner or CEO" }], recheck_days: 90, notes: [] },
+  }),
+  ...over,
+});
+const allowanceOf = (over = {}) => ({
+  workspace: "ws-test", name: null, known: true, limit: 1000000, used: 188000, remaining: 812000, resetsAt: "2027-01-01T00:00:00.000Z", readAt: null, message: null, reservePct: 15,
+  largest: 662000, requestMax: null, pause: null, ...over,
+});
+/** GET /api/pull's answer for a made-up client, everything clear unless told (`stages` over the plan's). */
+const planOf = ({ stages = {}, ...over } = {}) => {
+  const st = stagesOf(stages);
+  return {
+    ready: true, tag: TG, client: { tag: TG, name: null, status: "Active", client_type: "Cleaning" }, size: 500, mode: "live",
+    settings: { size: 500, presets: [100, 250, 500, 1000, 2500], split: SPLIT, firstPassHours: 6, min: 1, max: 50000, on: true },
+    modes: {
+      live: { ready: true, aiark: { ready: true, why: null }, clay: { ready: true, why: null } },
+      demo: { ready: false, aiark: { ready: false, why: "demo AI Ark pulls are off on the worker (AIARK_DEMO=1)." }, clay: { ready: false, why: "demo Clay pulls are off on the worker (CLAY_DEMO=1)." } },
+    },
+    plan: {
+      shares: { aiark_companies: 100, clay_companies: 100, run1: 150, run2: 150 }, stages: st, order: Object.keys(PLABEL),
+      versions: Object.fromEntries(Object.keys(PLABEL).map((k) => [k, st[k].version])), nothing: false, nothingText: null,
+    },
+    planError: null, allowance: allowanceOf(),
+    aiark: { perCompany: 0.1, brake: 17, creditsLeft: 25000, creditsError: null, minBalance: 10000, lowBalance: null },
+    receive: { block: null, refusal: null }, worker: null, blockers: [], open: null, progress: null, maps: null,
+    count: { aiark: { route: "/api/companies/count", note: "" }, clay: null, run2Ready: 12 }, ...over,
+  };
+};
+const plan0 = planOf();
+check("a stage's chip and what it would use: Will run with its size, a Clay stage cut to the room above the reserve says so, Waits, Skipped with its share not used",
+  same(P.stageChip({ will: "run" }), { label: "Will run", tone: "success" }) && same(P.stageChip({ will: "wait" }), { label: "Waits", tone: "warning" }) &&
+    same(P.stageChip({ will: "skip" }), { label: "Skipped", tone: "muted" }) && P.stageSizeWords(plan0.plan.stages.aiark_companies) === "up to 100 companies" &&
+    P.stageSizeWords(plan0.plan.stages.run1) === "up to 150 Clay results" &&
+    P.stageSizeWords(stageOf("run1", { share: 150, size: 80, plan: { cut_to_room: true } })) === "up to 80 Clay results (its share 150, cut to the room above Clay's reserve)" &&
+    P.stageSizeWords(stageOf("run2", { will: "skip", share: 150, size: 0 })) === "its 150 Clay results not used" &&
+    P.stageSizeWords(stageOf("run2", { will: "skip", share: 0, size: 0 })) === "no share");
+check("the three rows: the company searches side by side, run 1, run 2 with the first-pass wait from the settings",
+  same(P.stageRows(plan0).map((r) => [r.key, r.title, r.stages.map((s) => s.stage)]), [
+    ["companies", "Companies", ["aiark_companies", "clay_companies"]], ["run1", `People in ${TG}'s places (run 1)`, ["run1"]],
+    ["run2", `People at ${TG}'s companies with no good lead yet (run 2)`, ["run2"]],
+  ]) && P.stageRows(plan0)[2].sub.startsWith("Once run 1 has ended and the new companies have had their first pass (at most 6 hours after run 1 ends).") &&
+    same(P.stageRows({ ...plan0, plan: null }), []));
+check("what each stage asks: AI Ark's searches and where its filters come from; each Clay stage's queries and lists; run 2's companies ready now, why the others are out, its roles in order and its recheck",
+  same(P.askLines(plan0.plan.stages.aiark_companies, TG), ["2 searches of AI Ark's company search.", "Its company filters: the ones saved on the AI Ark tab."]) &&
+    P.askLines(stageOf("aiark_companies", { share: 2500, plan: { searches: 1, part_size: 1000, filters_from: "clay", notes: ["A made-up note"] } }), TG).join(" | ") ===
+      `1 search of AI Ark's company search, in parts of 1,000 companies. | Its company filters: ${TG}'s company Clay lists (the "Clay lists in AI Ark searches" switch). | A made-up note.` &&
+    P.askLines(stageOf("aiark_companies", { plan: { searches: 1, part_size: 1000, filters_from: null, notes: [] } }), TG)[1] === "No company filters saved on the AI Ark tab: any size and industry." &&
+    same(P.askLines(plan0.plan.stages.clay_companies, TG), [`1 query to Clay for companies with their head office in ${TG}'s places.`, `By ${TG}'s own Clay search lists for companies (not the AI Ark tab's saved filters).`]) &&
+    same(P.askLines(plan0.plan.stages.run1, TG), [
+      `4 queries to Clay for people who live in ${TG}'s places, by the titles in its lists.`, `By the standard lists: ${TG} has no Clay search lists of its own for people.`,
+      `At most 3 people a company, less those ${TG}'s People table already holds there.`,
+    ]) &&
+    same(P.askLines(plan0.plan.stages.run2, TG), [
+      `12 companies of ${TG}'s are ready now (of the 40 that pass its rules), 2 carrying on at their next role: inside its area, with no good person lead yet. The pull's own new companies join once their first pass is done.`,
+      "Left out now: 10 have no website domain; 8 already have a good person lead; 4 were asked in the last 90 days, or have had every role asked; 3 are still in their first pass; 2 have someone still being worked; 1 has a web address Clay can't be asked about, or one of the client's excluded keywords.",
+      "Its roles, in order: Facilities and office, Owner or CEO.", "A company asked about is asked again after 90 days.",
+    ]) && same(P.askLines(stageOf("run2", { will: "skip", plan: {} }), TG), []),
+  JSON.stringify(P.askLines(plan0.plan.stages.run2, TG)));
+const leftCounts = [RUN2_COUNTS, { passing: 5, firstPass: 1, noDomain: 1, goodLead: 1, inWork: 1, overlap: 1, recent: 1, blocked: 1, shared: 1, ready: 0, resuming: 0 }, { passing: 0 }];
+check("run 2's left-out words are refusals.mjs's (atCompaniesLeftOut), the largest first",
+  leftCounts.every((c) => same(P.leftOutWords(c, 30), [...atCompaniesLeftOut(c, { recheckDays: 30 })].sort((a, b) => b.count - a.count).map((x) => x.words))) && same(P.leftOutWords(null), []));
+
+const box0 = P.costBox(plan0);
+check("the cost box, live: AI Ark in credits (about 0.1 a company, its brake, the balance and the floor, no dollars); Clay's results this pull may use of those left, the reset, the share kept back, the largest pull now (at most the size limit); run 2's companies; after the pull",
+  same(box0.aiark, [
+    "Up to 100 companies: about 10 AI Ark credits (about 0.1 a company), at most 17 AI Ark credits (its brake over every part).",
+    "25,000 credits left on AI Ark's account; company pulls stop before it goes under 10,000.", "AI Ark's price per credit is not set, so this is in credits, not dollars.",
+  ]) &&
+    same(box0.clay, [
+      "Up to 400 of the 812,000 Clay search results left this period (of 1,000,000); it resets on 1 January 2027.",
+      "A pull never takes the workspace under 15% (150,000 kept back). The largest pull now is 50,000.",
+      "Every result counts against the workspace's search results, even one the client already has (those are left out of its tables); making a search is free.",
+    ]) &&
+    same(box0.run2, [`About 12 companies of ${TG}'s are ready for run 2 now, and the pull's own new companies join once their first pass is done. Clay counts a result only for each person it returns: a company where it finds nobody costs nothing.`]) &&
+    same(box0.after, [
+      "Every new person gets the database check first, which is free.", `People inside ${TG}'s area then go to the email finders: about 2.9 paid calls a person.`,
+      "New companies run the company steps (website, general emails with their checks, the AI searches when they are on), under the daily caps.",
+    ]) && same(box0.warnings, []),
+  JSON.stringify(box0));
+const pauseQ = { until: "2027-01-01T00:00:00.000Z", needsPerson: false, kind: "period", message: "Out of results.", since: null };
+const boxes = {
+  unknown: P.costBox(planOf({ allowance: allowanceOf({ known: false, limit: null, remaining: null, largest: null }) })),
+  none: P.costBox(planOf({ allowance: null })),
+  demo: P.costBox(planOf({ mode: "demo" })),
+  paused: P.costBox(planOf({ allowance: allowanceOf({ pause: pauseQ }) })),
+  low: P.costBox(planOf({ aiark: { perCompany: 0.1, brake: 17, creditsLeft: 10005, creditsError: null, minBalance: 10000, lowBalance: "AI Ark's account is low (made up)." } })),
+  unread: P.costBox(planOf({ aiark: { perCompany: 0.1, brake: 17, creditsLeft: null, creditsError: "the account could not be read", minBalance: 10000, lowBalance: null } })),
+  noAi: P.costBox(planOf({ stages: { aiark_companies: stageOf("aiark_companies", { will: "skip", size: 0, reason: "Skipped: its share of the pull is 0." }) } })),
+  noClay: P.costBox(planOf({ stages: Object.fromEntries(["clay_companies", "run1", "run2"].map((k) => [k, stageOf(k, { will: "skip", size: 0, reason: "Skipped: off." })])) })),
+  finders: P.costBox(plan0, { missingFinders: ["Findymail", "Prospeo"] }),
+};
+check("... the allowance not read yet (or no workspace): the reserve still said; demo: the stand-ins, nothing bought or asked; Clay paused: a warning in Clay's words; AI Ark low or unread; a stage skipped; the finders the worker holds no key for named",
+  boxes.unknown.clay[0] === "Up to 400 Clay search results. The results left this period are not read yet: the first page of a pull reads them, and a pull never takes the workspace under 15%." &&
+    boxes.none.clay[0].endsWith("never takes the workspace under 15%.") && boxes.demo.aiark[1] === "25,000 credits left on AI Ark's demo account; company pulls stop before it goes under 10,000." &&
+    boxes.demo.aiark[2] === "Demo: AI Ark's stand-in, nothing is bought." && boxes.demo.clay.at(-1) === "Demo: Clay's stand-in, nothing is asked of Clay." &&
+    same(boxes.paused.warnings, [`Clay pulls are paused until it resets on 1 January 2027: Clay said a limit was reached (402). Clay's words: "Out of results." The Clay stages wait until it is over.`]) &&
+    same(boxes.low.warnings, ["AI Ark's account is low (made up)."]) && boxes.unread.aiark[1] === "AI Ark's credits left could not be read: the account could not be read." &&
+    same(boxes.noAi.aiark, ["AI Ark's company search is skipped: no AI Ark credits."]) && same(boxes.noClay.clay, ["Every Clay stage is skipped: no Clay search results."]) &&
+    same(boxes.noClay.run2, []) &&
+    boxes.finders.after[1] === `People inside ${TG}'s area then go to the email finders: about 2.9 paid calls a person. The worker holds no key for Findymail, Prospeo: their steps are skipped.`,
+  JSON.stringify(boxes));
+
+check("the one confirm adds up every stage's spend: AI Ark's companies and credits, each Clay stage's results, run 2 after the first pass, the total of Clay's results of those left and AI Ark's credits, what follows",
+  P.confirmText(plan0) === [
+    `Pull up to 500 for ${TG}?`, "",
+    "AI Ark's company search: up to 100 companies, about 10 AI Ark credits (at most 17, its brake).",
+    "Clay's Find Companies: up to 100 Clay search results.",
+    "Run 1 (people in the client's places): up to 150 Clay search results.",
+    "Run 2 (people at its companies with no good lead yet): up to 150 Clay search results, after run 1 and the new companies' first pass (at most 6 hours).", "",
+    "In all: up to 400 of Clay's search results (812,000 left this period) and about 10 AI Ark credits, at most 17. Clay results a stage leaves unused pass on to the next.",
+    "Then each new person gets the database check (free), and the email finders look for the rest: about 2.9 paid calls a person. New companies run the company steps.",
+  ].join("\n"), P.confirmText(plan0));
+const mixed = planOf({
+  mode: "demo",
+  stages: {
+    aiark_companies: stageOf("aiark_companies", { will: "skip", size: 0, reason: "Skipped: AI Ark company pulls are off for this client." }),
+    clay_companies: stageOf("clay_companies", { will: "wait", reason: `Waits: ${TG} already has a Clay Find Companies pull going; this stage starts when it ends.`, plan: { queries: 1 } }),
+  },
+});
+const mixedText = P.confirmText(mixed);
+check("... demo said first; a skipped stage with its reason and nothing added; a waiting stage with what it waits for; no AI Ark in the total when its stage is skipped",
+  mixedText.startsWith(`Pull up to 500 for ${TG} on the stand-ins (demo)? Everything is made up: nothing is asked of AI Ark or Clay, and nothing real is spent.`) &&
+    mixedText.includes("AI Ark's company search: skipped (AI Ark company pulls are off for this client.)") &&
+    mixedText.includes(`Clay's Find Companies: up to 100 Clay search results; it waits: ${TG} already has a Clay Find Companies pull going; this stage starts when it ends.`) &&
+    mixedText.includes("In all (made up): up to 400 of Clay's search results (812,000 left this period). Clay results") && !mixedText.includes("AI Ark credits, at most"), mixedText);
+const blockPlan = planOf({ receive: { block: "status Paused", refusal: null } });
+check("the second confirm names the receive block; none without one, nor for a churned client (refused outright); the click sends the block shown with the plan's size, mode and versions",
+  P.receiveConfirm(blockPlan) === `${TG} can't receive leads now (status Paused). A pull only fills the database: nothing goes into campaigns. Pull anyway?` &&
+    P.receiveConfirm(plan0) === null && P.receiveConfirm(planOf({ receive: { block: "status Churned", refusal: { code: "churned", error: "x" } } })) === null &&
+    same(P.clickBody(blockPlan), { tag: TG, size: 500, mode: "live", versions: plan0.plan.versions, receive_block: "status Paused" }) &&
+    same(P.clickBody(plan0), { tag: TG, size: 500, mode: "live", versions: plan0.plan.versions, receive_block: null }));
+check("why the button can't start, the first reason first: the plan not read, not set up, the size, the plan not for the size or mode on screen, the route's blockers, the plan not readable",
+  P.pullRefusal(null, { size: 500, mode: "live" }) === "Reading the plan…" && P.pullRefusal({ ...plan0, ready: false }, { size: 500, mode: "live" }).startsWith("Pulls are not set up") &&
+    P.pullRefusal(planOf({ blockers: ["A made-up blocker."] }), { size: 0, mode: "live" }) === "The size must be a whole number from 1 to 50,000." &&
+    P.pullRefusal(planOf({ blockers: ["A made-up blocker."] }), { size: 250, mode: "live" }) === "Reading the plan for this size…" &&
+    P.pullRefusal(plan0, { size: 500, mode: "demo" }) === "Reading the plan for this size…" && P.pullRefusal(plan0, { size: 500, mode: "live", loading: true }) === "Reading the plan for this size…" &&
+    P.pullRefusal(planOf({ blockers: ["First.", "Second."] }), { size: 500, mode: "live" }) === "First." &&
+    P.pullRefusal(planOf({ plan: null, planError: "timeout" }), { size: 500, mode: "live" }).startsWith("The plan could not be read just now") &&
+    P.pullRefusal(plan0, { size: 500, mode: "live" }) === null);
+const sent = { size: 500, mode: "demo" };
+check("the click's answer: queued (demo said), the run already going, the plan moved or the block changed (read again, check, click again), any other refusal in its words",
+  same(P.clickOutcome(201, { run: { id: "r" }, created: true }, sent), { kind: "started", message: "Pull of up to 500 queued on the stand-ins (demo): the worker starts it at its next look, about once a minute." }) &&
+    same(P.clickOutcome(409, { code: "already_open", error: "A pull is already going." }, sent), { kind: "open", message: "A pull is already going." }) &&
+    same(P.clickOutcome(409, { code: "changed", changed: true, error: "The plan moved" }, sent), { kind: "changed", message: "The plan moved. It was read again: check it and click again." }) &&
+    P.clickOutcome(409, { code: "receive_block", block: "status Paused", error: "Blocked." }, sent).kind === "block" &&
+    same(P.clickOutcome(409, { code: "worker_old", error: "Old worker." }, sent), { kind: "refused", message: "Old worker." }) && P.clickOutcome(0, null, sent).kind === "refused");
+check("Cancel the pull's confirm, and a lead run's", P.cancelRunConfirm(TG, "pull").startsWith(`Cancel ${TG}'s pull? The stage going stops with its own cancel, and the stages after it never start.`) &&
+  P.cancelRunConfirm(TG, "run_now").startsWith(`Cancel ${TG}'s lead run?`));
+const NOW_STATES = ["not_started", "going", "first_pass", "waiting", "done", "skipped", "stopped", "failed", "cancelled"];
+check("an open pull's stages: a chip for every state, run 2's wait for the first pass its own",
+  same(Object.keys(P.STATE_CHIP).sort(), [...NOW_STATES].sort()) && P.STATE_CHIP.first_pass.label === "Waits for the first pass" && P.STATE_CHIP.going.tone === "primary" &&
+    same(P.progressRows({ stages: [{ stage: "run2", label: PLABEL.run2, state: "first_pass", text: "Run 2 waits.", pullId: null }] }),
+      [{ stage: "run2", label: PLABEL.run2, chip: { label: "Waits for the first pass", tone: "warning" }, text: "Run 2 waits." }]));
+
+// The Maps pull's button in every state of the C5 contract v1.
+const M_LABEL = { starting: "Starting", refused: "Refused", preparing: "Preparing", scraping: "Scraping", delivering: "Delivering", done: "Done", failed: "Failed", cancelled: "Cancelled" };
+const M_OPEN = ["starting", "preparing", "scraping", "delivering"];
+const M_COUNTS = { categories: 4, keywords: 114, keywords_excluded: 6, locations: 838, locations_skipped: 12, locations_merged: 1, searches: 95532 };
+const mapsRunOf = (status, over = {}) => ({
+  requestId: "0b7c3c1e-2f4e-4a51-9d8e-6f0d2c1b9a77", runId: ["starting", "refused"].includes(status) ? null : "5d0f9a2e-7c1b-4e8f-a3d2-0b9c8e7f6a51", tag: TG, status,
+  statusLabel: M_LABEL[status], open: M_OPEN.includes(status), words: `Made-up words for ${status}.`, counts: M_COUNTS, searches: null, delivery: null, townsFromOnboarding: true,
+  error: null, places: { deliveries: 0, places: 0, newRows: 0 }, requestedBy: "Made-Up Manager", cancelledBy: null, createdAt: "2026-12-16T10:00:00.000Z", answeredAt: null,
+  checkedAt: null, finishedAt: null, canCancel: status === "scraping" || status === "delivering", cancelNote: null, ...over,
+});
+const mapsOf = (over = {}) => ({ connected: true, state: "ready", label: "Maps pull", why: null, blockers: [], notes: [], open: null, last: null, runs: [], pollSeconds: 60, ...over });
+const NOT_CONNECTED = "Not connected yet: GMAPS_UI_URL and MAPS_RUN_KEY are not set on this web service, so nothing is asked of the scraper app.";
+const notConnected = mapsOf({ connected: false, state: "not_connected", label: "Not connected yet", why: NOT_CONNECTED, blockers: [{ code: "held", words: "Held (made up)." }] });
+const blocked = mapsOf({ state: "blocked", why: "Churned (made up).", blockers: [{ code: "churned", words: "Churned (made up)." }, { code: "held", words: "Held (made up)." }] });
+check("not connected (GMAPS_UI_URL or MAPS_RUN_KEY missing on the web service): disabled, Not connected yet, its words; blocked: disabled with the first check's words; ready: a click reads the dry run first; none of them polled",
+  same(P.mapsButtonView(notConnected), { disabled: true, label: "Not connected yet", action: null, why: NOT_CONNECTED }) &&
+    same(P.mapsButtonView(blocked), { disabled: true, label: "Maps pull", action: null, why: "Churned (made up)." }) &&
+    same(P.mapsButtonView(mapsOf()), { disabled: false, label: "Maps pull", action: "preview", why: null }) &&
+    [notConnected, blocked, mapsOf()].every((m) => P.mapsPollMs(m) === null) && P.mapsPollMs(null) === null);
+const openOf = (status) => mapsOf({ state: "open", label: `Maps pull: ${status}`, why: `Made-up words for ${status}.`, open: mapsRunOf(status) });
+check("open: a start still waiting for its answer may be sent again (the same request: never a second run) and is read every 30 s; preparing, scraping and delivering are disabled (one run a client), labelled with the status and read every 60 s, never more often than every 30 s",
+  same(P.mapsButtonView(openOf("starting")), { disabled: false, label: "Maps pull: starting", action: "again", why: "Made-up words for starting." }) && P.mapsPollMs(openOf("starting")) === 30000 &&
+    ["preparing", "scraping", "delivering"].every((st) => same(P.mapsButtonView(openOf(st)), { disabled: true, label: `Maps pull: ${st}`, action: null, why: `Made-up words for ${st}.` }) &&
+      P.mapsPollMs(openOf(st)) === 60000) && P.mapsPollMs({ ...openOf("scraping"), pollSeconds: 5 }) === 30000 &&
+    P.mapsPollMs({ ...openOf("scraping"), connected: false, state: "not_connected" }) === 60000);
+check("ended (done, failed, cancelled, refused): the button free again, the newest that ended in its words; every status has its chip",
+  ["done", "failed", "cancelled", "refused"].every((st) => { const m = mapsOf({ last: mapsRunOf(st) }); return !P.mapsButtonView(m).disabled && P.mapsPollMs(m) === null; }) &&
+    same(Object.keys(P.MAPS_TONE).sort(), Object.keys(M_LABEL).sort()) && P.MAPS_TONE.failed === "destructive" && P.MAPS_TONE.done === "success" && P.MAPS_TONE.refused === "warning" &&
+    P.mapsRunLine(mapsRunOf("done", { finishedAt: null, requestedBy: null })).startsWith("Done · ") && P.mapsRunLine(mapsRunOf("done")).endsWith(": Made-up words for done."));
+const preview = { preview: { counts: M_COUNTS, townsFromOnboarding: true, activeUrls: 1, sendingPaused: false, termsVersion: "a1" }, newest: null, canStart: true, why: null };
+const askText = P.mapsConfirmText(TG, preview);
+check("the Maps confirm, from the scraper app's dry run: its searches, the keywords the exclusion list leaves out, the towns with no Google location, towns from onboarding, the inbound URL, the newest run there; none when no start may follow",
+  askText === [
+    `Start a Maps pull for ${TG}?`, "",
+    `The scraper app scrapes everything it holds for ${TG}, nothing picked here: 95,532 searches: 114 keywords in 838 towns.`,
+    `4 categories; 114 keywords (6 more left out by ${TG}'s exclusion list); 838 towns (12 with no Google location, skipped) and 1 folded into a town with the same Google location.`,
+    `Its towns come from ${TG}'s onboarding places.`, `Its places come here through ${TG}'s inbound URL (the only active URL on its scraper card).`,
+    "It has no run in the scraper app yet.", "Every search is paid for again, even one that ran before. One run per client at a time.",
+  ].join("\n") &&
+    P.mapsConfirmText(TG, { ...preview, preview: { ...preview.preview, townsFromOnboarding: false } }).includes(`Its towns are the scraper app's own list for ${TG}, not yet its onboarding places.`) &&
+    P.mapsConfirmText(TG, { ...preview, newest: mapsRunOf("done") }).includes("Its newest run in the scraper app: done, made ") &&
+    P.mapsConfirmText(TG, { ...preview, canStart: false, why: "No active URL." }) === null, askText);
+check("a start's answer: made (201), the same request answered again (200), no answer yet (202: sent again), a run open (followed), any refusal or none in its words",
+  same(P.mapsStartOutcome(201, { run: mapsRunOf("preparing"), created: true }), { tone: "success", message: "Maps pull started: the scraper app is preparing its searches (95,532 searches: 114 keywords in 838 towns)." }) &&
+    same(P.mapsStartOutcome(200, { run: mapsRunOf("preparing"), created: false }), { tone: "info", message: "The scraper app had this start already: its run is followed here." }) &&
+    same(P.mapsStartOutcome(202, { run: mapsRunOf("starting"), retrying: true, error: "Not answering.", code: "not_live" }), { tone: "warning", message: "Not answering." }) &&
+    same(P.mapsStartOutcome(409, { code: "run_open", error: "Followed.", run: mapsRunOf("scraping") }), { tone: "info", message: "Followed." }) &&
+    same(P.mapsStartOutcome(409, { code: "sending_paused", error: "Paused." }), { tone: "error", message: "Paused." }) &&
+    same(P.mapsStartOutcome(503, { code: "not_live", error: "Down." }), { tone: "error", message: "Down." }) &&
+    same(P.mapsStartOutcome(0, null), { tone: "error", message: "Could not ask for the Maps pull." }) &&
+    P.mapsCancelConfirm(TG).startsWith(`Cancel ${TG}'s Maps pull? The scraper app sends no further search of it`));
+
+// The history.
+const entryOf = (over = {}) => ({
+  key: "client_run:1", kind: "client_run", group: "pulls", id: "1", tag: TG, title: "Pull of up to 500", status: "running", statusLabel: "Running", open: true, mode: "live",
+  at: "2026-12-16T10:00:00.000Z", finished_at: null, by: null, size: null, used: { credits: null, clayResults: null },
+  brought: { companies: null, people: null, goodEmails: null, places: null }, lines: [], note: null, links: { table: null, run: null, section: null }, cancel: null, buy: null, ...over,
+});
+check("the history is read every 5 s while something listed is going, else every 20 s; a Maps pull alone counts as not going (it runs for hours; its panel reads it)",
+  P.historyPollMs({ entries: [entryOf()] }) === 5000 && P.historyPollMs({ entries: [entryOf({ open: false })] }) === 20000 &&
+    P.historyPollMs({ entries: [entryOf({ kind: "maps_run", group: "maps" })] }) === 20000 && P.historyPollMs({ entries: [entryOf({ kind: "maps_run", group: "maps" }), entryOf({ kind: "clay_pull", group: "people" })] }) === 5000 &&
+    P.historyPollMs(null) === 20000 && P.historyPollMs({ entries: [] }) === 20000);
+check("a button's route must be one of the history's own; anything else is never called",
+  P.ACTION_ROUTES.every((route) => P.actionAllowed({ route, body: { id: "x" }, label: "Cancel" })) && !P.actionAllowed({ route: "/api/pull", body: {}, label: "x" }) &&
+    !P.actionAllowed({ route: "https://elsewhere.example/api/client-runs/cancel", body: {}, label: "x" }) && !P.actionAllowed(null) &&
+    !P.actionAllowed({ route: "/api/client-runs/cancel", body: null, label: "x" }));
+check("each Cancel's confirm in the words of the tab it belongs to; Buy's names what it costs",
+  P.actionConfirm(entryOf(), "cancel") === P.cancelRunConfirm(TG, "pull") && P.actionConfirm(entryOf({ title: "Lead run (Run now)" }), "cancel") === P.cancelRunConfirm(TG, "run_now") &&
+    P.actionConfirm(entryOf({ kind: "clay_pull" }), "cancel").startsWith("Cancel this Clay pull? Nothing more is asked of Clay.") &&
+    P.actionConfirm(entryOf({ kind: "company_pull" }), "cancel").includes("the parts still to come won't start") &&
+    P.actionConfirm(entryOf({ kind: "aiark_run" }), "cancel").startsWith("Cancel this AI Ark pull?") && P.actionConfirm(entryOf({ kind: "people_run" }), "cancel").startsWith("Cancel this people run?") &&
+    P.actionConfirm(entryOf({ kind: "maps_run" }), "cancel") === P.mapsCancelConfirm(TG) &&
+    P.actionConfirm(entryOf({ kind: "people_run" }), "buy").startsWith("Buy the people this run chose? At most 1 AI Ark credit for each email found."));
+check("what an entry used, in one line; its chip's tone",
+  P.entryUsed(entryOf({ used: { credits: 12.34, clayResults: 230 } })) === "Used 12.3 AI Ark credits and 230 Clay search results." && P.entryUsed(entryOf()) === null &&
+    P.entryUsed(entryOf({ used: { credits: 0, clayResults: 1 } })) === "Used 1 Clay search result." && P.entryTone(entryOf()) === "primary" &&
+    P.entryTone(entryOf({ open: false, status: "done" })) === "success" && P.entryTone(entryOf({ open: false, status: "error" })) === "destructive" &&
+    P.entryTone(entryOf({ open: false, status: "refused" })) === "warning" && P.entryTone(entryOf({ open: false, status: "cancelled" })) === "muted");
 
 console.log(`\n${count.passed} passed, ${count.failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
 process.exit(count.failed ? 1 : 0);

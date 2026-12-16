@@ -7,6 +7,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Database,
+  Download,
   KeyRound,
   Loader2,
   Play,
@@ -48,6 +49,7 @@ import { ClientSetupSheet, isSetupTab, type SetupTab } from "@/components/clay/c
 import { promptFocusOf, type PromptFocus } from "@/components/clay/prompts-tab";
 import { UploadRowsStrip } from "@/components/clay/upload-rows";
 import { ClaySearchSheet } from "@/components/clay/clay-search-sheet";
+import { PullSectionSheet } from "@/components/pull/pull-section";
 import type { ClayKind } from "@/lib/clay/types";
 import { ROW_STATUSES, type EnrichColumn, type EnrichTableSummary, type RowsPage, type RowStatus, type WorkerState } from "@/lib/enrich/types";
 import type { TableDetailView } from "@/app/api/enrich/table/route";
@@ -66,6 +68,16 @@ import { aiArkHref, type AiArkSection } from "@/lib/aiark/sections";
 // LinkedIn (Clay)" from its People table (and both from the "no tables yet"
 // view and ?client=TAG&clay=companies|people); their rows land in those
 // tables, and the worker asks Clay.
+// The one pull (C2, the user 2026-12-17: "move it to the clay section") sits
+// beside those two sheets: its section (src/components/pull/pull-section.tsx)
+// opens from the Pull button at the top, from the no-tables views, and from
+// ?client=TAG&clay=pull (pullHref, which the run page and the history link
+// to). One size and one click for one client: AI Ark's company search and
+// Clay's Find Companies side by side, then Clay's people in its places (run
+// 1), then people at its companies with no good lead yet (run 2); the Maps
+// pull beside the button; every pull of the client below. The two Find
+// sheets stay as they are (each stage's "What it asks" opens them), and the
+// AI Ark tab keeps its filters, its own pulls and its Count matches.
 
 const KIND_TABS: { kind: EnrichTableSummary["kind"]; label: string }[] = [
   { kind: "companies", label: "Companies" },
@@ -123,9 +135,9 @@ const SKIPPED_KEY_LABELS: Record<string, string> = {
 // A client's pipeline table (enrich_tables.template), by kind: where its rows come from.
 const TEMPLATE_NOTE: Partial<Record<EnrichTableSummary["kind"], string>> = {
   companies:
-    "Companies arrive from pulls on the AI Ark tab (Pull companies), from Clay's search (Find Companies from LinkedIn (Clay), the button above the table), and Google Maps places from the client's inbound URL (Inbound URLs, at the top). The places wait, held, until the client is switched on.",
+    "Companies arrive from pulls on the AI Ark tab (Pull companies), from Clay's search (Find Companies from LinkedIn (Clay), the button above the table), from the one pull (Pull, at the top: both company searches together), and Google Maps places from the client's inbound URL (Inbound URLs, at the top), the Maps pull's too. The places wait, held, until the client is switched on.",
   people:
-    "People arrive from people runs on the AI Ark tab (Find people): people at the client's companies, bought from AI Ark, or reused free when an earlier run already bought them. From Clay's search too (Find People from LinkedIn (Clay), the button above the table), held until the client is on People runs, each with a company row; Clay gives no emails, so the email finders look for them. With the AI searches switched on, the Companies table writes the people its searches find here too. The no-email rows of the client's uploads arrive here as well, held until the client is on People runs.",
+    "People arrive from people runs on the AI Ark tab (Find people): people at the client's companies, bought from AI Ark, or reused free when an earlier run already bought them. From Clay's search too (Find People from LinkedIn (Clay), the button above the table, and the one pull's two runs: Pull, at the top), held until the client is on People runs, each with a company row; Clay gives no emails, so the email finders look for them. With the AI searches switched on, the Companies table writes the people its searches find here too. The no-email rows of the client's uploads arrive here as well, held until the client is on People runs.",
   inboxes:
     "General inboxes arrive from the Companies table: each general email its steps find becomes a row here, up to the settings' number of inboxes per company, and is checked as the originals check it.",
 };
@@ -220,6 +232,9 @@ function ClayTab() {
     const kind = params.get("clay");
     return { open: Boolean(linkClient) && (kind === "companies" || kind === "people"), tag: linkClient, kind: kind === "people" ? "people" : "companies" };
   });
+  // The one pull's section (C2): opened by the Pull button, the "no tables yet" views, or the address
+  // (?client=TAG&clay=pull, pullHref); with no client it asks for one.
+  const [onePull, setOnePull] = useState<{ open: boolean; tag: string | null }>(() => ({ open: params.get("clay") === "pull", tag: linkClient }));
   // Pulls left this tab for the AI Ark tab (2026-12-12). An old link that opened a pull here
   // (?client=TAG&kind=…&pull=companies|people, the Companies tab's until then) opens the same
   // section there, for the same client; with no ?client=, the AI Ark tab asks for one.
@@ -350,6 +365,13 @@ function ClayTab() {
           />
         )}
         <div className="ml-auto flex items-center gap-2">
+          <Button
+            size="sm"
+            onClick={() => setOnePull({ open: true, tag: table?.client_tag ?? bareTag ?? onePull.tag })}
+            title="The one pull for this client: AI Ark's and Clay's company searches, then Clay's people in its places, then people at its companies with no good lead yet; the Maps pull beside it; every pull of the client"
+          >
+            <Download /> Pull
+          </Button>
           <Button size="sm" variant="outline" onClick={() => setInboundOpen(true)}>
             <Webhook /> Inbound URLs
           </Button>
@@ -391,10 +413,13 @@ function ClayTab() {
         <div className="rounded-2xl bg-card p-10 text-center shadow-ios">
           <p className="text-[15px] font-semibold">{bareTag} has no Clay tables yet</p>
           <p className="mt-1 text-[13px] text-muted-foreground">
-            Its first company pull or people run on the AI Ark tab, or its first Clay search here, makes its Companies, People and General tables.
+            Its first pull here, its first Clay search here, or its first company pull or people run on the AI Ark tab makes its Companies, People and General tables.
           </p>
           <div className="mt-4 flex flex-wrap justify-center gap-2">
-            <Button size="sm" onClick={() => router.push(aiArkHref(bareTag, "pull-companies"))}>
+            <Button size="sm" onClick={() => setOnePull({ open: true, tag: bareTag })}>
+              <Download /> Pull
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => router.push(aiArkHref(bareTag, "pull-companies"))}>
               <UserSearch /> Open the AI Ark tab
             </Button>
             <Button size="sm" variant="outline" onClick={() => setClaySheet({ open: true, tag: bareTag, kind: "companies" })}>
@@ -414,14 +439,19 @@ function ClayTab() {
         <div className="rounded-2xl bg-card p-10 text-center shadow-ios">
           <p className="text-[15px] font-semibold">No Clay tables yet</p>
           <p className="mt-1 text-[13px] text-muted-foreground">
-            A client&apos;s Companies, People and General tables are made by its first pull on the AI Ark tab.
+            A client&apos;s Companies, People and General tables are made by its first pull, here or on the AI Ark tab.
           </p>
           <p className="mt-1 text-[13px] text-muted-foreground">
             A copy of a client&apos;s own Clay table is loaded from its Clay columns with <code>node scripts/enrich-seed-table.mjs &lt;spec.json&gt;</code>.
           </p>
-          <Button size="sm" className="mt-4" onClick={() => router.push(aiArkHref(null))}>
-            <UserSearch /> Open the AI Ark tab
-          </Button>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            <Button size="sm" onClick={() => setOnePull({ open: true, tag: null })}>
+              <Download /> Pull for a client
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => router.push(aiArkHref(null))}>
+              <UserSearch /> Open the AI Ark tab
+            </Button>
+          </div>
         </div>
       )}
 
@@ -542,6 +572,29 @@ function ClayTab() {
           onChanged={loadTables}
         />
       )}
+      <PullSectionSheet
+        open={onePull.open}
+        tag={onePull.tag}
+        onOpenChange={(o) => {
+          setOnePull((s) => ({ ...s, open: o }));
+          // Closed: ?clay= leaves the address, so a reload doesn't open it again.
+          if (!o && params.get("clay") !== null) {
+            const sp = new URLSearchParams(params.toString());
+            sp.delete("clay");
+            const qs = sp.toString();
+            router.replace(`/leads/clay${qs ? `?${qs}` : ""}`);
+          }
+        }}
+        onTag={(tag) => setOnePull({ open: true, tag })}
+        onOpenClay={(kind) => {
+          // "What it asks" of a Clay stage: the client's Find sheet, in place of the section.
+          setOnePull((s) => ({ ...s, open: false }));
+          if (onePull.tag) setClaySheet({ open: true, tag: onePull.tag, kind });
+        }}
+        onChanged={loadTables}
+        onFollow={() => setOnePull((s) => ({ ...s, open: false }))}
+        missingFinders={worker?.online ? skippedKeys.map((k) => k.label) : []}
+      />
       <InboundUrlsSheet
         open={inboundOpen}
         onOpenChange={setInboundOpen}
