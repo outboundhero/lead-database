@@ -232,6 +232,8 @@ const OUTCOME_GROUP: Record<string, keyof StepLines> = {
   "No inclusion keyword matched": "notUsed",
   "Stopped by the client's filters": "notUsed",
   "On the never-contact list": "notUsed",
+  // C6 (migration 162): another row of the client is the company's own row, and this one makes no paid step.
+  "Duplicate of another row": "alreadyHad",
   "General inbox already in the database": "alreadyHad",
   "People already in the database": "alreadyHad",
   "Already in the database": "alreadyHad",

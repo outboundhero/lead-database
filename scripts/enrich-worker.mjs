@@ -13,7 +13,7 @@
 // claims again at once (a claim that took rows with slots still free asks
 // again at once too), and waits ENRICH_POLL_MS only when nothing was
 // claimable. The 60-second housekeeping block (the stale sweep, the releases,
-// the moves and the hand-back) and the 10-second heartbeat run beside the rows,
+// the moves, the hand-back and the duplicates' sweep) and the 10-second heartbeat run beside the rows,
 // not awaited, each with a busy flag, on a pool of their own (3 connections),
 // so neither leaves a slot empty or takes a connection a row is waiting for.
 //
@@ -146,6 +146,12 @@
 // client_runs; Run now makes no run without it. Nothing happens while no run
 // is open, and none can be made while lead runs are off (156 ships them off).
 //
+// Duplicate rows (C6, migration 162, scripts/lib/enrich/company-records.mjs): a Companies (pipeline) row's "Duplicate
+// of" step claims its company; a later row of the company makes no paid step (engine.mjs). In the 60-second block,
+// every 5 minutes, the sweep queues the marked rows whose company's own row changed (stopped passing, gave the company
+// up, was deleted or parked in error, or a reviewer split it) and drops the marks of deleted rows, for the clients on
+// the duplicate check. The heartbeat lists company_records; the recompile and the backfill wait for it.
+//
 // New clients join the pipeline lists (2026-12-16, no migration, scripts/lib/enrich/new-client-lists.mjs): every 15
 // minutes (the first sweep at once, a minute later after a lock wait), not awaited, with a busy flag and on a pool of
 // its own (1 connection), an Active client never handled before joins the five pipeline client lists (company pulls,
@@ -194,6 +200,7 @@ import { readSettings } from "./lib/enrich/settings.mjs";
 import { projectCompanyV2 } from "./lib/enrich/project-company.mjs";
 import { projectContact } from "./lib/enrich/project-contacts.mjs";
 import { reoonBalanceInfo, requeueRowsForHeldKeys, requeueWaitingTemplateRows } from "./lib/enrich/company-actions.mjs";
+import { COMPANY_RECORDS_CAPABILITY, DUPLICATES_SWEEP_MS, sweepCompanyDuplicates } from "./lib/enrich/company-records.mjs";
 import { absentKeyNote, OPTIONAL_KEYS } from "./lib/enrich/pipeline-actions.mjs";
 import { originalsSummary } from "./lib/enrich/compile-original.mjs";
 import { spentToday } from "./lib/enrich/spend.mjs";
@@ -265,6 +272,9 @@ const SEARCH_KEYS = [
 // would end the pull after its first part.
 const CAPABILITIES = ["company_runs", "pipeline_v2", "people_runs", "linkedin_sources", "held_release", UPLOAD_CAPABILITY];
 CAPABILITIES.push("company_parts");
+// company_records (C6, migration 162): this worker runs the "Duplicate of" step (company_record) and its gate, and
+// sweeps the marks; the recompile and the backfill refuse while the worker running lacks it.
+CAPABILITIES.push(COMPANY_RECORDS_CAPABILITY);
 // Waiting template rows are looked at again every 5 minutes (it was hourly), so a row waiting on a key or a day's cap
 // runs within minutes of it clearing.
 const SWEEP_WAITING_MS = 5 * 60_000;
@@ -480,6 +490,36 @@ async function handBackPulls() {
       return;
     }
     log(`handing back AI Ark pulls' found addresses: ${e.message}`);
+  }
+}
+
+// Duplicate rows (C6): the sweep of the marks, at most every DUPLICATES_SWEEP_MS, inside the 60-second block.
+let lastDuplicatesSweep = 0;
+let duplicatesUnreadyLogged = false;
+
+/**
+ * Queues the duplicates whose company's own row changed, and drops the marks
+ * of deleted rows (company-records.mjs sweepCompanyDuplicates). Never throws.
+ */
+async function sweepDuplicates() {
+  if (Date.now() - lastDuplicatesSweep < DUPLICATES_SWEEP_MS) return;
+  lastDuplicatesSweep = Date.now();
+  try {
+    const settings = await readSettings(housekeepingPool);
+    const r = await sweepCompanyDuplicates(housekeepingPool, { settings });
+    if (r.queued) {
+      const why = Object.entries(r.why).map(([k, n]) => `${n} ${k.replace(/_/g, " ")}`).join(", ");
+      log(`duplicate rows: ${r.queued} queued again to check their company's own row${why ? ` (${why})` : ""}${r.split ? `, ${r.split} of a key a reviewer split` : ""}`);
+    }
+    if (r.gone) log(`duplicate rows: ${r.gone} mark(s) of deleted rows dropped`);
+  } catch (e) {
+    // 42P01: enrich_company_duplicates is missing, so migration 162 is not applied yet.
+    if (e?.code === "42P01") {
+      if (!duplicatesUnreadyLogged) log("duplicate rows are not swept: migration 162 is not applied");
+      duplicatesUnreadyLogged = true;
+      return;
+    }
+    log(`sweeping duplicate rows: ${e.message}`);
   }
 }
 
@@ -1421,6 +1461,7 @@ async function housekeeping() {
       await copyPulls();
       await releaseHeldPeople();
       await handBackPulls();
+      await sweepDuplicates();
       lastSweep = Date.now();
       housekept++;
     }

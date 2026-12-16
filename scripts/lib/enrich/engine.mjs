@@ -59,6 +59,22 @@
 // column that may run is phase 1, its switches and keys deciding (the fit
 // hooks too, as fit_lookup); add_to_database stays a later phase: only
 // promotion writes it.
+//
+// Duplicates (C6, migration 162): in a Companies (pipeline) table that has the
+// "Duplicate of" column (company-records.mjs; compiled right after the
+// client's rules, so it runs before every paid step), that column's cell as
+// this pass put it gates every action that is not free (impl.cache !== false:
+// the AI steps, the website check, Reoon, the write-tos), after its run
+// condition and before its inputs, the cell cache, shared memory, the key
+// checks and every spend gate. On a duplicate, a saved done or empty answer is
+// kept exactly as it is (the steps after it read it) and anything else is
+// skipped, "Not run: this row is a duplicate of row N". Forcing never gets
+// past it (a re-run of the cell, column or row, a retry of errors). It fails
+// closed: when the check errored, waits or has not run this pass, a step with
+// no saved answer is an error and the row is tried again. The free checks
+// still run. A table without the column has no gate; the switch off, the
+// column is skipped and gates nothing. The actions also get the cell as it
+// was saved (prev), which the "Duplicate of" step reads.
 
 import { createHash } from "node:crypto";
 import { emptyAsText, evaluate, isEmpty, makeContext, refs } from "./formula.mjs";
@@ -67,6 +83,8 @@ import { absentKeyNote } from "./pipeline-actions.mjs";
 import { flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./settings.mjs";
 import { PAGE_READ_MEMORY, readsPages, startUrl } from "./page-read.mjs";
 import { jsonbSafe } from "./jsonb.mjs";
+import { DUPLICATE_COLUMN, duplicateGate } from "./company-records.mjs";
+import { COMPANY_TEMPLATE_V2 } from "./company-template-v2.mjs";
 
 const DISPLAY_MAX = 300;
 /** An AI answer of "N/A" (kept as the answer, as in Clay): remembered for the nothing-found days only. */
@@ -180,6 +198,11 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
   const summary = { errors: 0, needsKey: 0, retryable: null, calls: 0 };
   const failed = new Set(); // the columns that ended this pass in error
   const waiting = new Set(); // the columns that ended this pass waiting on a key
+  // C6: the "Duplicate of" column of a Companies (pipeline) table, and its cell as this pass put it (undefined: not yet).
+  const dupKey =
+    table?.template === COMPANY_TEMPLATE_V2 && columns.some((c) => c.key === DUPLICATE_COLUMN && c.kind === "action") ? DUPLICATE_COLUMN : null;
+  /** @type {{ status: string, value: any } | undefined} */
+  let dupCell;
 
   /**
    * The row's values, noting which failed (and, in a template table, which
@@ -222,6 +245,7 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
     });
     // Downstream formulas see a value only when the cell has one.
     values[col.key] = cell.status === "done" && !isEmpty(cell.value) ? cell.value : undefined;
+    if (dupKey && col.key === dupKey) dupCell = cell;
     if (cell.status === "error" && !readAsEmpty) {
       summary.errors++;
       failed.add(col.key);
@@ -345,6 +369,25 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
         continue;
       }
     }
+    // C6: a duplicate makes no paid step, and nothing paid runs before the duplicate check has (see the top of this file).
+    if (dupKey && col.key !== dupKey && impl.cache !== false) {
+      const gate = duplicateGate(dupCell);
+      if (gate) {
+        const kept = cells.get(col.key);
+        if (kept && (kept.status === "done" || kept.status === "empty")) {
+          // Kept exactly as it is, whatever its hash: the steps after it read it.
+          values[col.key] = kept.status === "done" && !isEmpty(kept.value) ? kept.value : undefined;
+          continue;
+        }
+        if ("unfinished" in gate) {
+          put(col, { status: "error", note: gate.unfinished });
+          if (!summary.retryable) summary.retryable = `${col.name ?? col.key}: ${gate.unfinished}`;
+        } else {
+          put(col, { status: "skipped", note: gate.note });
+        }
+        continue;
+      }
+    }
     const base = impl.emptyAs === "" ? emptyAsText(values) : values;
     const { scope, read } = strict ? watch(base, { waitingToo: true }) : { scope: base, read: null };
     const inputs = {};
@@ -423,7 +466,7 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
     const started = new Date();
     let res;
     try {
-      res = await impl.run({ inputs, config: col.config ?? {}, row, table, column: col, db, env, settings: config });
+      res = await impl.run({ inputs, config: col.config ?? {}, row, table, column: col, db, env, settings: config, prev: prev ?? null });
     } catch (e) {
       res = { status: "error", note: msg(e), retryable: true, run: { error: msg(e) } };
     }

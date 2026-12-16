@@ -15,18 +15,32 @@
 // A row of phase 1's companies_v1 is never worked again (D24), so it is never
 // projected either.
 //
+// C6 (migration 162): duplicate_of is the company's own row a duplicate is
+// marked under (its "Duplicate of" cell), null for every other row. A
+// duplicate is never listed (relist), and one that was listed gives its
+// listing key up: a row of the same company and office that waited "Listed
+// under another row" is listed in its place.
+//
 // Nothing here reads or writes leads.
 
 import { isLinkedinSource, LINKEDIN_LABELS } from "../aiark/linkedin-labels.mjs";
 import { CLAY_LABELS, isClaySource } from "../clay/labels.mjs";
 import { listingKeyOf } from "./company-key.mjs";
-import { COMPANY_TEMPLATE_V2 } from "./company-template-v2.mjs";
+import { DUPLICATE_COLUMN } from "./company-records.mjs";
+import { COMPANY_TEMPLATE_V2, DUPLICATE_ROW_OUTCOME } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
 import { MAPS_SOURCE } from "./maps-place.mjs";
-import { ERROR_OUTCOME, relist, WAITING_OUTCOME } from "./project-contacts.mjs";
+import { ERROR_OUTCOME, relist, relistFreedKey, WAITING_OUTCOME } from "./project-contacts.mjs";
 
-export { ERROR_OUTCOME, WAITING_OUTCOME };
+export { DUPLICATE_ROW_OUTCOME, ERROR_OUTCOME, WAITING_OUTCOME };
+/** A wanted company another row of the same company and office lists (relist's word); a duplicate is DUPLICATE_ROW_OUTCOME. */
 export const DUPLICATE_OUTCOME = "Listed under another row";
+
+/** The own row a "Duplicate of" cell names, or null. */
+function duplicateOf(v) {
+  const n = Number(v?.row_id);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
 
 const str = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
 /** C#24 may answer "N/A", kept as Clay keeps it: never a website or a domain here. */
@@ -78,23 +92,27 @@ export function companySummaryV2(values, { waiting = false, failed = false } = {
     // The listing key (domain|STATE|cityKey), as before; the company key of C6 and C7 is another (company-key.mjs).
     company_key: listingKeyOf({ domain, state, city }),
     search_text: [company, domain, city, state].filter(Boolean).join(" ").toLowerCase().slice(0, 1_000),
+    // C6: the own row this row is a duplicate of (its "Duplicate of" cell), or null.
+    duplicate_of: duplicateOf(v[DUPLICATE_COLUMN]),
   };
 }
 
+// old: the row's listing as it was before this write, for a duplicate that gives its listing key up.
 const UPSERT = `
   WITH ok AS (SELECT 1 FROM enrich_rows WHERE id = $1 AND claim_token = $2),
+  old AS (SELECT listed, company_key FROM enrich_companies WHERE row_id = $1),
   x AS (
     SELECT * FROM jsonb_to_record($3::jsonb) AS x(
       table_id uuid, client_tag text, source text, template text, aiark_id text, company text, domain text, website text,
       city text, state text, country text, address text, phone text, industry text, employees text, passes boolean,
-      never_contact boolean, outcome text, company_key text, search_text text)
+      never_contact boolean, outcome text, company_key text, search_text text, duplicate_of bigint)
   )
   INSERT INTO enrich_companies AS e (
     row_id, table_id, client_tag, source, template, aiark_id, company, domain, website, city, state, country, address, phone,
-    industry, employees, passes, never_contact, outcome, listed, company_key, search_text, updated_at)
+    industry, employees, passes, never_contact, outcome, listed, company_key, search_text, duplicate_of, updated_at)
   SELECT $1, x.table_id, x.client_tag, x.source, x.template, x.aiark_id, x.company, x.domain, x.website, x.city, x.state,
          x.country, x.address, x.phone, x.industry, x.employees, coalesce(x.passes, false), coalesce(x.never_contact, false),
-         x.outcome, false, x.company_key, coalesce(x.search_text, ''), now()
+         x.outcome, false, x.company_key, coalesce(x.search_text, ''), x.duplicate_of, now()
     FROM x WHERE EXISTS (SELECT 1 FROM ok)
   ON CONFLICT (row_id) DO UPDATE
     SET table_id = EXCLUDED.table_id, client_tag = EXCLUDED.client_tag, source = EXCLUDED.source,
@@ -102,12 +120,15 @@ const UPSERT = `
         website = EXCLUDED.website, city = EXCLUDED.city, state = EXCLUDED.state, country = EXCLUDED.country,
         address = EXCLUDED.address, phone = EXCLUDED.phone, industry = EXCLUDED.industry, employees = EXCLUDED.employees,
         passes = EXCLUDED.passes, never_contact = EXCLUDED.never_contact, outcome = EXCLUDED.outcome,
-        company_key = EXCLUDED.company_key, search_text = EXCLUDED.search_text, updated_at = now()
-  RETURNING row_id`;
+        company_key = EXCLUDED.company_key, search_text = EXCLUDED.search_text, duplicate_of = EXCLUDED.duplicate_of,
+        updated_at = now()
+  RETURNING row_id, (SELECT listed FROM old) AS was_listed, (SELECT company_key FROM old) AS was_key`;
 
 /**
  * Writes one Companies (pipeline) row's summary, only while the worker still
- * holds the row, then lists or unlists it from its contacts (relist).
+ * holds the row, then lists or unlists it from its contacts (relist). A
+ * duplicate that was listed gives its listing key up to a row of the same
+ * company and office that waited "Listed under another row" (relistFreedKey).
  * Returns { written, listed, outcome }: the outcome the tab shows.
  *
  * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db
@@ -120,5 +141,8 @@ export async function projectCompanyV2(db, { rowId, claimToken, tableId, clientT
   const { rows } = await db.query(UPSERT, [rowId, claimToken, JSON.stringify(summary)]);
   if (!rows[0]) return { written: false, listed: null, outcome: null };
   const { listed, outcome } = await relist(db, rowId, { base: summary.outcome });
+  if (summary.duplicate_of && rows[0].was_listed === true && !listed && rows[0].was_key) {
+    await relistFreedKey(db, { clientTag, key: rows[0].was_key, except: rowId });
+  }
   return { written: true, listed, outcome };
 }

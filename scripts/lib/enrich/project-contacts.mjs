@@ -4,11 +4,14 @@
 // claim token, and the listing of the company they belong to (2A.8).
 //
 // A company is listed when it passes the client's rules, is not on the
-// never-contact list, is not in error, and has at least one usable general
-// email or usable person email (held ones included). The same company and
-// office (company_key) is listed once. relist() recomputes it in one
+// never-contact list, is not in error, is not a duplicate of another row (C6,
+// migration 162: enrich_companies.duplicate_of), and has at least one usable
+// general email or usable person email (held ones included). The same company
+// and office (company_key) is listed once. relist() recomputes it in one
 // statement; projectCompanyV2() and projectContact() both call it, and the
-// company's enrich_companies row lock orders them.
+// company's enrich_companies row lock orders them. relistFreedKey() lists a row
+// that waited "Listed under another row" once the row listed on its key gives
+// the key up (a duplicate does).
 //
 // Nothing here reads or writes leads.
 
@@ -158,6 +161,9 @@ export async function projectContact(db, { rowId, claimToken, tableId, clientTag
   if (str(values?.found_by) === UPLOAD_FOUND_BY) return { written: false, listed: null, why: "An upload's row" };
   const s = contactSummary(kind, values, { waiting, failed });
   if (!s.company_row_id) return { written: false, listed: null, why: "The row has no company_row input" };
+  // C6: a duplicate's contact stays under the duplicate, which relist never lists. Putting it under the company's own
+  // row instead (company_row_id from the duplicate's enrich_companies.duplicate_of, then relisting both) is build
+  // stage 10, waiting for the owner's answer; this is the one place it would change.
   const { rows } = await db.query(UPSERT, [rowId, claimToken, JSON.stringify({ ...s, table_id: tableId, client_tag: clientTag, kind })]);
   if (!rows[0]) return { written: false, listed: null, why: "The row is no longer held by this worker" };
   const { listed } = await relist(db, s.company_row_id);
@@ -207,7 +213,7 @@ const RELIST = `
   ),
   w AS (
     SELECT b.row_id, b.client_tag, b.company_key, b.base, n.*,
-           coalesce(b.passes, false) AND NOT b.never_contact AND b.base <> 'Error'
+           coalesce(b.passes, false) AND NOT b.never_contact AND b.base <> 'Error' AND b.duplicate_of IS NULL
              AND n.general_emails + n.people_emails + n.people_held > 0 AS wanted
       FROM b, n
   ),
@@ -262,4 +268,26 @@ export async function relist(db, companyRowId, { base = null } = {}) {
       throw e;
     }
   }
+}
+
+/**
+ * A listing key given up (a duplicate that was listed is unlisted, C6): the
+ * client's rows on that key that read "Listed under another row" are relisted,
+ * oldest first, until one is listed (the key lists one row). Found through the
+ * (client_tag, outcome) index. Returns how many were listed (0 or 1).
+ *
+ * @param {Db} db
+ * @param {{ clientTag: string, key: string, except?: number | string | null }} opts
+ */
+export async function relistFreedKey(db, { clientTag, key, except = null }) {
+  const { rows } = await db.query(
+    `SELECT row_id FROM enrich_companies
+      WHERE client_tag = $1 AND outcome = $2 AND company_key = $3 AND row_id <> coalesce($4::bigint, 0)
+      ORDER BY row_id LIMIT 20`,
+    [clientTag, LISTED_WORDS.taken, key, except]
+  );
+  for (const r of rows) {
+    if ((await relist(db, r.row_id)).listed) return 1;
+  }
+  return 0;
 }

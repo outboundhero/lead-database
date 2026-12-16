@@ -467,7 +467,7 @@ export const ACTIONS = {
   ai_web: { run: aiWeb, cache: true, emptyAs: "" },
   later: { run: later, cache: false },
   ...CLIENT_ACTIONS, // AI Ark run tables: lead_lookup, client_area, client_exclusions
-  ...COMPANY_ACTIONS, // the Companies template's phase 1 checks: client_office, held_general_email
+  ...COMPANY_ACTIONS, // the Companies template's phase 1 checks: client_office, held_general_email; company_record (C6)
   ...PIPELINE_ACTIONS, // the pipeline templates (pipeline-actions.mjs): write-tos, Reoon, the finders, Enrichley, people
   ...FIT_ACTIONS, // fit_lookup (fit-keys.mjs): the shared fit score on a Companies (pipeline) row, free
 };

@@ -12,6 +12,9 @@
 //   held_general_email  free   a general inbox for this company the database
 //                              already holds: role addresses at its domain, then
 //                              general-inbox leads at the same company and office
+//   company_record      free   the "Duplicate of" step (C6, migration 162,
+//                              company-records.mjs): the company's own row, or
+//                              the row this one is a duplicate of
 //
 // Reoon: reoonVerifyRaw() is the one paid check (pipeline-actions.mjs
 // reoon_verify), inside this process's one pool of slots and one balance
@@ -24,6 +27,7 @@
 import { findState } from "../aiark/geo.mjs";
 import { stateHalves } from "../aiark/company-filters.mjs";
 import { companyAsHeld, FREE_MAIL, geoFor, heldAddresses, judgePlace, targetingFor } from "./client-checks.mjs";
+import { COMPANY_RECORD_ACTIONS } from "./company-records.mjs";
 import { bareDomain } from "./domain.mjs";
 import { CAP_NOT_SET, CAP_REACHED, spendAllowed, VENDOR_SPEND_KINDS } from "./spend.mjs";
 
@@ -556,6 +560,7 @@ export async function reoonVerifyRaw(email, env) {
 export const COMPANY_ACTIONS = {
   client_office: { run: clientOffice, cache: false },
   held_general_email: { run: heldGeneralEmail, cache: false },
+  ...COMPANY_RECORD_ACTIONS, // company_record: the "Duplicate of" step (C6)
 };
 
 /** For tests: forget the Reoon balance read and free every check slot. */

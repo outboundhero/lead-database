@@ -12,8 +12,10 @@
 // Order of work (the engine follows the dependencies): the office and the
 // client's rules (phase 1), the brand check C#16, the inclusion keyword
 // filter C#69 (an extension column, compiled only when the originals hold it)
-// and the Master Filter C#17,
-// the database check (held inbox, never contact, named people held: C#13 SAFE
+// and the Master Filter C#17, the duplicate check (ours, "Duplicate of", C6,
+// migration 162: behind the company_duplicates switch; a duplicate makes no
+// paid step, engine.mjs), the database check (held inbox, never contact, named
+// people held: C#13 SAFE
 // TO RUN), the website chain C#24 to C#29, the first general email (C#30's
 // place: a held inbox, else AI Ark's email once Reoon approves it by G#40's
 // rule), C#31 then C#32, C#34 and C#36 (each address its own row of the General
@@ -30,6 +32,7 @@ import { INBOX_INPUT_KEYS } from "./inbox-template.mjs";
 import { PEOPLE_INPUT_KEYS, PEOPLE_REFS, PEOPLE_WRITERS, PEOPLE_WRITTEN_KEYS, writtenKey } from "./people-template.mjs";
 import { INBOX_REFS } from "./inbox-template.mjs";
 import { PAGE_READ_COLUMNS } from "./page-read.mjs";
+import { DUPLICATE_COLUMN, DUPLICATE_FLAG } from "./company-records.mjs";
 
 export const COMPANY_TEMPLATE_V2 = "companies_v2";
 /** The same name as phase 1's table: a client with a companies_v1 table is refused until the owner decides (D24). */
@@ -165,6 +168,12 @@ export const COMPANY_COLUMNS_V2 = Object.freeze([
   },
   { key: "master_filter", from: "C#17", kind: "formula" },
   { key: "passes_filters", from: "T#23", change: true, kind: "formula", formula: "{{master_filter}} === true" },
+  {
+    // Right after the client's rules, so it runs before every paid step (the engine's gate fails closed otherwise).
+    key: DUPLICATE_COLUMN, from: null, kind: "action", action: "company_record", flag: [DUPLICATE_FLAG], run_if: null,
+    inputs: { company: "{{company}}", city: "{{use_city}}", state: "{{use_state}}", domain: "{{domain}}", passes: "{{passes_filters}}" },
+    note: "C6 (migration 162), behind the company_duplicates switch. Free and never cached: it looks the company up on every pass.",
+  },
   { key: "held_email", from: "T#24", kind: "action", action: "held_general_email" },
   { key: "held_usable", from: "T#25", kind: "formula" },
   { key: "never_contact", from: "T#26", kind: "formula" },
@@ -255,6 +264,13 @@ export const COMPANY_RUN_IF_CHANGES = Object.freeze({
   },
 });
 
+/**
+ * A duplicate's outcome (C6, migration 162): another row of the client is the company's own row. It comes after the
+ * client's rules, so a duplicate that doesn't pass them keeps its own reason (the review's nit 5); the engine's gate
+ * reads the "Duplicate of" cell itself, not this line.
+ */
+export const DUPLICATE_ROW_OUTCOME = "Duplicate of another row";
+
 /** The company's own result (ours), the first that applies. The projection adds what its inboxes and people found. */
 export const COMPANY_OUTCOMES = Object.freeze([
   "Outside the client's area",
@@ -263,6 +279,7 @@ export const COMPANY_OUTCOMES = Object.freeze([
   "No inclusion keyword matched",
   "Stopped by the client's filters",
   "On the never-contact list",
+  DUPLICATE_ROW_OUTCOME,
   "General inbox already in the database",
   "People already in the database",
   "General emails sent to checks",
@@ -283,6 +300,7 @@ const COMPANY_OUTCOME_LINES = Object.freeze([
   INCLUSION_OUTCOME_LINE,
   `: {{passes_filters}} === false ? "Stopped by the client's filters"`,
   `: {{never_contact}} ? "On the never-contact list"`,
+  `: {{${DUPLICATE_COLUMN}}}?.row_id ? "${DUPLICATE_ROW_OUTCOME}"`,
   `: {{held_usable}} ? "General inbox already in the database"`,
   `: {{held_people}}?.count > 0 ? "People already in the database"`,
   `: {{general_email_write_to}}?.written > 0 ? "General emails sent to checks"`,
@@ -434,6 +452,11 @@ const PHASE1 = {
 
 /** Names and descriptions of our own columns (from: null). */
 const OURS = {
+  [DUPLICATE_COLUMN]: {
+    name: "Duplicate of", data_type: "json", provider: "Company records",
+    description:
+      "Another row of this client with the same name, city and state (the street doesn't count; with no name, the same website, city and state; with no city or state, the same name and the same website) is the company's own row: this row reads \"Duplicate of row N\" and makes no paid step, and an answer it already has is kept. The first row worked that passes the client's rules is the company's own row; a row that passes takes over from one deleted or stopped with an error, and the rows marked under a company are worked again when its own row stops passing or changes. A reviewer can split a company (\"not the same company\"). Switched off: company_duplicates while the client is not on the duplicate check. Nothing is deleted.",
+  },
   held_people: { name: "People held in the database", data_type: "json", provider: "Lead database" },
   people_at_company: { name: "People at the company", data_type: "json", provider: "AI Ark" },
   company_outcome: { name: "Outcome", data_type: "text", formula: COMPANY_OUTCOME_FORMULA, description: "The company's own result. The Companies tab shows what its inboxes and people found when it is listed." },

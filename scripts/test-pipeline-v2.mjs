@@ -36,10 +36,16 @@
 //   F. personalisation, switched off and on
 //   G. text Postgres refuses inside jsonb (a NUL, a lone half of a surrogate pair) made safe
 //      before a row's cells (a formula's objects too), run records and shared answers are saved
+//   C12. duplicate rows (C6, migration 162): the "Duplicate of" step switched off and on, the claim (two rows at
+//      once, the no-name and no-place forms), the engine's gate (no paid call, saved answers kept, forcing never
+//      passes, it fails closed, the column first, no column no gate), the takeovers and re-queues whatever the
+//      order (own row stops passing, moves, is deleted, is parked in error; a running or held duplicate), a
+//      reviewer's split, and the listing (a duplicate is never listed; its own row is). Needs 162 applied; the
+//      shared sites' stamp is written for the run when there is none, and put back
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
-import { checker, dropPaidKeys, installNet, localDatabaseUrl, seedFixtureVariant, WORKER_SQL, workRow } from "./fixtures/test-support.mjs";
+import { checker, dropPaidKeys, installNet, localDatabaseUrl, seedFixtureVariant, tableDef, WORKER_SQL, workRow } from "./fixtures/test-support.mjs";
 import { FIXTURE_MARKER } from "./fixtures/clay-originals/fixtures.mjs";
 import { ensurePipelineTables } from "./lib/enrich/templates.mjs";
 import { companyInputs, SOURCE_BOUGHT } from "./lib/enrich/company-template.mjs";
@@ -56,6 +62,13 @@ import { companyOutcomeFormula, COMPANY_OUTCOMES } from "./lib/enrich/company-te
 import { jsonbSafe, jsonbText } from "./lib/enrich/jsonb.mjs";
 import { clayCompanyInputs, clayPersonInputs, matchedJobAt, officePlaceOf, personCompanyInputs, personSourceObject } from "./lib/clay/map.mjs";
 import { CLAY_LABELS } from "./lib/clay/labels.mjs";
+import { ACTIONS } from "./lib/enrich/actions.mjs";
+import { companyKeyOf, keyName } from "./lib/enrich/company-key.mjs";
+import { resetKeyListsCache, SHARED_SITES_STAMP_KEY } from "./lib/enrich/company-key-lists.mjs";
+import {
+  addCompanySplit, DUPLICATE_CHECK_UNFINISHED, duplicateGate, removeCompanySplit, sweepCompanyDuplicates,
+} from "./lib/enrich/company-records.mjs";
+import { companySummaryV2, DUPLICATE_ROW_OUTCOME } from "./lib/enrich/project-company.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -78,6 +91,8 @@ const A = tag("A"); // company steps only, Springfield and Peoria, "janitorial" 
 const B = tag("B"); // the same places: shared answers
 const P = tag("P"); // people on, AI searches on
 const Q = tag("Q"); // people on, AI searches off
+const D = tag("D"); // C12: duplicate rows, Springfield and Peoria, "pvexcludeme" excluded
+const E = tag("E"); // C12: duplicate rows, the whole of Illinois (a row with no city can pass)
 const KEYS = { OPENAI_API_KEY: "made-up-openai-key", ENRICH_REOON_API_KEY: "made-up-reoon-key" };
 const FINDER_KEYS = {
   FINDYMAIL_API_KEY: "made-up-findymail-0001", PROSPEO_API_KEY: "made-up-prospeo-0002",
@@ -182,6 +197,7 @@ const HIGH_CAPS = {
 let SA;
 let SP;
 let SQ;
+let SDUP; // SA with the duplicate check on for D and E
 const settingsFor = (t) => (t === P ? SP : t === Q ? SQ : SA);
 
 const work = (rowId, { env = KEYS, settings = SA } = {}) => workRow(pool, net, rowId, { env, settings });
@@ -1329,6 +1345,373 @@ async function partG() {
     ferr?.message ?? JSON.stringify({ status: fw?.status, cut: fcells.cut, parsed: fcells.parsed }));
 }
 
+// ── C12. Duplicate rows (C6, migration 162) ─────────────────────────────────
+
+const OAK = { ...SPRINGFIELD, street: "200 Oak Avenue", postal_code: "62702" };
+const NO_CITY = { street: "400 Elm Street", state: "Illinois", country: "United States", postal_code: "62703" };
+const keyOf = (record, city = "Springfield", state = "IL") => /** @type {string} */ (companyKeyOf({ company: nameOf(record), city, state })?.key);
+const recordOf = (t, key) => one(`SELECT row_id::text AS row_id, passes FROM enrich_company_records WHERE client_tag = $1 AND key = $2`, [t, key]);
+const markOf = (rowId) =>
+  one(`SELECT client_tag, key, holder_row_id::text AS holder, passes, recheck_at FROM enrich_company_duplicates WHERE row_id = $1`, [rowId]);
+const statusOf = async (rowId) => (await one(`SELECT run_status FROM enrich_rows WHERE id = $1`, [rowId]))?.run_status;
+const requeueIds = (ids, force = null) =>
+  pool.query(`UPDATE enrich_rows SET run_status = 'queued', next_run_at = now(), attempts = 0, run_force = $2::text[] WHERE id = ANY($1::bigint[])`, [ids, force]);
+const setInput = (rowId, key, value) =>
+  pool.query(`UPDATE enrich_cells SET value = to_jsonb($3::text), display = left($3, 300) WHERE row_id = $1 AND column_key = $2`, [rowId, key, value]);
+/** Every provider call a pass made (the free Reoon balance read aside). */
+const paidCalls = (w) => Object.entries(w.paid).filter(([k]) => k !== "balance").reduce((n, [, v]) => n + v, 0);
+const own = (cell) => cell?.status === "empty" && /company's own row/.test(cell.note ?? "");
+
+async function partC12() {
+  // The shared sites' list must be loaded for the no-name and no-place keys: a stamp for the run when there is none.
+  if (!(await one(`SELECT 1 AS ok FROM enrich_settings WHERE key = $1`, [SHARED_SITES_STAMP_KEY]))) {
+    await pool.query(`INSERT INTO enrich_settings (key, value) VALUES ($1, $2::jsonb)`, [
+      SHARED_SITES_STAMP_KEY, JSON.stringify({ refreshed_at: new Date().toISOString(), domains: 0, rows_read: 0, names_over: 3, test: "pvtest" }),
+    ]);
+  }
+  resetKeyListsCache();
+  const { columns: compiled } = await tableDef(pool, tables[D].companies);
+  const paidKeys = compiled.filter((c) => c.kind === "action" && ACTIONS[c.action]?.cache !== false).map((c) => c.key);
+  const paidCells = (rowId) =>
+    all(`SELECT column_key, status, value, note, input_hash, runs FROM enrich_cells WHERE row_id = $1 AND column_key = ANY($2::text[]) ORDER BY column_key`, [rowId, paidKeys]);
+
+  section("C12a. The duplicate check switched off (the default): nothing is checked, and a second row of a company pays as today");
+  const offA = company("dpoff1", "Acme Switchoff Dental");
+  const offB = company("dpoff2", "Acme Switchoff Dental", { hq: OAK });
+  plan("C31", offA, { company_emails_found: "N/A" });
+  const a1 = await runCompany(D, offA, { settings: SA });
+  const a2 = await runCompany(D, offB, { settings: SA });
+  check("the 'Duplicate of' cell reads 'Switched off: company_duplicates'",
+    [a1, a2].every((x) => x.cells.duplicate_of?.status === "skipped" && x.cells.duplicate_of.note === "Switched off: company_duplicates"), JSON.stringify(a2.cells.duplicate_of));
+  check("the second row with the same name, city and state at another street pays as today", a2.w.paid.openai > 0 && a2.w.paid.probe > 0, JSON.stringify(a2.w.paid));
+  check("no record or mark is written, and neither row is marked on the Companies tab",
+    !(await recordOf(D, keyOf(offA))) && !(await markOf(a2.rowId)) && a1.s.duplicate_of === null && a2.s.duplicate_of === null);
+
+  section("C12b. Switched on: the first row worked is the company's own row; a later one is its duplicate and pays for nothing");
+  const ownCo = company("dpown", "Acme Dupe Dental");
+  const dupCo = company("dpdup", "Acme Dupe Dental.", { hq: OAK });
+  plan("C31", ownCo, { company_emails_found: "N/A" });
+  const o = await runCompany(D, ownCo, { settings: SDUP });
+  const k1 = keyOf(ownCo);
+  check("the own row: an empty cell with its note, and one record that passes",
+    o.cells.duplicate_of?.status === "empty" && o.cells.duplicate_of.note === "This row is the company's own row: no earlier row of this client has the same name, city and state." &&
+      (await recordOf(D, k1))?.row_id === String(o.rowId) && (await recordOf(D, k1))?.passes === true && o.s.duplicate_of === null && o.w.paid.probe > 0,
+    JSON.stringify({ cell: o.cells.duplicate_of, record: await recordOf(D, k1) }));
+  const d = await runCompany(D, dupCo, { settings: SDUP });
+  const dc = d.cells.duplicate_of;
+  check("'Acme Dupe Dental.' at another street reads 'Duplicate of row <own>', its note naming the name, city and state",
+    dc?.status === "done" && dc.value?.row_id === o.rowId && dc.value.key === k1 && dc.value.rule === "n1" &&
+      dc.note === `Same company as row ${o.rowId}: the same name, city and state (${nameOf(dupCo)}, Springfield, IL), whatever the street. This row makes no paid step; nothing on it is deleted.`,
+    JSON.stringify(dc));
+  check("its Outcome is 'Duplicate of another row'; on the Companies tab it is marked under its own row and not listed",
+    valueOf(d.cells, "company_outcome") === DUPLICATE_ROW_OUTCOME && d.s.outcome === DUPLICATE_ROW_OUTCOME && Number(d.s.duplicate_of) === o.rowId && d.s.listed === false,
+    JSON.stringify({ outcome: d.s.outcome, dup: d.s.duplicate_of }));
+  const dPaid = await paidCells(d.rowId);
+  check("no paid call of any kind (OpenAI, Reoon, websites, pages, DNS, finders), and no inbox row",
+    paidCalls(d.w) === 0 && d.followers.length === 0 && d.inboxes.length === 0, JSON.stringify(d.w.paid));
+  check("every paid step is skipped, none ran; the website check and the second email search say why",
+    dPaid.length === paidKeys.length && dPaid.every((c) => c.status === "skipped" && c.runs === 0) &&
+      d.cells.check_if_url_is_valid?.note === `Not run: this row is a duplicate of row ${o.rowId}` &&
+      [`Not run: this row is a duplicate of row ${o.rowId}`, "Run condition not met"].includes(d.cells.email_extraction_claygent_2?.note ?? ""),
+    JSON.stringify(dPaid.map((c) => [c.column_key, c.status, c.note])));
+  check("the free database checks still run (held inbox, held people)",
+    ["held_email", "held_people"].every((k) => d.cells[k] && d.cells[k].status !== "skipped" && !/duplicate/.test(d.cells[k].note ?? "")),
+    JSON.stringify([d.cells.held_email, d.cells.held_people]));
+  check("the mark: under the key, its own row, passing", JSON.stringify(await markOf(d.rowId)) === JSON.stringify({ client_tag: D, key: k1, holder: String(o.rowId), passes: true, recheck_at: null }));
+  const elsewhere = await runCompany(D, company("dpother", "Acme Dupe Dental", { hq: PEORIA }), { settings: SDUP });
+  const the = await runCompany(D, company("dpthe", "The Acme Dupe Dental"), { settings: SDUP });
+  const away = await runCompany(D, company("dpaway", "Acme Dupe Dental", { hq: BISMARCK }), { settings: SDUP });
+  check("not duplicates: the same name in another town, and 'The Acme Dupe Dental' (each its own row)", own(elsewhere.cells.duplicate_of) && own(the.cells.duplicate_of));
+  check("the same name in another state is outside the client's area: no record, no mark, and its note says why",
+    away.s.passes === false && away.cells.duplicate_of?.status === "empty" && /^Not a duplicate: no row of this client that passes the client's rules/.test(away.cells.duplicate_of.note ?? "") &&
+      !(await markOf(away.rowId)) && !(await one(`SELECT 1 AS x FROM enrich_company_records WHERE row_id = $1`, [away.rowId])) && away.s.outcome === "Outside the client's area",
+    JSON.stringify(away.cells.duplicate_of));
+
+  section("C12c. Two rows of one company worked at once: one own row");
+  const twinA = company("dptwin1", "Acme Twin Dental");
+  const twinB = company("dptwin2", "Acme Twin Dental", { hq: OAK });
+  plan("C31", twinA, { company_emails_found: "N/A" });
+  const ta = await addCompanyRow(D, twinA);
+  const tb = await addCompanyRow(D, twinB);
+  const [wa, wb] = await Promise.all([work(ta, { settings: SDUP }), work(tb, { settings: SDUP })]);
+  await drain(D, { settings: SDUP });
+  const twinRecords = await all(`SELECT row_id::text AS row_id FROM enrich_company_records WHERE client_tag = $1 AND key = $2`, [D, keyOf(twinA)]);
+  const twinMarks = [await markOf(ta), await markOf(tb)].filter(Boolean);
+  // The calls a pass counts overlap when two passes run at once, so what ran is read from the duplicate's cells.
+  const twinDupPaid = await paidCells((await markOf(ta)) ? ta : tb);
+  check("exactly one record, and the other row is its duplicate, none of whose paid steps ran",
+    twinRecords.length === 1 && twinMarks.length === 1 && twinMarks[0].holder === twinRecords[0].row_id &&
+      [wa, wb].filter((w) => w.values.duplicate_of?.row_id).length === 1 && twinDupPaid.length > 0 && twinDupPaid.every((c) => c.runs === 0 && c.status === "skipped"),
+    JSON.stringify({ twinRecords, twinMarks }));
+
+  section("C12d. The gate: saved answers kept, forcing never passes, it fails closed, the column comes first, no column no gate");
+  const keptCo = company("dpkept1", "Acme Kept Dental");
+  plan("C31", keptCo, { company_emails_found: "N/A" });
+  const kept = await runCompany(D, keptCo, { settings: SA }); // paid with the check off: no record
+  const keptOwn = await runCompany(D, company("dpkept2", "Acme Kept Dental", { hq: OAK }), { settings: SDUP }); // the first row with it on
+  await pool.query(`UPDATE enrich_cells SET input_hash = 'stale-pvtest' WHERE row_id = $1 AND column_key = ANY($2::text[]) AND status IN ('done', 'empty')`, [kept.rowId, paidKeys]);
+  const saved = (rows) => JSON.stringify(rows.filter((c) => c.status === "done" || c.status === "empty"));
+  const keptBefore = await paidCells(kept.rowId);
+  await requeueIds([kept.rowId]);
+  const kw = await work(kept.rowId, { settings: SDUP });
+  const keptAfter = await paidCells(kept.rowId);
+  check("a row that paid with the check off and is marked later keeps its saved answers exactly (their hashes stale), with no call",
+    kw.values.duplicate_of?.row_id === keptOwn.rowId && paidCalls(kw) === 0 && saved(keptAfter) === saved(keptBefore) &&
+      keptBefore.some((c) => c.column_key === "email_extraction_claygent" && c.status === "done" && c.input_hash === "stale-pvtest"),
+    JSON.stringify({ paid: kw.paid, before: saved(keptBefore).slice(0, 300), after: saved(keptAfter).slice(0, 300) }));
+  check("... and it reads 'Duplicate of another row', unlisted", (await summaryOf(kept.rowId)).outcome === DUPLICATE_ROW_OUTCOME && (await summaryOf(kept.rowId)).listed === false);
+  for (const force of [["*"], ["email_extraction_claygent"], ["check_if_url_is_valid"]]) {
+    await requeueIds([kept.rowId], force);
+    const f = await work(kept.rowId, { settings: SDUP });
+    check(`a forced re-run (${force.join()}) of a duplicate makes no call`, paidCalls(f) === 0 && f.values.duplicate_of?.row_id === keptOwn.rowId && saved(await paidCells(kept.rowId)) === saved(keptBefore), JSON.stringify(f.paid));
+  }
+
+  // Fails closed: a database that refuses the claim.
+  const stub = {
+    query: (sql, params) =>
+      /enrich_company_records/.test(sql) ? Promise.reject(Object.assign(new Error("made-up outage"), { code: "57P01" })) : pool.query(sql, params),
+  };
+  const { table: dTable } = await tableDef(pool, tables[D].companies);
+  const inMemory = async (rowId, { columns = compiled, db = stub } = {}) => {
+    const stored = new Map((await all(`SELECT column_key, status, value, display, note, input_hash FROM enrich_cells WHERE row_id = $1`, [rowId])).map((c) => [c.column_key, c]));
+    const changed = new Map();
+    const before = { ...net.calls };
+    const out = await runRow({
+      row: { id: String(rowId), created_at: new Date(), run_force: null, next_run_at: new Date() }, table: dTable, columns, cells: stored, env: KEYS, db,
+      settings: SDUP, hooks: { changed: (k, c) => changed.set(k, c) },
+    });
+    const calls = Object.keys(net.calls).filter((k) => k !== "balance").reduce((n, k) => n + net.calls[k] - before[k], 0);
+    return { out, changed, calls };
+  };
+  const failRow = await addCompanyRow(D, company("dpfail", "Acme Fail Dental"));
+  const fc = await inMemory(failRow);
+  check("a claim the database refuses: the 'Duplicate of' cell is an error, retried",
+    fc.changed.get("duplicate_of")?.status === "error" && /^The duplicate check could not be done: made-up outage/.test(fc.changed.get("duplicate_of")?.note ?? "") && Boolean(fc.out.retryable),
+    JSON.stringify(fc.changed.get("duplicate_of")));
+  check("... a paid step that would run is an error too, 'not finished', with no call of any kind",
+    fc.changed.get("check_if_url_is_valid")?.status === "error" && fc.changed.get("check_if_url_is_valid")?.note === DUPLICATE_CHECK_UNFINISHED && fc.calls === 0,
+    JSON.stringify({ c27: fc.changed.get("check_if_url_is_valid"), calls: fc.calls }));
+  const fk = await inMemory(kept.rowId);
+  check("... a row with saved answers keeps them as they are (none rewritten), with no call",
+    fk.changed.get("duplicate_of")?.status === "error" && fk.calls === 0 &&
+      ["check_if_url_is_valid", "email_extraction_claygent", "email_extraction_claygent_2"].every((k) => !fk.changed.has(k)),
+    JSON.stringify([...fk.changed.keys()]));
+  const keys = compiled.map((c) => c.key);
+  const dupAt = keys.indexOf("duplicate_of");
+  const paidAt = paidKeys.map((k) => keys.indexOf(k));
+  check("in the compiled table, order() puts 'Duplicate of' before every action that is not free",
+    dupAt > keys.indexOf("passes_filters") && paidKeys.length >= 8 && paidAt.every((i) => i > dupAt), JSON.stringify({ dupAt, first: Math.min(...paidAt) }));
+  const col = compiled.find((c) => c.key === "duplicate_of");
+  check("the column: company_record, behind company_duplicates, reading the name, office, domain and the client's rules, with no run condition",
+    col?.action === "company_record" && JSON.stringify(col.config?.flag) === '["company_duplicates"]' && col.run_if === null && col.name === "Duplicate of" &&
+      col.provider === "Company records" && JSON.stringify(Object.keys(col.inputs ?? {}).sort()) === '["city","company","domain","passes","state"]' && ACTIONS.company_record?.cache === false,
+    JSON.stringify(col));
+  const noCol = await addCompanyRow(D, company("dpnocol", "Acme Kept Dental", { hq: { ...SPRINGFIELD, street: "300 Pine Road" } }));
+  const nc = await inMemory(noCol, { columns: compiled.filter((c) => c.key !== "duplicate_of"), db: pool });
+  check("a table without the column has no gate: the same company's row pays",
+    nc.calls > 0 && ![...nc.changed.values()].some((c) => /duplicate/.test(c.note ?? "")), JSON.stringify({ calls: nc.calls }));
+
+  section("C12e. Takeovers and re-queues (fix a): the company keeps a worked row, whatever order the rows are worked in");
+  /** An own row (100 Main Street) and its duplicate (200 Oak Avenue), both passing. */
+  const pair = async (slug, name) => {
+    const a = company(`${slug}1`, name);
+    plan("C31", a, { company_emails_found: "N/A" });
+    const A = await runCompany(D, a, { settings: SDUP });
+    const B = await runCompany(D, company(`${slug}2`, name, { hq: OAK }), { settings: SDUP });
+    return { a, A: A.rowId, B: B.rowId, key: keyOf(a), okAtStart: B.cells.duplicate_of?.value?.row_id === A.rowId };
+  };
+  const exclude = (p) => setInput(p.A, "description", `${nameOf(p.a)} is a pvexcludeme business.`);
+
+  const p1 = await pair("dpstop", "Acme Stop Dental");
+  await exclude(p1);
+  await requeueIds([p1.A, p1.B]); // Run all after the client's rules changed
+  const p1b = await work(p1.B, { settings: SDUP });
+  check("own row stops passing, its duplicate worked first: the duplicate still reads its own row", p1.okAtStart && p1b.values.duplicate_of?.row_id === p1.A);
+  const p1a = await work(p1.A, { settings: SDUP });
+  check("... the own row, worked next, no longer passes: it gives the company up, and the duplicate is queued at once",
+    p1a.values.passes_filters === false && !(await recordOf(D, p1.key)) && (await statusOf(p1.B)) === "queued" &&
+      /^Not a duplicate: no row of this client that passes/.test(p1a.cell("duplicate_of")?.note ?? ""), JSON.stringify(p1a.cell("duplicate_of")));
+  const p1c = await work(p1.B, { settings: SDUP });
+  check("... worked again, the duplicate is the company's own row, says why, and works its paid steps",
+    p1c.cell("duplicate_of")?.status === "empty" &&
+      p1c.cell("duplicate_of")?.note === `This row is now the company's own row: row ${p1.A}, its own row before, gave it up (it stopped passing the client's rules, or its name or place changed).` &&
+      (await recordOf(D, p1.key))?.row_id === String(p1.B) && !(await markOf(p1.B)) && p1c.paid.probe > 0 && (await summaryOf(p1.B)).duplicate_of === null,
+    JSON.stringify({ cell: p1c.cell("duplicate_of"), paid: p1c.paid }));
+  const q1 = await pair("dpstop2", "Acme Stop Two Dental");
+  await exclude(q1);
+  await requeueIds([q1.A, q1.B]);
+  await work(q1.A, { settings: SDUP }); // the own row first this time
+  const q1b = await work(q1.B, { settings: SDUP });
+  check("... and in the other order the same end: the duplicate is the own row", q1.okAtStart && q1b.values.duplicate_of === undefined && (await recordOf(D, q1.key))?.row_id === String(q1.B));
+
+  const p2 = await pair("dpmove", "Acme Move Dental");
+  const moved = companyInputs(company("dpmove1", "Acme Move Dental", { hq: PEORIA }), { source: SOURCE_BOUGHT }).offices;
+  await setInput(p2.A, "offices", moved);
+  await requeueIds([p2.A, p2.B]);
+  await work(p2.B, { settings: SDUP });
+  const p2a = await work(p2.A, { settings: SDUP });
+  check("own row's office moves (to Peoria), its duplicate worked first: it holds its new key, gives the old one up, and the duplicate is queued",
+    p2.okAtStart && p2a.values.use_city === "Peoria" && (await recordOf(D, keyOf(p2.a, "Peoria")))?.row_id === String(p2.A) && !(await recordOf(D, p2.key)) &&
+      (await statusOf(p2.B)) === "queued", JSON.stringify({ city: p2a.values.use_city, status: await statusOf(p2.B) }));
+  await work(p2.B, { settings: SDUP });
+  check("... the duplicate is then the own row of the old key", (await recordOf(D, p2.key))?.row_id === String(p2.B) && !(await markOf(p2.B)));
+
+  const p3 = await pair("dpgone", "Acme Gone Dental");
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [p3.A]);
+  const s3 = await sweepCompanyDuplicates(pool, { settings: SDUP });
+  check("own row deleted: the sweep queues its passing duplicate", p3.okAtStart && (s3.why.holder_gone ?? 0) >= 1 && (await statusOf(p3.B)) === "queued", JSON.stringify(s3));
+  const p3b = await work(p3.B, { settings: SDUP });
+  check("... which takes over, saying so", p3b.cell("duplicate_of")?.note === `This row is now the company's own row: row ${p3.A} was deleted.` && (await recordOf(D, p3.key))?.row_id === String(p3.B),
+    JSON.stringify(p3b.cell("duplicate_of")));
+
+  const p4 = await pair("dperr", "Acme Error Dental");
+  const p4saved = await paidCells(p4.A);
+  await pool.query(`UPDATE enrich_rows SET run_status = 'error', last_error = 'made-up: parked' WHERE id = $1`, [p4.A]);
+  const s4 = await sweepCompanyDuplicates(pool, { settings: SDUP });
+  check("own row parked in error: the sweep queues its passing duplicate", p4.okAtStart && (s4.why.holder_error ?? 0) >= 1 && (await statusOf(p4.B)) === "queued", JSON.stringify(s4));
+  const p4b = await work(p4.B, { settings: SDUP });
+  check("... which takes over, saying so; the earlier row is marked its duplicate and queued, so it marks itself",
+    p4b.cell("duplicate_of")?.note === `This row is now the company's own row: row ${p4.A} stopped with an error.` && (await recordOf(D, p4.key))?.row_id === String(p4.B) &&
+      (await markOf(p4.A))?.holder === String(p4.B) && (await statusOf(p4.A)) === "queued", JSON.stringify(p4b.cell("duplicate_of")));
+  const p4a = await work(p4.A, { settings: SDUP });
+  check("... the earlier row reads 'Duplicate of row <new>', keeps its saved answers, pays nothing, and is unlisted",
+    p4a.values.duplicate_of?.row_id === p4.B && paidCalls(p4a) === 0 && saved(await paidCells(p4.A)) === saved(p4saved) &&
+      Number((await summaryOf(p4.A)).duplicate_of) === p4.B && (await summaryOf(p4.A)).listed === false);
+  const again = await sweepCompanyDuplicates(pool, { settings: SDUP });
+  check("a second sweep finds nothing to queue (nothing loops)", again.queued === 0 && again.split === 0, JSON.stringify(again));
+
+  const p5 = await pair("dprun", "Acme Running Dental");
+  await pool.query(`UPDATE enrich_rows SET run_status = 'running' WHERE id = $1`, [p5.B]);
+  await exclude(p5);
+  await requeueIds([p5.A]);
+  await work(p5.A, { settings: SDUP });
+  check("a duplicate running when its own row gives the company up is marked to be checked again, not queued",
+    p5.okAtStart && (await statusOf(p5.B)) === "running" && (await markOf(p5.B))?.recheck_at !== null);
+  const s5a = await sweepCompanyDuplicates(pool, { settings: SDUP });
+  check("... the sweep leaves it while it runs", (await statusOf(p5.B)) === "running" && (await markOf(p5.B))?.recheck_at !== null && !s5a.why.recheck, JSON.stringify(s5a));
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = $1`, [p5.B]);
+  const s5b = await sweepCompanyDuplicates(pool, { settings: SDUP });
+  check("... and queues it once it is done, clearing the mark", s5b.why.recheck === 1 && (await statusOf(p5.B)) === "queued" && (await markOf(p5.B))?.recheck_at === null, JSON.stringify(s5b));
+  await work(p5.B, { settings: SDUP });
+  check("... which then holds the company", (await recordOf(D, p5.key))?.row_id === String(p5.B));
+
+  const p6 = await pair("dpheld", "Acme Held Dental");
+  await pool.query(`UPDATE enrich_rows SET run_status = 'held' WHERE id = $1`, [p6.B]);
+  await exclude(p6);
+  await requeueIds([p6.A]);
+  await work(p6.A, { settings: SDUP });
+  await sweepCompanyDuplicates(pool, { settings: SDUP });
+  check("a held duplicate is never queued (only the worker's release takes a row out of held)", (await statusOf(p6.B)) === "held" && (await markOf(p6.B))?.recheck_at === null);
+
+  section("C12f. The other forms: no city or state (rule 4), no name (rule 2)");
+  const r4 = await runCompany(D, company("dpr4", "Acme Nocity Dental"), { settings: SDUP });
+  const r4row = await runCompany(D, company("dpr4", "Acme Nocity Dental", { hq: NO_CITY }), { settings: SDUP });
+  const r4c = r4row.cells.duplicate_of;
+  check("a row with no city, the same name and the same website as an own row: its duplicate (by name and website)",
+    own(r4.cells.duplicate_of) && r4c?.status === "done" && r4c.value?.row_id === r4.rowId && r4c.value.rule === "ns1" &&
+      r4c.value.key === `n1|${keyName(`Acme Nocity Dental ${RUN}`)}|IL|springfield` &&
+      r4c.note === `Same company as row ${r4.rowId}: the same name and the same website (${dom("dpr4")}). This row has no city. This row makes no paid step; nothing on it is deleted.` &&
+      r4row.s.passes === false,
+    JSON.stringify({ r4c, passes: r4row.s.passes }));
+  const r4none = await runCompany(D, company("dpr4x", "Acme Nocity Dental", { hq: NO_CITY, website: null, domain: null }), { settings: SDUP });
+  const r4fb = await runCompany(D, company("dpr4fb", "Acme Nocity Dental", { hq: NO_CITY, website: "https://www.facebook.com/acme-nocity", domain: "facebook.com" }), { settings: SDUP });
+  check("the same name with no website is not checked (a name alone is never matched); nor on a shared site",
+    r4none.cells.duplicate_of?.note === "Not checked for duplicates: no city or state, and no website of its own (a name alone is never matched)." &&
+      r4fb.cells.duplicate_of?.note === "Not checked for duplicates: no city or state, and facebook.com is a shared site (a name alone is never matched).",
+    JSON.stringify([r4none.cells.duplicate_of?.note, r4fb.cells.duplicate_of?.note]));
+  const nsKey = `ns1|${keyName(`Acme Statewide Dental ${RUN}`)}|${dom("dpe")}`;
+  const e1 = await runCompany(E, company("dpe", "Acme Statewide Dental", { hq: NO_CITY }), { settings: SDUP });
+  check("a row with no city that passes (its client takes the whole state) holds ns1|name|site", e1.s.passes === true && own(e1.cells.duplicate_of) && (await recordOf(E, nsKey))?.row_id === String(e1.rowId),
+    JSON.stringify({ passes: e1.s.passes, cell: e1.cells.duplicate_of }));
+  const e2 = await runCompany(E, company("dpe", "Acme Statewide Dental", { hq: { ...NO_CITY, street: "500 Birch Lane" } }), { settings: SDUP });
+  check("... a second such row with the same name and website is its duplicate", e2.cells.duplicate_of?.value?.row_id === e1.rowId && e2.cells.duplicate_of.value.key === nsKey);
+  const e3 = await runCompany(E, company("dpe", "Acme Statewide Dental"), { settings: SDUP }); // placed: Springfield
+  check("a placed row of the same name and website then holds its own key, and the no-city rows, queued, mark themselves its duplicates",
+    own(e3.cells.duplicate_of) && (await markOf(e1.rowId))?.holder === String(e3.rowId) && (await markOf(e2.rowId))?.holder === String(e3.rowId) && !(await recordOf(E, nsKey)),
+    JSON.stringify({ e1: await markOf(e1.rowId), e2: await markOf(e2.rowId) }));
+  const nameless = (slug, opts) => {
+    const r = company(slug, "Nameless", opts);
+    r.summary.name = "";
+    return r;
+  };
+  const n1 = await runCompany(D, nameless("dpnn", {}), { settings: SDUP });
+  const n2 = await runCompany(D, nameless("dpnn", { hq: OAK }), { settings: SDUP });
+  // A made-up domain on the shared sites' list (more than 3 names use it), read again at once.
+  await pool.query(`INSERT INTO enrich_shared_sites (domain, names) VALUES ($1, 9) ON CONFLICT (domain) DO NOTHING`, [dom("dpshared")]);
+  resetKeyListsCache();
+  const n3 = await runCompany(D, nameless("dpshared", {}), { settings: SDUP });
+  check("rule 2: two nameless rows with the same own website, city and state: the second is the first's duplicate",
+    own(n1.cells.duplicate_of) && n2.cells.duplicate_of?.value?.row_id === n1.rowId && n2.cells.duplicate_of.value.rule === "s1" &&
+      n2.cells.duplicate_of.note === `Same company as row ${n1.rowId}: no name, and the same website, city and state (${dom("dpnn")}, Springfield, IL). This row makes no paid step; nothing on it is deleted.`,
+    JSON.stringify({ n1: n1.cells.duplicate_of, n2: n2.cells.duplicate_of, passes: n1.s.passes }));
+  check("... but not on a site more than 3 names use (enrich_shared_sites)", n3.cells.duplicate_of?.note === `Not checked for duplicates: no name, and ${dom("dpshared")} is a shared site.`,
+    n3.cells.duplicate_of?.note);
+
+  section("C12g. A reviewer's 'not the same company' (fix d)");
+  const sp = await pair("dpsplit", "Acme Split Dental");
+  const added = await addCompanySplit(pool, { clientTag: D, key: sp.key, rowId: sp.B, note: "made up: not the same company" });
+  check("a row taken out of its company: written once, and the row queued",
+    sp.okAtStart && added.added && added.queued === 1 && (await statusOf(sp.B)) === "queued" && !(await addCompanySplit(pool, { clientTag: D, key: sp.key, rowId: sp.B })).added);
+  const spb = await work(sp.B, { settings: SDUP });
+  check("... it is its own company: its own row under its own key, and it works its paid steps; the company keeps its own row",
+    spb.values.duplicate_of === undefined && (await recordOf(D, `${sp.key}|r${sp.B}`))?.row_id === String(sp.B) && spb.paid.probe > 0 && (await recordOf(D, sp.key))?.row_id === String(sp.A),
+    JSON.stringify({ cell: spb.cell("duplicate_of"), paid: spb.paid }));
+  const removed = await removeCompanySplit(pool, { clientTag: D, key: sp.key, rowId: sp.B });
+  const spb2 = await work(sp.B, { settings: SDUP });
+  check("... the split taken back: the row is queued and is the own row's duplicate again",
+    removed.removed && removed.queued === 1 && spb2.values.duplicate_of?.row_id === sp.A && !(await recordOf(D, `${sp.key}|r${sp.B}`)));
+  const wh = await pair("dpwhole", "Acme Whole Split Dental");
+  const whole = await addCompanySplit(pool, { clientTag: D, key: wh.key, rowId: 0 });
+  await work(wh.A, { settings: SDUP });
+  await work(wh.B, { settings: SDUP });
+  check("a whole company split: both rows queued, then each its own company",
+    wh.okAtStart && whole.queued === 2 && (await recordOf(D, `${wh.key}|r${wh.A}`))?.row_id === String(wh.A) && (await recordOf(D, `${wh.key}|r${wh.B}`))?.row_id === String(wh.B) &&
+      !(await recordOf(D, wh.key)) && !(await markOf(wh.B)));
+  const sx = await pair("dpsweepsplit", "Acme Sweep Split Dental");
+  await pool.query(`INSERT INTO enrich_company_splits (client_tag, key, row_id) VALUES ($1, $2, $3)`, [D, sx.key, sx.B]);
+  resetKeyListsCache();
+  const sxs = await sweepCompanyDuplicates(pool, { settings: SDUP });
+  await work(sx.B, { settings: SDUP });
+  check("a split written some other way: the sweep queues the row, which keys itself apart",
+    sx.okAtStart && sxs.split >= 1 && (await recordOf(D, `${sx.key}|r${sx.B}`))?.row_id === String(sx.B), JSON.stringify(sxs));
+
+  section("C12h. Listing: a duplicate is never listed; its own row is");
+  const l1 = company("dplst", "Acme Listing Dental", { email: at("dplst", "office") });
+  reoon({ [at("dplst", "office")]: "safe" });
+  plan("C31", l1, { company_emails_found: "N/A" });
+  const L1 = await runCompany(D, l1, { settings: SA }); // the check off: listed with its general email
+  const L2 = await runCompany(D, company("dplst", "Acme Listing Dental", { hq: OAK, email: at("dplst", "office") }), { settings: SDUP });
+  check("one company, two rows: the first listed while the check was off; the second, worked with it on, is the company's own row and waits 'Listed under another row'",
+    (await summaryOf(L1.rowId)).listed === true && own(L2.cells.duplicate_of) && (await summaryOf(L2.rowId)).outcome === "Listed under another row",
+    JSON.stringify({ l1: (await summaryOf(L1.rowId))?.outcome, l2: (await summaryOf(L2.rowId))?.outcome }));
+  const contactsBefore = await one(`SELECT count(*)::int AS n FROM enrich_contacts WHERE company_row_id = $1`, [L1.rowId]);
+  await requeueIds([L1.rowId]);
+  const L1b = await work(L1.rowId, { settings: SDUP });
+  const s1 = await summaryOf(L1.rowId);
+  check("the first row, worked again, is the duplicate: unlisted though it has a usable email, its contacts kept, nothing paid",
+    L1b.values.duplicate_of?.row_id === L2.rowId && s1.listed === false && s1.outcome === DUPLICATE_ROW_OUTCOME && s1.general_emails === 1 &&
+      (await one(`SELECT count(*)::int AS n FROM enrich_contacts WHERE company_row_id = $1`, [L1.rowId])).n === contactsBefore.n && paidCalls(L1b) === 0,
+    JSON.stringify(s1));
+  check("... and the listing key it gave up goes to the company's own row", (await summaryOf(L2.rowId)).listed === true && (await summaryOf(L2.rowId)).outcome === "Has a general email",
+    (await summaryOf(L2.rowId))?.outcome);
+
+  section("C12i. The outcome, the summary, the gate's verdicts");
+  const outcomeOf = (values) => evaluate(makeContext(), companyOutcomeFormula({ inclusion: false }), values);
+  const passing = { in_area: true, rule_match: false, exclusion_large_company_check: true, master_filter: true, passes_filters: true, never_contact: false, use_website: "x.pvtest.example" };
+  check("a passing duplicate's outcome is 'Duplicate of another row'", outcomeOf({ ...passing, duplicate_of: { row_id: 5 } }) === DUPLICATE_ROW_OUTCOME);
+  check("a duplicate the client's rules stop keeps its own reason, and so does one on the never-contact list (the line comes after them)",
+    outcomeOf({ ...passing, in_area: false, master_filter: false, passes_filters: false, duplicate_of: { row_id: 5 } }) === "Outside the client's area" &&
+      outcomeOf({ ...passing, never_contact: true, duplicate_of: { row_id: 5 } }) === "On the never-contact list");
+  check("COMPANY_OUTCOMES holds it right after the never-contact list", COMPANY_OUTCOMES.indexOf(DUPLICATE_ROW_OUTCOME) === COMPANY_OUTCOMES.indexOf("On the never-contact list") + 1);
+  check("the summary carries duplicate_of (a row id, or null)",
+    companySummaryV2({ duplicate_of: { row_id: 9 } }).duplicate_of === 9 && companySummaryV2({ duplicate_of: { row_id: "x" } }).duplicate_of === null && companySummaryV2({}).duplicate_of === null);
+  check("the gate: not run yet, an error or a wait fail closed; the own row, no key and the switch off let steps run; a duplicate's note names its own row",
+    "unfinished" in /** @type {any} */ (duplicateGate(undefined)) && "unfinished" in /** @type {any} */ (duplicateGate({ status: "error" })) &&
+      "unfinished" in /** @type {any} */ (duplicateGate({ status: "needs_key" })) && duplicateGate({ status: "empty" }) === null && duplicateGate({ status: "skipped" }) === null &&
+      /** @type {any} */ (duplicateGate({ status: "done", value: { row_id: 42 } }))?.note === "Not run: this row is a duplicate of row 42" &&
+      "unfinished" in /** @type {any} */ (duplicateGate({ status: "done", value: {} })));
+}
+
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 const baseline = { leads: 0, push: 0 };
@@ -1351,6 +1734,14 @@ async function cleanup() {
   await pool.query(`DELETE FROM suppressed_emails WHERE reason = $1 OR email LIKE $2`, [SUPPRESS_REASON, `%.${HOST}`]);
   await pool.query(`DELETE FROM client_targeting WHERE starts_with(client_tag, $1)`, [PREFIX]);
   await pool.query(`DELETE FROM client_tags WHERE starts_with(tag, $1)`, [PREFIX]);
+  // C12's company records, marks and splits (162: no foreign key, so by client tag), and the shared sites' stamp it wrote.
+  for (const t of ["enrich_company_records", "enrich_company_duplicates", "enrich_company_splits"]) {
+    if ((await one(`SELECT to_regclass($1) IS NOT NULL AS ok`, [`public.${t}`])).ok) await pool.query(`DELETE FROM ${t} WHERE starts_with(client_tag, $1)`, [PREFIX]);
+  }
+  if ((await one(`SELECT to_regclass('public.enrich_shared_sites') IS NOT NULL AS ok`)).ok) await pool.query(`DELETE FROM enrich_shared_sites WHERE domain LIKE $1`, [`%.${HOST}`]);
+  // Only this suite writes a stamp marked "pvtest" (also one an interrupted run left behind).
+  await pool.query(`DELETE FROM enrich_settings WHERE key = $1 AND value->>'test' = 'pvtest'`, [SHARED_SITES_STAMP_KEY]);
+  resetKeyListsCache();
   if (spendBefore) {
     await pool.query(`DELETE FROM enrich_spend_daily WHERE NOT ((day::text || kind) = ANY($1::text[]))`, [spendBefore.map((r) => `${r.day}${r.kind}`)]);
     for (const r of spendBefore) await pool.query(`UPDATE enrich_spend_daily SET used = $3 WHERE day::text = $1 AND kind = $2`, [r.day, r.kind, r.used]);
@@ -1361,6 +1752,8 @@ const t0 = Date.now();
 try {
   const ready = await one(`SELECT to_regclass('public.enrich_contacts') IS NOT NULL AS ok`);
   if (!ready.ok) throw new Error("migration 125 is not in this database");
+  const ready162 = await one(`SELECT to_regclass('public.enrich_company_duplicates') IS NOT NULL AS ok`);
+  if (!ready162.ok) throw new Error("migration 162 is not in this database: apply supabase/migrations/162_company_records_search_ledger.sql first");
   await cleanup();
   spendBefore = await all(`SELECT day::text AS day, kind, used::text AS used FROM enrich_spend_daily ORDER BY day, kind`);
   Object.assign(baseline, { leads: (await one(`SELECT count(*)::int AS n FROM leads`)).n, push: (await one(`SELECT count(*)::int AS n FROM push_items`)).n });
@@ -1368,8 +1761,12 @@ try {
   SA = settingsWith({ spend_caps: HIGH_CAPS });
   SQ = settingsWith({ spend_caps: HIGH_CAPS, people_pipeline: { enabled: true, tags: [P, Q], ai_searches: false } });
   SP = settingsWith({ spend_caps: HIGH_CAPS, people_pipeline: { enabled: true, tags: [P, Q], ai_searches: true } });
+  const storedCp = BASE_ROWS.find((r) => r.key === "company_pipeline")?.value ?? {};
+  SDUP = settingsWith({ spend_caps: HIGH_CAPS, company_pipeline: { ...storedCp, duplicates: { enabled: true, tags: [D, E] } } });
   for (const t of [A, B]) await addClient(t, { places: [IL("Springfield"), IL("Peoria")], terms: ["janitorial"] });
   for (const t of [P, Q]) await addClient(t, { places: [IL("Springfield")] });
+  await addClient(D, { places: [IL("Springfield"), IL("Peoria")], terms: ["pvexcludeme"] });
+  await addClient(E, { places: [{ state: "IL", country: "US" }] });
   resetClientChecks();
   resetCompanyActions();
   check("the made-up originals compile into each client's tables", Object.values(tables).every((x) => x.variant.startsWith("pvtest")) && (await one(`SELECT count(*)::int AS n FROM enrich_columns WHERE table_id = $1 AND inputs->>'prompt' LIKE $2`, [tables[A].companies, `%${FIXTURE_MARKER}%`])).n > 0);
@@ -1379,6 +1776,7 @@ try {
   await partL();
   await partF();
   await partG();
+  await partC12();
   check("nothing tried to reach any other address", net.calls.refused === 0, `${net.calls.refused} refused`);
 } catch (e) {
   count.failed++;
@@ -1392,8 +1790,13 @@ try {
             (SELECT count(*)::int FROM enrich_memory WHERE starts_with(client_tag, $1)) AS memory,
             (SELECT count(*)::int FROM leads WHERE email LIKE $2) AS leads,
             (SELECT count(*)::int FROM email_validations WHERE email LIKE $2) AS validations,
-            (SELECT count(*)::int FROM aiark_people_runs WHERE starts_with(client_tag, $1)) AS people_runs`,
-    [PREFIX, `%.${HOST}`]
+            (SELECT count(*)::int FROM aiark_people_runs WHERE starts_with(client_tag, $1)) AS people_runs,
+            (SELECT count(*)::int FROM enrich_company_records WHERE starts_with(client_tag, $1)) AS company_records,
+            (SELECT count(*)::int FROM enrich_company_duplicates WHERE starts_with(client_tag, $1)) AS company_marks,
+            (SELECT count(*)::int FROM enrich_company_splits WHERE starts_with(client_tag, $1)) AS company_splits,
+            (SELECT count(*)::int FROM enrich_settings WHERE key = $3 AND value->>'test' = 'pvtest') AS sites_stamp,
+            (SELECT count(*)::int FROM enrich_shared_sites WHERE domain LIKE $2) AS shared_sites`,
+    [PREFIX, `%.${HOST}`, SHARED_SITES_STAMP_KEY]
   );
   const spendBack = spendBefore ? JSON.stringify(await all(`SELECT day::text AS day, kind, used::text AS used FROM enrich_spend_daily ORDER BY day, kind`)) === JSON.stringify(spendBefore) : true;
   const clean = Object.values(left).every((n) => n === 0) && spendBack;
