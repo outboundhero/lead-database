@@ -126,7 +126,8 @@ export default function LeadRunPage() {
             {run.client_name && <span className="text-[15px] font-normal text-muted-foreground">{run.client_name}</span>}
           </h1>
           <p className="text-[12.5px] text-muted-foreground">
-            {preview ? "Preview of a lead run" : "Lead run"} · {TRIGGER_LABEL[run.trigger]}
+            {preview ? "Preview of a lead run" : run.trigger === "pull" ? "A manager's pull from the Clay tab" : "Lead run"}
+            {run.trigger === "pull" ? "" : ` · ${TRIGGER_LABEL[run.trigger]}`}
             {run.requested_by_name ? ` by ${run.requested_by_name}` : ""} · made {when(run.created_at)}
             {run.finished_at ? ` · closed ${when(run.finished_at)}` : ""}
             {run.cycle_date && !preview ? ` · counts toward the ${day(run.cycle_date)} batch` : ""}

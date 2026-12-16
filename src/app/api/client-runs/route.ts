@@ -5,15 +5,17 @@ import { workerState } from "@/lib/enrich/queries";
 import { logAudit } from "@/lib/api/log-audit";
 import { cleanTag, TAG_RE } from "@/lib/aiark/server";
 import { HISTORY_MAX, leadRunsState, notReady, runSummary, runsList } from "@/lib/client-runs/server";
-import type { ClientRunSummary } from "@/lib/client-runs/types";
+import { CLIENT_RUN_TRIGGER_KEYS, type ClientRunSummary } from "@/lib/client-runs/types";
 import { createClientRun } from "../../../../scripts/lib/client-runs/advance.mjs";
 
-// GET  /api/client-runs?client=TAG&limit=30&before=ISO: the lead runs going
+// GET  /api/client-runs?client=TAG&limit=30&before=ISO&trigger=: the lead runs going
 //      now (one per client at most), then the closed ones, newest first; every
 //      client's, or one client's. limit (0 to 100, default 30) is the history's
 //      page (0: the runs going now only); before is the `next` of the page
-//      before. Also whether Run now can start now, in plain words (`state`:
-//      the switch, Run now, the steps, A4's price per credit, the worker).
+//      before; trigger (run_now, scheduled, onboarding or pull: a manager's
+//      pull from the Clay tab) keeps the runs of that trigger only. Also
+//      whether Run now can start now, in plain words (`state`: the switch, Run
+//      now, the steps, A4's price per credit, the worker).
 //      Without migration 156: { ready: false }.
 // POST /api/client-runs {tag, mode}: Run now. mode "preview" plans every step
 //      and starts nothing (the worker plans it at its next look, about once a
@@ -52,9 +54,13 @@ export async function GET(req: NextRequest) {
   }
   const before = sp.get("before") || null;
   if (before !== null && !Number.isFinite(Date.parse(before))) return NextResponse.json({ error: "before must be a time" }, { status: 400 });
+  const trigger = sp.get("trigger") || null;
+  if (trigger !== null && !(CLIENT_RUN_TRIGGER_KEYS as string[]).includes(trigger)) {
+    return NextResponse.json({ error: `trigger must be one of ${CLIENT_RUN_TRIGGER_KEYS.join(", ")}` }, { status: 400 });
+  }
   try {
     const out = await withTx(
-      async (c) => ({ state: await leadRunsState(c), ...(await runsList(c, { tag, limit, before })) }),
+      async (c) => ({ state: await leadRunsState(c), ...(await runsList(c, { tag, limit, before, trigger })) }),
       { readOnly: true, timeoutMs: 8_000 }
     );
     return NextResponse.json({ ready: true, ...out }, { headers: { "Cache-Control": "no-store" } });

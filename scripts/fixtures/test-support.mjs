@@ -37,6 +37,9 @@ export const PAID_KEYS = [
   "SHARE_PUSH_KEY", "SHARE_PUSH_URL",
   // The Clay searches' key (158): no test calls Clay; they use the stand-in (scripts/lib/clay/demo.mjs).
   "CLAY_API_KEY",
+  // The Maps pull's scraper app and its key (C5): no test asks the real scraper app (test-maps-pull.mjs sets its own
+  // stand-in on this machine).
+  "GMAPS_UI_URL", "MAPS_RUN_KEY",
 ];
 export function dropPaidKeys() {
   for (const k of PAID_KEYS) delete process.env[k];

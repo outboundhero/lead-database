@@ -13,7 +13,7 @@ export { placeRowKey } from "../../../scripts/lib/enrich/maps-place.mjs";
 // (POST /api/enrich/intake/<token>, migration 129). The scraper app sends each
 // chunk exactly as it would send it to Clay:
 //   { taskId, originalTaskId?, chunkIndex?, totalChunks?,
-//     extra: { client, keyword, city, state, category, scrape_queue_id, location_filter? } (or null),
+//     extra: { client, keyword, city, state, category, scrape_queue_id, location_filter?, run_id? } (or null),
 //     postbackData: { tasks: [ { result: [ { items: [ ...up to 25 places... ] } ] } ] } }
 // Every place of every task and result becomes one row of the client's
 // Companies (pipeline) table (placeInputs, scripts/lib/enrich/maps-place.mjs),
@@ -24,6 +24,13 @@ export { placeRowKey } from "../../../scripts/lib/enrich/maps-place.mjs";
 // address, and is never keyed by a cid. The delivery's meta says how many of
 // its skipped places were ads (skipped_ads). A blank search city, state or
 // category is fine: the place's own address places it.
+//
+// The run id (the C5 contract, 2026-12-15): a chunk of a search the scraper
+// app ran for a Maps pull carries extra.run_id, the scraper app's id for the
+// run. A valid one (letters, digits, _ and -, at most 64: as maps_runs.run_id
+// takes it) is kept in the delivery's meta as run_id, which is how the places
+// of each Maps pull are counted here (src/lib/pull/maps.ts); anything else is
+// left out, never a reason to refuse. A chunk that sends none has no such key.
 //
 // The location filter (optional, migration 139): what the scrape was limited
 // to, sent in the extra block, versioned:
@@ -73,6 +80,11 @@ function text(v: unknown, max = TEXT_MAX): string {
 }
 
 const whole = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) ? v : null);
+
+/** A chunk's extra.run_id as kept (maps_runs.run_id's form), else null. */
+export function chunkRunId(v: unknown): string | null {
+  return typeof v === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null;
+}
 
 // ── The body ────────────────────────────────────────────────────────────────
 
@@ -143,7 +155,8 @@ export function chunkId(body: unknown): string | null {
  * input; a chunk that sends none has neither key in its meta. The meta's
  * skipped_ads counts the chunk's Google Maps ads with no place id (skipped:
  * an ad is never keyed by a cid), 0 when there are none; a delivery stored
- * before that count was kept has no such key.
+ * before that count was kept has no such key. A chunk of a Maps pull's search
+ * has the run's id as run_id (chunkRunId), else no such key.
  */
 export function mapsDelivery(body: unknown, tag: string, how: NameCheck["how"]) {
   const b = obj(body);
@@ -158,6 +171,7 @@ export function mapsDelivery(body: unknown, tag: string, how: NameCheck["how"]) 
   }));
   // Ads the intake skips: an ad is never keyed by a cid, so one with no place id has no key.
   const skippedAds = items.filter((item) => isMapsAd(item) && !placeRowKey(obj(item).place_id)).length;
+  const runId = chunkRunId(extra.run_id);
   const keyword = text(extra.keyword);
   const city = text(extra.city);
   const state = text(extra.state);
@@ -175,6 +189,7 @@ export function mapsDelivery(body: unknown, tag: string, how: NameCheck["how"]) 
     total_chunks: whole(b.totalChunks),
     ...(sentFilter ? { location_filter: lf.filter, location_filter_note: lf.note } : {}),
     skipped_ads: skippedAds,
+    ...(runId ? { run_id: runId } : {}),
   };
   return { rows, chunkId: chunkId(body), label, meta };
 }

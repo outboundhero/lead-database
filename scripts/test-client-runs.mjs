@@ -146,6 +146,18 @@
 //      lands; the run page's words for every count, plan and status; the nav,
 //      the buttons and the middleware; a cancel while decision makers are
 //      going (their people run stopped with its own cancel)
+//   V. the one pull's routes (C2 stage 8): who may call them; GET /api/pull's
+//      plan (the split, each stage, the engines' modes, AI Ark's brake and
+//      credits, Clay's allowance, the receive block, why the button can't
+//      start, the Maps pull not connected, the count's seam); POST /api/pull's
+//      refusals through the route, the receive block named for the second
+//      confirm, the click and its audit line, a second click; the pull end to
+//      end on the stand-ins as the button row shows it (both company
+//      searches, run 1, run 2's wait for the first pass, run 2, the close);
+//      the history: the pull as one entry with its stages and its good emails
+//      counted now, every kind merged newest first with its own actions, each
+//      chip's group, 20 a page; the run page's words for a pull and the lead
+//      runs' list by trigger
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -171,7 +183,7 @@ import {
   advanceClientRun, advanceClientRuns, aiarkPullSize, CLAY_ENGINE, CLIENT_RUNS_CAPABILITY, clientRunsWebConfig, companyChainBrake, companyPullSize, createClientRun,
   cycleDay, ENGINE_STEPS, isClayStep, LEASE_KEY, lookContext, OPEN_STATUSES, PAID_STEPS, PULL_CAPABILITY, releaseLease, STEP_LANES, stepBudgets, stepRef, takeLease,
 } from "./lib/client-runs/advance.mjs";
-import { clayEndCode, firstPassCounts, planPull, PULL_ENGINE_STEPS, PULL_STEPS, pullLinks, run2After, STAGE_STEP } from "./lib/client-runs/pull.mjs";
+import { clayEndCode, firstPassCounts, planPull, PULL_ENGINE_STEPS, PULL_STEPS, pullLinks, run2After, STAGE_STEP, STAGE_WORDS } from "./lib/client-runs/pull.mjs";
 import { cancelClientRun } from "./lib/client-runs/cancel.mjs";
 import { createClay } from "./lib/clay/client.mjs";
 import { CLAY_DEMO_KEY, createClayDemoTransport, DEMO_WORKSPACE, demoCompanyName } from "./lib/clay/demo.mjs";
@@ -2657,6 +2669,397 @@ async function partU() {
   }
 }
 
+// ── V. The one pull's routes (C2 stage 8): the plan, the click, an open pull as it stands, the history ──
+
+const VA = tag("VA"); // the routes end to end on the stand-ins: the plan, the click, each stage as it stands, the close
+const VB = tag("VB"); // a client that can't receive leads (status Paused): the click names the block first
+const VH = tag("VH"); // the history: every kind of pull, newest first, its groups and its pages
+/** The heartbeat as the routes read it (workerState): online, every capability a pull needs, demo Clay and demo AI Ark. */
+const pullHeartbeat = (caps = PULL_CAPS) => ({
+  ...LOADER.heartbeat({ capabilities: [...caps] }),
+  info: { capabilities: [...caps], keys: {}, reoon: null, clay: CLAY_DEMO_INFO, aiark: { key: false, demo: true } },
+});
+const minutesAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
+/** Noon (UTC) a whole number of days ago, less some minutes: a day's deliveries never straddle midnight. */
+const noonDaysAgo = (days, less = 0) => {
+  const d = new Date();
+  d.setUTCHours(12, 0, 0, 0);
+  return new Date(d.getTime() - days * 86_400_000 - less * 60_000).toISOString();
+};
+
+async function partV() {
+  const T = LOADER.T;
+  const { GET: planRoute, POST: clickRoute } = await LOADER.route("pull");
+  const historyRoute = (await LOADER.route("pull/history")).GET;
+  const mapsRoutes = await LOADER.route("pull/maps");
+  const mapsCancelRoute = (await LOADER.route("pull/maps/cancel")).POST;
+  const pullWords = await LOADER.srcModule("lib/pull/words.ts");
+  const pullServer = await LOADER.srcModule("lib/pull/server.ts");
+  const { pullHref } = await LOADER.srcModule("lib/pull/href.ts");
+  const tx = createDemoTransport({ companiesPerPlace: 40 });
+  const cf = demoClient(tx);
+  for (const [t, city] of [[VA, "Peoria"], [VB, "Pekin"], [VH, "Normal"]]) {
+    await addReceiver(t, [IL(city)]);
+    await addClayLists(t, city);
+  }
+  await pool.query(`UPDATE client_tags SET status = 'Paused' WHERE tag = $1`, [VB]);
+  await addToList("company_pipeline", [VA, VB, VH]);
+  await addToList("people_pipeline", [VA, VB, VH]);
+  await setSetting("clay_search", { enabled: true, tags: [VA, VB, VH], run_sizes: { people: 30, companies: 30 }, page_size: 100, reserve_pct: 15 });
+  // Lead runs and A4 off, as production has them: a pull reads none of it.
+  await setSetting(CLIENT_RUNS_SETTING_KEY, {
+    enabled: false, triggers: { run_now: false, scheduled: false, onboarding: false }, steps: Object.fromEntries(SWITCHED_STEPS.map((s) => [s, false])),
+    pull: JSON.parse(JSON.stringify(CLIENT_RUNS_DEFAULTS.pull)),
+  });
+  await setSetting("new_lead_batches", { usd_per_credit: null });
+  await forgetDemoQuota();
+  T.worker = pullHeartbeat();
+  T.role = "manager";
+  T.audits.length = 0;
+  const look = async (id) => {
+    await dueNow(id);
+    return advanceClientRun(pool, id, await ctxFor(tx, { capabilities: PULL_CAPS }));
+  };
+  const plan = (query) => LOADER.call(planRoute, { query });
+  const click = (body) => LOADER.call(clickRoute, { body });
+  const history = (query) => LOADER.call(historyRoute, { query });
+  const progressOf = async (t) => (await plan({ tag: t, mode: "demo" })).body.progress;
+  const runsOf = async (t) => (await one(`SELECT count(*)::int AS n FROM client_runs WHERE client_tag = $1`, [t])).n;
+  try {
+    section("V1. Who may call the one pull's routes and the Maps pull's: no session 401, a viewer 403, and nothing made");
+    const calls = [
+      () => plan({ tag: VA }),
+      () => click({ tag: VA, size: 500, mode: "demo" }),
+      () => history({ tag: VA }),
+      () => LOADER.call(mapsRoutes.GET, { query: { tag: VA } }),
+      () => LOADER.call(mapsRoutes.POST, { body: { tag: VA } }),
+      () => LOADER.call(mapsCancelRoute, { body: { request_id: randomUUID() } }),
+    ];
+    const codes = [];
+    for (const role of [null, "viewer"]) {
+      T.role = role;
+      for (const c of calls) codes.push((await c()).status);
+    }
+    T.role = "manager";
+    check("401 for each without a session, 403 for each for a viewer, and no run made",
+      same(codes, [401, 401, 401, 401, 401, 401, 403, 403, 403, 403, 403, 403]) && (await runsOf(VA)) === 0 && T.audits.length === 0, JSON.stringify(codes));
+
+    section("V2. GET /api/pull: the plan for one click, read only, as the click will check it");
+    const bad = [
+      await plan({ tag: "not a tag!" }), await plan({ tag: VA, size: "0" }), await plan({ tag: VA, size: "50001" }), await plan({ tag: VA, size: "2.5" }),
+      await plan({ tag: VA, size: "many" }), await plan({ tag: VA, mode: "preview" }),
+    ];
+    check("a bad tag, size or mode: 400 each, in words", bad.every((r) => r.status === 400) && bad[1].body.error === "size must be a whole number from 1 to 50,000" &&
+      bad[5].body.error === "mode must be live or demo", JSON.stringify(bad.map((r) => [r.status, r.body.error])));
+    const p = await plan({ tag: VA, mode: "demo" });
+    const b = p.body;
+    check("the setting's size (500) split 20/20/30/30, every stage would run with its version, the presets and the wait offered, nothing in the way",
+      p.status === 200 && b.ready === true && b.size === 500 && b.mode === "demo" && same(b.plan.shares, split4u(100, 100, 150, 150)) && b.plan.order.join() === PULL_STAGES.join() &&
+        PULL_STAGES.every((k) => b.plan.stages[k].will === "run" && b.plan.stages[k].size === b.plan.shares[k] && b.plan.stages[k].label === pullWords.PULL_STAGE_LABEL[k] &&
+          typeof b.plan.versions[k] === "string" && b.plan.stages[k].step === STAGE_STEP[k]) &&
+        b.plan.nothing === false && b.plan.nothingText === null && b.planError === null &&
+        same(b.settings, { size: 500, presets: [100, 250, 500, 1000, 2500], split: split4u(20, 20, 30, 30), firstPassHours: 6, min: 1, max: 50000, on: true }) &&
+        same(b.blockers, []) && b.open === null && b.progress === null && b.client?.tag === VA,
+      JSON.stringify({ shares: b.plan?.shares, stages: b.plan && Object.values(b.plan.stages).map((s) => [s.stage, s.will, s.size, s.code]), blockers: b.blockers, settings: b.settings }));
+    check("the page's stage words are the engine's, word for word (pull.mjs STAGE_WORDS)", same(pullWords.PULL_STAGE_LABEL, STAGE_WORDS));
+    check("the engines' modes: demo ready for both (the From picker), live for neither (no key on the worker), each saying why",
+      b.modes.demo.ready === true && b.modes.demo.aiark.ready && b.modes.demo.clay.ready && b.modes.live.ready === false &&
+        /AIARK_API_KEY/.test(b.modes.live.aiark.why) && /CLAY_API_KEY/.test(b.modes.live.clay.why), JSON.stringify(b.modes));
+    const ai = b.plan.stages.aiark_companies.plan;
+    check("AI Ark in credits: about 0.1 a company, its brake over every part, the demo account's credits left, the floor; Clay's allowance in the pull's mode (not read yet)",
+      b.aiark.perCompany === 0.1 && b.aiark.brake === companyChainBrake(100, ai.searches, ai.part_size) && b.aiark.brake > 0 && typeof b.aiark.creditsLeft === "number" &&
+        b.aiark.creditsError === null && b.aiark.minBalance === settingsFrom(await all(`SELECT key, value FROM enrich_settings`)).company_pipeline.min_balance &&
+        b.aiark.lowBalance === null &&
+        b.allowance?.workspace === DEMO_WORKSPACE.id && b.allowance.known === false && b.allowance.reservePct === 15,
+      JSON.stringify({ aiark: b.aiark, allowance: b.allowance }));
+    check("no receive block; the worker as its heartbeat says; the Maps pull not connected (nothing asked of the scraper app); the count's seam (AI Ark's count kept, Clay's to come)",
+      same(b.receive, { block: null, refusal: null }) && b.worker?.online === true && b.worker.pulls === true && b.worker.atCompanies === true && same(b.worker.aiark, { key: false, demo: true }) &&
+        b.maps.state === "not_connected" && b.maps.connected === false && b.maps.label === "Not connected yet" &&
+        b.maps.why === "Not connected yet: GMAPS_UI_URL and MAPS_RUN_KEY are not set on this web service, so nothing is asked of the scraper app." &&
+        b.maps.blockers.some((x) => x.code === "card_unchecked") && b.count.aiark.route === "/api/companies/count" && b.count.clay === null && b.count.run2Ready === 0,
+      JSON.stringify({ receive: b.receive, worker: b.worker, maps: b.maps, count: b.count }));
+    const live = (await plan({ tag: VA, size: "1000", mode: "live" })).body;
+    check("live with neither engine's key on the worker: nothing would run, said as the button's blocker without 'so nothing was started'; no AI Ark balance read for a skipped stage",
+      live.size === 1000 && live.plan.nothing === true && live.blockers.some((x) => x.startsWith("Nothing would run: ")) && live.blockers.every((x) => !/so nothing was started/.test(x)) &&
+        live.aiark.creditsLeft === null && live.aiark.brake === 0, JSON.stringify(live.blockers));
+    T.worker = pullHeartbeat(WORKER_CAPS);
+    const old = (await plan({ tag: VA, mode: "demo" })).body;
+    T.worker = null;
+    const none = (await plan({ tag: VA, mode: "demo" })).body;
+    T.worker = pullHeartbeat();
+    await setSetting(CLIENT_RUNS_SETTING_KEY, { triggers: { run_now: false, scheduled: false, onboarding: false, pull: false } });
+    const offB = (await plan({ tag: VA, mode: "demo" })).body;
+    await setSetting(CLIENT_RUNS_SETTING_KEY, { triggers: { run_now: false, scheduled: false, onboarding: false } });
+    check("why the button can't start, in words: a worker without pulls, no worker, pulls switched off",
+      old.blockers.includes("The worker running now doesn't do pulls yet. Deploy the latest worker.") && none.worker === null &&
+        none.blockers.includes("No enrichment worker has run yet, so no pull can start.") && offB.settings.on === false &&
+        offB.blockers.includes("Pulls are off. An admin can switch them on in the settings."), JSON.stringify([old.blockers, none.blockers, offB.blockers]));
+
+    section("V3. POST /api/pull: the click's refusals through the route, each in words with its code, nothing written");
+    const r = {};
+    r.noMode = await click({ tag: VA, size: 500 });
+    r.badMode = await click({ tag: VA, size: 500, mode: "preview" });
+    r.badBlock = await click({ tag: VA, size: 500, mode: "demo", receive_block: 5 });
+    r.notObject = await click([VA]);
+    r.badTag = await click({ tag: "not a tag!", size: 500, mode: "demo" });
+    r.size = await click({ tag: VA, size: 0, mode: "demo" });
+    r.sizeText = await click({ tag: VA, size: "500", mode: "demo" });
+    r.changed = await click({ tag: VA, size: 500, mode: "demo", versions: { ...b.plan.versions, run1: "a version this plan never had" } });
+    r.notClient = await click({ tag: tag("VNOPE"), size: 500, mode: "demo" });
+    r.blocked = await click({ tag: VB, size: 500, mode: "demo" });
+    r.wrongBlock = await click({ tag: VB, size: 500, mode: "demo", receive_block: "status Active" });
+    T.worker = pullHeartbeat(WORKER_CAPS);
+    r.oldWorker = await click({ tag: VA, size: 500, mode: "demo" });
+    T.worker = pullHeartbeat();
+    const codesV3 = Object.fromEntries(Object.entries(r).map(([k, v]) => [k, `${v.status}:${v.body.code ?? ""}`]));
+    check("a bad body (mode, receive_block, not an object, tag): 400; the click's own refusals with their codes: the size, the plan moved, not a client, the block not named, the worker",
+      same(codesV3, {
+        noMode: "400:", badMode: "400:", badBlock: "400:", notObject: "400:", badTag: "400:", size: "400:size", sizeText: "400:size", changed: "409:changed",
+        notClient: "404:not_client", blocked: "409:receive_block", wrongBlock: "409:receive_block", oldWorker: "409:worker_old",
+      }), JSON.stringify(codesV3));
+    check("... in plain words: the block named for the second confirm; the plan moved, with changed",
+      r.blocked.body.block === "status Paused" &&
+        r.blocked.body.error === `${VB} can't receive leads now (status Paused), so nothing was started: a pull only fills the database (nothing goes into campaigns), and it starts once the click confirms this.` &&
+        r.changed.body.changed === true && r.changed.body.error.startsWith(`${VA}'s pull changed since this page planned it (Run 1 (people in the client's places)`) &&
+        r.noMode.body.error === "mode must be live or demo (the engines' mode)", JSON.stringify([r.blocked.body, r.changed.body.error]));
+    check("... and nothing was written for any of them, nor an audit line", (await runsOf(VA)) === 0 && (await runsOf(VB)) === 0 && T.audits.length === 0);
+    const vbPlan = (await plan({ tag: VB, mode: "demo" })).body;
+    check("the page reads the block before the click: shown beside the button, not a blocker (a pull only fills the database)",
+      vbPlan.receive.block === "status Paused" && vbPlan.receive.refusal === null && same(vbPlan.blockers, []), JSON.stringify({ receive: vbPlan.receive, blockers: vbPlan.blockers }));
+    const vbOk = await click({ tag: VB, size: 100, mode: "demo", receive_block: "status Paused" });
+    check("named with the click, the pull starts, the block kept on the run",
+      vbOk.status === 201 && vbOk.body.created === true && vbOk.body.run?.trigger === "pull" && (await runRow(vbOk.body.run.id)).settings.pull.receive_block === "status Paused",
+      JSON.stringify(vbOk.body));
+    await inTx((c) => cancelClientRun(c, { runId: vbOk.body.run.id, byName: "Made-Up Manager" }));
+    await pool.query(`UPDATE client_tags SET status = 'Churned' WHERE tag = $1`, [VB]);
+    const churned = await click({ tag: VB, size: 100, mode: "demo", receive_block: "status Churned" });
+    const churnedPlan = (await plan({ tag: VB, mode: "demo" })).body;
+    check("a churned client: refused outright, named or not, and the plan's blockers say so",
+      churned.status === 409 && churned.body.code === "churned" && churnedPlan.receive.refusal?.code === "churned" &&
+        churnedPlan.blockers.some((x) => x.startsWith(`${VB} has churned (its status is Churned): a pull would spend`)), JSON.stringify([churned.body, churnedPlan.blockers]));
+
+    section("V4. The click: one pull, its audit line, a second click gets it back");
+    T.audits.length = 0;
+    const made = await click({ tag: VA, size: 500, mode: "demo", versions: b.plan.versions, receive_block: null });
+    const va = made.body.run;
+    const again = await click({ tag: VA, size: 250, mode: "demo" });
+    const vaRow = await runRow(va?.id);
+    check("201: queued, trigger pull, live with the demo engines kept on the run, its four steps in order, who clicked from the session, its versions",
+      made.status === 201 && made.body.created === true && va.trigger === "pull" && va.mode === "live" && va.status === "queued" && va.open === true &&
+        vaRow.settings.engine_mode === "demo" && same(vaRow.settings.pull.versions, b.plan.versions) && vaRow.requested_by === T.userId &&
+        same(va.steps.map((s) => s.step), PULL_STEPS.map((x) => x.step)), JSON.stringify(made.body));
+    check("the audit line: TAG: pull of up to 500 queued on the stand-ins (demo) (run ...)",
+      T.audits.length === 1 && T.audits[0].action === "pull" && T.audits[0].performedBy === T.userId &&
+        T.audits[0].details === `${VA}: pull of up to 500 queued on the stand-ins (demo) (run ${va.id})`, JSON.stringify(T.audits));
+    check("a second click: 409 already_open with the pull going, saying so, nothing made",
+      again.status === 409 && again.body.code === "already_open" && again.body.run?.id === va.id && again.body.error === `A pull of ${VA}'s is already going, so nothing new was started: one at a time.` &&
+        (await runsOf(VA)) === 1 && T.audits.length === 1, JSON.stringify(again.body));
+    const open0 = (await plan({ tag: VA, mode: "demo" })).body;
+    check("the plan while it is open: the run, its stages not started yet, the button saying one at a time, the links",
+      open0.open?.id === va.id && open0.progress?.run.id === va.id && same(open0.progress.stages.map((s) => [s.stage, s.state]), [
+        ["aiark_companies", "not_started"], ["clay_companies", "not_started"], ["run1", "not_started"], ["run2", "not_started"],
+      ]) && open0.blockers.includes(`A pull of ${VA}'s is going: one at a time. The next one can start once it has ended.`) && open0.progress.links.run === `/leads/runs/${va.id}`,
+      JSON.stringify({ stages: open0.progress?.stages, blockers: open0.blockers }));
+
+    section("V5. The pull end to end on the stand-ins, as the button row shows it: the company searches, run 1, run 2's wait, run 2, the close");
+    const rig = clayRig({ matches: 60 });
+    await look(va.id);
+    let pr = await progressOf(VA);
+    check("first look: both company searches going side by side, run 1 and run 2 not started, each saying when it starts",
+      pr.stages[0].state === "going" && /^Going: \d+ compan(y|ies) so far of up to 100, /.test(pr.stages[0].text) && pr.stages[1].state === "going" && pr.stages[1].pullId &&
+        pr.stages[2].state === "not_started" && pr.stages[2].text === "Starts once both company searches have ended." && pr.stages[3].state === "not_started" &&
+        pr.stages[3].text === "Starts after run 1, once the new companies have had their first pass (at most 6 hours after run 1 ends).", JSON.stringify(pr.stages));
+    await driveClay(VA, rig.clientFor);
+    await look(va.id);
+    await driveClient(VA, cf);
+    await look(va.id);
+    pr = await progressOf(VA);
+    const [run1] = await uPeoplePulls(VA);
+    check("both company searches done, each in its words; run 1 going on its Clay pull",
+      pr.stages[0].state === "done" && pr.stages[1].state === "done" && pr.stages[2].state === "going" && pr.stages[2].pullId === run1?.id &&
+        /^Going: \d+ results? read of up to \d+, \d+ new (person|people)\.$/.test(pr.stages[2].text), JSON.stringify(pr.stages));
+    await driveClay(VA, rig.clientFor);
+    await look(va.id);
+    await look(va.id);
+    pr = await progressOf(VA);
+    const vaRows = await uCompanyRows(va.id, VA);
+    check("run 1 ended, in its own words; run 2 waits for the first pass, counting the rows still in work and naming its latest start",
+      pr.stages[2].state === "done" && /^Done/.test(pr.stages[2].text) && pr.stages[3].state === "first_pass" &&
+        new RegExp(`^Run 2 waits for the new companies' first pass: ${vaRows.length} of ${vaRows.length} still in work; it starts by \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC at the latest\\.$`).test(pr.stages[3].text) &&
+        pr.run.stepViews.find((s) => s.step === "people_linkedin")?.pull?.phase === "gate" && pr.run.stepViews.find((s) => s.step === "people_linkedin").pull.gate.counts.rows === vaRows.length,
+      JSON.stringify(pr.stages));
+    for (const [i, x] of vaRows.entries()) await uWorked(VA, x.id, x.table_id, i + 1);
+    await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE client_run_id = $1 AND run_status IN ('held', 'queued') AND NOT (id = ANY($2::bigint[]))`, [va.id, vaRows.map((x) => x.id)]);
+    await look(va.id);
+    const [, run2] = await uPeoplePulls(VA);
+    pr = await progressOf(VA);
+    check("the first pass done: run 2 going at the pull's own companies, its companies in words",
+      pr.stages[3].state === "going" && pr.stages[3].pullId === run2?.id && /^Going: (role \d+ of \d+ · )?0 results read about \d+ compan(y|ies) · 0 new\.$/.test(pr.stages[3].text),
+      JSON.stringify(pr.stages[3]));
+    await driveClay(VA, rig.clientFor);
+    pr = await progressOf(VA);
+    check("run 2's pull ended, the step not looked at yet: the pull's own end in words, saying it moves on at the next look",
+      pr.stages[3].state === "done" && /^Done: (role \d+ of \d+ · )?\d+ results? read about \d+ compan(y|ies) · \d+ new.*\. The pull moves on at the worker's next look\.$/.test(pr.stages[3].text),
+      JSON.stringify(pr.stages[3]));
+    await look(va.id);
+    const after = (await plan({ tag: VA, mode: "demo" })).body;
+    check("run 2 ended: the pull closed at once (no finishing wait); the button free again",
+      (await runRow(va.id)).status === "done" && after.open === null && after.progress === null && same(after.blockers, []), JSON.stringify({ blockers: after.blockers, open: after.open?.status }));
+
+    section("V6. The history of one client: the pull as one entry with its stages, its good emails counted now (not frozen at its close)");
+    const tables = await inTx((c) => ensurePipelineTables(c, VA));
+    const person = await one(`SELECT r.id FROM enrich_rows r WHERE r.source_id = $1 ORDER BY r.id LIMIT 1`, [run1.source_id]);
+    const { rows: [inbox] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) VALUES ($1, 'crtest-va-inbox', '', 'done') RETURNING id`, [tables.inboxes]);
+    await pool.query(
+      `INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, usable, outcome) VALUES ($1, $2, $3, $4, 'person', true, 'Made-up good email'),
+              ($5, $2, $6, $4, 'general', true, 'Made-up good inbox')`,
+      [person.id, vaRows[0].id, tables.people, VA, inbox.id, tables.inboxes]
+    );
+    pullServer.forgetLiveGoodEmails();
+    const hv = await history({ tag: VA });
+    const ent = hv.body.entries;
+    check("one entry for the pull, none for the engine runs it started; its title, status, mode, who, sizes and what it used",
+      hv.status === 200 && hv.body.ready === true && ent.length === 1 && ent[0].kind === "client_run" && ent[0].group === "pulls" && ent[0].id === va.id &&
+        ent[0].title === "Pull of up to 500" && ent[0].status === "done" && ent[0].statusLabel === "Done" && ent[0].open === false && ent[0].mode === "demo" && ent[0].cancel === null &&
+        ent[0].size === "up to 500: AI Ark 100 companies, Clay 100 companies, run 1 150, run 2 150 results" && ent[0].used.clayResults > 0 && hv.body.next === null && hv.body.anyOpen === false,
+      JSON.stringify(ent));
+    check("its four stages inside, named; its run page and the one section linked",
+      same(ent[0].steps.map((s) => [s.step, s.status]), [["companies_aiark", "done"], ["companies_linkedin", "done"], ["people_linkedin", "done"], ["general_emails", "done"]]) &&
+        ent[0].steps.every((s) => typeof s.label === "string" && s.label) && ent[0].links.run === `/leads/runs/${va.id}` && ent[0].links.section === pullHref(VA) &&
+        pullHref(VA) === `/leads/clay?client=${VA}&clay=pull`, JSON.stringify(ent[0].steps));
+    check("good emails counted now: the person and the general inbox found after the pull closed (its frozen totals have none)",
+      ent[0].brought.goodEmails === 2 && ent[0].lines.includes("2 good emails so far") && !((await runRow(va.id)).totals.good_emails > 0), JSON.stringify(ent[0]));
+    const tallied = await rolledBack(async (c) => tallyRun(c, va.id));
+    check("... the same as a tally of the run would count now", tallied.good_emails === 2, JSON.stringify(tallied));
+
+    section("V7. The history merges every kind, newest first, with its own actions; a group per chip; 20 a page");
+    const vh = await inTx((c) => ensurePipelineTables(c, VH));
+    const series = randomUUID();
+    const ins = async (sql, params) => (await pool.query(sql, params)).rows[0];
+    const lead = await ins(
+      `INSERT INTO client_runs (client_tag, trigger, mode, status, created_at, finished_at, totals, note) VALUES ($1, 'run_now', 'live', 'done', $2, $2, '{"companies": 3, "good_emails": 1}', 'Made-up lead run')
+       RETURNING id::text AS id`, [VH, minutesAgo(60)]);
+    const topup = await ins(
+      `INSERT INTO aiark_runs (client_tag, mode, strategy, status, size_requested, filters, requests, pulled, with_email, credits_used, created_at, finished_at)
+       VALUES ($1, 'demo', 'single', 'done', 50, '{"topup": {"pass": "made-up"}}', '[{}]', 20, 15, 25, $2, $2) RETURNING id::text AS id`, [VH, minutesAgo(50)]);
+    const manual = await ins(
+      `INSERT INTO aiark_runs (client_tag, mode, strategy, status, size_requested, filters, requests, pulled, with_email, credits_used, stop_reason, created_at, finished_at)
+       VALUES ($1, 'demo', 'single', 'stopped', 40, '{}', '[{}]', 7, 6, 9, 'No more matches', $2, $2) RETURNING id::text AS id`, [VH, minutesAgo(40)]);
+    const part1 = await ins(
+      `INSERT INTO aiark_company_runs (client_tag, mode, status, size_requested, filters, requests, pulled, credits_used, progress, created_at, finished_at)
+       VALUES ($1, 'demo', 'done', 100, '{}', '[{}]', 100, 10, $2, $3, $3) RETURNING id::text AS id`,
+      [VH, JSON.stringify({ series: { id: series, part: 1, total: 150, before: 0, spent: 0, part_size: 100 } }), minutesAgo(30)]);
+    const part2 = await ins(
+      `INSERT INTO aiark_company_runs (client_tag, mode, status, size_requested, filters, requests, pulled, credits_used, progress, created_at, next_run_at)
+       VALUES ($1, 'demo', 'queued', 50, '{}', '[{}]', 0, 0, $2, $3, now() + interval '1 day') RETURNING id::text AS id`,
+      [VH, JSON.stringify({ series: { id: series, part: 2, total: 150, before: 100, spent: 10, part_size: 100 } }), minutesAgo(25)]);
+    const looked = await ins(
+      `INSERT INTO aiark_people_runs (client_tag, mode, status, max_people, companies, filters, created_at, next_run_at) VALUES ($1, 'demo', 'looked', 20, 8, '{}', $2, now() + interval '1 day')
+       RETURNING id::text AS id`, [VH, minutesAgo(20)]);
+    const clayCo = await ins(
+      `INSERT INTO clay_runs (client_tag, kind, mode, status, size_requested, fetched, written, created_at, finished_at) VALUES ($1, 'companies', 'demo', 'done', 30, 12, 9, $2, $2)
+       RETURNING id::text AS id`, [VH, minutesAgo(10)]);
+    const stamped = await ins(
+      `INSERT INTO clay_runs (client_tag, kind, mode, status, size_requested, filters, created_at, finished_at) VALUES ($1, 'people', 'demo', 'done', 30, $2, $3, $3)
+       RETURNING id::text AS id`, [VH, JSON.stringify({ client_run: { id: lead.id, step: "people_linkedin" } }), minutesAgo(9)]);
+    const mapsRun = await ins(
+      `INSERT INTO maps_runs (client_tag, run_id, status, source, requested_by, counts, created_at, last_answer)
+       VALUES ($1, 'crtest-maps-run-1', 'delivering', 'aiark_tab', $2, $3, $4, $5) RETURNING request_id::text AS request_id`,
+      [VH, T.userId, JSON.stringify({ categories: 1, keywords: 2, keywords_excluded: 0, locations: 3, locations_skipped: 0, locations_merged: 0, searches: 6 }), minutesAgo(5),
+        JSON.stringify({ at: minutesAgo(1), kind: "ok", http: 200, run: { run_id: "crtest-maps-run-1", status: "delivering", searches: { total: 6, waiting: 0, sent: 6, failed: 0 }, delivery: { chunks_buffered: 2, active_urls: 1, sending_paused: false } } })]);
+    for (const [ext, at, runId, received, created] of [
+      ["crtest-vh-1", minutesAgo(4), "crtest-maps-run-1", 25, 20], ["crtest-vh-2", minutesAgo(3), "crtest-maps-run-1", 10, 5],
+      ["crtest-vh-3", noonDaysAgo(1), null, 7, 7], ["crtest-vh-4", noonDaysAgo(1, 5), null, 3, 1], ["crtest-vh-5", noonDaysAgo(2), null, 4, 2],
+    ]) {
+      await pool.query(
+        `INSERT INTO enrich_sources (table_id, kind, external_id, label, received, created, duplicates, meta, created_at) VALUES ($1, 'maps', $2, 'Made-up places', $3, $4, $5, $6, $7)`,
+        [vh.companies, ext, received, created, received - created, JSON.stringify(runId ? { run_id: runId } : {}), at]
+      );
+    }
+    const h = (await history({ tag: VH })).body;
+    const keys = h.entries.map((e) => e.key);
+    const day = (m) => (m === 24 * 60 ? noonDaysAgo(1) : noonDaysAgo(2)).slice(0, 10);
+    check("every kind, newest first: the Maps pull, the Clay pull, the people run, the company pull (one entry for its two parts), the AI Ark pull, the top-up, the lead run, then a day of Maps places each",
+      same(keys, [
+        `maps_run:${mapsRun.request_id}`, `clay_pull:${clayCo.id}`, `people_run:${looked.id}`, `company_pull:${part1.id}`, `aiark_run:${manual.id}`, `aiark_run:${topup.id}`,
+        `client_run:${lead.id}`, `maps_places:${day(24 * 60)}`, `maps_places:${day(48 * 60)}`,
+      ]) && !keys.includes(`clay_pull:${stamped.id}`) && h.next === null && h.anyOpen === true, JSON.stringify(keys));
+    const by = Object.fromEntries(h.entries.map((e) => [e.kind === "aiark_run" ? `${e.kind}:${e.group}` : e.kind, e]));
+    check("the company pull: its two parts in one entry, going, Cancel on its open part (the Companies tab's own cancel)",
+      by.company_pull.parts === 2 && by.company_pull.open === true && by.company_pull.brought.companies === 100 && by.company_pull.used.credits === 10 &&
+        same(by.company_pull.cancel, { route: "/api/companies/runs/cancel", body: { id: part2.id }, label: "Cancel" }) && by.company_pull.size === "up to 150 companies",
+      JSON.stringify(by.company_pull));
+    check("the people run waiting at its look: Buy and Cancel; the top-up and the AI Ark pull told apart; the Clay pull with its results; the lead run with its totals",
+      same(by.people_run.buy, { route: "/api/companies/people/runs/buy", body: { id: looked.id }, label: "Buy" }) && by.people_run.cancel?.route === "/api/companies/people/runs/cancel" &&
+        by["aiark_run:topups"].by === "the weekly top-up" && by["aiark_run:topups"].title === "Weekly top-up: AI Ark people" && by["aiark_run:people"].note === "No more matches" &&
+        by["aiark_run:people"].cancel === null && by.clay_pull.used.clayResults === 12 && by.clay_pull.brought.companies === 9 && by.clay_pull.title === CLAY_LABELS.companies &&
+        by.client_run.title === "Lead run (Run now)" && by.client_run.brought.goodEmails === 1 && by.client_run.links.section === null,
+      JSON.stringify([by.people_run, by["aiark_run:topups"], by.clay_pull, by.client_run]));
+    const days = h.entries.filter((e) => e.kind === "maps_places");
+    check("the Maps pull with the places received with its run's id (counted here); Maps places that came on their own, one entry a day, never counted twice",
+      by.maps_run.brought.places === 35 && by.maps_run.brought.companies === 25 && by.maps_run.statusLabel === "Delivering" && by.maps_run.open === true &&
+        same(by.maps_run.cancel, { route: "/api/pull/maps/cancel", body: { request_id: mapsRun.request_id }, label: "Cancel" }) &&
+        /35 places received here in 2 deliveries, 25 new\./.test(by.maps_run.lines[0]) && days[0].brought.places === 10 && days[0].brought.companies === 8 &&
+        days[0].lines[0] === "10 places in 2 deliveries: 8 new, 2 already in the table." && days[1].brought.places === 4, JSON.stringify([by.maps_run, days]));
+    const groups = {};
+    for (const k of ["pulls", "companies", "people", "maps", "topups"]) groups[k] = (await history({ tag: VH, kind: k })).body.entries.map((e) => e.key);
+    check("each chip keeps its own group: Pulls, Companies, People, Maps, Top-ups",
+      same(groups.pulls, [`client_run:${lead.id}`]) && same(groups.companies, [`clay_pull:${clayCo.id}`, `company_pull:${part1.id}`]) &&
+        same(groups.people, [`people_run:${looked.id}`, `aiark_run:${manual.id}`]) && same(groups.topups, [`aiark_run:${topup.id}`]) &&
+        same(groups.maps, [`maps_run:${mapsRun.request_id}`, `maps_places:${day(24 * 60)}`, `maps_places:${day(48 * 60)}`]), JSON.stringify(groups));
+    for (let i = 0; i < 22; i++) {
+      await pool.query(
+        `INSERT INTO clay_runs (client_tag, kind, mode, status, size_requested, created_at, finished_at) VALUES ($1, 'people', 'demo', 'done', 10, $2, $2)`,
+        [VH, minutesAgo(120 + i)]
+      );
+    }
+    const page1 = (await history({ tag: VH })).body;
+    const page2 = (await history({ tag: VH, before: page1.next })).body;
+    const both = [...page1.entries, ...page2.entries].map((e) => e.key);
+    check("20 a page: the next page goes on from the cursor, nothing twice, nothing missed, newest first throughout",
+      page1.entries.length === 20 && typeof page1.next === "string" && page2.entries.length === 31 - 20 && page2.next === null && new Set(both).size === 31 &&
+        [...page1.entries, ...page2.entries].every((e, i, a) => i === 0 || a[i - 1].at >= e.at), JSON.stringify({ n1: page1.entries.length, n2: page2.entries.length, next: page1.next }));
+    const badH = [await history({ tag: "not a tag!" }), await history({ tag: VH, kind: "everything" }), await history({ tag: VH, before: "yesterday" })];
+    check("a bad tag, kind or cursor: 400 each", badH.every((x) => x.status === 400), JSON.stringify(badH.map((x) => x.body)));
+
+    section("V8. The run page's words for a pull: its trigger, the two runs of its people step, its money with no budget");
+    const words = await LOADER.srcModule("lib/client-runs/words.ts");
+    const view = (await LOADER.call((await LOADER.route("client-runs/[id]")).GET, { params: { id: va.id } })).body.run;
+    const people = view.stepViews.find((s) => s.step === "people_linkedin");
+    const lines = words.stepLines("people_linkedin", people.counts).found;
+    check("the trigger is Pull; the people step's two runs as lines of their own; its record of the two pulls on the step's view",
+      words.TRIGGER_LABEL.pull === "Pull" && lines.some((l) => /^Run 1 · \d+ results? read, \d+ new (person|people)/.test(l)) && lines.some((l) => /^Run 2 · asked about \d+ compan(y|ies)/.test(l)) &&
+        people.pull?.phase === "run2" && people.pull.run1.id === run1.id && people.pull.run2.id === run2.id && view.engines.find((e) => e.id === run2.id)?.phase === "at_companies",
+      JSON.stringify({ lines, pull: people.pull }));
+    const React = await import(pathToFileURL(require.resolve("react")).href);
+    const { renderToStaticMarkup } = await import(pathToFileURL(require.resolve("react-dom/server")).href);
+    const parts = await LOADER.srcModule("components/client-runs/run-parts.tsx");
+    const sections = await LOADER.srcModule("components/client-runs/run-sections.tsx");
+    const html = (C, props) => renderToStaticMarkup(React.createElement(C, props));
+    const money = html(parts.MoneyLine, { run: view });
+    const cards = view.stepViews.map((x) => html(sections.StepCard, { run: view, step: x, engines: view.engines.filter((e) => e.step === x.step) })).join("");
+    check("its money with no budget: what it spent of AI Ark's credits and Clay's results; its Clay pulls and company search linked to the one section; run 2's pull named",
+      money.includes("No budget: a pull&#x27;s sizes come from its one size and the split") && money.includes(`${view.totals.clay_results} Clay search results used`) &&
+        cards.includes(`href="/leads/clay?client=${VA}&amp;clay=pull"`) && cards.includes(`Run 2&#x27;s Clay pull ${run2.id.slice(0, 8)}`) && !cards.includes("section=pull-companies"),
+      JSON.stringify([money, cards.slice(0, 400)]));
+    const list = (await LOADER.call((await LOADER.route("client-runs")).GET, { query: { client: VA, trigger: "pull" } })).body;
+    const listNone = (await LOADER.call((await LOADER.route("client-runs")).GET, { query: { client: VA, trigger: "run_now" } })).body;
+    const listBad = await LOADER.call((await LOADER.route("client-runs")).GET, { query: { trigger: "other" } });
+    check("the lead runs' list keeps one trigger: the pull under pull, none under Run now; another trigger is refused",
+      list.history.some((x) => x.id === va.id) && listNone.history.every((x) => x.trigger === "run_now") && !listNone.history.some((x) => x.id === va.id) && listBad.status === 400,
+      JSON.stringify({ pull: list.history?.map((x) => x.id), runNow: listNone.history?.length }));
+  } finally {
+    for (const t of [VA, VB, VH]) {
+      await cancelEngines(t);
+      await cancelClayPulls(t);
+    }
+    await pool.query(`DELETE FROM maps_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
+    T.worker = null;
+    await setSetting("clay_search", { enabled: false, tags: [] });
+    await forgetDemoQuota();
+  }
+}
+
 // ── L. The floor on a pull a client run started (runs.mjs) ──────────────────
 
 async function partL() {
@@ -3437,6 +3840,7 @@ async function cleanup() {
   await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [U_LIVE_WS]);
   await pool.query(`DELETE FROM clay_records WHERE first_run_id = ANY($1::uuid[])`, [clayRuns]);
   await pool.query(`DELETE FROM clay_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
+  await pool.query(`DELETE FROM maps_runs WHERE starts_with(client_tag, $1)`, [PREFIX]).catch(() => {});
   if (demoQuotaBefore !== undefined) {
     await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1 AND demo`, [DEMO_WORKSPACE.id]);
     if (demoQuotaBefore) await pool.query(`INSERT INTO clay_quota SELECT * FROM jsonb_populate_record(NULL::clay_quota, $1::jsonb)`, [JSON.stringify(demoQuotaBefore)]);
@@ -3535,6 +3939,7 @@ try {
   await partM();
   await partN();
   await partR();
+  await partV();
   check("nothing tried to reach a network", refused === 0, `${refused} refused`);
 } catch (e) {
   failed++;

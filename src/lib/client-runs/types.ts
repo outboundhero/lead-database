@@ -9,7 +9,10 @@
 // start Clay's own search (Find People and Find Companies from LinkedIn
 // (Clay), engine clay_runs): they spend Clay search results, no AI Ark credits.
 
-export type ClientRunTrigger = "run_now" | "scheduled" | "onboarding";
+/** run_now, scheduled and onboarding are the lead runs'; pull is a manager's one pull from the Clay tab (161: its own four steps, none of A4's money). */
+export type ClientRunTrigger = "run_now" | "scheduled" | "onboarding" | "pull";
+export const LEAD_RUN_TRIGGER_KEYS: ClientRunTrigger[] = ["run_now", "scheduled", "onboarding"];
+export const CLIENT_RUN_TRIGGER_KEYS: ClientRunTrigger[] = [...LEAD_RUN_TRIGGER_KEYS, "pull"];
 export type ClientRunMode = "preview" | "live";
 export type ClientRunStatus = "queued" | "running" | "waiting" | "finishing" | "done" | "stopped" | "error" | "cancelled" | "skipped";
 export const OPEN_RUN_STATUSES: ClientRunStatus[] = ["queued", "running", "waiting", "finishing"];
@@ -140,6 +143,30 @@ export interface ClientRunStepView {
   log: Array<{ at: string; text: string }>;
   started_at: string | null;
   finished_at: string | null;
+  /**
+   * A pull's people step (trigger pull): its two Clay pulls (links.pull, scripts/lib/client-runs/pull.mjs pullLinks):
+   * the phase (run 1's turn, run 2's wait for the first pass, run 2), each run's planned size, the Clay results passed
+   * on to it, its pull's id, how it ended and why it is skipped; the wait's counts and its latest start. Null otherwise.
+   */
+  pull: PullStepLinks | null;
+}
+
+/** One of a pull's two runs on its people step. */
+export interface PullRunLink {
+  size: number;
+  passed: number;
+  id: string | null;
+  started: number;
+  end: { status: string; code: string | null; used: number; words: string; at: string } | null;
+  skipped: { code: string | null; reason: string | null } | null;
+}
+
+/** A pull's people step's record of its two Clay pulls (client_run_steps.links.pull). */
+export interface PullStepLinks {
+  phase: "run1" | "gate" | "run2";
+  run1: PullRunLink;
+  run2: PullRunLink;
+  gate: { since?: string; until?: string; opened?: string; late?: boolean; counts?: { rows: number; inWork: number; peopleInWork: number } } | null;
 }
 
 export interface ClientRunIssueView {
@@ -170,6 +197,8 @@ export interface EngineRunView {
   done: number;
   /** A Clay pull's new rows in the client's table. */
   written?: number;
+  /** A Clay Find People pull: run 2 (at_companies: people at the client's companies), else run 1 (null). */
+  phase?: "at_companies" | null;
   /** What it was asked for: the size of a pull, the most people of a people run. */
   size: number | null;
   credits: number | null;

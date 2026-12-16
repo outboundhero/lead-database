@@ -82,6 +82,17 @@ export function MoneyLine({ run }: { run: ClientRunView }) {
       </p>
     );
   }
+  if (run.trigger === "pull") {
+    // A pull spends from no budget (its sizes come from its one size and the split): what it used, AI Ark's and Clay's.
+    const used = Number(run.totals.clay_results ?? 0);
+    return (
+      <p className="text-[13px]">
+        No budget: a pull&apos;s sizes come from its one size and the split, and each engine keeps its own brakes. Spent {credits(run.used_credits)}
+        {run.held_credits > 0 ? ` · Set aside for the company search going ${credits(run.held_credits)}` : ""}
+        {` · ${fmt(used)} Clay search result${used === 1 ? "" : "s"} used`}
+      </p>
+    );
+  }
   if (!b?.ok) return <p className="text-[13px] text-muted-foreground">{b?.reason ?? "The run's budget is not known."}</p>;
   const spentUsd = typeof b.usdPerCredit === "number" ? ` (${usd(run.used_credits * b.usdPerCredit)})` : " (price not set)";
   // The Clay steps' search results: Clay's own allowance, not AI Ark credits, so beside the money rather than in it.

@@ -149,6 +149,7 @@ export const TRIGGER_LABEL: Record<ClientRunTrigger, string> = {
   run_now: "Run now",
   scheduled: "1st/15th batch",
   onboarding: "Onboarding",
+  pull: "Pull",
 };
 
 export const MODE_LABEL: Record<ClientRunMode, string> = { preview: "Preview", live: "Live" };
@@ -363,6 +364,8 @@ function clayLines(kind: "people" | "companies", n: (k: string) => number, c: Re
     add("found", n("written"), `${plural(n("written"), "new company", "new companies")} into the client's Companies table.`);
     add("found", n("passing"), `${plural(n("passing"), "company", "companies")} pass the client's rules.`);
   }
+  // A pull's people step holds run 1 and run 2 (tally.mjs counts.phases): each one's own lines, after the step's.
+  if (kind === "people") phaseLines(c.phases, add);
   add("alreadyHad", n("already_held"), `${plural(n("already_held"), one, many)} already in the client's table (from any source), so not written again.`);
   add("alreadyHad", n("seen_before"), `${plural(n("seen_before"), one, many)} from an earlier Clay pull of this client, so not written again.`);
   add("notUsed", n("over_room"), `${plural(n("over_room"), "person", "people")} past the people a company, so not written.`);
@@ -373,6 +376,33 @@ function clayLines(kind: "people" | "companies", n: (k: string) => number, c: Re
   add("failed", n("skipped"), `${plural(n("skipped"), "result")} skipped (no Clay id, twice on a page, or no company).`);
   add("failed", n("lost_results"), `${plural(n("lost_results"), "result")} possibly used by answers that were lost: counted, never written.`);
   add("failed", n("errors"), `${plural(n("errors"), "company", "companies")} stopped with an error (shown on the Clay tab).`);
+}
+
+/**
+ * A pull's people step's two runs (tally.mjs clayPhaseCounts, present only when the step has a run-2 pull): run 1, the
+ * people in the client's places; run 2, the people at its companies with no good lead yet, with the companies asked,
+ * found at, settled with nobody, at another company (not written) and refused.
+ */
+function phaseLines(phases: unknown, add: AddLine) {
+  if (!phases || typeof phases !== "object") return;
+  const p = phases as Record<string, Record<string, unknown> | undefined>;
+  const r1 = p.run1;
+  const r2 = p.run2;
+  if (r1) {
+    const g = (k: string) => num(r1[k]);
+    add("found", g("pulls"), `Run 1 · ${plural(g("results"), "result")} read, ${plural(g("written"), "new person", "new people")}${g("good_emails") ? `, ${plural(g("good_emails"), "good email")}` : ""}${g("going") ? " (still going)" : ""}.`);
+  }
+  if (r2) {
+    const g = (k: string) => num(r2[k]);
+    const bits = [
+      `asked about ${plural(g("companies"), "company", "companies")}`,
+      g("found") ? `someone new at ${fmt(g("found"))}` : null,
+      g("settled") ? `${fmt(g("settled"))} settled with nobody found` : null,
+      g("other_company") ? `${plural(g("other_company"), "person", "people")} at another company (not written)` : null,
+      g("refused") ? `${plural(g("refused"), "web address", "web addresses")} refused by Clay` : null,
+    ].filter(Boolean);
+    add("found", g("pulls"), `Run 2 · ${bits.join(", ")}; ${plural(g("results"), "result")} read, ${plural(g("written"), "new person", "new people")}${g("good_emails") ? `, ${plural(g("good_emails"), "good email")}` : ""}${g("going") ? " (still going)" : ""}.`);
+  }
 }
 
 const FILTERS_FROM: Record<string, string> = {

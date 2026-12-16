@@ -2,6 +2,7 @@ import type { PoolClient } from "pg";
 import { workerState } from "@/lib/enrich/queries";
 import { CLIENT_RUNS_CAPABILITY, OPEN_STATUSES } from "../../../scripts/lib/client-runs/advance.mjs";
 import { clientRunBudget, readClientRunSettings, SWITCHED_STEPS, triggerRefusal } from "../../../scripts/lib/client-runs/settings.mjs";
+import { pullLinks } from "../../../scripts/lib/client-runs/pull.mjs";
 import type {
   ClientRunBudget,
   ClientRunIssueView,
@@ -11,6 +12,8 @@ import type {
   ClientRunView,
   EngineRunView,
   LeadRunsState,
+  PullRunLink,
+  PullStepLinks,
   RunCheck,
   RunsAnswer,
   StepPlan,
@@ -148,12 +151,13 @@ async function stepsFor(c: PoolClient, ids: string[]): Promise<Map<string, StepR
  */
 export async function runsList(
   c: PoolClient,
-  { tag = null, limit = 30, before = null }: { tag?: string | null; limit?: number; before?: string | null } = {}
+  { tag = null, limit = 30, before = null, trigger = null }: { tag?: string | null; limit?: number; before?: string | null; trigger?: string | null } = {}
 ): Promise<Omit<RunsAnswer, "ready" | "state">> {
   const open = [...OPEN_STATUSES];
   const { rows: openRows } = await c.query(
-    `SELECT ${RUN_FIELDS} FROM ${RUN_FROM} WHERE r.status = ANY($1::text[]) AND ($2::text IS NULL OR r.client_tag = $2) ORDER BY r.created_at DESC`,
-    [open, tag]
+    `SELECT ${RUN_FIELDS} FROM ${RUN_FROM} WHERE r.status = ANY($1::text[]) AND ($2::text IS NULL OR r.client_tag = $2) AND ($3::text IS NULL OR r.trigger = $3)
+      ORDER BY r.created_at DESC`,
+    [open, tag, trigger]
   );
   let historyRows: RunRow[] = [];
   let next: string | null = null;
@@ -163,8 +167,9 @@ export async function runsList(
     const { rows } = await c.query(
       `SELECT ${RUN_FIELDS}, to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor FROM ${RUN_FROM}
         WHERE r.status <> ALL($1::text[]) AND ($2::text IS NULL OR r.client_tag = $2) AND ($3::timestamptz IS NULL OR r.created_at < $3::timestamptz)
+          AND ($5::text IS NULL OR r.trigger = $5)
         ORDER BY r.created_at DESC LIMIT $4`,
-      [open, tag, before, take + 1]
+      [open, tag, before, take + 1, trigger]
     );
     historyRows = rows.slice(0, take);
     next = rows.length > take ? String(historyRows.at(-1)?.cursor ?? "") || null : null;
@@ -213,6 +218,42 @@ function checksOf(totals: unknown): Record<string, RunCheck> | null {
   );
 }
 
+/** A pull's people step's two runs (links.pull, read with pullLinks' defaults), or null for any other step. */
+function pullStepOf(s: StepRow): PullStepLinks | null {
+  if (s.step !== "people_linkedin" || !obj(obj(s.links).pull) || !Object.keys(obj(obj(s.links).pull)).length) return null;
+  const L = pullLinks(s);
+  const run = (r: ReturnType<typeof pullLinks>["run1"]): PullRunLink => {
+    const end = obj(r.end);
+    const skipped = obj(r.skipped);
+    return {
+      size: r.size,
+      passed: r.passed,
+      id: r.id,
+      started: r.started,
+      end: r.end
+        ? { status: String(end.status ?? ""), code: typeof end.code === "string" ? end.code : null, used: n(end.used), words: String(end.words ?? ""), at: String(end.at ?? "") }
+        : null,
+      skipped: r.skipped ? { code: typeof skipped.code === "string" ? skipped.code : null, reason: typeof skipped.reason === "string" ? skipped.reason : null } : null,
+    };
+  };
+  const g = obj(L.gate);
+  const counts = obj(g.counts);
+  return {
+    phase: L.phase as PullStepLinks["phase"],
+    run1: run(L.run1),
+    run2: run(L.run2),
+    gate: L.gate
+      ? {
+          ...(typeof g.since === "string" ? { since: g.since } : {}),
+          ...(typeof g.until === "string" ? { until: g.until } : {}),
+          ...(typeof g.opened === "string" ? { opened: g.opened } : {}),
+          ...(typeof g.late === "boolean" ? { late: g.late } : {}),
+          ...(Object.keys(counts).length ? { counts: { rows: n(counts.rows), inWork: n(counts.inWork), peopleInWork: n(counts.peopleInWork) } } : {}),
+        }
+      : null,
+  };
+}
+
 /** A step's preview plan, its reason (a step's own reason, or a check's) with the steps it names labelled. */
 const planOf = (p: StepPlan): StepPlan => (typeof p.reason === "string" ? { ...p, reason: stepWords(p.reason) } : p);
 
@@ -241,6 +282,7 @@ function stepView(s: StepRow): ClientRunStepView {
     log: log.map((l) => ({ at: String(l.at ?? ""), text: stepWords(String(l.text ?? "")) })),
     started_at: iso(s.started_at),
     finished_at: iso(s.finished_at),
+    pull: pullStepOf(s),
   };
 }
 
@@ -305,7 +347,7 @@ async function enginesOf(c: PoolClient, run: RunRow, steps: ClientRunStepView[])
   if (steps.some((s) => s.engine === "clay_runs")) {
     const { rows } = await c.query(
       `SELECT id::text AS id, status, size_requested, fetched, written, table_id::text AS table_id, stop_reason, last_error, created_at, finished_at,
-              filters->'client_run'->>'step' AS step
+              filters->'client_run'->>'step' AS step, CASE WHEN filters->>'phase' = 'at_companies' THEN 'at_companies' END AS phase
          FROM clay_runs
         WHERE client_tag = $1 AND filters->'client_run'->>'id' = $2
         ORDER BY created_at`,
@@ -313,7 +355,7 @@ async function enginesOf(c: PoolClient, run: RunRow, steps: ClientRunStepView[])
     );
     for (const r of rows) {
       out.push({
-        id: r.id, step: r.step as ClientRunStepKey, kind: "clay_runs", status: r.status, done: n(r.fetched), written: n(r.written), size: nOrNull(r.size_requested),
+        id: r.id, step: r.step as ClientRunStepKey, kind: "clay_runs", status: r.status, done: n(r.fetched), written: n(r.written), phase: r.phase ?? null, size: nOrNull(r.size_requested),
         credits: null, part: null, table_id: r.table_id ?? null, stop_reason: r.stop_reason ?? null, last_error: r.last_error ?? null,
         created_at: iso(r.created_at) ?? "", finished_at: iso(r.finished_at),
       });

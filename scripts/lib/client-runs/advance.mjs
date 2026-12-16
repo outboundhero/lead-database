@@ -443,20 +443,21 @@ async function countIssues(db, runId) {
  * credit (a preview still works), the worker offline or without lead runs.
  *
  * A manager's pull (trigger 'pull') is made by createPull below: it takes `size` and `engineMode` (and, from the
- * page, `versions`) instead of a mode, and makes only the pull's own steps.
+ * page, `versions` and `blockSeen`) instead of a mode, and makes only the pull's own steps.
  *
  * @param {Db} db
  * @param {{ tag: string, mode?: "preview" | "live", trigger?: string, requestedBy?: string | null, now?: Date | string | number,
  *           worker?: ((db: Db) => Promise<{ online: boolean, capabilities: unknown, clay?: any, aiark?: any } | null>) | null,
- *           size?: number | null, engineMode?: string | null, versions?: Record<string, string | null> | null, geo?: any }} opts
- *   size, engineMode, versions, geo: a pull's (see createPull)
- * @returns {Promise<{ run: Record<string, any>, created: boolean } | { status: number, error: string, code: string, changed?: true }>}
+ *           size?: number | null, engineMode?: string | null, versions?: Record<string, string | null> | null, geo?: any,
+ *           blockSeen?: string | null }} opts
+ *   size, engineMode, versions, geo, blockSeen: a pull's (see createPull)
+ * @returns {Promise<{ run: Record<string, any>, created: boolean } | { status: number, error: string, code: string, changed?: true, block?: string }>}
  */
 export async function createClientRun(db, { tag, mode, trigger = "run_now", requestedBy = null, now = new Date(), worker = null, size = null, engineMode = null,
-  versions = null, geo = null }) {
+  versions = null, geo = null, blockSeen = undefined }) {
   const t = normTag(tag);
   if (!t) return { status: 400, error: "tag is not a client tag", code: "tag" };
-  if (trigger === "pull") return createPull(db, { tag: t, mode, size, engineMode, versions, requestedBy, worker: worker ?? pullWorkerNow, geo });
+  if (trigger === "pull") return createPull(db, { tag: t, mode, size, engineMode, versions, requestedBy, worker: worker ?? pullWorkerNow, geo, blockSeen });
   if (mode !== "preview" && mode !== "live") return { status: 400, error: "mode must be preview or live", code: "mode" };
   if (!CLIENT_RUN_TRIGGERS.includes(trigger)) return { status: 400, error: `trigger must be one of ${CLIENT_RUN_TRIGGERS.join(", ")}`, code: "trigger" };
   // Two clicks at once never make two runs: the second waits here, then finds the first.
@@ -562,11 +563,17 @@ const bare = (/** @type {string | null | undefined} */ s) => String(s ?? "").rep
  * people_linkedin (run 1 and run 2, kept in links.pull) and general_emails, each with its size, position and lane,
  * skipped at once with its reason when the plan says so.
  *
+ * blockSeen (check issue 6's second confirm; the page's route passes it, left out nothing changes): the receive block
+ * the page showed and the manager confirmed (null: none shown). A client that can't receive leads for a reason other
+ * than churn (fn_client_receive_block) is refused with 409 receive_block, the block named, until the click names the
+ * block as it is now: a pull only fills the database, so it may run, but never without the manager having seen why
+ * the client takes no leads.
+ *
  * @param {Db} db
  * @param {{ tag: string, mode?: string, size: unknown, engineMode: unknown, versions?: unknown, requestedBy?: string | null,
- *           worker: (db: Db) => Promise<any>, geo?: any }} p
+ *           worker: (db: Db) => Promise<any>, geo?: any, blockSeen?: string | null }} p
  */
-async function createPull(db, { tag: t, mode, size, engineMode, versions = null, requestedBy = null, worker, geo = null }) {
+async function createPull(db, { tag: t, mode, size, engineMode, versions = null, requestedBy = null, worker, geo = null, blockSeen = undefined }) {
   if (mode !== undefined && mode !== null && mode !== "live") {
     return { status: 400, error: "A pull has no preview (its plan is read before the click), so its run is live: leave mode out.", code: "mode" };
   }
@@ -591,6 +598,14 @@ async function createPull(db, { tag: t, mode, size, engineMode, versions = null,
   if (!client) return { status: 404, error: `${t} is not a client`, code: "not_client" };
   const receive = await pullReceiveCheck(db, { tag: t, status: client.status });
   if (receive.refusal) return receive.refusal;
+  if (blockSeen !== undefined && receive.block && blockSeen !== receive.block) {
+    return {
+      status: 409,
+      error: `${t} can't receive leads now (${receive.block}), so nothing was started: a pull only fills the database (nothing goes into campaigns), and it starts once the click confirms this.`,
+      code: "receive_block",
+      block: receive.block,
+    };
+  }
   const w = await worker(db);
   if (!w?.online) return { status: 409, error: "Pulls can't start yet: the service that runs them is off, so nothing was started.", code: "worker_offline" };
   if (!Array.isArray(w.capabilities) || !w.capabilities.includes(PULL_CAPABILITY)) {

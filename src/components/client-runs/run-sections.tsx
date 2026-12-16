@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import type { ClientRunIssueView, ClientRunStepView, ClientRunView, EngineRunView, IssueOwner } from "@/lib/client-runs/types";
 import { aiArkHref } from "@/lib/aiark/sections";
+import { pullHref } from "@/lib/pull/href";
 import { credits, ENGINE_STATUS_LABEL, fmt, inTime, isClayStepKey, OWNER_LABEL, PAID_STEP_KEYS, totalsList, when } from "@/lib/client-runs/words";
 import { StepCounts, StepStatusBadge } from "./run-parts";
 
@@ -107,8 +108,12 @@ function IssueLine({ issue: i }: { issue: ClientRunIssueView }) {
   );
 }
 
-/** Where an engine run is seen: its table on the Clay tab, the Clay tab's search panel, its section of the AI Ark tab, or the Exports page. */
-export function engineLink(tag: string, e: EngineRunView): { href: string; label: string } {
+/**
+ * Where an engine run is seen: its table on the Clay tab, the Clay tab's search panel, its section of the AI Ark tab,
+ * or the Exports page. A pull's (trigger pull) company searches and Clay pulls are seen in the Clay tab's one section.
+ */
+export function engineLink(tag: string, e: EngineRunView, trigger: string | null = null): { href: string; label: string } {
+  if (trigger === "pull" && (e.kind === "clay_runs" || e.kind === "aiark_company_runs")) return { href: pullHref(tag), label: "in the Clay tab's Pull" };
   switch (e.kind) {
     case "aiark_runs":
       return e.table_id ? { href: `/leads/clay?t=${e.table_id}`, label: "its table" } : { href: `/leads/clay?client=${encodeURIComponent(tag)}`, label: "Clay tab" };
@@ -137,7 +142,7 @@ export function engineText(e: EngineRunView): string {
     case "aiark_people_runs":
       return `People run ${short}: ${status}, ${fmt(e.done)} bought${e.size != null ? ` of at most ${fmt(e.size)}` : ""}${spent}`;
     case "clay_runs":
-      return `Clay pull ${short}: ${status}, ${fmt(e.done)}${e.size != null ? ` of ${fmt(e.size)}` : ""} results read, ${fmt(e.written ?? 0)} new rows`;
+      return `${e.step === "people_linkedin" ? (e.phase === "at_companies" ? "Run 2's " : "") : ""}Clay pull ${short}: ${status}, ${fmt(e.done)}${e.size != null ? ` of ${fmt(e.size)}` : ""} results read, ${fmt(e.written ?? 0)} new rows`;
     default:
       return `Push batch ${short}: ${status}, ${fmt(e.done)}${e.size != null ? ` of ${fmt(e.size)}` : ""} sent`;
   }
@@ -173,7 +178,7 @@ export function StepCard({ run, step: s, engines }: { run: ClientRunView; step: 
       {engines.length > 0 && (
         <ul className="space-y-0.5 text-[12.5px]">
           {engines.map((e) => {
-            const link = engineLink(run.tag, e);
+            const link = engineLink(run.tag, e, run.trigger);
             return (
               <li key={e.id} className="flex flex-wrap items-center gap-x-2">
                 <span>{engineText(e)}</span>
