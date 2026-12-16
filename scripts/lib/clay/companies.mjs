@@ -3,7 +3,8 @@
 // are left out and why. Read only: nothing here writes, so the probe can
 // import it by path on a read-only session. A run-2 Start and the Find People
 // sheet's plan read it (start.mjs atCompaniesPlan, who "companies" on the Clay
-// tab); the AI Ark page's plan and the lead runs' gate are not built.
+// tab), and so do the one pull's plan and its run 2 (scripts/lib/client-runs/
+// pull.mjs, advance.mjs); lead runs never ask run 2.
 //
 // A company row is counted (passing) when its summary (enrich_companies, in
 // the client's companies_v2 table) passes the client's rules (passes: the

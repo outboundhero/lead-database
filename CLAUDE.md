@@ -321,6 +321,13 @@ CLAY_API_KEY                  # enrich-worker ONLY: the Clay searches' Public AP
 CLAY_RPS                      # optional, enrich-worker: Clay calls a second (default 1; Clay allows 300 a minute per
                               #   workspace, shared with every key and the CLI)
 CLAY_DEMO                     # optional: "1" turns on demo Clay searches with made-up records (local work only)
+GMAPS_UI_URL                  # web service ONLY: the scraper app's (gmaps-ui) https address alone, no path, for the Maps pull
+                              #   (C5 contract v1). The owner saves it. Without it, or without MAPS_RUN_KEY, the Maps pull
+                              #   says "Not connected yet" and nothing is asked of the scraper app. See "The one pull on the
+                              #   Clay tab, and the Maps pull"
+MAPS_RUN_KEY                  # web service ONLY: Bearer key of the scraper app's /api/database/runs (the same value on
+                              #   gmaps-UI; 32+ chars, no spaces; the owner makes it and saves it on both, never in a chat).
+                              #   Never logged, stored, answered or audited; the worker never holds it
 ```
 
 ⚠ **Env vars are per-service on Railway.** A var the crons have is not
@@ -524,7 +531,7 @@ scripts/lib/client-runs/link.mjs           - filters.client_run on an engine run
 scripts/lib/aiark/start-company-pull.mjs   - The one company pull start (POST /api/companies/runs and, next, the worker's client runs)
 scripts/lib/aiark/linkedin-refusals.mjs    - The LinkedIn switch and "changed" refusal words, shared by the routes and the start
 scripts/test-client-runs.mjs               - Local checks for client runs (settings, 156/157, the engine, the routes and pages; see "Client runs (P4)")
-scripts/lib/client-runs/advance.mjs        - Step 2: making a run (createClientRun) and the worker's look that moves runs on (the two LinkedIn steps start Clay pulls)
+scripts/lib/client-runs/advance.mjs        - Step 2: making a run (createClientRun) and the worker's look that moves runs on (the two LinkedIn steps start Clay pulls; a manager's pull, trigger 'pull', too)
 scripts/lib/client-runs/tally.mjs          - Step 2: what each step found, counted from the records that hold it
 scripts/lib/client-runs/cancel.mjs         - Step 3: cancelling a run (its engines stopped with their own tabs' statements)
 src/app/api/client-runs/route.ts           - Step 3: the runs going and history (GET), Run now (POST); manager and up
@@ -540,6 +547,20 @@ src/app/api/targeting/places/route.ts      - GET: every client's places and term
 src/lib/targeting/places-feed.ts           - The feed: one read of client_targeting, one geo lookup for every ref_id, each client's version, terms and terms_version
 scripts/test-places-feed.mjs               - Local checks for the feed (the key, the shape, ref_id, the version, the terms, read only, the middleware)
 
+── The one pull on the Clay tab, and the Maps pull (C2 and C5, 2026-12-17; no migration: 161 holds both; see the section of that name) ──
+scripts/lib/client-runs/pull.mjs           - The pull's steps, its plan (planPull: each stage's share, size, run/wait/skip and why), the first-pass counts, run 2 after run 1
+scripts/lib/client-runs/switches.mjs       - switchedOff: the client's own switches, shared by the lead runs and a pull's plan
+src/app/api/pull/route.ts                  - GET the plan for one click; POST the click (createClientRun, trigger 'pull'); manager and up
+src/app/api/pull/history/route.ts          - GET every pull kind of one client, newest first, 20 a page, by chip
+src/app/api/pull/maps/route.ts             - The Maps pull: GET its state (the panel's 60 s poll), POST the dry run or the start
+src/app/api/pull/maps/cancel/route.ts      - POST cancels a Maps pull that is scraping or delivering
+src/lib/pull/server.ts                     - The routes' reads: the plan as the page shows it, an open pull's stages, the history
+src/lib/pull/maps.ts                       - The Maps pull: the scraper app's four calls (Bearer MAPS_RUN_KEY), maps_runs, the checks, the poll, cancel
+src/lib/pull/types.ts, words.ts, page.ts   - The answers' shapes, the plain words, and the page's rules (pure: the tests run them for real)
+src/lib/pull/href.ts                       - pullHref: /leads/clay?client=TAG&clay=pull, the one link to the section
+src/components/pull/                       - The section (a sheet on the Clay tab): the Pull card, the Maps pull button, the history
+scripts/test-maps-pull.mjs                 - Local checks for the Maps pull (a scraper app stand-in on 127.0.0.1, a made-up key)
+
 ── LinkedIn pulls on Clay's search (158 and 159, 2026-12-14; run 2 with 161, 2026-12-15; see the section of that name) ──
 scripts/lib/clay/client.mjs                - Clay's client: the key in its header only, one call at a time, every answer sorted (429, 402, 404, 5xx)
 scripts/lib/clay/quota.mjs                 - The allowance, the 15% reserve, a 402's pause, and clay_quota
@@ -549,7 +570,7 @@ scripts/lib/clay/start.mjs                 - startClayPull: every check, then th
 scripts/lib/clay/runs.mjs                  - The engine: one page a slice, written in one statement, the dedupe, every answer acted on (run 2 role by role)
 scripts/lib/clay/map.mjs                   - A Clay record as a Companies or People row's inputs (P#1 for a person); run 2's match back (matchedJobAt)
 scripts/lib/clay/companies.mjs             - Run 2's companies: which of a client's Companies rows qualify, and why the others are left out (read only)
-scripts/lib/clay/asks.mjs                  - Run 2's companies settled by the worker's sweep (found, all_roles), so the days before a new round count from then
+scripts/lib/clay/asks.mjs                  - Run 2's companies settled by the worker's sweep (found, all_roles), so the days before a new round count from then; AI Ark company rows queued again once their ask settles
 scripts/lib/clay/labels.mjs                - The pulls' names (CLAY_LABELS), run 2's too
 scripts/lib/clay/refusals.mjs              - Why a pull can't start, in the words the routes and the lead runs share
 scripts/lib/clay/health.mjs                - The worker's free reads of Clay for its heartbeat (info.clay)
@@ -561,7 +582,7 @@ src/components/clay/clay-search-sheet.tsx  - The Clay tab's search panel, for bo
 scripts/test-clay.mjs                      - Local checks for all of it (the stand-in, the local database, the shared lock)
 supabase/migrations/158_clay_search.sql    - The Clay tables, the two widened checks, the setting seeded off
 supabase/migrations/159_linkedin_sources_off.sql - LinkedIn (AI Ark data) switched off, run after the pilot
-supabase/migrations/161_pull_trigger_clay_company_asks.sql - Run 2's clay_company_asks; the 'pull' trigger and maps_runs for the one-button build
+supabase/migrations/161_pull_trigger_clay_company_asks.sql - Run 2's clay_company_asks; the 'pull' trigger and maps_runs (the one pull and the Maps pull use them since 2026-12-17)
 
 ── New York, the Bronx and accents (162, 2026-12-16; see the section of that name) ──
 supabase/migrations/162_city_aliases_accents.sql - fn_city_key, geo_city_aliases ("New York" and "Bronx" in NY), fn_city_ids, the send gate through it
@@ -1025,15 +1046,20 @@ say how each part was built, in detail.
   and in the engine run's `filters.client_run = { id, step }`, watches it and
   counts what came out. The rows those engines write for it carry
   `enrich_rows.client_run_id`, so its companies and people are counted
-  exactly. A manager's own pulls and runs on the tabs work as before. Only
-  **Run now** makes runs (`preview` or `live`); the 1st/15th and onboarding
-  triggers are settings that nothing starts yet (P8). The enrich-worker's Lead
-  runs step moves every open run on once a minute, under a lease row.
+  exactly. A manager's own pulls and runs on the tabs work as before. **Run
+  now** makes lead runs (`preview` or `live`), and since 2026-12-17 a
+  manager's **pull** on the Clay tab makes a client run with the trigger
+  `pull`: its own four steps, none of A4's money, never the master switch (see
+  "The one pull on the Clay tab, and the Maps pull"). The 1st/15th and
+  onboarding triggers are settings that nothing starts yet (P8). The
+  enrich-worker's Lead runs step moves every open run on once a minute, under
+  a lease row. One client run is open per client, whatever its trigger
+  (`client_runs_one_open`): a pull and a lead run never overlap.
 - **The settings** (`enrich_settings.client_runs`, seeded OFF by 156, read and
   checked by `scripts/lib/client-runs/settings.mjs`): `enabled`; `triggers`
-  (`run_now`, `scheduled`, `onboarding`; 161 adds `pull` and the `pull` block for the
-  one-button build, which nothing starts yet: see "Left out until the one-button build"
-  under "LinkedIn pulls on Clay's search"); `steps` (`people_aiark`,
+  (`run_now`, `scheduled`, `onboarding`; 161 adds `pull`, on unless stored false, and the
+  `pull` block: the one pull's size, presets, split and first-pass wait, see "The one pull
+  on the Clay tab, and the Maps pull"); `steps` (`people_aiark`,
   `people_linkedin`, `companies_aiark`, `companies_linkedin`,
   `companies_maps`, `decision_makers`, `push`; general emails are always
   watched); `budget_split` and `pass_unused`; `time_limits.finishing_days` and
@@ -1074,7 +1100,9 @@ say how each part was built, in detail.
   `companies_linkedin`, engine `clay_runs`; see "The lead runs' two LinkedIn
   steps on Clay" under "LinkedIn pulls on Clay's search"); (4) Google Maps,
   which a run can't start yet (P11): it counts the deliveries during the run
-  and asks for the scrape (a needs-attention line). The lane check stays 1 to 4.
+  and asks for the scrape (a needs-attention line). The Clay tab's Maps pull
+  button (C5, 2026-12-17) starts a scrape by hand; a lead run's step would use
+  the same start with the source `lead_run`, not built. The lane check stays 1 to 4.
 - **The money is A4's; no new cap.** Run now fixes the run's credits:
   `usd_per_client` ($100) at `usd_per_credit`, split 40/30/30 over the paid
   steps that are on (people: the AI Ark people search; companies: the AI Ark
@@ -1103,7 +1131,8 @@ say how each part was built, in detail.
   new-lead batches (`not_on_list`), can't receive leads (`cannot_receive`), a
   live run with no price per credit (`no_price`), the worker offline
   (`worker_offline`) or without `client_runs` (`worker_old`). A run already
-  going answers `already_open` with that run, so a second click opens it. Inside
+  going, a manager's pull included, answers `already_open` with that run, so a
+  second click opens it. Inside
   a run, before each paid step: the client's own switch off means **skipped**,
   its credits passed on; the price gone, the client unable to receive, its
   campaigns full or missing, AI Ark under the floor (AI Ark steps), Clay paused
@@ -1166,7 +1195,10 @@ say how each part was built, in detail.
   clients with Retry, Mark fixed and Ignore, the second chances, and a step
   that needs a person checked again once it is fixed (P7); the 1st/15th and
   onboarding runs and their waves (P8); the don't-pay-twice skips in a preview
-  (P2); starting the Maps scrape (P11).
+  (P2); starting the Maps scrape from a run (P11; the Clay tab's Maps pull
+  button does it by hand); lead runs doing run 2 in place of decision makers
+  (the one-button design's stage 7b, left out on 2026-12-17: lead runs' steps
+  are unchanged).
 - **Tests:** `scripts/test-client-runs.mjs` (local database only, under the
   shared lock; AI Ark's demo transport, Clay's stand-in, Bison and the web
   app's two asks stubbed, so nothing reaches a network; 286 checks): every refusal, one open
@@ -1417,7 +1449,9 @@ can switch them on in the settings." (that switch is not on the sheet yet).
 - **`GET /api/client-runs?client=TAG&limit=30&before=…`**: the runs going (one
   per client at most), then the closed ones, newest first, paged by `next` (an
   exact `created_at` cursor, to the microsecond); `limit=0` reads the runs
-  going only (the Clients page's column). `state` says ahead of a click why
+  going only (the Clients page's column); `trigger=` (since 2026-12-17:
+  `run_now`, `scheduled`, `onboarding` or `pull`) keeps one trigger's runs.
+  `state` says ahead of a click why
   Run now can't start, in plain words: lead runs or Run now off, no step on,
   the worker missing, offline or without `client_runs`; `liveBlocker` is A4's
   price per credit not set (a preview still works). Without 156:
@@ -1488,7 +1522,11 @@ can switch them on in the settings." (that switch is not on the sheet yet).
   every company outcome), the engine runs it started with links (the pull's
   table on the Clay tab, the AI Ark tab's sections, Exports) and What happened
   (its log). A preview shows the checks before buying and each step's plan.
-  Read again every 10 s while the run is going.
+  Read again every 10 s while the run is going. A manager's pull (2026-12-17)
+  reads "A manager's pull from the Clay tab", its money line says it has no
+  budget (AI Ark credits and Clay results spent), its people step adds "Run 1 ·"
+  and "Run 2 ·" lines (`counts.phases`), and its Clay pulls and company search
+  link to the Clay tab's one section (`pullHref`).
 - **Run now** (`src/components/client-runs/run-now.tsx`): on the Clients
   page's Lead run column (managers and up: a run going shows as its status,
   linking to it) and on the Companies tab's Lead runs card
@@ -4214,17 +4252,23 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   URLs (migration 129)"). The no-email rows of a client's uploads go to its People
   (pipeline) table, held (see "Upload no-email rows (migration 130)"), and so, once
   the client is on People runs, do the people its AI Ark tab pulls bought with no
-  email (see "People with no email go to the email finders" below). No AI Ark pull starts
-  on the Clay tab (2026-12-12): every AI Ark pull starts on the AI Ark tab and its rows land
+  email (see "People with no email go to the email finders" below). No AI Ark tab pull
+  starts on the Clay tab (2026-12-12): the AI Ark tab's pulls start there and their rows land
   here; old `?pull=` links redirect there (see "Pulls on the AI Ark tab" under "LinkedIn
-  sources"). Its "AI Ark runs" tab still lists each people pull's own table. The two pulls
-  that start here are Clay's own search (migration 158): **Find Companies from LinkedIn
+  sources"). The one exception is the one pull's AI Ark company search (below), a stage of
+  a client run. The Clay tab's "AI Ark runs" tab still lists each people pull's own table. Clay's own
+  search (migration 158) starts here as two sheets: **Find Companies from LinkedIn
   (Clay)**, from the "Find companies (Clay)" button on a client's Companies (pipeline)
   table, and **Find People from LinkedIn (Clay)**, from the "Find people (Clay)" button
   on its People (pipeline) table; both also from its "no tables yet" view or
   `?client=TAG&clay=companies|people` (see "LinkedIn pulls on Clay's search"). Find
   People's sheet asks who to look for: people in the client's places (run 1, the
   default) or people at its companies with no good lead yet (run 2, since 2026-12-15).
+  Since 2026-12-17 **the one pull** sits beside them: a **Pull** button at the top of the
+  tab (also in both "no tables yet" views, and `?client=TAG&clay=pull`) opens one section
+  with one size and one click for AI Ark's and Clay's company searches, then Clay's run 1,
+  then run 2, the **Maps pull** beside its button, and every pull of the client below (see
+  "The one pull on the Clay tab, and the Maps pull"). The two Find sheets stay as they were.
 - **AI Ark tab** (`/leads/ai-ark`): once a client is picked, three sections
   (`?section=`, `src/lib/aiark/sections.ts`, since 2026-12-12): **Pull people** (this
   bullet, the default), **Pull companies** and **Find people** (see "Pulls on the AI Ark
@@ -4243,7 +4287,11 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   have charged for them. A pull has no balance floor of its own, except one a client
   run started (`filters.client_run`, P4): before each slice it reads AI Ark's balance
   (free) and stops under the new-lead batches' `min_balance` (10,000 as seeded) with
-  the reason, before any paid call (`runs.mjs`, see "Client runs, step 2").
+  the reason, before any paid call (`runs.mjs`, see "Client runs, step 2"). The one pull
+  went to the Clay tab (2026-12-17), and this tab keeps all of the above: its client rules,
+  People filters, its three sections, Pull companies' Count matches (`POST
+  /api/companies/count`) and their routes (see "What stays where" under "The one pull on the
+  Clay tab, and the Maps pull").
 - **Every match in parts, faster reading, pull rows first (2026-11-25, no migration).**
   An export pull may ask for up to 200,000 people (`SERIES_MAX`, start-run.mjs); one
   at a time stays at 10,000. One run still holds at most 10,000 (`PART_MAX`, one
@@ -5789,9 +5837,15 @@ spends nothing.
     `/leads/ai-ark?client=TAG&section=pull-companies|find-people` (with no `?client=`, the
     AI Ark tab asks for one), and no table opens while it does. Its "AI Ark runs" tab and
     run picker stay as they were (removing them was not agreed): the AI Ark tab's "Open
-    table" lands there, and "Add to the database" for a cancelled pull lives there.
-  - *The Companies tab*'s card says pulls are on the AI Ark tab; its Pull companies and
-    Find people buttons open those sections.
+    table" lands there, and "Add to the database" for a cancelled pull lives there. Since
+    2026-12-17 the Clay tab also holds the one pull (one size for AI Ark's and Clay's
+    company searches and Clay's two people runs, a client run with the trigger `pull`): it
+    starts AI Ark's company search as a stage of that run, never the AI Ark tab's panels,
+    which stay on the AI Ark tab with their filters, their pulls and Count matches (see "The
+    one pull on the Clay tab, and the Maps pull").
+  - *The Companies tab*'s card (since 2026-12-17) says the one pull is on the Clay tab and
+    links it first ("The one pull", `pullHref`), then its Pull companies and Find people
+    buttons, which open those AI Ark tab sections.
   - *The name (all but the badges off the screens since 2026-12-14, `LINKEDIN_ON_SCREENS`):*
     every screen calls the source **LinkedIn (AI Ark data)** (`LINKEDIN_SHOWN`
     in `src/lib/linkedin/types.ts`): the source picker, run badges, the plan box, confirms,
@@ -5977,8 +6031,11 @@ spends nothing.
   domain), else the Preview's object (no domain), never by a Company Search, labelled
   `LinkedIn people (AI Ark)` and judged on any office (no `hq_only`); the People row gets
   `found_by` `linkedin` and, as D13 says, the city and state of the company's office in the
-  client's area (head office first). `PEOPLE_SOURCES` stays `["ai_ark"]`, so the AI searches
-  never wait for a LinkedIn run; P#27 stays behind `linkedin_profile_reads` (off). Known
+  client's area (head office first). A LinkedIn people run is no people source
+  (`PEOPLE_SOURCES` is `["ai_ark", "clay"]` since 2026-12-17, `clay` being run 2's live ask:
+  see "The AI Ark company rows' hold" under "The one pull on the Clay tab, and the Maps
+  pull"); its entry only counts as having looked, so the AI searches never wait for a
+  LinkedIn run; P#27 stays behind `linkedin_profile_reads` (off). Known
   limit: a company first brought in from a Preview object keeps no domain, and later picks
   at it reuse that row.
 - **Versions:** a save sends back the lists' version (409 `changed` when the row, or for a
@@ -6156,7 +6213,9 @@ Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay".
   - *The web app* (`lead-database`) holds no Clay key and never asks Clay. It draws the
     Clay tab's search panel (`clay-search-sheet.tsx`, opened by "Find companies (Clay)"
     on a client's Companies table and "Find people (Clay)" on its People table) and
-    answers its routes under `/api/clay/search/`. Each route checks the caller's role
+    answers its routes under `/api/clay/search/`; since 2026-12-17 also the one pull's
+    section beside it (`src/components/pull/`, routes under `/api/pull`, see "The one pull
+    on the Clay tab, and the Maps pull"). Each route checks the caller's role
     itself: managers and up, and admins only to clear a pause. A Start
     (`startClayPull`) makes every check, compiles the client's tables and queues a
     `clay_runs` row. It learns whether the worker holds a key from the worker's
@@ -6168,7 +6227,8 @@ Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay".
     page a slice, each page written in one statement. Its free reads fill the
     heartbeat's `info.clay`. Its row loop then works the new rows through the
     templates' steps, the paid ones included (see the costs below). Its Lead runs step
-    starts the two Clay steps with the same `startClayPull`, in lane 3.
+    starts the two Clay steps with the same `startClayPull`, in lane 3 (a manager's pull
+    too: its Find Companies, run 1 and run 2).
   - *The database* (158, all server-only): `clay_runs`, one row per pull;
     `clay_records` and `clay_client_records`, every record once and which client got it
     (the dedupe); and `clay_quota`, the allowance last read and any pause. Each pull also
@@ -6357,10 +6417,12 @@ Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay".
   - the seed filling `client_linkedin_settings.clay_search`, each client's original Clay
     settings (null for everyone, and nothing reads it);
   - the lead runs' P7 time limits, so a Clay step waiting on a pause that a person must
-    clear keeps its run open until someone clears it;
-  - the one-button build (the AI Ark page's one Pull: the `pull` trigger, lead runs
-    doing run 2, the first-pass wait, the AI Ark rows' hold, the Maps pull): see "Left
-    out until the one-button build" in run 2's part.
+    clear keeps its run open until someone clears it (a manager's pull's Clay stage
+    waits on a pause the same way);
+  - lead runs doing run 2 (the one-button design's stage 7b): left out by the user's
+    choice on 2026-12-17. The rest of that build is built: the one pull on the Clay tab
+    (the `pull` trigger, the first-pass wait, the AI Ark rows' hold) and the Maps pull,
+    see "The one pull on the Clay tab, and the Maps pull".
 - **Questions for the client:** the two labels, and what a Clay lead's source should
   say; whether people searches stay inside their companies or search the whole area;
   whether a company must match both the industries and the "keywords to find"; and how
@@ -6878,17 +6940,18 @@ good lead yet" is run 2, in the next part.
 #### Find People from LinkedIn (Clay): at its companies (run 2, 2026-12-15; migration 161)
 
 2026-12-15, the user's priority: ship the company-matched Clay people run now, as an option on
-the Clay tab's Find People sheet, ahead of the bigger one-button build (see "Left out until the
-one-button build" below). **Run 2** asks Clay's people search for the people working now at the
+the Clay tab's Find People sheet, ahead of the bigger one-button build (see "The one-button
+build" below, built on 2026-12-17). **Run 2** asks Clay's people search for the people working now at the
 client's **own** Companies (pipeline) rows that qualify (they pass its rules and their office is
 inside its area) and still have no good person lead: by the companies' web addresses, one role
 at a time in the client's order, **one person a company a pull**. Each person found is written
 under the company row asked about and judged for the area by that company's office (D13). Run 1,
 "People in the client's places", is the Find People pull of the part above and stays the
-default. **Nothing starts run 2 by itself:** only a manager's Start on the sheet, under run 1's
-rules (the Clay searches on with the client listed, company pulls, people runs; Clay's 15%
-reserve and its pause; one Find People pull a client at a time). Lead runs are unchanged: their
-Clay step starts run 1 only. It is built on what the probe of 2026-12-15 saw of real Clay (a
+default. **Nothing starts run 2 by itself:** only a manager's Start on the sheet, or since
+2026-12-17 the one pull's last stage (see "The one pull on the Clay tab, and the Maps pull"),
+under run 1's rules (the Clay searches on with the client listed, company pulls, people runs;
+Clay's 15% reserve and its pause; one Find People pull a client at a time). Lead runs are
+unchanged: their Clay step starts run 1 only. It is built on what the probe of 2026-12-15 saw of real Clay (a
 throwaway script outside the repo that asked Clay's search through the Clay CLI, never the key,
 about a pilot client's companies: 39 results, the database read only); where the design and the
 probe differed, the probe won.
@@ -7078,8 +7141,10 @@ probe differed, the probe won.
     usable email or waits for Enrichley, from any source) or `all_roles` (every role of its round
     asked, nobody usable). At most 500 a sweep, lowest row first; each statement 30 s; a row a
     Start or a page holds is skipped (`FOR UPDATE SKIP LOCKED`), never waited for. It asks Clay
-    nothing and writes nothing but asks rows (the heartbeat's `info.clay.loop.asks`). The engine
-    settles `refused` itself (below).
+    nothing. Besides the asks rows it writes one thing (since 2026-12-17): it queues again the AI
+    Ark company rows whose live ask has settled, so their own AI searches run ("The AI Ark
+    company rows' hold" under "The one pull on the Clay tab, and the Maps pull"). The heartbeat
+    counts both (`info.clay.loop.asks`). The engine settles `refused` itself (below).
   - **The 90-day recheck:** a settled company (found, all_roles or refused) is left out for
     `recheck_days` (90, 0 to 365) from `settled_at`, so from when its round really ended; then
     its next Start begins a new round at the first role. A company with every role asked but not
@@ -7108,7 +7173,8 @@ probe differed, the probe won.
    WHERE key = 'clay_search';
   ```
   `run_size` is meant as run 2's size in a lead run; until lead runs make a run 2 it is only the
-  size the sheet offers. Run 2's version (what the sheet sends back) moves with what its queries
+  size the sheet offers (the one pull sizes its run 2 from its own split, `client_runs.pull`).
+  Run 2's version (what the sheet sends back) moves with what its queries
   are built from (the titles, the places, the guard, its numbers) and `recheck_days`, never
   with the company list.
 - **What it costs.** Clay counts a result only for each person it returns, so a company where it
@@ -7118,26 +7184,24 @@ probe differed, the probe won.
   the database check first, then, only inside the area and clear of the rules, about 2.9 paid
   finder and checker calls ("The costs that follow a pull"). No AI Ark credits, and no company
   rows, so no company steps.
-- **Left out until the one-button build** (designed, not built: the AI Ark page's one Pull):
-  - *The `pull` trigger.* 161 lets `client_runs.trigger` take `pull`, and the settings read
-    `client_runs.triggers.pull` (on unless set false: a pull would never read the lead runs'
-    master switch) and `client_runs.pull` (size 500; presets 100, 250, 500, 1,000 and 2,500;
-    the split 20/20/30/30 over AI Ark companies, Clay companies, run 1 and run 2, `pullSizes`;
-    `first_pass_hours` 6). Nothing makes a `pull` run: Run now still makes `run_now` runs only,
-    and the AI Ark page has no one-click Pull. `maps_runs` (161, for the Maps pull button and the
-    scraper app's C5 contract) is written by nothing.
-  - *Lead runs.* Their `people_linkedin` step starts run 1 only (it sends no `who`),
-    `decision_makers` is as it was, and nothing reads `at_companies.run_size` for them.
-  - *The first-pass wait.* Run 2 never waits for new company rows' first pass
-    (`first_pass_hours`): a company still in its first pass is left out, counted, and asked by
-    a later pull.
-  - *The AI Ark rows' hold.* The design holds an AI Ark company row's own AI decision-maker
-    searches (C#41, C#56) until run 2 has asked about the company (a `clay` source in
-    `people_at_company`, and the row queued again when its ask settles). Not built: they still
-    wait for the AI Ark people source alone, exactly as before run 2, and nothing is queued
-    again when an ask settles.
-  - Also: the settings sheet's fields for `at_companies`, and the Clay tab keeps its Find
-    buttons.
+- **The one-button build** (built 2026-12-17, on the Clay tab rather than the AI Ark page, by
+  the user's choice: see "The one pull on the Clay tab, and the Maps pull"):
+  - *The `pull` trigger* makes one client run per click: the company searches, then run 1, then
+    run 2 at its share of the one size. `maps_runs` (161) holds the Maps pull button's runs
+    (the scraper app's C5 contract).
+  - *The first-pass wait* is the pull's: its run 2 waits for the rows its own company searches
+    wrote to have their first pass, at most `first_pass_hours` (6) after run 1 ended. Run 2
+    started on the sheet still never waits: a company still in its first pass is left out,
+    counted, and asked by a later pull.
+  - *The AI Ark rows' hold* is built: run 2's live ask is a `clay` people source in
+    `people_at_company`, and the worker's sweep queues an AI Ark company row again once its ask
+    settles, so its own AI decision-maker searches (C#41, C#56) run after run 2 asked it with
+    nobody found.
+  - **Still left out:** *lead runs* (their `people_linkedin` step starts run 1 only, it sends no
+    `who`, `decision_makers` is as it was, and nothing reads `at_companies.run_size` for them:
+    the design's stage 7b, left out on 2026-12-17); the settings sheet's fields for
+    `at_companies` and for the pull (`client_runs.pull`, SQL only); and the Clay tab keeps its
+    Find buttons (their removal is a later decision of the user's).
 - **Migration 161** (`supabase/migrations/161_pull_trigger_clay_company_asks.sql`; the number
   is final, since 160 went to the campaign swap). Apply after 156 and 158. One transaction (`lock_timeout` 5 s): the
   `client_runs` trigger check rebuilt from its live definition plus `pull` (a check of another
@@ -7286,6 +7350,411 @@ lead runs and the Clay searches are off, and 159 is run only after the Clay pilo
   words read `CLAY_LABELS`) and H (off the screens, the editor on the Clay tab, 159);
   `scripts/test-clay.mjs` M4 (159, rolled back).
 
+### The one pull on the Clay tab, and the Maps pull (C2 and C5, 2026-12-17; no migration)
+
+2026-12-17, the user: "yes move it to the clay section". **One size and one click for one
+client** make one client run with the trigger `pull` (161) on the lead-run engine: AI Ark's
+company search and Clay's Find Companies side by side, then Clay's Find People in the client's
+places (run 1), then Clay's Find People at its companies with no good lead yet (run 2) once the
+new companies have had their first pass. The **Maps pull** (C5: the scraper app's contract v1 of
+2026-12-15) sits beside the button. Where the build differs from the C2 design, the user's
+changes won:
+- the section lives on the **Clay tab**, not the AI Ark page;
+- AI Ark's **Count matches** and `POST /api/companies/count` stay (a seam is left for the Clay
+  counts, C10's S7, not built);
+- the Clay tab's **Find Companies (Clay) and Find People (Clay) sheets stay** (their removal is
+  a later decision of the user's);
+- the **AI Ark tab keeps** its filters and its own pulls (below, "What stays where");
+- **lead runs' own steps are unchanged** (the design's stage 7b is not built).
+
+No migration: 161 already holds the trigger, `clay_company_asks` and `maps_runs`. Nothing is
+pulled until a manager clicks. The click is refused until the enrich-worker's heartbeat lists
+`client_runs_pull`, and the Maps pull says "Not connected yet" until the owner saves
+`GMAPS_UI_URL` and `MAPS_RUN_KEY` on the web service.
+
+- **What a pull is** (`scripts/lib/client-runs/pull.mjs`; `createClientRun` with trigger `pull`
+  and the engine in `advance.mjs`). One `client_runs` row with only four steps:
+  - `companies_aiark` (lane 2): AI Ark's company search, a company pull in parts started with
+    `startCompanyPull`. It takes no count and no versions: the worker reads the current lists,
+    in P3's one list order;
+  - `companies_linkedin` (lane 3): Clay's Find Companies;
+  - `people_linkedin` (lane 3): run 1, then run 2, two Clay pulls on one step, kept in
+    `client_run_steps.links.pull` (phase `run1`, `gate`, `run2`; each run's planned size, the
+    results passed on to it, its pull id and how it ended);
+  - `general_emails`: watched only.
+
+  The run keeps `settings.engine_mode` (live or demo, chosen per pull). Its engines, Clay's
+  workspace, allowance and pause are read in that mode, whatever the worker's own. The run also
+  keeps the shares and sizes, the versions, `first_pass_hours` and any receive block. Its
+  `cycle_date` is NULL, and its budget says it has none.
+- **One size and the split** (`client_runs.pull`, not seeded: a missing key reads as its
+  default; `pullSizes` in `scripts/lib/client-runs/settings.mjs`, which the page and the engine
+  share). The size N is 1 to 50,000 and counts Clay search results plus AI Ark companies: the
+  most the pull uses.
+  - Default 500; presets 100, 250, 500, 1,000 and 2,500 (1 to 8 sizes, rising).
+  - The split is 20/20/30/30 over AI Ark companies, Clay companies, run 1 and run 2: whole per
+    cents adding to 100. Each share is rounded down, and what rounding leaves goes to the Clay
+    stage with the largest share (run 2 on a tie), never to AI Ark or to a share of 0. So 500
+    gives 100/100/150/150. A share of 0 skips its stage.
+  - `first_pass_hours` is 6 (1 to 48). `client_runs.triggers.pull` is on unless stored false.
+  - The settings sheet has no fields for these yet: an admin changes one in the SQL editor,
+    with a go, for example
+    ```sql
+    UPDATE enrich_settings
+       SET value = jsonb_set(value, '{pull}', coalesce(value->'pull', '{}'::jsonb) || '{"size": 250}'::jsonb)
+     WHERE key = 'client_runs';
+    ```
+  - Clay results a Clay stage leaves unused pass on: Find Companies to run 1 (else run 2), and
+    run 1 to run 2. A cancelled stage passes none, and AI Ark's share never turns into Clay
+    results.
+  - Each Clay stage is cut, in order, to the room above Clay's 15% reserve: in the plan, and
+    again when it starts. Every page still stops at the reserve.
+- **The order** (one look a minute, under the lead runs' lease):
+  - Both company searches start side by side. Run 1 starts once both have ended.
+  - When run 1 ends, run 2's wait begins, unless run 1 stopped at the reserve, stopped on a
+    switch, or was cancelled. In those cases the step ends with run 1, since run 2 would stop
+    the same way. The Clay engine now keeps how a pull ended (`progress.stop_code`: `reserve`,
+    `switch`, `lost`, `expired`, else its status), so this never reads the words.
+  - A run 1 that would not run (a share of 0, its plan blocked) goes straight to the wait, its
+    clock starting then. With run 2 skipped too, the step is skipped.
+- **The first-pass wait** (`firstPassCounts`, `gateStep`). Run 2 waits while any row the pull's
+  company searches wrote is still in its first pass (queued, running, waiting or held), or has
+  someone under it still being worked. These rows are the sources of its AI Ark parts and of
+  its Clay company pull, read by index. The wait lasts at most `first_pass_hours` after run 1
+  ended. Then run 2 starts on the companies ready; the rest wait for a later pull.
+  - Run 2's start (`startRun2`) is one transaction: the step, then the run, locked as cancel
+    takes them, then every check of the sheet's Start (`startClayPull` with who `companies`).
+  - Its size is its share plus what the earlier Clay stages left unused, cut to the room.
+  - Clay paused, another Find People pull going, or the companies not counted in time or moved:
+    it waits and is tried again at the next look. Any other refusal ends the step with run 1's
+    end and why run 2 did not start, with a line for our team when a worker or the pipeline is
+    at fault.
+- **None of A4's money rules.** A pull never reads the client list, the receive rule (churn
+  aside), the price per credit, the campaigns, AI Ark's 10,000-credit floor, the batch day's
+  credits or the lead runs' master switch. It has no push and no preview. It still obeys:
+  - the client's own switches (`switchedOff`, `scripts/lib/client-runs/switches.mjs`, shared
+    with the lead runs; the Clay searches' own refusals);
+  - Clay's 15% reserve and its pause (a paused Clay stage waits, a line saying who clears it;
+    no room above the reserve: skipped);
+  - each engine's own brakes and floors. The AI Ark search's hold is its own brake
+    (`companyChainBrake`), and company pulls keep `company_pipeline.min_balance`.
+- **Closing and cancel.** A pull closes as soon as its engine steps have ended, with no
+  finishing wait. Its numbers freeze then, and its note counts the rows still in work, which
+  carry on. The people step counts run by run (`counts.phases`: run 1; run 2 with the companies
+  asked, found and at another company). Cancel is the run page's, or "Cancel the pull" in the
+  section (`POST /api/client-runs/cancel`). It stops every engine the pull started and says
+  which run was going, or that run 2 was still waiting and is never started.
+- **The click's refusals** (`createPull` in advance.mjs; each in plain words, nothing written).
+  Right after the request's own checks (the first four below), a client with any client run
+  open, whatever its trigger, gets that run back: the route answers 409 `already_open`. In
+  order:
+  1. a mode other than live (a pull has no preview);
+  2. the size (a whole number from 1 to 50,000);
+  3. the engines' mode (live or demo);
+  4. the versions' shape;
+  5. pulls off (`trigger_off`);
+  6. not a client (404);
+  7. churned (its status holds "churn") or its churn date past or within 15 days (`churned`,
+     `churning`);
+  8. the receive block not confirmed (below);
+  9. the worker offline (`worker_offline`), or without `client_runs_pull` (`worker_old`:
+     "Deploy the latest worker first");
+  10. the plan moved since the page read it (409 `changed`, for the versions sent only);
+  11. every stage skipped (`nothing_to_run`: "Nothing would run", each stage's reason).
+- **The receive block** (review check 6's second confirm). A client that can't receive leads
+  for a reason other than churn (`fn_client_receive_block`: its status, group, the Groups tab,
+  its places) may still be pulled, since a pull only fills the database. The route refuses it
+  with 409 `receive_block`, the block named, until the click sends the block as it is now. The
+  page's second confirm names it and sends it as `receive_block`. `createPull` takes the block
+  seen as an opt-in (`blockSeen`), so no other caller changes.
+- **The plan** (`planPull`, read only; the page shows it and the click checks it). For each
+  stage it gives the share, the size, whether it would run, wait or be skipped and why, and its
+  version:
+  - skipped: a share of 0; the client's switches; the worker in this mode (either engine: the
+    worker online with `pipeline_v2`; AI Ark: its key or `AIARK_DEMO`, `company_runs`, and
+    `company_parts` for more than one part; Clay: `clay_search`, its key or `CLAY_DEMO`, and
+    `clay_at_companies` for run 2); the engines' plan blockers; no room above the reserve;
+  - waits: another pull of its kind going, or Clay paused.
+
+  Run 2's ready companies are shown for information only: none ready now is not a skip,
+  because the pull's own new companies join once their first pass is done. The plan also gives
+  the allowance in the pull's mode, and `nothingText` when every stage is out.
+- **The AI Ark company rows' hold** (`scripts/lib/enrich/pipeline-actions.mjs`,
+  `scripts/lib/clay/asks.mjs`).
+  - `PEOPLE_SOURCES` is `ai_ark` and `clay`. `clay` is run 2's live asks row: looking while it
+    asks, settled once its round settles, which settles every track. A demo ask is never read.
+  - A track is settled when no source is still looking and at least one has settled it. With
+    run 2 never having asked, the rule is exactly as before.
+  - The worker's Clay-loop sweep (`settleClayAsks`) then queues again, in a transaction of its
+    own, each AI Ark company row (one with an AI Ark id) that meets all of these:
+    - its live ask settled in the last 2 days, by the engine or the sweep;
+    - the row is done, waiting or in error;
+    - its `people_at_company` cell does not read run 2 as settled yet;
+    - its pass ended less than 30 minutes after the settle, so a row can't go round for ever.
+
+    At most 500 a sweep; a row a worker holds is left for the next. Rows with no AI Ark id
+    (Google Maps places, Clay's companies) are never queued. The heartbeat counts them
+    (`info.clay.loop.asks.requeued`).
+  - **New spend:** with `people_pipeline.ai_searches` on for the client, an AI Ark company row
+    that run 2 asked with nobody found now runs its own C#41 and C#56 AI decision-maker
+    searches, under `openai_usd_per_day`.
+  - Not adopted (review check 9): treating a track as settled when no source can look. The AI
+    Ark tab keeps its people runs, and adopting it would start AI searches on clients outside
+    Clay. Worth a user decision if those runs are ever removed.
+- **The routes** (manager and up; each checks its caller with `requireRole("manager")`).
+  - **`GET /api/pull?tag=&size=&mode=`** (read only, 15 s; size defaults to the setting's,
+    mode to live; `src/lib/pull/server.ts`, shapes in `src/lib/pull/types.ts`). It answers:
+    - the plan, shaped for the page;
+    - each engine's live and demo readiness, and Clay's allowance in the pull's mode;
+    - AI Ark's brake and its credits left (a free read after the transaction, only when its
+      stage would run), with the floor and the low-balance warning;
+    - the receive block, and why the button can't start;
+    - the client's open run. For an open pull, each stage as it stands in words (run 2's wait
+      with its counts and latest start, then its role and companies), its good emails so far
+      counted live, and its links;
+    - the Maps pull's state (read here only);
+    - `count`, the seam for C10's S7: `aiark` names `/api/companies/count`, `clay` is null
+      until S7, `run2Ready` is run 2's free count.
+  - **`POST /api/pull {tag, size, mode, versions, receive_block}`**: `createClientRun` with
+    trigger `pull`, who clicked from the session. 201 `{run, created: true}`; 409
+    `already_open` with the run going; every refusal with its code. Audit `pull` ("TAG: pull
+    of up to N queued (run ...)", demo said so).
+  - **`GET /api/pull/history?tag=&kind=&before=`**: every pull kind of the client, newest
+    first, 20 a page (a cursor to the microsecond).
+    - Pulls and lead runs each come as one entry with their steps. A pull's good emails are
+      counted live, each count kept a minute: a pull closes while its people are still worked.
+    - Then the engine runs no client run started: AI Ark tab pulls and weekly top-ups, company
+      pulls (one entry a pull, its parts in it), people runs (Buy and Cancel while one waits
+      for its Buy click), Clay pulls, Maps pulls (with the places received under their run
+      id), and Maps places that came on their own (one entry a day).
+    - Chips: `pulls`, `companies`, `people`, `maps`, `topups`. Each entry names its own tab's
+      cancel route. `anyOpen` sets the page's pace.
+  - The Maps routes are below. `GET /api/client-runs?trigger=pull` lists pulls only.
+- **The section on the Clay tab** (`src/components/pull/pull-section.tsx`, a sheet beside the
+  two Find sheets; its words and rules in `src/lib/pull/page.ts`, pure, which the tests run for
+  real).
+  - *Where it opens:* the **Pull** button at the top of the tab (the table's client); a
+    client's "no tables yet" view; the "No Clay tables yet" view ("Pull for a client": it asks
+    for one); and `?client=TAG&clay=pull` (`pullHref`, `src/lib/pull/href.ts`, which the run
+    page and the history link to). Closing it takes `?clay=` out of the address.
+    `?clay=companies|people` still open the Find sheets.
+  - *The Pull card* (`pull-card.tsx`) reads `GET /api/pull` for the size and mode on screen:
+    at once, then 400 ms after a change. It shows:
+    - three rows: the company searches side by side, run 1, and run 2 with the first-pass
+      wait. Each stage has its chip (Will run, Waits, Skipped), its size, why, and a "What it
+      asks" fold. A Clay stage's fold opens the client's Find sheet in the section's place;
+      AI Ark's points to its company filters and Count matches on the AI Ark tab;
+    - From (Live or Demo), only when both engines' demo is ready;
+    - Size: the presets or a number, with the split line under it (computed as the click
+      splits it);
+    - the cost box: AI Ark in credits (about 0.1 a company, at most its brake, its balance,
+      the floor, the low-balance warning); Clay's results this pull may use of those left,
+      the reset, the share kept back and the largest pull now; run 2's companies ready now;
+      and after the pull, the free database check, the finders at about 2.9 paid calls a
+      person (naming finders the worker holds no key for) and the company steps;
+    - Clay's pause, with Clear for admins;
+    - the first reason the button can't start.
+  - *The click:* one confirm that adds up every stage's spend, then a second confirm naming any
+    receive block. Every answer is in words; 409 `changed` and 409 `receive_block` read the
+    plan again.
+  - *While a pull or a lead run is open,* its progress replaces the stages, read every 20 s:
+    each stage's line, the good emails so far, its tables, its run page and Cancel the pull. A
+    table link closes the section, so the table shows.
+  - *The history* (`pull-history.tsx`): the chips, Newer and Older. It is read every 5 s while
+    an entry other than a Maps pull is going, else every 20 s; a Maps pull runs for hours, and
+    its own panel reads it. An entry's Cancel, or Buy, comes after a confirm, and the page
+    calls only the routes listed in `ACTION_ROUTES`.
+  - The settings sheet has no part for pulls yet. "Pulls are off. An admin can switch them on
+    in the settings." points at a switch that is SQL only (`client_runs.triggers.pull`).
+- **What stays where** (the user's decisions of 2026-12-17):
+  - *The AI Ark tab* keeps:
+    - its client rules and People filters (the editor; the one pull's AI Ark stage reads the
+      same company filters);
+    - Pull people, Pull companies with **Count matches** (`POST /api/companies/count`: 0.5
+      credit, plus 0.1 a further search) and Find people, with their routes
+      (`/api/aiark/count`, `/api/aiark/runs`, `/api/companies/runs`,
+      `/api/companies/people/runs`) and their cancels;
+    - the weekly top-ups' pulls.
+
+    Those pulls are separate from the one pull. A tab pull needs its count; the one pull's AI
+    Ark stage takes none.
+  - *The Clay tab* keeps its **Find Companies (Clay)** and **Find People (Clay)** sheets as they
+    were (run 1 or run 2 by hand; `POST /api/clay/search/runs`), its tables, the Inbound URLs and
+    setup sheets.
+  - *The Companies tab*'s strip says the one pull is on the Clay tab and links it first, beside
+    its two AI Ark tab links.
+- **The Maps pull** (C5, the contract v1 of 2026-12-15, agreed with the scraper app's side;
+  `src/lib/pull/maps.ts`, `maps-pull-button.tsx`). It asks the scraper app (gmaps-ui) to scrape
+  **one client in full**, and nothing is picked here. The scraper app takes:
+  - every category it holds for the client, with its numbered family;
+  - every keyword-sheet keyword of those families, less those containing one of the client's
+    `exclude_terms` (from the places feed, read at the start);
+  - every town with a Google location id.
+
+  A repeat run pays for every search again; only places the scraper app already sent the client
+  are dropped. Places come back as always, through the client's inbound URL (held until the
+  client is on company pulls), each chunk now carrying `extra.run_id`.
+  - *The connection:* `GMAPS_UI_URL` (the https address alone; http only on 127.0.0.1 or
+    localhost, for the tests) and `MAPS_RUN_KEY` (32+ characters, no spaces), both on the web
+    service only. Either one missing or malformed: "Not connected yet", naming the variable,
+    and nothing is called.
+  - *The calls,* server to server only: `POST /api/database/runs` (a start, or `dry_run`: a
+    preview, nothing made), `GET /api/database/runs?client_tag=` (the client's newest runs),
+    `GET /api/database/runs/{run_id}` and `POST /api/database/runs/{run_id}/cancel`.
+    - Every call sends `Authorization: Bearer MAPS_RUN_KEY` and never follows a redirect.
+      Timeouts: 60 s for a start or a dry run, 30 s for a read or a cancel.
+    - A 3xx, an answer without a JSON `code`, a 5xx, a dropped connection or
+      `request_in_progress` all mean "no answer yet"; a 4xx with a code is a refusal.
+    - The key and the address are never logged, stored, answered, audited or put in an error.
+      Every kept text is cleaned of both.
+  - *This database's checks before a start* (the contract's section 12, `mapsChecks`):
+    - a client, not churned and not churning;
+    - not on the scraper cards job's `hold_tags`;
+    - its card checked, with `state` `ok` or `changed`;
+    - the dry run shows exactly one active URL on the card, and sending not paused.
+
+    Off the company pulls' list is a note only: the places are kept, held.
+  - *The flows* (`/api/pull/maps`, manager and up):
+    - `POST {tag, dry_run: true}` is the confirm's preview: the searches, whether the towns come
+      from onboarding, the active URLs, and the client's newest run from the scraper app's
+      list. Nothing is made, nothing spent.
+    - `POST {tag}` makes the checks and the dry run. It then writes a `maps_runs` row
+      'starting' under a per-client lock (one open row per client), before START goes out
+      with that row's `request_id`. So a lost answer is sent again with the same request_id,
+      and can never make a second run.
+    - The answers: 201 made; 200 the same request answered again; 202 no answer yet;
+      409 `run_open` (that run is followed, kept under its own request_id); every refusal
+      code of the contract's section 11 kept on the row as 'refused', in plain words.
+    - It sends `source` `aiark_tab` (the contract's only value for the button; renaming it
+      needs the scraper app's side) and `requested_by`, the manager's user id. Audit
+      `maps_pull`.
+  - *The poll:* `GET /api/pull/maps?tag` gives the button's state (not connected, blocked with
+    the first check that fails, ready, open), the checks, the open run and the client's Maps
+    pulls with the places received under each run id.
+    - The panel reads it every 60 s while a run is open, and every 30 s while a start waits
+      for its answer.
+    - The open run is read again from the scraper app at most every 30 s. Statuses only move
+      forward, and a read that fails keeps the last numbers and says so.
+    - A start still 'starting' is sent again by the poll for 15 minutes; after that, only by a
+      click.
+  - *Cancel* (`POST /api/pull/maps/cancel {request_id}`, audit `maps_pull_cancel`):
+    - scraping or delivering: cancelled, `cancelled_by` the user id. No further search is
+      sent; searches already sent were paid for, and their places still come;
+    - preparing: 409 `run_preparing` (cancel again in minutes);
+    - already cancelled: 200;
+    - done, failed or refused: 409;
+    - still starting: 409, nothing to cancel yet.
+
+    The button draws Cancel only while scraping or delivering.
+  - *The statuses* (the contract's section 7):
+    - preparing: the searches are being saved, about 5 to 15 minutes per 100,000;
+    - scraping;
+    - delivering: it stays so while the client's sending is paused or its card has no active
+      URL;
+    - done: nothing of the client's left in the scraper app's buffer, 60 minutes after the
+      last search;
+    - failed: `save_failed`, `interrupted`, `searches_failed` or `client_removed`;
+    - cancelled.
+
+    A small client is done within hours; a big run takes 1 to 3 days.
+  - *`maps_runs`* (161, server-only) keeps:
+    - `request_id`, the key, made here;
+    - `run_id`, unique, from the scraper app's answer;
+    - `status`: starting, refused, preparing, scraping, delivering, done, failed or cancelled;
+    - `last_answer` (cleaned), `counts`, `requested_by` and `source`.
+  - *The places of each run:* the intake keeps a valid `extra.run_id` in the delivery's
+    `meta.run_id` (see "Inbound URLs"). Each Maps pull counts its deliveries, places and new
+    rows by it. Places whose run id no `maps_runs` row knows (the scraper app's own form) show
+    as Maps places that came on their own.
+  - *Not in v1:* choosing categories, keywords or towns; a URL per run; place counts from the
+    scraper app; skipping pairs scraped recently; a plan hash between the preview and the start;
+    cancel while preparing. A lead run's Maps step would use the same start (source
+    `lead_run`), and is not built.
+- **What a pull spends** (counts, not dollars; under the daily caps that already exist):
+  - AI Ark credits for its share: about 0.1 a company, at most the brake.
+  - Up to the Clay shares in Clay search results (80% of N with the default split). Each
+    result counts, even one the client already has.
+  - For each new person: the free database check first, then, only for a person inside the
+    area and clear of the rules, about 2.9 paid finder and checker calls.
+  - For each new company (both company searches, and each company row built from a run-1
+    person's job): the company steps.
+  - For AI Ark company rows run 2 asked with nobody found: their AI searches (above).
+
+  A Maps pull spends the scraper app's searches (keywords times towns, each paid there, a
+  repeat run paying again), then the company steps of its places once the client is on company
+  pulls.
+- **Deploy order** (each step with a go; nothing is pulled until a manager clicks):
+  1. **161 must be in.** Check in the SQL editor that
+     `SELECT to_regclass('public.maps_runs'), to_regclass('public.clay_company_asks');`
+     names both. If not, apply 161 first (run 2's deploy order, step 1).
+  2. **The push** to main. The web service deploys by itself on the push: the section, the
+     routes, the run page's words and the intake's run id. The Pull button is refused ("Deploy
+     the latest worker first") until step 3, and the Maps pull says "Not connected yet". The
+     Find sheets and the AI Ark tab work as before.
+  3. **The enrich-worker upload** from a clean clone of that commit, once no Clay pull is
+     mid-page (`SELECT count(*) FROM clay_runs WHERE claim_token IS NOT NULL AND claimed_at >
+     now() - interval '10 minutes';` reads 0). The go names what the upload changes by itself:
+     AI Ark company rows whose live run-2 ask settled in the last 2 days are queued once, and
+     for clients with the AI searches on, their C#41 and C#56 searches then run (OpenAI, under
+     `openai_usd_per_day`). Its heartbeat must then list `client_runs_pull` and
+     `clay_at_companies` (`SELECT info->'capabilities', info->'clay'->'loop'->'asks' FROM
+     enrich_worker_state ORDER BY last_seen DESC LIMIT 1;`).
+  4. **The first pull:** a manager's click for one pilot client at the smallest preset, with a
+     go naming the spend. At 100 that is 20 AI Ark companies (about 2 credits, at most the
+     brake), then up to 80 Clay results (20 companies, 30 people in its places, 30 at its
+     companies). After that come the finder and Enrichley calls for each person written
+     (about 2.9 each), and the company steps for up to 20 + 20 new companies and the rows
+     built from run 1's people. Read the run page as it goes: both searches, run 1, run 2's
+     wait and start, and the close.
+  5. **The Maps pull, by the contract's rollout:**
+     - The scraper app's side deploys first, with `MAPS_RUN_KEY` unset there: its four paths
+       answer 503 `not_set_up`.
+     - The owner makes the key (at least 32 characters, no spaces, a value of its own that
+       differs from every other key; for example `openssl rand -hex 32`), never pasted in a
+       chat. He saves it as
+       `MAPS_RUN_KEY` on gmaps-UI and on the lead-database web service, with `GMAPS_UI_URL`
+       on the web service only. Saving a variable on gmaps-UI redeploys it: do it only when no
+       Maps run is preparing and no scrape form is saving. Variables saved in the Railway
+       dashboard wait as staged changes until Deploy is clicked; the web service then
+       redeploys with them.
+     - The button then shows "Maps pull", or a client's first failed check, instead of "Not
+       connected yet".
+     - Dry runs first: a click shows the dry run's confirm; answer no, and nothing is made or
+       spent.
+     - Then the first real run: the smallest client by searches, with the owner's go,
+       watched with Cancel ready.
+- **Not built, or open:**
+  - lead runs doing run 2 (stage 7b);
+  - the settings sheet's fields for the pull and run 2;
+  - the Clay counts (S7);
+  - a lead run's Maps step;
+  - removing the Find sheets (a later user decision);
+  - unmeasured on production: `atCompaniesFor`'s cost on a large client (the card reads the
+    plan, run 2's count included, every 20 s while a pull is open), and the history's scan of
+    the client's Maps deliveries on each read;
+  - the design's measure of the first pull (its read-only SQL), which is not in the repo.
+- **Tests** (local database only, under the shared lock; made-up clients; the stand-ins only:
+  AI Ark's demo, Clay's stand-in, and a scraper app stand-in on 127.0.0.1 with a made-up key;
+  nothing reaches a network):
+  - `scripts/test-client-runs.mjs` part U: every refusal of the click; the plan; the run and
+    its four steps with lead runs and A4 off; end to end on the stand-ins; unused results
+    passed on; the first-pass wait; no run 2 after the reserve or a switch; cancel in each
+    stage; a demo pull while the live workspace is paused; the worker's capability.
+  - `test-client-runs.mjs` part V: the routes, their roles, the receive block's confirm, the
+    history, and the card's parts rendered from the routes' own answers.
+  - `scripts/test-maps-pull.mjs` M1 to M13: not connected; each check; the preview; the start
+    and its request; every status, and the 30 s limit; cancel in each state; every refusal
+    code; every kind of no answer, with the same request_id sent again; a lost answer; the 15
+    minute window; a run followed; the intake's run id and the places per run; the roles; the
+    key and the address never printed, answered, stored or audited; the button in every state.
+  - `scripts/test-tab-split.mjs` part K (no database): the Clay tab's wiring, the section's
+    routes, polls and confirms, page.ts run for real, and the AI Ark tab's pulls and Count
+    matches kept.
+  - `scripts/test-clay.mjs` P11h (the queue again), P9f (its plan uses indexes), P10d and E9
+    (the stop codes), and H (the heartbeat's count).
+  - `scripts/test-pipeline-v2.mjs` C8b: `people_at_company`'s combinations, and C#41 and C#56
+    waiting and then running through the engine.
+
 ### Inbound URLs (migration 129)
 
 Each client has its own address for the GMaps Scraper app's chunks: `POST
@@ -7337,7 +7806,14 @@ scraper: a URL is pasted on the client's card there like a Clay URL.
   Each chunk is one `enrich_sources` row of kind `maps`, with `inbound_url_id`; its
   repeat key is the scraper app's `<task>-<chunk>` taskId (or taskId and chunkIndex,
   or taskId), so a chunk delivered twice adds nothing. The 200 comes only after the
-  commit. Receiving writes no audit line.
+  commit. Receiving writes no audit line. **The run id (2026-12-17, the C5 contract):**
+  a chunk of a search the scraper app ran for a run carries `extra.run_id`; a valid one
+  (letters, digits, `_` and `-`, at most 64: `chunkRunId` in `src/lib/enrich/gmaps.ts`) is
+  kept in the delivery's meta as `run_id`, anything else left out, never a refusal. Each
+  Maps pull counts its places by it (see "The one pull on the Clay tab, and the Maps
+  pull"). On a `maps` delivery `meta.run_id` is the scraper app's run; on an `ai_ark` or
+  `registry` delivery it is the AI Ark pull's id, which `pullKeywordsOf` reads (those two
+  kinds only).
 - **The answers**, chosen for what the scraper app does with each (gmaps-UI
   `src/lib/clay-pool.ts`): it counts a try for every failed answer except 429, parks
   a chunk after 10 tries, disables a URL for good on 404 or 410, and keeps an answer's
@@ -7625,6 +8101,11 @@ tags: [], hold_tags: [] }`).
   URL, its Google Maps places come only to the lead database, held until the client is
   on the Company pulls switch. Check the dry run first, and start with one or two
   clients on "Only these clients".
+- **The Maps pull reads this job's records** (2026-12-17, see "The one pull on the Clay tab,
+  and the Maps pull"): a client on `hold_tags`, one whose card this job has not checked, or
+  one whose `state` is anything but `ok` or `changed` can't start a Maps pull (its places
+  would go to another URL, or wait), and the scraper app's dry run must show exactly one
+  active URL on the card.
 - **Tests:** stop the worker, then `node --env-file=.env.local
   scripts/test-scraper-cards.mjs` (local database only, 143 applied; made-up `SCTEST_*`
   clients, one with the made-up Clay originals as its own variant; a stand-in scraper

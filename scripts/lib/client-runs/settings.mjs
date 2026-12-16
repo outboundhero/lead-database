@@ -21,8 +21,8 @@
 // budget (CLAY_STEPS, not STEP_BUDGET_GROUP); their size is the Clay setting's
 // run_sizes, under Clay's own reserve.
 //
-// A manager's pull (trigger 'pull', migration 161) is the AI Ark page's one
-// button: one click makes one client run on the same engine, with its own
+// A manager's pull (trigger 'pull', migration 161) is the one button on the
+// Clay tab: one click makes one client run on the same engine, with its own
 // steps (the company searches, then Clay's run 1, then run 2). It is not a lead
 // run: it never reads the master switch (enabled) or A4's money, only its own
 // trigger, which reads on unless set false (check issue 3: 156's row has no
@@ -44,7 +44,7 @@ export const CLIENT_RUNS_SETTING_KEY = "client_runs";
 
 /** What starts a lead run: a manager's Run now, a batch day (the 1st and 15th), a client's first day able to receive leads. */
 export const LEAD_RUN_TRIGGERS = Object.freeze(["run_now", "scheduled", "onboarding"]);
-/** What starts a client run: the lead runs' three, and a manager's pull from the AI Ark page (161). */
+/** What starts a client run: the lead runs' three, and a manager's pull from the Clay tab (161). */
 export const CLIENT_RUN_TRIGGERS = Object.freeze([...LEAD_RUN_TRIGGERS, "pull"]);
 
 /**
