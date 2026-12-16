@@ -2411,7 +2411,8 @@ Detail worth carrying forward from these:
   "Barbershop" (~34,000 leads that whole-word kept). That is the client's call, so
   that they get `"cleaning"` catching "drycleaning"/"CleaningCo" for competitor
   exclusion. `fn_commercial_cleaning_condition` deliberately stays **whole-word**
-  for its 230 job titles.
+  for its 230 job titles. **Since 164 only terms of 6 characters or more match
+  anywhere;** a term of 5 or fewer is a whole word again ("The client term rule").
 
 ---
 
@@ -2852,6 +2853,76 @@ before.
   with a locked client, a client locked while it runs, the dry run, Follow the
   sheet again and the next sync; New York, the Bronx and an accent through the
   Rules dialog and the sheet sync (N).
+
+## The client term rule (migration 164, 2026-12-17; placeholder number)
+
+One rule for every matcher of a client's exclusion and inclusion terms
+(`client_targeting.exclude_terms`, `include_terms`):
+
+- Case is ignored; accents and widths are not folded ("cafe" never catches "Café").
+- **A term of 5 characters or fewer stands as a whole word** (every character of the
+  trimmed term counts, spaces and punctuation too): no letter or digit right before it
+  or right after it, with one plural ending allowed before that last check ("s", or
+  "es" when the term ends in s, x, z, ch or sh). Inside the term a run of spaces
+  matches any run of white space; every other character must match as written. So
+  "bar" catches "Sports Bars", "bar_and_grill" and "Bar & Grill", never "Barbershop"
+  or "Subaru"; "pub" never "Certified public accountant"; "spa" never "Aerospace";
+  "at&t" never "at T-Series". It also no longer catches compound spellings
+  ("brewpub", "steakhouse", "medspa"): the lists hold those as terms of their own.
+- **A term of 6 characters or more matches anywhere**, exactly as since 093
+  ("cleaning" catches "Drycleaning" and "CleaningCo", the client's reason for 093).
+- Company descriptions (the pipeline only; the gate never sees them) keep whole words
+  for every term (`wholeTermSource`).
+
+| Matcher | Where |
+|---|---|
+| The push gate and everything that reads it (push worker, send-preview, push-batch, forecast, stats, availability, coverage, top-up, validation refill, campaign refill and cap trim, question variables, fit push, lead sharing) | `fn_client_eligibility_conditions`: `string_agg('(' \|\| fn_exclusion_term_regex(x) \|\| ')', '\|')` on its six columns |
+| The Leads page | `fn_lead_filter_conditions`: `categorySearch` takes a third mode, `'rule'` (`includeMode`, `excludeMode` or `matchMode`), one `fn_exclusion_term_regex` alternation on its seven columns; `'contains'` and `'exact'` are unchanged |
+| The pipeline | `clientTermTest(term)` and `shortTermSource(term)` in `scripts/lib/enrich/client-checks.mjs`, through `companyTermHit` (the name and industry): `client_exclusions`, `client_inclusions` and the LinkedIn final check, so every row source and lead run |
+
+`fn_exclusion_term_regex(term)` (IMMUTABLE, postgres and `service_role` only) returns
+the regex for `~*`: for a short term `(?<![[:alnum:]])` + the escaped term with its
+space runs as `\s+` + `(?:es)?` or `s?` + `(?![[:alnum:]])`; for a longer term
+`fn_regex_escape(term)` alone; NULL for a blank one. It cannot reuse
+`fn_whole_term_regex`: `\m` and `\M` count "_" as a letter, which would free
+"bar_and_grill".
+
+**Word characters, SQL against JavaScript.** Postgres' `[[:alnum:]]` (production:
+17.6, `en_US.UTF-8`; its classes measured code point by code point on 2026-12-17 are
+byte-identical to the local test database's) and JavaScript's `[\p{L}\p{Nd}]` agree on
+every character Unicode 15.1 has: superscripts and fractions (`\p{No}`), Roman numerals
+(`\p{Nl}`), combining marks, "_" and all punctuation are word breaks on both sides
+(`[\p{L}\p{N}]` would not be: "Bar²" was a disagreement). They differ only on the
+4,382 letters and digits Unicode 16.0 added (Node 22 knows them, the database's C
+library does not yet). White space (`\s`) differs only on U+001C to U+001F and U+0085
+(Postgres) and U+FEFF (JavaScript). The GMaps scraper's copy should use the same class.
+
+**Tests.** `scripts/fixtures/term-rule-cases.json` is one client-free table (208 cases
+and the documented differences). `scripts/test-term-rule.mjs` (local database, under
+the lock, nothing committed) runs it through both helpers, every term of it against
+every text of it (14,271 pairs, SQL = JavaScript), the two character tables code point
+by code point, and the migration itself in a rolled-back transaction: its guard, two
+runs, its end-state check over every local client, then made-up clients and leads
+through the gate and the Leads filter. `test-fit` compares the gate with 093's body
+with 164's term helper swapped in, and `test-aiark`'s oracle and its name and industry
+checks follow the rule; both need 164 in the local database (`test-linkedin`'s check
+is pure). The local database lagged 141 on 2026-12-17, so apply 141 and 164 under the
+lock and put the two functions back afterwards (`pg_get_functiondef` before).
+
+**The migration** rebuilds both functions from their LIVE bodies (127's and 141's,
+md5-equal to production's on 2026-12-17) and refuses to run over any other body. Its
+end-state check: a table of cases through the helper; every client's gate equal to the
+old one with only the term condition rebuilt, every new alternation compiling; the
+Leads filter unchanged in `'contains'` and `'exact'`, following the gate for
+`applyClientTargeting` and giving the gate's alternation in `'rule'`; grants, owner,
+volatility and `SECURITY DEFINER` unchanged; the helper closed to `anon` and
+`authenticated`. Order on the day: time the gate read-only on the largest clients
+first (the lookarounds roughly doubled the term-matching part of one client's count
+in the 2026-12-16 measurement), apply 164 in the SQL editor,
+push, then upload the enrich-worker from that commit, so the pipeline never pays for
+companies the gate still refuses. A production-only copy of the Leads filter
+(`fn_lead_filter_conditions_test`, not in this repo) follows the gate but has no
+`'rule'` mode.
 
 ## Places feed for the GMaps scraper (12-14; terms 12-15)
 

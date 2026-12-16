@@ -11,8 +11,11 @@
 // has a city, state and country.
 //
 // Stop the enrichment worker first — it would race this script for the runs.
-// Migration 162 (city aliases, accents) must be in the local database:
-// scripts/fixtures/migration-162.mjs apply (back-out after, until 162 is on main).
+// Migration 164 (the client term rule) must be in the local database: C's
+// oracle and the send gate both use fn_exclusion_term_regex.
+// Migration 162 (city aliases, accents) must be in it too: 162 is on main now
+// and the local database keeps it applied (scripts/fixtures/migration-162.mjs
+// apply, for a database without it).
 //
 // What it checks:
 //   A. the filter mapper, the AI Ark client's error mapping (every documented
@@ -26,7 +29,7 @@
 //      writes whose answer is lost), the spending brake, lost single answers,
 //      a run that gets past an error
 //   C. every outcome the worker works out, against an oracle built from the
-//      database's own functions (fn_regex_escape, fn_whole_term_regex,
+//      database's own functions (fn_exclusion_term_regex, fn_whole_term_regex,
 //      fn_commercial_cleaning_condition, geo_admin1), then each client rule
 //      against the real thing: made-up clients and people go through the import's
 //      own code, the location resolver script and fn_client_eligibility_conditions
@@ -3202,7 +3205,7 @@ async function partC({ r1 }) {
                          AND (e->>'state' IS NULL OR upper(e->>'state') = (SELECT state_code FROM geo_admin1 g WHERE g.country_code = (SELECT code FROM pc) AND lower(g.name) = lower($4)))
                          AND (e->>'city' IS NULL OR regexp_replace(lower(e->>'city'), '[^a-z]', '', 'g') = regexp_replace(lower($3), '[^a-z]', '', 'g'))) AS inside,
               EXISTS (SELECT 1 FROM t, unnest(t.exclude_terms) term
-                       WHERE $6 ~* fn_regex_escape(term) OR $7 ~* fn_regex_escape(term) OR $8 ~* fn_whole_term_regex(term)) AS excluded,
+                       WHERE $6 ~* fn_exclusion_term_regex(term) OR $7 ~* fn_exclusion_term_regex(term) OR $8 ~* fn_whole_term_regex(term)) AS excluded,
               (SELECT commercial_cleaning FROM t) AS cleaning`,
       [TAG, v.email ?? "", v.city ?? "", v.state ?? "", v.country ?? "", v.company ?? "", v.company_industry ?? "", v.company_description ?? ""]
     );
@@ -3255,9 +3258,12 @@ async function partC({ r1 }) {
   check("the webhook answers 200 with an empty body, as AI Ark's docs ask", /new NextResponse\(null, \{ status: 200 \}\)/.test(source("src/app/api/aiark/webhook/route.ts")));
 
   const excl = await CLIENT_ACTIONS.client_exclusions.run({ inputs: { company: "Bistro Holdings", title: "Owner" }, table: { client_tag: TAG }, db: pool });
-  check("exclusion term anywhere in the company name", excl.status === "done" && /bistro/.test(excl.display));
+  check("a term of 6 characters or more anywhere in the company name", excl.status === "done" && /bistro/.test(excl.display));
   const sub = await CLIENT_ACTIONS.client_exclusions.run({ inputs: { company: "Barbershop Supply", title: "Owner" }, table: { client_tag: TAG }, db: pool });
-  check('"bar" catches "Barbershop" (contains, as the database does)', sub.status === "done" && /"bar"/.test(sub.display));
+  check('"bar" no longer catches "Barbershop": a term of 5 characters or fewer is a whole word (migration 164, as the database does)',
+    !/"bar"/.test(sub.display ?? ""), JSON.stringify(sub));
+  const bar = await CLIENT_ACTIONS.client_exclusions.run({ inputs: { company: "Joe's Bar", title: "Owner" }, table: { client_tag: TAG }, db: pool });
+  check('... and still catches "Joe\'s Bar"', bar.status === "done" && bar.display === '"bar" in the company name' && /as a whole word/.test(bar.note), JSON.stringify(bar));
   const ttl = await CLIENT_ACTIONS.client_exclusions.run({ inputs: { company: "Northgate Realty", title: "Senior Accountant" }, table: { client_tag: TAG }, db: pool });
   check("cleaning client: a cleaning-excluded title is caught", ttl.status === "done" && /Job title/.test(ttl.display), JSON.stringify(ttl));
   const clean = await CLIENT_ACTIONS.client_exclusions.run({ inputs: { company: "Northgate Realty", title: "Office Manager" }, table: { client_tag: TAG }, db: pool });
@@ -3666,10 +3672,28 @@ async function companyText() {
     const r = await excluded({ company: "Northgate Realty", description });
     check(`description "${description}" is excluded: "${term}" is a word in it`, r.status === "done" && r.display === `"${term}" in the company description`, JSON.stringify(r));
   }
-  const inName = await excluded({ company: "Republic Holdings", description: "A property company" });
-  check("in the company name the term still matches inside a word: the send gate would refuse it", inName.status === "done" && /company name/.test(inName.display), JSON.stringify(inName));
-  const inIndustry = await excluded({ company: "Northgate Realty", industry: "Public Safety" });
-  check("so it does in the industry", inIndustry.status === "done" && /industry/.test(inIndustry.display), JSON.stringify(inIndustry));
+  // The name and the industry follow the send gate's rule (migration 164): a term of 5 characters or fewer is a
+  // whole word there too, so "Republic Holdings" and "Public Safety" are clear and "Joe's Pub & Grill" is not.
+  const named = [
+    [{ company: "Republic Holdings" }, null],
+    [{ company: "Northgate Realty", industry: "Public Safety" }, null],
+    [{ company: "Joe's Pub & Grill" }, '"pub" in the company name'],
+    [{ company: "Northgate Realty", industry: "Sports Bars" }, '"bar" in the industry'],
+    [{ company: "Bar_and_Grill Holdings" }, '"bar" in the company name'],
+  ];
+  const nameEmail = (i) => `shortname${i}@${TEST_DOMAIN}`;
+  for (const [i, [inputs, want]] of named.entries()) {
+    const r = await excluded({ ...inputs, description: "A property company" });
+    check(`the company name and industry by the gate's rule: ${JSON.stringify(inputs)} is ${want ?? "clear"}`,
+      want ? r.status === "done" && r.display === want : r.status === "empty", JSON.stringify(r));
+    await pool.query(
+      `INSERT INTO leads (email, company, general_industry, city, state, state_code, country_code, location_status) VALUES ($1, $2, $3, 'Seattle', 'Washington', 'WA', 'US', 'partial')`,
+      [nameEmail(i), cleanCompanyName(inputs.company), inputs.industry ?? null]
+    );
+  }
+  const nameGate = await gateFor(short);
+  check("the send gate agrees on each of them", named.every(([, want], i) => nameGate.get(nameEmail(i)) === (want === null)),
+    JSON.stringify(named.map((_, i) => nameGate.get(nameEmail(i)))));
 }
 
 async function ruleChanges() {

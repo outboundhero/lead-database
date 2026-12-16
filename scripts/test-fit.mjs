@@ -8,7 +8,8 @@
 //   node --env-file=.env.local scripts/test-fit.mjs
 //
 // Stop the enrichment worker first, and run it under the shared local-database
-// lock when other suites share the database. Migrations 125 to 127 must be in.
+// lock when other suites share the database. Migrations 125 to 127 and 164 (the
+// client term rule) must be in.
 //
 // Nothing here reaches a network. fetch is replaced for the whole run: OpenAI
 // and the made-up Bison installs answer from stubs, the local Supabase API
@@ -33,9 +34,10 @@
 //
 // What it checks (the design's section 8.4), plus "switches off means no
 // change": with every switch as shipped, nothing moves, the eligibility and
-// export functions return exactly what their old bodies (093, 050) return for
-// every local client, pushes start 'pending' as before, exports are unchanged,
-// and the AI Ark tab's tables and its auto-add list are as they were.
+// export functions return exactly what their old bodies (093 with 164's term
+// rule, 050) return for every local client, pushes start 'pending' as before,
+// exports are unchanged, and the AI Ark tab's tables and its auto-add list are
+// as they were.
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -1074,7 +1076,12 @@ try {
     const close = text.indexOf("$function$", open + "AS $function$".length);
     return text.slice(at, close + "$function$".length);
   };
-  const eligBefore = bodyOf(m093, "fn_client_eligibility_conditions(p_tag text)").replace("public.fn_client_eligibility_conditions(", "pg_temp.fit_test_elig_before(");
+  // 093's body with the term helper 164 swapped in (the client term rule): the gate before the fit gate, matching
+  // terms as the gate does today, so "off" still means exactly what the gate was before 127.
+  const TERM_AGG_093 = "SELECT string_agg('(' || fn_regex_escape(x) || ')', '|') INTO ex_rx";
+  const eligBefore = bodyOf(m093, "fn_client_eligibility_conditions(p_tag text)").replace("public.fn_client_eligibility_conditions(", "pg_temp.fit_test_elig_before(")
+    .replace(TERM_AGG_093, "SELECT string_agg('(' || public.fn_exclusion_term_regex(x) || ')', '|') INTO ex_rx");
+  check("093's term condition is there to swap for 164's", m093.split(TERM_AGG_093).length === 2 && eligBefore.includes("fn_exclusion_term_regex"));
   const exportBefore = bodyOf(m050, "fn_export_leads(").replace("public.fn_export_leads(", "pg_temp.fit_test_export_before(").replace(" SECURITY DEFINER\n", "\n");
   const tx = await pool.connect();
   try {
@@ -1086,7 +1093,7 @@ try {
       (await tx.query(`SELECT t.tag FROM (${tags}) t WHERE public.fn_client_eligibility_conditions(t.tag) IS DISTINCT FROM pg_temp.fit_test_elig_before(t.tag) ORDER BY 1`)).rows.map((r) => r.tag);
     const nTags = (await tx.query(`SELECT count(*)::int AS n FROM (${tags}) t`)).rows[0].n;
     const setGate = (v) => tx.query(`UPDATE enrich_settings SET value = $1::jsonb WHERE key = 'fit_gate'`, [JSON.stringify(v)]);
-    check(`off: every client's conditions are exactly the 093 body's (${nTags} clients)`, nTags > 100 && (await diff()).length === 0);
+    check(`off: every client's conditions are exactly the 093 body's, with 164's term rule (${nTags} clients)`, nTags > 100 && (await diff()).length === 0);
     // Made-up leads and scores, inside the transaction.
     const ins = async (cols) => {
       const k = Object.keys(cols);

@@ -24,12 +24,15 @@
 //                      row's clay_run, migration 158), the same way
 //
 // Each mirrors the database's own rule (fn_client_eligibility_conditions):
-// exclusion terms match anywhere in the company name and industry, cleaning
-// titles match as whole words, plural-tolerant, and a place counts only as the
-// location resolver (scripts/backfill-lead-locations.mjs) and then the gate would
-// place it. The gate never sees a company description, so terms match it as
-// whole words: "pub" must not catch "public". Free lookups, so every run re-reads
-// them (cache: false): a lead added or a rule changed since the last run counts.
+// exclusion terms match the company name and industry by the term rule
+// (clientTermTest, migration 164: a term of 5 characters or fewer as a whole
+// word, a longer one anywhere in the text), cleaning titles match as whole
+// words, plural-tolerant, and a place counts only as the location resolver
+// (scripts/backfill-lead-locations.mjs) and then the gate would place it. The
+// gate never sees a company description, so every term matches it as whole
+// words, whatever its length: "pub" never catches "public" there, nor does
+// "cleaning" catch "drycleaning". Free lookups, so every run re-reads them
+// (cache: false): a lead added or a rule changed since the last run counts.
 //
 // The Companies template shares them (company-actions.mjs): client_office judges
 // each of a company's offices with judgePlace(), the rule client_area applies,
@@ -95,6 +98,86 @@ export async function geoFor(db) {
  */
 export function wholeTermSource(term) {
   return `(?<![\\p{L}\\p{N}_])${escapeRx(term).replace(/\s+/g, "\\s+")}s?(?![\\p{L}\\p{N}_])`;
+}
+
+// ── The term rule (migration 164) ───────────────────────────────────────────
+//
+// One rule for a client's exclusion and inclusion terms, shared by every
+// matcher: the send gate and the Leads page's client rule in SQL
+// (fn_exclusion_term_regex), the company name and industry here
+// (companyTermHit: client_exclusions, client_inclusions and the LinkedIn final
+// check), and the GMaps scraper (the places feed's terms_rule).
+//
+//   - Case is ignored.
+//   - A term of 5 characters or fewer (every character of the trimmed term
+//     counts, spaces and punctuation too) stands as a whole word: no letter or
+//     digit right before it or right after it. One plural ending may come
+//     before that last check: "s", or "es" when the term ends in s, x, z, ch
+//     or sh. Inside the term a run of spaces matches any run of white space;
+//     every other character must match as written, so "at&t" never catches
+//     "at T-Series". "bar" catches "Sports Bars", "bar_and_grill" and
+//     "Bar & Grill", never "Barbershop", "Subaru" or "Barry"; "spa"
+//     catches "Day Spas", never "Aerospace".
+//   - A longer term matches anywhere in the text, as before (migration 093's
+//     reason: "cleaning" catches "Drycleaning" and "CleaningCo").
+//
+// A letter or digit is \p{L} or \p{Nd} here and [[:alnum:]] in Postgres. On
+// the production database (17.6, en_US.UTF-8, whose classes are the local test
+// database's, measured 2026-12-17) the two agree on every character Unicode
+// 15.1 has: superscripts and fractions (\p{No}), Roman numerals (\p{Nl}),
+// combining marks, "_" and every punctuation mark are word breaks on both
+// sides. They differ only on the 4,382 letters and digits Unicode 16.0 added,
+// which JavaScript counts and the database's C library does not yet. White
+// space (\s) differs only on U+001C-U+001F and U+0085 (Postgres only) and
+// U+FEFF (JavaScript only). scripts/test-term-rule.mjs checks both lists
+// against the database, character by character.
+
+/** The longest term the rule holds to a whole word: 5 characters of the trimmed term. */
+export const WHOLE_WORD_MAX = 5;
+
+/** A letter or digit, which a whole-word term may not touch: Postgres' [[:alnum:]] (above). */
+export const WORD_CHAR = "[\\p{L}\\p{Nd}]";
+
+/**
+ * fn_exclusion_term_regex in JavaScript for a term the rule holds to a whole
+ * word: the regular expression's source, for the "iu" flags. Null for a blank
+ * term and for a term of 6 characters or more, which matches anywhere instead.
+ *
+ * @param {string} term
+ * @returns {string | null}
+ */
+export function shortTermSource(term) {
+  const t = text(term);
+  if (!t || [...t].length > WHOLE_WORD_MAX) return null;
+  const plural = /(?:s|x|z|ch|sh)$/.test(t.toLowerCase()) ? "(?:es)?" : "s?";
+  return `(?<!${WORD_CHAR})${escapeRx(t).replace(/\s+/g, "\\s+")}${plural}(?!${WORD_CHAR})`;
+}
+
+const termTests = new Map(); // term -> its test (null for a blank term)
+
+/**
+ * A client term's test under the rule: text -> does the term match it. Null
+ * for a blank term, which matches nothing. Cached by term.
+ *
+ * @param {string} term
+ * @returns {((s: string) => boolean) | null}
+ */
+export function clientTermTest(term) {
+  const key = String(term ?? "");
+  if (termTests.has(key)) return termTests.get(key);
+  const t = text(term);
+  const source = shortTermSource(t);
+  let test = null;
+  if (source) {
+    const rx = new RegExp(source, "iu");
+    test = (s) => rx.test(String(s ?? ""));
+  } else if (t) {
+    const lower = t.toLowerCase();
+    test = (s) => String(s ?? "").toLowerCase().includes(lower);
+  }
+  if (termTests.size >= 10_000) termTests.clear();
+  termTests.set(key, test);
+  return test;
 }
 
 async function cleaningTitles(db, since) {
@@ -566,28 +649,37 @@ export async function clayKeywordsOf(db, runId) {
 
 /**
  * The first term a company's name, industry or description holds, the way the
- * lead database matches the client's exclusion terms: anywhere in the name and
- * the industry, as whole words in the description. Null when none does.
+ * lead database matches the client's exclusion terms: by the term rule in the
+ * name and the industry (clientTermTest: a term of 5 characters or fewer as a
+ * whole word, a longer one anywhere, as the send gate), and every term as
+ * whole words in the description. Null when none does. client_inclusions
+ * matches the client's inclusion terms with it too.
  *
  * @param {{ company?: string, industry?: string, description?: string }} inputs
  * @param {string[]} terms  lower case
  * @returns {{ term: string, label: string } | null}
  */
 export function companyTermHit(inputs, terms) {
+  const tests = terms.map((term) => [term, clientTermTest(term)]).filter(([, test]) => test);
   const fields = [
     ["company name", companyAsHeld(inputs.company)],
     ["industry", text(inputs.industry)],
   ];
   for (const [label, value] of fields) {
-    const v = value.toLowerCase();
-    if (!v) continue;
-    const term = terms.find((x) => v.includes(x));
-    if (term) return { term, label };
+    if (!value) continue;
+    const hit = tests.find(([, test]) => test(value));
+    if (hit) return { term: hit[0], label };
   }
   const description = text(inputs.description);
   const word = description ? terms.find((x) => new RegExp(wholeTermSource(x), "iu").test(description)) : null;
   return word ? { term: word, label: "company description" } : null;
 }
+
+/** How the rule matched a term in a company's name or industry, in a cell's note. */
+const ruleWords = (term) =>
+  shortTermSource(term)
+    ? "as a whole word, as the lead database matches a term of 5 characters or fewer"
+    : "anywhere in the text, as the lead database matches a term of 6 characters or more";
 
 /** A text's words as AI Ark's WORD match reads them (hasWords in company-filters.mjs): letters and digits, lower case. */
 const wordList = (s) => text(s).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
@@ -638,7 +730,7 @@ async function clientExclusions({ inputs, table, row, db }) {
     const display = `"${hit.term}" in the ${hit.label}`;
     const note = hit.label === "company description"
       ? `The description has the client's exclusion term "${hit.term}" as a whole word`
-      : `Matches the client's exclusion term "${hit.term}" (matched anywhere in the text, as the lead database does)`;
+      : `Matches the client's exclusion term "${hit.term}" (${ruleWords(hit.term)})`;
     return { status: "done", value: display, display, note };
   }
   // A LinkedIn pull's row: the pull's own excluded keywords, every one of them, as whole words (as AI Ark matches them).
@@ -712,7 +804,8 @@ async function clientExclusions({ inputs, table, row, db }) {
 // ── client_inclusions ───────────────────────────────────────────────────────
 // C#69's place (company-template-v2.mjs): the client's own inclusion terms
 // (client_targeting.include_terms, the Rules dialog's Include box), matched as
-// its exclusion terms are (companyTermHit). An inclusion list is each client's
+// its exclusion terms are (companyTermHit: the term rule in the company name and
+// industry, whole words in the description). An inclusion list is each client's
 // own, never another client's: a client with none lets every company through,
 // as the own Clay tables of most clients had no inclusion filter at all.
 // Always an explicit true or false, since the Master Filter (C#17) reads it.
