@@ -42,6 +42,16 @@
 //      order (own row stops passing, moves, is deleted, is parked in error; a running or held duplicate), a
 //      reviewer's split, and the listing (a duplicate is never listed; its own row is). Needs 162 applied; the
 //      shared sites' stamp is written for the run when there is none, and put back
+//   H. the C6 scripts (build stages 6 and 7), run as commands on a made-up client (PVTEST_H): H1 the recompile
+//      (scripts/recompile-pipeline-tables.mjs: the dry run on an older compile, its refusals, the worker's capability
+//      and the bulk write limit, --apply adding the column and the Outcome's line with every saved cell kept, the next
+//      pass paying nothing, a second run writing nothing); H2 the backfill's dry run and review file
+//      (scripts/mark-duplicate-companies.mjs: counts, nothing written, the file only outside the repo, its columns,
+//      the sample's strata on made-up groups, a reviewer's verdicts); H3 its --apply and --undo (claims with live
+//      claims winning, marks, outcomes, listings, a split row left its own company, nothing deleted, a second run
+//      writing nothing, a running row caught by the next run, --undo putting outcomes and listings back and queueing
+//      what the worker marked). The global state they touch (company_pipeline, the shared sites and their stamp, a
+//      test heartbeat, the audit rows) is put back
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -69,6 +79,13 @@ import {
   addCompanySplit, DUPLICATE_CHECK_UNFINISHED, duplicateGate, removeCompanySplit, sweepCompanyDuplicates,
 } from "./lib/enrich/company-records.mjs";
 import { companySummaryV2, DUPLICATE_ROW_OUTCOME } from "./lib/enrich/project-company.mjs";
+import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
+import { parseCsv, parseVerdicts, REVIEW_COLUMNS, reviewSample, STRATA } from "./lib/enrich/duplicate-backfill.mjs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -93,6 +110,7 @@ const P = tag("P"); // people on, AI searches on
 const Q = tag("Q"); // people on, AI searches off
 const D = tag("D"); // C12: duplicate rows, Springfield and Peoria, "pvexcludeme" excluded
 const E = tag("E"); // C12: duplicate rows, the whole of Illinois (a row with no city can pass)
+const H = tag("H"); // H: the C6 scripts, Springfield and Peoria, "pvhexclude" excluded
 const KEYS = { OPENAI_API_KEY: "made-up-openai-key", ENRICH_REOON_API_KEY: "made-up-reoon-key" };
 const FINDER_KEYS = {
   FINDYMAIL_API_KEY: "made-up-findymail-0001", PROSPEO_API_KEY: "made-up-prospeo-0002",
@@ -198,6 +216,7 @@ let SA;
 let SP;
 let SQ;
 let SDUP; // SA with the duplicate check on for D and E
+let SH; // SA with the duplicate check on for H (part H's live step)
 const settingsFor = (t) => (t === P ? SP : t === Q ? SQ : SA);
 
 const work = (rowId, { env = KEYS, settings = SA } = {}) => workRow(pool, net, rowId, { env, settings });
@@ -1712,6 +1731,434 @@ async function partC12() {
       "unfinished" in /** @type {any} */ (duplicateGate({ status: "done", value: {} })));
 }
 
+// ── H. The C6 scripts: the recompile, and today's duplicates ────────────────
+
+const H_WORKER = "pvtest-worker";
+const SCRIPTS = fileURLToPath(new URL(".", import.meta.url));
+const REPO = fileURLToPath(new URL("..", import.meta.url));
+const TODAY = () => new Date().toISOString().slice(0, 10);
+/** Objects compared with their keys sorted (jsonb hands keys back in its own order). */
+const sortKeys = (v) => (Array.isArray(v) ? v.map(sortKeys) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])])) : v);
+const sameJson = (a, b) => JSON.stringify(sortKeys(a)) === JSON.stringify(sortKeys(b));
+/** One of the scripts run as a command, as a person runs it: the local database, no key, no network. */
+function cli(script, args) {
+  const r = spawnSync(process.execPath, [join(SCRIPTS, script), ...args], { env: { PATH: process.env.PATH, DATABASE_URL: url }, encoding: "utf8", timeout: 300_000 });
+  return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+}
+const recompile = (...args) => cli("recompile-pipeline-tables.mjs", [`--client=${H}`, ...args]);
+const backfill = (...args) => cli("mark-duplicate-companies.mjs", [`--client=${H}`, "--settle-seconds=0", ...args]);
+/** The test worker's heartbeat, listing these capabilities (seen now). */
+const heartbeat = (caps) =>
+  pool.query(
+    `INSERT INTO enrich_worker_state (id, started_at, last_seen, info) VALUES ($1, now(), now(), $2::jsonb)
+     ON CONFLICT (id) DO UPDATE SET last_seen = now(), info = EXCLUDED.info`,
+    [H_WORKER, JSON.stringify({ capabilities: caps, test: "pvtest" })]
+  );
+/** company_pipeline's stored value with some keys replaced (the scripts read it from the database). */
+const storeCompanyPipeline = (over) => pool.query(`UPDATE enrich_settings SET value = value || $1::jsonb WHERE key = 'company_pipeline'`, [JSON.stringify(over)]);
+const storedCompanyPipeline = async () => (await one(`SELECT value FROM enrich_settings WHERE key = 'company_pipeline'`))?.value ?? null;
+
+/** What part H's scripts change that is global: company_pipeline, the shared sites and their stamp. */
+async function hGlobal() {
+  return {
+    cp: await storedCompanyPipeline(),
+    stamp: (await one(`SELECT value FROM enrich_settings WHERE key = $1`, [SHARED_SITES_STAMP_KEY]))?.value ?? null,
+    sites: await all(`SELECT domain, names, refreshed_at::text AS refreshed_at FROM enrich_shared_sites ORDER BY domain`),
+  };
+}
+async function hPutBack(g) {
+  const c = await pool.connect();
+  try {
+    await c.query("BEGIN");
+    if (g.cp) await c.query(`UPDATE enrich_settings SET value = $1::jsonb WHERE key = 'company_pipeline'`, [JSON.stringify(g.cp)]);
+    if (g.stamp) {
+      await c.query(`INSERT INTO enrich_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [SHARED_SITES_STAMP_KEY, JSON.stringify(g.stamp)]);
+    } else await c.query(`DELETE FROM enrich_settings WHERE key = $1`, [SHARED_SITES_STAMP_KEY]);
+    await c.query(`DELETE FROM enrich_shared_sites`);
+    await c.query(
+      `INSERT INTO enrich_shared_sites (domain, names, refreshed_at)
+       SELECT x.domain, x.names, x.refreshed_at::timestamptz FROM jsonb_to_recordset($1::jsonb) AS x(domain text, names int, refreshed_at text)`,
+      [JSON.stringify(g.sites)]
+    );
+    await c.query("COMMIT");
+  } catch (e) {
+    await c.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    c.release();
+  }
+  resetKeyListsCache();
+}
+
+function partH0() {
+  section("H0. The review sample and the verdicts (no database)");
+  const row = (n) => ({ id: String(n), n, listed: false, passes: true });
+  const groups = [];
+  for (let i = 0; i < 400; i++) {
+    const size = i % 9 === 0 ? 25 : i % 7 === 0 ? 8 : i % 3 === 0 ? 4 : 2;
+    groups.push({
+      tag: `${PREFIX}S${i % 4}`, key: `n1|pvsample${i}|IL|springfield`, rule: "n1", own: row(i * 100), dups: Array.from({ length: size - 1 }, (_, k) => row(i * 100 + k + 1)),
+      matched: i % 23 === 0 ? [row(i * 100 + 99)] : [], kind: "placed", sites: i % 10 === 0 ? 2 : 1, addrs: i % 5 === 1 ? 1 : 2, srcs: i % 29 === 0 ? 2 : 1,
+      listedRows: i % 20 === 0 ? 2 : 0, chain: i % 31 === 0, generic: i % 37 === 0, risky: i % 10 === 0 && i % 6 !== 0,
+    });
+  }
+  const s1 = reviewSample(groups);
+  const keys = s1.map((x) => x.group.key);
+  const kinds = s1.reduce((m, x) => ({ ...m, [x.kind]: (m[x.kind] ?? 0) + 1 }), /** @type {Record<string, number>} */ ({}));
+  check("50 groups on a fixed seed: the same draw twice, each group once", s1.length === 50 && new Set(keys).size === 50 &&
+    JSON.stringify(reviewSample(groups).map((x) => x.group.key)) === JSON.stringify(keys) &&
+    JSON.stringify(reviewSample(groups, { seed: 7 }).map((x) => x.group.key)) !== JSON.stringify(keys), JSON.stringify(kinds));
+  const risky = groups.filter((g) => g.risky).length;
+  check("the riskiest merges over-sampled: 10 groups with two or more websites of their own at two or more streets (a fifth of the file, against " +
+    "their share of the groups), half of them with two or more listed rows",
+    kinds.different_websites === 10 && 10 / 50 > (2 * risky) / groups.length && s1.filter((x) => x.kind === "different_websites" && x.group.listedRows >= 2).length >= 5,
+    JSON.stringify({ kinds, risky }));
+  check("then generic names, chains, rows with no city or state, mixed sources and the design's sizes, each to its quota",
+    STRATA.every((s) => kinds[s.kind] === s.quota) && STRATA.reduce((n, s) => n + s.quota, 0) === 50, JSON.stringify(kinds));
+  const line = (o) => REVIEW_COLUMNS.map((c) => o[c] ?? "").join(",");
+  const head = REVIEW_COLUMNS.join(",");
+  const k1 = "n1|pvacme|IL|springfield";
+  const v = parseVerdicts([head, line({ client: `${PREFIX}x`, key: k1, row_id: "11", match: "key", your_verdict: "no" }),
+    line({ client: `${PREFIX}X`, key: k1, row_id: "12", match: "key", your_verdict: "Yes" }), line({ client: `${PREFIX}X`, key: k1, row_id: "13", match: "key" }),
+    line({ client: `${PREFIX}X`, key: "n1|pvbeta|IL|springfield", row_id: "21", match: "key", your_verdict: "All different" })].join("\n"));
+  check("verdicts: 'no' takes that row out, 'all different' splits the whole group, blank and yes change nothing",
+    v.bad.length === 0 && JSON.stringify(v.splits.map((s) => [s.clientTag, s.key, s.rowId])) === JSON.stringify([[`${PREFIX}X`, k1, "11"], [`${PREFIX}X`, "n1|pvbeta|IL|springfield", "0"]]),
+    JSON.stringify(v));
+  const bad = parseVerdicts([head, line({ client: `${PREFIX}X`, key: k1, row_id: "11", match: "key", your_verdict: "maybe" }),
+    line({ client: `${PREFIX}X`, key: "not a key", row_id: "11", match: "key", your_verdict: "no" })].join("\n"));
+  check("... any other word, or a line whose key or row is not one the file writes, is refused with its line, and so is a file without the columns",
+    bad.bad.length === 2 && /^line 2: "maybe" is not a verdict/.test(bad.bad[0]) && /^line 3:/.test(bad.bad[1]) && parseVerdicts("a,b\n1,2").bad.length === 1, JSON.stringify(bad.bad));
+}
+
+async function partH1() {
+  section("H1. The recompile (scripts/recompile-pipeline-tables.mjs): an older compile, the dry run, its refusals, --apply");
+  const ht = tables[H].companies;
+  const column = (key) => one(`SELECT key, formula, config FROM enrich_columns WHERE table_id = $1 AND key = $2`, [ht, key]);
+  const dupLine = `\n: {{duplicate_of}}?.row_id ? "${DUPLICATE_ROW_OUTCOME}"`;
+  check("(setup) this code compiles the 'Duplicate of' column and the Outcome's line", Boolean(await column("duplicate_of")) && (await column("company_outcome")).formula.includes(dupLine));
+  // The older compile most tables are on: no "Duplicate of" column, and the Outcome without its line.
+  await pool.query(`DELETE FROM enrich_columns WHERE table_id = $1 AND key = 'duplicate_of'`, [ht]);
+  await pool.query(`UPDATE enrich_columns SET formula = replace(formula, $2, '') WHERE table_id = $1 AND key = 'company_outcome'`, [ht, dupLine]);
+  const r1 = company("hrc1", "Recompile Dental");
+  plan("C31", r1, { company_emails_found: "N/A" });
+  const w1 = await runCompany(H, r1, { settings: SA });
+  check("(setup) a row worked on the older compile pays as today and has no 'Duplicate of' cell", w1.w.paid.openai > 0 && !w1.cells.duplicate_of, JSON.stringify(w1.w.paid));
+  const savedCells = async (rowId) =>
+    JSON.stringify(await all(`SELECT column_key, status, value, display, note, input_hash, runs, updated_at::text AS at FROM enrich_cells WHERE row_id = $1 ORDER BY column_key`, [rowId]));
+  const cellsBefore = await savedCells(w1.rowId);
+
+  const dry = recompile();
+  check("the dry run: the column and the Outcome's line to add, no paid step changing, nothing written",
+    dry.code === 0 && /^Dry run: 1 client's Companies tables and their General and People tables would be recompiled \(0 already current\); no paid step changes/m.test(dry.out) &&
+      /companies\.duplicate_of: 1 table/.test(dry.out) && /companies\.company_outcome \(formula/.test(dry.out) && /Nothing written\./.test(dry.out) && !(await column("duplicate_of")),
+    dry.out);
+
+  const c31 = await column("email_extraction_claygent");
+  await pool.query(`UPDATE enrich_columns SET config = config || '{"pvtest_changed": true}'::jsonb WHERE table_id = $1 AND key = 'email_extraction_claygent'`, [ht]);
+  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  const paidChange = recompile();
+  const paidApply = recompile("--apply");
+  check("a paid step whose config would change (its saved answers would be paid for again): the dry run and --apply stop, naming it, writing nothing",
+    paidChange.code === 2 && /^Stopped: the paid step email_extraction_claygent \(Companies\) would change its config, so saved answers would be paid for again: in 1 table\. Nothing written\./m.test(paidChange.out) &&
+      paidApply.code === 2 && /Stopped: the paid step email_extraction_claygent/.test(paidApply.out) && !(await column("duplicate_of")),
+    `${paidChange.out}\n${paidApply.out}`);
+  await pool.query(`UPDATE enrich_columns SET config = $2::jsonb WHERE table_id = $1 AND key = 'email_extraction_claygent'`, [ht, JSON.stringify(c31.config)]);
+  const useCity = await column("use_city");
+  await pool.query(`INSERT INTO enrich_columns (table_id, key, name, position, kind) VALUES ($1, 'pvtest_extra', 'Made-up extra', 999, 'input')`, [ht]);
+  await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, 'pvtest_extra', $2, 'done', '"made up"')`, [w1.rowId, ht]);
+  await pool.query(`UPDATE enrich_columns SET formula = formula || ' ' WHERE table_id = $1 AND key = 'use_city'`, [ht]);
+  const other = recompile();
+  check("a column the compile no longer has (pruned with its cells) and a formula other than the Outcome's: refused too",
+    other.code === 2 && /the column pvtest_extra \(Companies\) would be removed with its cells \(1 cells in this table\): in 1 table/.test(other.out) &&
+      /the formula of use_city \(Companies\) would change, and only the Outcome's may: in 1 table/.test(other.out), other.out);
+  await pool.query(`DELETE FROM enrich_cells WHERE row_id = $1 AND column_key = 'pvtest_extra'`, [w1.rowId]);
+  await pool.query(`DELETE FROM enrich_columns WHERE table_id = $1 AND key = 'pvtest_extra'`, [ht]);
+  await pool.query(`UPDATE enrich_columns SET formula = $2 WHERE table_id = $1 AND key = 'use_city'`, [ht, useCity.formula]);
+
+  await heartbeat(["company_runs", "pipeline_v2"]);
+  const noCap = recompile("--apply");
+  check("--apply refuses while the worker running doesn't list company_records, and writes nothing",
+    noCap.code === 2 && /^Stopped: the enrichment worker running now \(.*pvtest-worker.*\) does not list company_records/m.test(noCap.out) && !(await column("duplicate_of")), noCap.out);
+  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  const cpBefore = await storedCompanyPipeline();
+  await storeCompanyPipeline({ bulk_write_limit_gib: 1 });
+  const tight = recompile("--apply");
+  await pool.query(`UPDATE enrich_settings SET value = $1::jsonb WHERE key = 'company_pipeline'`, [JSON.stringify(cpBefore)]);
+  check("--apply refuses at or over the bulk write limit, printing the numbers (the database and its WAL), and writes nothing",
+    tight.code === 2 && /^Stopped: the database [0-9.]+ GiB \+ its WAL [0-9.]+ GiB = [0-9.]+ GiB, at or over the limit of 1 GiB \(company_pipeline\.bulk_write_limit_gib\)\. Nothing written\./m.test(tight.out) &&
+      !(await column("duplicate_of")), tight.out);
+
+  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  const applied = recompile("--apply");
+  const dupCol = await column("duplicate_of");
+  const order = (await all(`SELECT key FROM enrich_columns WHERE table_id = $1 ORDER BY position`, [ht])).map((x) => x.key);
+  check("--apply: the 'Duplicate of' column right after the client's rules, and the Outcome's line",
+    applied.code === 0 && /^Room to write: /m.test(applied.out) && /^Recompiled 1 client's tables; no saved answer was touched\./m.test(applied.out) && Boolean(dupCol) &&
+      order.indexOf("duplicate_of") === order.indexOf("passes_filters") + 1 && (await column("company_outcome")).formula.includes(dupLine), applied.out);
+  check("... every saved cell of the row worked before is exactly as it was", (await savedCells(w1.rowId)) === cellsBefore);
+  await requeueIds([w1.rowId]);
+  const w1b = await work(w1.rowId, { settings: SA });
+  check("... and the row's next pass reuses every saved answer: no paid call, the new column switched off",
+    paidCalls(w1b) === 0 && w1b.cell("duplicate_of")?.status === "skipped" && w1b.cell("duplicate_of")?.note === "Switched off: company_duplicates", JSON.stringify(w1b.paid));
+  const again = recompile("--apply");
+  const dryAgain = recompile();
+  check("a second run finds the tables current: --apply recompiles nothing, the dry run says so",
+    again.code === 0 && /^Recompiled 0 clients' tables/m.test(again.out) && dryAgain.code === 0 && /would be recompiled \(1 already current\)/.test(dryAgain.out), `${again.out}\n${dryAgain.out}`);
+}
+
+async function partH2(tmp) {
+  section("H2. Today's duplicates (scripts/mark-duplicate-companies.mjs): the dry run, the review file, a reviewer's verdicts");
+  const N1 = "Backfill Acme Dental";
+  const N2 = "Backfill Record Dental";
+  const N3 = "Backfill Verdict Dental";
+  const N5 = "Backfill Nopass Dental";
+  const street = (s) => ({ ...SPRINGFIELD, street: s });
+  /** A company with a general email Reoon approves, so its row is listed. */
+  const listedCo = (slug, name, opts = {}) => {
+    reoon({ [at(slug, "office")]: "safe" });
+    return company(slug, name, { email: at(slug, "office"), ...opts });
+  };
+  const run = async (record) => {
+    plan("C31", record, { company_emails_found: "N/A" });
+    return runCompany(H, record, { settings: SA }); // the check off, as today's rows were worked
+  };
+  const a1c = listedCo("hba1", N1);
+  const a1 = await run(a1c);
+  const a2 = await run(listedCo("hba2", N1, { hq: OAK }));
+  const a3 = await run(company("hba3", N1, { hq: street("300 Pine Road") }));
+  const a4 = await run(company("hba4", N1, { hq: street("400 Cedar Road"), description: `${N1} ${RUN} is a pvhexclude business.` }));
+  const a5 = await run(company("hba1", N1, { hq: NO_CITY })); // no city: the same name and website as a1
+  const a6 = await run(company("hba6", N1, { hq: street("600 Walnut Street") }));
+  const xc = listedCo("hbx", N2);
+  const x = await run(xc);
+  const y = await run(listedCo("hbx", N2, { hq: OAK })); // the same website: the same listing key
+  const v1 = await run(company("hbv1", N3));
+  const v2 = await run(company("hbv2", N3, { hq: OAK }));
+  const s1 = await run(company("hbs1", "Backfill Single Dental"));
+  const z1 = await run(company("hbz1", N5, { description: `${N5} ${RUN} is a pvhexclude business.` }));
+  const z2 = await run(company("hbz2", N5, { hq: OAK, description: `${N5} ${RUN} is a pvhexclude business.` }));
+  const k1 = keyOf(a1c);
+  const k2 = keyOf(xc);
+  const k3 = `n1|${keyName(`${N3} ${RUN}`)}|IL|springfield`;
+  check("(setup) today's rows: two listed rows of one company, one at its website with no city, one stopped by the client's rules; another company listed under one row",
+    a1.s.listed && a2.s.listed && a3.s.passes && !a3.s.listed && a4.s.outcome === "Excluded by the client's rules" && a5.s.passes === false && a5.s.city === null &&
+      x.s.listed && y.s.outcome === "Listed under another row" && z1.s.passes === false && z2.s.passes === false && v2.s.passes && s1.s.passes,
+    JSON.stringify({ a1: a1.s.outcome, a2: a2.s.outcome, a4: a4.s.outcome, a5: [a5.s.outcome, a5.s.city], x: x.s.outcome, y: y.s.outcome }));
+  // A record the live step wrote earlier: the row waiting "Listed under another row" holds its company (live claims win).
+  await pool.query(`INSERT INTO enrich_company_records (client_tag, key, row_id, passes, claimed_at) VALUES ($1, $2, $3, true, now() - interval '1 day')`, [H, k2, y.rowId]);
+  await pool.query(`UPDATE enrich_rows SET run_status = 'running' WHERE id = $1`, [a6.rowId]); // being worked now
+
+  const ids = [tables[H].companies, tables[H].inboxes, tables[H].people];
+  const hState = async () =>
+    JSON.stringify({
+      records: await all(`SELECT key, row_id::text AS row_id, claimed_at::text AS at FROM enrich_company_records WHERE client_tag = $1 ORDER BY key`, [H]),
+      marks: await all(`SELECT row_id::text AS row_id, key, holder_row_id::text AS holder, marked_at::text AS at FROM enrich_company_duplicates WHERE client_tag = $1 ORDER BY row_id`, [H]),
+      splits: await all(`SELECT key, row_id::text AS row_id FROM enrich_company_splits WHERE client_tag = $1 ORDER BY key, row_id`, [H]),
+      cells: await one(`SELECT count(*)::int AS n, max(updated_at)::text AS at FROM enrich_cells WHERE table_id = ANY($1::uuid[])`, [ids]),
+      companies: await one(`SELECT count(*)::int AS n, max(updated_at)::text AS at, count(*) FILTER (WHERE listed)::int AS listed FROM enrich_companies WHERE client_tag = $1`, [H]),
+      rows: await one(`SELECT count(*)::int AS n, max(updated_at)::text AS at FROM enrich_rows WHERE table_id = ANY($1::uuid[])`, [ids]),
+      cp: await storedCompanyPipeline(),
+      stamp: (await one(`SELECT value FROM enrich_settings WHERE key = $1`, [SHARED_SITES_STAMP_KEY]))?.value ?? null,
+      sites: (await one(`SELECT count(*)::int AS n FROM enrich_shared_sites`)).n,
+    });
+  const before = await hState();
+  const dry = backfill("--verbose");
+  check("the dry run's counts: 3 groups, 6 rows to mark (4 passing, 2 listed), 1 with no city matched by name and website",
+    dry.code === 0 && /^Dry run: 3 groups; 6 rows would be marked as duplicates \(4 pass the client's rules; 2 are listed today and would be unlisted\); 1 rows with no city or state match by name and website\./m.test(dry.out),
+    dry.out);
+  check("... a row being worked left to the live step, a group with no passing row left unmarked, the records it would claim (a live one kept)",
+    /0 queued, 1 running, 0 held\. Groups with no row that passes the client's rules \(nothing marked\): 1\./.test(dry.out) && /Company records: 4 to claim, 0 to replace, 0 to drop\./.test(dry.out),
+    dry.out);
+  check("... the riskiest merges counted: 2 groups with two websites at two streets (1 with two listed rows); a listed row folding into an own row with another website; the own row listed on the key it gives up",
+    /Riskiest merges: 2 groups have two or more websites of their own at two or more streets \(1 with two or more listed rows\)\. Of the 2 listed rows that would be unlisted, 1 fold into an own row with another website of its own and 0 into one with none\. On the listing keys they give up, 1 rows of the same company and 0 of another company would be listed\./.test(dry.out),
+    dry.out);
+  const file = join(tmp, "review.csv");
+  const withFile = backfill(`--review-out=${file}`);
+  const csv = existsSync(file) ? parseCsv(readFileSync(file, "utf8")) : [];
+  const col = (name) => csv[0]?.indexOf(name) ?? -1;
+  const lines = csv.slice(1);
+  const lineOf = (rowId) => lines.find((l) => l[col("row_id")] === String(rowId));
+  check("the review file, written only where it was asked (outside the repository): the design's columns, one line a row, a blank verdict",
+    withFile.code === 0 && /Review file written \(3 groups, 10 rows/.test(withFile.out) && JSON.stringify(csv[0]) === JSON.stringify([...REVIEW_COLUMNS]) && lines.length === 10 &&
+      lines.every((l) => l[col("your_verdict")] === "" && l[col("client")] === H), withFile.out);
+  const g1 = lines.filter((l) => l[col("key")] === k1);
+  check("... each group's own row first, then its duplicates; the row with no city matched by name and website; the riskiest group under its stratum",
+    g1[0]?.[col("row_id")] === String(a1.rowId) && g1[0]?.[col("role")] === "own row" && g1.length === 6 && lineOf(a5.rowId)?.[col("role")] === "no city or state" &&
+      lineOf(a5.rowId)?.[col("match")] === "name_and_site" && g1[0]?.[col("kind")] === "different_websites" && lineOf(y.rowId)?.[col("role")] === "own row" &&
+      lineOf(a2.rowId)?.[col("listed_now")] === "yes" && lineOf(a4.rowId)?.[col("passes")] === "no" && lineOf(a2.rowId)?.[col("website")].includes(dom("hba2")),
+    JSON.stringify(g1.map((l) => [l[col("row_id")], l[col("role")], l[col("kind")]])));
+  const inRepo = join(REPO, "pvtest-review.csv");
+  const refusedFile = backfill(`--review-out=${inRepo}`);
+  check("... never inside the repository (it names clients): refused, no file", refusedFile.code === 2 && /never written inside this public repository/.test(refusedFile.out) && !existsSync(inRepo),
+    refusedFile.out);
+  check("the dry runs wrote nothing: records, marks, splits, cells, rows, summaries, settings and the shared sites as they were", (await hState()) === before);
+
+  // The reviewer says the second Verdict row is not the same company.
+  const verdicts = join(tmp, "verdicts.csv");
+  writeFileSync(verdicts, [csv[0], ...lines.map((l) => (l[col("row_id")] === String(v2.rowId) ? l.map((c, i) => (i === col("your_verdict") ? "no" : c)) : l))]
+    .map((l) => l.map((c) => (/[",\n]/.test(c) ? `"${c.replace(/"/g, '""')}"` : c)).join(",")).join("\n"));
+  const withVerdicts = backfill(`--verdicts=${verdicts}`);
+  check("the reviewer's 'no': the dry run reads it and leaves that row its own company (2 groups, 5 rows), still writing nothing",
+    withVerdicts.code === 0 && /The review file's verdicts: 1 split\(s\) \(0 of a whole group\)\./.test(withVerdicts.out) &&
+      /^Dry run: 2 groups; 5 rows would be marked as duplicates/m.test(withVerdicts.out) && (await hState()) === before, withVerdicts.out);
+  const badFile = join(tmp, "bad.csv");
+  writeFileSync(badFile, readFileSync(verdicts, "utf8").replace(/,no$/m, ",perhaps"));
+  const bad = backfill(`--verdicts=${badFile}`, "--apply");
+  check("... a word that is not a verdict stops even --apply, naming the line, before anything is written",
+    bad.code === 2 && /Stopped: the review file's verdicts can't all be read:/.test(bad.out) && /"perhaps" is not a verdict/.test(bad.out) && (await hState()) === before, bad.out);
+  return { a1, a2, a3, a4, a5, a6, x, y, v1, v2, s1, z1, z2, k1, k2, k3, verdicts, hState };
+}
+
+async function partH3(h) {
+  section("H3. Today's duplicates: --apply (claims, marks, outcomes, listings), a second run, a running row caught, --undo");
+  const { a1, a2, a3, a4, a5, a6, x, y, v1, v2, s1, k1, k2, k3, hState } = h;
+  const ids = [tables[H].companies, tables[H].inboxes, tables[H].people];
+  await heartbeat(["company_runs"]);
+  const noCap = backfill("--apply");
+  check("--apply refuses while the worker running doesn't list company_records", noCap.code === 2 && /does not list company_records/.test(noCap.out), noCap.out);
+  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  await pool.query(`DELETE FROM enrich_columns WHERE table_id = $1 AND key = 'duplicate_of'`, [tables[H].companies]);
+  const noColumn = backfill("--apply");
+  check("... and while a Companies table in scope lacks the 'Duplicate of' column (the recompile first)",
+    noColumn.code === 2 && /Stopped: 1 Companies table\(s\) lack the "Duplicate of" column \(PVTEST_H\): run scripts\/recompile-pipeline-tables\.mjs --apply first\. Nothing written\./.test(noColumn.out),
+    noColumn.out);
+  const c = await pool.connect();
+  try {
+    await c.query("BEGIN");
+    await ensurePipelineTables(c, H);
+    await c.query("COMMIT");
+  } finally {
+    c.release();
+  }
+  const cpBefore = await storedCompanyPipeline();
+  await storeCompanyPipeline({ bulk_write_limit_gib: 1 });
+  const tight = backfill("--apply");
+  const tightUndo = backfill("--undo");
+  await pool.query(`UPDATE enrich_settings SET value = $1::jsonb WHERE key = 'company_pipeline'`, [JSON.stringify(cpBefore)]);
+  check("... and at or over the bulk write limit, printing the numbers: --apply and --undo both, nothing written",
+    tight.code === 2 && /^Stopped: the database [0-9.]+ GiB \+ its WAL [0-9.]+ GiB = [0-9.]+ GiB, at or over the limit of 1 GiB/m.test(tight.out) &&
+      tightUndo.code === 2 && /at or over the limit of 1 GiB/.test(tightUndo.out) && !(await one(`SELECT 1 AS x FROM enrich_company_duplicates WHERE client_tag = $1`, [H])),
+    `${tight.out}\n${tightUndo.out}`);
+
+  const cellKeys = async () => new Set((await all(`SELECT row_id::text || ':' || column_key AS k FROM enrich_cells WHERE table_id = ANY($1::uuid[])`, [ids])).map((r) => r.k));
+  const countsOf = async () => JSON.stringify({
+    rows: (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE table_id = ANY($1::uuid[])`, [ids])).n,
+    contacts: (await one(`SELECT count(*)::int AS n FROM enrich_contacts WHERE client_tag = $1`, [H])).n,
+    companies: (await one(`SELECT count(*)::int AS n FROM enrich_companies WHERE client_tag = $1`, [H])).n,
+    leads: (await one(`SELECT count(*)::int AS n FROM leads`)).n,
+  });
+  const keysBefore = await cellKeys();
+  const countsBefore = await countsOf();
+  const yRecord = await one(`SELECT claimed_at::text AS at FROM enrich_company_records WHERE client_tag = $1 AND key = $2`, [H, k2]);
+  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  const applied = backfill("--apply", `--verdicts=${h.verdicts}`);
+  check("--apply: the verdict written, the shared sites refreshed, the check switched on, 5 rows marked in 2 groups, 2 unlisted, the own row relisted",
+    applied.code === 0 && /The review's verdicts: 1 split\(s\) written/.test(applied.out) && /^Shared websites refreshed: /m.test(applied.out) &&
+      /^Marked 5 rows as duplicates in 2 groups; 2 unlisted, 1 relisted\. The duplicate check is on for PVTEST_H\./m.test(applied.out), applied.out);
+  const rec = async (key) => (await one(`SELECT row_id::text AS row_id FROM enrich_company_records WHERE client_tag = $1 AND key = $2`, [H, key]))?.row_id ?? null;
+  check("claims: each group's own row (the listed one, lowest id first), singletons too, and the split row its own; the live record kept as it was",
+    (await rec(k1)) === String(a1.rowId) && (await rec(k3)) === String(v1.rowId) && (await rec(`${k3}|r${v2.rowId}`)) === String(v2.rowId) &&
+      (await rec(keyOf(company("hbs1", "Backfill Single Dental")))) === String(s1.rowId) && (await rec(k2)) === String(y.rowId) &&
+      (await one(`SELECT claimed_at::text AS at FROM enrich_company_records WHERE client_tag = $1 AND key = $2`, [H, k2]))?.at === yRecord?.at &&
+      !(await one(`SELECT 1 AS x FROM enrich_company_records WHERE client_tag = $1 AND key LIKE $2`, [H, `n1|${keyName(`Backfill Nopass Dental ${RUN}`)}|%`])) &&
+      Boolean(await one(`SELECT 1 AS x FROM enrich_company_splits WHERE client_tag = $1 AND key = $2 AND row_id = $3`, [H, k3, v2.rowId])));
+  const cp = await storedCompanyPipeline();
+  check("the switch: company_pipeline.duplicates on, with the client listed (an audit row says so)",
+    cp?.duplicates?.enabled === true && cp.duplicates.tags.includes(H) &&
+      Boolean(await one(`SELECT 1 AS x FROM audit_logs WHERE action = 'enrich_settings' AND details LIKE $1`, [`company_pipeline.duplicates on (mark-duplicate-companies --apply)%${H}%`])),
+    JSON.stringify(cp?.duplicates));
+  const cellsOfRow = async (rowId) => cellsOf(rowId);
+  const a2c = await cellsOfRow(a2.rowId);
+  const a2s = await summaryOf(a2.rowId);
+  const was2 = valueOf(a2.cells, "company_outcome");
+  check("a listed duplicate: 'Duplicate of row <own>' with the outcome it had, its note naming both; its Outcome 'Duplicate of another row'; marked and unlisted",
+    a2c.duplicate_of?.status === "done" && sameJson(a2c.duplicate_of.value, { row_id: a1.rowId, key: k1, rule: "n1", was: was2, marked: TODAY() }) &&
+      a2c.duplicate_of.note === `Marked on ${TODAY()} with today's duplicates: same company as row ${a1.rowId} (same name, city and state). Its outcome before was 'Has a general email'. This row makes no paid step; nothing on it is deleted.` &&
+      valueOf(a2c, "company_outcome") === DUPLICATE_ROW_OUTCOME && Number(a2s.duplicate_of) === a1.rowId && a2s.listed === false && a2s.outcome === DUPLICATE_ROW_OUTCOME &&
+      (await markOf(a2.rowId))?.holder === String(a1.rowId),
+    JSON.stringify({ cell: a2c.duplicate_of, outcome: a2s.outcome }));
+  const a4c = await cellsOfRow(a4.rowId);
+  const a5c = await cellsOfRow(a5.rowId);
+  check("a duplicate the client's rules stop keeps its own reason (its Outcome untouched); the row with no city is marked by name and website (rule 4)",
+    a4c.duplicate_of?.value?.row_id === a1.rowId && valueOf(a4c, "company_outcome") === "Excluded by the client's rules" && (await summaryOf(a4.rowId)).outcome === "Excluded by the client's rules" &&
+      Number((await summaryOf(a4.rowId)).duplicate_of) === a1.rowId && a5c.duplicate_of?.value?.rule === "ns1" && a5c.duplicate_of.value.key === k1 &&
+      /\(same name and website; no city or state\)/.test(a5c.duplicate_of.note ?? "") && Number((await summaryOf(a5.rowId)).duplicate_of) === a1.rowId,
+    JSON.stringify({ a4: a4c.duplicate_of, a5: a5c.duplicate_of }));
+  check("the row being worked is left to the live step (no mark; its cell as it was, switched off); the own rows and the split row are not marked",
+    !(await markOf(a6.rowId)) && (await cellsOfRow(a6.rowId)).duplicate_of?.status === "skipped" && !(await markOf(a1.rowId)) && !(await markOf(v2.rowId)) &&
+      (await summaryOf(v2.rowId)).duplicate_of === null);
+  const xs = await summaryOf(x.rowId);
+  const ys = await summaryOf(y.rowId);
+  check("the live record's own row, waiting 'Listed under another row', is listed once its duplicate gives the listing key up",
+    xs.listed === false && xs.outcome === DUPLICATE_ROW_OUTCOME && Number(xs.duplicate_of) === y.rowId && ys.listed === true && ys.outcome === "Has a general email",
+    JSON.stringify({ x: [xs.outcome, xs.listed], y: [ys.outcome, ys.listed] }));
+  const keysAfter = await cellKeys();
+  check("nothing deleted: every cell is still there (the marks add their own), and the rows, summaries, contacts and leads are as many",
+    [...keysBefore].every((k) => keysAfter.has(k)) && (await countsOf()) === countsBefore);
+
+  // The live step agrees: a marked row worked again with the check on keeps its mark (and the outcome it had) and pays nothing.
+  await requeueIds([a3.rowId]);
+  const a3w = await work(a3.rowId, { settings: SH });
+  check("worked again with the check on, a marked row stays the own row's duplicate, keeps 'was' and 'marked', and pays nothing",
+    a3w.values.duplicate_of?.row_id === a1.rowId && a3w.values.duplicate_of.marked === TODAY() && "was" in a3w.values.duplicate_of && paidCalls(a3w) === 0,
+    JSON.stringify({ v: a3w.values.duplicate_of, paid: a3w.paid }));
+
+  const stateBefore = await hState();
+  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  const second = backfill("--apply", `--verdicts=${h.verdicts}`);
+  check("a second run changes nothing: no row marked, no record, mark, split, cell, summary or row written",
+    second.code === 0 && /^Marked 0 rows as duplicates/m.test(second.out) && /The review's verdicts: 0 split\(s\) written, 1 already there/.test(second.out) &&
+      JSON.stringify({ ...JSON.parse(await hState()), stamp: null, sites: null }) === JSON.stringify({ ...JSON.parse(stateBefore), stamp: null, sites: null }),
+    second.out);
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = $1`, [a6.rowId]);
+  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  const third = backfill("--apply");
+  check("the row that was being worked is caught by the next run", third.code === 0 && /^Marked 1 rows as duplicates/m.test(third.out) && (await markOf(a6.rowId))?.holder === String(a1.rowId),
+    third.out);
+  const a7 = await runCompany(H, company("hba7", "Backfill Acme Dental", { hq: { ...SPRINGFIELD, street: "700 Spruce Street" } }), { settings: SH });
+  check("(setup) a row the live step marks", a7.cells.duplicate_of?.value?.row_id === a1.rowId && /^Same company as row/.test(a7.cells.duplicate_of.note ?? ""));
+
+  const undoDry = backfill("--undo", "--dry-run");
+  check("--undo's dry run counts: this script's untouched marks put back, the worker's queued, the records dropped",
+    undoDry.code === 0 && /would switch the duplicate check off for PVTEST_H, put 5 marks of this script back \(no row queued\), clear 2 marks of the worker's and queue those rows, and drop 6 company records\. Nothing written\./.test(undoDry.out),
+    undoDry.out);
+  const undone = backfill("--undo");
+  check("--undo: the check off for the client, 7 marks cleared (5 of this script's put back), the worker's 2 rows queued, the client's records dropped",
+    undone.code === 0 && /^Duplicate check off for PVTEST_H; 7 marks cleared and their outcomes put back \(5 of this script's, no row queued\); 2 rows marked by the worker queued again; 6 company records dropped\./m.test(undone.out) &&
+      !(await storedCompanyPipeline())?.duplicates?.tags?.includes(H) &&
+      !(await one(`SELECT 1 AS x FROM enrich_company_duplicates WHERE client_tag = $1`, [H])) && !(await one(`SELECT 1 AS x FROM enrich_company_records WHERE client_tag = $1`, [H])),
+    undone.out);
+  const a2u = await cellsOfRow(a2.rowId);
+  const a2us = await summaryOf(a2.rowId);
+  const xus = await summaryOf(x.rowId);
+  check("... a listed duplicate's Outcome and listing are back; the other waits 'Listed under another row' (its company's own row holds the key now)",
+    valueOf(a2u, "company_outcome") === was2 && a2u.duplicate_of?.status === "skipped" && a2u.duplicate_of.note === "Switched off: company_duplicates" &&
+      a2us.duplicate_of === null && a2us.listed === true && a2us.outcome === "Has a general email" && xus.duplicate_of === null && xus.outcome === "Listed under another row" &&
+      valueOf(await cellsOfRow(x.rowId), "company_outcome") === valueOf(x.cells, "company_outcome"),
+    JSON.stringify({ a2: [a2us.outcome, a2us.listed], x: xus.outcome }));
+  check("... the stopped duplicate's reason untouched, the worker's marks queued (they work as before the switch), the reviewer's split kept",
+    valueOf(await cellsOfRow(a4.rowId), "company_outcome") === "Excluded by the client's rules" && (await summaryOf(a4.rowId)).duplicate_of === null &&
+      (await statusOf(a3.rowId)) === "queued" && (await statusOf(a7.rowId)) === "queued" && (await statusOf(a2.rowId)) === "done" &&
+      Boolean(await one(`SELECT 1 AS x FROM enrich_company_splits WHERE client_tag = $1 AND key = $2`, [H, k3])));
+  // The queued rows are left for no worker: put them back to done, so nothing else here picks them up.
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = ANY($1::bigint[])`, [[a3.rowId, a7.rowId]]);
+}
+
+async function partH() {
+  const saved = await hGlobal();
+  const tmp = mkdtempSync(join(tmpdir(), "pvtest-h-"));
+  try {
+    partH0();
+    await addClient(H, { places: [IL("Springfield"), IL("Peoria")], terms: ["pvhexclude"] });
+    resetClientChecks();
+    await partH1();
+    await partH3(await partH2(tmp));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+    await hPutBack(saved);
+  }
+}
+
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 const baseline = { leads: 0, push: 0 };
@@ -1741,6 +2188,9 @@ async function cleanup() {
   if ((await one(`SELECT to_regclass('public.enrich_shared_sites') IS NOT NULL AS ok`)).ok) await pool.query(`DELETE FROM enrich_shared_sites WHERE domain LIKE $1`, [`%.${HOST}`]);
   // Only this suite writes a stamp marked "pvtest" (also one an interrupted run left behind).
   await pool.query(`DELETE FROM enrich_settings WHERE key = $1 AND value->>'test' = 'pvtest'`, [SHARED_SITES_STAMP_KEY]);
+  // Part H's test heartbeat and the audit rows its scripts wrote for its client.
+  await pool.query(`DELETE FROM enrich_worker_state WHERE id = $1`, [H_WORKER]);
+  await pool.query(`DELETE FROM audit_logs WHERE action = 'enrich_settings' AND details LIKE $1`, [`%${H}%`]);
   resetKeyListsCache();
   if (spendBefore) {
     await pool.query(`DELETE FROM enrich_spend_daily WHERE NOT ((day::text || kind) = ANY($1::text[]))`, [spendBefore.map((r) => `${r.day}${r.kind}`)]);
@@ -1763,6 +2213,7 @@ try {
   SP = settingsWith({ spend_caps: HIGH_CAPS, people_pipeline: { enabled: true, tags: [P, Q], ai_searches: true } });
   const storedCp = BASE_ROWS.find((r) => r.key === "company_pipeline")?.value ?? {};
   SDUP = settingsWith({ spend_caps: HIGH_CAPS, company_pipeline: { ...storedCp, duplicates: { enabled: true, tags: [D, E] } } });
+  SH = settingsWith({ spend_caps: HIGH_CAPS, company_pipeline: { ...storedCp, duplicates: { enabled: true, tags: [H] } } });
   for (const t of [A, B]) await addClient(t, { places: [IL("Springfield"), IL("Peoria")], terms: ["janitorial"] });
   for (const t of [P, Q]) await addClient(t, { places: [IL("Springfield")] });
   await addClient(D, { places: [IL("Springfield"), IL("Peoria")], terms: ["pvexcludeme"] });
@@ -1777,6 +2228,7 @@ try {
   await partF();
   await partG();
   await partC12();
+  await partH();
   check("nothing tried to reach any other address", net.calls.refused === 0, `${net.calls.refused} refused`);
 } catch (e) {
   count.failed++;
@@ -1795,8 +2247,11 @@ try {
             (SELECT count(*)::int FROM enrich_company_duplicates WHERE starts_with(client_tag, $1)) AS company_marks,
             (SELECT count(*)::int FROM enrich_company_splits WHERE starts_with(client_tag, $1)) AS company_splits,
             (SELECT count(*)::int FROM enrich_settings WHERE key = $3 AND value->>'test' = 'pvtest') AS sites_stamp,
-            (SELECT count(*)::int FROM enrich_shared_sites WHERE domain LIKE $2) AS shared_sites`,
-    [PREFIX, `%.${HOST}`, SHARED_SITES_STAMP_KEY]
+            (SELECT count(*)::int FROM enrich_shared_sites WHERE domain LIKE $2) AS shared_sites,
+            (SELECT count(*)::int FROM enrich_worker_state WHERE id = $4) AS heartbeat,
+            (SELECT count(*)::int FROM audit_logs WHERE action = 'enrich_settings' AND details LIKE $5) AS audits,
+            (SELECT count(*)::int FROM enrich_settings WHERE key = 'company_pipeline' AND value->'duplicates'->'tags' ? $6) AS switch_left_on`,
+    [PREFIX, `%.${HOST}`, SHARED_SITES_STAMP_KEY, H_WORKER, `%${H}%`, H]
   );
   const spendBack = spendBefore ? JSON.stringify(await all(`SELECT day::text AS day, kind, used::text AS used FROM enrich_spend_daily ORDER BY day, kind`)) === JSON.stringify(spendBefore) : true;
   const clean = Object.values(left).every((n) => n === 0) && spendBack;

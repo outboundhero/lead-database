@@ -38,13 +38,20 @@ const FOUND_FILTER: FoundBy[] = ["database", "aiark", "claygent_1", "claygent_2"
 // strip shows them: the company row's own (company_outcome), then the
 // projection's. Those the template works out open the Clay section on the
 // row's own outcome cell; waiting and errors open it on the row status.
-const NOT_LISTED: { outcome: string; label: string; status?: "waiting" | "error"; noLink?: boolean }[] = [
+// title: the chip's hover, when it says more than its label.
+const NOT_LISTED: { outcome: string; label: string; status?: "waiting" | "error"; noLink?: boolean; title?: string }[] = [
   { outcome: "Outside the client's area", label: "Outside the client's area" },
   { outcome: "Excluded by the client's rules", label: "Excluded by the rules" },
   { outcome: "A large company (brand list)", label: "A large company" },
   { outcome: "No inclusion keyword matched", label: "No inclusion keyword" },
   { outcome: "Stopped by the client's filters", label: "Stopped by the filters" },
   { outcome: "On the never-contact list", label: "Never contact" },
+  // C6 (migration 162): a later row of the same company (the "Duplicate of" column); its company's own row is worked.
+  {
+    outcome: "Duplicate of another row",
+    label: "Duplicate (same name and town)",
+    title: "Another row of this client has the same name, city and state. It makes no paid step. Opens these rows in the Clay section.",
+  },
   { outcome: "General inbox already in the database", label: "Inbox already in the database" },
   { outcome: "People already in the database", label: "People already in the database" },
   { outcome: "General emails sent to checks", label: "Emails being checked" },
@@ -141,7 +148,7 @@ export function CountsStrip({ counts }: { counts: CompanyCounts | null }) {
     // An outcome this page doesn't know yet still shows.
     ...Object.entries(counts.outcomes)
       .filter(([o]) => !known.has(o))
-      .map(([outcome, n]) => ({ outcome, label: outcome, n, href: clayHref(t, { f: cellIs("company_outcome", outcome) }) })),
+      .map(([outcome, n]) => ({ outcome, label: outcome, n, title: undefined, href: clayHref(t, { f: cellIs("company_outcome", outcome) }) })),
   ].filter((o) => o.n > 0);
   const listed = counts.listed;
   const people = counts.people;
@@ -190,7 +197,7 @@ export function CountsStrip({ counts }: { counts: CompanyCounts | null }) {
                 label={o.label}
                 href={o.href}
                 cls={o.outcome === "Error" ? PILL.bad : PILL.muted}
-                title={o.href ? undefined : "These rows found the same company and office as a row already listed, so it is listed once"}
+                title={o.title ?? (o.href ? undefined : "These rows found the same company and office as a row already listed, so it is listed once")}
               />
             ))}
             {working > 0 && (

@@ -38,7 +38,8 @@
 //      website, the general email through its inbox rows, shared memory,
 //      missing keys and Reoon credits, errors, a model swap, and the real worker
 //   D. the tab's data: the projection, keyset paging over 2,500 companies, the
-//      counts, deletes, nothing written to leads
+//      counts (and C6's "Duplicate (same name and town)" chip, its hover and
+//      its link), deletes, nothing written to leads
 //   E. shared code: CSV imports, the tables list, settings (the Maps intake's
 //      checks are in scripts/test-inbound.mjs; migration 162's duplicate check,
 //      days and bulk write limit shown read-only and kept by a save)
@@ -77,7 +78,7 @@ import { CLIENT_ACTIONS, resetClientChecks } from "./lib/enrich/client-checks.mj
 import { mapReoonStatus, requeueWaitingTemplateRows, resetCompanyActions } from "./lib/enrich/company-actions.mjs";
 import * as companyTemplate from "./lib/enrich/company-template.mjs";
 import { COMPANY_SEARCH_KEYS, companyInputs, DIRECTORY_BLOCKLIST, JUNK_DOMAINS, JUNK_LOCAL_PARTS, ROLE_PREFIX_SOURCE, SOURCE_BOUGHT } from "./lib/enrich/company-template.mjs";
-import { COMPANY_ABSENT_KEYS, COMPANY_COLUMNS_V2, LISTED_OUTCOMES_V2 } from "./lib/enrich/company-template-v2.mjs";
+import { COMPANY_ABSENT_KEYS, COMPANY_COLUMNS_V2, COMPANY_OUTCOMES, DUPLICATE_ROW_OUTCOME, LISTED_OUTCOMES_V2 } from "./lib/enrich/company-template-v2.mjs";
 import { INBOX_COLUMNS } from "./lib/enrich/inbox-template.mjs";
 import { PEOPLE_COLUMNS } from "./lib/enrich/people-template.mjs";
 import { emailsIn } from "./lib/enrich/pipeline-actions.mjs";
@@ -1930,6 +1931,29 @@ async function partD(routes, c) {
       k.listed.held === listed.held && k.listed.both + k.listed.general + k.listed.people + k.listed.held === k.listed.total &&
       sorted(k.rows) === sorted(byStatus) && k.tableId === tG,
     JSON.stringify({ got: k?.listed, want: listed }));
+
+  section("D3b. The duplicate chip (C6, migration 162): its words, its hover and its link to the rows in the Clay section");
+  // The counts strip's chips (NOT_LISTED in the tab's component), read from its source: plain object literals.
+  const tableSrc = source("src/components/companies/companies-table.tsx");
+  const chipsText = /const NOT_LISTED: [^\n]*= \[([\s\S]*?)\n\];/.exec(tableSrc)?.[1] ?? "";
+  let chips = [];
+  try {
+    chips = new Function(`return [${chipsText}];`)();
+  } catch {
+    chips = [];
+  }
+  const dupChip = chips.find((x) => x.outcome === DUPLICATE_ROW_OUTCOME);
+  const at = (o) => chips.findIndex((x) => x.outcome === o);
+  check("the chip 'Duplicate (same name and town)', with the design's hover, for the outcome 'Duplicate of another row'",
+    dupChip?.label === "Duplicate (same name and town)" && /^Another row of this client has the same name, city and state\. It makes no paid step\./.test(dupChip?.title ?? ""),
+    JSON.stringify(dupChip));
+  check("... linked, like the template's own outcomes, to the Clay section's rows whose Outcome cell reads it (no row status, no noLink)",
+    dupChip && !dupChip.noLink && !dupChip.status &&
+      tableSrc.includes(`href: o.noLink ? null : clayHref(t, o.status ? { status: o.status } : { f: cellIs("company_outcome", o.outcome) })`) &&
+      tableSrc.includes("title={o.title ?? (o.href ? undefined"), JSON.stringify(dupChip));
+  check("... in the Outcome's order: after the client's rules and the never-contact list, before the held inbox",
+    at(DUPLICATE_ROW_OUTCOME) === at("On the never-contact list") + 1 && at("General inbox already in the database") === at(DUPLICATE_ROW_OUTCOME) + 1 &&
+      COMPANY_OUTCOMES.indexOf(DUPLICATE_ROW_OUTCOME) === COMPANY_OUTCOMES.indexOf("On the never-contact list") + 1, JSON.stringify(chips.map((x) => x.outcome)));
 
   section("D4. Deletes");
   const victim = rows.s14.rowId;

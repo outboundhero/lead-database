@@ -192,7 +192,9 @@ const LOOKED_AT = `EXISTS (SELECT 1 FROM aiark_people_run_companies rc JOIN aiar
 /**
  * The companies of a client a people run may look at (2A.6): in its pipeline
  * Companies table, passing the client's rules, not on the never-contact list,
- * not in error, with an AI Ark id, nobody usable already held there (held_people
+ * not in error, not a duplicate of another row (C6, migration 162:
+ * enrich_companies.duplicate_of; its company's own row is looked at instead),
+ * with an AI Ark id, nobody usable already held there (held_people
  * counted 0; skipHeld false takes them too), and not settled for this source
  * within recheckDays nor in a run still going. `runId` (a client run's
  * decision makers only) keeps just the rows that client run wrote
@@ -212,7 +214,7 @@ export async function eligibleCompanies(db, { tag, source = "ai_ark", recheckDay
        JOIN enrich_rows r ON r.id = e.row_id
        CROSS JOIN LATERAL (SELECT ${COMPANY_ID} AS company_id, ${HELD} AS held) x
       WHERE e.client_tag = $1 AND e.table_id = ${TEMPLATE_TABLE}
-        AND coalesce(e.passes, false) AND NOT e.never_contact AND e.outcome <> 'Error'
+        AND coalesce(e.passes, false) AND NOT e.never_contact AND e.outcome <> 'Error' AND e.duplicate_of IS NULL
         AND x.company_id IS NOT NULL
         AND (NOT $6::boolean OR x.held = 0)
         AND NOT ${LOOKED_AT}${runId ? `
@@ -227,7 +229,8 @@ export async function eligibleCompanies(db, { tag, source = "ai_ark", recheckDay
 /**
  * What the people panel shows about a client's companies: those a run would
  * take, those skipped because someone usable is held, those looked at
- * recently, those with no AI Ark id, and those passing in all.
+ * recently, those with no AI Ark id, and those passing in all. A duplicate of
+ * another row (C6) is counted nowhere, as eligibleCompanies never takes it.
  *
  * @param {Db} db
  * @param {{ tag: string, source?: string, recheckDays?: number, tableId?: string | null, skipHeld?: boolean }} opts
@@ -244,7 +247,7 @@ export async function eligibilityCounts(db, { tag, source = "ai_ark", recheckDay
        JOIN enrich_rows r ON r.id = e.row_id
        CROSS JOIN LATERAL (SELECT ${COMPANY_ID} AS company_id, ${HELD} AS held, ${LOOKED_AT} AS looked) x
       WHERE e.client_tag = $1 AND e.table_id = ${TEMPLATE_TABLE}
-        AND coalesce(e.passes, false) AND NOT e.never_contact AND e.outcome <> 'Error'`,
+        AND coalesce(e.passes, false) AND NOT e.never_contact AND e.outcome <> 'Error' AND e.duplicate_of IS NULL`,
     [normTag(tag), tableId, source, recheckDays, ACTIVE, skipHeld]
   );
   return { passing: r.passing, eligible: r.eligible, held: r.held, notChecked: r.not_checked, looked: r.looked, noId: r.no_id };

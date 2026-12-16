@@ -23,7 +23,9 @@
 // summary's bare domain, as the design measured it), and replaces
 // enrich_shared_sites in one transaction, stamping enrich_settings
 // 'shared_sites' with when and how many. The worker's daily step, the backfill
-// and the seed run it. The key checks a site's parent domains against the
+// and the seed run it. countSharedSites() is its count alone, written
+// nowhere: the backfill's dry run keys rows with it, as --apply will after its
+// refresh. The key checks a site's parent domains against the
 // list too, so a page under a shared domain is shared.
 //
 // keyLists' reads are plain SELECTs (no SET): fine on a pool, or on a client
@@ -191,9 +193,62 @@ const isPool = (/** @type {any} */ db) =>
 const SAVEPOINT = "shared_sites_refresh";
 
 /**
- * Recounts the shared sites: every enrich_companies row with a domain, paged
- * by row id; the distinct names (keyName) on each domain; every domain with
- * more than SHARED_SITE_NAMES of them is written, with its count, and nothing
+ * Counts the shared sites without writing them: every enrich_companies row
+ * with a domain, paged by row id; the distinct names (keyName) on each
+ * domain; every domain with more than SHARED_SITE_NAMES of them. Plain
+ * SELECTs on the db given (a pool, or a client in the caller's transaction:
+ * the backfill's dry run reads them in a read-only one).
+ *
+ * @param {Db} db
+ * @param {{ pageRows?: number }} [opts]
+ * @returns {Promise<{ domains: string[], counts: number[], rowsRead: number }>}
+ */
+export async function countSharedSites(db, { pageRows = PAGE_ROWS } = {}) {
+  const size = Number.isInteger(pageRows) && pageRows > 0 ? pageRows : PAGE_ROWS;
+  /** @type {Map<string, string | Set<string>>} a domain's one name, or its names once it has two */
+  const names = new Map();
+  const add = (/** @type {string} */ d, /** @type {string} */ n) => {
+    const cur = names.get(d);
+    if (cur === undefined) names.set(d, n);
+    else if (typeof cur === "string") {
+      if (cur !== n) names.set(d, new Set([cur, n]));
+    } else cur.add(n);
+  };
+  let after = "0";
+  let rowsRead = 0;
+  for (;;) {
+    const { rows } = await db.query(
+      `SELECT row_id::text AS row_id, company, domain FROM enrich_companies
+        WHERE row_id > $1::bigint AND domain IS NOT NULL ORDER BY row_id LIMIT $2`,
+      [after, size]
+    );
+    for (const r of rows) {
+      rowsRead++;
+      const n = keyName(r.company);
+      const d = bareDomain(r.domain);
+      if (n && d) add(d, n);
+    }
+    if (rows.length < size) break;
+    after = rows[rows.length - 1].row_id;
+  }
+
+  /** @type {string[]} */
+  const domains = [];
+  /** @type {number[]} */
+  const counts = [];
+  for (const [d, v] of names) {
+    const n = typeof v === "string" ? 1 : v.size;
+    if (n > SHARED_SITE_NAMES && d.length <= DOMAIN_MAX) {
+      domains.push(d);
+      counts.push(n);
+    }
+  }
+  return { domains, counts, rowsRead };
+}
+
+/**
+ * Recounts the shared sites (countSharedSites): every domain with more than
+ * SHARED_SITE_NAMES names is written, with its count, and nothing
  * else. One transaction replaces the
  * table and stamps enrich_settings 'shared_sites', so a reader sees the old
  * list or the new one, never half of each. Given a client inside a
@@ -205,51 +260,12 @@ const SAVEPOINT = "shared_sites_refresh";
  *   top: the 10 domains with the most names, for the log
  */
 export async function refreshSharedSites(db, { pageRows = PAGE_ROWS } = {}) {
-  const size = Number.isInteger(pageRows) && pageRows > 0 ? pageRows : PAGE_ROWS;
   const pooled = isPool(db);
   const c = pooled ? await /** @type {any} */ (db).connect() : db;
   try {
     const { rows: [t] } = await c.query(`SELECT to_regclass('public.enrich_shared_sites') IS NOT NULL AS ok`);
     if (!t.ok) throw new Error("enrich_shared_sites is missing: migration 162 is not applied");
-
-    /** @type {Map<string, string | Set<string>>} a domain's one name, or its names once it has two */
-    const names = new Map();
-    const add = (/** @type {string} */ d, /** @type {string} */ n) => {
-      const cur = names.get(d);
-      if (cur === undefined) names.set(d, n);
-      else if (typeof cur === "string") {
-        if (cur !== n) names.set(d, new Set([cur, n]));
-      } else cur.add(n);
-    };
-    let after = "0";
-    let rowsRead = 0;
-    for (;;) {
-      const { rows } = await c.query(
-        `SELECT row_id::text AS row_id, company, domain FROM enrich_companies
-          WHERE row_id > $1::bigint AND domain IS NOT NULL ORDER BY row_id LIMIT $2`,
-        [after, size]
-      );
-      for (const r of rows) {
-        rowsRead++;
-        const n = keyName(r.company);
-        const d = bareDomain(r.domain);
-        if (n && d) add(d, n);
-      }
-      if (rows.length < size) break;
-      after = rows[rows.length - 1].row_id;
-    }
-
-    /** @type {string[]} */
-    const domains = [];
-    /** @type {number[]} */
-    const counts = [];
-    for (const [d, v] of names) {
-      const n = typeof v === "string" ? 1 : v.size;
-      if (n > SHARED_SITE_NAMES && d.length <= DOMAIN_MAX) {
-        domains.push(d);
-        counts.push(n);
-      }
-    }
+    const { domains, counts, rowsRead } = await countSharedSites(c, { pageRows });
     const refreshedAt = new Date().toISOString();
     const stamp = { refreshed_at: refreshedAt, domains: domains.length, rows_read: rowsRead, names_over: SHARED_SITE_NAMES };
 

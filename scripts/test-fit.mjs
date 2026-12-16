@@ -52,7 +52,7 @@ import {
   companyFitKey, fitDomainKey, fitNameKey, FIT_ACTIONS, keysFromRow, leadFitKeySql, loadFitExclusions,
 } from "./lib/enrich/fit-keys.mjs";
 import {
-  buildFitRequest, enqueueCompanies, FIT_ANSWER_SCHEMA, FIT_FORMAT_TEXT, fitLoopOnce, fitLoopStatus, inputsHash, parseFitAnswer,
+  buildFitRequest, enqueueCompanies, FIT_ANSWER_SCHEMA, FIT_FORMAT_TEXT, fitLoopOnce, fitLoopStatus, inputsHash, parseFitAnswer, pipelineToScore,
   refreshBlockedOnce, resetFitLoop, WAITING_FOR_RULE, writeScores,
 } from "./lib/enrich/fit-score.mjs";
 import {
@@ -476,13 +476,14 @@ async function addRow(tableId, key, cells = {}) {
   }
   return id;
 }
-async function addCompany(tables, tag, { slug, name, city = "Springfield", state = "IL", listed = true, passes = true, industry = "Commercial cleaning", cells = {} }) {
+async function addCompany(tables, tag, { slug, name, city = "Springfield", state = "IL", listed = true, passes = true, industry = "Commercial cleaning", cells = {},
+  duplicateOf = null }) {
   const row = await addRow(tables.companies, `aiark:${slug}-${RUN}`, { description: `Made-up description of ${name}`, company_type: "Private", ...cells });
   await pool.query(
     `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, domain, city, state, industry, employees, passes, listed,
-                                   found_at, template, outcome, never_contact, company_key)
-     VALUES ($1, $2, $3, 'ai_ark', $4, $5, $6, $7, $8, '11-50', $9, $10, CASE WHEN $10 THEN now() END, 'companies_v2', 'Has a general email', false, $11)`,
-    [row, tables.companies, tag, name, slug ? dom(slug) : null, city, state, industry, passes, listed, slug ? `${dom(slug)}|${state}|${city}` : null]
+                                   found_at, template, outcome, never_contact, company_key, duplicate_of)
+     VALUES ($1, $2, $3, 'ai_ark', $4, $5, $6, $7, $8, '11-50', $9, $10, CASE WHEN $10 THEN now() END, 'companies_v2', 'Has a general email', false, $11, $12)`,
+    [row, tables.companies, tag, name, slug ? dom(slug) : null, city, state, industry, passes, listed, slug ? `${dom(slug)}|${state}|${city}` : null, duplicateOf]
   );
   return row;
 }
@@ -768,6 +769,8 @@ try {
   await addContact(tablesA, TAG_A, acmeRow, { kind: "general", email: `office@${dom("acme-services")}`, cells: {}, question: true });
   await addContact(tablesA, TAG_A, acmeRow, { kind: "person", email: `pat@${dom("acme-people")}`, cells: {}, question: true });
   const keyless = await addCompany(tablesA, TAG_A, { slug: null, name: "Keyless Fttest", state: null, city: null });
+  // C6 (migration 162): a later row of Acme's company at its own website, marked its duplicate: never keyed, queued or counted.
+  const acmeDup = await addCompany(tablesA, TAG_A, { slug: "acme-dup", name: "Acme Fttest", listed: false, duplicateOf: acmeRow });
   net.plan.set(dom("acme"), { score: 3, home: false, reason: "Made-up: a fit" });
   await fitLoopOnce({ pool, env: FAKE_OPENAI, settings: S1 });
   const acmeE = await one(`SELECT fit_score, home_office, fit_reason, fit_key_kind, fit_key, fit_scored_at FROM enrich_companies WHERE row_id = $1`, [acmeRow]);
@@ -783,6 +786,17 @@ try {
     aliasRows.some((a) => a.key_kind === "name" && a.key === "acme fttest|springfield|IL") && aliasRows.some((a) => a.key === dom("acme") && a.fit_key === dom("acme")),
     JSON.stringify(aliasRows));
   check("a pipeline company with no key at all is marked so and never asked again", /No key to score/.test((await one(`SELECT fit_reason FROM enrich_companies WHERE row_id = $1`, [keyless])).fit_reason ?? ""));
+  const dupE = await one(`SELECT fit_key, fit_scored_at, fit_score FROM enrich_companies WHERE row_id = $1`, [acmeDup]);
+  check("a duplicate of another row (C6) is left out of the pipeline's scoring: no key, never queued, not counted to score",
+    dupE.fit_key === null && dupE.fit_scored_at === null && dupE.fit_score === null &&
+      (await one(`SELECT count(*)::int AS n FROM company_fit_queue WHERE key = $1`, [dom("acme-dup")])).n === 0 &&
+      !net.openai.some((q) => q.input.includes(dom("acme-dup"))), JSON.stringify(dupE));
+  const toScoreMarked = await pipelineToScore(pool, { model: null, ruleVersion: null });
+  await pool.query(`UPDATE enrich_companies SET duplicate_of = NULL WHERE row_id = $1`, [acmeDup]);
+  const toScoreUnmarked = await pipelineToScore(pool, { model: null, ruleVersion: null });
+  await pool.query(`UPDATE enrich_companies SET duplicate_of = $2 WHERE row_id = $1`, [acmeDup, acmeRow]);
+  check("... the scoring run's count leaves it out too (the same row without its mark is counted)", toScoreUnmarked.unscored === toScoreMarked.unscored + 1,
+    JSON.stringify({ toScoreMarked, toScoreUnmarked }));
   const lookup = await FIT_ACTIONS.fit_lookup.run({ inputs: { domain: dom("acme"), company: "Acme Fttest", city: "Springfield", state: "IL" }, config: { show: "score" }, db: pool });
   const lookupHome = await FIT_ACTIONS.fit_lookup.run({ inputs: { domain: null, company: "Acme Fttest", city: "Springfield", state: "IL" }, config: { show: "home_office" }, db: pool });
   const lookupNone = await FIT_ACTIONS.fit_lookup.run({ inputs: { domain: dom("nobody"), company: "Nobody Fttest", city: "X", state: "IL" }, config: {}, db: pool });

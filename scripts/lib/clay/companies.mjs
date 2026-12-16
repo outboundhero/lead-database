@@ -8,7 +8,9 @@
 //
 // A company row is counted (passing) when its summary (enrich_companies, in
 // the client's companies_v2 table) passes the client's rules (passes: the
-// Master Filter, C#17), is not on the never-contact list, its outcome is
+// Master Filter, C#17), is not on the never-contact list, is not a duplicate
+// of another row (C6, migration 162: enrich_companies.duplicate_of; Clay is
+// asked about its company's own row instead), its outcome is
 // neither "Error" nor "Waiting for a key" (nor its row in error), and its
 // office is inside the area (its in_area cell). A passing row is then left
 // out under the first of these that applies, and asked about only when none
@@ -146,8 +148,9 @@ export const AT_COMPANIES_SQL = `
            (SELECT t.id FROM enrich_tables t WHERE t.client_tag = $1 AND t.kind = 'people' AND t.template = 'people_v1' ORDER BY t.created_at LIMIT 1) AS pe,
            (SELECT coalesce(array_agg(t.id), '{}'::uuid[]) FROM enrich_tables t WHERE t.client_tag = $1 AND t.kind = 'ai_ark') AS ak
   ),
-  -- The passing rows: the summary's rules, and the office inside the area (the in_area cell). Materialized here and
-  -- below, so each row's cells are read once (an inlined CTE repeats a cell's lookup at every use).
+  -- The passing rows: the summary's rules, never a duplicate of another row (C6, migration 162: its company's own row is
+  -- asked about instead), and the office inside the area (the in_area cell). Materialized here and below, so each row's
+  -- cells are read once (an inlined CTE repeats a cell's lookup at every use).
   base AS MATERIALIZED (
     SELECT e.row_id, e.domain, e.company, e.industry, r.run_status, r.client_run_id,
            -- held_people's count (D11, D28): a number, or null when the check has not answered.
@@ -156,7 +159,7 @@ export const AT_COMPANIES_SQL = `
       FROM enrich_companies e
       JOIN enrich_rows r ON r.id = e.row_id
      WHERE e.client_tag = $1 AND e.table_id = (SELECT co FROM tb)
-       AND coalesce(e.passes, false) AND NOT e.never_contact
+       AND coalesce(e.passes, false) AND NOT e.never_contact AND e.duplicate_of IS NULL
        AND e.outcome NOT IN ('Error', 'Waiting for a key') AND r.run_status <> 'error'
        AND (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'in_area' AND c.status = 'done') = 'true'
   ),

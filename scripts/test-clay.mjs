@@ -162,7 +162,8 @@
 //      with Clay's words, a suspect held until a query of its role is taken,
 //      and a query refused for another reason ending the pull in error
 //   P9. run 2's companies (companies.mjs, made-up clients CLTEST_AT..., no
-//      Clay): each rule leaves its seeded row out under its own reason, the
+//      Clay): each rule leaves its seeded row out under its own reason (a
+//      duplicate of another row, C6, is never counted), the
 //      counts are the list, the order (resuming first), a demo ask never
 //      blocks a live one, a pool or the caller's transaction (its timeout put
 //      back), the host checks; then 20,000 company rows in one transaction,
@@ -226,7 +227,7 @@ import {
   MATCH_MISSES, MATCH_TIERS, matchedJobAt, nameKey, officePlaceOf, personCompanyInputs, personCompanyRowKey, personPlaceOf, personSourceObject,
 } from "./lib/clay/map.mjs";
 import { CLAY_FOUND_BY, CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
-import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue, REFUSED_MAX, REWEIGHED_OUTCOMES } from "./lib/clay/runs.mjs";
+import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue, PERSON_COMPANY_ROW_SQL, REFUSED_MAX, REWEIGHED_OUTCOMES } from "./lib/clay/runs.mjs";
 import {
   atCompaniesDefaultSize, atCompaniesFirst, atCompaniesPlan, atCompaniesRunFilters, atCompaniesVersion, cancelClayRun, CLAY_SIZE_MAX, CLAY_WHO, clayPlan,
   clayRunsFor, heldDomains, heldPeople, heldPeopleAt, startClayPull,
@@ -4908,16 +4909,16 @@ const atDomain = (n) => `cltest-at${n}.example`;
 async function atCompany(t, n, over = {}) {
   const o = {
     status: "done", passes: true, never_contact: false, outcome: "No general email found", in_area: true, held: 0, summary: true, domain: atDomain(n),
-    domainInput: undefined, company: `Madeup Firm ${n}`, industry: "Widget Making", description: "A made-up firm.", clientRun: null, ...over,
+    domainInput: undefined, company: `Madeup Firm ${n}`, industry: "Widget Making", description: "A made-up firm.", clientRun: null, duplicateOf: null, ...over,
   };
   const id = await atRow(t.co, `cltest-at:${n}`, {
     in_area: o.in_area, held_people: o.held === null ? undefined : { count: o.held }, domain: o.domainInput ?? o.domain ?? "", description: o.description,
   }, { status: o.status, clientRun: o.clientRun });
   if (o.summary) {
     await pool.query(
-      `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, domain, industry, passes, never_contact, outcome)
-       VALUES ($1, $2, $3, 'Google Maps', $4, $5, $6, $7, $8, $9)`,
-      [id, t.co, AT_TAGS.main, o.company, o.domain, o.industry, o.passes, o.never_contact, o.outcome]
+      `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, domain, industry, passes, never_contact, outcome, duplicate_of)
+       VALUES ($1, $2, $3, 'Google Maps', $4, $5, $6, $7, $8, $9, $10)`,
+      [id, t.co, AT_TAGS.main, o.company, o.domain, o.industry, o.passes, o.never_contact, o.outcome, o.duplicateOf]
     );
   }
   return id;
@@ -5082,6 +5083,7 @@ async function partP9() {
   await C(39); // asking, its written person worked with no usable email
   await C(40); // asking, the 3 roles the client has now asked of a round of 4
   await C(41, { clientRun: closedRun.id }); // stamped by a client run that has closed: no overlap
+  await C(42, { company: "Madeup Firm 1", duplicateOf: ids[1], outcome: "Duplicate of another row" }); // C6: row 1's company, marked its duplicate
   await pool.query(`UPDATE enrich_cells SET status = 'empty', value = NULL WHERE row_id = $1 AND column_key = 'held_people'`, [ids[26]]); // empty reads as 0
 
   const p13 = await atPerson(t, 13, { companyRow: ids[13] });
@@ -5113,7 +5115,7 @@ async function partP9() {
     1: "ready", 2: null, 3: null, 4: null, 5: null, 6: null, 7: "firstPass", 8: "firstPass", 9: "firstPass", 10: "firstPass", 11: "noDomain",
     12: "goodLead", 13: "goodLead", 14: "goodLead", 15: "goodLead", 16: "goodLead", 17: "goodLead", 18: "inWork", 19: "inWork", 20: "inWork", 21: "inWork",
     22: "overlap", 23: "overlap", 24: "overlap", 25: "recent", 26: "ready", 27: "ready", 28: "recent", 29: "ready", 30: "blocked", 31: "blocked",
-    32: "blocked", 33: "blocked", 34: "blocked", 35: "shared", 36: null, 37: "shared", 38: null, 39: "ready", 40: "recent", 41: "ready",
+    32: "blocked", 33: "blocked", 34: "blocked", 35: "shared", 36: null, 37: "shared", 38: null, 39: "ready", 40: "recent", 41: "ready", 42: null,
   };
   const reasonsOf = (read) => {
     const by = new Map([...read.left.map((x) => [x.row_id, x.reason]), ...read.companies.map((c) => [c.row_id, "ready"])]);
@@ -5203,6 +5205,28 @@ async function partP9() {
   } finally {
     c2.release();
   }
+
+  section("P9g. Run 1: a person whose company's domain two rows hold goes under the company's own row, not its duplicate (C6, migration 162)");
+  // After P9b to P9d's reads of this table: these rows are seen by nothing after them.
+  const dupDom = "cltest-atdup.example";
+  const loneDom = "cltest-atdup3.example";
+  const firstRow = await atRow(t.co, "cltest-atdup:1", { domain: dupDom }); // the lower row id: marked a duplicate
+  const ownRow = await atRow(t.co, "cltest-atdup:2", { domain: dupDom });
+  const loneDup = await atRow(t.co, "cltest-atdup:3", { domain: loneDom }); // a duplicate no other row of its domain stands for
+  await pool.query(
+    `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, domain, passes, never_contact, outcome, duplicate_of)
+     VALUES ($1, $2, $3, 'Google Maps', 'Madeup Dup Firm', $4, true, false, 'Duplicate of another row', $5),
+            ($5, $2, $3, 'Google Maps', 'Madeup Dup Firm', $4, true, false, 'No general email found', NULL),
+            ($6, $2, $3, 'Google Maps', 'Madeup Dup Three', $7, true, false, 'Duplicate of another row', $5)`,
+    [firstRow, t.co, T, dupDom, ownRow, loneDup, loneDom]
+  );
+  const pick = async (domains) =>
+    Object.fromEntries((await pool.query(PERSON_COMPANY_ROW_SQL, [t.co, domains])).rows.map((r) => [r.domain, Number(r.row_id)]));
+  const picked = await pick([dupDom, loneDom, atDomain(1)]);
+  check("by domain: the company's own row before its duplicate (whatever their row ids), a lone duplicate still its domain's row (stage 10 is the owner's), a row with no mark as before",
+    picked[dupDom] === ownRow && firstRow < ownRow && picked[loneDom] === loneDup && picked[atDomain(1)] === ids[1], JSON.stringify(picked));
+  await pool.query(`UPDATE enrich_companies SET duplicate_of = NULL WHERE row_id = $1`, [firstRow]);
+  check("... without the mark the lowest row id is taken, as before C6", (await pick([dupDom]))[dupDom] === firstRow);
 
   section("P9e. 20,000 company rows (one transaction, rolled back): the plan, the read, and past its timeout");
   const B = AT_TAGS.big;

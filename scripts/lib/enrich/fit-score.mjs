@@ -10,7 +10,9 @@
 //   1  companies of pushes waiting in 'scoring', and companies the push-time
 //      check found unscored (fit-push.mjs);
 //   2  pipeline companies that pass the client's rules (enrich_companies.passes),
-//      queued here from enrich_companies when their row has finished;
+//      queued here from enrich_companies when their row has finished; never a
+//      duplicate of another row (C6, migration 162: enrich_companies.duplicate_of),
+//      whose company's own row is scored instead;
 //   3  companies in existing campaigns (fit-backfill.mjs).
 //
 // One call scores fit_scoring.batch_size companies (25), fit_scoring.calls_in_flight
@@ -444,7 +446,8 @@ export async function writeScores(db, results, { model, ruleVersion, token = nul
 
 /**
  * Pipeline companies that pass the client's rules and have no score yet
- * (enrich_companies: passes, no fit key yet): each gets its fit key, and is
+ * (enrich_companies: passes, no fit key yet, not a duplicate of another row):
+ * each gets its fit key, and is
  * queued at priority 2, or, when its key already has a score (scored from the
  * campaigns or for another client), takes that score at once. A company with
  * no key at all (no domain and no state) is marked so and not asked again.
@@ -497,7 +500,7 @@ function pipelineItem(r, k, priority) {
 }
 
 export async function enqueuePipelineCompanies(db, { limit = PIPELINE_PAGE } = {}) {
-  const { rows } = await db.query(pipelineSql(`e.passes IS TRUE AND e.fit_key IS NULL AND e.fit_scored_at IS NULL`), [
+  const { rows } = await db.query(pipelineSql(`e.passes IS TRUE AND e.duplicate_of IS NULL AND e.fit_key IS NULL AND e.fit_scored_at IS NULL`), [
     Math.max(1, limit),
   ]);
   if (!rows.length) return { queued: 0, copied: 0, keyless: 0 };
@@ -553,9 +556,9 @@ export async function enqueuePipelineCompanies(db, { limit = PIPELINE_PAGE } = {
  * The SQL condition of a pipeline company whose score is not current: scored
  * under another rule version or model, and not set by hand (the parameter
  * numbers of the model and the rule version are given). A re-score (a scoring run after the rule or the model changed)
- * queues these again.
+ * queues these again. A duplicate of another row (C6) is never queued.
  */
-const stalePipeline = (model, rule) => `e.passes IS TRUE AND e.fit_key IS NOT NULL
+const stalePipeline = (model, rule) => `e.passes IS TRUE AND e.duplicate_of IS NULL AND e.fit_key IS NOT NULL
    AND EXISTS (SELECT 1 FROM company_fit_keys k JOIN company_fit f ON f.key_kind = k.fit_kind AND f.key = k.fit_key
                 WHERE k.key_kind = e.fit_key_kind AND k.key = e.fit_key AND f.status <> 'manual'
                   AND (f.model IS DISTINCT FROM ${model}::text OR f.rule_version IS DISTINCT FROM ${rule}::text))`;
@@ -587,7 +590,7 @@ export async function enqueueStalePipelineCompanies(db, { after = 0, limit = PIP
 /**
  * How many pipeline companies a scoring run would queue: those never scored
  * (the fit loop takes them anyway, at priority 2) and those whose score is not
- * current.
+ * current. Duplicates of another row (C6) are never counted: neither picker takes them.
  *
  * @param {Db} db
  * @param {{ model: string | null, ruleVersion: string | null }} p
@@ -596,7 +599,7 @@ export async function pipelineToScore(db, { model, ruleVersion }) {
   const { rows: [r] } = await db.query(
     `SELECT count(*) FILTER (WHERE e.fit_key IS NULL AND e.fit_scored_at IS NULL)::int AS unscored,
             count(*) FILTER (WHERE ${stalePipeline("$1", "$2")})::int AS stale
-       FROM enrich_companies e WHERE e.passes IS TRUE`,
+       FROM enrich_companies e WHERE e.passes IS TRUE AND e.duplicate_of IS NULL`,
     [model, ruleVersion]
   );
   return { unscored: r.unscored, stale: r.stale };

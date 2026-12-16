@@ -688,6 +688,22 @@ const PEOPLE_AT_SQL = `
    GROUP BY 1`;
 
 /**
+ * Run 1: the company row a person goes under, by the domain of their current job: for each domain, the client's
+ * Companies row with that domain input (any source). A row that is not a duplicate of another row (C6, migration 162:
+ * enrich_companies.duplicate_of) comes first, then the lowest row id, so a person lands under the company's own row,
+ * not under a row the duplicate check stops. A row with no summary yet counts as not a duplicate. Whether a person whose
+ * domain only a duplicate holds goes under that duplicate's own row instead is build stage 10 (contacts follow the
+ * company's own row), waiting for the owner's answer. $1 the Companies table, $2 the domains (bare, as written).
+ * Exported for the checks (test-clay).
+ */
+export const PERSON_COMPANY_ROW_SQL = `
+  SELECT DISTINCT ON (c.value #>> '{}') c.value #>> '{}' AS domain, c.row_id
+    FROM enrich_cells c
+    LEFT JOIN enrich_companies e ON e.row_id = c.row_id
+   WHERE c.table_id = $1 AND c.column_key = 'domain' AND c.status = 'done' AND c.value #>> '{}' = ANY($2::text[])
+   ORDER BY c.value #>> '{}', (e.duplicate_of IS NOT NULL), c.row_id`;
+
+/**
  * Run 2: the company rows a query asked about, read once a page: each one still in the pull's Companies table (a row
  * deleted since, or one of another table, is none), its name (the summary's, else its company input) and its office
  * cell (client_office's answer). $1 the Companies table, $2 the rows (bigint).
@@ -753,7 +769,8 @@ const words = (v) => (text(v).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join
  *                 among them, so the room holds across its role queries), and
  *                 those written earlier on the page;
  *   written       the rest, each with its company row: the client's row with
- *                 that domain (any source), else the one built from the job
+ *                 that domain (any source; one that is not a duplicate of
+ *                 another row first, C6), else the one built from the job
  *                 (one per company a page; a company with no domain by its name);
  *                 run 2: the row the query asked about, with its office as the
  *                 written place, the matched job in P#1 and its domain as the
@@ -845,19 +862,14 @@ async function sortPeople(ctx, data, query = null) {
     // Clay people pull built (by key); and the people the People table holds at each (usable, or still to be worked).
     const domains = [...new Set(out.map((x) => x.domain).filter(Boolean))];
     const { rows: byDomain } = domains.length && run.companies_table_id
-      ? await pool.query(
-          `SELECT DISTINCT ON (value #>> '{}') value #>> '{}' AS domain, row_id FROM enrich_cells
-            WHERE table_id = $1 AND column_key = 'domain' AND status = 'done' AND value #>> '{}' = ANY($2::text[])
-            ORDER BY value #>> '{}', row_id`,
-          [run.companies_table_id, domains]
-        )
+      ? await pool.query(PERSON_COMPANY_ROW_SQL, [run.companies_table_id, domains])
       : { rows: [] };
     const builtKeys = [...new Set(out.filter((x) => x.ckey).map((x) => personCompanyRowKey(x.ckey)))];
     const { rows: byKey } = builtKeys.length && run.companies_table_id
       ? await pool.query(`SELECT id, row_key FROM enrich_rows WHERE table_id = $1 AND row_key = ANY($2::text[])`, [run.companies_table_id, builtKeys])
       : { rows: [] };
     for (const r of byKey) rowOf.set(String(r.row_key).slice("clay-co:".length), Number(r.id));
-    for (const r of byDomain) rowOf.set(r.domain, Number(r.row_id)); // a row with the domain, from any source, first
+    for (const r of byDomain) rowOf.set(r.domain, Number(r.row_id)); // a row with the domain (any source, a company's own row first), first
     const rowIds = [...new Set(rowOf.values())];
     const { rows: atCompany } = rowIds.length && run.table_id ? await pool.query(PEOPLE_AT_SQL, [run.table_id, rowIds.map(String)]) : { rows: [] };
     const heldAt = new Map(atCompany.map((r) => [Number(r.company_row), r.n]));

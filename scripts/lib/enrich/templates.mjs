@@ -7,7 +7,10 @@
 // people-run route. It refuses a client that still has a retired companies_v1
 // table (D24: its pulls wait for the owner's decision), raises OriginalsMissing
 // while the originals are not loaded (the routes answer 409), and otherwise
-// makes or updates the three tables. A client whose own Clay tables were
+// makes or updates the three tables. compilePipelineTables() and
+// diffTemplateColumns() are its dry run, read-only: what it would compile, and
+// what that would change in each table (scripts/recompile-pipeline-tables.mjs,
+// C6/C7). A client whose own Clay tables were
 // exported has its own variant of the originals (its tag in lower case);
 // every other client compiles from "default" (D15). When a client's own
 // variant does not compile (a template changed since it was loaded, say), its
@@ -250,15 +253,27 @@ export function applyPromptOverrides(originals, overrides, { tag, settings = nul
   return { originals: applied.length ? withPromptOverrides(originals, applied, { variant }) : originals, applied, skipped };
 }
 
+// The compiled columns as rows ($2), each field as UPSERT_COLUMNS stores it (the defaults filled in).
+const COMPILED_ROWS = `
+  SELECT x.key, x.name, x.position, x.kind, x.action, x.formula, x.waterfall, coalesce(x.inputs, '{}'::jsonb) AS inputs,
+         coalesce(x.config, '{}'::jsonb) AS config, x.run_if, x.data_type, x.description, x.provider,
+         coalesce(x.needs_env, '{}') AS needs_env, x.phase, coalesce(x.hidden, false) AS hidden, x.clay_field_id
+    FROM jsonb_to_recordset($2::jsonb) AS x(key text, name text, position int, kind text, action text, formula text,
+         waterfall jsonb, inputs jsonb, config jsonb, run_if text, data_type text, description text, provider text,
+         needs_env text[], phase smallint, hidden boolean, clay_field_id text)`;
+
+/** The fields of a column UPSERT_COLUMNS compares (a column is written only when one differs), in its order. */
+export const COLUMN_FIELDS = Object.freeze([
+  "name", "position", "kind", "action", "formula", "waterfall", "inputs", "config", "run_if", "data_type", "description",
+  "provider", "needs_env", "phase", "hidden", "clay_field_id",
+]);
+
 const UPSERT_COLUMNS = `
   INSERT INTO enrich_columns AS e (table_id, key, name, position, kind, action, formula, waterfall, inputs, config, run_if,
                                    data_type, description, provider, needs_env, phase, hidden, clay_field_id)
-  SELECT $1, x.key, x.name, x.position, x.kind, x.action, x.formula, x.waterfall, coalesce(x.inputs, '{}'::jsonb),
-         coalesce(x.config, '{}'::jsonb), x.run_if, x.data_type, x.description, x.provider, coalesce(x.needs_env, '{}'), x.phase,
-         coalesce(x.hidden, false), x.clay_field_id
-    FROM jsonb_to_recordset($2::jsonb) AS x(key text, name text, position int, kind text, action text, formula text,
-         waterfall jsonb, inputs jsonb, config jsonb, run_if text, data_type text, description text, provider text,
-         needs_env text[], phase smallint, hidden boolean, clay_field_id text)
+  SELECT $1, x.key, x.name, x.position, x.kind, x.action, x.formula, x.waterfall, x.inputs, x.config, x.run_if, x.data_type,
+         x.description, x.provider, x.needs_env, x.phase, x.hidden, x.clay_field_id
+    FROM (${COMPILED_ROWS}) AS x
   ON CONFLICT (table_id, key) DO UPDATE SET
     name = EXCLUDED.name, position = EXCLUDED.position, kind = EXCLUDED.kind, action = EXCLUDED.action,
     formula = EXCLUDED.formula, waterfall = EXCLUDED.waterfall, inputs = EXCLUDED.inputs, config = EXCLUDED.config,
@@ -271,6 +286,51 @@ const UPSERT_COLUMNS = `
         (EXCLUDED.name, EXCLUDED.position, EXCLUDED.kind, EXCLUDED.action, EXCLUDED.formula, EXCLUDED.waterfall,
          EXCLUDED.inputs, EXCLUDED.config, EXCLUDED.run_if, EXCLUDED.data_type, EXCLUDED.description, EXCLUDED.provider,
          EXCLUDED.needs_env, EXCLUDED.phase, EXCLUDED.hidden, EXCLUDED.clay_field_id)`;
+
+// Each compiled column ($2) against the table's stored one ($1): added (none stored), or which fields would be written,
+// compared exactly as UPSERT_COLUMNS compares them.
+const DIFF_COLUMNS = `
+  SELECT x.key, x.kind, x.action, (e.id IS NULL) AS added, e.kind AS old_kind, e.action AS old_action,
+         CASE WHEN e.id IS NULL THEN '{}'::text[] ELSE array_remove(ARRAY[
+           ${COLUMN_FIELDS.map((f) => `CASE WHEN e.${f} IS DISTINCT FROM x.${f} THEN '${f}' END`).join(",\n           ")}
+         ], NULL) END AS changed
+    FROM (${COMPILED_ROWS}) AS x
+    LEFT JOIN enrich_columns e ON e.table_id = $1 AND e.key = x.key
+   ORDER BY x.position, x.key`;
+
+/**
+ * What syncTemplateColumns() would do to one table, without writing: each
+ * compiled column that would be added, each whose stored definition differs
+ * (and in which fields, as UPSERT_COLUMNS compares them), and each stored
+ * column the compile no longer has, which it would prune with its cells (and
+ * how many cells that is). Reads only; a table not made yet (tableId null)
+ * gets every column added.
+ *
+ * @param {Db} db
+ * @param {string | null} tableId
+ * @param {Array<Record<string, any>>} cols  one template's compiled columns (compileTemplates)
+ * @returns {Promise<{ added: Array<{ key: string, kind: string, action: string | null }>,
+ *   changed: Array<{ key: string, kind: string, action: string | null, old_kind: string, old_action: string | null, fields: string[] }>,
+ *   pruned: Array<{ key: string, kind: string, action: string | null, cells: number }> }>}
+ */
+export async function diffTemplateColumns(db, tableId, cols) {
+  if (!tableId) return { added: cols.map((c) => ({ key: c.key, kind: c.kind, action: c.action ?? null })), changed: [], pruned: [] };
+  const { rows } = await db.query(DIFF_COLUMNS, [tableId, JSON.stringify(cols)]);
+  const { rows: gone } = await db.query(
+    `SELECT c.key, c.kind, c.action,
+            (SELECT count(*) FROM enrich_cells x WHERE x.table_id = c.table_id AND x.column_key = c.key)::int AS cells
+       FROM enrich_columns c WHERE c.table_id = $1 AND NOT (c.key = ANY($2::text[]))
+      ORDER BY c.position, c.key`,
+    [tableId, cols.map((c) => c.key)]
+  );
+  return {
+    added: rows.filter((r) => r.added).map((r) => ({ key: r.key, kind: r.kind, action: r.action ?? null })),
+    changed: rows
+      .filter((r) => !r.added && r.changed.length)
+      .map((r) => ({ key: r.key, kind: r.kind, action: r.action ?? null, old_kind: r.old_kind, old_action: r.old_action ?? null, fields: r.changed })),
+    pruned: gone.map((g) => ({ key: g.key, kind: g.kind, action: g.action ?? null, cells: g.cells })),
+  };
+}
 
 /**
  * Brings each template table's columns up to date with its template, compiled
@@ -324,6 +384,56 @@ export async function lockPipelineTables(db, tag) {
 }
 
 /**
+ * What ensurePipelineTables() would compile the client's three tables from,
+ * worked out without writing anything: the variant (its own, or "default"
+ * when its own does not compile), why its own was set aside, its prompt edits
+ * applied and left out, the originals the columns compile from
+ * (compileTemplates(originals, { settings }) gives the columns) and each
+ * table's note (null: the variant's usual note). Reads only, so the
+ * recompile's dry run (scripts/recompile-pipeline-tables.mjs) runs it in a
+ * read-only transaction. Throws RetiredV1Table or OriginalsMissing as
+ * ensurePipelineTables() does.
+ *
+ * @param {Db} db
+ * @param {string} tag
+ * @param {{ settings?: import("./settings.mjs").PipelineSettings | null, base?: string }} [opts]
+ * @returns {Promise<{ tag: string, own: string, variant: string, fallback: string | null,
+ *   edits: ReturnType<typeof applyPromptOverrides>, originals: import("./compile-original.mjs").Originals,
+ *   notes: Record<TemplateKind, string | null> }>}
+ */
+export async function compilePipelineTables(db, tag, { settings = null, base = "default" } = {}) {
+  const t = normTag(tag);
+  if (!t) throw new Error("No client tag");
+  if (await hasRetiredV1(db, t)) throw new RetiredV1Table(t);
+  const own = await variantFor(db, t);
+  let variant = own;
+  let originals = await loadOriginals(db, own, { base });
+  /** @type {string | null} */
+  let fallback = null;
+  if (own !== "default") {
+    try {
+      compileTemplates(originals, { settings });
+    } catch (e) {
+      if (e instanceof OriginalsMissing) throw e;
+      fallback = String(e?.message ?? e).split("\n")[0].slice(0, 300);
+      variant = "default";
+      originals = await loadOriginals(db, "default");
+    }
+  }
+  const edits = applyPromptOverrides(originals, await loadPromptOverrides(db, t), { tag: t, settings });
+  /** @param {TemplateKind} kind */
+  const note = (kind) => {
+    const skipped = edits.skipped.filter((s) => s.template_kind === kind);
+    if (fallback == null && !skipped.length) return null;
+    return `${fallback == null ? tableNote(kind, variant) : fallbackNote(kind, own, fallback)}${skippedNote(skipped)}`;
+  };
+  return {
+    tag: t, own, variant, fallback, edits, originals: edits.originals,
+    notes: { companies: note("companies"), inboxes: note("inboxes"), people: note("people") },
+  };
+}
+
+/**
  * The client's three pipeline tables, made or brought up to date, compiled
  * from its variant of the originals. Runs inside the caller's transaction.
  * Throws RetiredV1Table (D24) or OriginalsMissing; the routes answer 409 to
@@ -353,35 +463,10 @@ export async function lockPipelineTables(db, tag) {
  *   and which tables were made now
  */
 export async function ensurePipelineTables(db, tag, { settings = null, base = "default" } = {}) {
-  const t = normTag(tag);
-  if (!t) throw new Error("No client tag");
-  if (await hasRetiredV1(db, t)) throw new RetiredV1Table(t);
-  const own = await variantFor(db, t);
-  let variant = own;
-  let originals = await loadOriginals(db, own, { base });
-  /** @type {string | null} */
-  let fallback = null;
-  if (own !== "default") {
-    try {
-      compileTemplates(originals, { settings });
-    } catch (e) {
-      if (e instanceof OriginalsMissing) throw e;
-      fallback = String(e?.message ?? e).split("\n")[0].slice(0, 300);
-      variant = "default";
-      originals = await loadOriginals(db, "default");
-    }
-  }
-  const edits = applyPromptOverrides(originals, await loadPromptOverrides(db, t), { tag: t, settings });
-  originals = edits.originals;
-  /** @param {TemplateKind} kind */
-  const note = (kind) => {
-    const skipped = edits.skipped.filter((s) => s.template_kind === kind);
-    if (fallback == null && !skipped.length) return null;
-    return `${fallback == null ? tableNote(kind, variant) : fallbackNote(kind, own, fallback)}${skippedNote(skipped)}`;
-  };
-  const c = await ensureTable(db, t, "companies", { variant, note: note("companies") });
-  const i = await ensureTable(db, t, "inboxes", { variant, note: note("inboxes") });
-  const p = await ensureTable(db, t, "people", { variant, note: note("people") });
+  const { tag: t, own, variant, fallback, edits, originals, notes } = await compilePipelineTables(db, tag, { settings, base });
+  const c = await ensureTable(db, t, "companies", { variant, note: notes.companies });
+  const i = await ensureTable(db, t, "inboxes", { variant, note: notes.inboxes });
+  const p = await ensureTable(db, t, "people", { variant, note: notes.people });
   const ids = { companies: c.id, inboxes: i.id, people: p.id };
   await syncTemplateColumns(db, ids, originals, { settings, variant });
   return {

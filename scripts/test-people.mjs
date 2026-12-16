@@ -23,7 +23,8 @@
 //   A. no database: the request builder, trackOf, the excluded titles, the
 //      people sources, the demo transport by company id, a People row's input
 //      cells, the brake
-//   B. against the database: eligible companies, starting a run, the Look and
+//   B. against the database: eligible companies (never a duplicate of another
+//      row: C6, migration 162), starting a run, the Look and
 //      its free screen, registry copies, a size refusal, empty pages, the page
 //      cap, the lowest balance, the pick, the pause and the Buy (with and
 //      without an email, reserves, a pick bought elsewhere since the Look),
@@ -305,7 +306,7 @@ const bestOf = (ps, track) =>
   ps.map((p) => ({ p, t: trackOf(p.title, TRACKS_FIX) })).filter((x) => x.t?.track === track).sort((a, b) => a.t.rank - b.t.rank || (a.p.id < b.p.id ? -1 : 1))[0]?.p ?? null;
 
 /** A company row in a client's pipeline Companies table, as the pull and the company row's steps leave it. */
-async function addCompanyRow(t, tableId, { record, passes = true, neverContact = false, held = 0, aiark = true, outcome = "No general email found", heldCell = true }) {
+async function addCompanyRow(t, tableId, { record, passes = true, neverContact = false, held = 0, aiark = true, outcome = "No general email found", heldCell = true, duplicateOf = null }) {
   const name = record.summary.name;
   const domain = record.link.domain;
   const { rows: [r] } = await pool.query(
@@ -327,9 +328,9 @@ async function addCompanyRow(t, tableId, { record, passes = true, neverContact =
   }
   await pool.query(
     `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, aiark_id, company, domain, website, city, state, country, outcome,
-                                   template, passes, never_contact)
-     VALUES ($1, $2, $3, 'AI Ark', $4, $5, $6, $7, 'Springfield', 'IL', 'US', $8, 'companies_v2', $9, $10)`,
-    [rowId, tableId, t, aiark ? record.id : null, name, domain, `https://${domain}`, outcome, passes, neverContact]
+                                   template, passes, never_contact, duplicate_of)
+     VALUES ($1, $2, $3, 'AI Ark', $4, $5, $6, $7, 'Springfield', 'IL', 'US', $8, 'companies_v2', $9, $10, $11)`,
+    [rowId, tableId, t, aiark ? record.id : null, name, domain, `https://${domain}`, outcome, passes, neverContact, duplicateOf]
   );
   return rowId;
 }
@@ -598,6 +599,7 @@ async function partB1() {
     unchecked: mk("unchecked", "Uncheckedwidget Co"),
     oldlook: mk("oldlook", "Oldlookwidget Co"),
     newlook: mk("newlook", "Newlookwidget Co"),
+    dup: mk("dup", "Northwidget Partners"),
   };
   const rows = {
     ok1: await addCompanyRow(A, tA.companies, { record: co.ok1.record }),
@@ -609,6 +611,8 @@ async function partB1() {
     oldlook: await addCompanyRow(A, tA.companies, { record: co.oldlook.record }),
     newlook: await addCompanyRow(A, tA.companies, { record: co.newlook.record }),
   };
+  // C6 (migration 162): a later row of ok1's company, marked its duplicate: everything else about it qualifies.
+  rows.dup = await addCompanyRow(A, tA.companies, { record: co.dup.record, outcome: "Duplicate of another row", duplicateOf: rows.ok1 });
   await pool.query(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, 'aiark:pptest-error-row', 'error')`, [tA.companies]);
   // An earlier run settled one company 100 days ago and another 5 days ago.
   const { rows: [old] } = await pool.query(
@@ -630,6 +634,11 @@ async function partB1() {
   check("exactly those two", el.length === 2, JSON.stringify(el));
   const counts = await eligibilityCounts(pool, { tag: A, recheckDays: 90, tableId: tA.companies });
   check("the panel's counts say why", counts.eligible === 2 && counts.held === 1 && counts.notChecked === 1 && counts.looked === 1 && counts.noId === 1 && counts.passing === 6, JSON.stringify(counts));
+  check("a duplicate of another row (C6) is never taken and counted nowhere: its company's own row is", !got.has(rows.dup) && got.has(rows.ok1));
+  await pool.query(`UPDATE enrich_companies SET duplicate_of = NULL WHERE row_id = $1`, [rows.dup]);
+  check("... the same row without its mark is taken and counted (the mark alone keeps it out)",
+    (await eligibleCompanies(pool, { tag: A, recheckDays: 90, tableId: tA.companies })).some((x) => x.company_row_id === rows.dup) &&
+      (await eligibilityCounts(pool, { tag: A, recheckDays: 90, tableId: tA.companies })).eligible === 3);
   check("skip_company_when_held off takes the held company too", (await eligibleCompanies(pool, { tag: A, tableId: tA.companies, skipHeld: false })).some((x) => x.company_row_id === rows.held));
   check("a shorter recheck_days takes the company settled 5 days ago", (await eligibleCompanies(pool, { tag: A, recheckDays: 3, tableId: tA.companies })).some((x) => x.company_row_id === rows.newlook));
   check("another client's table is never read", (await eligibleCompanies(pool, { tag: C })).length === 0);
