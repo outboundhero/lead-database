@@ -57,9 +57,11 @@ export const ADD_INPUT_KEYS = [
  * general_industry: the send gate checks it for the client's exclusion terms (the
  * Outcome checked the same text), and it isn't sent to Email Bison. The company
  * description stays in the pull's table: specific_industry and company_overview
- * are read for exclusion terms by the gate or the Leads page, anywhere in the text,
- * so "pub" would catch "public" and the lead would be refused or hidden. Category
- * stays empty: AI Ark's industries are not the database's categories.
+ * are read for exclusion terms by the gate or the Leads page, a term of 6
+ * characters or more anywhere in the text (the client term rule, migration 164),
+ * so "housing" would catch "warehousing" and the lead would be refused or hidden,
+ * where the Outcome matched the description as whole words. Category stays empty:
+ * AI Ark's industries are not the database's categories.
  */
 export const IMPORT_COLUMNS = [
   ["Email", "email"],

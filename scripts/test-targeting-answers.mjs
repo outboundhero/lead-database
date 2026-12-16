@@ -4,8 +4,12 @@
 //
 // Pure: no AI, no database, no network. The real prompts are read from the sync
 // script's source, so a reworded example line fails here instead of silently
-// turning the echo check off.
+// turning the echo check off. The exclusion prompt is also held to the client
+// term rule (migration 164) its lists are matched by: its rule 10 names the
+// pipeline's whole-word limit (WHOLE_WORD_MAX), and its worked example holds
+// no bare generic word.
 import { readFileSync } from "node:fs";
+import { clientTermTest, WHOLE_WORD_MAX } from "./lib/enrich/client-checks.mjs";
 import { echoesExample, exampleItems, isNonAnswer, said } from "./lib/targeting-answers.mjs";
 
 let passed = 0, failed = 0;
@@ -44,10 +48,48 @@ const promptText = (name) => {
   const from = start + `const ${name} = \``.length;
   return source.slice(from, source.indexOf("`;", from));
 };
-const TERMS = exampleItems(promptText("CLIENT_EXCLUSION_PROMPT"), "such as:\n");
+const EXCLUSION_PROMPT = promptText("CLIENT_EXCLUSION_PROMPT");
+const TERMS = exampleItems(EXCLUSION_PROMPT, "such as:\n");
 const PLACES = exampleItems(promptText("CLIENT_LOCATION_PROMPT"), "returns:\n");
-check("the exclusion prompt's example holds its 21 terms", TERMS.size === 21, `got ${TERMS.size}: ${[...TERMS].join(", ")}`);
+check("the exclusion prompt's example holds its 22 terms", TERMS.size === 22, `got ${TERMS.size}: ${[...TERMS].join(", ")}`);
 check("from salon to wholesale bakery", TERMS.has("salon") && TERMS.has("wholesale bakery") && TERMS.has("homeowners association"));
+
+// The client term rule (migration 164): a term of WHOLE_WORD_MAX characters or fewer is a whole word, a longer one
+// matches anywhere. The prompt says so, and its example is a list that works under it.
+console.log("the exclusion prompt and the client term rule");
+const rule10 = EXCLUSION_PROMPT.slice(EXCLUSION_PROMPT.indexOf("\n10. "), EXCLUSION_PROMPT.indexOf("\n11. "));
+check(`rule 10 says how a list is matched: ${WHOLE_WORD_MAX} characters or fewer only as a whole word, plurals with s or es, a longer keyword anywhere`,
+  rule10.includes(`a keyword of ${WHOLE_WORD_MAX} characters or fewer only matches a whole word (its plural with s or es too)`) &&
+    rule10.includes("a longer keyword matches anywhere, even inside another word"), rule10.slice(0, 200));
+check("... and asks for compound spellings, Google's category spellings, and no bare generic word",
+  /also list its compound spellings as keywords of their own/.test(rule10) && /brewpub and gastropub for pubs/.test(rule10) && /nightclub for clubs/.test(rule10) &&
+    /the spelling Google uses for the business category/.test(rule10) && /day care center, homeowners' association, steak house, night club/.test(rule10) &&
+    /Never list a bare generic word, short or long \(barber, club, shop, store, home, house, park\)/.test(rule10));
+check("the output rule is the last one, 11, and the sync's comment names it so",
+  /\n11\. Return only one comma-separated list\./.test(EXCLUSION_PROMPT) && !/\n12\. /.test(EXCLUSION_PROMPT) && source.includes("// Their rule 11: one comma-separated list"));
+const RULE_PAIRS = [["1", "2"], ["2", "3"], ["3", "4"], ["4", "5"], ["5", "6"], ["6", "7"], ["7", "8"], ["8", "9"], ["9", "10"], ["10", "11"]];
+check("the rules run 1 to 11 in order, each once", RULE_PAIRS.every(([n, next]) => {
+  const at = EXCLUSION_PROMPT.indexOf(`\n${n}. `);
+  return at >= 0 && EXCLUSION_PROMPT.indexOf(`\n${n}. `, at + 1) < 0 && EXCLUSION_PROMPT.indexOf(`\n${next}. `) > at;
+}));
+const GENERIC = ["barber", "barbers", "club", "clubs", "shop", "shops", "store", "stores", "home", "homes", "house", "houses", "park", "parks"];
+check("the worked example holds no bare generic word (no bare barber since 2026-12-17)", GENERIC.every((w) => !TERMS.has(w)), [...TERMS].filter((t) => GENERIC.includes(t)).join(", "));
+check("... and both spellings where a compound or Google's spelling differs: barbershop and barber shop, bakeshop and bake shop, homeowners association and homeowners' association",
+  ["barbershop", "barber shop", "bakeshop", "bake shop", "homeowners association", "homeowners' association"].every((t) => TERMS.has(t)));
+// What the example's input asks for, and what the rule makes of its list (made-up business names): every compound or
+// spaced spelling is caught by a term of its own, and none of what a bare generic word used to catch is.
+const catches = (name) => [...TERMS].some((t) => clientTermTest(t)?.(name));
+const MEANT = ["Joe's Barbershop", "Uptown Barber Shop", "Main Street Bakeshop", "Corner Bake Shop", "Lakeview Homeowners' Association",
+  "Hair Salon", "Salons of Elm", "Nail Salon & Spa", "Residential Properties LLC", "Sweet Bakery", "Wholesale Bakery Supply"];
+const NOT_MEANT = ["Barber College", "Barberton Dental", "Glen Oaks Country Club", "Auto Repair Shop", "Coffee House"];
+check("under the rule the example's list catches every made-up business its input names", MEANT.every(catches), MEANT.filter((t) => !catches(t)).join(", "));
+check("... and none a bare generic word would have caught (a barber school, a town, a country club, a repair shop)",
+  NOT_MEANT.every((t) => !catches(t)), NOT_MEANT.filter(catches).join(", "));
+const cleaningAt = source.indexOf("const CLEANING_INDUSTRY_EXCLUSIONS = [");
+const CLEANING = [...source.slice(cleaningAt, source.indexOf("];", cleaningAt)).matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+check(`every cleaning client's own-industry term has more than ${WHOLE_WORD_MAX} characters, so each matches anywhere ("cleaning" catches "Drycleaning"), as the sync's comment says`,
+  cleaningAt >= 0 && CLEANING.length >= 20 && CLEANING.every((t) => [...t].length > WHOLE_WORD_MAX) && clientTermTest("cleaning")?.("Drycleaning Express") === true,
+  CLEANING.filter((t) => [...t].length <= WHOLE_WORD_MAX).join(", "));
 check("the location prompt's example holds its 16 towns, without the state label", PLACES.size === 16 && PLACES.has("andrews") && PLACES.has("wink") && !PLACES.has("texas: andrews"), `got ${PLACES.size}`);
 check("the sync script reads the examples with the same markers", source.includes('exampleItems(CLIENT_EXCLUSION_PROMPT, "such as:\\n")') && source.includes('exampleItems(CLIENT_LOCATION_PROMPT, "returns:\\n")'));
 check("a missing marker gives an empty set, not an error", exampleItems("no example here", "such as:\n").size === 0);
@@ -55,10 +97,12 @@ check("a missing marker gives an empty set, not an error", exampleItems("no exam
 // ── Echoed examples ─────────────────────────────────────────────────────────
 console.log("echoed examples");
 const ALL_TERMS = [...TERMS];
-check("the 21 terms for an unrelated answer are an echo", echoesExample(ALL_TERMS, TERMS, "restaurants, schools, government"));
-check("the 21 terms for a non-answer that slipped through are an echo", echoesExample(ALL_TERMS, TERMS, "Already Provided"));
-check("the 21 terms when the client only named residential are still an echo", echoesExample(ALL_TERMS, TERMS, "No residential"));
-check("the 21 terms for the example's own input are a real answer", !echoesExample(ALL_TERMS, TERMS, "salons, residential, bakeries, hair salons, barbershops"));
+check("the 22 terms for an unrelated answer are an echo", echoesExample(ALL_TERMS, TERMS, "restaurants, schools, government"));
+check("the 22 terms for a non-answer that slipped through are an echo", echoesExample(ALL_TERMS, TERMS, "Already Provided"));
+check("the 22 terms when the client only named residential are still an echo", echoesExample(ALL_TERMS, TERMS, "No residential"));
+check("the 22 terms for the example's own input are a real answer", !echoesExample(ALL_TERMS, TERMS, "salons, residential, bakeries, hair salons, barbershops"));
+check("the old example's 21 terms (bare barber, no bakeshop or homeowners' association) for an unrelated answer are an echo too",
+  echoesExample([...ALL_TERMS.filter((t) => t !== "bakeshop" && t !== "homeowners' association"), "barber"], TERMS, "restaurants, schools, government"));
 check(
   "a real salon answer that shares a few example words is not an echo",
   !echoesExample(["salon", "salons", "beauty salon", "hair salon", "nail salon", "spa", "day spa", "med spa"], TERMS, "salons, nail salons, spas")
@@ -67,7 +111,7 @@ check(
   "a real housing answer is not an echo",
   !echoesExample(["residential", "residential property", "apartment complex", "apartments", "condominium", "condo", "homeowners association", "hoa"], TERMS, "residential, apartments, condos, HOAs")
 );
-check("four example terms are never enough for an echo", !echoesExample(["salon", "bakery", "barber", "condominium", "gym"], TERMS, "gyms"));
+check("four example terms are never enough for an echo", !echoesExample(["salon", "bakery", "barbershop", "condominium", "gym"], TERMS, "gyms"));
 check("terms outside the example never count", !echoesExample(["school", "church", "government", "university", "college", "hospital"], TERMS, "schools"));
 check("upper case and spaces in a reply still match", echoesExample(ALL_TERMS.map((t) => ` ${t.toUpperCase()} `), TERMS, "restaurants"));
 

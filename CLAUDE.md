@@ -253,7 +253,7 @@ scrollers (`max-h-[40vh] overflow-y-auto` on long lists) still compose fine.
 | `fn_lead_column_values(p_filters, p_column, p_search, p_limit, p_scan_cap)` | Per-column filter dropdown values (088); 20-name allowlist, `'__BLANK__'` sentinel | 25s |
 | `fn_export_leads(p_filters, p_cursor, p_limit, p_skip)` | Export — enforces `validation_status IN ('valid','catch_all') AND is_bounced = false` (migration 033) | 300s |
 | `fn_lead_filter_conditions(p_filters)` | Shared WHERE builder — browse/export gate, suppression escapable | n/a |
-| `fn_client_eligibility_conditions(...)` | Client send gate — suppression NOT escapable, exclusions match by CONTAINS | n/a |
+| `fn_client_eligibility_conditions(...)` | Client send gate — suppression NOT escapable, exclusions match by the client term rule (164: 5 characters or fewer as whole words, longer anywhere; CONTAINS from 093) | n/a |
 | `fn_sync_companies(p_propagate_limit)` | Upsert companies → seed → propagate; **call in a loop** until under the limit | bounded |
 | `fn_dashboard_stats()` | Full GROUP BY for dashboard | 300s |
 | `fn_refresh_filter_cache()` | Repopulates `filter_options_cache` | 300s |
@@ -2761,13 +2761,14 @@ so "No restaurants" is still an answer.
 
 Two replies are failed passes (stored values stay, `sheet_raw` does not
 advance, the next run tries again): a places reply with no usable place, and a
-reply that only repeats a prompt's worked example (the exclusion prompt's 21
-terms or the location prompt's 16 West Texas towns, read from the prompts
-themselves; `echoesExample`). Before this, "Already Provided" came back as the
-21 example terms and blank places were stored as an empty list, which the send
-gate reads as the whole country. It stops new damage only: clients already
-damaged need a separate repair. Pure test, no AI and no database:
-`node scripts/test-targeting-answers.mjs`.
+reply that only repeats a prompt's worked example (the exclusion prompt's 22
+terms, 21 before 2026-12-17, or the location prompt's 16 West Texas towns, read
+from the prompts themselves; `echoesExample`). Before this, "Already Provided"
+came back as the 21 example terms and blank places were stored as an empty list,
+which the send gate reads as the whole country. It stops new damage only:
+clients already damaged need a separate repair. Pure test, no AI and no
+database: `node scripts/test-targeting-answers.mjs` (it also holds the exclusion
+prompt to the client term rule: see "The sheet sync writes lists for the rule").
 
 ## Places edited by hand win, and the service area (migration 139, 2026-11-23)
 
@@ -2879,6 +2880,12 @@ One rule for every matcher of a client's exclusion and inclusion terms
 | The push gate and everything that reads it (push worker, send-preview, push-batch, forecast, stats, availability, coverage, top-up, validation refill, campaign refill and cap trim, question variables, fit push, lead sharing) | `fn_client_eligibility_conditions`: `string_agg('(' \|\| fn_exclusion_term_regex(x) \|\| ')', '\|')` on its six columns |
 | The Leads page | `fn_lead_filter_conditions`: `categorySearch` takes a third mode, `'rule'` (`includeMode`, `excludeMode` or `matchMode`), one `fn_exclusion_term_regex` alternation on its seven columns; `'contains'` and `'exact'` are unchanged |
 | The pipeline | `clientTermTest(term)` and `shortTermSource(term)` in `scripts/lib/enrich/client-checks.mjs`, through `companyTermHit` (the name and industry): `client_exclusions`, `client_inclusions` and the LinkedIn final check, so every row source and lead run |
+| The GMaps scraper (gmaps-ui, its G5) | Its own copy, picked by the places feed's `terms_rule`: `"contains"` (every term anywhere, as before) until the flip setting names `"short-whole-word-5"`, this rule. See "Places feed for the GMaps scraper" |
+
+The People template passes a person's `sub_category` to `client_exclusions` as the
+description, so there every term is a whole word, while the gate reads `subcategory`
+by the rule above. The Rules dialog's help, the AI Ark plan notes and the pipeline's
+column descriptions say the rule as above.
 
 `fn_exclusion_term_regex(term)` (IMMUTABLE, postgres and `service_role` only) returns
 the regex for `~*`: for a short term `(?<![[:alnum:]])` + the escaped term with its
@@ -2907,7 +2914,12 @@ through the gate and the Leads filter. `test-fit` compares the gate with 093's b
 with 164's term helper swapped in, and `test-aiark`'s oracle and its name and industry
 checks follow the rule; both need 164 in the local database (`test-linkedin`'s check
 is pure). The local database lagged 141 on 2026-12-17, so apply 141 and 164 under the
-lock and put the two functions back afterwards (`pg_get_functiondef` before).
+lock and put the two functions back afterwards (`pg_get_functiondef` before). Around
+the rule: `test-places-feed` (section U) checks the feed's `terms_rule` and its flip
+setting, `test-targeting-answers` the sync's prompt and worked example,
+`test-competitors` a long own term after a pull, and `test-companies`' A2 snapshots
+were taken again for the AI Ark plan note's new words (with the old note put back each
+answer hashes to its old snapshot).
 
 **The migration** rebuilds both functions from their LIVE bodies (127's and 141's,
 md5-equal to production's on 2026-12-17) and refuses to run over any other body. Its
@@ -2916,15 +2928,64 @@ old one with only the term condition rebuilt, every new alternation compiling; t
 Leads filter unchanged in `'contains'` and `'exact'`, following the gate for
 `applyClientTargeting` and giving the gate's alternation in `'rule'`; grants, owner,
 volatility and `SECURITY DEFINER` unchanged; the helper closed to `anon` and
-`authenticated`. Order on the day: time the gate read-only on the largest clients
-first (the lookarounds roughly doubled the term-matching part of one client's count
-in the 2026-12-16 measurement), apply 164 in the SQL editor,
-push, then upload the enrich-worker from that commit, so the pipeline never pays for
-companies the gate still refuses. A production-only copy of the Leads filter
+`authenticated`. A production-only copy of the Leads filter
 (`fn_lead_filter_conditions_test`, not in this repo) follows the gate but has no
 `'rule'` mode.
 
-## Places feed for the GMaps scraper (12-14; terms 12-15)
+### The sheet sync writes lists for the rule
+
+The sync's AI writes each client's `exclude_terms` from the sheet, and rewrites them
+whenever the sheet's text changes, so a hand fix lasts only until then unless the
+prompt asks for lists that work under the rule. `CLIENT_EXCLUSION_PROMPT` in
+`scripts/sync-client-targeting-from-sheet.mjs` is the client's own prompt with one
+rule of ours, 10 (2026-12-17; the output rule moved to 11): a keyword of 5
+characters or fewer only matches a whole word and a longer one anywhere, so for each
+excluded business type list its compound spellings as keywords of their own (brewpub
+and gastropub for pubs, medspa for spas, steakhouse for restaurants, nightclub for
+clubs), Google's own category spelling where it differs (day care center,
+homeowners' association, steak house, night club, drug store), and never a bare
+generic word (barber, club, shop, store, home, house, park: "barber" is 6 characters,
+so it still catches barber schools). The compounds are asked for per excluded type,
+so the AI has no cause to copy them onto a list that excludes no such type. The worked example
+follows it: no bare "barber", and "bakeshop" and "homeowners' association" beside the
+spaced spellings (22 terms, 21 before). `node scripts/test-targeting-answers.mjs`
+(pure) holds the prompt to `WHOLE_WORD_MAX` and checks the example under the rule. The
+sync runs in `client-sync` and `targeting-worker`, which the push deploys. Lists
+written before keep what they hold: the compound and Google-spelling additions to them
+are separate list edits.
+
+### Deploy order
+
+1. **gmaps-ui ships G5 first** (the Gmaps session): one matcher for both rules, picked
+   by the feed's `terms_rule` (a missing field reads as `"contains"`), unit-tested on
+   `scripts/fixtures/term-rule-cases.json` (its `differences` too) with the word class
+   `[\p{L}\p{Nd}]`. It keeps matching by `"contains"` until the feed flips.
+2. **Before the migration, its own go:** the compound terms (brewpub, gastropub, medspa,
+   dayspa, the -house and -shop compounds, grille, drugstore, barcade, delicatessen)
+   added to the lists that hold the short term. They change nothing today ("pub"
+   already catches "brewpub") and keep those true exclusions once short terms are
+   whole words. Google's own spellings (day care center, homeowners' association, ...)
+   are new exclusions today, so each needs the client's yes, separately.
+3. **The migration:** time the gate read-only on the largest clients first (the
+   lookarounds roughly doubled the term-matching part of one client's count in the
+   2026-12-16 measurement), then apply 164 (renumbered at the push) in the SQL editor.
+   The push gate, and everything that reads it, follows on its next cycle.
+4. **The push.** The workflow deploys the web app (the places feed now sends
+   `terms_rule: "contains"`, and no client's `terms_version` moves with it; the Rules
+   dialog's help) and the sheet sync's services, whose prompt now writes lists for the
+   rule.
+5. **The enrich-worker upload** from a clean clone of that commit (`clientTermTest`
+   in the pipeline), after the gate, so the pipeline never pays for companies the gate
+   still refuses.
+6. **The flip, a later go:**
+   `INSERT INTO enrich_settings (key, value) VALUES ('places_feed', '{"terms_rule": "short-whole-word-5"}') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;`
+   Every client's `terms_version` moves once (a client with no terms too), and gmaps-ui
+   re-checks on its next read. Spot-check a few clients in the feed, and compare the
+   Leads counts with a push preview for two or three clients. The undo is
+   `DELETE FROM enrich_settings WHERE key = 'places_feed';`: `"contains"` and every
+   earlier `terms_version` come back.
+
+## Places feed for the GMaps scraper (12-14; terms 12-15; terms_rule 12-17)
 
 `GET /api/targeting/places` gives the GMaps scraper app (gmaps-ui) every client's
 places, agreed with the gmaps-ui session on 2026-12-14. Why: one parse of the
@@ -2935,8 +2996,10 @@ client's exclusion and inclusion terms come too. Why: gmaps-ui copies the
 database's exclusion rule exactly (see the exclusions write-up for gmaps-ui,
 2026-12-15), so it checks every scraped place against the very list the database
 checks, read from here, instead of an exclusion parse of its own. No migration.
-The route is `src/app/api/targeting/places/route.ts`; the work is in
-`src/lib/targeting/places-feed.ts`.
+Since 2026-12-17 each client also carries `terms_rule`, the name of that rule, so
+gmaps-ui can ship the client term rule (G5) before the feed asks for it (see the
+`terms_rule` bullet). The route is `src/app/api/targeting/places/route.ts`; the work
+is in `src/lib/targeting/places-feed.ts`.
 
 - **Auth:** `Authorization: Bearer <PLACES_FEED_KEY>`. The route is outside the
   session middleware (`api/targeting/places` in the matcher's exclusions), so the
@@ -2946,11 +3009,12 @@ The route is `src/app/api/targeting/places/route.ts`; the work is in
   read: 500 with no detail (the log has it). Every answer is `Cache-Control:
   no-store`.
 - **Read only:** one READ ONLY transaction with `SET LOCAL statement_timeout =
-  '15s'`, holding two SELECTs: client_targeting (its places and terms in the one
-  read), then one geo lookup for every city at once. Nothing writes.
+  '15s'`, holding three SELECTs: the flip setting (`enrich_settings` row
+  `places_feed`), client_targeting (its places and terms in the one read), then one
+  geo lookup for every city at once. Nothing writes.
 - **Payload:** `{generated_at, clients: [{tag, updated_at, sheet_synced_at, locked,
-  version, countries, places, exclude_places, terms_version, exclude_terms,
-  include_terms}]}`. It lists every client_targeting row in tag order (byte
+  version, countries, places, exclude_places, terms_version, terms_rule,
+  exclude_terms, include_terms}]}`. It lists every client_targeting row in tag order (byte
   order), including a client with `places: []` or no terms. `locked` is
   `locations_locked` (places edited by hand, which the sheet sync leaves alone).
   `countries` are trimmed, upper case, once each, sorted. A place is `{country,
@@ -2985,20 +3049,36 @@ The route is `src/app/api/targeting/places/route.ts`; the work is in
   stored. 078's backfill sorted by the database's collation, so a list no writer
   has touched since goes out re-sorted, with the same terms (1 of 456 lists on
   the local copy). A client with none gets `[]`. `exclude_terms` is THE exclusion
-  list: the send gate (`fn_client_eligibility_conditions`, contains since 093)
-  and `client_exclusions` read it. The rule gmaps-ui copies is
-  `client_exclusions`' on a Maps row (`companyTermHit`): each term as a plain
-  lower-case substring of the company name (its first non-empty `|` part, spaces
-  collapsed) and of the industry, there the place's Google category (a Maps row
-  has no description, the one text matched by whole words). `include_terms`
+  list: the send gate (`fn_client_eligibility_conditions`, the client term rule
+  since 164, contains from 093) and `client_exclusions` read it. The rule gmaps-ui
+  copies is `client_exclusions`' on a Maps row (`companyTermHit`): each term matched
+  against the company name (its first non-empty `|` part, spaces collapsed) and the
+  industry, there the place's Google category (a Maps row has no description, the
+  one text matched by whole words), by the rule `terms_rule` names. `include_terms`
   is `client_inclusions`' list: a client with any lets through only a company
   that holds one, matched the same way; with none, every company passes.
+- **terms_rule (12-17):** how gmaps-ui must match both lists, the same for every
+  client. `"contains"`: every term as a plain lower-case substring, the database's
+  rule from 093 until 164. `"short-whole-word-5"`: the client term rule (see "The
+  client term rule"): a term of 5 characters or fewer (the pipeline's
+  `WHOLE_WORD_MAX`) as a whole word, plural "s" or "es", a longer one anywhere. The
+  feed sends `"contains"` until the flip setting, the `enrich_settings` row
+  `places_feed` with `{"terms_rule": "short-whole-word-5"}` (no row as shipped; no
+  migration), names the new rule; the flip is step 6 of that section's deploy order,
+  and deleting the row undoes it. A value the feed doesn't know (a typo, another
+  shape, the rule in capitals) sends `"contains"` and is logged (`[places feed]
+  enrich_settings.places_feed names no terms rule the feed knows`), so a bad setting
+  never stops the feed.
 - **terms_version:** the first 16 hex of the sha256 of
-  `JSON.stringify({exclude_terms, include_terms})`, exactly as sent. It changes
-  with a term added or removed in either list, or moved to the other one, and with
-  nothing else. A places edit leaves it alone, and a terms edit leaves `version`
-  alone, so gmaps-ui can re-check its exclusions only when the terms changed.
-  Empty lists give one terms_version, the same for every client with no terms.
+  `JSON.stringify({exclude_terms, include_terms})`, exactly as sent, while
+  `terms_rule` is `"contains"`, and of `JSON.stringify({exclude_terms, include_terms,
+  terms_rule})` for any other rule. So adding the field moved no client's
+  terms_version, and the flip moves every client's once (a client with no terms
+  too), so gmaps-ui re-checks each. It changes with a term added or removed in either
+  list, or moved to the other one, or with the rule, and with nothing else. A places
+  edit leaves it alone, and a terms edit leaves `version` alone, so gmaps-ui can
+  re-check its exclusions only when the terms or the rule changed. Empty lists give
+  one terms_version, the same for every client with no terms.
 - **Env:** `PLACES_FEED_KEY`, set by the owner on lead-database's web service (no
   worker reads it) and the same value on gmaps-ui. Without it the feed answers 503.
 - **Size:** production on 2026-12-14 had 240 client rows, 227 with places, and
@@ -3012,15 +3092,19 @@ The route is `src/app/api/targeting/places/route.ts`; the work is in
 - **Test:** `DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres
   node scripts/test-places-feed.mjs`, under the shared local-database lock (local
   database only, geo reference and 162 loaded; made-up `PFTEST_` clients and terms,
-  removed at the end; no network; 79 checks, about a second). It covers the key
+  removed at the end; the `places_feed` setting taken away for the run and put
+  back exactly; no network; 96 checks, a few seconds). It covers the key
   (503, 401, 200), the shape, ref_id (US, Canada, accents, St./Saint, shared
   names, unknown, state, country, New York and the Bronx, and every city's ref_id
   one of the send gate's ids for its entry), the locked flag, the version, exclude_places,
   a client with no places, the terms (read as the pipeline reads them, a
   well-formed list as stored, every client's against its stored lists, a source
   check of the pipeline's read, terms_version and what moves it, empty lists),
-  read only (exactly two SELECTs, the terms in the first), a failed read, and the
-  middleware exclusion.
+  terms_rule and its flip setting (`"contains"` with no setting and no
+  terms_version moved by the field, the flip moving every one and nothing else,
+  unknown values, the undo, the rule's number against `WHOLE_WORD_MAX`), read only
+  (exactly three SELECTs, the terms in the client_targeting one), a failed read
+  (the setting's too), and the middleware exclusion.
 
 ## New York, the Bronx and accents (migration 162, 2026-12-16)
 
@@ -4203,7 +4287,8 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
     was weighed and not chosen: on the local copy of the rules the median cleaning client
     has 87 own terms, so standard keywords would leave the search for about three cleaning
     clients in four, and an export job pays for every person it returns. The client's own terms are
-    still checked after every pull the stricter way (anywhere in the name and industry), and
+    still checked after every pull the stricter way (the client term rule in the name and
+    industry: a term of 6 characters or more anywhere, a shorter one as a whole word), and
     after a keeping pull as whole words too, as the search would have matched them.
   - **Every term is checked after the pull.** A pull of a cleaning client keeps its keywords
     in `filters.keywords` (`keywordsRecord`: `union`, `sent`, `checked_after`, `in_search`,
@@ -4346,7 +4431,9 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   so the import takes them as `ImportConfig.extraFields`. Category stays empty.
   The company description stays in the pull's table, off the lead: the send gate reads
   `specific_industry` and the Leads page's exclusion filter also `company_overview`,
-  anywhere in the text, so "pub" would catch "public" and refuse or hide the lead.
+  a term of 6 characters or more anywhere in the text (the client term rule, 164), so
+  "housing" would catch "warehousing" and refuse or hide the lead ("pub" caught
+  "public" there until 164).
   Each person's result is the run table's `add_to_database` cell: running
   (being added), done (Added, or skipped with its reason), error (not stored;
   the next add retries). The engine never works that column (phase 4). A
@@ -4769,7 +4856,8 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
   fixtures compile as before. **Since 2026-11-24 C#69 is never the template client's
   list:** it is the action `client_inclusions` (`client-checks.mjs`), the client's own
   `client_targeting.include_terms` (the Rules dialog's Include box) matched as its
-  exclusion terms are (name and industry anywhere, description as whole words); a
+  exclusion terms are (the client term rule in the name and industry, whole words in
+  the description); a
   client with none lets every company through (an explicit `true`). An inclusion list
   is each client's own, never another client's: most clients' own Clay tables had no
   inclusion filter (46 of the 48 active clients with a loaded variant), and the
@@ -5443,7 +5531,8 @@ score; `promotion.min_fit_score` is kept as stored and not read).
   `.fttest.example` domains, removed at the end; about 30 s). No network: OpenAI, Email
   Bison and Google's DNS answer from stubs, the removal worker and the re-push script run
   as child processes with a Bison stub. The rule exists only in memory; the suite checks
-  that with every switch off the counts, eligibility (against 093's body), exports
+  that with every switch off the counts, eligibility (against 093's body with 164's term
+  helper), exports
   (against 050's), pushes and the AI Ark tab's auto-add list do not move. Promotion is
   switched on through the settings sheet's route and runs with no rule, no model, the
   gate off and `min_fit_score` 5; every row a sheet save writes is put back at the end.
@@ -5757,8 +5846,8 @@ spends nothing.
   record (with its description) is checked again, with the sheet terms, before any email
   step: a match ends the person Excluded, with no People row. The sheet's `exclude_terms` are
   not sent on LinkedIn searches; they are checked after the pull, as for every row, with
-  their own matcher (`companyTermHit`: anywhere in the name and industry, whole words in the
-  description), as the send gate matches them.
+  their own matcher (`companyTermHit`: the client term rule in the name and industry, whole
+  words in the description), as the send gate matches them.
 - **Places: never outside the sending rules.** A LinkedIn search covers only places the
   client's rules (`client_targeting.include_locations`) allow: an own place the rules cover
   (its city, state or country key) is searched; an own state or country they don't cover

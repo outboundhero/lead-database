@@ -164,7 +164,7 @@ export function buildCompanyRequests({ targeting, filters = null, geo, cleaning 
   const acct = accountFilters({ targeting, filters: pickCompanyFilters(filters), cleaning, competitors });
   if (acct.list?.note) notes.push(acct.list.note);
   if (acct.clientTerms.length) {
-    notes.push(`AI Ark matches excluded words as whole words; the lead database matches them anywhere in the text ("bar" also drops "Barbershop"). That stricter check runs after the pull.`);
+    notes.push(`AI Ark matches excluded words as whole words; the lead database matches a term of 6 characters or more anywhere in the text ("cleaning" also drops "Drycleaning") and a shorter one as a whole word. That check runs after the pull.`);
   }
   if (acct.bands.length) notes.push(BANDS_NOTE);
   if (acct.tooLong.length) {

@@ -200,7 +200,7 @@ export const PEOPLE_COLUMNS = Object.freeze([
   {
     key: "rule_match", from: null, kind: "action", action: "client_exclusions", provider: "Client rules",
     inputs: { company: "{{company}}", industry: "{{category}}", description: "{{sub_category}}", title: "{{title}}", clay_run: "{{clay_run}}" },
-    note: "The client's exclusion terms on the company, its category and sub-category, and for cleaning clients the title. On a Find People from LinkedIn (Clay) row, its Clay pull's excluded keywords too, as whole words on the company, as Clay's search matches them.",
+    note: "The client's exclusion terms on the company and its category as the send gate matches them (a term of 5 characters or fewer as a whole word, a longer one anywhere), on its sub-category as whole words (it goes in as the description), and for cleaning clients the title. On a Find People from LinkedIn (Clay) row, its Clay pull's excluded keywords too, as whole words on the company, as Clay's search matches them.",
   },
   { key: "safe_to_run", from: "P#5", change: true, kind: "formula", formula: "!{{in_database}}?.lead_id && !{{in_database}}?.in_bison && !{{in_database}}?.never_contact && !{{in_database}}?.bounced" },
   { key: "check", from: "P#7", kind: "waterfall" },

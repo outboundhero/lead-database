@@ -3,7 +3,10 @@
 // src/lib/targeting/places-feed.ts). LOCAL DATABASE ONLY: it makes made-up
 // clients (tags starting PFTEST_) whose rules name real places from the geo
 // reference, and removes them at the end (and any an earlier run left, at the
-// start). It writes nothing else. Run it under the shared local-database lock:
+// start). The only other write is the feed's flip setting (the enrich_settings
+// row places_feed): taken away for the run, set and taken away again in U, and
+// put back exactly as it was at the end, whatever happens. Run it under the
+// shared local-database lock:
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-places-feed.mjs
 //
@@ -19,8 +22,8 @@
 //   K. the key: 503 with none set (or one under 32 characters); 401 for no
 //      key, a wrong one, another scheme; 200 with it; no-store on each answer
 //   S. the payload's shape: generated_at, every client_targeting row once in
-//      tag order, the fields of a client (the terms and terms_version too) and
-//      of a place, JSON as sent
+//      tag order, the fields of a client (the terms, terms_version and
+//      terms_rule too) and of a place, JSON as sent
 //   R. ref_id: known cities in the US and Canada (accents folded) resolve to
 //      the reference city the place checks pick, the most populous of a shared
 //      name, the lowest id on a tie; an unknown city, a state and a country
@@ -43,8 +46,16 @@
 //      that leave the terms alone, moving with a term added, removed or moved
 //      to the other list; version never moves with the terms; empty lists []
 //      with the one terms_version of empty lists
-//   Q. read only: two SELECTs in one READ ONLY transaction, whatever the
-//      number of places; the terms in the same SELECT of client_targeting
+//   U. terms_rule and its flip setting: "contains" for every client with no
+//      setting, and terms_version then exactly what it was before the field
+//      (no bump when the field ships); the setting naming "contains" the same;
+//      the flip ("short-whole-word-5", the pipeline's WHOLE_WORD_MAX) moves
+//      every client's terms_version once, to the sha256 with the rule in it,
+//      and nothing else; a value the feed doesn't know sends "contains" and is
+//      logged; taking the row away gives every first terms_version back
+//   Q. read only: three SELECTs (the setting, client_targeting, the geo
+//      lookup) in one READ ONLY transaction, whatever the number of places;
+//      the terms in the one SELECT of client_targeting
 //   F. a failed read: 500 with no detail, the connection back in the pool (or
 //      thrown away when even the rollback fails); no connection at all: 500
 //   M. the middleware leaves the route to its key (source check)
@@ -56,6 +67,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader } from "./fixtures/test-support.mjs";
 import { cityKey } from "./lib/aiark/geo.mjs";
+import { WHOLE_WORD_MAX } from "./lib/enrich/client-checks.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -155,6 +167,47 @@ async function cleanup() {
   await pool.query(`DELETE FROM client_targeting WHERE starts_with(client_tag, $1)`, [PREFIX]);
 }
 
+// ── The flip setting (enrich_settings.places_feed) ──────────────────────────
+// Taken away for the run (as shipped) and put back exactly at the end: deleted
+// and inserted again with its own updated_by and updated_at (an UPDATE would
+// stamp updated_at now), or left absent when there was none.
+
+const SETTING_KEY = "places_feed";
+const FLIPPED = `short-whole-word-${WHOLE_WORD_MAX}`;
+/** The row as it was before the run: undefined until read, null for no row. */
+let settingSaved;
+const readSettingRow = () =>
+  one(`SELECT value, updated_by, updated_at FROM enrich_settings WHERE key = $1`, [SETTING_KEY]).then((r) => r ?? null);
+
+/** The setting's value (any JSON), or null to take the row away. */
+async function setSetting(value) {
+  if (value === null) await pool.query(`DELETE FROM enrich_settings WHERE key = $1`, [SETTING_KEY]);
+  else {
+    await pool.query(
+      `INSERT INTO enrich_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [SETTING_KEY, JSON.stringify(value)]
+    );
+  }
+}
+
+async function restoreSetting(row) {
+  const c = await pool.connect();
+  try {
+    await c.query("BEGIN");
+    await c.query(`DELETE FROM enrich_settings WHERE key = $1`, [SETTING_KEY]);
+    if (row) {
+      await c.query(`INSERT INTO enrich_settings (key, value, updated_by, updated_at) VALUES ($1, $2::jsonb, $3, $4)`,
+        [SETTING_KEY, JSON.stringify(row.value), row.updated_by, row.updated_at]);
+    }
+    await c.query("COMMIT");
+  } catch (err) {
+    await c.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    c.release();
+  }
+}
+
 /** The reference city the place checks pick (targeting-validate.ts: fn_city_ids, 162), with the lowest id on a tie: what ref_id must be. */
 async function placeCheckPick(country, state, name) {
   const r = await one(
@@ -194,6 +247,8 @@ const placeIn = (list, name, state) => list.find((p) => p.city === name && (stat
 
 async function main() {
   await cleanup();
+  settingSaved = await readSettingRow();
+  await setSetting(null);
 
   const loaded = await one(`SELECT (SELECT count(*) FROM geo_locations)::int AS places, (SELECT count(*) FROM geo_admin1)::int AS states`);
   if (!loaded.places || !loaded.states) {
@@ -298,7 +353,7 @@ async function main() {
   check("every client_targeting row once, in tag order (byte order), our four among them",
     tags.length === rows.n && new Set(tags).size === tags.length && same(tags, byteOrder) && [A, B, C, D].every((t) => tags.includes(t)) && rows.ours === 4,
     `${tags.length} listed, ${rows.n} rows`);
-  const CLIENT_KEYS = ["tag", "updated_at", "sheet_synced_at", "locked", "version", "countries", "places", "exclude_places", "terms_version", "exclude_terms", "include_terms"];
+  const CLIENT_KEYS = ["tag", "updated_at", "sheet_synced_at", "locked", "version", "countries", "places", "exclude_places", "terms_version", "terms_rule", "exclude_terms", "include_terms"];
   const PLACE_KEYS = ["country", "state", "city", "ref_id", "lat", "lng"];
   // A term list as sent: strings, each trimmed, lower case and not blank, once each, in code-unit order.
   const termsOk = (list) =>
@@ -313,11 +368,11 @@ async function main() {
     same(Object.keys(c), CLIENT_KEYS) && typeof c.tag === "string" && c.tag.length > 0 && isoOrNull(c.updated_at) && isoOrNull(c.sheet_synced_at) &&
     typeof c.locked === "boolean" && /^[0-9a-f]{16}$/.test(c.version) && Array.isArray(c.countries) && c.countries.every((x) => typeof x === "string") &&
     Array.isArray(c.places) && c.places.every(placeOk) && Array.isArray(c.exclude_places) && c.exclude_places.every(placeOk) &&
-    /^[0-9a-f]{16}$/.test(c.terms_version) && termsOk(c.exclude_terms) && termsOk(c.include_terms);
+    /^[0-9a-f]{16}$/.test(c.terms_version) && ["contains", FLIPPED].includes(c.terms_rule) && termsOk(c.exclude_terms) && termsOk(c.include_terms);
   const badClients = feed.clients.filter((c) => !clientOk(c));
   // Other clients' tags are never printed: only how many fail, and our own tags.
-  check("every client: tag, updated_at, sheet_synced_at, locked, version, countries, places, exclude_places, terms_version, exclude_terms, include_terms in that order " +
-    "(the terms trimmed, lower case, not blank, once each, in code-unit order); every place: country, state, city, ref_id, lat, lng",
+  check("every client: tag, updated_at, sheet_synced_at, locked, version, countries, places, exclude_places, terms_version, terms_rule, exclude_terms, include_terms in that order " +
+    "(terms_rule one of the two rules; the terms trimmed, lower case, not blank, once each, in code-unit order); every place: country, state, city, ref_id, lat, lng",
     badClients.length === 0, `${badClients.length} clients off shape${badClients.some((c) => String(c.tag).startsWith(PREFIX)) ? ` (ours: ${badClients.filter((c) => String(c.tag).startsWith(PREFIX)).map((c) => c.tag).join(",")})` : ""}`);
   const sums = await one(
     `SELECT count(*)::int AS places
@@ -505,8 +560,9 @@ async function main() {
     `${offWellFormed.length} of ${wellFormed} differ (${ourCount(offWellFormed)} of ours)`);
   const withTerms = fresh.clients.filter((cl) => cl.exclude_terms.length > 0).length;
   console.log(`  info  the whole local table: ${withTerms} clients with exclusion terms; ${wellFormed} of ${lists} stored term lists already well formed`);
-  const recomputedTerms = fresh.clients.filter((cl) => cl.terms_version !== sha16({ exclude_terms: cl.exclude_terms, include_terms: cl.include_terms }));
-  check("every client's terms_version is the first 16 hex of the sha256 of JSON {exclude_terms, include_terms} as sent", recomputedTerms.length === 0, `${recomputedTerms.length} differ`);
+  const recomputedTerms = fresh.clients.filter((cl) => cl.terms_rule !== "contains" || cl.terms_version !== sha16({ exclude_terms: cl.exclude_terms, include_terms: cl.include_terms }));
+  check("with no flip setting every client's terms_rule is \"contains\", and its terms_version the first 16 hex of the sha256 of JSON {exclude_terms, include_terms} as sent",
+    recomputedTerms.length === 0, `${recomputedTerms.length} differ`);
   const EMPTY_TERMS = sha16({ exclude_terms: [], include_terms: [] });
   check("no terms: exclude_terms [] and include_terms [], and the terms_version of empty lists",
     same(d.exclude_terms, []) && same(d.include_terms, []) && d.terms_version === EMPTY_TERMS, JSON.stringify([d.exclude_terms, d.include_terms, d.terms_version]));
@@ -555,22 +611,79 @@ async function main() {
   check("lists of only blanks and nulls: [] and [], the terms_version of empty lists", same(blanks.exclude_terms, []) && same(blanks.include_terms, []) && blanks.terms_version === EMPTY_TERMS);
   check("the other clients' terms_versions did not move", (await vOf(B)).terms_version === b.terms_version && (await vOf(D)).terms_version === d.terms_version);
 
+  // ── U ──
+  // The flip (a later go on production): gmaps-ui ships the client term rule first and matches by "contains" until
+  // the feed names the new rule. The field ships with no setting, so no terms_version moves then; the flip moves
+  // each one once, so gmaps-ui re-checks every client; taking the row away is the undo.
+  section("U. terms_rule and its flip setting");
+  const feedSource = source("src/lib/targeting/places-feed.ts");
+  check(`the feed knows two rules, "contains" and "${FLIPPED}", whose number is the pipeline's WHOLE_WORD_MAX (client-checks.mjs), and sends "contains" with no setting`,
+    feedSource.includes(`export const TERMS_RULES = ["contains", "${FLIPPED}"] as const;`) &&
+      feedSource.includes(`export const DEFAULT_TERMS_RULE: TermsRule = "contains";`) && feedSource.includes(`export const FEED_SETTING_KEY = "${SETTING_KEY}";`));
+  const termVersionsOf = (fd) => fd.clients.map((cl) => [cl.tag, cl.terms_rule, cl.terms_version]);
+  const contentsOf = (fd) => fd.clients.map(({ terms_rule, terms_version, ...rest }) => rest);
+  const shipped = await quietErrors(() => asKey());
+  const offFeed = shipped.out.body;
+  const offBy = new Map(offFeed.clients.map((cl) => [cl.tag, cl]));
+  check('no setting (as shipped): every client "contains", nothing logged',
+    shipped.out.status === 200 && offFeed.clients.length === rows.n && offFeed.clients.every((cl) => cl.terms_rule === "contains") && shipped.logged === "", shipped.logged.slice(0, 200));
+  check("... and every terms_version just what it was before terms_rule was sent (the sha256 of JSON {exclude_terms, include_terms}): shipping the field moves none",
+    offFeed.clients.every((cl) => cl.terms_version === sha16({ exclude_terms: cl.exclude_terms, include_terms: cl.include_terms })));
+  await setSetting({ terms_rule: "contains" });
+  const named = await quietErrors(() => asKey());
+  check('the setting naming "contains": the same rule and terms_version for every client, nothing logged',
+    same(termVersionsOf(named.out.body), termVersionsOf(offFeed)) && named.logged === "", named.logged.slice(0, 200));
+  await setSetting({ terms_rule: FLIPPED });
+  const flip = await quietErrors(() => asKey());
+  const on = flip.out.body;
+  check(`the flip (the setting naming "${FLIPPED}"): every client says so, nothing logged`,
+    flip.out.status === 200 && on.clients.length === offFeed.clients.length && on.clients.every((cl) => cl.terms_rule === FLIPPED) && flip.logged === "", flip.logged.slice(0, 200));
+  const unmoved = on.clients.filter((cl) => cl.terms_version === offBy.get(cl.tag)?.terms_version);
+  check("... every client's terms_version moved, to the sha256 of JSON {exclude_terms, include_terms, terms_rule} as sent",
+    unmoved.length === 0 && on.clients.every((cl) => cl.terms_version === sha16({ exclude_terms: cl.exclude_terms, include_terms: cl.include_terms, terms_rule: cl.terms_rule })),
+    `${unmoved.length} did not move`);
+  const EMPTY_FLIPPED = sha16({ exclude_terms: [], include_terms: [], terms_rule: FLIPPED });
+  const emptyOn = on.clients.filter((cl) => cl.exclude_terms.length === 0 && cl.include_terms.length === 0);
+  check("... a client with no terms too: one terms_version for all of them, not the one of empty lists",
+    emptyOn.length > 0 && emptyOn.every((cl) => cl.terms_version === EMPTY_FLIPPED) && EMPTY_FLIPPED !== EMPTY_TERMS, `${emptyOn.length} with no terms`);
+  check("... and nothing else moved: the same clients, times, places, versions and terms", same(contentsOf(on), contentsOf(offFeed)));
+  check("... the same on a second read", same(termVersionsOf((await asKey()).body), termVersionsOf(on)));
+  const UNKNOWN = [
+    ["a rule the feed doesn't know", { terms_rule: "short-whole-word-6" }],
+    ["the rule in capitals", { terms_rule: FLIPPED.toUpperCase() }],
+    ["a number", { terms_rule: WHOLE_WORD_MAX }],
+    ["the rule as a bare string, not {terms_rule}", FLIPPED],
+    ["no terms_rule in it", { rule: FLIPPED }],
+  ];
+  for (const [label, value] of UNKNOWN) {
+    await setSetting(value);
+    const r = await quietErrors(() => asKey());
+    check(`a setting that names no rule the feed knows (${label}): 200, "contains" and the terms_versions of no setting, and the log says so`,
+      r.out.status === 200 && same(termVersionsOf(r.out.body), termVersionsOf(offFeed)) &&
+        r.logged.includes(`[places feed] enrich_settings.${SETTING_KEY} names no terms rule the feed knows`) && r.logged.includes('sending "contains"'),
+      `${r.out.status} ${r.logged.slice(0, 200)}`);
+  }
+  await setSetting(null);
+  const undone = await quietErrors(() => asKey());
+  check('the row taken away again (the undo): "contains" and every first terms_version back, nothing logged',
+    same(termVersionsOf(undone.out.body), termVersionsOf(offFeed)) && undone.logged === "", undone.logged.slice(0, 200));
+
   // ── Q ──
   section("Q. Read only");
   T.sql = [];
   const q = await asKey();
   const statements = T.sql.map((s) => String(s).trim().replace(/\s+/g, " "));
   const selects = statements.filter((s) => /^SELECT\b/i.test(s));
-  check("one read: BEGIN READ ONLY, SET LOCAL statement_timeout, two SELECTs (client_targeting, then the geo lookup), COMMIT",
-    q.status === 200 && statements.length === 5 && /^BEGIN READ ONLY\b/i.test(statements[0]) && /^SET LOCAL statement_timeout\b/i.test(statements[1]) &&
-      selects.length === 2 && /FROM client_targeting\b/.test(selects[0]) && /geo_locations/.test(selects[1]) && statements[4] === "COMMIT",
+  check("one read: BEGIN READ ONLY, SET LOCAL statement_timeout, three SELECTs (the flip setting, client_targeting, then the geo lookup), COMMIT",
+    q.status === 200 && statements.length === 6 && /^BEGIN READ ONLY\b/i.test(statements[0]) && /^SET LOCAL statement_timeout\b/i.test(statements[1]) &&
+      selects.length === 3 && /^SELECT value FROM enrich_settings WHERE key = \$1$/.test(selects[0]) && /FROM client_targeting\b/.test(selects[1]) &&
+      /geo_locations/.test(selects[2]) && statements[5] === "COMMIT",
     statements.map((s) => s.slice(0, 40)).join(" | "));
-  check("the same two SELECTs for every client and place in the table, not one a place", selects.length === 2 && sent > 100, `${sent} places`);
+  check("the same three SELECTs for every client and place in the table, not one a place", selects.length === 3 && sent > 100, `${sent} places`);
   check("the terms come in the one SELECT of client_targeting (exclude_terms, include_terms), not a read of their own",
-    selects.length === 2 && /\bexclude_terms\b/.test(selects[0]) && /\binclude_terms\b/.test(selects[0]) && !/_terms\b/.test(selects[1]));
+    selects.length === 3 && /\bexclude_terms\b/.test(selects[1]) && /\binclude_terms\b/.test(selects[1]) && !/_terms\b/.test(selects[0]) && !/_terms\b/.test(selects[2]));
   check("no statement writes, and no session-level SET",
     !statements.some((s) => /\b(INSERT|UPDATE|DELETE|MERGE|UPSERT|TRUNCATE|CREATE|ALTER|DROP|GRANT|COPY|CALL)\b/i.test(s)) && statements.filter((s) => /^SET\b/i.test(s)).every((s) => /^SET LOCAL\b/i.test(s)));
-  const feedSource = source("src/lib/targeting/places-feed.ts");
   const routeSource = source("src/app/api/targeting/places/route.ts");
   check("the feed's and the route's source hold no write statement",
     ![feedSource, routeSource].some((s) => /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|TRUNCATE)\b/i.test(s)));
@@ -589,6 +702,13 @@ async function main() {
       /targeting\/places/.test(failed.logged) && T.sql.includes("ROLLBACK"), JSON.stringify(failed.out));
   check("the connection is back in the pool, and the next read answers", p0.waitingCount === 0 && p0.idleCount === p0.totalCount && (await asKey()).status === 200,
     JSON.stringify([p0.totalCount, p0.idleCount, p0.waitingCount]));
+  T.failOn = /enrich_settings/;
+  T.sql = [];
+  const settingFailed = await quietErrors(() => asKey());
+  T.failOn = null;
+  check("the flip setting's read fails: the same 500, rolled back, nothing read after it",
+    settingFailed.out.status === 500 && same(settingFailed.out.body, failed.out.body) && T.sql.includes("ROLLBACK") && !T.sql.some((s) => /client_targeting/.test(String(s))),
+    JSON.stringify(settingFailed.out));
   const before = p0.totalCount;
   T.failOn = /geo_locations|^ROLLBACK/;
   const lost = await quietErrors(() => asKey());
@@ -622,6 +742,12 @@ try {
   await cleanup().catch((e) => check("cleanup", false, e.message));
   const left = await one(`SELECT count(*)::int AS n FROM client_targeting WHERE starts_with(client_tag, $1)`, [PREFIX]).catch(() => ({ n: -1 }));
   check("nothing of the test's own is left (PFTEST_ rows)", left.n === 0, String(left.n));
+  if (settingSaved !== undefined) {
+    await restoreSetting(settingSaved).catch((e) => check("the flip setting put back", false, e.message));
+    const now = await readSettingRow().catch(() => "unreadable");
+    check("the flip setting (enrich_settings.places_feed) is exactly as it was before the run", same(now, settingSaved),
+      `${settingSaved === null ? "no row" : "a row"} before, ${now === null ? "no row" : "a row"} now`);
+  }
   await T.pool?.end().catch(() => {});
   await pool.end().catch(() => {});
 }

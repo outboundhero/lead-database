@@ -27,9 +27,11 @@ export interface TargetingConfig {
   include_locations: Array<{ country: string; state?: string; city?: string }>;
   exclude_locations: Array<{ country: string; state?: string; city?: string }>;
   // Merged term lists (migrations 078/079). exclude_terms is THE list that
-  // gates sends — whole-word, plural-tolerant, across category, subcategory,
-  // additional_category, company, general_industry and specific_industry.
-  // include_terms gates nothing; it only pre-fills the Leads filters.
+  // gates sends, across category, subcategory, additional_category, company,
+  // general_industry and specific_industry, by the client term rule (migration
+  // 164): a term of 5 characters or fewer as a whole word, plural-tolerant, a
+  // longer one anywhere. include_terms gates no send; it pre-fills the Leads
+  // filters, and the company pipeline's client_inclusions matches it the same way.
   include_terms: string[];
   exclude_terms: string[];
   // Superseded by the two above, kept so old payloads/readers don't break.

@@ -10,7 +10,9 @@
 //           so an "include" category can never also land in exclude_industries.
 //           Set the include side by hand in the Rules dialog if it's ever wanted.
 //   col M = Exclusion industries & keywords     -> exclude_industries (taxonomy)
-//                                                  + exclude_keywords (whole-term)
+//                                                  + exclude_keywords, merged into
+//                                                  exclude_terms (the client term
+//                                                  rule, migration 164)
 //   col O = Inclusion locations (ZIPs/counties/ -> include_locations [{country,state,city}]
 //           cities+states/radius prose)            validated against the geo reference
 //
@@ -109,9 +111,10 @@ const TEXT_MODEL = process.env.TARGETING_TEXT_MODEL || "gpt-4o";
 // sheet on every run (the cron is every six hours) and the sheet has no column
 // for these, so a row edited directly in the database would lose them silently.
 //
-// Matched whole-word and plural-tolerant like every other exclusion, so
-// "cleaning" catches "Cleaning", "cleanings" and "ABC Cleaning Co" — see
-// fn_whole_term_regex.
+// Matched by the client term rule like every other exclusion (migration 164,
+// fn_exclusion_term_regex): each of these has 6 characters or more, so it
+// matches anywhere in the text, and "cleaning" catches "Cleaning", "cleanings",
+// "ABC Cleaning Co" and "Drycleaning" (migration 093's reason).
 const CLEANING_INDUSTRY_EXCLUSIONS = [
   "cleaning", "janitorial", "custodial", "janitors", "janitor", "cleaners",
   "building services", "building maintenance", "building solutions",
@@ -411,6 +414,15 @@ Return JSON keyed by each client's tag EXACTLY as it appears before the colon in
 (e.g. input "JV:\\nINCLUDE: ..." -> key "JV"):
 {"JV":{"include":["Category 1"],"exclude":["Category 2"]}, ...}`;
 
+// The client's own exclusion prompt (written for ChatGPT), with one rule of
+// ours: 10 (2026-12-17) teaches the client term rule every list is matched by
+// (migration 164; WHOLE_WORD_MAX in scripts/lib/enrich/client-checks.mjs). A
+// keyword of 5 characters or fewer only matches a whole word, so a list must
+// hold compound spellings itself ("pub" no longer catches "brewpub") and
+// Google's own category spellings, and no bare generic word ("barber" still
+// catches barber schools, "club" every golf club). The worked example follows
+// it: no bare "barber", and "bakeshop" and Google's "homeowners' association"
+// beside the spaced spellings. scripts/test-targeting-answers.mjs checks both.
 const CLIENT_EXCLUSION_PROMPT = `Create a comprehensive, normalized, comma-separated list of industry and business-type exclusion keywords for commercial cleaning and janitorial lead targeting.
 
 The client does not want to target:
@@ -443,20 +455,25 @@ Requirements:
 
 9. Do not use quotation marks.
 
-10. Return only one comma-separated list. Do not include an introduction, explanation, headings, bullets, or notes.
+10. How the list is matched: a keyword of 5 characters or fewer only matches a whole word (its plural with s or es too), and a longer keyword matches anywhere, even inside another word. So:
+- For each excluded business type, also list its compound spellings as keywords of their own, because the short word does not catch them: for example brewpub and gastropub for pubs, medspa and dayspa for spas, steakhouse and smokehouse for restaurants, barbershop for barbers, nightclub for clubs.
+- Also list the spelling Google uses for the business category when it differs: for example day care, day care center, homeowners' association, steak house, night club, drug store.
+- Never list a bare generic word, short or long (barber, club, shop, store, home, house, park): barber also excludes barber schools and barber supply stores, club every golf and country club, and shop every auto repair shop. Name the business type instead: barber shop, night club, coffee shop.
+
+11. Return only one comma-separated list. Do not include an introduction, explanation, headings, bullets, or notes.
 
 Example input:
 salons, residential, bakeries, hair salons, barbershops
 
 The output should include accurate related categories such as:
-salon, salons, beauty salon, hair salon, hair studio, hairdresser, barber, barbershop, barber shop, nail salon, residential, residential property, apartment complex, condominium, homeowners association, bakery, bakeries, bake shop, pastry shop, cake shop, wholesale bakery
+salon, salons, beauty salon, hair salon, hair studio, hairdresser, barbershop, barber shop, nail salon, residential, residential property, apartment complex, condominium, homeowners association, homeowners' association, bakery, bakeries, bakeshop, bake shop, pastry shop, cake shop, wholesale bakery
 
 Do not automatically include categories that may still be acceptable unless they are clearly covered by the client's exclusion request.`;
 
 // The prompts' worked examples, read from the prompts themselves so they can
 // never drift. A reply that only repeats one is a failed pass (echoesExample):
 // before 2026-11-20 "Already Provided" came back as the 21 exclusion terms.
-const EXAMPLE_TERMS = exampleItems(CLIENT_EXCLUSION_PROMPT, "such as:\n"); // the 21 exclusion terms
+const EXAMPLE_TERMS = exampleItems(CLIENT_EXCLUSION_PROMPT, "such as:\n"); // the 22 exclusion terms (21 before 2026-12-17)
 const EXAMPLE_PLACES = exampleItems(CLIENT_LOCATION_PROMPT, "returns:\n"); // the 16 West Texas towns
 // A client that names Texas may really work the example's towns.
 const TEXAS_WORDS = ["texas", "tx"];
@@ -838,7 +855,7 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
           if (!err.truncated || !err.content) throw err;
           text = err.content.replace(/,[^,]*$/, "");
         }
-        // Their rule 10: one comma-separated list, no prose. Take the longest
+        // Their rule 11: one comma-separated list, no prose. Take the longest
         // comma-bearing line in case the model adds a stray blank/label line.
         const line = text.split("\n").map((s) => s.trim()).filter(Boolean)
           .sort((a, b) => b.length - a.length)[0] ?? "";

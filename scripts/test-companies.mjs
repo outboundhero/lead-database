@@ -376,21 +376,25 @@ const A2_GEO = {
 // (the list's new terms, the shorter phrases they cover with, and what is left of
 // the room), the report's excludeTerms and competitors, the notes and `keywords`
 // changed. Fixture 2 sends no standard keywords and is byte for byte as before.
+// All three were taken again on 2026-12-17 (the client term rule, migration 164):
+// the one note on how the lead database matches the client's terms changed (a
+// term of 6 characters or more anywhere, a shorter one as a whole word), and with
+// the old note put back each answer hashes to its old snapshot.
 const A2_FIXTURES = [
   {
-    hash: "0381f455f6e2dcc091fe6a891da7617f55a0619e99286b9dda2e364049fb7e6e",
+    hash: "6c6d036be934fc1a8eb0db1d66ff458aa9ed6f3993730f585847405d0ef76e61",
     targeting: { include_locations: [{ city: "Armonk", state: "NY", country: "US" }, { state: "CT", country: "US" }, { country: "US" }, { city: "Nowhere" }], exclude_locations: [{ city: "Bedford", state: "NY", country: "US" }], exclude_terms: ["bar", "cafe", "janitorial", "law firm"], commercial_cleaning: true },
     people: "cleaning",
     cleaning: true,
   },
   {
-    hash: "3a6a738f2328cd1ecbdaa1bad4fa5496c799ae580c9d45a433bcaffb908707ea",
+    hash: "3367a9737a75ed789632dc07217889c4e6ecb438e30c664be71fb1873f5fa00d",
     targeting: { include_locations: Array.from({ length: 310 }, (_, i) => ({ city: `Town${i}`, state: "NY", country: "US" })), exclude_terms: Array.from({ length: 320 }, (_, i) => `term${i}`) },
     people: { titles: ["Owner", "Office Manager", "Facility Manager"], title_mode: "WORD", exclude_titles: ["intern", "sales"], seniority: ["owner", "director"], departments: ["operations"], employee_bands: [{ start: 11, end: 50 }, { start: 1001 }], industries: ["Dental", "real estate"], exclude_industries: ["legal services", "x".repeat(130)] },
     cleaning: false,
   },
   {
-    hash: "29882b669d4eb4966627b04b87f4a17693d8cff86442f551760eadafd35c39d3",
+    hash: "5dcdddd21342c1ac7954cc23a7c46e37c9f0291964261ad332b8ec02da2409f6",
     targeting: { include_locations: [{ city: "Springfield", state: "IL", country: "US" }, { city: "Peoria", state: "IL", country: "US" }], exclude_locations: [{ city: "Normal", state: "IL", country: "US" }], exclude_terms: Array.from({ length: 120 }, (_, i) => `client exclusion phrase number ${i}`), commercial_cleaning: true },
     people: { titles: ["Owner"], title_mode: "SMART", employee_bands: [{ start: 8, end: 6800 }], exclude_industries: ["janitorial service"] },
     cleaning: true,

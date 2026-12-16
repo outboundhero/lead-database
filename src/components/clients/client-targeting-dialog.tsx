@@ -238,10 +238,12 @@ export function ClientTargetingDialog({ tag, onClose }: Props) {
                 onChange={setExcludeTerms}
               />
               <p className="mt-1 px-1 text-[10px] text-muted-foreground">
-                Blocks these from every send. Matched as whole words (plural-tolerant, so
-                &quot;restaurant&quot; also blocks &quot;Restaurants&quot;) across category, subcategory,
-                additional category, company name and industry. It won&apos;t match inside another
-                word — &quot;bar&quot; never blocks &quot;Barber&quot;.
+                Blocks these from every send, across category, subcategory, additional category,
+                company name and industry. A term of 5 characters or fewer matches whole words only
+                (plural-tolerant): &quot;bar&quot; blocks &quot;Sports Bars&quot;, never
+                &quot;Barbershop&quot;. A longer term matches anywhere, even inside another word:
+                &quot;cleaning&quot; also blocks &quot;Drycleaning&quot;. So add compound spellings
+                (&quot;brewpub&quot;, &quot;steakhouse&quot;) as terms of their own.
               </p>
             </div>
             <div>
@@ -252,8 +254,10 @@ export function ClientTargetingDialog({ tag, onClose }: Props) {
                 onChange={setIncludeTerms}
               />
               <p className="mt-1 px-1 text-[10px] text-muted-foreground">
-                Optional and empty by default. These never block anyone — they only pre-fill the
-                Category filter when you pick this client on the Leads page.
+                Optional and empty by default. These never block a send. They pre-fill the Category
+                filter when you pick this client on the Leads page, and where the client&apos;s company
+                tables check inclusion terms, only a company holding one passes (matched like exclude
+                terms).
               </p>
             </div>
 

@@ -416,8 +416,9 @@ async function partD() {
   check("nobody else is", hits.length === clubs.length, `${hits.length} vs ${clubs.length}`);
   const keptCount = (await one(`SELECT jsonb_array_length(filters -> 'keywords' -> 'union') AS n FROM aiark_runs WHERE id = $1`, [run.id])).n;
   check("the rest say how many of the pull's keywords they are clear of", judged.filter((j) => j.r.status === "empty").every((j) => j.r.note.includes(`and the pull's ${keptCount} excluded keywords`)), String(keptCount));
-  check("the client's own terms still match first, the stricter way (anywhere in the name)", (await exclusions({ company: "XNKTEST SHARED TERMX Ltd" }, table, { id: rows[0].id })).display ===
-    '"nktest shared term" in the company name');
+  // The client term rule (migration 164): a term of 6 characters or more still matches anywhere, as the send gate does.
+  check("the client's own terms still match first, the stricter way (a term of 6 characters or more anywhere in the name, as the send gate)",
+    (await exclusions({ company: "XNKTEST SHARED TERMX Ltd" }, table, { id: rows[0].id })).display === '"nktest shared term" in the company name');
   check("... and as whole words too, as the search would have matched them", (await exclusions({ company: "NKTEST-Shared-Term Co" }, table, { id: rows[0].id })).display ===
     'Excluded keyword "nktest shared term" in the company name');
   await pool.query(`UPDATE aiark_runs SET filters = filters - 'keywords' WHERE id = $1`, [run.id]);

@@ -458,7 +458,7 @@ export function buildRequests({ targeting, people, geo, cleaning = false, compet
   const peopleTerms = condensePhrases(standardTerms);
   if (acct.list?.note) notes.push(acct.list.note);
   if (clientTerms.length) {
-    notes.push(`AI Ark matches excluded words as whole words; the lead database matches them anywhere in the text ("bar" also drops "Barbershop"). That stricter check runs after the pull.`);
+    notes.push(`AI Ark matches excluded words as whole words; the lead database matches a term of 6 characters or more anywhere in the text ("cleaning" also drops "Drycleaning") and a shorter one as a whole word. That check runs after the pull.`);
   }
 
   const tooLong = [];

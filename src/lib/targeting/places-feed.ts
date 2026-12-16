@@ -9,8 +9,11 @@ import { cityKey } from "../../../scripts/lib/aiark/geo.mjs";
 // exclusion and inclusion terms come with them (exclude_terms, include_terms,
 // migration 078): gmaps-ui drops a scraped place by the very list the lead
 // database checks it against, with the database's own rule, instead of an
-// exclusion parse of its own. Read only: one read of client_targeting and one
-// lookup in the geo reference, in a READ ONLY transaction. Nothing here writes.
+// exclusion parse of its own. terms_rule names that rule (TERMS_RULES), so
+// gmaps-ui can ship the client term rule (migration 164) before the feed asks
+// for it: "contains" until the flip setting says otherwise (feedTermsRule).
+// Read only: the flip setting, one read of client_targeting and one lookup in
+// the geo reference, in a READ ONLY transaction. Nothing here writes.
 
 /**
  * One place as the feed sends it: state null is the whole country, city null
@@ -40,9 +43,55 @@ export type FeedPlace = {
 };
 
 /**
+ * How gmaps-ui must match a client's terms against a place's name and Google
+ * category (FeedClient.terms_rule). Case is ignored in both.
+ *
+ * - "contains": every term anywhere in the text, as a plain substring: the
+ *   database's rule from migration 093 to 164, and what gmaps-ui did before G5.
+ * - "short-whole-word-5": the client term rule (migration 164; CLAUDE.md "The
+ *   client term rule"; clientTermTest in scripts/lib/enrich/client-checks.mjs).
+ *   A term of 5 characters or fewer (every character of the trimmed term)
+ *   stands as a whole word: no letter or digit right before or right after it,
+ *   one plural ending allowed ("s", or "es" when the term ends in s, x, z, ch
+ *   or sh), a run of spaces inside it matching any run of white space, every
+ *   other character as written. A longer term matches anywhere, as "contains".
+ *
+ * The 5 is the pipeline's WHOLE_WORD_MAX; scripts/test-places-feed.mjs holds
+ * the two together.
+ */
+export const TERMS_RULES = ["contains", "short-whole-word-5"] as const;
+export type TermsRule = (typeof TERMS_RULES)[number];
+
+/** The rule sent with no flip setting: the one gmaps-ui matched by before G5. */
+export const DEFAULT_TERMS_RULE: TermsRule = "contains";
+
+/**
+ * The flip setting: the enrich_settings row with this key, its value
+ * {"terms_rule": "short-whole-word-5"}. No row (as shipped) sends "contains".
+ * Setting it is the flip, a later go: every client's terms_version moves then
+ * (termsVersion), and gmaps-ui re-checks on its next read. Deleting the row
+ * undoes it.
+ */
+export const FEED_SETTING_KEY = "places_feed";
+
+/**
+ * The feed's terms_rule from the flip setting's value (null with no row). A
+ * value that names no rule the feed knows (a typo, another shape) sends
+ * "contains", today's rule, with known false, so the read can log it: the
+ * feed keeps answering, and gmaps-ui keeps matching as before.
+ */
+export function feedTermsRule(value: unknown): { rule: TermsRule; known: boolean } {
+  if (value === null || value === undefined) return { rule: DEFAULT_TERMS_RULE, known: true };
+  const named = typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>).terms_rule : undefined;
+  const rule = TERMS_RULES.find((r) => r === named);
+  return rule ? { rule, known: true } : { rule: DEFAULT_TERMS_RULE, known: false };
+}
+
+/**
  * One client_targeting row. version changes whenever its countries or places
- * do, and only then; terms_version whenever its terms do, and only then. So a
- * terms edit moves terms_version alone, and a places edit version alone.
+ * do, and only then; terms_version whenever its terms or the terms rule do,
+ * and only then. So a terms edit moves terms_version alone, and a places edit
+ * version alone.
  */
 export type FeedClient = {
   tag: string;
@@ -55,8 +104,10 @@ export type FeedClient = {
   countries: string[];
   places: FeedPlace[];
   exclude_places: FeedPlace[];
-  /** The first 16 hex of the sha256 of JSON {exclude_terms, include_terms}, exactly as sent. */
+  /** The first 16 hex of the sha256 of JSON {exclude_terms, include_terms}, exactly as sent, and terms_rule too unless it is "contains" (termsVersion). */
   terms_version: string;
+  /** How to match both lists (TERMS_RULES): "contains" until the flip setting (FEED_SETTING_KEY) names the client term rule. */
+  terms_rule: TermsRule;
   /** client_targeting.exclude_terms as the pipeline reads it (feedTerms): THE list the send gate and client_exclusions check. */
   exclude_terms: string[];
   /** client_targeting.include_terms, read the same way: client_inclusions' list (with none, every company passes). */
@@ -135,9 +186,18 @@ export function feedTerms(v: unknown): string[] {
   return [...new Set(terms.filter(Boolean))].sort();
 }
 
-/** A client's terms_version: the first 16 hex of the sha256 of JSON {exclude_terms, include_terms}, as sent. */
-export function termsVersion(t: Pick<FeedClient, "exclude_terms" | "include_terms">): string {
-  const json = JSON.stringify({ exclude_terms: t.exclude_terms, include_terms: t.include_terms });
+/**
+ * A client's terms_version: the first 16 hex of the sha256 of JSON
+ * {exclude_terms, include_terms} as sent while terms_rule is "contains", and of
+ * {exclude_terms, include_terms, terms_rule} for any other rule. So adding the
+ * field moved no client's terms_version, and the flip moves every client's
+ * once (a client with no terms too), so gmaps-ui re-checks each.
+ */
+export function termsVersion(t: Pick<FeedClient, "exclude_terms" | "include_terms" | "terms_rule">): string {
+  const json =
+    t.terms_rule === "contains"
+      ? JSON.stringify({ exclude_terms: t.exclude_terms, include_terms: t.include_terms })
+      : JSON.stringify({ exclude_terms: t.exclude_terms, include_terms: t.include_terms, terms_rule: t.terms_rule });
   return createHash("sha256").update(json).digest("hex").slice(0, 16);
 }
 
@@ -153,6 +213,9 @@ function iso(v: Date | string | null | undefined): string | null {
   const d = v instanceof Date ? v : new Date(String(v));
   return Number.isFinite(d.getTime()) ? d.toISOString() : null;
 }
+
+// The flip setting (FEED_SETTING_KEY): no row as shipped.
+const SETTING_SQL = `SELECT value FROM enrich_settings WHERE key = $1`;
 
 // Every client_targeting row, in tag order (byte order, the same everywhere).
 const TARGETING_SQL = `
@@ -173,10 +236,11 @@ const GEO_SQL = `
 
 /**
  * The feed: every client_targeting row (a client with no places too), its
- * places with their ref_id, its version, and its terms with their
- * terms_version. Two SELECTs in one READ ONLY transaction with its own
- * statement timeout (SET LOCAL only: a session SET over the transaction pooler
- * leaks onto the next client of the backend).
+ * places with their ref_id, its version, and its terms with the terms rule and
+ * their terms_version. Three SELECTs (the flip setting, client_targeting, the
+ * geo lookup) in one READ ONLY transaction with its own statement timeout (SET
+ * LOCAL only: a session SET over the transaction pooler leaks onto the next
+ * client of the backend).
  */
 export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promise<PlacesFeed> {
   const client = await pool.connect();
@@ -187,6 +251,15 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
   try {
     await client.query("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ");
     await client.query("SET LOCAL statement_timeout = '15s'");
+    const setting = await client.query<{ value: unknown }>(SETTING_SQL, [FEED_SETTING_KEY]);
+    const stored = setting.rows[0]?.value ?? null;
+    const { rule: terms_rule, known } = feedTermsRule(stored);
+    if (!known) {
+      console.error(
+        `[places feed] enrich_settings.${FEED_SETTING_KEY} names no terms rule the feed knows (${TERMS_RULES.join(", ")}): ` +
+          `${JSON.stringify(stored).slice(0, 120)}; sending "${terms_rule}"`
+      );
+    }
     const { rows } = await client.query<TargetingRow>(TARGETING_SQL);
     const read = rows.map((r) => ({
       row: r,
@@ -230,7 +303,8 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
         countries,
         places,
         exclude_places,
-        terms_version: termsVersion({ exclude_terms, include_terms }),
+        terms_version: termsVersion({ exclude_terms, include_terms, terms_rule }),
+        terms_rule,
         exclude_terms,
         include_terms,
       };
