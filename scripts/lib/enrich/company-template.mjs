@@ -22,21 +22,11 @@ const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 /**
  * Sites that are never a business's own website: directories, review and
  * booking sites, social media, marketplaces, map listings, link pages. A
- * website on one of these (or a page under it) counts as no website.
+ * website on one of these (or a page under it) counts as no website. The list
+ * lives in domain.mjs (C6/C7: the company key reads it from that leaf module);
+ * exported here as before.
  */
-export const DIRECTORY_BLOCKLIST = [
-  "facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com", "youtube.com", "tiktok.com", "pinterest.com",
-  "linktr.ee", "beacons.ai", "bit.ly", "goo.gl", "google.com", "business.site", "maps.apple.com", "mapquest.com",
-  "yelp.com", "yellowpages.com", "yp.com", "bbb.org", "manta.com", "bizapedia.com", "opencorporates.com",
-  "chamberofcommerce.com", "zoominfo.com", "apollo.io", "crunchbase.com", "dnb.com", "clearbit.com",
-  "angi.com", "angieslist.com", "homeadvisor.com", "thumbtack.com", "houzz.com", "nextdoor.com", "porch.com",
-  "tripadvisor.com", "opentable.com", "zagat.com", "restaurantguru.com", "menupages.com", "doordash.com", "ubereats.com",
-  "grubhub.com", "healthgrades.com", "zocdoc.com", "webmd.com", "vitals.com", "ratemds.com", "realself.com",
-  "opencare.com", "vagaro.com", "booksy.com", "mindbodyonline.com", "squareup.com", "square.site", "upwork.com",
-  "fiverr.com", "indeed.com", "glassdoor.com", "amazon.com", "ebay.com", "etsy.com", "walmart.com", "apple.com",
-  "microsoft.com", "outlook.com", "gmail.com", "wikipedia.org", "usnews.com", "forbes.com", "nerdwallet.com",
-  "loopnet.com", "apartments.com", "zillow.com", "realtor.com", "churchfinder.com", "find-a-church.com",
-];
+export { DIRECTORY_BLOCKLIST } from "./domain.mjs";
 
 /**
  * Local parts that are never an office's general inbox, written without dots,

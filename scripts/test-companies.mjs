@@ -40,7 +40,8 @@
 //   D. the tab's data: the projection, keyset paging over 2,500 companies, the
 //      counts, deletes, nothing written to leads
 //   E. shared code: CSV imports, the tables list, settings (the Maps intake's
-//      checks are in scripts/test-inbound.mjs)
+//      checks are in scripts/test-inbound.mjs; migration 162's duplicate check,
+//      days and bulk write limit shown read-only and kept by a save)
 //   A1b (2026-12-12). Every list in full: placeLists and the plan views'
 //      placeList / excludePlaceList (never stored on a pull), and the pull
 //      panel's source: no list cut to "and N more"
@@ -85,6 +86,9 @@ import { originalRows, originalsMap } from "./lib/enrich/seed-originals.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
 import { refs } from "./lib/enrich/formula.mjs";
 import { MODEL_SETTINGS, resetSettingsCache, settingsFrom } from "./lib/enrich/settings.mjs";
+import { listingKeyOf } from "./lib/enrich/company-key.mjs";
+import { companyRecordSentences } from "./lib/enrich/company-records-words.mjs";
+import { cityKey } from "./lib/aiark/geo.mjs";
 import { fixtureSeedExports } from "./fixtures/clay-originals/fixtures.mjs";
 import { reoonAnswer, seedFixtureVariant, WORKER_PRELOAD, workRow } from "./fixtures/test-support.mjs";
 
@@ -1814,6 +1818,9 @@ async function partD(routes, c) {
   check("listed only with a listing outcome (General and people emails, Has a general email, Has people emails, Already in the database)", counts.wrongly_listed === 0 && counts.wrongly_hidden === 0);
   const s1Now = await summaryOf(rows.s1.rowId);
   check("found_at is set once: working the row again keeps it", s1Now.listed && new Date(s1Now.found_at).getTime() === new Date(s1Found).getTime());
+  check("the listing key is as before, domain|STATE|cityKey(city): listingKeyOf, which the projection now calls (C6/C7 key their own way)",
+    Boolean(s1Now.company_key) && s1Now.company_key === listingKeyOf({ domain: s1Now.domain, state: s1Now.state, city: s1Now.city }) &&
+      s1Now.company_key === `${s1Now.domain}|${String(s1Now.state).toUpperCase()}|${cityKey(s1Now.city)}`, s1Now.company_key);
   const twin = { ...company("s1", "Harborview Dental S1"), id: `cptest-${RUN}-twin` }; // a different AI Ark id, the same company and office
   const twinRow = await addRow(tG, twin, G);
   const t = await work(twinRow, { settings: SETTINGS });
@@ -1986,10 +1993,22 @@ async function partE(routes, c) {
   T.role = "manager";
   check("managers can't read the settings (403)", (await call(settings.GET)).status === 403);
   T.role = "admin";
+  // 162's three settings, set as an admin would set them in SQL: the sheet shows them read-only and never sends them.
+  await pool.query(`UPDATE enrich_settings SET value = value || $1::jsonb WHERE key = 'company_pipeline'`,
+    [JSON.stringify({ duplicates: { enabled: true, tags: [J] }, general_search_days: 45, bulk_write_limit_gib: 77 })]);
   const now = await call(settings.GET);
   // The sheet's own body: what the settings route answered, in the shape the sheet sends back (phases 2 and 3).
   const { settingsInputOf } = await srcModule("lib/companies/server.ts");
   const input = settingsInputOf(now.body.value);
+  const cpView = now.body.value?.company_pipeline ?? {};
+  check("the settings route gives 162's settings as the worker reads them: the duplicate check and its clients, the days, the bulk write limit",
+    cpView.duplicates?.enabled === true && JSON.stringify(cpView.duplicates?.tags) === JSON.stringify([J]) && cpView.general_search_days === 45 &&
+      cpView.bulk_write_limit_gib === 77, JSON.stringify(cpView));
+  const sentences = companyRecordSentences(cpView);
+  check("... and the sheet says them, read-only, after the memory days",
+    sentences.length === 3 && sentences[0].endsWith(`Now: on for 1 client: ${J}.`) && /not searched again for 45 days after a search/.test(sentences[1]) &&
+      /take 77 GiB or more/.test(sentences[2]), JSON.stringify(sentences));
+  check("the sheet's body never carries them", ["duplicates", "general_search_days", "bulk_write_limit_gib"].every((k) => !(k in input.company_pipeline)));
   const edit = (f = () => {}) => {
     const x = structuredClone(input);
     f(x);
@@ -2002,6 +2021,9 @@ async function partE(routes, c) {
   const cp = stored.find((r) => r.key === "company_pipeline")?.value;
   const models = stored.find((r) => r.key === "models")?.value;
   check("a save keeps what the sheet doesn't edit (memory_days, fit_score)", saved.status === 200 && cp?.memory_days?.website === 365 && "fit_score" in models && T.audits.some((x) => x.action === "enrich_settings"), JSON.stringify({ status: saved.status, cp }));
+  check("... and 162's settings as stored (the duplicate check, the days, the bulk write limit)",
+    cp?.duplicates?.enabled === true && JSON.stringify(cp?.duplicates?.tags) === JSON.stringify([J]) && cp?.general_search_days === 45 && cp?.bulk_write_limit_gib === 77 &&
+      read.company_pipeline.general_search_days === 45 && read.flagOn("company_duplicates", J) && !read.flagOn("company_duplicates", G), JSON.stringify(cp));
   check("... and the worker reads what was saved", read.company_pipeline.max_pull_size === 500 && read.company_pipeline.enabled === true);
   check("a save over a newer version is refused (409)", (await call(settings.PUT, { body: edit() })).status === 409);
   T.role = "manager";

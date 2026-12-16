@@ -31,6 +31,7 @@ import {
 import type { SharingClient } from "@/lib/sharing/types";
 import { LINKEDIN_ABOUT, LINKEDIN_ON_SCREENS, LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 import { newLeadBudget, nextBatchDay } from "../../../scripts/lib/new-leads/settings.mjs";
+import { companyRecordSentences } from "../../../scripts/lib/enrich/company-records-words.mjs";
 
 // The pipeline's settings (enrich_settings), admins only: company pulls, people
 // runs, personalisation and promotion into leads (with
@@ -86,6 +87,11 @@ import { newLeadBudget, nextBatchDay } from "../../../scripts/lib/new-leads/sett
 // offers, the split of the one size over its four stages, and the most hours
 // run 2 waits for the first pass. The lead runs' own settings in that row are
 // not on this sheet (an admin changes them in the SQL editor).
+// And, read-only after the memory days (migration 162): the duplicate check
+// and its clients (C6), the days a company's general email is not searched
+// again (C7), and the bulk scripts' write limit
+// (scripts/lib/enrich/company-records-words.mjs). The sheet never edits them,
+// and a save keeps them as stored.
 
 const NOT_SENT = "__not_sent"; // a Select item can't have an empty value
 
@@ -456,6 +462,8 @@ export function SettingsSheet({
   };
 
   const memory = state?.value.company_pipeline.memory_days;
+  // The duplicate check, the days before a general email is searched again and the bulk write limit (162): read-only.
+  const recordWords = state ? companyRecordSentences(state.value.company_pipeline) : [];
   const cp = form?.company_pipeline;
   const pp = form?.people_pipeline;
   const ps = form?.personalisation;
@@ -1289,6 +1297,11 @@ export function SettingsSheet({
                   ? ` Paid answers are reused across clients for ${memory.website} days (websites), ${memory.email} days (emails) and ${memory.nothing_found} days (nothing found).`
                   : ""}
               </p>
+              {recordWords.map((s) => (
+                <p key={s} className="text-[12px] leading-relaxed text-muted-foreground">
+                  {s}
+                </p>
+              ))}
 
               {errors.length > 0 && (
                 <ul className="space-y-1 rounded-xl bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">

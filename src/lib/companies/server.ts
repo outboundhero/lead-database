@@ -419,7 +419,8 @@ const PEOPLE_PER_COMPANY_MAX = 100;
 /**
  * Checks the settings sheet's edits (SettingsInput) and merges them into what
  * is stored: keys the sheet doesn't edit (memory_days, openai_prices,
- * fit_score, anything a later phase adds) are kept as stored. Returns the rows
+ * fit_score, 162's duplicates, general_search_days and bulk_write_limit_gib,
+ * anything a later phase adds) are kept as stored. Returns the rows
  * to save, or the errors; `changes` says what changed, for the audit log.
  * Validation as phase 1: anything out of range is refused with its reason,
  * never quietly replaced. linkedin_sources (migration 128) is optional: left

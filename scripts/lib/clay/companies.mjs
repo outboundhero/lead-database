@@ -64,11 +64,9 @@
 //
 // Plain JavaScript: the worker, the routes and the tests share it.
 
-import { parse } from "tldts";
 import { linkedinSettingsFor } from "../aiark/linkedin-settings.mjs";
 import { companyKeywordHit } from "../enrich/client-checks.mjs";
-import { DIRECTORY_BLOCKLIST } from "../enrich/company-template.mjs";
-import { companyDomainProblem } from "../enrich/domain.mjs";
+import { hostProblem, WEBSITE_BUILDERS } from "../enrich/domain.mjs";
 import { normTag } from "../enrich/settings.mjs";
 
 /**
@@ -109,54 +107,12 @@ const RECHECK_DAYS = 90;
 export const AT_COMPANIES_REASONS = Object.freeze(["firstPass", "noDomain", "goodLead", "inWork", "overlap", "recent", "blocked", "shared"]);
 
 /**
- * Website builders and other shared hosts, by registrable domain: a site
- * there is the platform's, never the business's own domain (fix 1: the
- * generic hosts of the design's q13.sql, beside DIRECTORY_BLOCKLIST and the
- * link pages of companyDomainProblem).
+ * The website builders (WEBSITE_BUILDERS) and the host check (hostProblem:
+ * not_a_domain, ip, directory, builder, link_page or subdomain) live in
+ * ../enrich/domain.mjs since C6/C7 (the company key reads them from that leaf
+ * module); exported here as before, unchanged, for run 2 and query.mjs.
  */
-export const WEBSITE_BUILDERS = Object.freeze([
-  "wixsite.com", "wix.com", "squarespace.com", "godaddysites.com", "weebly.com", "wordpress.com", "blogspot.com",
-  "myshopify.com", "webflow.io", "ueniweb.com", "site123.me", "jimdosite.com", "business.site", "square.site", "carrd.co",
-  "g.page", "fb.com",
-]);
-const DIRECTORIES = new Set(DIRECTORY_BLOCKLIST);
-const BUILDERS = new Set(WEBSITE_BUILDERS);
-
-/**
- * Is the host, or one of its parent domains, on the list?
- *
- * @param {string} host
- * @param {Set<string>} list
- */
-function onList(host, list) {
-  for (let h = host; h; h = h.includes(".") ? h.slice(h.indexOf(".") + 1) : "") {
-    if (list.has(h)) return true;
-  }
-  return false;
-}
-
-/**
- * Why a company's host can't be sent to Clay's company filter, or null when
- * it can: not_a_domain (nothing the public suffix list reads as a domain), ip,
- * directory (DIRECTORY_BLOCKLIST, or a page under it), builder
- * (WEBSITE_BUILDERS), link_page (companyDomainProblem), or subdomain (its
- * registrable domain is not the host: agents.example-brand.com).
- *
- * @param {unknown} host  a bare domain (enrich_companies.domain)
- * @returns {"not_a_domain" | "ip" | "directory" | "builder" | "link_page" | "subdomain" | null}
- */
-export function hostProblem(host) {
-  const h = typeof host === "string" ? host.trim().toLowerCase() : "";
-  if (!h) return "not_a_domain";
-  const p = parse(h);
-  if (p.isIp) return "ip";
-  if (!p.domain) return "not_a_domain";
-  if (onList(h, DIRECTORIES) || DIRECTORIES.has(p.domain)) return "directory";
-  if (onList(h, BUILDERS) || BUILDERS.has(p.domain)) return "builder";
-  if (companyDomainProblem(h)) return "link_page";
-  if (p.domain !== h) return "subdomain";
-  return null;
-}
+export { hostProblem, WEBSITE_BUILDERS };
 
 // A text naming a web address, reduced the way bareDomain (../enrich/domain.mjs)
 // reduces it: lower case, no scheme, no user, nothing after the host, no port,

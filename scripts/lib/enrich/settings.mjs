@@ -55,6 +55,24 @@
 // tab's Find People sheet, reads them all (start.mjs, query.mjs,
 // companies.mjs); lead runs make no run 2 yet, so run_size is only the size
 // the sheet offers run 2 at.
+//
+// company_pipeline holds three keys of C6 and C7 too (migration 162, which
+// writes each only when missing; a missing key reads as its default), shown
+// read-only on the settings sheet (company-records-words.mjs) and kept by
+// its saves:
+//   duplicates            {enabled, tags}, off for no client: the duplicate
+//                         check. flagOn('company_duplicates', tag): the
+//                         "Duplicate of" step claims the client's companies,
+//                         the engine stops paid steps on its duplicates, and
+//                         C7 lets another row of a company take its recorded
+//                         answer (C7 records every search whatever the switch)
+//   general_search_days   90 (0 to 3650; 0: no column is ever skipped, every
+//                         search still recorded): the days a company's
+//                         general email is not searched again
+//   bulk_write_limit_gib  78 (1 to 100,000 GiB): the bulk scripts' writes
+//                         (the backfill's, the seed's and the recompile's
+//                         --apply) refuse to start while the database and its
+//                         WAL take this much or more (headroom.mjs)
 
 import { createHash } from "node:crypto";
 
@@ -91,14 +109,30 @@ export const MODEL_SETTINGS = [
 /** The people tracks, in Spencer's order (D11): operations, then facility and office, then CEO or owner. */
 export const TRACKS = ["operations", "facility_office", "ceo"];
 
-/** Every switch flagOn() knows. The first four are the ones a template column can carry in config.flag. */
+/**
+ * Every switch flagOn() knows. The first four, and company_duplicates (the
+ * "Duplicate of" column, 162), are the ones a template column can carry in
+ * config.flag.
+ */
 export const FLAGS = [
   "people_pipeline", "ai_searches", "linkedin_profile_reads", "personalisation",
   "company_pipeline", "auto_buy", "promotion", "promotion_push", "fit_gate", "fit_scoring",
   "linkedin_sources", "linkedin_companies", "linkedin_people",
   "overlap_sharing", "share_push", "share_tag_writes", "weekly_topup", "topup_pull", "never_contact_inboxes",
   "aiark_clay_lists", "clay_search", "clay_companies", "clay_people",
+  "company_duplicates",
 ];
+
+/**
+ * C7's days (company_pipeline.general_search_days, 162) and the bulk write
+ * limit (company_pipeline.bulk_write_limit_gib, 162): each one's range. A
+ * stored value out of range, or not a number of the right kind (days are
+ * whole), reads as its default.
+ */
+export const COMPANY_RECORD_RANGES = Object.freeze({
+  general_search_days: Object.freeze({ min: 0, max: 3650 }),
+  bulk_write_limit_gib: Object.freeze({ min: 1, max: 100_000 }),
+});
 
 /** A sharing pool's name (overlap_sharing.pools), as fn_client_pool_value() reads it (134). */
 export const POOL_NAME = /^[a-z][a-z0-9_]{0,31}$/;
@@ -192,9 +226,10 @@ function frozen(v) {
 
 /**
  * What applies until the table says otherwise: the values migrations 124 to
- * 126, 128, 134 to 136 and 158 seed (126's fit settings, 128's LinkedIn ones,
- * 134 to 136's sharing, top-up and never-contact ones and 158's Clay searches
- * included, so the shape is the same before they are applied).
+ * 126, 128, 134 to 136, 158 and 162 seed (126's fit settings, 128's LinkedIn ones,
+ * 134 to 136's sharing, top-up and never-contact ones, 158's Clay searches
+ * and 162's duplicate check, days and bulk write limit included, so the shape
+ * is the same before they are applied).
  */
 export const SETTINGS_DEFAULTS = frozen({
   company_pipeline: {
@@ -205,6 +240,12 @@ export const SETTINGS_DEFAULTS = frozen({
     inboxes_per_company: 5,
     min_balance: 500,
     memory_days: { website: 365, email: 90, nothing_found: 30 },
+    /** C6 (162): the duplicate check, off, for no client. */
+    duplicates: { enabled: false, tags: [] },
+    /** C7 (162): a company's general email is not searched again for this many days (0: never skipped, still recorded). */
+    general_search_days: 90,
+    /** 162: the bulk scripts' writes refuse to start while the database and its WAL take this many GiB or more. */
+    bulk_write_limit_gib: 78,
   },
   people_pipeline: {
     enabled: false,
@@ -983,7 +1024,9 @@ function tracksOf(v) {
  * @typedef {{
  *   company_pipeline: { enabled: boolean, tags: string[], max_pull_size: number, linkedin_profile_reads: boolean,
  *                       inboxes_per_company: number, min_balance: number,
- *                       memory_days: { website: number, email: number, nothing_found: number } },
+ *                       memory_days: { website: number, email: number, nothing_found: number },
+ *                       duplicates: { enabled: boolean, tags: string[] }, general_search_days: number,
+ *                       bulk_write_limit_gib: number },
  *   people_pipeline: { enabled: boolean, tags: string[], auto_buy: boolean, ai_searches: boolean, ids_per_search: number,
  *                      pages_per_search: number, tries_per_track: number, max_people_per_run: number, recheck_days: number,
  *                      skip_company_when_held: boolean, min_balance: number },
@@ -1035,6 +1078,9 @@ export function settingsFrom(rows) {
 
   const cp = objectOr(byKey.get("company_pipeline"));
   const days = objectOr(cp.memory_days);
+  // 162: the duplicate check is a switch with its client list ({enabled, tags}); anything else stored there reads as off.
+  const dup = objectOr(cp.duplicates);
+  const RR = COMPANY_RECORD_RANGES;
   const company_pipeline = {
     enabled: bool(cp.enabled, D.company_pipeline.enabled),
     tags: tagsOf(cp.tags),
@@ -1045,6 +1091,9 @@ export function settingsFrom(rows) {
     memory_days: Object.fromEntries(
       Object.entries(D.company_pipeline.memory_days).map(([k, v]) => [k, whole(days[k], 1, 3650, v)])
     ),
+    duplicates: { enabled: bool(dup.enabled, D.company_pipeline.duplicates.enabled), tags: tagsOf(dup.tags) },
+    general_search_days: whole(cp.general_search_days, RR.general_search_days.min, RR.general_search_days.max, D.company_pipeline.general_search_days),
+    bulk_write_limit_gib: amount(cp.bulk_write_limit_gib, RR.bulk_write_limit_gib.min, RR.bulk_write_limit_gib.max, D.company_pipeline.bulk_write_limit_gib),
   };
 
   const pp = objectOr(byKey.get("people_pipeline"));
@@ -1249,6 +1298,10 @@ export function settingsFrom(rows) {
  *   clay_companies          company_pipeline and clay_search both on for the client (Find Companies from LinkedIn (Clay))
  *   clay_people             people_pipeline, company_pipeline and clay_search all on for the client (Find People from
  *                           LinkedIn (Clay): each person's company row is worked by the company pipeline)
+ *   company_duplicates      company_pipeline.duplicates enabled, tag on its tags (162): the "Duplicate of" step, the
+ *                           engine's gate on duplicates, and C7 sharing a recorded answer between rows of a company.
+ *                           Not tied to company pulls (it never starts a paid step). SQL twin:
+ *                           fn_enrich_switch_value_on(value -> 'duplicates', tag) on the company_pipeline row (129)
  * An unknown name throws, so a typo can't read as "off" silently.
  *
  * @param {Omit<PipelineSettings, "flagOn"> | PipelineSettings} settings  settingsFrom()'s value
@@ -1331,6 +1384,9 @@ export function flagOn(settings, name, tag, ctx = {}) {
       return flagOn(s, "company_pipeline", t) && flagOn(s, "clay_search", t);
     case "clay_people":
       return flagOn(s, "people_pipeline", t) && flagOn(s, "company_pipeline", t) && flagOn(s, "clay_search", t);
+    case "company_duplicates":
+      // Fails closed on a settings object made before 162 (no duplicates key).
+      return Boolean(t) && s.company_pipeline?.duplicates?.enabled === true && listed(s.company_pipeline?.duplicates?.tags);
     default:
       throw new Error(`Unknown switch "${name}"`);
   }

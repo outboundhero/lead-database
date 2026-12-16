@@ -17,9 +17,9 @@
 //
 // Nothing here reads or writes leads.
 
-import { cityKey } from "../aiark/geo.mjs";
 import { isLinkedinSource, LINKEDIN_LABELS } from "../aiark/linkedin-labels.mjs";
 import { CLAY_LABELS, isClaySource } from "../clay/labels.mjs";
+import { listingKeyOf } from "./company-key.mjs";
 import { COMPANY_TEMPLATE_V2 } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
 import { MAPS_SOURCE } from "./maps-place.mjs";
@@ -75,7 +75,8 @@ export function companySummaryV2(values, { waiting = false, failed = false } = {
     passes: v.passes_filters === true,
     never_contact: v.never_contact === true,
     outcome,
-    company_key: domain && state ? `${domain}|${state.toUpperCase()}|${cityKey(city)}` : null,
+    // The listing key (domain|STATE|cityKey), as before; the company key of C6 and C7 is another (company-key.mjs).
+    company_key: listingKeyOf({ domain, state, city }),
     search_text: [company, domain, city, state].filter(Boolean).join(" ").toLowerCase().slice(0, 1_000),
   };
 }

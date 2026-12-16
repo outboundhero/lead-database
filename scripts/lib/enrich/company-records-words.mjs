@@ -1,0 +1,86 @@
+// What the settings sheet says, read-only, of migration 162's three settings
+// on company_pipeline (scripts/lib/enrich/settings.mjs reads them): the
+// duplicate check (C6), the days a company's general email is not searched
+// again (C7), and the bulk write limit of the C6 and C7 scripts. None is
+// edited on the sheet; its saves keep them as stored.
+//
+// Plain JavaScript with no imports: the settings sheet (a client component),
+// the routes and the tests share it.
+
+/** "1 day", "90 days". */
+const days = (/** @type {number} */ n) => `${n.toLocaleString("en-US")} ${n === 1 ? "day" : "days"}`;
+/** "78", or "78.5" for a limit that is not whole. */
+const gibText = (/** @type {number} */ n) => (Number.isInteger(n) ? n.toLocaleString("en-US") : n.toFixed(2));
+
+/**
+ * @typedef {{ duplicates?: { enabled?: unknown, tags?: unknown } | null, general_search_days?: unknown,
+ *             bulk_write_limit_gib?: unknown }} CompanyRecordSettings
+ *   company_pipeline as settingsFrom reads it (only these keys are read here)
+ */
+
+/**
+ * The duplicate check (company_pipeline.duplicates): what it does, and for
+ * whom it is on now. Null when the setting is not there to read.
+ *
+ * @param {CompanyRecordSettings | null | undefined} cp
+ * @returns {string | null}
+ */
+export function duplicatesSentence(cp) {
+  const d = cp?.duplicates;
+  if (!d || typeof d !== "object") return null;
+  const tags = Array.isArray(d.tags) ? d.tags.filter((t) => typeof t === "string" && t) : [];
+  const what =
+    "Duplicate rows: a later row with the same name, city and state as an earlier row of the same client is marked " +
+    '"Duplicate of row N" and makes no paid step; nothing on it is deleted.';
+  if (d.enabled !== true) return `${what} Now: off: rows are not checked for duplicates.`;
+  if (!tags.length) return `${what} Now: on, but for no client yet: rows are not checked for duplicates.`;
+  return `${what} Now: on for ${tags.length === 1 ? "1 client" : `${tags.length.toLocaleString("en-US")} clients`}: ${tags.join(", ")}.`;
+}
+
+/**
+ * The 3-month rule (company_pipeline.general_search_days, C7). After the
+ * days, a row's own saved answer still counts: only a search asked for on
+ * purpose searches again (should-fix b). Another row of the company takes a
+ * recorded answer only for clients on the duplicate check (should-fix c).
+ * Null when the setting is not there to read.
+ *
+ * @param {CompanyRecordSettings | null | undefined} cp
+ * @returns {string | null}
+ */
+export function generalSearchSentence(cp) {
+  const n = cp?.general_search_days;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 0) return null;
+  if (n === 0) return "A company's general email is searched whenever its row needs it; searches are still recorded.";
+  return (
+    `A company's general email is not searched again for ${days(n)} after a search, even when nothing was found: ` +
+    "kept per company (name, city and state) inside each client. After that, a row's own saved answer still counts; " +
+    "the company is searched again only when its email search is re-run on purpose. Another row of the same company " +
+    "takes the recorded answer only for the clients on the duplicate check."
+  );
+}
+
+/**
+ * The bulk write limit (company_pipeline.bulk_write_limit_gib). Null when the
+ * setting is not there to read.
+ *
+ * @param {CompanyRecordSettings | null | undefined} cp
+ * @returns {string | null}
+ */
+export function bulkWriteSentence(cp) {
+  const n = cp?.bulk_write_limit_gib;
+  if (typeof n !== "number" || !Number.isFinite(n) || n <= 0) return null;
+  return (
+    "The scripts that write in bulk (marking today's duplicates, filling in past email searches, recompiling the " +
+    `Companies tables) don't start while the database and its WAL take ${gibText(n)} GiB or more. Their dry runs always work.`
+  );
+}
+
+/**
+ * The sheet's sentences, in order, leaving out any it can't read.
+ *
+ * @param {CompanyRecordSettings | null | undefined} cp
+ * @returns {string[]}
+ */
+export function companyRecordSentences(cp) {
+  return [duplicatesSentence(cp), generalSearchSentence(cp), bulkWriteSentence(cp)].filter((s) => typeof s === "string");
+}

@@ -235,6 +235,7 @@ import { ensurePipelineTables } from "./lib/enrich/templates.mjs";
 import {
   AT_COMPANIES_REASONS, AT_COMPANIES_SQL, AT_COMPANIES_TIMEOUT_MS, atCompaniesCounts, atCompaniesFor, atCompaniesRead, hostProblem, WEBSITE_BUILDERS,
 } from "./lib/clay/companies.mjs";
+import * as domainLists from "./lib/enrich/domain.mjs";
 import {
   CLAY_ASKS_LOCK_SQL, CLAY_ASKS_REQUEUE_LIMIT, CLAY_ASKS_REQUEUE_MINUTES, CLAY_ASKS_REQUEUE_SQL, CLAY_ASKS_SETTLE_LIMIT, CLAY_ASKS_SETTLE_MS, CLAY_ASKS_SETTLE_SQL,
   PEOPLE_IN_WORK, settleClayAsks, settleLogLine,
@@ -5029,6 +5030,8 @@ async function partP9() {
     same(got, hosts), JSON.stringify(got));
   check("the website builders of the design's list are all held back",
     ["wixsite.com", "squarespace.com", "godaddysites.com", "weebly.com", "wordpress.com", "blogspot.com", "myshopify.com", "webflow.io"].every((d) => WEBSITE_BUILDERS.includes(d)));
+  check("hostProblem and WEBSITE_BUILDERS are domain.mjs's own, moved there unchanged for the company key (C6/C7) and exported here as before",
+    hostProblem === domainLists.hostProblem && WEBSITE_BUILDERS === domainLists.WEBSITE_BUILDERS && Object.isFrozen(WEBSITE_BUILDERS) && WEBSITE_BUILDERS.length === 17);
   check("the reasons, in the order they are tried", same(AT_COMPANIES_REASONS, ["firstPass", "noDomain", "goodLead", "inWork", "overlap", "recent", "blocked", "shared"]) &&
     AT_COMPANIES_TIMEOUT_MS === 5_000);
 
