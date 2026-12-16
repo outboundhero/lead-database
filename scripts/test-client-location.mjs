@@ -6,7 +6,9 @@
 // made-up clients XQ2A to XQ2G with made-up rules (real US and Canadian place
 // names from the geo reference), a made-up originals variant (the fixtures),
 // and removes all of it at the end. It applies migration 163 (idempotent) and
-// leaves it applied.
+// leaves it applied. Until 163 is on main, back it out after the run, under
+// the same lock (scripts/fixtures/migration-163.mjs back-out): the local
+// database is shared, and main's test-aiark C4 checks 066's send gate.
 //
 //   node --env-file=.env.local scripts/test-client-location.mjs
 //
@@ -49,6 +51,7 @@ import pg from "pg";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
+import { backOutStatements, ENTRY_066_MD5 } from "./fixtures/migration-163.mjs";
 import { CITY_ALIASES, MANHATTAN_ID } from "./lib/city-aliases.mjs";
 import { cityKey } from "./lib/aiark/geo.mjs";
 import { ck } from "./lib/lead-places.mjs";
@@ -178,7 +181,6 @@ async function setup() {
 // ── G. Migration 163 ───────────────────────────────────────────────────────
 
 const M163 = "supabase/migrations/163_city_aliases_accents.sql";
-const ENTRY_066_MD5 = "6e535d130ba933deac1715fcb981a268"; // fn_location_entry_condition as 066 made it
 const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const idsOf = (v) => (Array.isArray(v) ? v.map(Number) : v);
 /** The reference's ids of a city key in a state, as 066 read an entry (no alias). */
@@ -210,13 +212,16 @@ async function partG() {
     same(s1, s2) && s1.gate !== ENTRY_066_MD5 && s1.rows?.length === CITY_ALIASES.length, JSON.stringify({ s1, s2 }));
 
   const rows = await all(
-    `SELECT x.country_code AS country, x.state_code AS state, x.alias_key AS alias, x.geoname_id::int AS id, g.city_key AS key
+    `SELECT x.country_code AS country, x.state_code AS state, x.alias_key AS alias, x.geoname_id::int AS id, g.city_key AS key, g.city AS name
        FROM geo_city_aliases x JOIN geo_locations g ON g.geoname_id = x.geoname_id ORDER BY 1, 2, 3`
   );
-  const listed = [...CITY_ALIASES].map((a) => ({ ...a })).sort((a, b) => (`${a.country}|${a.state}|${a.alias}` < `${b.country}|${b.state}|${b.alias}` ? -1 : 1));
-  check("geo_city_aliases holds exactly the JavaScript list (CITY_ALIASES), each with its place's own key: New York City and The Bronx in NY",
-    same(rows, listed) && listed.some((a) => a.alias === "newyork" && a.id === 5128581 && a.key === "newyorkcity") &&
-      listed.some((a) => a.alias === "bronx" && a.id === 5110266 && a.key === "thebronx"),
+  // The table's columns of the list, with the place's name in the reference (the spelling, the text leads keep, is the JavaScript's own).
+  const listed = [...CITY_ALIASES].map(({ country, state, alias, id, key, name }) => ({ country, state, alias, id, key, name }))
+    .sort((a, b) => (`${a.country}|${a.state}|${a.alias}` < `${b.country}|${b.state}|${b.alias}` ? -1 : 1));
+  check("geo_city_aliases holds exactly the JavaScript list (CITY_ALIASES), each with its place's own key and name: New York City and The Bronx in NY",
+    same(rows, listed) && listed.some((a) => a.alias === "newyork" && a.id === 5128581 && a.key === "newyorkcity" && a.name === "New York City") &&
+      listed.some((a) => a.alias === "bronx" && a.id === 5110266 && a.key === "thebronx" && a.name === "The Bronx") &&
+      CITY_ALIASES.every((a) => cityKey(a.spelling) === a.alias),
     JSON.stringify({ rows, listed }));
 
   const names = ["Île-des-Chênes", "Ile des Chênes", " St. Paul ", "MONTRÉAL", "Cañon City", "New  York", "O'Fallon", "Winston-Salem",
@@ -266,9 +271,9 @@ async function partG() {
   check("server-only: RLS on with no policy, nothing for anon or authenticated, the functions for service_role",
     open.rls === true && open.policies === 0 && open.readable === false && open.callable === false && open.service === true, JSON.stringify(open));
 
-  // The back-out exactly as the file's comment gives it (066's entry function, then the drops), in a transaction that is rolled back.
-  const def066 = /CREATE OR REPLACE FUNCTION public\.fn_location_entry_condition[\s\S]*?\n\$fn\$;/.exec(source("supabase/migrations/066_location_targeting.sql"))?.[0];
-  const drops = file.split("\n").map((l) => /^--\s{3}(DROP \S.*;)$/.exec(l)?.[1]).filter(Boolean);
+  // The back-out exactly as the file's comment gives it (066's entry function, then the drops), in a
+  // transaction that is rolled back: the statements scripts/fixtures/migration-163.mjs back-out runs.
+  const [def066, ...drops] = backOutStatements();
   const c = await pool.connect();
   let inside = null;
   try {

@@ -12,6 +12,11 @@
  * result through the REAL fn_lead_filter_conditions in Postgres and counts, so
  * it exercises the whole path rather than a reimplementation of it.
  *
+ * Its last part (migration 163) writes made-up leads that an alias or the ZIP
+ * rule placed and checks the City chip takes them: on the local database only
+ * (removed at the end; skipped anywhere else). 163 must be applied there
+ * (scripts/fixtures/migration-163.mjs apply).
+ *
  *   npx tsx scripts/test-client-targeting.mts            # all clients
  *   npx tsx scripts/test-client-targeting.mts BBS ABM    # named clients
  */
@@ -22,6 +27,7 @@ import { buildRpcFilters } from "../src/lib/filters/build-rpc-filters";
 import type { TargetingPatch } from "../src/lib/hooks/use-filters";
 import type { LocationTargetEntry } from "../src/types/filters";
 import { cityKeyIn } from "./lib/aiark/geo.mjs";
+import { CITY_ALIASES, keptSpellings, MANHATTAN_ID } from "./lib/city-aliases.mjs";
 
 const DB = process.env.DATABASE_URL;
 if (!DB) throw new Error("DATABASE_URL is required");
@@ -209,6 +215,98 @@ async function main() {
     const total = Number(r.total), oos = Number(r.out_of_state), off = Number(r.off_target);
     ok(`${t.client_tag}: 0 out-of-state leads (of ${total.toLocaleString()} matched)`, oos === 0, `${oos.toLocaleString()} outside ${coveredStates.join("/")}`);
     ok(`${t.client_tag}: every matched lead resolves to a targeted city+state`, off === 0, `${off.toLocaleString()} off-target`);
+  }
+
+  // ---- Leads an alias or the ZIP rule placed (migration 163) ----------------
+  // Through an alias or the ZIP rule the location job keeps a lead's city as
+  // written: "New York" on Manhattan by its ZIP, "New york" on New York City,
+  // "Bronx" on The Bronx. The City chip (an exact, case-blind match on that
+  // text, next to the pairs) must hold those texts too, or the Leads page, its
+  // counts, exports and push batches drop leads the send gate takes. Made-up
+  // leads under a made-up domain and made-up rules (no client of the database);
+  // the leads are removed at the end. It writes, so the local database only:
+  // anywhere else the part is skipped and the rest of this file stays read-only.
+  console.log(`\n── leads an alias or the ZIP rule placed (163) ──`);
+  if (!["127.0.0.1", "localhost"].includes(new URL(String(DB)).hostname)) {
+    console.log("  (skipped: it writes made-up leads, so it runs on the local database only)");
+  } else {
+    ok('keptSpellings: New York City and "New York" for New York City, "New York" for Manhattan (the ZIP rule), The Bronx and "Bronx" for The Bronx, nothing elsewhere',
+      JSON.stringify([
+        keptSpellings("US", "NY", "newyorkcity"), keptSpellings("US", "NY", "manhattan"), keptSpellings("US", "NY", "thebronx"),
+        keptSpellings("US", "TX", "newyork"), keptSpellings("US", "NY", "brooklyn"), keptSpellings("US", "TX", "manhattan"),
+      ]) === JSON.stringify([["New York City", "New York"], ["New York"], ["The Bronx", "Bronx"], [], [], []]));
+
+    const DOMAIN = "ctt163.example";
+    const NYC = CITY_ALIASES.find((a) => a.alias === "newyork")!.id;
+    const BRONX = CITY_ALIASES.find((a) => a.alias === "bronx")!.id;
+    const { rows: [ref] } = await tq<{ tx: string | null; austin: string | null }>(
+      `select (select g.geoname_id from geo_locations g where g.geoname_id = any(fn_city_ids('US', 'TX', 'New York'))
+                order by g.population desc nulls last, g.geoname_id limit 1)::text as tx,
+              (select g.geoname_id from geo_locations g where g.geoname_id = any(fn_city_ids('US', 'TX', 'Austin'))
+                order by g.population desc nulls last, g.geoname_id limit 1)::text as austin`);
+    // name, city text, state, ZIP, the place the location job gives it
+    const leads: Array<[string, string, string, string | null, number | string | null]> = [
+      ["manhattan-zip", "New York", "NY", "10013", MANHATTAN_ID],
+      ["manhattan-name", "Manhattan", "NY", null, MANHATTAN_ID],
+      ["nyc-alias", "New york", "NY", null, NYC],
+      ["nyc-alias-zip", "NEW YORK", "NY", "11201", NYC],
+      ["nyc-name", "New York City", "NY", null, NYC],
+      ["bronx-alias", "Bronx", "NY", "10451", BRONX],
+      ["bronx-name", "The Bronx", "NY", null, BRONX],
+      ["tx-newyork", "New York", "TX", null, ref.tx],
+      ["tx-austin", "Austin", "TX", null, ref.austin],
+    ];
+    const clean = () => tq(`delete from leads where email like $1`, [`%@${DOMAIN}`]);
+    await clean();
+    try {
+      for (const [n, city, st, zip, loc] of leads) {
+        await tq(
+          `insert into leads (email, company, city, state, country, state_code, country_code, postal_code, location_id, location_status, location_source)
+           values ($1, 'ctt163 test', $2, $3, 'USA', $3, 'US', $4, $5::bigint, 'resolved', 'source')`,
+          [`${n}@${DOMAIN}`, city, st, zip, loc]);
+      }
+      const rowFor = (include: LocationTargetEntry[]): TargetingRow =>
+        ({ client_tag: "CTT163", include_locations: include, exclude_locations: [], include_terms: [], exclude_terms: [] });
+      /** The made-up leads the Leads page's filters take: the reducer's state through buildRpcFilters and fn_lead_filter_conditions. */
+      const takes = async (s: ReturnType<typeof applied>) => {
+        const rpc = buildRpcFilters(normalizeFilterState({
+          ...DEFAULT_FILTER_STATE,
+          locationTargets: s.locationTargets,
+          location: { ...DEFAULT_FILTER_STATE.location, state: s.location.state, city: s.location.city },
+        } as never));
+        const { rows: [{ w }] } = await tq<{ w: string }>(`select array_to_string(fn_lead_filter_conditions($1::jsonb), ' AND ') as w`, [JSON.stringify(rpc)]);
+        const { rows } = await tq<{ n: string }>(
+          `select split_part(l.email, '@', 1) as n from leads l where ${w} and l.email like $1 order by 1`, [`%@${DOMAIN}`]);
+        return rows.map((r) => r.n);
+      };
+      const cases: Array<[string, LocationTargetEntry[], string[], string[]]> = [
+        ["a Manhattan entry", [{ country: "US", state: "NY", city: "Manhattan" }], ["manhattan-name", "manhattan-zip"], ["manhattan-name"]],
+        ["a New York City entry", [{ country: "US", state: "NY", city: "New York City" }], ["nyc-alias", "nyc-alias-zip", "nyc-name"], ["nyc-name"]],
+        ["an entry spelled New York, NY", [{ country: "US", state: "NY", city: "New York" }], ["nyc-alias", "nyc-alias-zip", "nyc-name"], ["nyc-alias", "nyc-alias-zip"]],
+        ["a The Bronx entry", [{ country: "US", state: "NY", city: "The Bronx" }], ["bronx-alias", "bronx-name"], ["bronx-name"]],
+        ["Texas' New York", [{ country: "US", state: "TX", city: "New York" }], ["tx-newyork"], ["tx-newyork"]],
+        ["Manhattan and New York City together", [{ country: "US", state: "NY", city: "Manhattan" }, { country: "US", state: "NY", city: "New York City" }],
+          ["manhattan-name", "manhattan-zip", "nyc-alias", "nyc-alias-zip", "nyc-name"], ["manhattan-name", "nyc-name"]],
+      ];
+      for (const [label, include, want, namesOnly] of cases) {
+        const s = applied(rowFor(include));
+        const got = await takes(s);
+        ok(`${label}: the City chip [${s.location.city.include.join(", ")}] and the pairs take ${want.join(", ")}`,
+          JSON.stringify(got) === JSON.stringify(want), `took ${got.join(", ") || "none"}`);
+        // What the chip took before 163's texts were added: the entries' own names only.
+        const before = await takes({ ...s, location: { ...s.location, city: { ...s.location.city, include: include.map((e) => e.city as string) } } });
+        ok(`... with the entries' names alone the chip would take only ${namesOnly.join(", ")} (the check sees the drop)`,
+          JSON.stringify(before) === JSON.stringify(namesOnly), `took ${before.join(", ") || "none"}`);
+        const back = filterReducer(s, { type: "REMOVE_CLIENT_TARGETING", patch: patchFor(rowFor(include)) } as never);
+        ok("... and deselecting takes every name back out", back.location.city.include.length === 0 && back.locationTargets.include.length === 0,
+          back.location.city.include.join(", "));
+      }
+      const both = applied(rowFor(cases[5][1]));
+      ok('"New York" is in the chip once for Manhattan and New York City together',
+        both.location.city.include.filter((c) => c.toLowerCase() === "new york").length === 1, both.location.city.include.join(", "));
+    } finally {
+      await clean();
+    }
   }
 
   await db.end();

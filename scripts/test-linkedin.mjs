@@ -10,7 +10,7 @@
 //   LITEST_TMP=<a folder outside the repo> node --env-file=.env.local scripts/test-linkedin.mjs
 //
 // Stop the enrichment worker first. Migrations 125 to 128 and 163 (city
-// aliases, accents; scripts/test-client-location.mjs applies it) must be in the
+// aliases, accents; scripts/fixtures/migration-163.mjs applies it) must be in the
 // local database. Nothing here reaches a network: AI Ark answers only through the
 // demo transport, and fetch is replaced for the whole run and refuses every
 // address (the worker spawned once in C9 gets the same rule). The routes run

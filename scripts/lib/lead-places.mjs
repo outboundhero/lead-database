@@ -249,6 +249,43 @@ export function placeByCity(ref, r) {
   return { update: { id: r.id, stateName: null, stateCode: null, countryDisp: null, countryCode: null, status: "unresolved" }, outcome: "unresolved" };
 }
 
+/** A city in its state as one string: the keys of cityIdOf's answer. */
+export const cityTriple = (country, state, city) => `${country}|${state}|${city}`;
+
+/**
+ * The geoname id of each city in its state (codes), read as the send gate reads
+ * an entry (fn_city_ids, migration 163: accents folded, then the state's
+ * aliases, so "New York" in NY is New York City), the most populous match then
+ * the lowest id; one read per 5,000 cities. A city the reference doesn't hold
+ * there is left out. For text that names a city with no id yet (the company
+ * inference's propagated and cached cities).
+ *
+ * @param {(text: string, params?: unknown[]) => Promise<{ rows: any[] }>} query
+ * @param {Array<{ country: string, state: string, city: string }>} places
+ * @returns {Promise<Map<string, number>>} keyed cityTriple(country, state, city)
+ */
+export async function cityIdOf(query, places) {
+  const list = [...new Map(places.map((p) => [cityTriple(p.country, p.state, p.city), p])).values()];
+  const out = new Map();
+  for (let i = 0; i < list.length; i += 5000) {
+    const part = list.slice(i, i + 5000);
+    const { rows } = await query(
+      `SELECT u.i::int AS i,
+              (SELECT g.geoname_id FROM geo_locations g
+                WHERE g.geoname_id = ANY(fn_city_ids(u.country, u.state, u.city))
+                ORDER BY g.population DESC NULLS LAST, g.geoname_id LIMIT 1) AS id
+         FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS u(country, state, city, i)`,
+      [part.map((p) => p.country), part.map((p) => p.state), part.map((p) => p.city)]
+    );
+    for (const r of rows) {
+      if (r.id == null) continue;
+      const p = part[r.i - 1];
+      out.set(cityTriple(p.country, p.state, p.city), Number(r.id));
+    }
+  }
+  return out;
+}
+
 /**
  * The passes' writes, one statement, in lead id order: the cron and a
  * promotion's placement can write the same new leads at the same moment, and

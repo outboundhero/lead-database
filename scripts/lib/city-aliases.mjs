@@ -20,10 +20,14 @@
 // checks that the two are equal. Keys are city keys: accents folded, a-z only
 // (cityKey in scripts/lib/aiark/geo.mjs, ck in scripts/lib/lead-places.mjs).
 
-/** Each alias: the key as written in its country and state, the place it names, and that place's own key. */
+/**
+ * Each alias: the key as written in its country and state, the place it names,
+ * that place's own key and its name in the reference, and the alias as leads
+ * write it (a lead the alias places keeps that text, any case: keptSpellings).
+ */
 export const CITY_ALIASES = Object.freeze([
-  Object.freeze({ country: "US", state: "NY", alias: "newyork", id: 5128581, key: "newyorkcity" }),
-  Object.freeze({ country: "US", state: "NY", alias: "bronx", id: 5110266, key: "thebronx" }),
+  Object.freeze({ country: "US", state: "NY", alias: "newyork", id: 5128581, key: "newyorkcity", name: "New York City", spelling: "New York" }),
+  Object.freeze({ country: "US", state: "NY", alias: "bronx", id: 5110266, key: "thebronx", name: "The Bronx", spelling: "Bronx" }),
 ]);
 
 const BY_PLACE = new Map(CITY_ALIASES.map((a) => [`${a.country}|${a.state}|${a.alias}`, a]));
@@ -39,8 +43,9 @@ export function cityAlias(country, state, key) {
   return BY_PLACE.get(`${country}|${state}|${key}`) ?? null;
 }
 
-/** Manhattan's geoname id. */
+/** Manhattan's geoname id, and its own key in NY (the reference's name, "Manhattan"). */
 export const MANHATTAN_ID = 5125771;
+export const MANHATTAN_KEY = "manhattan";
 
 /**
  * Manhattan's ZIP codes: every NY postal code whose county is New York in the
@@ -95,4 +100,28 @@ export function zipPlace(country, state, key, postal) {
   if (!zipDecides(country, state, key)) return null;
   const zip = String(postal ?? "").replace(/^ +| +$/g, "").slice(0, 5);
   return ZIPS.has(zip) ? MANHATTAN_ID : null;
+}
+
+/**
+ * The city texts a lead on a place an alias or the ZIP rule reaches may hold,
+ * whatever an entry for that place is spelled. Through an alias or the ZIP rule
+ * the location job keeps a lead's city as written, so a "New York" lead is on
+ * New York City, or on Manhattan by its ZIP, and a "Bronx" lead on The Bronx;
+ * a lead whose name matched holds the reference's name ("New York City", "The
+ * Bronx"). A match on the city text that must agree with the place (the Leads
+ * page's City chip next to the client's pairs, src/lib/hooks/use-filters.ts)
+ * needs them all. Empty for any other place. The common spelling only: the
+ * text is kept in any case ("New york"), which a case-blind match covers, but
+ * a rarer form ("New-York") is not listed.
+ *
+ * @param {string | null | undefined} country  code, upper case
+ * @param {string | null | undefined} state  code, upper case
+ * @param {string} key  the place's own key in its state (cityKeyIn: "New York City" and "New York" in NY are both "newyorkcity")
+ * @returns {string[]}
+ */
+export function keptSpellings(country, state, key) {
+  const out = CITY_ALIASES.filter((a) => a.country === country && a.state === state && a.key === key).flatMap((a) => [a.name, a.spelling]);
+  const zipAlias = CITY_ALIASES.find((a) => zipDecides(a.country, a.state, a.alias));
+  if (zipAlias && country === zipAlias.country && state === zipAlias.state && key === MANHATTAN_KEY) out.push(zipAlias.spelling);
+  return [...new Set(out)];
 }

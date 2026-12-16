@@ -15,11 +15,13 @@ import { zipDecides, zipPlace } from "../../../../../scripts/lib/city-aliases.mj
 //   * category/subcategory/additional_category edits stamp category_source =
 //     'manual', which the categorize worker and the Clay import both refuse to
 //     overwrite.
-//   * city/state edits RE-RESOLVE location_id / state_code / country_code
-//     synchronously against the geo reference. Targeting matches those derived
-//     columns, never the free-text ones, so leaving them alone would keep
-//     targeting the old place — and merely NULLing them would hide the lead
-//     from city targeting until the location worker's WEEKLY cron caught up.
+//   * city/state/country edits RE-RESOLVE location_id / state_code /
+//     country_code synchronously against the geo reference. Targeting matches
+//     those derived columns, never the free-text ones, so leaving them alone
+//     would keep targeting the old place — and merely NULLing them would hide
+//     the lead from city targeting until the location worker's WEEKLY cron
+//     caught up. A ZIP edit of a "New York", NY lead re-reads only its place in
+//     that state (New York City or Manhattan, by the ZIP).
 //   * every change is written to lead_history with a field-level diff, so the
 //     History section of the panel shows who changed what.
 
@@ -41,6 +43,50 @@ const CATEGORY_FIELDS = new Set(["category", "subcategory", "additional_category
 const LOCATION_FIELDS = new Set(["city", "state", "country"]);
 const COUNTRY_PRIORITY = ["US", "CA", "AU", "NZ", "GB", "IE"];
 
+// A country as its code. The country column holds text: the location job and
+// the company inference write supported_countries.display_name ("USA"), and
+// imports write what the source said ("United States", "U.S.A."). Read as the
+// AI Ark tab reads a country (scripts/lib/aiark/geo.mjs loadGeo): a code, a
+// name or a display name of supported_countries, else a country alias
+// (location_aliases), compared by their city keys (fn_city_key, 163). Null for
+// none.
+async function countryCodeOf(text: string | null): Promise<string | null> {
+  const key = cityKey(text);
+  if (!key) return null;
+  const { rows } = await getPool().query(
+    `SELECT x.code FROM (
+       SELECT s.code, 1 AS o FROM supported_countries s
+        WHERE $1 IN (fn_city_key(s.code), fn_city_key(s.name), fn_city_key(s.display_name))
+       UNION ALL
+       SELECT a.country_code, 2 FROM location_aliases a
+        WHERE a.level = 'country' AND a.alias_key = $1 AND a.country_code IS NOT NULL
+     ) x ORDER BY x.o, x.code LIMIT 1`,
+    [key]
+  );
+  return rows.length ? (rows[0].code as string) : null;
+}
+
+// A city in a known state (codes), as the location job reads it
+// (scripts/lib/lead-places.mjs): a Manhattan ZIP first, then the gate's own
+// lookup (fn_city_ids, migration 163: accents folded, then the state's
+// aliases), the most populous match then the lowest id. The reference's
+// spelling comes back only when the name itself matched: through a ZIP or an
+// alias the city text is kept. Null when the reference holds no such city there.
+async function cityPlace(countryCode: string, stateCode: string, city: string, postal: string | null) {
+  const key = cityKey(city);
+  const byZip = zipPlace(countryCode, stateCode, key, postal);
+  if (byZip) return { location_id: byZip, canonical_city: null as string | null };
+  const { rows } = await getPool().query(
+    `SELECT g.geoname_id, g.city, g.city_key FROM geo_locations g
+      WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))
+      ORDER BY g.population DESC NULLS LAST, g.geoname_id
+      LIMIT 1`,
+    [countryCode, stateCode, city.trim()]
+  );
+  if (!rows.length) return null;
+  return { location_id: Number(rows[0].geoname_id), canonical_city: rows[0].city_key === key ? (rows[0].city as string) : null };
+}
+
 // Re-resolve the geo columns targeting actually matches on, synchronously.
 //
 // Targeting never reads the free-text city/state columns: a city entry becomes
@@ -49,6 +95,9 @@ const COUNTRY_PRIORITY = ["US", "CA", "AU", "NZ", "GB", "IE"];
 // those derived columns untouched would keep targeting the OLD place, and one
 // that merely NULLs them would leave the lead invisible to city targeting until
 // the location worker next runs — which is a WEEKLY cron. Hence: resolve here.
+//
+// `country` is the country as a code when known (see the PATCH below), else as
+// typed; a text no country has still restricts the state to nothing, as before.
 async function resolveLocation(city: string | null, state: string | null, country: string | null, postal: string | null) {
   const pool = getPool();
   const out = {
@@ -81,28 +130,10 @@ async function resolveLocation(city: string | null, state: string | null, countr
   }
 
   if (city && out.state_code && out.country_code) {
-    // As the location job reads the city (scripts/lib/lead-places.mjs): a
-    // Manhattan ZIP first, then the gate's own lookup (fn_city_ids, migration
-    // 163: accents folded, then the state's aliases), the most populous match
-    // then the lowest id. The reference's spelling is written only when the
-    // name itself matched: through a ZIP or an alias the city text is kept.
-    const key = cityKey(city);
-    const byZip = zipPlace(out.country_code, out.state_code, key, postal);
-    if (byZip) {
-      out.location_id = byZip;
-      out.location_status = "resolved";
-      return out;
-    }
-    const { rows } = await pool.query(
-      `SELECT g.geoname_id, g.city, g.city_key FROM geo_locations g
-        WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))
-        ORDER BY g.population DESC NULLS LAST, g.geoname_id
-        LIMIT 1`,
-      [out.country_code, out.state_code, city.trim()]
-    );
-    if (rows.length) {
-      out.location_id = Number(rows[0].geoname_id);
-      out.canonical_city = rows[0].city_key === key ? (rows[0].city as string) : null;
+    const place = await cityPlace(out.country_code, out.state_code, city, postal);
+    if (place) {
+      out.location_id = place.location_id;
+      out.canonical_city = place.canonical_city;
       out.location_status = "resolved";
     }
     // City typed but not found in the reference -> stays 'partial': the state
@@ -178,11 +209,37 @@ export async function PATCH(request: NextRequest) {
   const b = before as Record<string, unknown>;
   const nextCity = (patch.city !== undefined ? patch.city : (b.city as string | null)) || null;
   const nextPostal = (patch.postal_code !== undefined ? patch.postal_code : (b.postal_code as string | null)) || null;
-  const zipMoves = "postal_code" in changed && zipDecides(b.country_code as string | null, b.state_code as string | null, cityKey(nextCity));
-  if (zipMoves || Object.keys(changed).some((k) => LOCATION_FIELDS.has(k))) {
-    const nextState = (patch.state !== undefined ? patch.state : (b.state as string | null)) || null;
-    const nextCountry = (patch.country !== undefined ? patch.country : (b.country as string | null)) || null;
+  const storedCountry = (b.country_code as string | null) || null;
+  const storedState = (b.state_code as string | null) || null;
+  const placeEdited = Object.keys(changed).some((k) => LOCATION_FIELDS.has(k));
+  // A ZIP edit alone moves only a "New York", NY lead, whose ZIP decides between
+  // New York City and Manhattan (the ZIP rule, 163), and only within its own
+  // state: its codes stay, and so does the source of its place, so a
+  // company-inferred lead stays one for the clients that refuse those
+  // (client_targeting.allow_inferred_location).
+  const zipOnly = !placeEdited && "postal_code" in changed && nextCity !== null && storedCountry !== null && storedState !== null &&
+    zipDecides(storedCountry, storedState, cityKey(nextCity));
+  if (zipOnly) {
     try {
+      const place = await cityPlace(storedCountry, storedState, nextCity, nextPostal);
+      update.location_id = place?.location_id ?? null;
+      update.location_status = place ? "resolved" : "partial";
+      locationNote = " (location re-resolved from the ZIP)";
+    } catch (e) {
+      // Nothing of the place is wiped on a failed read: it stays as it was.
+      console.error("lead edit: ZIP re-read failed", e instanceof Error ? e.message : e);
+      locationNote = " (ZIP saved; its place could not be re-read, so it stays as it was)";
+    }
+  } else if (placeEdited) {
+    const nextState = (patch.state !== undefined ? patch.state : (b.state as string | null)) || null;
+    // The country as a code: the text typed when the country was edited, else
+    // the lead's own text ("USA", as the location job writes it), read by
+    // countryCodeOf; a stored text no country has falls back to the stored
+    // code; a typed one no country has stays as typed (it finds no state).
+    const countryText = (patch.country !== undefined ? patch.country : (b.country as string | null)) || null;
+    try {
+      const code = countryText ? await countryCodeOf(countryText) : null;
+      const nextCountry = code ?? (patch.country === undefined ? storedCountry : null) ?? countryText;
       const geo = await resolveLocation(nextCity, nextState, nextCountry, nextPostal);
       update.location_id = geo.location_id;
       update.state_code = geo.state_code;

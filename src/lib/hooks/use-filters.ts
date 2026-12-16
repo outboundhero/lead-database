@@ -17,6 +17,8 @@ import {
   DEFAULT_FILTER_STATE,
   normalizeFilterState,
 } from "@/types/filters";
+import { cityKeyIn } from "../../../scripts/lib/aiark/geo.mjs";
+import { keptSpellings } from "../../../scripts/lib/city-aliases.mjs";
 
 // Everything one client tag's targeting rules contribute to the filters —
 // applied as a unit on tag select and removed as a unit on deselect.
@@ -52,8 +54,29 @@ export interface TargetingPatch {
 
 // Bare city names. DISPLAY value for the City chip only — never the sole
 // location filter, since a bare name matches that city in EVERY state.
-const entryCities = (entries: LocationTargetEntry[]) =>
-  entries.filter((e) => e.city).map((e) => e.city as string);
+//
+// With each name come the texts a lead on that place may hold (migration 163,
+// keptSpellings in scripts/lib/city-aliases.mjs): the location job keeps a
+// lead's city as written when an alias or the ZIP rule places it, so a
+// "New York" lead is on New York City or (by its ZIP) Manhattan and a "Bronx"
+// lead on The Bronx. Without them the chip, an exact match on the text, would
+// drop those leads although the pairs take them. Case-blind, each name once.
+const entryCities = (entries: LocationTargetEntry[]) => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const e of entries) {
+    if (!e.city) continue;
+    const country = String(e.country ?? "").trim().toUpperCase();
+    const state = String(e.state ?? "").trim().toUpperCase();
+    const kept: string[] = state ? keptSpellings(country, state, cityKeyIn(country, state, e.city)) : [];
+    for (const name of [e.city, ...kept]) {
+      if (seen.has(name.toLowerCase())) continue;
+      seen.add(name.toLowerCase());
+      out.push(name);
+    }
+  }
+  return out;
+};
 
 // Every state a client covers, whether named by a city entry or a state entry.
 // DISPLAY value for the State chip — see the TargetingPatch note above.
@@ -215,7 +238,9 @@ export function filterReducer(state: FilterState, action: FilterAction): FilterS
             // exact city+state pairs, so these bare names are a superset and
             // remove nothing except rows whose city TEXT contradicts their
             // resolved location (23 rows for BBS, e.g. text "Austin" on a lead
-            // that resolves to Las Vegas, NV). They must never be the ONLY
+            // that resolves to Las Vegas, NV). A text an alias or the ZIP rule
+            // kept ("New York" on Manhattan) is no contradiction: entryCities
+            // adds it (163). They must never be the ONLY
             // location filter — that was the 2026-08-19 wrong-state bug.
             include: mergeStrings(state.location.city.include, entryCities(action.patch.locations.include)),
             ...(entryCities(action.patch.locations.include).length && state.location.city.include.length === 0

@@ -16,12 +16,17 @@ import "dotenv/config";
  *
  * Everything written is tagged location_source='company-<tier>' so clients
  * can opt out of inferred locations (client_targeting.allow_inferred_location).
+ * A lead is written 'resolved' only with a geoname id: a city found with none
+ * (propagated from partial leads, or cached so) is looked up as the send gate
+ * reads it (fn_city_ids, migration 163), and stays 'partial' when the
+ * reference doesn't hold it.
  *
  * Usage: node --env-file=.env.local scripts/infer-company-locations.mjs
  *          [--dry-run] [--skip-ai] [--ai-limit=N]
  */
 
 import pg from "pg";
+import { cityIdOf, cityTriple } from "./lib/lead-places.mjs";
 
 const DRY = process.argv.includes("--dry-run");
 const SKIP_AI = process.argv.includes("--skip-ai");
@@ -281,6 +286,24 @@ Respond JSON: {"results":[{"i":<index>,"city":string|null,"state_code":string|nu
   console.log(`AI tier skipped (${SKIP_AI ? "--skip-ai" : "no OPENAI_API_KEY"})`);
 }
 
+// ── a city with no geoname id ──
+// A propagated city whose leads hold no id (they were partial, as "New York"
+// and "Bronx" in NY were before migration 163), or a cached one written so, is
+// looked up as the send gate reads a city (cityIdOf: fn_city_ids, so "New York"
+// in NY is New York City). A city the reference doesn't hold there keeps no id,
+// and its leads are written 'partial' below: never 'resolved' with no id. The
+// cache rows already stored keep what they hold (only new ones get the id).
+{
+  const noId = [...resolution.entries()].filter(([, v]) => v.granularity === "city" && v.geoname_id == null && v.city && v.state_code && v.country && v.country !== "OTHER");
+  const ids = await cityIdOf((text, params) => q(text, params), noId.map(([, v]) => ({ country: v.country, state: v.state_code, city: v.city })));
+  let found = 0;
+  for (const [k, v] of noId) {
+    const id = ids.get(cityTriple(v.country, v.state_code, v.city)) ?? null;
+    if (id) { resolution.set(k, { ...v, geoname_id: id }); found++; }
+  }
+  if (noId.length) console.log(`cities with no geoname id: ${noId.length} companies, ${found} placed by name (the rest stay partial)`);
+}
+
 // ── persist: cache + lead updates ──
 const newCache = [...resolution.entries()].filter(([k]) => !cached.has(k));
 console.log(`writing ${newCache.length} cache rows, updating leads...`);
@@ -307,7 +330,7 @@ for (const [k, v] of resolution) {
     ups.push({
       id: l.id, city: v.city, stateName, stateCode: v.state_code,
       countryDisp: countryDisp.get(v.country) ?? null, countryCode: v.country,
-      locId: v.geoname_id, status: v.granularity === "city" ? "resolved" : "partial",
+      locId: v.geoname_id, status: v.granularity === "city" && v.geoname_id ? "resolved" : "partial",
       src: `company-${v.source}`,
     });
     updated++;

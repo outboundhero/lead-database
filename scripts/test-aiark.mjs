@@ -12,7 +12,7 @@
 //
 // Stop the enrichment worker first — it would race this script for the runs.
 // Migration 163 (city aliases, accents) must be in the local database:
-// scripts/test-client-location.mjs applies it.
+// scripts/fixtures/migration-163.mjs apply (back-out after, until 163 is on main).
 //
 // What it checks:
 //   A. the filter mapper, the AI Ark client's error mapping (every documented
@@ -4442,7 +4442,7 @@ if (busy.n) {
   process.exit(1);
 }
 if (!(await one(`SELECT to_regprocedure('public.fn_city_ids(text,text,text)') IS NOT NULL AS ok`)).ok) {
-  console.error("Refusing to run: migration 163 (fn_city_ids) is not in this database; scripts/test-client-location.mjs applies it.");
+  console.error("Refusing to run: migration 163 (fn_city_ids) is not in this database: node scripts/fixtures/migration-163.mjs apply (and back-out after, until 163 is on main).");
   await pool.end();
   process.exit(1);
 }

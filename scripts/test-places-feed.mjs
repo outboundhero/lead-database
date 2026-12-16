@@ -8,7 +8,7 @@
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-places-feed.mjs
 //
 // The geo reference (scripts/load-geo-reference.mjs) and migration 163 (city
-// aliases, accents; scripts/test-client-location.mjs applies it) must be in the
+// aliases, accents; scripts/fixtures/migration-163.mjs applies it) must be in the
 // local database. Nothing here reaches a network: fetch is replaced and
 // refuses every address. The route runs for real through the TypeScript loader
 // (scripts/fixtures/test-support.mjs), with the real Bearer key check and a
