@@ -996,15 +996,32 @@ const AT_RUN_FIELD = `CASE WHEN r.kind = 'people' AND r.filters ->> 'phase' = 'a
                FROM jsonb_array_elements(${RUN_ROLES}) WITH ORDINALITY AS e(v, n)
               WHERE e.v ->> 'role' = r.progress #>> '{at,role}' LIMIT 1)) END`;
 
+/** What a pull keeps in its progress by query (read, ended: keyed by the query's place from 0), or null when it keeps none. */
+const runByQuery = (/** @type {string} */ key) => `CASE WHEN jsonb_typeof(r.progress -> '${key}') = 'object' THEN r.progress -> '${key}' END`;
+/**
+ * Run 1's job types (Find People in its places: one query or more a role, read in the client's order): each query's
+ * role, and its words as the pull was planned (filters.sent.roles), in the queries' order. Null for any other pull.
+ */
+const QUERY_ROLES_FIELD = `CASE WHEN r.kind = 'people' AND r.filters ->> 'phase' IS DISTINCT FROM 'at_companies' THEN (
+    SELECT coalesce(jsonb_agg(jsonb_build_object('role', q.v ->> 'role', 'label', (
+             SELECT s.v ->> 'label'
+               FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.filters #> '{sent,roles}') = 'array' THEN r.filters #> '{sent,roles}' ELSE '[]'::jsonb END) AS s(v)
+              WHERE s.v ->> 'role' = q.v ->> 'role' LIMIT 1)) ORDER BY q.n), '[]'::jsonb)
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.queries) = 'array' THEN r.queries ELSE '[]'::jsonb END) WITH ORDINALITY AS q(v, n)) END`;
+
 /**
  * The fields a pull is listed with (clay_runs r, user_profiles up). phase: "at_companies" for run 2 ("Find People
- * from LinkedIn (Clay): at its companies"), else null; at: run 2's own counts (AT_RUN_FIELD), else null.
+ * from LinkedIn (Clay): at its companies"), else null; at: run 2's own counts (AT_RUN_FIELD), else null; read and
+ * ended: the results each query read and why each search ended (progress.read and progress.ended, keyed by the
+ * query's place from 0; null while there are none), so the sheet can say whether Clay has more; query_roles: run 1's
+ * job types (QUERY_ROLES_FIELD), else null. Only the web lists pulls with these (clayRunsFor and the Start's answer).
  */
 export const CLAY_RUN_FIELDS = `r.id, r.client_tag, r.kind, r.mode, r.status, r.size_requested, r.table_id, r.workspace_id,
   r.fetched, r.written, r.already_held, r.seen_before, r.over_room, r.skipped, r.lost_results, r.attempts, r.next_try_at,
   r.stop_reason, r.last_error, r.created_at, r.started_at, r.finished_at, jsonb_array_length(r.queries) AS queries,
   coalesce((r.progress ->> 'query')::int, 0) AS query_at, r.progress -> 'waiting' AS waiting, r.filters ->> 'phase' AS phase,
   ${AT_RUN_FIELD} AS at,
+  ${runByQuery("read")} AS read, ${runByQuery("ended")} AS ended, ${QUERY_ROLES_FIELD} AS query_roles,
   up.full_name AS created_by_name`;
 
 /**

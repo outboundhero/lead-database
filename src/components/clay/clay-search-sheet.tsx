@@ -12,8 +12,8 @@ import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
 import { Card, fmt } from "@/components/companies/pull-panel";
 import { LinkedinSettingsCard } from "@/components/aiark/linkedin-settings-card";
 import {
-  atAskLines, atSizeWords, day, isAtCompanies, isOpen, isRun2, lastAtWords, pauseWords, qualifyWords, runChip, runLabel, runParts, runPct, startBody,
-  startConfirm, startRefusal, TITLE_MODE, WHO_CHOICES, WHO_DEFAULT, whoHint,
+  atAskLines, atSizeWords, day, isAtCompanies, isOpen, isRun2, jobTypeWords, largestPull, lastAtWords, pauseWords, qualifyWords, runChip, runLabel, runParts,
+  runPct, runSizeWords, startBody, startConfirm, startRefusal, TITLE_MODE, WHO_CHOICES, WHO_DEFAULT, whoHint,
 } from "@/lib/clay/sheet";
 import type { ClayAtCompaniesView, ClayKind, ClayMode, ClayQuotaView, ClayRunView, ClayRunsPoll, ClaySearchSetup, ClayWho } from "@/lib/clay/types";
 
@@ -22,10 +22,13 @@ import type { ClayAtCompaniesView, ClayKind, ClayMode, ClayQuotaView, ClayRunVie
 // table, where the pipeline works each company as it works an AI Ark one, and
 // "Find People from LinkedIn (Clay)", into its People (pipeline) table, where
 // each person gets a company row, the database check and then the email
-// finders. Clay counts results, not dollars, and can't count matches before a
-// pull, so the panel shows the size to pull, the workspace's search results
-// left, what Clay will be asked, the newest pulls with their progress, and
-// Cancel. Below them, the client's own places and excluded keywords for this
+// finders. Clay counts results, not dollars, and can't count before reading:
+// a pull reads every match until Clay has no more, at most its size. So the
+// panel shows the size to pull, the workspace's search results left and the
+// largest pull now, what Clay will be asked, the newest pulls with how far
+// each read (so far and whether Clay has more, every match read, or stopped at
+// its size; a Find People pull's job types too), and Cancel. Below them, the
+// client's own places and excluded keywords for this
 // search, edited and saved here (the places and keywords card, as
 // variant="clay": it was the AI Ark tab's LinkedIn (AI Ark data) card until
 // that left the screens on 2026-12-14); a save reads the plan again.
@@ -245,7 +248,7 @@ function Body({ kind, tag, onChanged }: { kind: ClayKind; tag: string; onChanged
         }}
         onReload={load}
       />
-      <RunsCard tag={tag} runs={runs} onCancel={cancel} />
+      <RunsCard tag={tag} runs={runs} most={setup.sizes.max} onCancel={cancel} />
       {run2 ? <AtCompaniesCards setup={setup} /> : <PlanCard setup={setup} />}
       {/* What the search's places and excluded keywords come from (client_linkedin_settings, through the one resolver). */}
       <LinkedinSettingsCard tag={tag} kind={kind} variant="clay" onSaved={() => load()} />
@@ -281,8 +284,8 @@ function WhoPicker({ tag, who, onPick }: { tag: string; who: ClayWho; onPick: (w
 
 // ── Start ───────────────────────────────────────────────────────────────────
 
-/** The allowance in plain words. */
-function QuotaLine({ quota, size }: { quota: ClayQuotaView | null; size: number }) {
+/** The allowance in plain words; the largest pull now is the smaller of the size limit (`max`) and the room above the reserve. */
+function QuotaLine({ quota, size, max }: { quota: ClayQuotaView | null; size: number; max: number }) {
   if (!quota?.known) {
     return (
       <p className="text-[12.5px] text-muted-foreground">
@@ -292,6 +295,7 @@ function QuotaLine({ quota, size }: { quota: ClayQuotaView | null; size: number 
     );
   }
   const kept = Math.ceil(((quota.limit ?? 0) * quota.reservePct) / 100);
+  const largest = largestPull(quota, max);
   return (
     <div className="space-y-0.5 text-[12.5px]">
       <p>
@@ -300,7 +304,7 @@ function QuotaLine({ quota, size }: { quota: ClayQuotaView | null; size: number 
       </p>
       <p className="text-muted-foreground">
         Shared with everything in this Clay workspace{quota.name ? ` (${quota.name})` : ""}. This pull uses up to {fmt(size)}. A pull stops before leaving under {quota.reservePct}% ({fmt(kept)}).
-        {quota.largest != null && ` The largest pull now is ${fmt(quota.largest)}.`}
+        {largest != null && ` The largest pull now is ${fmt(largest)}.`}
       </p>
     </div>
   );
@@ -406,8 +410,8 @@ function PullCard({
           </p>
         ) : (
           <p className="text-muted-foreground">
-            Clay doesn&apos;t count matches before a pull. A pull reads results until it has your size or Clay has no more, and every result counts against
-            the workspace&apos;s search results, even one the client already has (those are left out of the table).
+            Clay can&apos;t count before reading. A pull reads every match until Clay has no more, at most {fmt(setup.sizes.max)}, and every result counts
+            against the workspace&apos;s search results, even one the client already has (those are left out of the table).
             {setup.kind === "people" &&
               " Clay returns no emails: each new person goes through the database check, and the email finders look for the rest (paid per call)."}
           </p>
@@ -472,7 +476,7 @@ function PullCard({
             />
           </div>
         )}
-        <QuotaLine quota={q} size={size} />
+        <QuotaLine quota={q} size={size} max={sizes.max} />
         {last && isAtCompanies(last) && <p className="text-[12.5px] text-muted-foreground">{lastAtWords(last)}</p>}
         {last && !isAtCompanies(last) && (
           <p className="text-[12.5px] text-muted-foreground">
@@ -500,7 +504,7 @@ function PullCard({
 
 // ── The pulls ───────────────────────────────────────────────────────────────
 
-function RunsCard({ tag, runs, onCancel }: { tag: string; runs: ClayRunView[]; onCancel: (run: ClayRunView) => void }) {
+function RunsCard({ tag, runs, most, onCancel }: { tag: string; runs: ClayRunView[]; most: number; onCancel: (run: ClayRunView) => void }) {
   return (
     <Card title="Pulls" sub={`${tag}'s 10 newest Clay pulls.`}>
       {runs.length === 0 ? (
@@ -508,7 +512,7 @@ function RunsCard({ tag, runs, onCancel }: { tag: string; runs: ClayRunView[]; o
       ) : (
         <div className="divide-y divide-border/60">
           {runs.map((r) => (
-            <RunRow key={r.id} run={r} onCancel={() => onCancel(r)} />
+            <RunRow key={r.id} run={r} most={most} onCancel={() => onCancel(r)} />
           ))}
         </div>
       )}
@@ -518,14 +522,16 @@ function RunsCard({ tag, runs, onCancel }: { tag: string; runs: ClayRunView[]; o
 
 /**
  * One pull: its status, size, who it looked for (Find People: in its places or at its companies, its own label on
- * hover), when and by whom, its progress and its counts (run 2's own: the companies asked, the people found, those
- * written, those at another company), and Cancel while it is open.
+ * hover), when and by whom, its progress and its counts (how far it read and whether Clay has more; run 2's own: the
+ * companies asked, the people found, those written, those at another company), a Find People pull's job types, and
+ * Cancel while it is open. `most`: the size limit, so a pull that reached it says so.
  */
-function RunRow({ run, onCancel }: { run: ClayRunView; onCancel: () => void }) {
+function RunRow({ run, most, onCancel }: { run: ClayRunView; most: number; onCancel: () => void }) {
   const st = STATUS[run.status] ?? { label: run.status, cls: "bg-muted text-muted-foreground" };
   const pct = runPct(run);
   const when = new Date(run.started_at ?? run.created_at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-  const parts = runParts(run);
+  const parts = runParts(run, most);
+  const byJob = jobTypeWords(run);
   const chip = runChip(run);
   return (
     <div className="py-3 first:pt-0 last:pb-0">
@@ -535,7 +541,7 @@ function RunRow({ run, onCancel }: { run: ClayRunView; onCancel: () => void }) {
           {st.label}
         </span>
         <span className="text-[13px] font-medium">
-          Up to {fmt(run.size_requested)}
+          {runSizeWords(run)}
           {chip && (
             <span
               title={runLabel(run)}
@@ -570,6 +576,7 @@ function RunRow({ run, onCancel }: { run: ClayRunView; onCancel: () => void }) {
         <div className={cn("h-full rounded-full transition-all", run.status === "error" ? "bg-destructive" : "bg-primary")} style={{ width: `${pct}%` }} />
       </div>
       <p className="mt-1.5 text-[12px] tabular-nums text-muted-foreground">{parts.join(" · ")}</p>
+      {byJob && <p className="mt-1 text-[12px] tabular-nums text-muted-foreground">{byJob}</p>}
       {isOpen(run) && run.waiting?.why && <p className="mt-1 text-[12px] text-[var(--warning)]">Waiting: {run.waiting.why}</p>}
       {(run.stop_reason || run.last_error) && (
         <p className={cn("mt-1 text-[12px]", run.status === "error" ? "text-destructive" : "text-muted-foreground")}>

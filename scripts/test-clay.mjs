@@ -101,10 +101,14 @@
 //      period and for credits, a 400, a 401), a worker that stopped mid-page,
 //      cancel, the reserve, the switches off, a stopping worker, a lead run's
 //      stamp, and the row checks on a Clay row (its pull's keywords, the head
-//      office, the projection)
+//      office, the projection); E4 also lists both pulls as the sheet does
+//      (CLAY_RUN_FIELDS' read and ended): one stopped at its size with Clay
+//      having more, one with every match read
 //   R. the routes: roles, the panel's plan, a Start, the poll, a Cancel,
 //      clearing a pause, with their audit lines
-//   P. Find People from LinkedIn (Clay) on the stand-in; P7b, run 2's held
+//   P. Find People from LinkedIn (Clay) on the stand-in (P3 lists the pull as
+//      the sheet does: each query's job type with its words, every search
+//      ended, every match read); P7b, run 2's held
 //      addresses (heldPeopleAt: the batch's companies' people first) and a
 //      run-2 pull's keywords read by rule_match (its clay_runs row rolled back);
 //      P7c, run 2's pages through the engine (a made-up client CLTEST_PE4):
@@ -137,7 +141,8 @@
 //      run 2, the switches, Clay's pause and its reserve); each pull listed
 //      with its own label and counts (start.mjs CLAY_RUN_FIELDS' at: the
 //      companies asked, the people found, those written, those at another
-//      company), also in P2b while one goes and in P7c after its page
+//      company), also in P2b while one goes and in P7c after its page; run 1's
+//      Start and poll carry read, ended and its job types (query_roles)
 //   P10. run 2's engine on the stand-in (made-up clients CLTEST_R3...): role
 //      by role, the next role appended before the pull finishes, only where
 //      nobody was matched back in the pass and nobody usable or in work is
@@ -2438,6 +2443,18 @@ async function partE() {
     JSON.stringify({ f: s2.fetched, w: s2.written, h: s2.already_held, sb: s2.seen_before, sk: s2.skipped, st: s2.status, sr: s2.stop_reason, why: s2.progress.skipped_why }));
   const keys = (await all(`SELECT row_key FROM enrich_rows WHERE source_id = $1 ORDER BY row_key`, [second.source_id])).map((x) => x.row_key);
   check("... the new rows: 201, 203 and 205 (no domain), never the held or seen ones", same(keys, ["clay:880000201", "clay:880000203", "clay:880000205"]), JSON.stringify(keys));
+  // How far each read, as the sheet lists them from the poll's fields (CLAY_RUN_FIELDS: progress.read and progress.ended).
+  const words = await sheetWords();
+  const listedE = await clayRunsFor(pool, { tag: E_TAGS.main, kind: "companies" });
+  const firstL = listedE.find((x) => x.id === run.id);
+  const secondL = listedE.find((x) => x.id === second.id);
+  check("the sheet lists both from the poll's fields: the first stopped at its size with its search not ended (Clay has more), the second read every match (its search ended: the bar full)",
+    firstL?.ended === null && same(firstL.read, { 0: 30 }) && firstL.query_roles === null &&
+      same(words.runParts(firstL, CLAY_SIZE_MAX), ["30 read, the most this pull reads", "30 new", "Clay has more"]) && words.runPct(firstL) === 100 &&
+      same(secondL?.ended, { 0: "no_more_results" }) && same(secondL.read, { 0: 9 }) &&
+      same(words.runParts(secondL, CLAY_SIZE_MAX), ["All 9 matches read", "3 new", "2 already in the table", "2 from an earlier Clay pull", "2 skipped"]) &&
+      words.runPct(secondL) === 100 && words.jobTypeWords(secondL) === null,
+    JSON.stringify([firstL, secondL].map((x) => x && { e: x.ended, r: x.read, q: x.query_roles, p: words.runParts(x, CLAY_SIZE_MAX) })));
   const out = await all(`SELECT clay_id, outcome, seen_count FROM clay_client_records WHERE client_tag = $1 AND clay_id IN ('880000001', '880000200', '880000204') ORDER BY clay_id`, [E_TAGS.main]);
   check("... which client got which record says what each pull did with it", same(out.map((o) => [o.clay_id, o.outcome, o.seen_count]),
     [["880000001", "written", 2], ["880000200", "already_held", 1], ["880000204", "already_held", 1]]), JSON.stringify(out));
@@ -2822,6 +2839,18 @@ async function partP() {
     row.status === "done" && row.fetched === 14 && row.written === 5 && row.over_room === 3 && row.already_held === 3 && row.progress.companies_made === 3 &&
       row.stop_reason === "All matches pulled: Clay had no more people for these searches." && (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE source_id = $1`, [run.source_id])).n === 5,
     JSON.stringify({ st: row.status, f: row.fetched, w: row.written, o: row.over_room, h: row.already_held, sr: row.stop_reason, q: row.progress.query, n: row.queries.length }));
+  // As the sheet lists it from the poll's fields (CLAY_RUN_FIELDS): each query's job type with its words, what each read, how each ended.
+  const pWords = await sheetWords();
+  const listedP = (await clayRunsFor(pool, { tag: T1, kind: "people" })).find((x) => x.id === run.id);
+  const roleWords = new Map((run.filters.sent?.roles ?? []).map((x) => [x.role, x.label]));
+  const jobTypes = new Set(row.queries.map((q) => q.role)).size;
+  const byJob = listedP ? pWords.jobTypeWords(listedP) : null;
+  check("the sheet lists it: each query's job type with the words it was planned with, 14 read in all, every search ended; All 14 matches read, the bar full, each job type (all)",
+    listedP?.query_roles?.length === row.queries.length && listedP.query_roles.every((q, i) => q.role === row.queries[i].role && q.label === roleWords.get(q.role)) &&
+      Object.values(listedP.read ?? {}).reduce((n, x) => n + x, 0) === 14 && row.queries.every((_, i) => listedP.ended?.[i] === "no_more_results") &&
+      pWords.runParts(listedP, CLAY_SIZE_MAX)[0] === "All 14 matches read" && !pWords.runParts(listedP, CLAY_SIZE_MAX).includes("Clay has more") && pWords.runPct(listedP) === 100 &&
+      (jobTypes < 2 ? byJob === null : Boolean(byJob?.startsWith("By job type: ")) && !/so far|Clay has more|not read/.test(byJob ?? "") && (byJob?.match(/\(all\)/g) ?? []).length === jobTypes),
+    JSON.stringify({ roles: listedP?.query_roles, read: listedP?.read, ended: listedP?.ended, byJob }));
   const ds = await all(`SELECT id, received, created FROM enrich_sources WHERE id = ANY($1::uuid[])`, [[run.source_id, run.company_source_id]]);
   check("the deliveries get their counts at the finish: people read and made, companies made",
     ds.find((x) => x.id === run.source_id)?.received === 14 && ds.find((x) => x.id === run.source_id)?.created === 5 && ds.find((x) => x.id === run.company_source_id)?.created === 3,
@@ -3688,13 +3717,18 @@ async function partR2() {
   const sent1 = await call(runs.POST, { body: body1 });
   const poll1 = await call(runs.GET, { query: { tag: C, kind: "people" } });
   const open1 = poll1.body.runs.find((x) => x.id === sent1.body.run?.id);
-  const words1 = ["0 of 25 read", "0 new", ...((open1?.queries ?? 0) > 1 ? [`query 1 of ${open1.queries}`] : [])];
-  check("the sheet's run-1 body (who places), sent as it is: run 1 as before (201, no phase, its audit line), listed in its places in its words as they were; run 2 then refused naming it",
+  const words1 = ["0 read so far", "0 new", ...((open1?.queries ?? 0) > 1 ? [`query 1 of ${open1.queries}`] : [])];
+  check("the sheet's run-1 body (who places), sent as it is: run 1 as before (201, no phase, its audit line), listed in its places in its words (queued: nothing read so far); run 2 then refused naming it",
     sent1.status === 201 && open1?.phase === null && open1.at === null && sheet.runChip(open1) === "In its places" && sheet.runLabel(open1) === CLAY_LABELS.people &&
       same(sheet.runParts(open1), words1) && RT.audits.some((x) => x.details.includes(`live ${CLAY_LABELS.people} pull of up to 25 results queued`) && !x.details.includes("asking about")) &&
       refusal(s2.body, "places", poll1.body.runs) === "A pull for this client is going. Cancel it or let it finish first." &&
       refusal(s2.body, "companies", poll1.body.runs) === "A Find People pull in its places is going for this client, and only one runs at a time. Cancel it or let it finish first.",
     JSON.stringify({ st: sent1.status, b: sent1.body?.error, phase: open1?.phase, at: open1?.at, parts: open1 ? sheet.runParts(open1) : null }));
+  check("... the Start's answer and the poll carry how far it read (nothing yet) and each query's job type with its words; run 2's none; its row reads every match, at most 25",
+    sent1.body.run?.read === null && sent1.body.run.ended === null && same(sent1.body.run.query_roles, open1?.query_roles) && open1.read === null && open1.ended === null &&
+      open1.query_roles?.length === open1.queries && open1.query_roles.every((q) => typeof q.role === "string" && typeof q.label === "string" && q.label.length > 0) &&
+      open2?.query_roles === null && sheet.runSizeWords(open1) === "Reads every match, at most 25" && sheet.runSizeWords(open2) === "Up to 25",
+    JSON.stringify({ start: sent1.body.run && { r: sent1.body.run.read, e: sent1.body.run.ended, q: sent1.body.run.query_roles }, poll: open1?.query_roles, two: open2?.query_roles }));
   await cancelClayRun(pool, { id: sent1.body.run?.id });
   // The refusals both choices share, from what the routes read: a worker that doesn't run run 2, the switches, Clay's pause, its reserve.
   RT.worker = heartbeat(["company_runs", "pipeline_v2", "clay_search"]);

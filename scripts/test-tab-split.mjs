@@ -31,8 +31,16 @@
 //      way round), the companies that qualify and why the others are left out, what a
 //      size asks and would likely use, what Clay will be asked, and each pull listed with
 //      its own label and counts
+//   J. how far a run-1 or Find Companies pull read (src/lib/clay/sheet.ts, run for real,
+//      and the sheet's use of it; 2026-12-16): "Reads every match, at most N"; while it
+//      runs "N read so far" and "Clay has more" (a search still to end, progress.ended);
+//      finished with every search ended, "All N matches read" and a full bar, even when
+//      the last page also reached the size; at its size with Clay having more, "N read,
+//      the most one pull reads"; a row with no progress.ended as before (its stored stop
+//      reason below); a Find People pull's job types; the largest pull now (the smaller
+//      of the size limit and the room); the Pull card's words
 //
-// Placeholder tags only: the repo is public.
+// Placeholder tags and made-up numbers only: the repo is public.
 //
 //   node scripts/test-tab-split.mjs
 
@@ -479,9 +487,9 @@ const r2going = runOf({
 check("each pull's label: run 2 its own (at its companies), run 1 in its places, Find Companies none beside its kind's",
   S.runChip(r2done) === "At its companies" && S.runLabel(r2done) === CLAY_LABELS.peopleAtCompanies && S.runChip(r1) === "In its places" && S.runLabel(r1) === CLAY_LABELS.people &&
     S.runChip(runOf({ kind: "companies" })) === null && S.runLabel(runOf({ kind: "companies" })) === CLAY_LABELS.companies);
-check("run 1's counts word for word as before (Find Companies' too)",
-  same(S.runParts(r1), ["30 of 40 read", "10 new", "5 already in the table", "4 from an earlier Clay pull", "3 past the people a company", "2 skipped",
-    "1 possibly used by answers that were lost", "query 2 of 3"]) && same(S.runParts(runOf()), ["0 of 40 read", "0 new"]) &&
+check("run 1's counts (Find Companies' too): while it runs, read so far and Clay has more (part J); finished short of its size with no progress.ended, word for word as before",
+  same(S.runParts(r1), ["30 read so far", "10 new", "5 already in the table", "4 from an earlier Clay pull", "3 past the people a company", "2 skipped",
+    "1 possibly used by answers that were lost", "query 2 of 3", "Clay has more"]) && same(S.runParts(runOf()), ["0 of 40 read", "0 new"]) &&
     same(S.runParts(runOf({ kind: "companies", fetched: 3, written: 2, skipped: 1 })), ["3 of 40 read", "2 new", "1 skipped"]),
   JSON.stringify(S.runParts(r1)));
 check("run 2's own counts: the companies asked, the people found, those written, those at another company (not written), then the rest (its skipped less those), the web addresses Clay refused",
@@ -517,14 +525,126 @@ check("... run 2: its size as Clay results at most, the size's words, its compan
     claySheet.includes("Clay results at most (the settings&apos; size for run 2 is {fmt(at.sizes.default)})") &&
     /\{run2 \? \(?\s*<AtCompaniesCards setup=\{setup\} \/>\s*\)? : \(?\s*<PlanCard setup=\{setup\} \/>\s*\)?\}/.test(claySheet) &&
     claySheet.includes("const q = qualifyWords(at, tag);") && claySheet.includes("{atAskLines(at).map((l, i) => (") &&
-    claySheet.includes("Clay doesn&apos;t count matches before a pull. A pull reads results until it has your size or Clay has no more") &&
+    claySheet.includes("Clay can&apos;t count before reading. A pull reads every match until Clay has no more, at most {fmt(setup.sizes.max)}") &&
     claySheet.includes("results (the settings&apos; size for lead runs is {fmt(setup.sizes.default)})") &&
     claySheet.includes("Measured on a pilot client, that came to about one result for every four companies asked."));
 check("... each pull listed with its own label (a chip, its full label on hover) and its counts, the bar and the last pull of the choice shown",
-  claySheet.includes("const parts = runParts(run);") && claySheet.includes("const pct = runPct(run);") && claySheet.includes("const chip = runChip(run);") &&
+  claySheet.includes("const parts = runParts(run, most);") && claySheet.includes("const pct = runPct(run);") && claySheet.includes("const chip = runChip(run);") &&
     claySheet.includes("title={runLabel(run)}") && claySheet.includes("const last = runs.find((r) => !isOpen(r) && isAtCompanies(r) === run2) ?? null;") &&
     claySheet.includes("{last && isAtCompanies(last) && <p className=\"text-[12.5px] text-muted-foreground\">{lastAtWords(last)}</p>}") &&
     !claySheet.includes("const isOpen =") && !claySheet.includes("function pauseWords("));
+
+// ── J. How far a pull read ──────────────────────────────────────────────────
+
+section("J. How far a run-1 or Find Companies pull read: Reads every match, at most its size; so far and Clay has more; every match read; at its size; job types; the largest pull now");
+const MOST = 50000;
+const NO_MORE = "no_more_results";
+/** A Find Companies pull as the poll lists it now (read, ended and query_roles from CLAY_RUN_FIELDS). */
+const coOf = (over = {}) => runOf({ kind: "companies", size_requested: MOST, queries: 1, query_at: 0, read: null, ended: null, query_roles: null, ...over });
+const parts = (r) => S.runParts(r, MOST);
+const runningCo = coOf({ status: "running", finished_at: null, fetched: 375, written: 352, already_held: 23, read: { 0: 375 } });
+check("a row's size: Reads every match, at most its size (run 1 and Find Companies, any size); run 2's as before (Up to N)",
+  S.runSizeWords(runningCo) === "Reads every match, at most 50,000" && S.runSizeWords(runOf({ size_requested: 500 })) === "Reads every match, at most 500" &&
+    S.runSizeWords(runOf({ phase: "at_companies", size_requested: 200 })) === "Up to 200");
+check("running, with Clay having more: N read so far, new, already in the table, Clay has more; the bar by its size",
+  same(parts(runningCo), ["375 read so far", "352 new", "23 already in the table", "Clay has more"]) && S.runPct(runningCo) === 1, JSON.stringify(parts(runningCo)));
+check("... several searches: Clay has more while one is still to end, the tail as before",
+  same(parts(coOf({ status: "running", queries: 3, query_at: 1, fetched: 610, written: 600, skipped: 10, read: { 0: 500, 1: 110 }, ended: { 0: NO_MORE } })),
+    ["610 read so far", "600 new", "10 skipped", "query 2 of 3", "Clay has more"]));
+check("... no Clay has more before a result is read, once every search ended, or while only queued",
+  same(parts(coOf({ status: "running" })), ["0 read so far", "0 new"]) &&
+    same(parts(coOf({ status: "running", fetched: 30, written: 30, read: { 0: 30 }, ended: { 0: NO_MORE } })), ["30 read so far", "30 new"]) &&
+    same(parts(coOf({ status: "queued", started_at: null, finished_at: null })), ["0 read so far", "0 new"]));
+
+const doneAll = coOf({ status: "done", fetched: 4180, written: 3960, already_held: 220, read: { 0: 4180 }, ended: { 0: NO_MORE },
+  stop_reason: "All matches pulled: Clay had no more companies for this search." });
+check("finished with every search ended (Clay had no more): All N matches read, and a full bar",
+  same(parts(doneAll), ["All 4,180 matches read", "3,960 new", "220 already in the table"]) && S.allRead(doneAll) && S.runPct(doneAll) === 100, JSON.stringify(parts(doneAll)));
+const doneAllAtSize = coOf({ status: "done", size_requested: 500, fetched: 500, written: 480, already_held: 20, read: { 0: 500 }, ended: { 0: NO_MORE } });
+check("... even when the last page also reached the size (no stop reason then): every match read, the bar full, no Clay has more",
+  same(parts(doneAllAtSize), ["All 500 matches read", "480 new", "20 already in the table"]) && S.runPct(doneAllAtSize) === 100, JSON.stringify(parts(doneAllAtSize)));
+check("... one match, none, and a cancelled pull whose every search had ended say so too",
+  parts(coOf({ status: "done", fetched: 1, written: 1, read: { 0: 1 }, ended: { 0: NO_MORE } }))[0] === "The one match read" &&
+    parts(coOf({ status: "done", ended: { 0: NO_MORE } }))[0] === "No matches" &&
+    same(parts(coOf({ status: "cancelled", fetched: 70, written: 70, read: { 0: 70 }, ended: { 0: NO_MORE } })), ["All 70 matches read", "70 new"]));
+check("... a search cut short is not every match: its own allowance used up, or a limit Clay stopped at",
+  !S.allRead(coOf({ queries: 2, ended: { 0: NO_MORE, 1: "search_spent" } })) && !S.allRead(coOf({ ended: { 0: "query_limit" } })) &&
+    !S.allRead(coOf({ queries: 2, ended: { 0: NO_MORE } })) && !S.allRead(coOf({ queries: 0, ended: {} })) && !S.allRead(coOf()) &&
+    same(parts(coOf({ status: "done", queries: 2, query_at: 2, fetched: 900, written: 900, read: { 0: 400, 1: 500 }, ended: { 0: NO_MORE, 1: "search_spent" },
+      stop_reason: "Clay's allowance for one search was used up, so the pull ended there. A new pull makes a new search." })),
+      ["900 of 50,000 read", "900 new", "query 2 of 2"]));
+
+const atMost = coOf({ status: "done", fetched: 50000, written: 47200, already_held: 2800, read: { 0: 50000 } });
+check("finished at its size with Clay still having more: N read, the most one pull reads, and Clay has more",
+  same(parts(atMost), ["50,000 read, the most one pull reads", "47,200 new", "2,800 already in the table", "Clay has more"]) && S.runPct(atMost) === 100, JSON.stringify(parts(atMost)));
+const at500 = coOf({ status: "done", size_requested: 500, queries: 2, query_at: 1, fetched: 500, written: 490, already_held: 10, read: { 0: 320, 1: 180 }, ended: { 0: NO_MORE } });
+check("... under the size limit, the size in general: N read, the most this pull reads (a search not read to its end)",
+  same(parts(at500), ["500 read, the most this pull reads", "490 new", "10 already in the table", "query 2 of 2", "Clay has more"]) &&
+    same(S.runParts(atMost), ["50,000 read, the most this pull reads", "47,200 new", "2,800 already in the table", "Clay has more"]), JSON.stringify(parts(at500)));
+check("stopped, cancelled or failed short of the size: as before (N of its size read), no Clay has more",
+  same(parts(coOf({ status: "cancelled", fetched: 900, written: 880, already_held: 20, read: { 0: 900 } })), ["900 of 50,000 read", "880 new", "20 already in the table"]) &&
+    same(parts(coOf({ status: "stopped", fetched: 1200, written: 1200, lost_results: 75, read: { 0: 1200 },
+      stop_reason: "Stopped: pulling more would leave under 15% of Clay's search results for this period." })),
+      ["1,200 of 50,000 read", "1,200 new", "75 possibly used by answers that were lost"]) &&
+    same(parts(coOf({ status: "error", fetched: 25, written: 25, read: { 0: 25 } })), ["25 of 50,000 read", "25 new"]));
+
+// A row listed before this change: no read, ended or query_roles at all; and one whose progress has no ended.
+const oldRow = runOf({ kind: "companies", size_requested: MOST, fetched: 4180, written: 3960, already_held: 220, stop_reason: "All matches pulled: Clay had no more companies for this search." });
+check("an old row without progress.ended: today's words (N of its size read, the bar by its size), its stored stop reason for the line below, no job types",
+  same(parts(oldRow), ["4,180 of 50,000 read", "3,960 new", "220 already in the table"]) && S.runPct(oldRow) === 8 && !S.allRead(oldRow) &&
+    same(parts({ ...oldRow, read: null, ended: null, query_roles: null }), ["4,180 of 50,000 read", "3,960 new", "220 already in the table"]) &&
+    S.jobTypeWords(runOf({ fetched: 40, size_requested: 40, queries: 4 })) === null &&
+    claySheet.includes('{[run.stop_reason, run.last_error].filter(Boolean).join(" · ")}'), JSON.stringify(parts(oldRow)));
+
+const ROLES = [
+  { role: "facility_office", label: "facility and office" }, { role: "operations", label: "operations" }, { role: "ceo", label: "owner or CEO" }, { role: "other", label: "other titles" },
+];
+/** A Find People pull in its places, its four job types one query each. */
+const peopleOf = (over = {}) => runOf({ kind: "people", size_requested: MOST, queries: 4, query_roles: ROLES, ...over });
+const pRunning = peopleOf({ status: "running", finished_at: null, query_at: 2, fetched: 4332, written: 4100, already_held: 132, over_room: 100,
+  read: { 0: 1840, 1: 377, 2: 2115 }, ended: { 0: NO_MORE, 1: NO_MORE } });
+check("people per job type, running: each one's results read; (all) once its search ended with Clay having no more, so far while read, not read yet",
+  S.jobTypeWords(pRunning) === "By job type: Facility and office 1,840 (all) · Operations 377 (all) · Owner or CEO 2,115 so far · Other titles: not read yet" &&
+    same(parts(pRunning), ["4,332 read so far", "4,100 new", "132 already in the table", "100 past the people a company", "query 3 of 4", "Clay has more"]),
+  S.jobTypeWords(pRunning));
+const pDone = peopleOf({ status: "done", query_at: 4, fetched: 13633, written: 12900, already_held: 733, read: { 0: 1840, 1: 377, 2: 2115, 3: 9301 },
+  ended: { 0: NO_MORE, 1: NO_MORE, 2: NO_MORE, 3: NO_MORE }, stop_reason: "All matches pulled: Clay had no more people for these searches." });
+check("... finished with every search ended: every job type (all), All N matches read, the bar full",
+  S.jobTypeWords(pDone) === "By job type: Facility and office 1,840 (all) · Operations 377 (all) · Owner or CEO 2,115 (all) · Other titles 9,301 (all)" &&
+    parts(pDone)[0] === "All 13,633 matches read" && S.runPct(pDone) === 100, S.jobTypeWords(pDone));
+const pAtSize = peopleOf({ status: "done", size_requested: 5000, query_at: 2, fetched: 5000, written: 4800, read: { 0: 1840, 1: 377, 2: 2783 }, ended: { 0: NO_MORE, 1: NO_MORE } });
+check("... finished at its size inside a job type: that one Clay has more, the ones after not read",
+  S.jobTypeWords(pAtSize) === "By job type: Facility and office 1,840 (all) · Operations 377 (all) · Owner or CEO 2,783, Clay has more · Other titles: not read" &&
+    parts(pAtSize)[0] === "5,000 read, the most this pull reads" && parts(pAtSize).at(-1) === "Clay has more", S.jobTypeWords(pAtSize));
+check("... a job type of several queries counted together; its key when it has no words",
+  S.jobTypeWords(peopleOf({ status: "running", queries: 3, query_at: 2, read: { 0: 40, 1: 25, 2: 7 }, ended: { 0: NO_MORE, 1: NO_MORE },
+    query_roles: [{ role: "ceo", label: "owner or CEO" }, { role: "ceo", label: "owner or CEO" }, { role: "facility_office", label: null }] })) ===
+    "By job type: Owner or CEO 65 (all) · Facility office 7 so far");
+check("... no job types for a single one, Find Companies, run 2, a row without them (or a query without one), or before the first page",
+  S.jobTypeWords(peopleOf({ queries: 2, read: { 0: 5, 1: 3 }, ended: { 0: NO_MORE, 1: NO_MORE }, query_roles: [{ role: "all", label: "every title" }, { role: "all", label: "every title" }] })) === null &&
+    S.jobTypeWords(runningCo) === null && S.jobTypeWords({ ...r2done, query_roles: ROLES, read: { 0: 3 }, ended: null }) === null &&
+    S.jobTypeWords(peopleOf({ query_roles: null, read: { 0: 3 } })) === null &&
+    S.jobTypeWords(peopleOf({ query_roles: [...ROLES.slice(0, 3), { role: null, label: null }], read: { 0: 3 } })) === null &&
+    S.jobTypeWords(peopleOf({ status: "running", read: null, ended: null })) === null);
+
+check("the largest pull now: the smaller of the size limit and the room above the reserve; none while the allowance is not read",
+  S.largestPull({ largest: 712400 }, MOST) === 50000 && S.largestPull({ largest: 31250 }, MOST) === 31250 && S.largestPull({ largest: 0 }, MOST) === 0 &&
+    S.largestPull({ largest: null }, MOST) === null && S.largestPull(null, MOST) === null);
+check("... the allowance line says it so, with the Pull card's size limit",
+  claySheet.includes("const largest = largestPull(quota, max);") && claySheet.includes("{largest != null && ` The largest pull now is ${fmt(largest)}.`}") &&
+    claySheet.includes("<QuotaLine quota={q} size={size} max={sizes.max} />") && !claySheet.includes("quota.largest != null"));
+check("the sheet: each row's size from runSizeWords, its counts with the size limit, its job types under them",
+  claySheet.includes("{runSizeWords(run)}") && !claySheet.includes("Up to {fmt(run.size_requested)}") && claySheet.includes("const byJob = jobTypeWords(run);") &&
+    claySheet.includes("{byJob && <p") && claySheet.includes("<RunsCard tag={tag} runs={runs} most={setup.sizes.max} onCancel={cancel} />") &&
+    claySheet.includes("<RunRow key={r.id} run={r} most={most} onCancel={() => onCancel(r)} />"));
+check("the Pull card: Clay can't count before reading; a pull reads every match until Clay has no more, at most the size limit, every result counted",
+  claySheet.includes("Clay can&apos;t count before reading. A pull reads every match until Clay has no more, at most {fmt(setup.sizes.max)}, and every result counts") &&
+    claySheet.includes("against the workspace&apos;s search results, even one the client already has (those are left out of the table).") &&
+    !claySheet.includes("doesn&apos;t count matches"));
+const startMjs = source("scripts/lib/clay/start.mjs");
+check("the poll's fields (CLAY_RUN_FIELDS) carry progress.read, progress.ended and run 1's job types with their words",
+  startMjs.includes('${runByQuery("read")} AS read, ${runByQuery("ended")} AS ended, ${QUERY_ROLES_FIELD} AS query_roles,') &&
+    startMjs.includes("r.filters #> '{sent,roles}'") && startMjs.includes("r.filters ->> 'phase' IS DISTINCT FROM 'at_companies'"));
 
 console.log(`\n${count.passed} passed, ${count.failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
 process.exit(count.failed ? 1 : 0);

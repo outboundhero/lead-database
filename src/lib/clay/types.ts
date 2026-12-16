@@ -47,6 +47,16 @@ export interface ClayRunView {
   query_at: number;
   /** Why the pull waits (Clay paused after a 402), or null. */
   waiting: { why?: string; since?: string } | null;
+  /** Results each query read (progress.read), keyed by the query's place in the pull from 0; null before the first page. */
+  read: Record<string, number> | null;
+  /**
+   * The queries whose search ended, keyed the same way, and why (progress.ended): "no_more_results" (Clay had no more),
+   * "query_limit" (Clay stopped at the query's own limit) or "search_spent" (the search's own allowance used up); null
+   * while none has.
+   */
+  ended: Record<string, string> | null;
+  /** Find People in its places (run 1): each query's job type in order, its role and its words; null for any other pull. */
+  query_roles: Array<{ role: string | null; label: string | null }> | null;
   /** "at_companies": run 2, Find People from LinkedIn (Clay): at its companies (people at the client's own companies); null: run 1 or companies. */
   phase: "at_companies" | null;
   /** Run 2's own counts (start.mjs CLAY_RUN_FIELDS), or null for any other pull. */

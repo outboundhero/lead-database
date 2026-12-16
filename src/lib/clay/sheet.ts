@@ -13,9 +13,13 @@
 // asks about at most that many companies, and on a pilot client it used about one result for every four asked.
 //
 // Here: the choice's words; the Start's body and its confirm; why a Start can't go now (its first reason in plain
-// words, run 1's exactly as before the choice); what a run-2 pull of a size asks; and how the newest pulls are listed,
-// each run-2 pull with its own label and counts (the companies asked, the people found, those written, those at
-// another company). No imports but types and the Clay labels (constants): the sheet and the tests read it.
+// words, run 1's exactly as before the choice); what a run-2 pull of a size asks; the largest pull now; and how the
+// newest pulls are listed, each run-2 pull with its own label and counts (the companies asked, the people found, those
+// written, those at another company), and run 1's and Find Companies' with how far they read: Clay can't count before
+// reading, so a pull reads every match until Clay has no more, at most its size, and its row says "so far" and "Clay
+// has more" while it reads, "All N matches read" once every search ended (progress.ended), or that it stopped at its
+// size with Clay having more; a Find People pull's row also lists its job types. No imports but types and the Clay
+// labels (constants): the sheet and the tests read it.
 
 import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";
 import type { ClayAtCompaniesView, ClayMode, ClayQuotaView, ClayRunView, ClaySearchSetup, ClayWho } from "./types";
@@ -59,6 +63,14 @@ export const day = (iso: string | null | undefined) =>
 export function pauseWords(p: NonNullable<ClayQuotaView["pause"]>) {
   const when = p.until ? `until it resets on ${day(p.until)}` : "until a person clears the pause";
   return `Clay pulls are paused ${when}: Clay said a limit was reached (402).${p.message ? ` Clay's words: "${p.message}"` : ""}`;
+}
+
+/**
+ * The largest pull now, as the allowance line says it: the smaller of the most one pull reads (the size limit, `max`)
+ * and the room above the reserve (the allowance's `largest`); null while the allowance is not read.
+ */
+export function largestPull(q: Pick<ClayQuotaView, "largest"> | null | undefined, max: number): number | null {
+  return q?.largest == null ? null : Math.min(max, q.largest);
 }
 
 export const isOpen = (r: Pick<ClayRunView, "status">) => r.status === "queued" || r.status === "running";
@@ -227,12 +239,63 @@ export const runLabel = (r: Pick<ClayRunView, "kind" | "phase">) => (isAtCompani
 export const runChip = (r: Pick<ClayRunView, "kind" | "phase">) => (r.kind !== "people" ? null : isAtCompanies(r) ? "At its companies" : "In its places");
 
 /**
- * A pull's counts in words, as its row lists them. Run 1's and Find Companies' as they were. Run 2's own: the
- * companies it asks about, while it is going the role it is on, the people found (each one a result), those written,
- * those at another company than the ones asked about (not written), then the rest as run 1 has them (its skipped
- * less those at another company), and the web addresses Clay refused.
+ * A pull's size on its row: run 1's and Find Companies' "Reads every match, at most N" (it reads until Clay has no
+ * more, at most its size); run 2's "Up to N", the most Clay results it may use, as before.
  */
-export function runParts(r: ClayRunView): string[] {
+export const runSizeWords = (r: Pick<ClayRunView, "phase" | "size_requested">) =>
+  isAtCompanies(r) ? `Up to ${fmt(r.size_requested)}` : `Reads every match, at most ${fmt(r.size_requested)}`;
+
+/** What progress.ended keeps for a search Clay had no more for (one that ended without saying why too). */
+const NO_MORE = "no_more_results";
+
+/** Why query `i` (its place in the pull, from 0) ended, or null while it hasn't (or the row has no progress.ended). */
+const endedOf = (r: Pick<ClayRunView, "ended">, i: number): string | null => r.ended?.[String(i)] ?? null;
+
+/** Whether every one of a pull's searches ended, each as `ok` says (any reason, unless told). */
+function everyEnded(r: Pick<ClayRunView, "queries" | "ended">, ok: (why: string) => boolean = () => true): boolean {
+  if (!r.ended || !(r.queries > 0)) return false;
+  for (let i = 0; i < r.queries; i++) {
+    const why = endedOf(r, i);
+    if (why === null || !ok(why)) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a pull read every match: each of its searches ended with Clay having no more (progress.ended names every
+ * query, each "no_more_results"). False while a search is still to read, for one cut short (its own allowance used
+ * up, or a limit Clay stopped at), and for a row with no progress.ended.
+ */
+export const allRead = (r: Pick<ClayRunView, "queries" | "ended">) => everyEnded(r, (why) => why === NO_MORE);
+
+/** A pull whose results read (and possibly used by lost answers) reach its size. */
+const atSize = (r: Pick<ClayRunView, "fetched" | "lost_results" | "size_requested">) => r.size_requested > 0 && r.fetched + r.lost_results >= r.size_requested;
+
+/**
+ * Whether Clay has more for a run-1 or Find Companies pull: one running that has read something and has a search
+ * still to end (progress.ended lacks it); or one finished at its size with a search not read to its end. Nothing
+ * read yet, nobody knows.
+ */
+function clayHasMore(r: ClayRunView): boolean {
+  if (r.status === "running") return r.fetched > 0 && !everyEnded(r);
+  return !isOpen(r) && atSize(r) && !allRead(r);
+}
+
+/** Every match a pull read, in words. */
+const allReadWords = (n: number) => (n === 0 ? "No matches" : n === 1 ? "The one match read" : `All ${fmt(n)} matches read`);
+
+/**
+ * A pull's counts in words, as its row lists them. Run 1's and Find Companies': while it is open, the results read so
+ * far, and "Clay has more" while it runs with a search still to end; once finished, "All N matches read" when every
+ * search ended with Clay having no more (even when the last page also reached the size), else at its size "N read,
+ * the most one pull reads" (`most`, the size limit; under it "the most this pull reads") with "Clay has more", else
+ * (stopped, cancelled or failed short of its size, and a row with no progress.ended) as before: "N of its size read",
+ * its stored stop reason on the line below. Then the new, the rest and the tail as before. Run 2's own: the companies
+ * it asks about, while it is going the role it is on, the people found (each one a result), those written, those at
+ * another company than the ones asked about (not written), then the rest as run 1 has them (its skipped less those
+ * at another company), and the web addresses Clay refused.
+ */
+export function runParts(r: ClayRunView, most?: number): string[] {
   const rest = (skipped: number) => [
     r.already_held ? `${fmt(r.already_held)} already in the table` : "",
     r.seen_before ? `${fmt(r.seen_before)} from an earlier Clay pull` : "",
@@ -243,7 +306,16 @@ export function runParts(r: ClayRunView): string[] {
     r.lost_results ? `${fmt(r.lost_results)} possibly used by answers that were lost` : "",
     r.queries > 1 ? `query ${fmt(Math.min(r.query_at + 1, r.queries))} of ${fmt(r.queries)}` : "",
   ];
-  if (!isAtCompanies(r)) return [`${fmt(r.fetched)} of ${fmt(r.size_requested)} read`, `${fmt(r.written)} new`, ...rest(r.skipped), ...tail].filter(Boolean);
+  if (!isAtCompanies(r)) {
+    const head = isOpen(r)
+      ? `${fmt(r.fetched)} read so far`
+      : allRead(r)
+        ? allReadWords(r.fetched)
+        : atSize(r)
+          ? `${fmt(r.fetched)} read, the most ${most !== undefined && r.size_requested >= most ? "one" : "this"} pull reads`
+          : `${fmt(r.fetched)} of ${fmt(r.size_requested)} read`;
+    return [head, `${fmt(r.written)} new`, ...rest(r.skipped), ...tail, clayHasMore(r) ? "Clay has more" : ""].filter(Boolean);
+  }
   const at = r.at;
   const other = at?.other_company ?? 0;
   const going = isOpen(r);
@@ -260,16 +332,51 @@ export function runParts(r: ClayRunView): string[] {
 }
 
 /**
- * How full a pull's bar is: run 1 by the results it used of its size; run 2 by the queries it has read (it uses a
- * result only for each person Clay returns, far fewer than its size), full once it is done.
+ * How full a pull's bar is: run 1 and Find Companies by the results used of the size, full once finished with every
+ * match read (every search ended with Clay having no more); run 2 by the queries it has read (it uses a result only
+ * for each person Clay returns, far fewer than its size), full once it is done.
  */
 export function runPct(r: ClayRunView): number {
   if (!isAtCompanies(r)) {
+    if (!isOpen(r) && allRead(r)) return 100;
     const used = r.fetched + r.lost_results;
     return r.size_requested ? Math.min(100, Math.round((used / r.size_requested) * 100)) : 0;
   }
   if (r.status === "done") return 100;
   return r.queries ? Math.min(100, Math.round((Math.min(r.query_at, r.queries) / r.queries) * 100)) : 0;
+}
+
+/** A job type's words at the head of its part. */
+const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+/**
+ * A Find People pull's searches by job type (run 1: each role's query or queries, read in the client's order), in one
+ * line: each job type's results read, then "(all)" once its searches ended with Clay having no more, "so far" while
+ * it is read, "Clay has more" when it was cut short, or "not read yet" (once finished, "not read"). Null for any other
+ * pull, for one with a single job type (its row says it all) or listed without its job types, and before its first page.
+ */
+export function jobTypeWords(r: ClayRunView): string | null {
+  const roles = r.query_roles;
+  if (r.kind !== "people" || isAtCompanies(r) || !Array.isArray(roles) || !roles.length || (!r.read && !r.ended)) return null;
+  const types: Array<{ role: string; label: string; at: number[] }> = [];
+  for (let i = 0; i < roles.length; i++) {
+    const role = roles[i]?.role;
+    if (!role) return null;
+    let t = types.find((x) => x.role === role);
+    if (!t) types.push((t = { role, label: roles[i].label || role.replace(/_/g, " "), at: [] }));
+    t.at.push(i);
+  }
+  if (types.length < 2) return null;
+  const open = isOpen(r);
+  const parts = types.map((t) => {
+    const read = t.at.reduce((n, i) => n + (Number(r.read?.[String(i)]) || 0), 0);
+    const name = capital(t.label);
+    if (t.at.every((i) => endedOf(r, i) === NO_MORE)) return `${name} ${fmt(read)} (all)`;
+    if (open && t.at.includes(r.query_at)) return `${name} ${fmt(read)} so far`;
+    if (read > 0 || t.at.some((i) => endedOf(r, i) !== null)) return `${name} ${fmt(read)}, Clay has more`;
+    return `${name}: ${open ? "not read yet" : "not read"}`;
+  });
+  return `By job type: ${parts.join(" · ")}`;
 }
 
 /** The last run-2 pull in a line, beside the Start (run 1's line is the sheet's own, as before). */

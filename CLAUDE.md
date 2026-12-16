@@ -5598,7 +5598,9 @@ Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay".
     already in the lead database.
   - *No count, preview or buy step.* Every row returned is counted, so a pull's size is
     what it may use. Instead of a count, the panel shows the results left and the last
-    pull's numbers.
+    pull's numbers. Clay can't count before reading: a pull reads every match until Clay
+    has no more, at most its size, and each pull's row says how far it read and whether
+    Clay has more (2026-12-16, "The pull rows' words" under the panel below).
   - *No emails or phones.* Every Clay person goes to the email finders.
   - *No filter on a company's name or on an industry's wording.* The pull's whole
     excluded-keyword list is checked after the pull, as whole words in the name, industry
@@ -6012,13 +6014,53 @@ needs company pulls and the Clay searches switched on, and the client on both li
   read yet" until a first page); Clay's pause with Clay's words and, for an admin,
   "Clear the pause"; Start with a confirm ("It uses up to N of Clay's search results,
   counted whether or not the client already has them"); the last pull's numbers; the 10
-  newest pulls with their progress (read of size, new, already in the table, from an
-  earlier Clay pull, skipped, possibly used by lost answers, the query it is on, why it
+  newest pulls with their progress (how far each read, new, already in the table, from
+  an earlier Clay pull, skipped, possibly used by lost answers, the query it is on, why it
   waits) and Cancel; and "What Clay will be asked" (the lists in use, the places searched,
   left out and not searched, the industries, sizes, types, keywords to find, the excluded
   keywords in the query and those checked after only, the held domains left out, what is
   not sent and why, the notes, and "Show the query" with each query's exact text). Clay
   has no count before a pull, so there is none.
+  - *The pull rows' words* (2026-12-16, C10 step 1, web only: `src/lib/clay/sheet.ts`
+    holds them; no migration, no worker change). The words had misled: a finished row
+    kept "N of 50,000 read" and a part-full bar after every match was read, a running
+    row never said whether Clay had more, and the allowance line named the room above the
+    reserve as the largest pull while the 50,000 cap was the real limit. Now:
+    - The Pull card: "Clay can't count before reading. A pull reads every match until
+      Clay has no more, at most 50,000, and every result counts against the workspace's
+      search results, even one the client already has (those are left out of the
+      table)." The allowance line: "The largest pull now is N", N the smaller of the size
+      limit (`CLAY_SIZE_MAX`, 50,000) and the room above the reserve (`largestPull`; the
+      Start's own refusal still names the room, which is then the smaller).
+    - A row's size: "Reads every match, at most N" (the pull's own size). Run 2 keeps
+      "Up to N", the most Clay results it may use.
+    - Running: "N read so far · M new · K already in the table · Clay has more". Clay
+      has more while the pull runs, has read something and has a search still to end
+      (`progress.ended` lacks a query). Queued: "0 read so far".
+    - Finished with every search ended with Clay having no more (`progress.ended` names
+      every query, each `no_more_results`; the stop reason "All matches pulled…"): "All N
+      matches read" and a full bar, also when the last page reached the size too (that
+      pull has no stop reason: the size check comes first in the engine).
+    - Finished at its size with a search not read to its end: "N read, the most one pull
+      reads" at 50,000 ("the most this pull reads" under it) and "Clay has more".
+    - Anything else finished (stopped, cancelled or failed short of the size, a search
+      cut short at its own allowance or a limit Clay stopped at, and a row with no
+      `progress.ended`): today's words, "N of its size read" with the bar by the size,
+      and its stored stop reason on the line below, as before.
+    - A Find People pull in its places with two job types or more adds "By job type:
+      Facility and office N (all) · Operations N (all) · Owner or CEO N so far · Other
+      titles: not read yet": (all) once that type's searches ended with Clay having no
+      more, "so far" while it is read, "N, Clay has more" when it was cut short, "not
+      read" once the pull ended before it. The words are the run's own, as planned
+      (`filters.sent.roles`).
+    - What the web reads: `CLAY_RUN_FIELDS` (start.mjs) now also lists `read` and
+      `ended` (`progress.read`, `progress.ended`, keyed by the query's place from 0) and
+      run 1's `query_roles` (each query's role and its words). Only the web lists pulls
+      with it (the poll and the Start's answer), so the worker's copy changes nothing it
+      reads; its upload can wait. The engine has kept `progress.read` and
+      `progress.ended` since its first version.
+    - The "Last pull" line beside the Start is unchanged ("read N of size", "Clay may
+      have more." at the size).
 - **The routes** (each checks the caller's role itself; nothing on the web holds a Clay
   key or asks Clay): `GET /api/clay/search/setup?tag=&kind=companies` (manager; the
   panel), `GET /api/clay/search/runs` (manager; the poll), `POST /api/clay/search/runs
@@ -6038,7 +6080,8 @@ needs company pulls and the Clay searches switched on, and the client on both li
   reserve, the switches, a stopping worker, a lead run's stamp, the row checks), R (the
   routes, roles and audit lines) and H2 (the worker's wiring); `test-pipeline-v2.mjs` C1b
   (a Clay row worked end to end: its pull's keyword caught, its head office judged);
-  `test-tab-split.mjs` A (the one pull the Clay tab starts is Clay's own search).
+  `test-tab-split.mjs` A (the one pull the Clay tab starts is Clay's own search) and J
+  (the pull rows' words and the largest pull now).
 
 #### Find People from LinkedIn (Clay) (phase 2, 2026-12-14; no migration)
 
@@ -6143,8 +6186,9 @@ good lead yet" is run 2, in the next part.
   titles by role with their match, the titles left out, seniority, people a company, the
   employer's industries, size and types, the keywords, the held LinkedIn addresses left
   out, each query's text with its role; the size (`run_sizes.people`, 200, first); the
-  pulls with "past the people a company" counted; "People table" link. The routes are the
-  same (`kind=people`).
+  pulls with "past the people a company" counted, and each one's job types (how many each
+  read, and whether its search ended: "The pull rows' words" above); "People table" link.
+  The routes are the same (`kind=people`).
 - **Deploy:** in the deploy order above. The push carries the template change: every
   client's People and Companies tables take the new inputs and formula text at their
   next compile, and non-Clay rows behave as before. The spend that follows a Find People
@@ -6158,7 +6202,9 @@ good lead yet" is run 2, in the next part.
   database check at the row's own domain stopping a held person with no finder call, the
   finders for a new one, the gate for one outside the area and one the pull's keyword
   excludes, the company row built from the job); `test-upload-enrich`/`test-upload-people`
-  pin the widened gate; `test-tab-split.mjs` A (the Clay tab's two Clay pulls).
+  pin the widened gate; `test-tab-split.mjs` A (the Clay tab's two Clay pulls) and J (the
+  pull rows' words, the job types and the largest pull now, run for real); `test-clay.mjs`
+  E4, P3 and P8c list the pulls through `CLAY_RUN_FIELDS` as the sheet does.
 
 #### Find People from LinkedIn (Clay): at its companies (run 2, 2026-12-15; migration 161)
 
