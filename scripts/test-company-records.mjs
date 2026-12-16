@@ -26,10 +26,16 @@
 //         decisions (take, step aside, search; another row's answer only with the duplicate check on), the
 //         taken cell and its notes, the cell panel's and the Companies tab's words, the Outcome's line
 //   C13s  C7's statements: the merge in SQL (the same as the JS), the reuse count, pruning keeps the date
+//   D1    (no database) CLAUDE.md's C6 and C7 sections (build stage 11): there once each, the deploy order's
+//         gos in order, the file map's files, every file and script flag they name, the capabilities,
+//         the settings and the engine's writes as the code has them
+//   D2    the statements in those sections, each in a rolled-back transaction on a made-up client and key:
+//         the switch on, off for one client and for all, a split by hand and taken back, the days, the bulk
+//         write limit, and every read
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { checker, localDatabaseUrl } from "./fixtures/test-support.mjs";
 import {
@@ -46,9 +52,10 @@ import { bulkWriteSentence, companyRecordSentences, duplicatesSentence, generalS
 import { checkHeadroom, databaseSize, GIB, headroomVerdict } from "./lib/enrich/headroom.mjs";
 import { cityKey } from "./lib/aiark/geo.mjs";
 import {
-  answerFrom, asideCell, countReuse, decide, FIRST_SEARCH, GENERAL_SEARCH_KIND, LEDGER_UPSERT, markerOf, mergeAnswer, pruneAnswers, readLedger,
-  recordAnswers, SECOND_SEARCH, takenCell,
+  answerFrom, asideCell, countReuse, decide, FIRST_SEARCH, GENERAL_SEARCH_CAPABILITY, GENERAL_SEARCH_KIND, LEDGER_UPSERT, markerOf, mergeAnswer,
+  pruneAnswers, readLedger, recordAnswers, SECOND_SEARCH, takenCell,
 } from "./lib/enrich/search-ledger.mjs";
+import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
 import {
   generalSearchedText, generalSearchLine, generalSearchSummary, searchedAgainNote, searchedNote, SEARCHED_ON_REQUEST,
 } from "./lib/enrich/search-ledger-words.mjs";
@@ -777,6 +784,329 @@ async function partLedgerSql() {
   check("... and twice the days when that is longer", (await pruneAnswers(pool, { days: 120 })).keepDays === 240);
 }
 
+// ── D: CLAUDE.md's C6 and C7 sections (build stage 11) ──────────────────────
+
+const repoPath = (/** @type {string} */ p) => fileURLToPath(new URL(`../${p}`, import.meta.url));
+const repoText = (/** @type {string} */ p) => readFileSync(repoPath(p), "utf8");
+const DOCS = repoText("CLAUDE.md");
+const DOC_SECTIONS = Object.freeze({
+  c6: "### Duplicate rows (C6, migration 162, 2026-12-17)",
+  c7: "### The 3-month general email rule (C7, migration 162, 2026-12-17)",
+  deploy: "### C6 and C7: what writes what, the bulk write limit and the deploy order (migration 162)",
+});
+/** The file map's heading line for C6 and C7 in "Key Files". */
+const FILE_MAP_HEAD = "── Duplicate rows and the 3-month general email rule (C6 and C7, 162";
+
+/** A section of CLAUDE.md: from its heading to the next heading of its level or above. */
+function docSection(/** @type {string} */ title) {
+  const start = DOCS.indexOf(title);
+  if (start < 0) return "";
+  const rest = DOCS.slice(start + title.length);
+  const end = rest.search(/\n#{1,3} /);
+  return title + (end < 0 ? rest : rest.slice(0, end));
+}
+const docParts = () => /** @type {Record<keyof typeof DOC_SECTIONS, string>} */ (Object.fromEntries(Object.entries(DOC_SECTIONS).map(([k, t]) => [k, docSection(t)])));
+
+/** The statements of a section's sql block, one a line, its comments left out. */
+function docStatements(/** @type {string} */ part) {
+  const block = /```sql\n([\s\S]*?)```/.exec(part)?.[1] ?? "";
+  return block.split("\n").map((x) => x.trim()).filter((x) => x && !x.startsWith("--"));
+}
+
+/** A top-level bullet of a section ("- **<lead>..."), to the next top-level bullet. */
+function docBullet(/** @type {string} */ part, /** @type {string} */ lead) {
+  const i = part.indexOf(`\n- **${lead}`);
+  if (i < 0) return "";
+  const j = part.indexOf("\n- ", i + 3);
+  return part.slice(i, j < 0 ? undefined : j);
+}
+
+/** The flags a bullet gives a script (not node's, tsc's or railway's). */
+const docFlags = (/** @type {string} */ text) =>
+  [...new Set([...text.matchAll(/(?<![\w-])--([a-zA-Z][a-zA-Z-]*)/g)].map((m) => m[1]))].filter((f) => !["env-file", "noEmit", "service"].includes(f));
+
+/** A script's own flags: its KNOWN set. */
+function scriptFlags(/** @type {string} */ file) {
+  const m = /const KNOWN = new Set\(\[([^\]]*)\]\)/.exec(repoText(file));
+  return new Set((m?.[1] ?? "").split(",").map((s) => s.trim().replace(/^"|"$/g, "")).filter(Boolean));
+}
+
+/** The paths the file map lists for C6 and C7. */
+function docFileMap() {
+  const start = DOCS.indexOf(FILE_MAP_HEAD);
+  if (start < 0) return [];
+  return DOCS.slice(start, DOCS.indexOf("```", start)).split("\n").slice(1).map((l) => l.trim()).filter(Boolean).map((l) => l.split(/\s+-\s+/)[0]);
+}
+
+/** The tables a module's own statements write (INSERT INTO, UPDATE, DELETE FROM). */
+const writesOf = (/** @type {string} */ src) =>
+  [...new Set([...src.matchAll(/\b(?:INSERT INTO|UPDATE|DELETE FROM)\s+([a-z_]+)\b/g)].map((m) => m[1]))].sort();
+
+function partDocs() {
+  section("D1. CLAUDE.md's C6 and C7 sections: there once each, the deploy order, the file map, every file and flag they name, the capabilities, the settings and the engine's writes");
+  const parts = docParts();
+  check("the three sections are there, each once", Object.values(DOC_SECTIONS).every((t) => DOCS.indexOf(t) >= 0 && DOCS.indexOf(t) === DOCS.lastIndexOf(t)),
+    Object.values(DOC_SECTIONS).filter((t) => DOCS.indexOf(t) < 0).join(" | "));
+
+  const order = docBullet(parts.deploy, "Deploy order");
+  const gos = ["**Go 1: migration 162**", "**Go 2: the enrich-worker upload**", "**Go 3: the push to main.**", "**Go 4: the recompile.**", "**Go 5: the seed,**",
+    "**Go 6: the backfill's `--apply"];
+  const at = gos.map((g) => order.indexOf(g));
+  const limit = order.indexOf("**The bulk write limit,**");
+  const review = order.indexOf("**The backfill's dry run**");
+  check("the deploy order: gos 1 to 6 once each and in order (162, the worker, the push, the recompile, the seed, the backfill); the bulk write limit before go 4, the review before go 6",
+    at.every((i, n) => i >= 0 && order.indexOf(gos[n], i + 1) < 0 && (n === 0 || i > at[n - 1])) && limit > at[2] && limit < at[3] && review > at[4] && review < at[5],
+    JSON.stringify({ at, limit, review }));
+  check("... the quick gate and the renumbering come before go 1", order.indexOf("**Before the push:**") >= 0 && order.indexOf("**Before the push:**") < at[0] &&
+    /renumber 162/.test(order));
+
+  const files = docFileMap();
+  const absent = files.filter((f) => !existsSync(repoPath(f)));
+  const wanted = ["supabase/migrations/162_company_records_search_ledger.sql", "scripts/lib/enrich/company-key.mjs", "scripts/lib/enrich/company-key-lists.mjs",
+    "scripts/lib/enrich/company-records.mjs", "scripts/lib/enrich/search-ledger.mjs", "scripts/lib/enrich/headroom.mjs", "scripts/recompile-pipeline-tables.mjs",
+    "scripts/mark-duplicate-companies.mjs", "scripts/seed-search-ledger.mjs", "src/lib/enrich/search-ledger.ts", "scripts/test-company-records.mjs"];
+  check("the file map lists the C6 and C7 files, each in the repository", files.length >= wanted.length && absent.length === 0 && wanted.every((f) => files.includes(f)),
+    JSON.stringify({ absent, missing: wanted.filter((f) => !files.includes(f)) }));
+  const named = [...new Set([...Object.values(parts).join("\n").matchAll(/`((?:scripts|src|supabase)\/[\w./-]+\.(?:mjs|mts|ts|tsx|sql))`/g)].map((m) => m[1]))];
+  check("every file path the three sections name is in the repository", named.length >= 10 && named.every((f) => existsSync(repoPath(f))),
+    named.filter((f) => !existsSync(repoPath(f))).join(", ") || String(named.length));
+
+  const backfill = scriptFlags("scripts/mark-duplicate-companies.mjs");
+  const seed = scriptFlags("scripts/seed-search-ledger.mjs");
+  const recompile = scriptFlags("scripts/recompile-pipeline-tables.mjs");
+  /** @type {Array<[string, string, Set<string>]>} */
+  const uses = [
+    ["the backfill (C6's \"Today's duplicates\")", docBullet(parts.c6, "Today's duplicates"), backfill],
+    ["the backfill (C6's statements)", docBullet(parts.c6, "The statements"), backfill],
+    ["the seed (C7's \"The seed\")", docBullet(parts.c7, "The seed"), seed],
+    ["the recompile (\"The recompile\")", docBullet(parts.deploy, "The recompile"), recompile],
+    ["the deploy order (any of the three)", order, new Set([...backfill, ...seed, ...recompile])],
+  ];
+  for (const [what, text, known] of uses) {
+    const flags = docFlags(text);
+    check(`every flag the docs give ${what} is one the script knows`, text.length > 0 && flags.length > 0 && flags.every((f) => known.has(f)),
+      `${flags.filter((f) => !known.has(f)).join(", ") || "none named"}`);
+  }
+
+  const worker = repoText("scripts/enrich-worker.mjs");
+  check("the capabilities the sections name are the worker's: company_records and general_search, pushed onto its heartbeat",
+    COMPANY_RECORDS_CAPABILITY === "company_records" && GENERAL_SEARCH_CAPABILITY === "general_search" &&
+      /CAPABILITIES\.push\(COMPANY_RECORDS_CAPABILITY\);/.test(worker) && /CAPABILITIES\.push\(GENERAL_SEARCH_CAPABILITY\);/.test(worker) &&
+      order.includes("`company_records`") && order.includes("`general_search`") && docBullet(parts.deploy, "The worker check").includes("`general_search` for the seed"));
+  const scripts = ["scripts/recompile-pipeline-tables.mjs", "scripts/mark-duplicate-companies.mjs", "scripts/seed-search-ledger.mjs"].map(repoText);
+  check("... and the scripts ask for them as the worker check says (the recompile and the backfill both, the seed general_search)",
+    [0, 1].every((i) => scripts[i].includes("COMPANY_RECORDS_CAPABILITY") && scripts[i].includes("GENERAL_SEARCH_CAPABILITY")) &&
+      scripts[2].includes("GENERAL_SEARCH_CAPABILITY") && !scripts[2].includes("COMPANY_RECORDS_CAPABILITY"));
+
+  const D = SETTINGS_DEFAULTS.company_pipeline;
+  const mig = docBullet(parts.deploy, "Migration 162");
+  check("the settings as the docs give them: duplicates off for no client, 90 days, 78 GiB",
+    D.duplicates.enabled === false && D.duplicates.tags.length === 0 && D.general_search_days === 90 && D.bulk_write_limit_gib === 78 &&
+      mig.includes("`{enabled: false, tags: []}`") && mig.includes("`general_search_days` 90") && mig.includes("`bulk_write_limit_gib` 78"));
+  check("... and their ranges: days 0 to 3650, the limit 1 to 100,000",
+    COMPANY_RECORD_RANGES.general_search_days.min === 0 && COMPANY_RECORD_RANGES.general_search_days.max === 3650 && parts.c7.includes("from 0 to 3650") &&
+      COMPANY_RECORD_RANGES.bulk_write_limit_gib.min === 1 && COMPANY_RECORD_RANGES.bulk_write_limit_gib.max === 100_000 && parts.deploy.includes("1 to 100,000"));
+
+  const engine = repoText("scripts/lib/enrich/engine.mjs");
+  const ledger = repoText("scripts/lib/enrich/search-ledger.mjs");
+  const writes = docBullet(parts.deploy, "What writes what");
+  const engineLine = /\n {2}- \*The engine\*[^\n]*(?:\n {4}[^\n]*)*/.exec(writes)?.[0] ?? "";
+  check("the engine's writes, as the docs give them, are the code's: its own statements write enrich_memory, and the rule it runs writes enrich_search_ledger",
+    same(writesOf(engine), ["enrich_memory"]) && same(writesOf(ledger), ["enrich_search_ledger"]) && /import \{ generalSearchPass \} from "\.\/search-ledger\.mjs";/.test(engine) &&
+      engineLine.includes("`enrich_memory`") && engineLine.includes("`enrich_search_ledger`") &&
+      /Its writes are the shared memory of paid answers \(enrich_memory, below\) and,/.test(engine) && /\(enrich_search_ledger, C7/.test(engine),
+    JSON.stringify({ engine: writesOf(engine), ledger: writesOf(ledger), line: engineLine.slice(0, 120) }));
+}
+
+async function partDocsSql() {
+  section("D2. The statements in CLAUDE.md's C6 and C7 sections, each in a rolled-back transaction (TAG and KEY made up)");
+  const parts = docParts();
+  const c6 = docStatements(parts.c6);
+  const c7 = docStatements(parts.c7);
+  const dep = docStatements(parts.deploy);
+  const find = (/** @type {string[]} */ list, /** @type {(x: string) => boolean} */ f) => list.find(f) ?? null;
+  const sql = {
+    state: find(c6, (x) => x.startsWith("SELECT value->'duplicates'")),
+    on: find(c6, (x) => x.includes("'{duplicates}'") && x.includes(`'["TAG"]'`)),
+    offOne: find(c6, (x) => x.includes("'{duplicates,tags}'") && x.includes("t <> 'TAG'")),
+    offAll: find(c6, (x) => x.includes("'{duplicates,enabled}', 'false'")),
+    audit: find(c6, (x) => x.includes("FROM audit_logs")),
+    ownRows: find(c6, (x) => x.includes("FROM enrich_company_records GROUP BY")),
+    marked: find(c6, (x) => x.includes("FROM enrich_company_duplicates GROUP BY")),
+    oneClient: find(c6, (x) => x.includes("listed_duplicates")),
+    split: find(c6, (x) => x.startsWith("INSERT INTO enrich_company_splits")),
+    unsplit: find(c6, (x) => x.startsWith("DELETE FROM enrich_company_splits")),
+    requeue: find(c6, (x) => x.startsWith("UPDATE enrich_rows")),
+    daysOff: find(c7, (x) => x.includes("'{general_search_days}', '0'")),
+    daysOn: find(c7, (x) => x.includes("'{general_search_days}', '90'")),
+    record: find(c7, (x) => x.includes("client_tag = 'TAG' AND key = 'KEY'")),
+    perClient: find(c7, (x) => x.includes("searched_last_day")),
+    stamp: find(c7, (x) => x.includes("key = 'shared_sites'")),
+    workers: find(dep, (x) => x.includes("FROM enrich_worker_state")),
+    size: find(dep, (x) => x.includes("pg_ls_waldir()")),
+    limit: find(dep, (x) => x.includes("'{bulk_write_limit_gib}'")),
+    objects: find(dep, (x) => x.includes("to_regclass('public.enrich_company_records')")),
+  };
+  const all20 = Object.values(sql).every(Boolean);
+  check("the sections hold their statements, each once: 11 for C6, 5 for C7, 4 for the deploy",
+    c6.length === 11 && c7.length === 5 && dep.length === 4 && all20 && new Set(Object.values(sql)).size === 20,
+    JSON.stringify({ c6: c6.length, c7: c7.length, deploy: dep.length, missing: Object.entries(sql).filter(([, v]) => !v).map(([k]) => k) }));
+  if (!all20) return;
+
+  const TAG = `${PREFIX}DOC`;
+  const OTHER = `${PREFIX}DOC2`;
+  const name = `KrTest Doc ${RUN}`;
+  const KEY = `n1|${cleanCompanyName(name)}|IL|springfield`;
+  const ours = (/** @type {string | null} */ x) => String(x).replaceAll("'TAG'", `'${TAG}'`).replaceAll('"TAG"', `"${TAG}"`)
+    .replaceAll("'KEY'", `'${KEY}'`).replaceAll("'KEY|r'", `'${KEY}|r'`).replaceAll("'KEY|s'", `'${KEY}|s'`);
+  const other = (/** @type {string} */ x) => ours(x).replaceAll(`"${TAG}"`, `"${OTHER}"`);
+  const c = await pool.connect();
+  const cp = async () => (await c.query(`SELECT value FROM enrich_settings WHERE key = 'company_pipeline'`)).rows[0]?.value ?? null;
+  const read = (/** @type {any} */ value) => settingsFrom([{ key: "company_pipeline", value }]);
+  /** Runs f in a transaction that is always rolled back, with a company_pipeline row to work on. */
+  const fresh = async (/** @type {() => Promise<any>} */ f) => {
+    await c.query("BEGIN");
+    try {
+      await c.query(`INSERT INTO enrich_settings (key, value) VALUES ('company_pipeline', $1::jsonb) ON CONFLICT (key) DO NOTHING`, [JSON.stringify(SETTINGS_DEFAULTS.company_pipeline)]);
+      return await f();
+    } finally {
+      await c.query("ROLLBACK");
+    }
+  };
+  try {
+    const committed = await cp();
+    const before = await fresh(cp);
+    const st = await fresh(async () => (await c.query(sql.state)).rows);
+    check("the state: one row, with the duplicate check and 162's other two settings", st.length === 1 && "duplicates" in st[0] && "general_search_days" in st[0] && "bulk_write_limit_gib" in st[0],
+      JSON.stringify(st));
+
+    const on = await fresh(async () => {
+      await c.query(other(sql.on));
+      await c.query(ours(sql.on));
+      await c.query(ours(sql.on)); // twice: listed once
+      return cp();
+    });
+    const wasTags = Array.isArray(before?.duplicates?.tags) ? before.duplicates.tags : [];
+    const sOn = read(on);
+    check("on for one more client: enabled, its tag listed once beside the others (sorted), the switch on for it",
+      on.duplicates.enabled === true && flagOn(sOn, "company_duplicates", TAG) && flagOn(sOn, "company_duplicates", OTHER) &&
+        on.duplicates.tags.filter((t) => t === TAG).length === 1 && wasTags.every((t) => on.duplicates.tags.includes(t)) &&
+        same(on.duplicates.tags, [...on.duplicates.tags].sort()), JSON.stringify(on.duplicates));
+    check("... every other key of company_pipeline kept", same({ ...on, duplicates: null }, { ...before, duplicates: null }));
+
+    const offOne = await fresh(async () => {
+      await c.query(other(sql.on));
+      await c.query(ours(sql.on));
+      await c.query(ours(sql.offOne));
+      return cp();
+    });
+    const sOff = read(offOne);
+    check("off for one client: its tag out, the others kept, still on for them", !offOne.duplicates.tags.includes(TAG) && offOne.duplicates.enabled === true &&
+      !flagOn(sOff, "company_duplicates", TAG) && flagOn(sOff, "company_duplicates", OTHER), JSON.stringify(offOne.duplicates));
+
+    const offAll = await fresh(async () => {
+      await c.query(ours(sql.on));
+      await c.query(sql.offAll);
+      return cp();
+    });
+    check("off for every client: enabled false, the list kept, off for each", offAll.duplicates.enabled === false && offAll.duplicates.tags.includes(TAG) &&
+      !flagOn(read(offAll), "company_duplicates", TAG), JSON.stringify(offAll.duplicates));
+
+    const reads = await fresh(async () => {
+      const t = (await c.query(`INSERT INTO enrich_tables (client_tag, kind, name, template) VALUES ($1, 'companies', 'Docs test', 'companies_v2') RETURNING id`, [TAG])).rows[0].id;
+      const row = async (k) => (await c.query(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, $2, 'done') RETURNING id`, [t, `krtest:${RUN}:${k}`])).rows[0].id;
+      const own = await row("own");
+      const dup = await row("dup");
+      for (const [id, duplicateOf] of [[own, null], [dup, own]]) {
+        await c.query(
+          `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, domain, city, state, outcome, template, duplicate_of)
+           VALUES ($1, $2, $3, 'Google Maps', $4, NULL, 'Springfield', 'IL', 'Not worked out', 'companies_v2', $5)`,
+          [id, t, TAG, name, duplicateOf]
+        );
+      }
+      await c.query(`INSERT INTO enrich_company_records (client_tag, key, row_id, passes) VALUES ($1, $2, $3, true)`, [TAG, KEY, own]);
+      await c.query(`INSERT INTO enrich_company_duplicates (row_id, client_tag, key, holder_row_id, passes, recheck_at) VALUES ($1, $2, $3, $4, true, now())`, [dup, TAG, KEY, own]);
+      await c.query(`INSERT INTO enrich_search_ledger (kind, client_tag, key, searched_at, answers, reuses) VALUES ('general_email', $1, $2, now(), '{}'::jsonb, 2)`, [TAG, KEY]);
+      const mine = (/** @type {any[]} */ rows) => rows.find((r) => r.client_tag === TAG) ?? null;
+      return {
+        audit: (await c.query(sql.audit)).rows,
+        ownRows: mine((await c.query(sql.ownRows)).rows),
+        marked: mine((await c.query(sql.marked)).rows),
+        oneClient: (await c.query(ours(sql.oneClient))).rows,
+        record: (await c.query(ours(sql.record))).rows,
+        perClient: mine((await c.query(sql.perClient)).rows),
+        stamp: (await c.query(sql.stamp)).rows,
+        workers: (await c.query(sql.workers)).rows,
+        size: (await c.query(sql.size)).rows,
+        objects: (await c.query(sql.objects)).rows,
+      };
+    });
+    check("the counts read the made-up client's own row, its mark waiting to be looked at again, and one duplicate never listed",
+      Number(reads.ownRows?.own_rows) === 1 && Number(reads.marked?.marked) === 1 && Number(reads.marked?.to_recheck) === 1 &&
+        reads.oneClient.length === 1 && Number(reads.oneClient[0].duplicates) === 1 && Number(reads.oneClient[0].listed_duplicates) === 0,
+      JSON.stringify({ ownRows: reads.ownRows, marked: reads.marked, oneClient: reads.oneClient }));
+    check("one company's record, and the record per client (its takings, searched in the last day)",
+      reads.record.length === 1 && reads.record[0].reuses === 2 && Number(reads.perClient?.companies) === 1 && Number(reads.perClient?.reuses) === 2 &&
+        Number(reads.perClient?.searched_last_day) === 1, JSON.stringify({ record: reads.record, perClient: reads.perClient }));
+    check("the other reads run: who switched it, the shared websites' stamp, the workers seen in the last 2 minutes",
+      Array.isArray(reads.audit) && reads.stamp.length <= 1 && Array.isArray(reads.workers));
+    check("what the bulk write limit compares: the database and its WAL, in GiB", reads.size.length === 1 && Number(reads.size[0].db_gib) > 0 && Number(reads.size[0].wal_gib) >= 0,
+      JSON.stringify(reads.size));
+    check("162's objects: all there here", reads.objects.length === 1 && Object.values(reads.objects[0]).every((v) => v === true), JSON.stringify(reads.objects));
+
+    const sp = await fresh(async () => {
+      const t = (await c.query(`INSERT INTO enrich_tables (client_tag, kind, name, template) VALUES ($1, 'companies', 'Docs test', 'companies_v2') RETURNING id`, [TAG])).rows[0].id;
+      const row = async (k) => String((await c.query(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, $2, 'done') RETURNING id`, [t, `krtest:${RUN}:${k}`])).rows[0].id);
+      const r1 = await row("split");
+      const r2 = await row("whole");
+      await c.query(ours(sql.split));
+      await c.query(ours(sql.split)); // twice: written once
+      const n = (await c.query(`SELECT count(*)::int AS n FROM enrich_company_splits WHERE client_tag = $1 AND key = $2 AND row_id = 0`, [TAG, KEY])).rows[0].n;
+      resetKeyListsCache();
+      const lists = await keyLists(c);
+      const keyed = companyKeyOf({ company: name, city: "Springfield", state: "IL", clientTag: TAG, rowId: r1 }, lists)?.key ?? null;
+      const split = isSplit(lists, TAG, KEY, r1) && isSplit(lists, TAG, KEY, r2);
+      // A row keyed by the split holds its own record; the key's own record stays as it was.
+      await c.query(`INSERT INTO enrich_company_records (client_tag, key, row_id, passes) VALUES ($1, $2, $3, true), ($1, $4, $5, true)`, [TAG, `${KEY}|r${r1}`, r1, KEY, r2]);
+      await c.query(ours(sql.unsplit));
+      const left = (await c.query(`SELECT count(*)::int AS n FROM enrich_company_splits WHERE client_tag = $1 AND key = $2`, [TAG, KEY])).rows[0].n;
+      const q = await c.query(ours(sql.requeue));
+      const status = Object.fromEntries((await c.query(`SELECT id::text AS id, run_status FROM enrich_rows WHERE id = ANY($1::bigint[])`, [[r1, r2]])).rows.map((r) => [r.id, r.run_status]));
+      return { n, keyed, split, r1, r2, left, queued: q.rowCount, status };
+    });
+    resetKeyListsCache(); // the split was rolled back
+    check("a split by hand: written once, and the lists read it: the whole key split, each row its own company (<key>|r<row id>)",
+      sp.n === 1 && sp.split && sp.keyed === `${KEY}|r${sp.r1}`, JSON.stringify({ n: sp.n, keyed: sp.keyed, split: sp.split }));
+    check("taken back: the split gone, and only the row holding a key it split is queued, not the key's own row",
+      sp.left === 0 && sp.queued === 1 && sp.status[sp.r1] === "queued" && sp.status[sp.r2] === "done", JSON.stringify({ left: sp.left, queued: sp.queued, status: sp.status }));
+
+    const days = await fresh(async () => {
+      await c.query(sql.daysOff);
+      const off = await cp();
+      await c.query(sql.daysOn);
+      const back = await cp();
+      return { off, back };
+    });
+    check("the 3-month rule off: 0 days as the worker reads it (searches still recorded), every other key kept",
+      read(days.off).company_pipeline.general_search_days === 0 && same({ ...days.off, general_search_days: null }, { ...before, general_search_days: null }) &&
+        generalSearchSentence(read(days.off).company_pipeline) === "A company's general email is searched whenever its row needs it; searches are still recorded.");
+    check("... and back at 90", read(days.back).company_pipeline.general_search_days === 90);
+
+    const lim = await fresh(async () => {
+      await c.query(sql.limit.replace("'78'", "'115'"));
+      const raised = await cp();
+      await c.query(sql.limit);
+      return { raised, back: await cp() };
+    });
+    check("the bulk write limit: the owner's number read as the scripts read it, then 78 again, every other key kept",
+      read(lim.raised).company_pipeline.bulk_write_limit_gib === 115 && read(lim.back).company_pipeline.bulk_write_limit_gib === 78 &&
+        same({ ...lim.back, bulk_write_limit_gib: null }, { ...before, bulk_write_limit_gib: null }));
+    check("nothing the statements did is left: company_pipeline as it was", same(await cp(), committed));
+  } finally {
+    c.release();
+  }
+}
+
 let saved = null;
 
 async function cleanup() {
@@ -822,6 +1152,7 @@ try {
   partKey();
   partSettings();
   partSearchRules();
+  partDocs();
   const ready = await one(`SELECT ${NEW_TABLES.map((t) => `to_regclass('public.${t}') IS NOT NULL`).join(" AND ")} AS ok`);
   if (!ready.ok) throw new Error("migration 162 is not in this database: apply supabase/migrations/162_company_records_search_ledger.sql first");
   await cleanup(); // anything an interrupted run left behind
@@ -830,6 +1161,7 @@ try {
   await partMigration(saved.cp);
   await partLists();
   await partLedgerSql();
+  await partDocsSql();
 } catch (e) {
   count.failed++;
   console.error("\nUNEXPECTED:", e);
