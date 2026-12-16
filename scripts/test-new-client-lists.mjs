@@ -82,11 +82,12 @@ const TEST_KEY = "new_client_lists_ncltest";
 const T = (s) => `NCLTEST_${s}`;
 const [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y] =
   ["A", "B", "C", "H", "I", "J", "K", "L", "M", "N", "O", "O2", "O3", "P", "Q", "R", "S", "U", "V", "W", "Y"].map(T);
-// D20's clients: BK waits on its held rows, BJ joins beside it, BL is already on company pulls, BM waits until
-// max_held_rows is dropped, BN is added by an admin by hand.
-const [BK, BJ, BL, BM, BN] = ["BACKLOG_K", "BACKLOG_J", "BACKLOG_L", "BACKLOG_M", "BACKLOG_N"].map(T);
+// D20's clients: BK waits on its held rows (a paused table's too), BJ joins beside it, BO's held rows are all in
+// paused tables and it waits as well, BL is already on company pulls, BM waits until max_held_rows is dropped, BN is
+// added by an admin by hand.
+const [BK, BJ, BL, BM, BN, BO] = ["BACKLOG_K", "BACKLOG_J", "BACKLOG_L", "BACKLOG_M", "BACKLOG_N", "BACKLOG_O"].map(T);
 const BAD = "NCLTEST BAD"; // Active, but the sheet can't take a tag with a space
-const SCOPE = [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y, BK, BJ, BL, BM, BN, BAD];
+const SCOPE = [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y, BK, BJ, BL, BM, BN, BO, BAD];
 const STATUSES = ["Active", " healthy ", "ACTIVE", "Paused", "", null, "Confirmed Churn", "Active\t", "Good terms", "Not Found"];
 const STATUS_TAGS = STATUSES.map((_, i) => T(`ST${String(i + 1).padStart(2, "0")}`));
 
@@ -930,11 +931,27 @@ async function partD20() {
     check("a People table with 2 held rows as well: BK waits with 5 (both lists it would join count)", r3.outcome === "backlog" && same(r3.backlog, [{ tag: BK, rows: 5, lists: FIVE }]),
       JSON.stringify(r3.backlog));
     await pool.query(`UPDATE enrich_tables SET is_paused = true WHERE id = $1`, [bkCompanies]);
+    const before4 = await state();
     const r4 = await sweep();
-    check("its Companies table paused (never claimed): only the People table's 2 count, within 2, so BK joins all five",
-      r4.outcome === "joined" && same(r4.added, [{ tag: BK, lists: FIVE }]) && same(r4.backlog, []) && onEvery(await lists(), BK) &&
-        (await testRow()).value.seen.includes(BK), JSON.stringify(r4));
+    check("its Companies table paused: its 3 rows still count (the release queues a paused table's held rows too, and they run once it is " +
+      "unpaused), so BK still waits with 5 and nothing is written",
+      r4.outcome === "backlog" && same(r4.backlog, [{ tag: BK, rows: 5, lists: FIVE }]) && same(r4.added, []) && unchanged(before4, await state()) &&
+        onNone(await lists(), BK) && !(await testRow()).value.seen.includes(BK), JSON.stringify(r4));
     check("... its rows still as they were: 5 held, 2 done", sameObj(await rowsByStatus(BK), { held: 5, done: 2 }));
+    await tableWith(BO, COMPANIES, { held: 2, paused: true });
+    await tableWith(BO, PEOPLE, { held: 1, paused: true });
+    await setStatus(BO, "Active");
+    const before4b = await state();
+    const r4b = await sweep();
+    check("BO, whose only held rows are in paused tables (2 Maps rows, 1 People row): it waits with 3 beside BK, not added, not marked",
+      r4b.outcome === "backlog" && same(r4b.backlog, [{ tag: BK, rows: 5, lists: FIVE }, { tag: BO, rows: 3, lists: FIVE }]) && same(r4b.added, []) &&
+        unchanged(before4b, await state()) && onNone(await lists(), BO) && !(await testRow()).value.seen.includes(BO), JSON.stringify(r4b));
+    check("... the wait's line names both, with their rows",
+      newClientsLogLines(r4b).find((l) => l.kind === "backlog")?.line.startsWith(`new client lists: ${BK} (5 held rows), ${BO} (3 held rows) wait:`) === true,
+      JSON.stringify(newClientsLogLines(r4b)));
+    // BK and BO churn: no longer Active, so the sweeps below never look at them again (never marked, never added).
+    await setStatus(BK, "Confirmed Churn");
+    await setStatus(BO, "Confirmed Churn");
 
     await appendRaw("company_pipeline", [BL]);
     await tableWith(BL, COMPANIES, { held: 10 });
@@ -962,9 +979,10 @@ async function partD20() {
     check("an admin adds BN on all five by hand: the next sweep only marks it handled (seen), no list written, nobody waiting",
       r9.outcome === "seen" && same(r9.marked_seen, [BN]) && same(r9.backlog, []) && listsSame(before9, await lists()) && (await testRow()).value.seen.includes(BN),
       JSON.stringify(r9));
-    const held = await all(NEW_CLIENTS_HELD_SQL, [[BK, BL, BM, BN, BJ], [COMPANIES, PEOPLE]]);
-    check("the held count itself (S3b): per client and template, held rows only, paused tables left out, no row for a client without held rows",
-      sameSet(held.map((x) => `${x.tag}:${x.template}:${x.n}`), [`${BK}:${PEOPLE}:2`, `${BL}:${COMPANIES}:10`, `${BM}:${COMPANIES}:3`, `${BN}:${COMPANIES}:3`]),
+    const held = await all(NEW_CLIENTS_HELD_SQL, [[BK, BL, BM, BN, BJ, BO], [COMPANIES, PEOPLE]]);
+    check("the held count itself (S3b): per client and template, held rows only, paused tables counted too, no row for a client without held rows",
+      sameSet(held.map((x) => `${x.tag}:${x.template}:${x.n}`), [`${BK}:${COMPANIES}:3`, `${BK}:${PEOPLE}:2`, `${BL}:${COMPANIES}:10`, `${BM}:${COMPANIES}:3`,
+        `${BN}:${COMPANIES}:3`, `${BO}:${COMPANIES}:2`, `${BO}:${PEOPLE}:1`]),
       JSON.stringify(held));
   } finally {
     await dropTest("max_held_rows");
@@ -1101,10 +1119,11 @@ function partW() {
     ws.includes("newClientsState.backlog = r.backlog.length;") && ws.includes("backlog: r.backlog.slice(0, 50),") &&
       ws.includes("const newClientsState = { last_run: null, last_look: null, added: 0, held: 0, backlog: 0, last_error: null };"));
   const heldSource = source("scripts/lib/enrich/held.mjs");
-  check("the held count reads a client as the release does (fn_enrich_norm_tag), held rows only, paused tables left out; held.mjs releases " +
-    "companies_v2 rows under company pulls and people_v1 rows under people runs",
+  check("the held count reads a client as the release does (fn_enrich_norm_tag), held rows only, paused tables counted too (held.mjs, which " +
+    "has no pause test, queues a paused table's held rows as well); held.mjs releases companies_v2 rows under company pulls and people_v1 rows " +
+    "under people runs",
     NEW_CLIENTS_HELD_SQL.includes("public.fn_enrich_norm_tag(t.client_tag) = ANY($1::text[])") && NEW_CLIENTS_HELD_SQL.includes("r.run_status = 'held'") &&
-      NEW_CLIENTS_HELD_SQL.includes("NOT t.is_paused") && heldSource.includes("public.fn_enrich_company_switch_on(t.client_tag)") &&
+      !NEW_CLIENTS_HELD_SQL.includes("is_paused") && !heldSource.includes("is_paused") && heldSource.includes("public.fn_enrich_company_switch_on(t.client_tag)") &&
       heldSource.includes("db.query(TABLES, [COMPANY_TEMPLATE_V2])") && heldSource.includes("public.fn_enrich_people_switch_on(t.client_tag)") &&
       heldSource.includes("db.query(PEOPLE_TABLES, [PEOPLE_TEMPLATE])"));
   check("the main loop starts a sweep when due, never in a draining run, a sweep in flight keeping its promise",

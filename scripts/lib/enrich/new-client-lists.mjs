@@ -56,7 +56,7 @@
 //      lock timeout gives up with nothing written ("locked"), tried again a
 //      minute later;
 //   S3 the Active roster; then, for the clients joining company pulls or people
-//      runs, their held rows (S3b: in tables that are not paused);
+//      runs, their held rows (S3b: in every table, paused ones too);
 //   S4 the first run: the row written (INSERT, or a MERGE of seen into a row
 //      without it) and one audit row;
 //   S5 otherwise each list that gains tags appended in SQL from the locked row
@@ -82,11 +82,12 @@
 // again), and people runs its People (pipeline) table's held upload rows, and
 // the daily caps are set far above such a backlog. So a client whose join would
 // set more than max_held_rows (2,000) held rows to work, counted for the lists
-// it would join and in tables that are not paused (the claim skips a paused
-// table), is not added and not marked: it waits, every sweep, for an admin to
-// decide (add it on the settings sheet, so its held rows run; raise
-// max_held_rows; or mark it handled). The others in the sweep join; a waiting
-// client doesn't count toward max_per_sweep.
+// it would join and in every table, paused ones too (the release queues a
+// paused table's held rows as well, and they run once it is unpaused), is not
+// added and not marked: it waits, every sweep, for an admin to decide (add it
+// on the settings sheet, so its held rows run; raise max_held_rows; or mark it
+// handled). The others in the sweep join; a waiting client doesn't count toward
+// max_per_sweep.
 //
 // Plain JavaScript with JSDoc, for the worker and the tests: no console, no pg.
 
@@ -152,14 +153,15 @@ export const NEW_CLIENTS_ROSTER_SQL = `SELECT tag
 
 /**
  * S3b: the held rows a join would set to work ($1 the joining clients' tags, $2 the templates), per client and
- * template, in tables that are not paused (a paused table's rows are released too, but the claim skips them). Each
- * table's client is read as the release reads it (fn_enrich_norm_tag, migration 129).
+ * template, in every table, paused ones too: the release queues a paused table's held rows as well (held.mjs has no
+ * pause test; only the claim skips a paused table), so they would run as soon as it is unpaused, with no admin asked
+ * (left out at first; counted since the post-deploy review of 2026-12-16). Each table's client is read as the release
+ * reads it (fn_enrich_norm_tag, migration 129).
  */
 export const NEW_CLIENTS_HELD_SQL = `SELECT public.fn_enrich_norm_tag(t.client_tag) AS tag, t.template, sum(h.n)::bigint AS n
   FROM enrich_tables t
  CROSS JOIN LATERAL (SELECT count(*) AS n FROM enrich_rows r WHERE r.table_id = t.id AND r.run_status = 'held') h
  WHERE t.template = ANY($2::text[])
-   AND NOT t.is_paused
    AND public.fn_enrich_norm_tag(t.client_tag) = ANY($1::text[])
  GROUP BY 1, 2`;
 

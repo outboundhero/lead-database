@@ -7020,8 +7020,10 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
   - ⚠ **a held backlog** (added after the production review of 2026-12-16): a client whose
     join would set more than `max_held_rows` (2,000) held rows to work waits on its own. It
     is not added and not marked; the others in the sweep join, and it doesn't count toward
-    `max_per_sweep`. Counted for the lists it would join, in tables that are not paused (a
-    paused table's rows are released but never claimed): the held Maps places of its
+    `max_per_sweep`. Counted for the lists it would join, in every table, paused ones too:
+    the release queues a paused table's held rows as well, and they run as soon as it is
+    unpaused, with no admin asked (the first version left paused tables out; fixed after the
+    post-deploy review of 2026-12-16). What counts: the held Maps places of its
     Companies (pipeline) table for company pulls, an upload's held no-email rows of its
     People (pipeline) table for people runs. Why: joining company pulls releases the whole
     held backlog at the next housekeeping minute (up to 100,000 rows a minute), released rows
@@ -7058,7 +7060,7 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
   SELECT created_at, details FROM audit_logs WHERE action = 'enrich_settings' AND performed_by IS NULL AND details LIKE 'Pipeline settings: new clients%' ORDER BY created_at DESC LIMIT 50;
   -- Let a held batch join (then set it back to 20):
   UPDATE enrich_settings SET value = value || '{"max_per_sweep": 60}' WHERE key = 'new_client_lists';
-  -- A client's held rows, per table (what its join would set to work: companies_v2 for company pulls, people_v1 for people runs; paused tables don't count):
+  -- A client's held rows, per table (what its join would set to work: companies_v2 for company pulls, people_v1 for people runs; paused tables count too):
   SELECT t.template, t.is_paused, count(r.id) AS held FROM enrich_tables t LEFT JOIN enrich_rows r ON r.table_id = t.id AND r.run_status = 'held' WHERE t.client_tag = 'TAG' AND t.template IN ('companies_v2', 'people_v1') GROUP BY t.id, t.template, t.is_paused ORDER BY t.template;
   -- Keep one client off before it joins (after the first run: the row has seen):
   UPDATE enrich_settings SET value = jsonb_set(value, '{seen}', (value->'seen') || '["TAG"]') WHERE key = 'new_client_lists';
@@ -7109,8 +7111,9 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
   sweep both ways (no deadlock, no lost update), two sweeps and two first runs at once, a
   failure before COMMIT, the settings route (a stale sheet answers 409; a removal sticks), a
   held backlog waiting (made-up Companies and People tables: only held rows, only for the
-  lists a client would join, paused tables left out, the others joining, the limit raised,
-  an admin adding it by hand), the worker's wiring and every SQL statement above.
+  lists a client would join, paused tables counted too, a client whose only held rows are in
+  paused tables waiting, the others joining, the limit raised, an admin adding it by hand),
+  the worker's wiring and every SQL statement above.
   `scripts/test-companies.mjs` checks that a draining worker never sweeps.
 
 ### Upload no-email rows (migration 130)
