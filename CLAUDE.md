@@ -2836,13 +2836,14 @@ before.
   what prompts get and from where, and "Use the sheet's text". Save sends the
   version back; a 409 loads again.
 - **Tests:** `node --env-file=.env.local scripts/test-client-location.mjs` (local
-  database only, 139 applied; made-up `XQ2A` to `XQ2E` clients and a fixture
+  database only, 139 applied, 163 applied by it; made-up `XQ2A` to `XQ2G` clients and a fixture
   variant, removed at the end; OpenAI's chat answers stubbed for the sync's passes,
-  every other address refused; 73 checks, under a second): serviceAreaFor, the
+  every other address refused; 91 checks, under 2 seconds): 163 (G), serviceAreaFor, the
   compiled columns, the action through `runRow`, both routes through `routeLoader`
   (roles, 409, every validation reason, the lock and its log), and the sync's write
   with a locked client, a client locked while it runs, the dry run, Follow the
-  sheet again and the next sync.
+  sheet again and the next sync; New York, the Bronx and an accent through the
+  Rules dialog and the sheet sync (N).
 
 ## Places feed for the GMaps scraper (12-14; terms 12-15)
 
@@ -2879,10 +2880,11 @@ The route is `src/app/api/targeting/places/route.ts`; the work is in
   country, state and city. An entry with no country is left out (the send gate
   ignores it too).
 - **ref_id** is our own geo id (`geo_locations.geoname_id`, from GeoNames), NOT a
-  Google Ads geo id. The city is matched in its state (the state code through
-  `geo_admin1` to GeoNames' admin1) by the resolver's name key: `cityKey` in
+  Google Ads geo id. The city is matched in its state by the send gate's own
+  lookup (`fn_city_ids`, migration 163) on the resolver's name key: `cityKey` in
   scripts/lib/aiark/geo.mjs, accents folded and only a-z kept, so "St. Paul" and
-  "Saint Paul" stay different names. When several reference cities there share the
+  "Saint Paul" stay different names, the state's aliases first ("New York" in NY
+  is New York City). When several reference cities there share the
   key, the most populous wins, then the lowest id. ref_id is null when nothing
   matches or the place is no city. **lat and lng are always null for now:**
   geo_locations has no coordinates (064 and scripts/load-geo-reference.mjs load
@@ -2923,20 +2925,74 @@ The route is `src/app/api/targeting/places/route.ts`; the work is in
 - **Size:** production on 2026-12-14 had 240 client rows, 227 with places, and
   12,836 places (12,654 US, 182 CA), at most 363 for one client, none state-only.
   On the local database (228 rows, 11,596 places) every place got a ref_id, and
-  the whole read took about 60 ms. The local copy's terms on 2026-12-15: 224 of
+  the whole read took about 60 ms; since 163 each city goes through
+  `fn_city_ids` (about 40 µs a call), about 0.3 s more for the local table's 6,692
+  distinct cities. The local copy's terms on 2026-12-15: 224 of
   228 rows with exclusion terms, 20,839 in all and at most 224 for one client,
   none with inclusion terms; they add about 0.35 MB to the answer.
 - **Test:** `DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres
   node scripts/test-places-feed.mjs`, under the shared local-database lock (local
-  database only, geo reference loaded; made-up `PFTEST_` clients and terms,
-  removed at the end; no network; 76 checks, about a second). It covers the key
+  database only, geo reference and 163 loaded; made-up `PFTEST_` clients and terms,
+  removed at the end; no network; 79 checks, about a second). It covers the key
   (503, 401, 200), the shape, ref_id (US, Canada, accents, St./Saint, shared
-  names, unknown, state, country), the locked flag, the version, exclude_places,
+  names, unknown, state, country, New York and the Bronx, and every city's ref_id
+  one of the send gate's ids for its entry), the locked flag, the version, exclude_places,
   a client with no places, the terms (read as the pipeline reads them, a
   well-formed list as stored, every client's against its stored lists, a source
   check of the pipeline's read, terms_version and what moves it, empty lists),
   read only (exactly two SELECTs, the terms in the first), a failed read, and the
   middleware exclusion.
+
+## New York, the Bronx and accents (migration 163, 2026-12-16)
+
+GeoNames names New York City "New York City" (5128581) and the Bronx "The
+Bronx" (5110266); its own "New York" and "Bronx" are small places in other
+states. So a NY lead written "New York" or "Bronx" stayed `partial` with no
+`location_id`, the sheet sync dropped "New York" as unknown, and an entry
+spelled so matched nothing. And the send gate (066) dropped non-letters with no
+accent folding ("Ile des Chênes" became "iledeschnes"), so an accented entry
+matched nobody. Since 163 every path reads a city in its state the same way:
+
+- **Accents folded:** `fn_city_key` (163) is `cityKey` (geo.mjs) and the
+  location job's `ck`: NFD, lower case, a-z only.
+- **Aliases, in their own state only:** `geo_city_aliases`, seeded `US|NY|newyork`
+  -> 5128581 and `US|NY|bronx` -> 5110266. The same rows are `CITY_ALIASES` in
+  `scripts/lib/city-aliases.mjs`; test-client-location pins the two equal. An
+  alias comes before the reference's own key, and 163 checks that no city in its
+  state has the alias's key and that it names what the job gives its target's
+  key. Texas' New York and Idaho's Bronx keep their names. Not
+  `location_aliases`: its keys are nationwide, and only country rows are read.
+- **One lookup, `fn_city_ids(country, state, city)`:** the gate
+  (`fn_location_entry_condition`, rebuilt from its live definition, equal to
+  066's), coverage, sharing, the database backfill's `cityIdsOf`, the places
+  feed, the Rules dialog and Clay tab check (`targeting-validate.ts`), the sheet
+  sync, LinkedIn places, a lead's edit, the Unresolved queue and its suggestion,
+  `resolve-unresolved-locations.mjs` and `infer-company-locations.mjs`. What
+  matches without a read uses `cityKeyIn(country, state, name)` (geo.mjs) or
+  the list: `judgePlace` (client_area, client_office), AI Ark's office and
+  entry keys (`resolveOffice`, `placeKeyOf`), the location job.
+- **The ZIP rule, leads only:** a lead keyed "newyork" in NY whose
+  `left(btrim(postal_code), 5)` is one of `MANHATTAN_ZIPS` (146 codes: every NY
+  code whose county is New York in GeoNames' postal codes, all 100xx-102xx) is
+  Manhattan (5125771). The location job (cron and promotion, which now read
+  `postal_code`) and a lead's edit apply it; a ZIP edit re-resolves only such a
+  lead. `judgePlace` reads no ZIP: the pipeline's leads come with none. "New
+  York City" written out stays New York City whatever its ZIP.
+- **City text kept:** through a ZIP or an alias a lead keeps its city as written
+  (ReplyRouter's service-area check reads that text); only a name that matched
+  gets the reference's spelling.
+- **Left as they were (decisions):** an entry "New York City" matches 5128581
+  only, not the boroughs, so a Manhattan-ZIP lead counts for "Manhattan" entries
+  and not for "New York City" ones; a "Manhattan" entry does not take a "New
+  York" lead with no ZIP. AI Ark and Clay are still sent the stored spelling
+  ("New York City, New York"), though AI Ark's data says "New York".
+- **Existing leads** are not re-read (the cron takes only leads with no state
+  code): a separate, prepared backfill sets their `location_id`. A client whose
+  sheet names New York gets it on a `--client` re-sync.
+- **Deploy:** 163 first (alone it changes only accented entries), then the code.
+  Tests: test-client-location G and N, test-aiark C4 (needs 163), test-auto-push
+  L4, test-places-feed R (every ref_id is one of the gate's ids for its entry),
+  test-linkedin B2, test-companies A6, test-client-targeting.
 
 ## Client locations apply as city+state PAIRS (2026-08-19)
 

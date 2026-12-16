@@ -18,11 +18,13 @@ import { cityKey } from "../../../scripts/lib/aiark/geo.mjs";
  *
  * ref_id is OUR geo reference's id for the city (geo_locations.geoname_id,
  * migration 064, loaded from GeoNames). It is NOT a Google Ads geo id. The
- * city is matched in its country and state by the name key the location
- * resolver uses (cityKey in scripts/lib/aiark/geo.mjs: accents folded, only
- * a-z kept, so "St. Paul" and "Saint Paul" are different names); when several
- * reference cities there share the key, the most populous, then the lowest
- * id. null when the place is no city or nothing in the reference matches.
+ * city is matched in its country and state by the send gate's own lookup
+ * (fn_city_ids, migration 163) on the name key the location resolver uses
+ * (cityKey in scripts/lib/aiark/geo.mjs: accents folded, only a-z kept, so
+ * "St. Paul" and "Saint Paul" are different names), the state's aliases first
+ * ("New York" in NY is New York City); when several reference cities there
+ * share the key, the most populous, then the lowest id. null when the place
+ * is no city or nothing in the reference matches.
  *
  * lat and lng are always null for now: geo_locations holds no coordinates
  * (neither 064 nor scripts/load-geo-reference.mjs loads any). They are in the
@@ -159,15 +161,14 @@ const TARGETING_SQL = `
     FROM client_targeting
    ORDER BY client_tag COLLATE "C"`;
 
-// All the cities at once: the state code to GeoNames' admin1 (geo_admin1, as
-// fn_location_entry_condition joins it), then the city by its name key on
-// idx_geo_locations_lookup; one reference city per key, the most populous,
-// then the lowest id.
+// All the cities at once, each through fn_location_entry_condition's own
+// lookup (fn_city_ids, migration 163: the state's alias for the key, else the
+// reference cities with that key there); one reference city per key, the most
+// populous, then the lowest id.
 const GEO_SQL = `
   SELECT DISTINCT ON (q.country, q.state, q.key) q.country, q.state, q.key, g.geoname_id
     FROM unnest($1::text[], $2::text[], $3::text[]) AS q(country, state, key)
-    JOIN geo_admin1 a ON a.country_code = q.country AND a.state_code = q.state
-    JOIN geo_locations g ON g.country_code = a.country_code AND g.admin1_code = a.admin1_code AND g.city_key = q.key
+    JOIN geo_locations g ON g.geoname_id = ANY(fn_city_ids(q.country, q.state, q.key))
    ORDER BY q.country, q.state, q.key, g.population DESC NULLS LAST, g.geoname_id`;
 
 /**

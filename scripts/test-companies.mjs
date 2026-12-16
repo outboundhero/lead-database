@@ -565,6 +565,12 @@ async function partA(geo) {
   const entries = [IL("Springfield"), { state: "IL", country: "US" }, { country: "US" }];
   const keys = companyPlaceKeys({ location: { headquarter: { city: "springfield", state: "il - illinois" } } }, geo);
   check("an office's keys and a client entry's key agree, for a city, a state and a country", entries.every((e) => keys.includes(placeKeyOf(e))), JSON.stringify({ keys, entries: entries.map(placeKeyOf) }));
+  const nyc = { city: "New York City", state: "NY", country: "US" };
+  const officeIn = (city, state) => companyPlaceKeys({ location: { headquarter: { city, state, country: "United States" } } }, geo);
+  check(`AI Ark's "New York, New York" office is a client's New York City, as an entry spelled New York is; Texas' New York is not (migration 163)`,
+    officeIn("New York", "New York").includes(placeKeyOf(nyc)) && placeKeyOf({ ...nyc, city: "New York" }) === placeKeyOf(nyc) &&
+      officeIn("Bronx", "NY").includes("US|NY|thebronx") && !officeIn("New York", "Texas").includes(placeKeyOf(nyc)) && officeIn("New York", "Texas").includes("US|TX|newyork"),
+    JSON.stringify({ ny: officeIn("New York", "New York"), tx: officeIn("New York", "Texas"), nyc: placeKeyOf(nyc) }));
   const match = companyMatch({ targeting: { include_locations: [IL("Springfield")], exclude_locations: [IL("Normal")] }, request: r.requests[0], geo });
   const rec = (location, summary = {}) => ({ id: "c", summary: { name: "Northgate Dental Group", industry: "dental", type: "PRIVATELY_HELD", staff: { total: 20, range: { start: 11, end: 50 } }, ...summary }, industries: ["dental"], location });
   check("the free copy takes a company with its head office in the place", matchesCompanyFilters(rec({ headquarter: { city: "Springfield", state: "Illinois", country: "United States" } }), match, geo));

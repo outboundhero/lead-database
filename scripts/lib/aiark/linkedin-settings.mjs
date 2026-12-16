@@ -59,7 +59,7 @@ import { accountFilters, cleanPeopleFilters, VALUE_MAX } from "./filters.mjs";
 import { clayFiltersOf } from "./clay-lists.mjs";
 import { placeKeyOf } from "./company-filters.mjs";
 import { readCompetitors } from "./competitors.mjs";
-import { cityKey, entryKey, findState, placeString } from "./geo.mjs";
+import { cityKey, findState, placeString } from "./geo.mjs";
 import { filtersFor } from "./standard-filters.mjs";
 import { normTag, starterFrom } from "../enrich/settings.mjs";
 
@@ -300,7 +300,9 @@ function cityVariants(city) {
 /**
  * Checks place entries against the geo reference, all at once: the country
  * supported and enabled, the state a code (or name) of that country, a city
- * of that state (the name as written, then its variants). Returns the entries
+ * of that state (the name as written, then its variants), found with the send
+ * gate's own lookup (fn_city_ids, migration 163: accents folded, then the
+ * state's aliases, so "New York" in NY is New York City). Returns the entries
  * in their stored form (codes; the city in the geo reference's spelling of its
  * most populous match, accents folded) and the reason for each one refused.
  * Repeats are dropped (by place key). With `verify` the entries are kept as
@@ -340,19 +342,18 @@ export async function checkPlaces(db, entries, geo, { verify = false, label = (e
     const asked = open.filter((c) => c.tries[round] !== undefined);
     if (!asked.length) break;
     const { rows } = await db.query(
-      `SELECT DISTINCT ON (x.i) x.i, g.city
+      `SELECT DISTINCT ON (x.i) x.i, g.city, g.city_key
          FROM unnest($1::int[], $2::text[], $3::text[], $4::text[]) AS x(i, country, state, key)
-         JOIN geo_admin1 a ON a.country_code = x.country AND a.state_code = x.state
-         JOIN geo_locations g ON g.country_code = a.country_code AND g.admin1_code = a.admin1_code AND g.city_key = x.key
+         JOIN geo_locations g ON g.geoname_id = ANY(fn_city_ids(x.country, x.state, x.key))
         ORDER BY x.i, g.population DESC NULLS LAST`,
       [asked.map((c) => c.i), asked.map((c) => c.e.country), asked.map((c) => c.e.state), asked.map((c) => cityKey(c.tries[round]))]
     );
-    const hit = new Map(rows.map((r) => [Number(r.i), r.city]));
+    const hit = new Map(rows.map((r) => [Number(r.i), r]));
     for (const c of asked) {
       if (!hit.has(c.i)) continue;
-      const name = asciiFold(hit.get(c.i));
-      const key = cityKey(c.tries[round]);
-      out[c.i] = verify ? c.e : { ...c.e, city: entryKey(name) === key ? name : asciiFold(c.tries[round]) };
+      // The reference's name when it keys to the place found, else the name as written (which finds it again).
+      const name = asciiFold(hit.get(c.i).city);
+      out[c.i] = verify ? c.e : { ...c.e, city: cityKey(name) === hit.get(c.i).city_key ? name : asciiFold(c.tries[round]) };
     }
     open = open.filter((c) => !hit.has(c.i));
   }

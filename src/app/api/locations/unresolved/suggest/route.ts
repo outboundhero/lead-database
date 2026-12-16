@@ -56,12 +56,11 @@ Respond JSON: {"kind":"city|state|foreign|junk|unknown","country":string|null,"s
     // so the UI never offers a place that would be rejected on save.
     let valid = true;
     if (out.kind === "city" && out.city && out.state_code && out.country) {
+      // The send gate's own lookup (fn_city_ids, migration 163), as the save checks it.
       const { rows } = await pool.query(`
         SELECT g.city FROM geo_locations g
-        JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
-        WHERE g.country_code = $1 AND a.state_code = $2
-          AND g.city_key = regexp_replace(lower($3), '[^a-z]', '', 'g')
-        ORDER BY g.population DESC LIMIT 1`, [out.country, out.state_code, out.city]);
+        WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))
+        ORDER BY g.population DESC, g.geoname_id LIMIT 1`, [out.country, out.state_code, out.city]);
       if (rows.length) out.city = rows[0].city; else valid = false;
     } else if (out.kind === "state" && out.state_code && out.country) {
       const { rows } = await pool.query(

@@ -480,10 +480,6 @@ function cityVariants(city) {
   return out;
 }
 
-// geo_locations.city_key is accent-FOLDED ("Montréal" -> "montreal") while the
-// SQL regexp below merely strips non-letters ("montral") — fold in JS first.
-const foldAccents = (s) => s.normalize("NFD").replace(/[̀-ͯ]/g, "");
-
 // State names come back WITHOUT a country (the client's prompt emits bare
 // "massachusetts:") — resolve name/code to (country, state_code) with the
 // same country priority the alias loader uses.
@@ -530,13 +526,14 @@ async function validateLocations(pool, tag, entries) {
       if (!out.state) { dropped.push({ tag, entry: e, reason: `city "${city}" without state` }); continue; }
       let found = null;
       for (const candidate of [city, ...cityVariants(city)]) {
+        // The send gate's own lookup (fn_city_ids, migration 163): accents
+        // folded, then the state's aliases, so "New York" in NY is stored as
+        // "New York City" and "Bronx" as "The Bronx".
         const g = await pool.query(`
           SELECT g.city FROM geo_locations g
-          JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
-          WHERE g.country_code = $1 AND a.state_code = $2
-            AND g.city_key = regexp_replace(lower($3), '[^a-z]', '', 'g')
+          WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))
           ORDER BY g.population DESC NULLS LAST LIMIT 1`,
-          [country, out.state, foldAccents(candidate)]);
+          [country, out.state, candidate]);
         if (g.rows.length) { found = g.rows[0].city; break; }
       }
       if (!found) { dropped.push({ tag, entry: e, reason: `"${city}" not a known place in ${out.state}, ${country}` }); continue; }

@@ -3,9 +3,10 @@
 // hand are locked against the onboarding-sheet sync, the Clay tab's location
 // route, the service area (a client variable the People and General tables
 // run as {{Service Area}}) and the sync's write. LOCAL DATABASE ONLY: it makes
-// made-up clients XQ2A to XQ2E with made-up rules (real US place names from
-// the geo reference), a made-up originals variant (the fixtures), and removes
-// all of it at the end.
+// made-up clients XQ2A to XQ2G with made-up rules (real US and Canadian place
+// names from the geo reference), a made-up originals variant (the fixtures),
+// and removes all of it at the end. It applies migration 163 (idempotent) and
+// leaves it applied.
 //
 //   node --env-file=.env.local scripts/test-client-location.mjs
 //
@@ -16,6 +17,10 @@
 // stand-ins for the session, the audit log and the Supabase clients the
 // targeting route's GET uses (its GET is not run here).
 //
+//   G. migration 163 applied twice: fn_city_key is the JavaScript city key,
+//      geo_city_aliases is CITY_ALIASES (scripts/lib/city-aliases.mjs),
+//      fn_city_ids and the send gate read the aliases in their own state only
+//      and fold accents, everything server-only, the back-out rolled back
 //   P. serviceAreaFor: the client's own value, else the sheet's places text
 //      (600 characters at most, a non-answer skipped), else a label of the
 //      places, else nothing
@@ -34,11 +39,19 @@
 //      kept, other clients' places from the sheet, a lock taken while the run
 //      worked, the dry run, Follow the sheet again, and the next sync applying
 //      the sheet
+//   N. "New York", "Bronx" and an accent: the Rules dialog and the sheet sync
+//      store New York City, The Bronx and the reference's accented name, a
+//      "New York" in Texas stays itself, a "Bronx" in Texas is refused, and
+//      the send gate matches each stored place
 //   A. the audit lines: counts only, never a place or the service area
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
+import { CITY_ALIASES, MANHATTAN_ID } from "./lib/city-aliases.mjs";
+import { cityKey } from "./lib/aiark/geo.mjs";
+import { ck } from "./lib/lead-places.mjs";
 import { cleanServiceArea, LABEL_CITIES, placesLabel, SERVICE_AREA, serviceAreaFor, sheetAreaText } from "./lib/enrich/service-area.mjs";
 import { CLIENT_ACTIONS, resetClientChecks } from "./lib/enrich/client-checks.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
@@ -53,8 +66,8 @@ dropPaidKeys();
 const count = checker();
 const { check, section } = count;
 
-const TAGS = ["XQ2A", "XQ2B", "XQ2C", "XQ2D", "XQ2E"];
-const [A, B, C, D, E] = TAGS;
+const TAGS = ["XQ2A", "XQ2B", "XQ2C", "XQ2D", "XQ2E", "XQ2F", "XQ2G"];
+const [A, B, C, D, E, F, G] = TAGS;
 const NOT_A_CLIENT = "XQ2Z";
 const VARIANT = variantName(A);
 const USER = randomUUID();
@@ -77,7 +90,7 @@ const varLogsOf = (tag) => all(`SELECT name, action, before_value, after_value, 
 
 // ── The network: OpenAI's chat answers for the sheet sync, nothing else ─────
 
-const ai = { calls: { location: 0, categories: 0, exclusion: 0 }, locationAsked: [], refused: 0, onLocation: null };
+const ai = { calls: { location: 0, categories: 0, exclusion: 0 }, locationAsked: [], refused: 0, onLocation: null, locationReply: "illinois: decatur, peoria" };
 globalThis.fetch = async (input, init = {}) => {
   const u = new URL(typeof input === "string" ? input : input.url);
   if (u.hostname === "api.openai.com" && u.pathname === "/v1/chat/completions") {
@@ -93,7 +106,7 @@ globalThis.fetch = async (input, init = {}) => {
       ai.calls.location++;
       ai.locationAsked.push(String(msgs[0].content));
       await ai.onLocation?.(String(msgs[0].content));
-      content = "illinois: decatur, peoria";
+      content = ai.locationReply;
     } else {
       ai.calls.exclusion++;
       content = "restaurant, restaurants, xq2 diner";
@@ -160,6 +173,120 @@ async function setup() {
   await rules(D, SHEET_OLD);
   await rules(E, null, "min");
   await seedFixtureVariant(pool, A); // the made-up Clay originals, for the compiled templates (C)
+}
+
+// ── G. Migration 163 ───────────────────────────────────────────────────────
+
+const M163 = "supabase/migrations/163_city_aliases_accents.sql";
+const ENTRY_066_MD5 = "6e535d130ba933deac1715fcb981a268"; // fn_location_entry_condition as 066 made it
+const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const idsOf = (v) => (Array.isArray(v) ? v.map(Number) : v);
+/** The reference's ids of a city key in a state, as 066 read an entry (no alias). */
+const referenceIds = async (country, state, key) =>
+  idsOf((await one(
+    `SELECT array_agg(g.geoname_id ORDER BY g.geoname_id) AS ids FROM geo_locations g
+       JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
+      WHERE g.country_code = $1 AND a.state_code = $2 AND g.city_key = $3`,
+    [country, state, key]
+  )).ids);
+const entryCondition = async (entry, negate = false) => (await one(`SELECT fn_location_entry_condition($1::jsonb, $2) AS c`, [JSON.stringify(entry), negate])).c;
+const anyOf = (ids) => `l.location_id = ANY('{${(ids ?? []).join(",")}}'::bigint[])`;
+
+async function partG() {
+  section("G. Migration 163 applied twice: the city key, the aliases, the lookup and the send gate");
+  const file = source(M163);
+  const snap = () =>
+    one(`SELECT md5(pg_get_functiondef('public.fn_location_entry_condition(jsonb,boolean)'::regprocedure)) AS gate,
+                md5(pg_get_functiondef('public.fn_city_ids(text,text,text)'::regprocedure)) AS ids,
+                md5(pg_get_functiondef('public.fn_city_key(text)'::regprocedure)) AS key,
+                (SELECT json_agg(x ORDER BY x.country_code, x.state_code, x.alias_key)
+                   FROM (SELECT country_code, state_code, alias_key, geoname_id::text AS id, note, created_at::text AS at FROM geo_city_aliases) x) AS rows,
+                (SELECT coalesce(relacl::text, '') FROM pg_class WHERE oid = 'public.geo_city_aliases'::regclass) AS acl`);
+  await pool.query(file);
+  const s1 = await snap();
+  await pool.query(file);
+  const s2 = await snap();
+  check("applied twice: the second run changes nothing (the functions, the rows and their times, the rights); the gate is no longer 066's",
+    same(s1, s2) && s1.gate !== ENTRY_066_MD5 && s1.rows?.length === CITY_ALIASES.length, JSON.stringify({ s1, s2 }));
+
+  const rows = await all(
+    `SELECT x.country_code AS country, x.state_code AS state, x.alias_key AS alias, x.geoname_id::int AS id, g.city_key AS key
+       FROM geo_city_aliases x JOIN geo_locations g ON g.geoname_id = x.geoname_id ORDER BY 1, 2, 3`
+  );
+  const listed = [...CITY_ALIASES].map((a) => ({ ...a })).sort((a, b) => (`${a.country}|${a.state}|${a.alias}` < `${b.country}|${b.state}|${b.alias}` ? -1 : 1));
+  check("geo_city_aliases holds exactly the JavaScript list (CITY_ALIASES), each with its place's own key: New York City and The Bronx in NY",
+    same(rows, listed) && listed.some((a) => a.alias === "newyork" && a.id === 5128581 && a.key === "newyorkcity") &&
+      listed.some((a) => a.alias === "bronx" && a.id === 5110266 && a.key === "thebronx"),
+    JSON.stringify({ rows, listed }));
+
+  const names = ["Île-des-Chênes", "Ile des Chênes", " St. Paul ", "MONTRÉAL", "Cañon City", "New  York", "O'Fallon", "Winston-Salem",
+    "Hawai‘i Kai", "Mō‘ili‘ili", "Straße", "İstanbul", "Ærø", "São Paulo", "ZÜRICH", "123", ""];
+  const keys = await all(`SELECT n, fn_city_key(n) AS k FROM unnest($1::text[]) n`, [names]);
+  const differ = keys.filter((r) => r.k !== cityKey(r.n) || r.k !== ck(r.n));
+  check("fn_city_key is the JavaScript city key (cityKey, the location job's ck) for accented, punctuated and odd names",
+    keys.length === names.length && differ.length === 0 && keys.find((r) => r.n === "Île-des-Chênes")?.k === "iledeschenes", JSON.stringify(differ));
+
+  const tx = await referenceIds("US", "TX", "newyork");
+  const canon = await referenceIds("US", "CO", "canoncity");
+  const ile = await referenceIds("CA", "MB", "iledeschenes");
+  const got = await one(
+    `SELECT fn_city_ids('US', 'NY', 'New York') AS ny, fn_city_ids(' US ', ' ny ', 'BRONX') AS bronx, fn_city_ids('US', 'NY', 'The Bronx') AS the_bronx,
+            fn_city_ids('US', 'NY', 'New York City') AS nyc, fn_city_ids('US', 'NY', 'Manhattan') AS manhattan,
+            fn_city_ids('US', 'TX', 'New York') AS tx, fn_city_ids('US', 'TX', 'Bronx') AS tx_bronx,
+            fn_city_ids('US', 'CO', 'Canon City') AS canon, fn_city_ids('US', 'CO', 'Cañon City') AS canon_accent,
+            fn_city_ids('CA', 'MB', 'Île-des-Chênes') AS ile, fn_city_ids('US', 'NY', 'Xqnowhere') AS none`
+  );
+  check('fn_city_ids: "New York" and "Bronx" in NY are New York City and The Bronx, as their own names are',
+    same(idsOf(got.ny), [5128581]) && same(idsOf(got.nyc), [5128581]) && same(idsOf(got.bronx), [5110266]) && same(idsOf(got.the_bronx), [5110266]) &&
+      same(idsOf(got.manhattan), [MANHATTAN_ID]),
+    JSON.stringify(got));
+  check(`... in their own state only: Texas' "New York" is its own place, and Texas has no "Bronx"`,
+    tx?.length > 0 && !tx.includes(5128581) && same(idsOf(got.tx), tx) && got.tx_bronx === null, JSON.stringify({ got, tx }));
+  check("... accents folded on either side: an accented name and its plain spelling find the same place; an unknown name finds none",
+    canon?.length > 0 && same(idsOf(got.canon), canon) && same(idsOf(got.canon_accent), canon) && ile?.length > 0 && same(idsOf(got.ile), ile) && got.none === null,
+    JSON.stringify({ got, canon, ile }));
+  check("the send gate's entries go through it: New York and Bronx in NY, an accented entry, Texas' New York; an unknown one matches nothing and excludes nothing",
+    (await entryCondition({ country: "US", state: "NY", city: "New York" })) === anyOf([5128581]) &&
+      (await entryCondition({ country: "US", state: "ny", city: " bronx " })) === anyOf([5110266]) &&
+      (await entryCondition({ country: "CA", state: "MB", city: "Ile des Chênes" })) === anyOf(ile) &&
+      (await entryCondition({ country: "US", state: "TX", city: "New York" })) === anyOf(tx) &&
+      (await entryCondition({ country: "US", state: "TX", city: "Bronx" })) === "false" &&
+      (await entryCondition({ country: "US", state: "TX", city: "Bronx" }, true)) === "true" &&
+      (await entryCondition({ country: "US", state: "NY" })) === "(l.country_code = 'US' AND l.state_code = 'NY')",
+    await entryCondition({ country: "CA", state: "MB", city: "Ile des Chênes" }));
+
+  const open = await one(
+    `SELECT (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.geo_city_aliases'::regclass) AS rls,
+            (SELECT count(*)::int FROM pg_policy WHERE polrelid = 'public.geo_city_aliases'::regclass) AS policies,
+            has_table_privilege('anon', 'public.geo_city_aliases', 'SELECT') OR has_table_privilege('authenticated', 'public.geo_city_aliases', 'SELECT') AS readable,
+            has_function_privilege('anon', 'public.fn_city_ids(text,text,text)', 'EXECUTE') OR has_function_privilege('authenticated', 'public.fn_city_ids(text,text,text)', 'EXECUTE')
+              OR has_function_privilege('anon', 'public.fn_city_key(text)', 'EXECUTE') OR has_function_privilege('authenticated', 'public.fn_city_key(text)', 'EXECUTE') AS callable,
+            has_function_privilege('service_role', 'public.fn_city_ids(text,text,text)', 'EXECUTE') AS service`
+  );
+  check("server-only: RLS on with no policy, nothing for anon or authenticated, the functions for service_role",
+    open.rls === true && open.policies === 0 && open.readable === false && open.callable === false && open.service === true, JSON.stringify(open));
+
+  // The back-out exactly as the file's comment gives it (066's entry function, then the drops), in a transaction that is rolled back.
+  const def066 = /CREATE OR REPLACE FUNCTION public\.fn_location_entry_condition[\s\S]*?\n\$fn\$;/.exec(source("supabase/migrations/066_location_targeting.sql"))?.[0];
+  const drops = file.split("\n").map((l) => /^--\s{3}(DROP \S.*;)$/.exec(l)?.[1]).filter(Boolean);
+  const c = await pool.connect();
+  let inside = null;
+  try {
+    await c.query("BEGIN");
+    await c.query(def066);
+    for (const d of drops) await c.query(d);
+    inside = (await c.query(
+      `SELECT md5(pg_get_functiondef('public.fn_location_entry_condition(jsonb,boolean)'::regprocedure)) AS gate,
+              to_regprocedure('public.fn_city_ids(text,text,text)') IS NULL AND to_regprocedure('public.fn_city_key(text)') IS NULL
+                AND to_regclass('public.geo_city_aliases') IS NULL AS gone`
+    )).rows[0];
+  } finally {
+    await c.query("ROLLBACK").catch(() => {});
+    c.release();
+  }
+  check("the back-out in the file's comment puts 066's send gate back and removes the rest (rolled back here)",
+    Boolean(def066) && drops.length === 3 && inside?.gate === ENTRY_066_MD5 && inside.gone === true, JSON.stringify({ inside, drops }));
+  check("... and 163 is whole again after the roll back", same(await snap(), s2));
 }
 
 // ── P. serviceAreaFor ───────────────────────────────────────────────────────
@@ -533,6 +660,56 @@ async function partS() {
   check("nothing tried to reach any other address", ai.refused === 0);
 }
 
+// ── N. New York, the Bronx and accents ──────────────────────────────────────
+
+async function partN() {
+  section('N. "New York", "Bronx" and an accent: the Rules dialog and the sheet sync store the place the send gate matches');
+  const tx = await referenceIds("US", "TX", "newyork");
+  const canon = await referenceIds("US", "CO", "canoncity");
+  const nameOf = async (id) => (await one(`SELECT city FROM geo_locations WHERE geoname_id = $1`, [id ?? 0]))?.city ?? null;
+  const NYC = { country: "US", state: "NY", city: "New York City" };
+  const BRONX = { country: "US", state: "NY", city: "The Bronx" };
+  const MANHATTAN = { country: "US", state: "NY", city: "Manhattan" };
+  const TX_NY = { country: "US", state: "TX", city: await nameOf(tx?.[0]) };
+  const CANON = { country: "US", state: "CO", city: await nameOf(canon?.[0]) };
+  check("the reference spells Texas' one New York and Colorado's Cañon City so (accented)",
+    tx?.length === 1 && TX_NY.city === "New York" && canon?.length === 1 && CANON.city === "Cañon City", JSON.stringify({ tx, canon, TX_NY, CANON }));
+  const conditions = async (list) => {
+    const out = [];
+    for (const e of list ?? []) out.push(await entryCondition(e));
+    return out;
+  };
+
+  T.role = "admin";
+  const body = (include) => ({
+    client_tag: G, countries: ["US"], include_locations: include, exclude_locations: [], include_terms: [], exclude_terms: ["bar"],
+    require_location: true, allow_inferred_location: true, commercial_cleaning: false,
+  });
+  const typed = ["New York, NY", "bronx, new york", "New York, TX", "Canon City, CO"];
+  const refused = await putRules(body([...typed, "Bronx, TX"]));
+  check('the Rules dialog: an alias holds in its own state only, so "Bronx, TX" is refused with the reason, and nothing is saved',
+    refused.status === 400 && refused.body.error === 'include location: "Bronx" is not a known place in TX, US' && !(await rowOf(G)), JSON.stringify(refused.body));
+  const saved = await putRules(body(typed));
+  const g = await rowOf(G);
+  check(`... "New York, NY" saved as New York City, "bronx, new york" as The Bronx, Texas' New York as itself, "Canon City" in the reference's accented spelling`,
+    saved.status === 200 && same(g?.include_locations, [NYC, BRONX, TX_NY, CANON]), JSON.stringify({ body: saved.body, places: g?.include_locations }));
+  check("... and the send gate matches each place saved, the accented one too",
+    same(await conditions(g?.include_locations), [anyOf([5128581]), anyOf([5110266]), anyOf(tx), anyOf(canon)]), JSON.stringify(await conditions(g?.include_locations)));
+
+  const { syncSheetClients } = await import("./sync-client-targeting-from-sheet.mjs");
+  dropPaidKeys(); // the script reads .env.local when imported
+  ai.locationReply = "new york: new york, bronx, manhattan\ntexas: new york, bronx\ncolorado: canon city";
+  const out = await captured(() => syncSheetClients(pool, new Map([[F, sheetRow(F, "n1")]])));
+  ai.locationReply = "illinois: decatur, peoria";
+  const f = await rowOf(F);
+  check(`the sheet sync keeps "New York" as New York City and "Bronx" as The Bronx, beside Manhattan, Texas' New York and Cañon City`,
+    same(f?.include_locations, [NYC, BRONX, MANHATTAN, TX_NY, CANON]) && same(f?.countries, ["US"]) && out.includes(`${F}: 5 locations`), out);
+  check(`... and drops only Texas' "Bronx", saying why`, /dropped 1 location entries/.test(out) && out.includes('"bronx" not a known place in TX, US'), out);
+  check("... and the send gate matches New York City, The Bronx and Manhattan as three places",
+    same(await conditions(f?.include_locations), [anyOf([5128581]), anyOf([5110266]), anyOf([MANHATTAN_ID]), anyOf(tx), anyOf(canon)]),
+    JSON.stringify(await conditions(f?.include_locations)));
+}
+
 // ── A. The audit lines ──────────────────────────────────────────────────────
 
 function partA() {
@@ -556,12 +733,14 @@ try {
   await setup();
   enrichDb = await srcModule("lib/enrich/db.ts");
   R = { location: await route("clients/location"), targeting: await route("clients/targeting") };
+  await partG();
   partP();
   await partC();
   await partE();
   await partL();
   await partT();
   await partS();
+  await partN();
   partA();
 } catch (e) {
   count.failed++;

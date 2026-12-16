@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getPool } from "@/lib/db/pool";
+import { cityKey } from "../../../../../scripts/lib/aiark/geo.mjs";
+import { zipDecides, zipPlace } from "../../../../../scripts/lib/city-aliases.mjs";
 
 // PATCH /api/leads/edit  { id, fields: { city: "Austin", ... } }
 //
@@ -34,10 +36,10 @@ type EditableField = (typeof EDITABLE_FIELDS)[number];
 
 const CATEGORY_FIELDS = new Set(["category", "subcategory", "additional_category"]);
 // Only these change WHERE a lead is. A postal_code fix alone must not disturb a
-// good resolution, since nothing resolves by ZIP.
+// good resolution: it is read only for a "New York", NY lead, whose ZIP decides
+// between New York City and Manhattan (the ZIP rule, migration 163).
 const LOCATION_FIELDS = new Set(["city", "state", "country"]);
 const COUNTRY_PRIORITY = ["US", "CA", "AU", "NZ", "GB", "IE"];
-const foldAccents = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "");
 
 // Re-resolve the geo columns targeting actually matches on, synchronously.
 //
@@ -47,7 +49,7 @@ const foldAccents = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "");
 // those derived columns untouched would keep targeting the OLD place, and one
 // that merely NULLs them would leave the lead invisible to city targeting until
 // the location worker next runs — which is a WEEKLY cron. Hence: resolve here.
-async function resolveLocation(city: string | null, state: string | null, country: string | null) {
+async function resolveLocation(city: string | null, state: string | null, country: string | null, postal: string | null) {
   const pool = getPool();
   const out = {
     location_id: null as number | null,
@@ -79,18 +81,28 @@ async function resolveLocation(city: string | null, state: string | null, countr
   }
 
   if (city && out.state_code && out.country_code) {
+    // As the location job reads the city (scripts/lib/lead-places.mjs): a
+    // Manhattan ZIP first, then the gate's own lookup (fn_city_ids, migration
+    // 163: accents folded, then the state's aliases), the most populous match
+    // then the lowest id. The reference's spelling is written only when the
+    // name itself matched: through a ZIP or an alias the city text is kept.
+    const key = cityKey(city);
+    const byZip = zipPlace(out.country_code, out.state_code, key, postal);
+    if (byZip) {
+      out.location_id = byZip;
+      out.location_status = "resolved";
+      return out;
+    }
     const { rows } = await pool.query(
-      `SELECT g.geoname_id, g.city FROM geo_locations g
-       JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
-       WHERE g.country_code = $1 AND a.state_code = $2
-         AND g.city_key = regexp_replace(lower($3), '[^a-z]', '', 'g')
-       ORDER BY g.population DESC NULLS LAST
-       LIMIT 1`,
-      [out.country_code, out.state_code, foldAccents(city.trim())]
+      `SELECT g.geoname_id, g.city, g.city_key FROM geo_locations g
+        WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))
+        ORDER BY g.population DESC NULLS LAST, g.geoname_id
+        LIMIT 1`,
+      [out.country_code, out.state_code, city.trim()]
     );
     if (rows.length) {
       out.location_id = Number(rows[0].geoname_id);
-      out.canonical_city = rows[0].city as string;
+      out.canonical_city = rows[0].city_key === key ? (rows[0].city as string) : null;
       out.location_status = "resolved";
     }
     // City typed but not found in the reference -> stays 'partial': the state
@@ -163,20 +175,23 @@ export async function PATCH(request: NextRequest) {
     update.category_confidence = null;
   }
   let locationNote = "";
-  if (Object.keys(changed).some((k) => LOCATION_FIELDS.has(k))) {
-    const b = before as Record<string, unknown>;
-    const nextCity = (patch.city !== undefined ? patch.city : (b.city as string | null)) || null;
+  const b = before as Record<string, unknown>;
+  const nextCity = (patch.city !== undefined ? patch.city : (b.city as string | null)) || null;
+  const nextPostal = (patch.postal_code !== undefined ? patch.postal_code : (b.postal_code as string | null)) || null;
+  const zipMoves = "postal_code" in changed && zipDecides(b.country_code as string | null, b.state_code as string | null, cityKey(nextCity));
+  if (zipMoves || Object.keys(changed).some((k) => LOCATION_FIELDS.has(k))) {
     const nextState = (patch.state !== undefined ? patch.state : (b.state as string | null)) || null;
     const nextCountry = (patch.country !== undefined ? patch.country : (b.country as string | null)) || null;
     try {
-      const geo = await resolveLocation(nextCity, nextState, nextCountry);
+      const geo = await resolveLocation(nextCity, nextState, nextCountry, nextPostal);
       update.location_id = geo.location_id;
       update.state_code = geo.state_code;
       update.country_code = geo.country_code;
       update.location_status = geo.location_status;
       update.location_source = "manual-edit";
-      // Canonical spelling/casing from the reference, matching what the
-      // location worker writes, so the text column agrees with location_id.
+      // Canonical spelling/casing from the reference when the name itself
+      // matched, as the location worker writes it, so the text column agrees
+      // with location_id (through a ZIP or an alias the text is kept).
       if (geo.canonical_city) update.city = geo.canonical_city;
       locationNote =
         geo.location_status === "resolved" ? " (location re-resolved)"

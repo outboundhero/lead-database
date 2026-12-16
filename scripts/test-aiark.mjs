@@ -11,6 +11,8 @@
 // has a city, state and country.
 //
 // Stop the enrichment worker first — it would race this script for the runs.
+// Migration 163 (city aliases, accents) must be in the local database:
+// scripts/test-client-location.mjs applies it.
 //
 // What it checks:
 //   A. the filter mapper, the AI Ark client's error mapping (every documented
@@ -3354,6 +3356,13 @@ async function areaAgainstGate(geo) {
     "a state excluded": await rule("EXSTATE", { countries: ["CA"], include: [{ country: "CA" }], exclude: [{ country: "CA", state: "QC" }] }),
     "a city excluded": await rule("EXCITY", { include: [{ country: "US" }], exclude: [{ country: "US", state: "WA", city: "Seattle" }] }),
     "an accented city excluded": await rule("EXACCENT", { countries: ["CA"], include: [{ country: "CA" }], exclude: [{ country: "CA", state: "QC", city: "Montréal" }] }),
+    // New York City and the Bronx (migration 163): stored as the reference spells them, or as an alias, or excluded.
+    "New York City": await rule("NYC", { include: [{ country: "US", state: "NY", city: "New York City" }] }),
+    "an entry spelled New York": await rule("NYALIAS", { include: [{ country: "US", state: "NY", city: "New York" }] }),
+    "Manhattan": await rule("MANHATTAN", { include: [{ country: "US", state: "NY", city: "Manhattan" }] }),
+    "The Bronx": await rule("BRONX", { include: [{ country: "US", state: "NY", city: "The Bronx" }] }),
+    "Texas' New York": await rule("TXNY", { include: [{ country: "US", state: "TX", city: "New York" }] }),
+    "New York state, New York excluded": await rule("EXNY", { include: [{ country: "US", state: "NY" }], exclude: [{ country: "US", state: "NY", city: "New York" }] }),
   };
   const P = {
     places: clients["city entries"],
@@ -3362,6 +3371,12 @@ async function areaAgainstGate(geo) {
     nocountry: clients["no countries"],
     exstate: clients["a state excluded"],
     exaccent: clients["an accented city excluded"],
+    nyc: clients["New York City"],
+    nyAlias: clients["an entry spelled New York"],
+    manhattan: clients["Manhattan"],
+    bronx: clients["The Bronx"],
+    txny: clients["Texas' New York"],
+    exny: clients["New York state, New York excluded"],
   };
   const people = [
     // A state gives the country, however the country is spelled.
@@ -3399,7 +3414,7 @@ async function areaAgainstGate(geo) {
     { city: "Charlottetown", state: "PEI", country: "Canada" },
     { city: "Washington", state: "Washington, D.C.", country: US },
     { city: "Washington", state: "District of Columbia", country: US },
-    // Accents: folded for a person, not for a client's entry.
+    // Accents: folded for a person and for a client's entry (163).
     { city: "Lavál", state: "Quebec", country: "Canada" },
     { city: "Ile des Chênes", state: "Manitoba", country: "Canada" },
     { city: "Ile des Chenes", state: "Manitoba", country: "Canada" },
@@ -3408,6 +3423,19 @@ async function areaAgainstGate(geo) {
     { city: "Montreal", state: "Quebec", country: "Canada" },
     // States nobody knows.
     { city: "San Juan", state: "Puerto Rico", country: US },
+    // "New York" in NY is New York City and "Bronx" The Bronx (163), in NY only.
+    { city: "New York", state: "New York", country: US },
+    { city: "New York", state: "NY", country: "USA" },
+    { city: "NEW-YORK", state: "ny", country: US },
+    { city: "New York City", state: "New York", country: US },
+    { city: "Manhattan", state: "New York", country: US },
+    { city: "Bronx", state: "New York", country: US },
+    { city: "The Bronx", state: "NY", country: US },
+    { city: "Brooklyn", state: "New York", country: US },
+    { city: "New York", state: "Texas", country: US },
+    { city: "Bronx", state: "Texas", country: US },
+    { city: "New York", state: "", country: US },
+    { city: "Bronx", state: "", country: US },
   ];
   // The resolver never reads the country, so here the gate would take someone
   // AI Ark puts elsewhere. These are refused on purpose.
@@ -3420,6 +3448,14 @@ async function areaAgainstGate(geo) {
   const asLeads = (kind, list) => list.map((p, i) => [email(kind, i), p.city || null, p.state ? normalizeStateValue(p.state) ?? p.state : null, p.country || null]);
   for (const row of [...asLeads("area", people), ...asLeads("elsewhere", elsewhere)]) {
     await pool.query(`INSERT INTO leads (email, company, city, state, country) VALUES ($1, 'aiark test lead', $2, $3, $4)`, row);
+  }
+  // Leads with a ZIP, which only the location job reads (the pipeline's leads come with none): a Manhattan ZIP
+  // makes a "New York", NY lead Manhattan; another ZIP, "New York City" written out, or another state does not.
+  const zipped = [
+    ["New York", "NY", "10013"], ["New York", "NY", "11201"], ["New York City", "NY", "10013"], ["New York", "TX", "10013"], ["new york", "New York", "10279-0001"],
+  ];
+  for (const [i, [city, state, zip]] of zipped.entries()) {
+    await pool.query(`INSERT INTO leads (email, company, city, state, postal_code) VALUES ($1, 'aiark test lead', $2, $3, $4)`, [email("zip", i), city, state, zip]);
   }
   const resolver = spawnSync(process.execPath, [fileURLToPath(new URL("./backfill-lead-locations.mjs", import.meta.url))], {
     env: process.env,
@@ -3459,8 +3495,46 @@ async function areaAgainstGate(geo) {
   check('"St. Paul" is not the client\'s "Saint Paul"', (await shows(P.places, { city: "St. Paul", state: "Minnesota", country: US })) === "Outside");
   check('"Saint Petersburg" is not the client\'s "St. Petersburg"', (await shows(P.places, { city: "Saint Petersburg", state: "Florida", country: US })) === "Outside");
   const accented = await area(P.places, { city: "Ile des Chenes", state: "Manitoba", country: "Canada" });
-  check("an accented entry matches nobody, and the note says why", accented.value === false && /accent/.test(accented.note), accented.note);
-  check("an accented exclusion excludes nobody", (await shows(P.exaccent, { city: "Montreal", state: "Quebec", country: "Canada" })) === "Inside");
+  check("an accented entry (Ile des Chênes) takes its plain spelling and its accented one (163: the gate folds accents)",
+    accented.value === true && (await shows(P.places, { city: "Île-des-Chênes", state: "Manitoba", country: "Canada" })) === "Inside", accented.note);
+  check("an accented exclusion (Montréal) excludes its plain spelling", (await shows(P.exaccent, { city: "Montreal", state: "Quebec", country: "Canada" })) === "Outside");
+
+  // New York City and the Bronx (163), as the location job wrote them and the gate reads them.
+  const placed = async (kind, i) => one(`SELECT city, location_id::int AS id, location_status AS status FROM leads WHERE email = $1`, [email(kind, i)]);
+  const person = (city, state) => people.findIndex((p) => p.city === city && p.state === state);
+  const txIds = (await one(
+    `SELECT array_agg(g.geoname_id::int) AS ids FROM geo_locations g WHERE g.country_code = 'US' AND g.admin1_code = 'TX' AND g.city_key = 'newyork'`
+  )).ids ?? [];
+  const ny = await placed("area", person("New York", "New York"));
+  const bx = await placed("area", person("Bronx", "New York"));
+  const tx = await placed("area", person("New York", "Texas"));
+  check('the location job: "New York", NY is New York City and "Bronx", NY The Bronx, their city text kept as written',
+    ny?.id === 5128581 && ny.city === "New York" && ny.status === "resolved" && bx?.id === 5110266 && bx.city === "Bronx" && bx.status === "resolved",
+    JSON.stringify({ ny, bx }));
+  check("... Texas' New York stays itself, in the reference's spelling", txIds.length === 1 && tx?.id === txIds[0] && tx.city === "New York", JSON.stringify({ tx, txIds }));
+  check('a "New York, New York" person is inside a client listing New York City, and one spelling it New York',
+    (await shows(P.nyc, { city: "New York", state: "New York", country: US })) === "Inside" && (await shows(P.nyAlias, { city: "New York City", state: "NY", country: US })) === "Inside");
+  check('a "Bronx, NY" person is inside a client listing The Bronx', (await shows(P.bronx, { city: "Bronx", state: "NY", country: US })) === "Inside");
+  const noZip = await area(P.manhattan, { city: "New York", state: "New York", country: US });
+  check('a client listing Manhattan does not take a "New York" person with no ZIP (an open question, left as it was), nor does the gate',
+    noZip.value === false && noZip.display === "Outside" && (await gateFor(P.manhattan)).get(email("area", person("New York", "New York"))) === false, noZip.note);
+  check(`Texas' "New York" is not New York City, and a client listing it takes no New York City person`,
+    (await shows(P.nyc, { city: "New York", state: "Texas", country: US })) === "Outside" && (await shows(P.txny, { city: "New York", state: "Texas", country: US })) === "Inside" &&
+      (await shows(P.txny, { city: "New York", state: "New York", country: US })) === "Outside");
+  check("a New York City exclusion written New York excludes a New York City person, not a Brooklyn one",
+    (await shows(P.exny, { city: "New York City", state: "NY", country: US })) === "Outside" && (await shows(P.exny, { city: "Brooklyn", state: "NY", country: US })) === "Inside");
+
+  // The ZIP rule (the location job only).
+  const z = [];
+  for (const i of zipped.keys()) z.push(await placed("zip", i));
+  check('a "New York", NY lead with a Manhattan ZIP is Manhattan, its city text kept; with another ZIP, written "New York City", or in Texas it is not',
+    z[0]?.id === 5125771 && z[0].city === "New York" && z[1]?.id === 5128581 && z[2]?.id === 5128581 && z[3]?.id === txIds[0] && z[4]?.id === 5125771 && z[4].city === "new york",
+    JSON.stringify(z));
+  const zipGate = { manhattan: await gateFor(P.manhattan), nyc: await gateFor(P.nyc) };
+  check("... so a client listing Manhattan takes the Manhattan-ZIP leads, and one listing New York City the others (no borough is New York City's here)",
+    zipGate.manhattan.get(email("zip", 0)) === true && zipGate.manhattan.get(email("zip", 4)) === true && zipGate.manhattan.get(email("zip", 1)) === false &&
+      zipGate.nyc.get(email("zip", 0)) === false && zipGate.nyc.get(email("zip", 1)) === true && zipGate.nyc.get(email("zip", 2)) === true,
+    JSON.stringify({ manhattan: [...zipGate.manhattan].filter(([e]) => e.startsWith("zip")), nyc: [...zipGate.nyc].filter(([e]) => e.startsWith("zip")) }));
   check("a state exclusion sees Québec", /excludes/.test((await area(P.exstate, { city: "Laval", state: "Québec", country: "Canada" })).note));
   check("a country-only entry, a metro with no state → can't tell", (await shows(P.country, { city: "Greater Seattle Area", country: US })) === "Can't tell");
   check("a country-only entry, nothing but a country → can't tell", (await shows(P.country, { country: US })) === "Can't tell");
@@ -4364,6 +4438,11 @@ const busy = await one(
 );
 if (busy.n) {
   console.error(`Refusing to run: ${busy.n} AI Ark run(s) are queued, running or still reading a paid export in this database. Let them finish or cancel them first.`);
+  await pool.end();
+  process.exit(1);
+}
+if (!(await one(`SELECT to_regprocedure('public.fn_city_ids(text,text,text)') IS NOT NULL AS ok`)).ok) {
+  console.error("Refusing to run: migration 163 (fn_city_ids) is not in this database; scripts/test-client-location.mjs applies it.");
   await pool.end();
   process.exit(1);
 }

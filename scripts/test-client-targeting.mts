@@ -21,6 +21,7 @@ import { DEFAULT_FILTER_STATE, normalizeFilterState, needsClientTargeting } from
 import { buildRpcFilters } from "../src/lib/filters/build-rpc-filters";
 import type { TargetingPatch } from "../src/lib/hooks/use-filters";
 import type { LocationTargetEntry } from "../src/types/filters";
+import { cityKeyIn } from "./lib/aiark/geo.mjs";
 
 const DB = process.env.DATABASE_URL;
 if (!DB) throw new Error("DATABASE_URL is required");
@@ -182,9 +183,12 @@ async function main() {
     // geo row — NOT the free-text l.city column, which can disagree with it
     // (BBS has 6 such rows, e.g. city text "Austin" resolving to Las Vegas, NV).
     // Assert against the resolved place, and against the state the client covers.
+    // A pair's city as the gate keys it (migration 163): accents folded, then the state's aliases (cityKeyIn).
     const coveredStates = [...new Set((t.include_locations ?? []).filter((e) => e.state).map((e) => e.state))];
-    const pairs = (t.include_locations ?? []).filter((e) => e.city)
-      .map((e) => `${(e.city as string).toLowerCase().replace(/[^a-z]/g, "")}|${(e.state as string ?? "").toUpperCase()}`);
+    const pairs = (t.include_locations ?? []).filter((e) => e.city).map((e) => {
+      const state = String(e.state ?? "").toUpperCase();
+      return `${cityKeyIn(String(e.country ?? "").toUpperCase(), state, e.city)}|${state}`;
+    });
 
     const { rows: [r] } = await tq<{ total: string; out_of_state: string; off_target: string }>(
       `with m as (

@@ -169,17 +169,15 @@ export async function computeCoverage(pool, { tag, entries, threshold, pattern =
     byState.set(sk, (byState.get(sk) ?? 0) + r.n);
   }
 
-  // Resolve all city entries to geoname ids in one round trip, matching
-  // fn_location_entry_condition (city_key on the normalised name).
+  // Resolve all city entries to geoname ids in one round trip, with
+  // fn_location_entry_condition's own lookup (fn_city_ids, migration 163).
   const cityEntries = entries.filter((e) => e.city && e.state);
   const idsByIdx = new Map();
   if (cityEntries.length > 0) {
     const { rows } = await pool.query(
-      `select e.idx::int as idx, array_agg(g.geoname_id::text) as ids
+      `select e.idx::int as idx, array_agg(g.id::text) as ids
          from unnest($1::text[], $2::text[], $3::text[]) with ordinality as e(country, state, city, idx)
-         join geo_admin1 a on a.country_code = e.country and a.state_code = upper(e.state)
-         join geo_locations g on g.country_code = e.country and g.admin1_code = a.admin1_code
-          and g.city_key = regexp_replace(lower(e.city), '[^a-z]', '', 'g')
+         cross join lateral unnest(fn_city_ids(e.country, e.state, e.city)) as g(id)
         group by e.idx`,
       [cityEntries.map((e) => e.country), cityEntries.map((e) => e.state), cityEntries.map((e) => e.city)]);
     for (const r of rows) idsByIdx.set(Number(r.idx), r.ids ?? []);

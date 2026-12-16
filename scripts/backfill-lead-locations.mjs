@@ -9,7 +9,9 @@ import "dotenv/config";
  *
  * location_status: resolved (city verified in reference), partial (state-level
  * only — city missing or unverified), unresolved (location text present but
- * unrecognized -> review queue). Leads with no location data keep NULL.
+ * unrecognized -> review queue). Leads with no location data keep NULL. A city
+ * is read with the ZIP rule and the state's aliases first (migration 163,
+ * scripts/lib/city-aliases.mjs), hence the postal code in the reads.
  *
  * Re-runnable: processes leads whose state_code is still NULL (or --all).
  *
@@ -101,7 +103,7 @@ console.log("pass 1: leads with state...");
   const cond = ALL ? "" : `AND ${w.open}`;
   for (;;) {
     const rs = (await q(`
-      SELECT id, city, state FROM leads l
+      SELECT id, city, state, postal_code FROM leads l
       WHERE ${w.code} ${cond} AND id > $1
       ORDER BY id LIMIT 5000`, [lastId])).rows;
     if (!rs.length) break;
@@ -127,7 +129,7 @@ console.log("pass 1b: full state names...");
   const cond = ALL ? "" : `AND ${w.open}`;
   for (;;) {
     const rs = (await q(`
-      SELECT id, city, state FROM leads l
+      SELECT id, city, state, postal_code FROM leads l
       WHERE ${w.name} ${cond} AND id > $1
       ORDER BY id LIMIT 5000`, [lastId])).rows;
     if (!rs.length) break;

@@ -5,6 +5,8 @@
 // supported_countries and location_aliases, the same reference the location
 // resolver uses.
 
+import { cityAlias } from "../city-aliases.mjs";
+
 const clean = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 const fold = (v) => clean(v).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 
@@ -84,9 +86,22 @@ export function cityKey(s) {
 }
 
 /**
- * The key fn_location_entry_condition gives a client's entry: everything but
- * a-z dropped with no accent folding, so "Ile des Chênes" becomes "iledeschnes",
- * which no city_key holds, and the send gate never matches that entry.
+ * A city's key in its state (codes, upper case) as the location resolver and
+ * the send gate match it (migration 163): cityKey, or the key of the place the
+ * state's alias names ("New York" in NY is "newyorkcity", "Bronx" in NY
+ * "thebronx"; scripts/lib/city-aliases.mjs). Two names match in a state when
+ * their keys there are equal.
+ */
+export function cityKeyIn(country, state, s) {
+  const key = cityKey(s);
+  return cityAlias(country, state, key)?.key ?? key;
+}
+
+/**
+ * A name reduced to a-z with no accent folding, as SQL's
+ * regexp_replace(lower(x), '[^a-z]', '', 'g') reduces it: the Unresolved
+ * queue's key (UNRESOLVED_KEY_SQL in scripts/lib/topup/free-first.mjs). Not a
+ * place's key: the send gate folds accents since 163 (cityKey, cityKeyIn).
  */
 export function entryKey(s) {
   return clean(s).toLowerCase().replace(/[^a-z]/g, "");

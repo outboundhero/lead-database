@@ -11,7 +11,12 @@
 //            PLACE_COUNTRY_ORDER that has that code, then the city in that
 //            state (resolved), or the state alone (partial: no city, or one the
 //            reference doesn't hold there). A code no country has: unresolved,
-//            and the state text is cleared.
+//            and the state text is cleared. The city in its state is read as
+//            every path reads it (scripts/lib/city-aliases.mjs, migration
+//            163): a "New York" in NY with a Manhattan ZIP is Manhattan, then
+//            the state's aliases ("New York" in NY is New York City, "Bronx"
+//            The Bronx), then the reference's own name. Through a ZIP or an
+//            alias the lead keeps its city text as written.
 //   pass 1b  a longer state ("Illinois", "Ontario"): the state of that name,
 //            in the same country order, then the city as in pass 1. Text that
 //            names no state ("North America", "your area") is left exactly as
@@ -24,8 +29,10 @@
 // Passes 1 and 1b take leads with no state code yet, pass 2 leads with no
 // status yet (the cron's --all takes them again). A pass writes the state's
 // name, state_code, the country's display name, country_code, the reference's
-// spelling of the city when it matched, location_id, location_status and
+// spelling of the city when its name matched, location_id, location_status and
 // location_source. Leads with no place text keep NULL.
+
+import { cityAlias, zipPlace } from "./city-aliases.mjs";
 
 /** A state code or name several countries have ("WA") belongs to the first of these: the existing codes came from the US+CA normalization. */
 export const PLACE_COUNTRY_ORDER = Object.freeze(["US", "CA", "AU", "NZ", "GB", "IE"]);
@@ -162,9 +169,15 @@ function countryForStateCode(ref, code) {
 }
 
 // Passes 1 and 1b once the state is known: the city in it, or the state alone.
-function withCity(ref, base, city, country, a1) {
+// A Manhattan ZIP, then the state's aliases, then the reference's own name
+// (scripts/lib/city-aliases.mjs); through a ZIP or an alias no cityDisp, so the
+// lead's city text stays as written.
+function withCity(ref, base, city, country, a1, postal) {
   if (city && city.trim()) {
-    const hit = ref.geo.get(`${ck(city)}|${country}|${a1.admin1}`);
+    const key = ck(city);
+    const known = zipPlace(country, base.stateCode, key, postal) ?? cityAlias(country, base.stateCode, key)?.id ?? null;
+    if (known) return { update: { ...base, locId: known, status: "resolved" }, outcome: "resolved" };
+    const hit = ref.geo.get(`${key}|${country}|${a1.admin1}`);
     if (hit) return { update: { ...base, cityDisp: hit.city, locId: hit.id, status: "resolved" }, outcome: "resolved" };
     return { update: { ...base, status: "partial" }, outcome: "city_miss" };
   }
@@ -172,10 +185,11 @@ function withCity(ref, base, city, country, a1) {
 }
 
 /**
- * Pass 1: a lead whose state is a 2-letter code (`r.state`, `r.city`).
+ * Pass 1: a lead whose state is a 2-letter code (`r.state`, `r.city`, and
+ * `r.postal_code` for the ZIP rule).
  *
  * @param {Awaited<ReturnType<typeof loadPlaceReference>>} ref
- * @param {{ id: string, city: string | null, state: string }} r
+ * @param {{ id: string, city: string | null, state: string, postal_code?: string | null }} r
  * @returns {{ update: PlaceUpdate | null, outcome: PlaceOutcome }}
  */
 export function placeByStateCode(ref, r) {
@@ -185,7 +199,7 @@ export function placeByStateCode(ref, r) {
   const a1 = ref.admin1ByCode.get(`${country}|${code}`);
   if (!a1) return { update: null, outcome: "unresolved" };
   const base = { id: r.id, stateName: a1.name, stateCode: code, countryDisp: ref.countries.get(country), countryCode: country };
-  return withCity(ref, base, r.city, country, a1);
+  return withCity(ref, base, r.city, country, a1, r.postal_code);
 }
 
 /**
@@ -197,7 +211,7 @@ export function placeByStateCode(ref, r) {
  * campaigns show now, and that is not this pass's call to make.
  *
  * @param {Awaited<ReturnType<typeof loadPlaceReference>>} ref
- * @param {{ id: string, city: string | null, state: string }} r
+ * @param {{ id: string, city: string | null, state: string, postal_code?: string | null }} r
  * @returns {{ update: PlaceUpdate | null, outcome: PlaceOutcome }}
  */
 export function placeByStateName(ref, r) {
@@ -206,7 +220,7 @@ export function placeByStateName(ref, r) {
   const a1 = ref.admin1ByCode.get(`${hit.country}|${hit.code}`);
   if (!a1) return { update: null, outcome: null };
   const base = { id: r.id, stateName: a1.name, stateCode: hit.code, countryDisp: ref.countries.get(hit.country), countryCode: hit.country };
-  return withCity(ref, base, r.city, hit.country, a1);
+  return withCity(ref, base, r.city, hit.country, a1, r.postal_code);
 }
 
 /**
@@ -300,7 +314,7 @@ export async function placeLeads(db, ids) {
   if (!list.length) return out;
   const w = placeWhere("l");
   const { rows } = await db.query(
-    `SELECT l.id::text AS id, l.city, l.state,
+    `SELECT l.id::text AS id, l.city, l.state, l.postal_code,
             CASE WHEN ${w.code} AND ${w.open} THEN 'code'
                  WHEN ${w.name} AND ${w.open} THEN 'name'
                  WHEN ${w.city} AND ${w.fresh} THEN 'city' END AS pass

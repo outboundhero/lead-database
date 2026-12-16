@@ -13,10 +13,12 @@
 // head office (docs, 2026-11-13), and a "City, State" place is not documented,
 // so every row re-checks its offices against the client's area (client_office).
 //
-// Place keys: 'US', 'US|IL' and 'US|IL|springfield' (a city reduced to letters,
-// cityKey in geo.mjs). The registry (aiark_companies.place_keys) holds the keys
-// of a company's head office and every other office; a client's entry has one
-// key. A company is in a client's places when an office key equals an entry key.
+// Place keys: 'US', 'US|IL' and 'US|IL|springfield' (a city reduced to letters
+// in its state, cityKeyIn in geo.mjs: AI Ark's "New York, New York" office is
+// 'US|NY|newyorkcity', as a client's "New York City" entry, migration 163). The
+// registry (aiark_companies.place_keys) holds the keys of a company's head
+// office and every other office; a client's entry has one key. A company is in
+// a client's places when an office key equals an entry key.
 //
 // Plain JavaScript: the Companies tab's routes and the worker share it.
 
@@ -34,7 +36,7 @@ import {
   PLACES_BYTES,
   VALUE_MAX,
 } from "./filters.mjs";
-import { cityKey, findState, placeString } from "./geo.mjs";
+import { cityKey, cityKeyIn, findState, placeString } from "./geo.mjs";
 import { filtersFor } from "./standard-filters.mjs";
 
 export const OFFICES_MAX = 25; // offices kept on a row, head office first
@@ -300,7 +302,9 @@ export function resolveOffice(office, geo) {
   const said = clean(office?.country) ? geo.countryCode.get(cityKey(office.country)) ?? null : null;
   const found = stateHalves(office?.state).map((h) => findState(geo, h)).find(Boolean) ?? null;
   const place = found && (!said || found.country === said) ? found : null;
-  return { country: place?.country ?? said, state: place?.state ?? null, city: cityKey(office?.city) || null };
+  const country = place?.country ?? said;
+  const state = place?.state ?? null;
+  return { country, state, city: (state ? cityKeyIn(country, state, office?.city) : cityKey(office?.city)) || null };
 }
 
 /** The place keys of one resolved office. */
@@ -315,7 +319,7 @@ export function officeKeys(resolved) {
 export function placeKeyOf(entry) {
   const country = clean(entry?.country).toUpperCase();
   const state = clean(entry?.state).toUpperCase();
-  const city = cityKey(entry?.city);
+  const city = state ? cityKeyIn(country, state, entry?.city) : cityKey(entry?.city);
   if (!country) return null;
   if (!state) return city ? null : country;
   return city ? `${country}|${state}|${city}` : `${country}|${state}`;

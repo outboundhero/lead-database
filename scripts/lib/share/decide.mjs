@@ -184,13 +184,13 @@ export async function receiversByTag(pool, tags, originTag = null) {
 /**
  * The geoname ids of each city entry of these clients' include lists, keyed
  * "<tag>|<1-based entry index>", resolved exactly as
- * fn_location_entry_condition (066) resolves them.
+ * fn_location_entry_condition resolves them (its lookup, fn_city_ids: 163).
  */
 async function cityIds(pool, tags) {
   if (!tags.length) return new Map();
   const { rows } = await read(
     pool,
-    `SELECT x.tag, x.idx::int AS idx, array_agg(g.geoname_id::text) AS ids
+    `SELECT x.tag, x.idx::int AS idx, array_agg(g.id::text) AS ids
        FROM (SELECT t.client_tag AS tag, e.entry, e.idx
                FROM client_targeting t
                CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.include_locations) = 'array'
@@ -198,9 +198,7 @@ async function cityIds(pool, tags) {
               WHERE t.client_tag = ANY($1::text[]) AND jsonb_typeof(e.entry) = 'object'
                 AND nullif(btrim(e.entry ->> 'city'), '') IS NOT NULL AND nullif(btrim(e.entry ->> 'state'), '') IS NOT NULL
                 AND nullif(btrim(e.entry ->> 'country'), '') IS NOT NULL) x
-       JOIN geo_admin1 a ON a.country_code = btrim(x.entry ->> 'country') AND a.state_code = upper(btrim(x.entry ->> 'state'))
-       JOIN geo_locations g ON g.country_code = a.country_code AND g.admin1_code = a.admin1_code
-                           AND g.city_key = regexp_replace(lower(btrim(x.entry ->> 'city')), '[^a-z]', '', 'g')
+       CROSS JOIN LATERAL unnest(fn_city_ids(x.entry ->> 'country', x.entry ->> 'state', btrim(x.entry ->> 'city'))) AS g(id)
       GROUP BY x.tag, x.idx`,
     [tags]
   );

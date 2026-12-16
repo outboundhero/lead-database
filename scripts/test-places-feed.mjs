@@ -7,7 +7,8 @@
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-places-feed.mjs
 //
-// The geo reference (scripts/load-geo-reference.mjs) must be loaded in the
+// The geo reference (scripts/load-geo-reference.mjs) and migration 163 (city
+// aliases, accents; scripts/test-client-location.mjs applies it) must be in the
 // local database. Nothing here reaches a network: fetch is replaced and
 // refuses every address. The route runs for real through the TypeScript loader
 // (scripts/fixtures/test-support.mjs), with the real Bearer key check and a
@@ -23,8 +24,11 @@
 //   R. ref_id: known cities in the US and Canada (accents folded) resolve to
 //      the reference city the place checks pick, the most populous of a shared
 //      name, the lowest id on a tie; an unknown city, a state and a country
-//      give null; "St. Paul" and "Saint Paul" stay different names; entries
-//      trimmed and sorted, one with no country left out; lat and lng null
+//      give null; "St. Paul" and "Saint Paul" stay different names; "New
+//      York" and "Bronx" in NY are New York City and The Bronx, Texas' New
+//      York is its own (migration 163); every city's ref_id is one of the ids
+//      the send gate gives its entry; entries trimmed and sorted, one with no
+//      country left out; lat and lng null
 //   L. the locked flag
 //   V. the version: the sha256 of what is sent; stable across reads, through a
 //      write that leaves the places alone, a new stored order, the lock; it
@@ -151,15 +155,13 @@ async function cleanup() {
   await pool.query(`DELETE FROM client_targeting WHERE starts_with(client_tag, $1)`, [PREFIX]);
 }
 
-/** The reference city the place checks pick (targeting-validate.ts), with the lowest id on a tie: what ref_id must be. */
-const foldAccents = (s) => s.normalize("NFD").replace(/[̀-ͯ]/g, "");
+/** The reference city the place checks pick (targeting-validate.ts: fn_city_ids, 163), with the lowest id on a tie: what ref_id must be. */
 async function placeCheckPick(country, state, name) {
   const r = await one(
     `SELECT g.geoname_id::text AS id FROM geo_locations g
-       JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
-      WHERE g.country_code = $1 AND a.state_code = $2 AND g.city_key = regexp_replace(lower($3), '[^a-z]', '', 'g')
+      WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))
       ORDER BY g.population DESC NULLS LAST, g.geoname_id LIMIT 1`,
-    [country, state, foldAccents(name)]
+    [country, state, name]
   );
   return r ? Number(r.id) : null;
 }
@@ -233,6 +235,10 @@ async function main() {
     { country: "CA" },
     { state: "WA", city: "Seattle" },
     "Spokane, WA",
+    city("US", "NY", "New York"),
+    city("US", "NY", "Bronx"),
+    city("US", "TX", "New York"),
+    city("US", "CO", "Canon City"),
     ...(shared ? [city("US", shared.state, shared.city)] : []),
     ...(tie ? [city("US", tie.state, tie.city)] : []),
   ];
@@ -334,6 +340,8 @@ async function main() {
     saintPaul: await placeCheckPick("US", "MN", "Saint Paul"),
     stPaul: await placeCheckPick("US", "MN", "St. Paul"),
     tacoma: await placeCheckPick("US", "WA", "Tacoma"),
+    texasNewYork: await placeCheckPick("US", "TX", "New York"),
+    canonCity: await placeCheckPick("US", "CO", "Cañon City"),
   };
   check("the test's known cities are in the reference (Spokane, Toronto, Montréal, Saint Paul, Tacoma)",
     [expect.spokane, expect.toronto, expect.montreal, expect.saintPaul, expect.tacoma].every((v) => Number.isSafeInteger(v)), JSON.stringify(expect));
@@ -346,6 +354,24 @@ async function main() {
       (placeIn(a.places, "St. Paul")?.ref_id ?? null) === expect.stPaul && expect.stPaul !== expect.saintPaul,
     JSON.stringify([placeIn(a.places, "Saint Paul"), placeIn(a.places, "St. Paul"), expect.stPaul]));
   check("an unknown city: ref_id null", placeIn(a.places, "Pftestville")?.ref_id === null, JSON.stringify(placeIn(a.places, "Pftestville")));
+  check('"New York" and "Bronx" in NY are New York City and The Bronx (163), the city sent as stored; Texas\' New York is its own',
+    placeIn(a.places, "New York", "NY")?.ref_id === 5128581 && placeIn(a.places, "Bronx", "NY")?.ref_id === 5110266 &&
+      Number.isSafeInteger(expect.texasNewYork) && expect.texasNewYork !== 5128581 && placeIn(a.places, "New York", "TX")?.ref_id === expect.texasNewYork,
+    JSON.stringify([placeIn(a.places, "New York", "NY"), placeIn(a.places, "Bronx", "NY"), placeIn(a.places, "New York", "TX"), expect.texasNewYork]));
+  check('an accent left out of the entry: "Canon City", CO is the reference\'s Cañon City', Number.isSafeInteger(expect.canonCity) &&
+    placeIn(a.places, "Canon City")?.ref_id === expect.canonCity, JSON.stringify([placeIn(a.places, "Canon City"), expect.canonCity]));
+  // The send gate's ids for each city place as the feed sends it (fn_location_entry_condition): the feed and the gate read places alike.
+  const cityPlaces = feed.clients.flatMap((c) => [...c.places, ...c.exclude_places].map((p) => ({ ...p, ours: c.tag.startsWith(PREFIX) }))).filter((p) => p.state && p.city);
+  const gate = await all(
+    `SELECT x.i::int AS i, fn_location_entry_condition(jsonb_build_object('country', x.c, 'state', x.s, 'city', x.t), false) AS cond
+       FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS x(c, s, t, i) ORDER BY x.i`,
+    [cityPlaces.map((p) => p.country), cityPlaces.map((p) => p.state), cityPlaces.map((p) => p.city)]
+  );
+  const gateIds = (cond) => (cond === "false" ? [] : (/'\{([0-9,]*)\}'::bigint\[\]/.exec(cond ?? "")?.[1] ?? "").split(",").filter(Boolean).map(Number));
+  const off = cityPlaces.filter((p, k) => (p.ref_id === null ? gateIds(gate[k]?.cond).length !== 0 : !gateIds(gate[k]?.cond).includes(p.ref_id)));
+  check(`every city place's ref_id is one of the ids the send gate gives that entry, and null exactly when the gate matches nothing (${cityPlaces.length} places)`,
+    gate.length === cityPlaces.length && cityPlaces.length > 0 && off.length === 0,
+    `${off.length} places off${off.some((p) => p.ours) ? `; ours: ${JSON.stringify(off.filter((p) => p.ours))}` : ""}`);
   const stateOnly = a.places.find((p) => p.country === "US" && p.state === "OR");
   const countryOnly = a.places.find((p) => p.country === "CA" && p.state === null);
   check("a whole state: city null, ref_id null", same(stateOnly, { country: "US", state: "OR", city: null, ref_id: null, lat: null, lng: null }), JSON.stringify(stateOnly));

@@ -45,7 +45,6 @@ async function q(text, params, tries = 4) {
     }
   }
 }
-const ck = (s) => String(s).normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z]/g, "");
 const companyKey = (s) => String(s ?? "").toLowerCase().trim().replace(/\s+/g, " ");
 
 // NANP area code -> US state / CA province (deterministic; geographic codes only)
@@ -106,13 +105,13 @@ for (const r of (await q(`SELECT country_code, state_code, name FROM geo_admin1`
 const countryDisp = new Map();
 for (const r of (await q(`SELECT code, display_name FROM supported_countries`)).rows) countryDisp.set(r.code, r.display_name);
 
-// geo validation for AI answers
+// geo validation for AI answers: the send gate's own lookup (fn_city_ids,
+// migration 163: accents folded, then the state's aliases)
 async function validateCity(city, stateCode, country) {
   const r = await q(`
     SELECT g.geoname_id, g.city FROM geo_locations g
-    JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
-    WHERE g.city_key = $1 AND g.country_code = $2 AND a.state_code = $3
-    ORDER BY g.population DESC LIMIT 1`, [ck(city), country, stateCode]);
+    WHERE g.geoname_id = ANY(fn_city_ids($2, $3, $1))
+    ORDER BY g.population DESC, g.geoname_id LIMIT 1`, [city, country, stateCode]);
   return r.rows[0] ?? null;
 }
 

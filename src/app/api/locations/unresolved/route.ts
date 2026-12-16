@@ -80,12 +80,11 @@ export async function POST(request: NextRequest) {
     }
     if (city) {
       if (!state) return NextResponse.json({ error: "city requires a state" }, { status: 400 });
+      // The send gate's own lookup (fn_city_ids, migration 163): accents folded, then the state's aliases.
       const g = await pool.query(`
         SELECT g.geoname_id, g.city FROM geo_locations g
-        JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
-        WHERE g.country_code = $1 AND a.state_code = $2
-          AND g.city_key = regexp_replace(lower($3), '[^a-z]', '', 'g')
-        ORDER BY g.population DESC LIMIT 1`, [country, state, city]);
+        WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))
+        ORDER BY g.population DESC, g.geoname_id LIMIT 1`, [country, state, city]);
       if (!g.rows.length) return NextResponse.json({ error: `"${city}" is not a known place in ${state}, ${country}` }, { status: 400 });
       geonameId = Number(g.rows[0].geoname_id);
       cityDisp = g.rows[0].city;

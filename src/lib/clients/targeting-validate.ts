@@ -110,9 +110,6 @@ function cityVariants(city: string): string[] {
   return out;
 }
 
-// city_key is accent-folded; the SQL regexp only strips non-letters, so fold here.
-const foldAccents = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "");
-
 /** A database client: the route's transaction (withTx), or a pool. */
 export type Db = { query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }> };
 
@@ -139,13 +136,13 @@ async function checkEntry(db: Db, e: Partial<LocationEntry>): Promise<{ entry: L
     if (!out.state) return { error: `city "${rawCity}" needs a state` };
     let found: string | null = null;
     for (const candidate of [rawCity, ...cityVariants(rawCity)]) {
+      // The send gate's own lookup (fn_city_ids, migration 163): accents folded,
+      // then the state's aliases ("New York" in NY is stored as "New York City").
       const g = await db.query(
         `SELECT g.city FROM geo_locations g
-           JOIN geo_admin1 a ON a.country_code = g.country_code AND a.admin1_code = g.admin1_code
-          WHERE g.country_code = $1 AND a.state_code = $2
-            AND g.city_key = regexp_replace(lower($3), '[^a-z]', '', 'g')
+          WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))
           ORDER BY g.population DESC NULLS LAST LIMIT 1`,
-        [country, out.state, foldAccents(candidate)]
+        [country, out.state, candidate]
       );
       if (g.rows.length) {
         found = String(g.rows[0].city);

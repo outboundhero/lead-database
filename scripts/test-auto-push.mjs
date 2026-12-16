@@ -854,19 +854,25 @@ const UNPLACEABLE = new Set(["junk", "none"]);
 // Leads put in by hand, as other imports leave them: the passes on odd text, and pass 3 (a review flag).
 const WIDE_SPACE = String.fromCharCode(0x3000); // spaces JavaScript's trim() takes and btrim() doesn't
 const NO_BREAK = String.fromCharCode(0xa0);
+// New York City and the Bronx (migration 163), with a ZIP where it matters: the ZIP rule, the aliases, Texas' own New York.
+const NEW_YORK = [
+  ["New York", "NY", null, null, "10013"], ["New York", "New York", null, null, null], ["Bronx", "NY", null, null, null],
+  ["New York", "TX", null, null, "10013"], ["New York City", "NY", null, null, "10013"],
+];
 const ODD = [
   ["springfield ", "il", null, null], [null, "NV", null, null], ["  ", "NV", null, null], ["Manchester", "England", null, null],
   [null, "\tOntario\n", null, null], ["Leeds", `${WIDE_SPACE}England${NO_BREAK}`, null, null],
   [null, "Greater London", null, null], ["Springfield", null, null, null], ["Atlantis", null, null, null],
   [null, null, null, { location_review: true }], ["Reno", "W", null, null], ["Austin", "TX", null, { state_source: "aptest" }],
   ["Vancouver", "BC", "Canada", null], ["Montréal", "QC", null, null], [null, null, "United States", null],
+  ...NEW_YORK,
 ];
 async function oddLeads(set) {
   const ids = [];
-  for (const [i, [city, state, country, raw]] of ODD.entries()) {
+  for (const [i, [city, state, country, raw, zip]] of ODD.entries()) {
     const r = await one(
-      `INSERT INTO leads (email, city, state, country, raw_data) VALUES ($1, $2, $3, $4, $5::jsonb) RETURNING id::text AS id`,
-      [`${set}${i}-${RUN}@${dom("places")}`, city, state, country, raw ? JSON.stringify(raw) : null]
+      `INSERT INTO leads (email, city, state, country, raw_data, postal_code) VALUES ($1, $2, $3, $4, $5::jsonb, $6) RETURNING id::text AS id`,
+      [`${set}${i}-${RUN}@${dom("places")}`, city, state, country, raw ? JSON.stringify(raw) : null, zip ?? null]
     );
     ids.push(r.id);
   }
@@ -991,6 +997,18 @@ async function partL(ctx) {
   const odd = ODD.map((x, i) => ({ x, promotion: handAfter[i], cron: cronAfter[i] })).filter((o) => !same(o.promotion, o.cron));
   check(`the promotion's placement and the cron agree on all ${ODD.length} leads put in by hand, pass 3 and odd spellings among them`,
     odd.length === 0 && cronAfter.some((x) => x.location_status === "unresolved") && handAfter.some((x) => x.location_source === "aptest"), JSON.stringify(odd));
+  const txNewYork = (await one(`SELECT min(geoname_id)::text AS id FROM geo_locations WHERE country_code = 'US' AND admin1_code = 'TX' AND city_key = 'newyork'`)).id;
+  const ny = cronAfter.slice(ODD.length - NEW_YORK.length).map((x) => x && { city: x.city, state_code: x.state_code, location_id: x.location_id, location_status: x.location_status });
+  check('"New York, NY 10013" is Manhattan, "New York, New York" New York City and "Bronx, NY" The Bronx, each city text kept; ' +
+    "Texas' New York and \"New York City\" written out are themselves, whatever the ZIP (163)",
+    same(ny, [
+      { city: "New York", state_code: "NY", location_id: "5125771", location_status: "resolved" },
+      { city: "New York", state_code: "NY", location_id: "5128581", location_status: "resolved" },
+      { city: "Bronx", state_code: "NY", location_id: "5110266", location_status: "resolved" },
+      { city: "New York", state_code: "TX", location_id: txNewYork, location_status: "resolved" },
+      { city: "New York City", state_code: "NY", location_id: "5128581", location_status: "resolved" },
+    ]) && txNewYork !== null,
+    JSON.stringify(ny));
   check("nothing is left for the location job for any of these leads", (await leftToPlace([...eIds, ...fIds, ...byHand, ...toCron])).length === 0);
   const w4 = await pushWaiting(pool, E);
   const p2 = await call(ctx.pushAuto, { body: { tag: E }, headers: bearer() });

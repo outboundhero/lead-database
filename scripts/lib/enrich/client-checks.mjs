@@ -47,7 +47,7 @@
 //                      empty), and no spend.
 
 import { names } from "../aiark/add.mjs";
-import { cityKey, entryKey, findState, loadGeo } from "../aiark/geo.mjs";
+import { cityKey, cityKeyIn, findState, loadGeo } from "../aiark/geo.mjs";
 import { SERVICE_AREA, serviceAreaFor } from "./service-area.mjs";
 
 const TTL_MS = 30_000;
@@ -396,7 +396,11 @@ async function soleState(db, cities, key) {
 /**
  * Is a place ({city, state, country} as AI Ark writes them) inside a client's
  * area? Decided the way the location resolver and then the send gate would
- * place a lead there. The answer is the cell client_area writes
+ * place a lead there: a city and an entry's city match in their state as
+ * cityKeyIn reads them, accents folded and the state's aliases applied
+ * (migration 163: "New York" in NY is New York City). No ZIP is read: the
+ * pipeline's leads come with none, so the ZIP rule never places them. The
+ * answer is the cell client_area writes
  * ({status: "done", value: true | false, display, note}), plus `place`: the
  * {country, state} codes the lead database would give it (state null when it
  * couldn't place it), or null when the country is unknown. client_office runs
@@ -432,11 +436,12 @@ export async function judgePlace(inputs, { targeting: t, db }) {
     return outside(allowed.length ? `${country} is not one of the client's countries (${allowed.join(", ")})` : "The client's rules list no countries");
   }
   const state = place?.state ?? null;
-  const inEntry = (e, key) =>
+  // The person's city in its state, and an entry's in the entry's state (only an entry of the same state can match).
+  const own = state ? cityKeyIn(country, state, inputs.city) : city;
+  const matches = (e) =>
     text(e?.country).toUpperCase() === country &&
     (!text(e?.state) || (state !== null && text(e.state).toUpperCase() === state)) &&
-    (!text(e?.city) || (city !== "" && key(e.city) === city));
-  const matches = (e) => inEntry(e, entryKey);
+    (!text(e?.city) || (own !== "" && cityKeyIn(country, text(e?.state).toUpperCase(), e.city) === own));
 
   const out = exclude.find(matches);
   if (out) return outside(`Inside a place the client excludes: ${entryLabel(out)}`);
@@ -459,8 +464,6 @@ export async function judgePlace(inputs, { targeting: t, db }) {
   if (!include.length) return { status: "done", value: true, display: "Inside", note: "The client's rules list no places, so every place counts", place: where };
   const hit = include.find(matches);
   if (hit) return { status: "done", value: true, display: "Inside", note: `Matches the client's place ${entryLabel(hit)}`, place: where };
-  const accented = include.find((e) => inEntry(e, cityKey));
-  if (accented) return outside(`The client's place ${entryLabel(accented)} has an accent, and the send gate can't match an accented place yet`);
   return outside(`"${placeText}" is not one of the client's ${include.length} places`);
 }
 
