@@ -190,6 +190,32 @@ export interface CellDetail {
   reads: { key: string; name: string; display: string | null; status: CellStatus | null }[];
   runs: CellRun[];
   columnNames: Record<string, string>;
+  /**
+   * C7 (migration 162): the company's general email search record, for the two email searches and the Outcome of a
+   * Companies (pipeline) row; null when it can't be read (no record table yet, or a row with no key at all).
+   */
+  general_search?: GeneralSearch | null;
+}
+
+/** What the search record says of a company (scripts/lib/enrich/search-ledger-words.mjs generalSearchSummary). */
+export interface GeneralSearch {
+  /** The company's newest general email search (either search), or null: none recorded yet. */
+  searched_at: string | null;
+  /** searched_at plus the days (company_pipeline.general_search_days); null at 0 days. */
+  again_from: string | null;
+  /** The row whose search answered last. */
+  by_row: number | null;
+  /** The addresses its answer found (0: nothing found), or null with no answer kept. */
+  found: number | null;
+  /** When that answer was given: before searched_at for a found answer a later search did not better. */
+  answered_at: string | null;
+  /** The answer came from the shared answers (enrich_memory). */
+  from_memory: boolean;
+  days: number;
+  /** An answer is still kept (they are dropped after twice the days, the date kept). */
+  kept: boolean;
+  /** The panel's line: "General email last searched on Dec 1, 2026 by row 48211: nothing found. ..." */
+  line: string;
 }
 
 /** A formula with its {{key}} references shown as Clay's {{Column Name}}. */

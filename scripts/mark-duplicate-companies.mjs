@@ -30,9 +30,11 @@
 //               writes them to enrich_company_splits first. Any other word
 //               stops the run, with its line.
 // --apply       only with the owner's go after the review. It refuses (exit 2)
-//               until the enrichment worker running lists company_records,
-//               while a Companies table in scope lacks the "Duplicate of"
-//               column (run the recompile first), and while the database and
+//               until the enrichment worker running lists company_records and
+//               general_search (the switch also lets a company's rows share
+//               its recorded email search), while a Companies table in scope
+//               lacks the "Duplicate of" column (run the recompile first), and
+//               while the database and
 //               its WAL take company_pipeline.bulk_write_limit_gib (78 GiB) or
 //               more; it looks again between pages and stops there. Then:
 //               refreshes the shared websites, writes the verdicts, claims each
@@ -62,6 +64,7 @@ import {
   reviewSample, scanRows, totals, undoBackfill, withSplits,
 } from "./lib/enrich/duplicate-backfill.mjs";
 import { checkHeadroom } from "./lib/enrich/headroom.mjs";
+import { GENERAL_SEARCH_CAPABILITY } from "./lib/enrich/search-ledger.mjs";
 import { normTag, readSettings } from "./lib/enrich/settings.mjs";
 import { workerHasCapability } from "./lib/enrich/worker-check.mjs";
 
@@ -214,10 +217,13 @@ async function dryRunOrApply() {
     return 0;
   }
 
-  // --apply: the checks first.
-  const w = await workerHasCapability(pool, COMPANY_RECORDS_CAPABILITY, { what: 'the "Duplicate of" step' });
-  console.log(w.text);
-  if (!w.ok) return 2;
+  // --apply: the checks first. The worker runs the "Duplicate of" step, and the 3-month general email rule the switch
+  // lets a company's rows share.
+  for (const [capability, what] of [[COMPANY_RECORDS_CAPABILITY, 'the "Duplicate of" step'], [GENERAL_SEARCH_CAPABILITY, "the 3-month general email rule"]]) {
+    const w = await workerHasCapability(pool, capability, { what });
+    console.log(w.text);
+    if (!w.ok) return 2;
+  }
   if (!tables.length) {
     console.log(`Stopped: ${tags ? "these clients have" : "no client has"} no Companies (pipeline) table. Nothing written.`);
     return 2;

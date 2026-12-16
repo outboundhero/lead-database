@@ -613,6 +613,10 @@ let spendBefore = null;
 async function cleanup() {
   const tbl = (await all(`SELECT id FROM enrich_tables WHERE client_tag = ANY($1::text[])`, [TAGS])).map((r) => r.id);
   await pool.query(`DELETE FROM enrich_memory WHERE client_tag = ANY($1::text[]) OR table_id = ANY($2::uuid[]) OR key LIKE $3`, [TAGS, tbl, `%.${HOST}%`]);
+  // C7 (migration 162) records every client's general email searches, by client tag (no foreign key).
+  if ((await all(`SELECT to_regclass('public.enrich_search_ledger') IS NOT NULL AS ok`))[0]?.ok) {
+    await pool.query(`DELETE FROM enrich_search_ledger WHERE client_tag = ANY($1::text[])`, [TAGS]);
+  }
   await pool.query(`DELETE FROM enrich_counters WHERE table_id = ANY($1::uuid[])`, [tbl]);
   await pool.query(`DELETE FROM enrich_tables WHERE id = ANY($1::uuid[])`, [tbl]);
   await pool.query(`DELETE FROM enrich_originals WHERE variant = ANY($1::text[])`, [VARIANTS]);

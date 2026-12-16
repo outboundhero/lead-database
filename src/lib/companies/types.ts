@@ -679,6 +679,11 @@ export interface CompanyRow {
   fit_score: number | null;
   home_office: boolean | null;
   fit_reason: string | null;
+  /**
+   * C7 (migration 162): when this company's general email was last searched (its search record), or null: never
+   * recorded, or the record's table is not there yet.
+   */
+  general_searched_at: string | null;
   /** Up to 3 general emails and up to 3 people, best first; the rest open in the contacts list. */
   contacts: { general: Contact[]; people: Contact[] };
 }

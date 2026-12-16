@@ -18,7 +18,10 @@
 // people held: C#13 SAFE
 // TO RUN), the website chain C#24 to C#29, the first general email (C#30's
 // place: a held inbox, else AI Ark's email once Reoon approves it by G#40's
-// rule), C#31 then C#32, C#34 and C#36 (each address its own row of the General
+// rule), C#31 then C#32 (under the 3-month general email rule, C7, migration
+// 162: the engine records each search against the company and, within the
+// days, a row takes the recorded answer instead of searching again;
+// search-ledger.mjs), C#34 and C#36 (each address its own row of the General
 // table), then the people side (people_at_company; with the AI searches on, C#41,
 // C#48, C#50, C#56 and their write-tos). C#41 and C#56 wait for a people run to
 // settle their track with nobody found (an AI Ark people run, or Clay's run 2
@@ -271,6 +274,15 @@ export const COMPANY_RUN_IF_CHANGES = Object.freeze({
  */
 export const DUPLICATE_ROW_OUTCOME = "Duplicate of another row";
 
+/**
+ * C7 (migration 162, search-ledger.mjs): the company's general email was searched within the days
+ * (company_pipeline.general_search_days) with nothing found, so it was not searched again. The line reads the last
+ * email search: C#32's taken answer (reused_search) when C#32 has a value, else C#31's. It comes after "No working
+ * website", so a row with no working website keeps that outcome; a taken answer that found an address still reaches
+ * "General emails sent to checks".
+ */
+export const SEARCHED_BEFORE_OUTCOME = "Searched before, nothing found";
+
 /** The company's own result (ours), the first that applies. The projection adds what its inboxes and people found. */
 export const COMPANY_OUTCOMES = Object.freeze([
   "Outside the client's area",
@@ -284,6 +296,7 @@ export const COMPANY_OUTCOMES = Object.freeze([
   "People already in the database",
   "General emails sent to checks",
   "No working website",
+  SEARCHED_BEFORE_OUTCOME,
   "No general email found",
 ]);
 
@@ -305,6 +318,7 @@ const COMPANY_OUTCOME_LINES = Object.freeze([
   `: {{held_people}}?.count > 0 ? "People already in the database"`,
   `: {{general_email_write_to}}?.written > 0 ? "General emails sent to checks"`,
   `: (!{{use_website}} || /^n\\/?a\\.?$/i.test(String({{use_website}}))) ? "No working website"`,
+  `: ({{email_extraction_claygent_2}} ? {{email_extraction_claygent_2}}?.reused_search : {{email_extraction_claygent}}?.reused_search)?.found === false ? "${SEARCHED_BEFORE_OUTCOME}"`,
   `: "No general email found"`,
 ]);
 

@@ -535,8 +535,8 @@ check("the housekeeping pool: its own, 3 connections, the same timeouts as the o
   /const housekeepingPool = new pg\.Pool\(\{[^}]*max: 3,[^}]*connectionTimeoutMillis: 30_000,[^}]*query_timeout: 70_000,/.test(ws) &&
     /housekeepingPool\.on\("error"/.test(ws));
 check("the 60-second block, unchanged in order, runs in the background function with its busy flag, the loop never awaiting it",
-  /async function housekeeping\(\) \{\s*housekeepingBusy = true;\s*try \{\s*if \(Date\.now\(\) - lastSweep > 60_000\) \{\s*await reclaimStale\(\);\s*await releaseHeld\(\);\s*await moveUploads\(\);\s*await copyPulls\(\);\s*await releaseHeldPeople\(\);\s*await handBackPulls\(\);\s*lastSweep = Date\.now\(\);/.test(ws) &&
-    mainSrc.includes("if (!housekeepingBusy) housekeepingInFlight = housekeeping();") && !/await (reclaimStale|releaseHeld|moveUploads|copyPulls|releaseHeldPeople|handBackPulls)\(\)/.test(mainSrc));
+  /async function housekeeping\(\) \{\s*housekeepingBusy = true;\s*try \{\s*if \(Date\.now\(\) - lastSweep > 60_000\) \{\s*await reclaimStale\(\);\s*await releaseHeld\(\);\s*await moveUploads\(\);\s*await copyPulls\(\);\s*await releaseHeldPeople\(\);\s*await handBackPulls\(\);\s*await sweepDuplicates\(\);\s*lastSweep = Date\.now\(\);/.test(ws) &&
+    mainSrc.includes("if (!housekeepingBusy) housekeepingInFlight = housekeeping();") && !/await (reclaimStale|releaseHeld|moveUploads|copyPulls|releaseHeldPeople|handBackPulls|sweepDuplicates)\(\)/.test(mainSrc));
 check("... and so does the heartbeat, 10 s apart, a failure logged and never thrown",
   /async function beat\(\) \{\s*beatBusy = true;\s*try \{\s*if \(Date\.now\(\) - lastBeat > 10_000\) \{\s*try \{\s*await heartbeat\(\);\s*\} catch \(e\) \{\s*log\(`heartbeat: /.test(ws) &&
     mainSrc.includes("if (!beatBusy) beatInFlight = beat();") && !/await heartbeat\(\);/.test(mainSrc));

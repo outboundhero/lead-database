@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireRole } from "@/lib/enrich/auth";
 import { withTx } from "@/lib/enrich/db";
-import type { CellDetail, EnrichColumn } from "@/lib/enrich/types";
+import { generalSearchFor } from "@/lib/enrich/search-ledger";
+import type { CellDetail, EnrichColumn, GeneralSearch } from "@/lib/enrich/types";
 
 // GET /api/enrich/cell?row=<id>&col=<key> — everything the cell panel shows:
 // the column's Clay formula / run condition, the cell's full value and note,
@@ -9,10 +10,17 @@ import type { CellDetail, EnrichColumn } from "@/lib/enrich/types";
 // and every provider call made for it. The row comes with its table's
 // template, so a held row's note can say what it waits for (a Maps place in a
 // Companies table, an upload's no-email row in a People table, migration 130).
+// For the two email searches and the Outcome of a Companies (pipeline) row it
+// adds the company's search record (C7, migration 162, general_search), read
+// at display time: when its general email was last searched, by which row and
+// with what, for every row, unlisted ones and past searches included. A
+// record that can't be read leaves it out; the rest of the panel still loads.
 
 export const dynamic = "force-dynamic";
 
 const REF = /\{\{\s*([a-z][a-z0-9_]*)\s*\}\}/g;
+/** The cells whose panel shows the search record line (C#31, C#32, the Outcome). */
+const SEARCH_RECORD_COLUMNS = new Set(["email_extraction_claygent", "email_extraction_claygent_2", "company_outcome"]);
 
 export async function GET(req: NextRequest) {
   const auth = await requireRole("manager");
@@ -27,7 +35,7 @@ export async function GET(req: NextRequest) {
       async (c) => {
         const { rows: [row] } = await c.query(
           `SELECT r.id, r.table_id, r.run_status, r.last_error, r.created_at, r.reference ->> $2 AS reference, s.label AS source_label,
-                  t.template,
+                  t.template, t.client_tag,
                   coalesce(
                     -- An AI Ark person: "Name · Company"; a company row: its name.
                     (SELECT n.display || coalesce(' · ' || co.display, '')
@@ -71,6 +79,19 @@ export async function GET(req: NextRequest) {
           ),
         ]);
         const byKey = new Map(reads.rows.map((r) => [r.column_key, r]));
+        // C7: the company's search record, under a savepoint so a failed read leaves the panel as it was.
+        let generalSearch: GeneralSearch | null | undefined;
+        if (row.template === "companies_v2" && SEARCH_RECORD_COLUMNS.has(col) && row.client_tag) {
+          await c.query("SAVEPOINT general_search");
+          try {
+            generalSearch = await generalSearchFor(c, { tag: String(row.client_tag), rowId });
+            await c.query("RELEASE SAVEPOINT general_search");
+          } catch (e) {
+            await c.query("ROLLBACK TO SAVEPOINT general_search");
+            console.error("enrich/cell: the search record:", e);
+            generalSearch = null;
+          }
+        }
         return {
           column,
           cell: cell.rows[0] ?? null,
@@ -89,6 +110,7 @@ export async function GET(req: NextRequest) {
             .sort((a, b) => columns.findIndex((x) => x.key === a.key) - columns.findIndex((x) => x.key === b.key)),
           runs: runs.rows.map((r) => ({ ...r, id: Number(r.id) })),
           columnNames,
+          ...(generalSearch !== undefined ? { general_search: generalSearch } : {}),
         };
       },
       { readOnly: true, timeoutMs: 8_000 }

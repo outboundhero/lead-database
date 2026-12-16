@@ -242,6 +242,8 @@ const OUTCOME_GROUP: Record<string, keyof StepLines> = {
   "Has a general email": "found",
   "Has people emails": "found",
   "No working website": "found",
+  // C7 (migration 162): the company's general email was searched within the days, with nothing found, so not again.
+  "Searched before, nothing found": "alreadyHad",
   "No general email found": "found",
   "Not worked yet": "waiting",
 };

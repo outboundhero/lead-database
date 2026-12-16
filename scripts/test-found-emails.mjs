@@ -751,8 +751,8 @@ async function partD({ R1, P, tables, kit, kitMail, R2, w1, cancelled, c1, c2, c
 function partE() {
   section("E. The worker, the screens, the AI Ark add as before");
   const ws = source("scripts/enrich-worker.mjs");
-  check("the worker's 60-second block: the stale sweep, the Maps release, the uploads' move, the pulls' copy, the People release, the hand-back",
-    /if \(Date\.now\(\) - lastSweep > 60_000\) \{\s*await reclaimStale\(\);\s*await releaseHeld\(\);\s*await moveUploads\(\);\s*await copyPulls\(\);\s*await releaseHeldPeople\(\);\s*await handBackPulls\(\);\s*lastSweep = Date\.now\(\);/.test(ws));
+  check("the worker's 60-second block: the stale sweep, the Maps release, the uploads' move, the pulls' copy, the People release, the hand-back, the duplicates' sweep (C6)",
+    /if \(Date\.now\(\) - lastSweep > 60_000\) \{\s*await reclaimStale\(\);\s*await releaseHeld\(\);\s*await moveUploads\(\);\s*await copyPulls\(\);\s*await releaseHeldPeople\(\);\s*await handBackPulls\(\);\s*await sweepDuplicates\(\);\s*lastSweep = Date\.now\(\);/.test(ws));
   check("it pushes the capability beside the new steps, the array's own text unchanged",
     /CAPABILITIES\.push\(PULL_NO_EMAIL_CAPABILITY\);/.test(ws) && PULL_NO_EMAIL_CAPABILITY === "pull_no_email" &&
       /const CAPABILITIES = \["company_runs", "pipeline_v2", "people_runs", "linkedin_sources", "held_release", UPLOAD_CAPABILITY\];/.test(ws));

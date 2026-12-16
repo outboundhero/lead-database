@@ -6,7 +6,9 @@
 //   changed(key, cell)  a cell's new state (the worker batches these)
 //   running(key, prev)  an external call is about to start (the grid shows a spinner)
 //   ran(run)            an external call finished (kept in enrich_cell_runs)
-// Its one write is the shared memory of paid answers (enrich_memory, below).
+// Its writes are the shared memory of paid answers (enrich_memory, below) and,
+// for the two email searches of a Companies (pipeline) row, the company's
+// search record (enrich_search_ledger, C7: see the end of these notes).
 // Each cell, run record and remembered answer has its text made safe for jsonb
 // first (jsonb.mjs: no NUL, no lone half of a surrogate pair, in its strings,
 // arrays and plain objects, a formula's too; 2026-12-11), so whatever saves
@@ -75,6 +77,21 @@
 // still run. A table without the column has no gate; the switch off, the
 // column is skipped and gates nothing. The actions also get the cell as it
 // was saved (prev), which the "Duplicate of" step reads.
+//
+// The 3-month general email rule (C7, migration 162, search-ledger.mjs): on a
+// Companies (pipeline) row the two email searches (C#31, C#32) are recorded
+// against the company (enrich_search_ledger) whenever a provider answers
+// (done, with a model) or shared memory does (dated at the memory row's
+// created_at). After C6's
+// gate, the inputs and the hash, and before the cell cache: the row's own
+// saved answer with the same hash keeps counting (after the days too); a
+// search asked for on purpose (run_force naming the column, on a done or
+// empty cell) searches; otherwise, inside company_pipeline.general_search_days,
+// the search takes the recorded answer (another row's only while the duplicate
+// check is on for the client), or C#31 steps aside for C#32's, with no call.
+// A record that can't be read makes the cell an error unless a saved answer
+// stands; a missing enrich_search_ledger turns the rule off for 5 minutes. In-
+// memory rows (id 0) never read or write the record.
 
 import { createHash } from "node:crypto";
 import { emptyAsText, evaluate, isEmpty, makeContext, refs } from "./formula.mjs";
@@ -85,6 +102,7 @@ import { PAGE_READ_MEMORY, readsPages, startUrl } from "./page-read.mjs";
 import { jsonbSafe } from "./jsonb.mjs";
 import { DUPLICATE_COLUMN, duplicateGate } from "./company-records.mjs";
 import { COMPANY_TEMPLATE_V2 } from "./company-template-v2.mjs";
+import { generalSearchPass } from "./search-ledger.mjs";
 
 const DISPLAY_MAX = 300;
 /** An AI answer of "N/A" (kept as the answer, as in Clay): remembered for the nothing-found days only. */
@@ -100,10 +118,10 @@ export function memoryKey(raw, { model = null } = {}) {
   return key.length > 200 ? `sha256:${createHash("sha256").update(key).digest("hex")}` : key;
 }
 
-/** A remembered answer, if one is still fresh. */
+/** A remembered answer, if one is still fresh (with the client and row that paid for it). */
 async function recall(db, kind, key) {
   const { rows } = await db.query(
-    `SELECT status, value, display, client_tag, created_at FROM enrich_memory
+    `SELECT status, value, display, client_tag, row_id, created_at FROM enrich_memory
       WHERE kind = $1 AND key = $2 AND expires_at > now()`,
     [kind, key]
   );
@@ -203,6 +221,8 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
     table?.template === COMPANY_TEMPLATE_V2 && columns.some((c) => c.key === DUPLICATE_COLUMN && c.kind === "action") ? DUPLICATE_COLUMN : null;
   /** @type {{ status: string, value: any } | undefined} */
   let dupCell;
+  // C7: the 3-month general email rule on the two email searches of a saved Companies (pipeline) row, else null.
+  const searches = generalSearchPass({ db, row, table, values, settings: config });
 
   /**
    * The row's values, noting which failed (and, in a template table, which
@@ -417,6 +437,22 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
       .digest("hex")
       .slice(0, 24);
     const prev = cells.get(col.key);
+    // C7: before the cell cache, the email searches keep their saved answer, take the recorded one (or step aside), or
+    // search; `searchWhy` is put before the note of a search made on purpose or past the days (search-ledger.mjs).
+    let searchWhy = null;
+    if (searches?.applies(col)) {
+      const step = await searches.before({ col, prev, hash });
+      if (step.kind === "keep") {
+        values[col.key] = prev?.status === "done" && !isEmpty(prev.value) ? prev.value : undefined;
+        continue;
+      }
+      if (step.kind === "put") {
+        put(col, step.cell);
+        if (step.retryable && !summary.retryable) summary.retryable = step.retryable;
+        continue;
+      }
+      searchWhy = step.why;
+    }
     if (impl.cache && !forced(col.key) && prev && (prev.status === "done" || prev.status === "empty") && prev.input_hash === hash) {
       // Same inputs as the last run: reuse the answer, never pay for it twice.
       values[col.key] = prev.status === "done" && !isEmpty(prev.value) ? prev.value : undefined;
@@ -439,11 +475,14 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
       }
       if (hit) {
         const on = hit.created_at instanceof Date ? hit.created_at.toISOString().slice(0, 10) : String(hit.created_at ?? "").slice(0, 10);
+        // C7: an email search answered from the shared answers records the company, dated at the payer's search.
+        const recorded = searches?.applies(col) ? await searches.recordHit(col, hit) : "";
         put(col, {
           status: hit.status,
           value: hit.value,
           display: hit.display ?? undefined,
-          note: `Reused: ${hit.status === "done" ? "found" : "nothing found"} for ${hit.client_tag ?? "another client"} on ${on}`,
+          note: `Reused: ${hit.status === "done" ? "found" : "nothing found"} for ${hit.client_tag ?? "another client"} on ${on}` +
+            (recorded ? `${recorded.startsWith("(") ? " " : ". "}${recorded}` : ""),
           input_hash: hash,
           runs: 0,
         });
@@ -486,11 +525,16 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
         rememberNote = ` (not kept for other rows: ${msg(e)})`;
       }
     }
+    // C7: an email search a provider answered is recorded against the company; its note gives the date.
+    const recorded = searches?.applies(col) ? await searches.recordPaid(col, res, started) : "";
+    const answered = res.status === "done" || res.status === "empty";
+    const extra = [answered ? searchWhy : null, recorded].filter(Boolean).join(" ");
+    const baseNote = res.note ? `${res.note}${rememberNote}` : rememberNote.trim();
     put(col, {
       status: res.status,
       value: res.value,
       display: res.display,
-      note: res.note ? `${res.note}${rememberNote}` : rememberNote.trim() || null,
+      note: [baseNote, extra].filter(Boolean).join(" ") || null,
       input_hash: res.status === "error" || res.status === "needs_key" ? null : hash,
       runs: local ? 0 : 1,
     });

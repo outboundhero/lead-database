@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Checks for the company key and migration 162 (C6 and C7, build stages 1
 // and 2): the one key both use, the lists it reads, the settings, the bulk
-// write limit and the migration itself. The "Duplicate of" step, the gate,
-// the 3-month rule and the scripts come with the later stages (their checks
-// go in scripts/test-pipeline-v2.mjs and here).
+// write limit and the migration itself; and the rules of the 3-month general
+// email rule (C7, build stages 8 and 9) that need no pipeline: its merge, its
+// decisions, the taken cell, its words and its statements. The "Duplicate of"
+// step, the gate, the rule in the engine and the scripts are checked in
+// scripts/test-pipeline-v2.mjs.
 // LOCAL DATABASE ONLY: made-up clients (tags starting KRTEST_), one made-up
 // Companies table of rows and summaries on made-up .example domains, removed
 // at the end; enrich_shared_sites, its stamp and the company_pipeline setting
@@ -20,6 +22,10 @@
 //   M     migration 162: the end state, a second run changes nothing, a kept value stays, its checks,
 //         the primary key's range scan, the switch's SQL twin
 //   L     the key lists: refreshSharedSites, keyLists' cache and stamp, splits read back, a missing table
+//   C13   (no database) C7's rules: what is recorded (found, its addresses), the per-column merge, the
+//         decisions (take, step aside, search; another row's answer only with the duplicate check on), the
+//         taken cell and its notes, the cell panel's and the Companies tab's words, the Outcome's line
+//   C13s  C7's statements: the merge in SQL (the same as the JS), the reuse count, pruning keeps the date
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -39,6 +45,15 @@ import { COMPANY_RECORD_RANGES, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom }
 import { bulkWriteSentence, companyRecordSentences, duplicatesSentence, generalSearchSentence } from "./lib/enrich/company-records-words.mjs";
 import { checkHeadroom, databaseSize, GIB, headroomVerdict } from "./lib/enrich/headroom.mjs";
 import { cityKey } from "./lib/aiark/geo.mjs";
+import {
+  answerFrom, asideCell, countReuse, decide, FIRST_SEARCH, GENERAL_SEARCH_KIND, LEDGER_UPSERT, markerOf, mergeAnswer, pruneAnswers, readLedger,
+  recordAnswers, SECOND_SEARCH, takenCell,
+} from "./lib/enrich/search-ledger.mjs";
+import {
+  generalSearchedText, generalSearchLine, generalSearchSummary, searchedAgainNote, searchedNote, SEARCHED_ON_REQUEST,
+} from "./lib/enrich/search-ledger-words.mjs";
+import { companyOutcomeFormula, SEARCHED_BEFORE_OUTCOME } from "./lib/enrich/company-template-v2.mjs";
+import { evaluate, makeContext } from "./lib/enrich/formula.mjs";
 
 const url = localDatabaseUrl();
 const count = checker();
@@ -615,6 +630,153 @@ async function partLists() {
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 /** What this suite changes that is global, as it found it. */
+// ── C13: the 3-month general email rule's own rules (no pipeline) ───────────
+
+const DAY = 86_400_000;
+const NOW = Date.parse("2026-12-17T12:00:00.000Z");
+const ago = (days) => new Date(NOW - days * DAY).toISOString();
+
+function partSearchRules() {
+  section("C13. What is recorded: a provider's answer, its row and whether it found an address (C#34's regex)");
+  const found = answerFrom({ value: { company_emails_found: "info@krtest-a.example, Sales@krtest-a.example" }, display: "info@krtest-a.example", at: ago(10), rowId: "5" });
+  const na = answerFrom({ value: { company_emails_found: "N/A" }, display: "N/A", at: ago(5), rowId: 6 });
+  check("an answer carries its status, value, display, date, row, found and how many addresses",
+    found.status === "done" && found.found === true && found.emails === 2 && found.row_id === 5 && found.at === ago(10) && found.display === "info@krtest-a.example" &&
+      na.found === false && na.emails === 0 && na.row_id === 6 && !("memory" in na) && !("nothing_since" in na), JSON.stringify([found, na]));
+  const memo = answerFrom({ value: { company_emails_found: "N/A", reused_search: { from: "x" } }, at: ago(3), rowId: 7, memory: true });
+  check("a shared-memory answer says so, and a value's reused_search mark is never recorded",
+    memo.memory === true && !("reused_search" in memo.value) && memo.value.company_emails_found === "N/A");
+  check("an answer with no time is refused", (() => {
+    try {
+      answerFrom({ value: {}, at: null, rowId: 1 });
+      return false;
+    } catch {
+      return true;
+    }
+  })());
+
+  section("C13. The per-column merge: newer wins, dates never move back, a found answer is kept over a later nothing-found one inside the days");
+  check("nothing kept: the new answer", same(mergeAnswer(null, na, 90), na));
+  check("a newer answer that found something replaces an older one", same(mergeAnswer(na, { ...found, at: ago(1) }, 90), { ...found, at: ago(1) }));
+  const kept = mergeAnswer(found, na, 90);
+  check("a later nothing-found answer inside the days keeps the found one, noting nothing_since (its last search moves)",
+    kept.found === true && kept.row_id === 5 && kept.at === ago(10) && kept.nothing_since === ago(5), JSON.stringify(kept));
+  check("... an older answer (a memory hit dated at the payer's search, say) never moves a date back",
+    same(mergeAnswer(kept, { ...na, at: ago(7) }, 90), kept) && same(mergeAnswer(na, { ...found, at: ago(9) }, 90), na));
+  const late = { ...na, at: ago(-100) };
+  check("past the days from the found answer, a nothing-found answer replaces it; with 0 days at once",
+    same(mergeAnswer(found, late, 90), late) && same(mergeAnswer(found, na, 0), na));
+
+  section("C13. The decision: take the record, step aside, or search (another row's answer only with the duplicate check on)");
+  const rec = { searched_at: ago(5), answers: { [FIRST_SEARCH]: na, [SECOND_SEARCH]: { ...na, row_id: 6 } }, reuses: 0 };
+  const d = (column, over = {}) => decide({ column, record: rec, rowId: "6", crossRow: false, days: 90, now: NOW, ...over });
+  check("a row takes its own recorded answer, column by column", d(FIRST_SEARCH).kind === "take" && d(FIRST_SEARCH).from === FIRST_SEARCH && d(SECOND_SEARCH).from === SECOND_SEARCH);
+  check("another row's answer: not taken while the duplicate check is off for the client (should-fix c), taken while it is on",
+    d(FIRST_SEARCH, { rowId: "9" }).kind === "none" && d(FIRST_SEARCH, { rowId: "9", crossRow: true }).kind === "take");
+  const onlySecond = { searched_at: ago(5), answers: { [SECOND_SEARCH]: na } };
+  check("the first search with only a second-search answer recorded steps aside", decide({ column: FIRST_SEARCH, record: onlySecond, rowId: "6", crossRow: false, days: 90, now: NOW }).kind === "aside");
+  const onlyFirst = (a) => ({ searched_at: a.at, answers: { [FIRST_SEARCH]: a } });
+  check("the second search takes the first's answer only when it found an address; after a nothing-found first search it searches",
+    decide({ column: SECOND_SEARCH, record: onlyFirst(found), rowId: "5", crossRow: false, days: 90, now: NOW }).kind === "take" &&
+      decide({ column: SECOND_SEARCH, record: onlyFirst(found), rowId: "5", crossRow: false, days: 90, now: NOW }).from === FIRST_SEARCH &&
+      decide({ column: SECOND_SEARCH, record: onlyFirst(na), rowId: "6", crossRow: false, days: 90, now: NOW }).kind === "none");
+  const old = { searched_at: ago(120), answers: { [FIRST_SEARCH]: { ...na, at: ago(120) } } };
+  const past = decide({ column: FIRST_SEARCH, record: old, rowId: "6", crossRow: true, days: 90, now: NOW });
+  check("past the days nothing is taken, and the search says when the last one was", past.kind === "none" && past.last === Date.parse(ago(120)), JSON.stringify(past));
+  check("0 days: nothing is ever taken (the record is still written)", decide({ column: FIRST_SEARCH, record: rec, rowId: "6", crossRow: true, days: 0, now: NOW }).kind === "none" &&
+    decide({ column: FIRST_SEARCH, record: null, rowId: "6", crossRow: true, days: 90, now: NOW }).kind === "none");
+  check("a found answer kept after a later nothing-found search counts from that later search",
+    decide({ column: FIRST_SEARCH, record: { searched_at: ago(5), answers: { [FIRST_SEARCH]: { ...found, at: ago(95), nothing_since: ago(5) } } }, rowId: "5", crossRow: false, days: 90, now: NOW }).kind === "take");
+
+  section("C13. The taken cell and its notes; the first search stepping aside");
+  const t = takenCell({ column: FIRST_SEARCH, answer: na, from: FIRST_SEARCH, rowId: "9", days: 90, hash: "h1" });
+  check("a taken answer keeps its value and display, gains reused_search, and is saved with runs 0 and input_hash NULL",
+    t.status === "done" && t.value.company_emails_found === "N/A" && t.display === "N/A" && t.input_hash === null && t.runs === 0 &&
+      same(t.value.reused_search, { on: ago(5).slice(0, 10), again_from: new Date(Date.parse(ago(5)) + 90 * DAY).toISOString().slice(0, 10), row: 6, found: false, from: FIRST_SEARCH, at: ago(5), input_hash: "h1" }) &&
+      markerOf(t) === t.value.reused_search, JSON.stringify(t));
+  check("its note: the date, the row that answered, what it found and when it can be searched again",
+    t.note === `Not searched again: this company's general email was searched on ${ago(5).slice(0, 10)} (row 6, nothing found). It can be searched again from ${new Date(Date.parse(ago(5)) + 90 * DAY).toISOString().slice(0, 10)}.`, t.note);
+  const own = takenCell({ column: FIRST_SEARCH, answer: memo, from: FIRST_SEARCH, rowId: "7", days: 90, hash: "h2" });
+  check("... 'this row', and 'answered from the shared answers'", /\(this row, answered from the shared answers, nothing found\)/.test(own.note) && own.value.reused_search.memory === true, own.note);
+  const second = takenCell({ column: SECOND_SEARCH, answer: found, from: FIRST_SEARCH, rowId: "6", days: 90, hash: "h3" });
+  check("the second search taking the first's address says so", second.note.startsWith(`Not searched again: the first email search found this company's general email on ${ago(10).slice(0, 10)} (row 5, 2 addresses found).`), second.note);
+  const keptNote = takenCell({ column: FIRST_SEARCH, answer: kept, from: FIRST_SEARCH, rowId: "6", days: 90, hash: "h4" });
+  check("a found answer kept after a later nothing-found search gives both dates", /was found on .* \(row 5, 2 addresses found\); a search on .* found nothing new\./.test(keptNote.note), keptNote.note);
+  const aside = asideCell({ answer: na, rowId: "6", days: 90 });
+  check("the first search stepping aside: skipped (read as empty), naming the second search",
+    aside.status === "skipped" && aside.note.startsWith(`Not searched: this company's general email was searched on ${ago(5).slice(0, 10)} by the second email search (this row).`), aside.note);
+
+  section("C13. The words: the paid search's note, the cell panel's line, the Companies tab's date");
+  check("a paid search's note, and its forms past the days and on request",
+    searchedNote({ at: Date.parse("2026-12-16T09:00:00Z"), days: 90, now: NOW }) === "General email searched for this company on 2026-12-16. Not searched again before 2027-03-16." &&
+      searchedNote({ at: Date.parse("2026-12-16T09:00:00Z"), days: 0, now: NOW }) === "General email searched for this company on 2026-12-16." &&
+      searchedAgainNote({ last: Date.parse("2026-09-01T00:00:00Z"), days: 90 }) === "Searched again: the last search was on 2026-09-01, more than 90 days ago." &&
+      SEARCHED_ON_REQUEST === "Searched again on request.");
+  const s1 = generalSearchSummary({ searched_at: "2026-12-01T10:00:00Z", answers: { [FIRST_SEARCH]: { ...na, at: "2026-12-01T10:00:00Z", row_id: 48211 } } }, { days: 90 });
+  check("the cell panel's line: the date, the row, nothing found, not before when",
+    generalSearchLine(s1, { now: NOW }) === "General email last searched on Dec 1, 2026 by row 48211: nothing found. Not searched again before Mar 1, 2027.", generalSearchLine(s1, { now: NOW }));
+  check("... with no record, past the days, at 0 days, with its answers dropped",
+    generalSearchLine(generalSearchSummary(null, { days: 90 })) === "No general email search recorded for this company yet." &&
+      /More than 90 days ago: a re-run of its email search on purpose searches again\.$/.test(generalSearchLine(s1, { now: Date.parse("2027-04-01T00:00:00Z") })) &&
+      /the 3-month rule is off \(0 days\)\.$/.test(generalSearchLine(generalSearchSummary({ searched_at: ago(1), answers: {} }, { days: 0 }), { now: NOW })) &&
+      /its answer is no longer kept\./.test(generalSearchLine(generalSearchSummary({ searched_at: ago(300), answers: {} }, { days: 90 }), { now: NOW })));
+  const s2 = generalSearchSummary({ searched_at: ago(5), answers: { [FIRST_SEARCH]: kept, [SECOND_SEARCH]: { ...na, at: ago(5) } } }, { days: 90 });
+  check("... a found answer a later search did not better comes first, with both dates", s2.found === 2 && s2.by_row === 5 &&
+    /: 2 addresses found by row 5 on .*, nothing new since\./.test(generalSearchLine(s2, { now: NOW })), generalSearchLine(s2, { now: NOW }));
+  check("the Companies tab's line", generalSearchedText("2026-12-01T10:00:00Z") === "General email searched Dec 1, 2026" && generalSearchedText(null) === null);
+
+  section("C13. The Outcome's line 'Searched before, nothing found' (after 'No working website')");
+  const outcome = (values) => evaluate(makeContext(), companyOutcomeFormula({ inclusion: false }), values);
+  const passing = { in_area: true, rule_match: false, exclusion_large_company_check: true, master_filter: true, passes_filters: true, never_contact: false, use_website: "x.krtest.example" };
+  const mark = (foundIt) => ({ company_emails_found: "N/A", reused_search: { found: foundIt } });
+  check("a taken nothing-found answer of the last search reads 'Searched before, nothing found'; a search of the row's own does not",
+    outcome({ ...passing, email_extraction_claygent: mark(false) }) === SEARCHED_BEFORE_OUTCOME &&
+      outcome({ ...passing, email_extraction_claygent: mark(false), email_extraction_claygent_2: { company_emails_found: "N/A" } }) === "No general email found" &&
+      outcome({ ...passing, email_extraction_claygent: { company_emails_found: "N/A" }, email_extraction_claygent_2: mark(false) }) === SEARCHED_BEFORE_OUTCOME &&
+      outcome({ ...passing, email_extraction_claygent_2: mark(true) }) === "No general email found");
+  check("... and a row with no working website keeps that outcome", outcome({ ...passing, use_website: "N/A", email_extraction_claygent_2: mark(false) }) === "No working website");
+}
+
+async function partLedgerSql() {
+  section("C13s. The merge in SQL (one statement, the live path's and the seed's), the reuse count, pruning");
+  const tag = `${PREFIX}L`;
+  const key = `n1|krtestledger${RUN}|IL|springfield`;
+  const base = Date.now();
+  const at = (d) => new Date(base - d * DAY).toISOString();
+  const f = answerFrom({ value: { company_emails_found: "info@krtest-l.example" }, display: "info@krtest-l.example", at: at(10), rowId: 11 });
+  const n = answerFrom({ value: { company_emails_found: "N/A" }, display: "N/A", at: at(5), rowId: 12 });
+  const r1 = await recordAnswers(pool, { tag, key, answers: { [FIRST_SEARCH]: f }, days: 90 });
+  check("a first answer inserts the company's record, dated by its search", r1?.inserted === true && r1.searched_at === at(10) && same(r1.answers[FIRST_SEARCH], f), JSON.stringify(r1));
+  const r2 = await recordAnswers(pool, { tag, key, answers: { [FIRST_SEARCH]: n }, days: 90 });
+  check("a later nothing-found answer inside the days keeps the found one (nothing_since), and the date moves: as mergeAnswer",
+    r2?.inserted === false && same(r2.answers[FIRST_SEARCH], mergeAnswer(f, n, 90)) && r2.searched_at === at(5), JSON.stringify(r2));
+  const r3 = await recordAnswers(pool, { tag, key, answers: { [FIRST_SEARCH]: { ...n, at: at(7) } }, days: 90 });
+  check("an older answer leaves the record as it is: nothing written", r3 === null);
+  const r4 = await recordAnswers(pool, { tag, key, answers: { [SECOND_SEARCH]: { ...n, at: at(4) } }, days: 90 });
+  check("the second search's answer is added beside the first's; searched_at is the newest of the two",
+    same(Object.keys(r4?.answers ?? {}).sort(), [FIRST_SEARCH, SECOND_SEARCH]) && r4?.searched_at === at(4) && same(r4.answers[FIRST_SEARCH], r2.answers[FIRST_SEARCH]));
+  await countReuse(pool, { tag, key });
+  await countReuse(pool, { tag, key });
+  const back = await readLedger(pool, { tag, key });
+  check("the reuse count, read back", back?.reuses === 2 && back.searched_at === at(4));
+  const { rows: batch } = await pool.query(LEDGER_UPSERT, [GENERAL_SEARCH_KIND, JSON.stringify([
+    { client_tag: tag, key, searched_at: at(1), answers: { [FIRST_SEARCH]: { ...f, at: at(1), row_id: 13 } } },
+    { client_tag: tag, key: `${key}x`, searched_at: at(2), answers: { [SECOND_SEARCH]: { ...n, at: at(2) } } },
+  ]), 90]);
+  check("several companies in one statement (the seed's): a newer found answer replaces, a new company is inserted",
+    batch.length === 2 && batch.find((r) => r.key === key)?.answers?.[FIRST_SEARCH]?.row_id === 13 && batch.find((r) => r.key === `${key}x`)?.inserted === true, JSON.stringify(batch));
+  await pool.query(
+    `INSERT INTO enrich_search_ledger (kind, client_tag, key, searched_at, answers) VALUES ($1, $2, $3, now() - interval '200 days', $4::jsonb)`,
+    [GENERAL_SEARCH_KIND, tag, `${key}old`, JSON.stringify({ [FIRST_SEARCH]: { ...n, at: at(200) } })]
+  );
+  const p = await pruneAnswers(pool, { days: 90 });
+  const old = await one(`SELECT answers, (now() - searched_at) > interval '199 days' AS dated FROM enrich_search_ledger WHERE client_tag = $1 AND key = $2`, [tag, `${key}old`]);
+  const recent = await readLedger(pool, { tag, key });
+  check("pruning drops the answers of a company not searched for twice the days (at least 180) and keeps its date; a recent one is kept",
+    p.keepDays === 180 && p.entries >= 1 && same(old?.answers, {}) && old?.dated === true && Object.keys(recent?.answers ?? {}).length === 2, JSON.stringify({ p, old }));
+  check("... and twice the days when that is longer", (await pruneAnswers(pool, { days: 120 })).keepDays === 240);
+}
+
 let saved = null;
 
 async function cleanup() {
@@ -659,6 +821,7 @@ const t0 = Date.now();
 try {
   partKey();
   partSettings();
+  partSearchRules();
   const ready = await one(`SELECT ${NEW_TABLES.map((t) => `to_regclass('public.${t}') IS NOT NULL`).join(" AND ")} AS ok`);
   if (!ready.ok) throw new Error("migration 162 is not in this database: apply supabase/migrations/162_company_records_search_ledger.sql first");
   await cleanup(); // anything an interrupted run left behind
@@ -666,6 +829,7 @@ try {
   await partHeadroom();
   await partMigration(saved.cp);
   await partLists();
+  await partLedgerSql();
 } catch (e) {
   count.failed++;
   console.error("\nUNEXPECTED:", e);

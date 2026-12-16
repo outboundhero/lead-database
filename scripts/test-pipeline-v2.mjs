@@ -51,11 +51,19 @@
 //      claims winning, marks, outcomes, listings, a split row left its own company, nothing deleted, a second run
 //      writing nothing, a running row caught by the next run, --undo putting outcomes and listings back and queueing
 //      what the worker marked). The global state they touch (company_pipeline, the shared sites and their stamp, a
-//      test heartbeat, the audit rows) is put back
+//      test heartbeat, the audit rows) is put back; H4 the search record's seed (scripts/seed-search-ledger.mjs: the
+//      dry run writing nothing, its refusals, --apply writing the newest answer per column across a company's rows as
+//      the live path recorded them, a second run writing nothing, a newer live entry kept)
+//   C13. the 3-month general email rule (C7, migration 162) on made-up clients PVTEST_S (the duplicate check off) and
+//      PVTEST_R (on): what is recorded (provider answers, memory hits dated at the payer's search; not errors or cap
+//      waits), the record key (C6's; r1 for a row with none), a row's own saved answer kept after the days (should-fix
+//      b), another row's answer taken only with the duplicate check on (should-fix c), taking and stepping aside, the
+//      reuse count, the 0-day switch, forcing, a missing enrich_search_ledger, a held inbox or a duplicate never
+//      reading the record, and the cell panel's line through the cell route
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
-import { checker, dropPaidKeys, installNet, localDatabaseUrl, seedFixtureVariant, tableDef, WORKER_SQL, workRow } from "./fixtures/test-support.mjs";
+import { checker, dropPaidKeys, installNet, localDatabaseUrl, routeLoader, seedFixtureVariant, tableDef, WORKER_SQL, workRow } from "./fixtures/test-support.mjs";
 import { FIXTURE_MARKER } from "./fixtures/clay-originals/fixtures.mjs";
 import { ensurePipelineTables } from "./lib/enrich/templates.mjs";
 import { companyInputs, SOURCE_BOUGHT } from "./lib/enrich/company-template.mjs";
@@ -81,6 +89,14 @@ import {
 import { companySummaryV2, DUPLICATE_ROW_OUTCOME } from "./lib/enrich/project-company.mjs";
 import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
 import { parseCsv, parseVerdicts, REVIEW_COLUMNS, reviewSample, STRATA } from "./lib/enrich/duplicate-backfill.mjs";
+import { keyLists } from "./lib/enrich/company-key-lists.mjs";
+import {
+  GENERAL_SEARCH_CAPABILITY, markerOf, resetSearchLedgerState, retryLedgerNow, searchLedgerState, setLedgerLog,
+} from "./lib/enrich/search-ledger.mjs";
+import {
+  generalSearchLine, generalSearchSummary, LEDGER_BACK_LOG, LEDGER_MISSING_LOG, searchedAgainNote, searchedNote, SEARCHED_ON_REQUEST, takenNote,
+} from "./lib/enrich/search-ledger-words.mjs";
+import { SEARCHED_BEFORE_OUTCOME } from "./lib/enrich/company-template-v2.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -111,6 +127,8 @@ const Q = tag("Q"); // people on, AI searches off
 const D = tag("D"); // C12: duplicate rows, Springfield and Peoria, "pvexcludeme" excluded
 const E = tag("E"); // C12: duplicate rows, the whole of Illinois (a row with no city can pass)
 const H = tag("H"); // H: the C6 scripts, Springfield and Peoria, "pvhexclude" excluded
+const S = tag("S"); // C13: the 3-month general email rule with the duplicate check off, Springfield and Peoria
+const R = tag("R"); // C13: the 3-month general email rule with the duplicate check on, Springfield and Peoria
 const KEYS = { OPENAI_API_KEY: "made-up-openai-key", ENRICH_REOON_API_KEY: "made-up-reoon-key" };
 const FINDER_KEYS = {
   FINDYMAIL_API_KEY: "made-up-findymail-0001", PROSPEO_API_KEY: "made-up-prospeo-0002",
@@ -1731,6 +1749,415 @@ async function partC12() {
       "unfinished" in /** @type {any} */ (duplicateGate({ status: "done", value: {} })));
 }
 
+// ── C13. The 3-month general email rule (C7, migration 162) ─────────────────
+
+const C31 = "email_extraction_claygent";
+const C32 = "email_extraction_claygent_2";
+/** C13's settings: the days, and the duplicate check off (PVTEST_S) or on for PVTEST_R. */
+function ruleSettings({ days = 90, dup = false, caps = HIGH_CAPS } = {}) {
+  const cp = BASE_ROWS.find((r) => r.key === "company_pipeline")?.value ?? {};
+  return settingsWith({ spend_caps: caps, company_pipeline: { ...cp, general_search_days: days, duplicates: { enabled: dup, tags: dup ? [R] : [] } } });
+}
+const ledgerOf = (t, key) =>
+  one(
+    `SELECT key, searched_at, answers, reuses, now() - searched_at < interval '10 minutes' AS fresh
+       FROM enrich_search_ledger WHERE kind = 'general_email' AND client_tag = $1 AND key = $2`,
+    [t, key]
+  );
+const ledgerCount = async (t) => (await one(`SELECT count(*)::int AS n FROM enrich_search_ledger WHERE client_tag = $1`, [t])).n;
+const searchCell = (rowId, key) =>
+  one(`SELECT status, value, display, note, input_hash, runs, updated_at::text AS at FROM enrich_cells WHERE row_id = $1 AND column_key = $2`, [rowId, key]);
+/** A company's record moved back `days` days: its date and its answers' dates. */
+const ageLedger = (t, key, days) =>
+  pool.query(
+    `UPDATE enrich_search_ledger
+        SET searched_at = searched_at - make_interval(days => $3::int),
+            answers = (SELECT coalesce(jsonb_object_agg(k, v || jsonb_build_object('at', to_char(((v ->> 'at')::timestamptz - make_interval(days => $3::int))
+                                 AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))), '{}'::jsonb)
+                         FROM jsonb_each(answers) AS e(k, v))
+      WHERE kind = 'general_email' AND client_tag = $1 AND key = $2`,
+    [t, key, days]
+  );
+/** The office moved down the street (same city and state): the first email search's prompt (it names the address) changes, the company key does not. */
+const moveStreet = (rowId, record) =>
+  setInput(rowId, "offices", companyInputs({ ...record, location: { headquarter: OAK, locations: [OAK] } }, { source: SOURCE_BOUGHT }).offices);
+/** The page both email searches open first moves (their inputs change), and so does the office: the company key does not. */
+const moveStreetAndPage = async (rowId, record, slug) => {
+  await moveStreet(rowId, record);
+  await setInput(rowId, "website", `https://www.${dom(slug)}/contact`);
+};
+/** A database that counts the statements reading or writing the search record. */
+function countingDb() {
+  const db = {
+    ledger: 0,
+    query(/** @type {string} */ sql, /** @type {unknown[]} */ params) {
+      if (/enrich_search_ledger/.test(sql)) db.ledger++;
+      return pool.query(sql, params);
+    },
+  };
+  return db;
+}
+/** A database whose search record statements fail with 42P01 naming `relation`. */
+const missingDb = (relation) => ({
+  query: (/** @type {string} */ sql, /** @type {unknown[]} */ params) =>
+    /enrich_search_ledger/.test(sql)
+      ? Promise.reject(Object.assign(new Error(`relation "${relation}" does not exist`), { code: "42P01" }))
+      : pool.query(sql, params),
+});
+
+async function partC13() {
+  await addClient(S, { places: [IL("Springfield"), IL("Peoria")] });
+  await addClient(R, { places: [IL("Springfield"), IL("Peoria")] });
+  resetClientChecks();
+  const S90 = ruleSettings();
+  const R90 = ruleSettings({ dup: true });
+  const days = 90;
+  /** @type {string[]} */
+  const lines = [];
+  setLedgerLog((m) => lines.push(m));
+  resetSearchLedgerState();
+  /** A row of a client's Companies table worked by the engine on its stored cells, nothing saved; calls: OpenAI's. */
+  const inMemory = async (t, rowId, db, settings) => {
+    const { table, columns } = await tableDef(pool, tables[t].companies);
+    const stored = new Map((await all(`SELECT column_key, status, value, display, note, input_hash FROM enrich_cells WHERE row_id = $1`, [rowId])).map((c) => [c.column_key, c]));
+    const changed = new Map();
+    const before = net.calls.openai;
+    const out = await runRow({
+      row: { id: String(rowId), created_at: new Date(), run_force: null, next_run_at: new Date() }, table, columns, cells: stored, env: KEYS, db, settings,
+      hooks: { changed: (k, c) => changed.set(k, c) },
+    });
+    return { out, changed, calls: net.calls.openai - before };
+  };
+
+  section("C13a. A paid search is recorded against the company, and its note gives the date");
+  const a = company("slrec", "Acme Record Dental");
+  plan("C31", a, { company_emails_found: "N/A" });
+  const ra = await runCompany(S, a, { settings: S90 });
+  const ka = keyOf(a);
+  const ea = await ledgerOf(S, ka);
+  const c6key = companyKeyOf({
+    company: valueOf(ra.cells, "company"), city: valueOf(ra.cells, "use_city"), state: valueOf(ra.cells, "use_state"), domain: valueOf(ra.cells, "domain"),
+    clientTag: S, rowId: ra.rowId,
+  }, await keyLists(pool))?.key;
+  check("one record: the client, the company key (C6's, from the same values), a date of now, each search's answer naming this row, nothing found",
+    Boolean(ea?.fresh) && ea.key === c6key && ea.reuses === 0 && ea.answers[C31]?.status === "done" && ea.answers[C31].row_id === ra.rowId &&
+      ea.answers[C31].found === false && ea.answers[C31].emails === 0 && ea.answers[C32]?.row_id === ra.rowId && ra.w.paid.openai === 2,
+    JSON.stringify({ ea, c6key, paid: ra.w.paid }));
+  check("searched_at is the newest search of either column",
+    ea?.searched_at?.getTime() === Math.max(Date.parse(ea?.answers?.[C31]?.at), Date.parse(ea?.answers?.[C32]?.at)));
+  const n31 = (await searchCell(ra.rowId, C31))?.note;
+  check("the search's note: 'General email searched for this company on <day>. Not searched again before <day + 90>.'",
+    n31 === searchedNote({ at: Date.parse(ea?.answers?.[C31]?.at), days, now: Date.now() }), n31);
+
+  section("C13b. The duplicate check off: another row of the company searches for itself; nothing is copied between rows (should-fix c)");
+  const rb = await runCompany(S, company("slrec2", "Acme Record Dental", { hq: OAK }), { settings: S90 });
+  const eb = await ledgerOf(S, ka);
+  check("a second row (the same name, city and state, another street) pays for its own searches, takes nothing, and the record now names it; no reuse counted",
+    rb.w.paid.openai === 2 && !markerOf(await searchCell(rb.rowId, C31)) && eb?.answers?.[C31]?.row_id === rb.rowId && eb.reuses === 0,
+    JSON.stringify({ paid: rb.w.paid, rec: eb?.answers?.[C31] }));
+
+  section("C13c. The same row, its inputs changed inside the days: it takes its own recorded answer, with no call");
+  const c = company("slself", "Acme Self Dental");
+  plan("C31", c, { company_emails_found: "N/A" });
+  const rc = await runCompany(S, c, { settings: S90 });
+  const kc = keyOf(c);
+  await moveStreetAndPage(rc.rowId, c, "slself");
+  await requeueIds([rc.rowId]);
+  const rc2 = await work(rc.rowId, { settings: S90 });
+  const ec = await ledgerOf(S, kc);
+  const t31 = await searchCell(rc.rowId, C31);
+  check("the first search takes its record: the answer, reused_search naming this row, its runs unchanged, input_hash NULL, no call",
+    rc2.paid.openai === 0 && t31?.status === "done" && t31.value?.company_emails_found === "N/A" && markerOf(t31)?.row === rc.rowId && markerOf(t31)?.from === C31 &&
+      markerOf(t31)?.found === false && t31.input_hash === null && t31.runs === 1 && t31.note === takenNote({ answer: ec?.answers?.[C31], rowId: String(rc.rowId), days }),
+    JSON.stringify({ paid: rc2.paid, t31 }));
+  check("... the second search too; the Outcome reads 'Searched before, nothing found' (the Clay grid and the Companies tab); one reuse counted for each",
+    markerOf(await searchCell(rc.rowId, C32))?.from === C32 && rc2.values.company_outcome === SEARCHED_BEFORE_OUTCOME &&
+      (await summaryOf(rc.rowId))?.outcome === SEARCHED_BEFORE_OUTCOME && ec?.reuses === 2,
+    JSON.stringify({ outcome: rc2.values.company_outcome, reuses: ec?.reuses }));
+  await requeueIds([rc.rowId]);
+  const rc3 = await work(rc.rowId, { settings: S90 });
+  check("a second pass: no call, the taken cells not written again, the count unchanged",
+    rc3.paid.openai === 0 && (await searchCell(rc.rowId, C31))?.at === t31?.at && (await ledgerOf(S, kc))?.reuses === 2);
+
+  section("C13d. Two companies on one shared site in one town never share an answer: different names, different keys (the C7 blocker)");
+  await pool.query(`INSERT INTO enrich_shared_sites (domain, names) VALUES ($1, 9) ON CONFLICT (domain) DO NOTHING`, [dom("slhost")]);
+  resetKeyListsCache();
+  const sh1 = company("slhost", "Harbor Hosted Bakery", { website: `https://www.${dom("slhost")}/harbor` });
+  const sh2 = company("slhost", "Lakeside Hosted Florist", { website: `https://www.${dom("slhost")}/lakeside`, hq: OAK });
+  plan("C31", sh1, { company_emails_found: at("slhost", "harbor") });
+  reoon({ [at("slhost", "harbor")]: "safe" });
+  await runCompany(R, sh1, { settings: R90 });
+  const rsh2 = await runCompany(R, sh2, { settings: R90 });
+  const v2 = (await searchCell(rsh2.rowId, C31))?.value;
+  check("with the duplicate check on (a company's rows share), the second business searches for itself and no address is copied",
+    keyOf(sh1) !== keyOf(sh2) && rsh2.w.paid.openai >= 1 && !markerOf({ status: "done", value: v2 }) && !JSON.stringify(v2 ?? null).includes(at("slhost", "harbor")) &&
+      (await ledgerOf(R, keyOf(sh1)))?.answers?.[C31]?.found === true && (await ledgerOf(R, keyOf(sh2)))?.answers?.[C31]?.found === false,
+    JSON.stringify({ paid: rsh2.w.paid, v2 }));
+
+  section("C13e. After the days (1 day here, the records moved back 2): a row's saved answer keeps counting; only a search asked for on purpose searches (should-fix b)");
+  const S1 = ruleSettings({ days: 1 });
+  const e = company("slwin", "Acme Window Dental");
+  plan("C31", e, { company_emails_found: "N/A" });
+  const re = await runCompany(S, e, { settings: S90 });
+  const ke = keyOf(e);
+  await ageLedger(S, ke, 2);
+  await ageLedger(S, kc, 2); // C13c's row, whose answers were taken from the record
+  await requeueIds([re.rowId, rc.rowId]); // Run all
+  const runAll = [await work(re.rowId, { settings: S1 }), await work(rc.rowId, { settings: S1 })];
+  check("Run all past the days: a row's own answers, and the answers a row took, are kept, with no call",
+    runAll.every((w) => w.paid.openai === 0) && !markerOf(await searchCell(re.rowId, C31)) && markerOf(await searchCell(rc.rowId, C31))?.row === rc.rowId,
+    JSON.stringify(runAll.map((w) => w.paid)));
+  await requeueIds([re.rowId], ["*"]);
+  const star = await work(re.rowId, { settings: S1 });
+  await requeueIds([re.rowId], ["company_outcome"]);
+  const free = await work(re.rowId, { settings: S1 });
+  check("Re-run row ('*') and a free column's re-run past the days: no search either", star.paid.openai === 0 && free.paid.openai === 0, JSON.stringify([star.paid, free.paid]));
+  const agedAt = Date.parse((await ledgerOf(S, ke))?.answers?.[C31]?.at);
+  await requeueIds([re.rowId], [C31]);
+  const onPurpose = await work(re.rowId, { settings: S1 });
+  const eAfter = await ledgerOf(S, ke);
+  const nP = (await searchCell(re.rowId, C31))?.note ?? "";
+  check("Re-run this cell on the first search: it searches, says it was asked for, and the record's date moves",
+    onPurpose.paid.openai === 1 && nP.startsWith(`${SEARCHED_ON_REQUEST} General email searched for this company on `) && eAfter?.fresh === true &&
+      Date.parse(eAfter.answers[C31].at) > agedAt, JSON.stringify({ paid: onPurpose.paid, nP }));
+  const f = company("slnone", "Acme Nosave Dental");
+  plan("C31", f, { company_emails_found: "N/A" });
+  const rf = await runCompany(S, f, { settings: S90 });
+  const kf = keyOf(f);
+  await ageLedger(S, kf, 2);
+  const lastF = Date.parse((await ledgerOf(S, kf))?.answers?.[C31]?.at);
+  await pool.query(`DELETE FROM enrich_cells WHERE row_id = $1 AND column_key = $2`, [rf.rowId, C31]);
+  await pool.query(`DELETE FROM enrich_memory WHERE row_id = $1`, [rf.rowId]); // its shared answers too: the call is what is checked
+  await requeueIds([rf.rowId]);
+  const rf2 = await work(rf.rowId, { settings: S1 });
+  const nF = (await searchCell(rf.rowId, C31))?.note ?? "";
+  check("a row with no answer of its own past the days searches: 'Searched again: the last search was on <day>, more than 1 day ago.'",
+    rf2.paid.openai === 1 && nF.startsWith(searchedAgainNote({ last: lastF, days: 1 })), nF);
+  const g = company("slnorec", "Acme Norecord Dental");
+  plan("C31", g, { company_emails_found: "N/A" });
+  const rg = await runCompany(S, g, { settings: S90 });
+  await pool.query(`DELETE FROM enrich_search_ledger WHERE client_tag = $1 AND key = $2`, [S, keyOf(g)]);
+  await requeueIds([rg.rowId]);
+  const rg2 = await work(rg.rowId, { settings: S90 });
+  check("a row whose company has no record keeps its saved answer and makes no call", rg2.paid.openai === 0 && !(await ledgerOf(S, keyOf(g))));
+
+  section("C13f. 0 days: nothing is ever taken, and every search is still recorded");
+  const z = company("slzero", "Acme Zero Dental");
+  plan("C31", z, { company_emails_found: "N/A" });
+  const rz = await runCompany(S, z, { settings: S90 });
+  const kz = keyOf(z);
+  const zBefore = Date.parse((await ledgerOf(S, kz))?.answers?.[C31]?.at);
+  const z32 = await searchCell(rz.rowId, C32);
+  await moveStreet(rz.rowId, z); // the first search's prompt names the address; the second's does not
+  await requeueIds([rz.rowId]);
+  const rz2 = await work(rz.rowId, { settings: ruleSettings({ days: 0 }) });
+  const ez = await ledgerOf(S, kz);
+  check("the first search, its inputs changed, searches instead of taking its record, and the record is written all the same; the second keeps its own answer",
+    rz2.paid.openai === 1 && !markerOf(await searchCell(rz.rowId, C31)) && Date.parse(ez?.answers?.[C31]?.at) > zBefore && ez?.reuses === 0 &&
+      (await searchCell(rz.rowId, C32))?.at === z32?.at, JSON.stringify({ paid: rz2.paid }));
+  check("... its note gives the date alone (no 'not searched again before')",
+    (await searchCell(rz.rowId, C31))?.note === searchedNote({ at: Date.parse(ez?.answers?.[C31]?.at), days: 0, now: Date.now() }));
+
+  section("C13g. Forcing inside the days: Re-run this cell searches; Re-run row and Retry errors read the record");
+  const fo = company("slforce", "Acme Force Dental");
+  plan("C31", fo, { company_emails_found: "N/A" });
+  const rfo = await runCompany(S, fo, { settings: S90 });
+  const kfo = keyOf(fo);
+  const firstAt = Date.parse((await ledgerOf(S, kfo))?.answers?.[C31]?.at);
+  await requeueIds([rfo.rowId], [C31]);
+  const f1 = await work(rfo.rowId, { settings: S90 });
+  check("Re-run this cell on a done first search: it searches again inside the days, and the date moves",
+    f1.paid.openai === 1 && Date.parse((await ledgerOf(S, kfo))?.answers?.[C31]?.at) > firstAt && Boolean((await searchCell(rfo.rowId, C31))?.note?.startsWith(SEARCHED_ON_REQUEST)),
+    JSON.stringify(f1.paid));
+  await requeueIds([rfo.rowId], ["*"]);
+  const f2 = await work(rfo.rowId, { settings: S90 });
+  check("Re-run row ('*'): the email searches read the record like any pass: no search", f2.paid.openai === 0, JSON.stringify(f2.paid));
+  await pool.query(`UPDATE enrich_cells SET status = 'error', value = NULL, display = NULL, note = 'made-up failure', input_hash = NULL WHERE row_id = $1 AND column_key = $2`, [rfo.rowId, C31]);
+  await requeueIds([rfo.rowId], [C31]); // as Retry errors forces the failed cells
+  const f3 = await work(rfo.rowId, { settings: S90 });
+  check("Retry errors on a failed first search: it takes the recorded answer, with no call",
+    f3.paid.openai === 0 && markerOf(await searchCell(rfo.rowId, C31))?.row === rfo.rowId, JSON.stringify(f3.paid));
+
+  section("C13h. The two searches together: the second takes the address the first found; the first steps aside for the second's answer; a search whose second half never answered is finished");
+  // The duplicate check on: the company's own row (a live website) found an address; it is deleted, and its duplicate (a dead website,
+  // so its first search can't run) takes over.
+  const live = company("sllive", "Acme Found Dental");
+  plan("C31", live, { company_emails_found: at("sllive", "office") });
+  reoon({ [at("sllive", "office")]: "safe" });
+  const LA = await runCompany(R, live, { settings: R90 });
+  net.dead.add(dom("sldead"));
+  const LB = await runCompany(R, company("sldead", "Acme Found Dental", { hq: OAK }), { settings: R90 });
+  check("(setup) the own row found an address; the other row is its duplicate", LA.inboxes.length === 1 && LB.cells.duplicate_of?.value?.row_id === LA.rowId,
+    JSON.stringify({ inboxes: LA.inboxes.length, dup: LB.cells.duplicate_of }));
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [LA.rowId]);
+  await sweepCompanyDuplicates(pool, { settings: R90 });
+  const reoonBefore = net.calls.reoon;
+  const LB2 = await work(LB.rowId, { settings: R90 });
+  await drain(R, { settings: R90 });
+  const lb31 = await searchCell(LB.rowId, C31);
+  const lb32 = await searchCell(LB.rowId, C32);
+  check("the new own row: its first search can't run (a dead website); the second takes the address the first found, with no call",
+    LB2.paid.openai === 0 && lb31?.status === "skipped" && markerOf(lb32)?.from === C31 && markerOf(lb32)?.found === true && markerOf(lb32)?.row === LA.rowId &&
+      Boolean(lb32?.note?.startsWith("Not searched again: the first email search found this company's general email on ")),
+    JSON.stringify({ paid: LB2.paid, lb31: lb31?.note, lb32 }));
+  const lbInbox = await inboxesOf(R, LB.rowId);
+  check("... its inbox row is written from it and checked from the shared answers (no Reoon call); its Outcome: 'General emails sent to checks'",
+    lbInbox.length === 1 && net.calls.reoon === reoonBefore && LB2.values.company_outcome === "General emails sent to checks",
+    JSON.stringify({ inbox: lbInbox.length, reoon: net.calls.reoon - reoonBefore, outcome: LB2.values.company_outcome }));
+  const asideCo = company("slside1", "Acme Aside Dental");
+  net.dead.add(dom("slside1"));
+  const asideOwn = await runCompany(R, asideCo, { settings: R90 }); // a dead website: only its second search runs and is recorded
+  const asideDup = await runCompany(R, company("slside2", "Acme Aside Dental", { hq: OAK }), { settings: R90 });
+  const eside = await ledgerOf(R, keyOf(asideCo));
+  check("(setup) the own row recorded only its second search; the other row is its duplicate",
+    Boolean(eside) && !eside.answers[C31] && eside.answers[C32]?.row_id === asideOwn.rowId && asideDup.cells.duplicate_of?.value?.row_id === asideOwn.rowId,
+    JSON.stringify(eside));
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [asideOwn.rowId]);
+  await sweepCompanyDuplicates(pool, { settings: R90 });
+  const asideW = await work(asideDup.rowId, { settings: R90 });
+  const as31 = await searchCell(asideDup.rowId, C31);
+  check("the new own row's first search steps aside (read as empty), naming the second search; the second takes its answer: no call, 'Searched before, nothing found'",
+    asideW.paid.openai === 0 && as31?.status === "skipped" && Boolean(as31.note?.startsWith("Not searched: this company's general email was searched on ")) &&
+      Boolean(as31.note?.includes(`by the second email search (row ${asideOwn.rowId})`)) && markerOf(await searchCell(asideDup.rowId, C32))?.from === C32 &&
+      asideW.values.company_outcome === SEARCHED_BEFORE_OUTCOME,
+    JSON.stringify({ paid: asideW.paid, as31, outcome: asideW.values.company_outcome }));
+  const half = company("slhalf", "Acme Half Dental");
+  plan("C31", half, { company_emails_found: "N/A" });
+  const hRow = await addCompanyRow(S, half);
+  net.openaiFail = [null, 500]; // the first search answers, the second fails
+  const hw1 = await work(hRow, { settings: S90 });
+  net.openaiFail = [];
+  const eh1 = await ledgerOf(S, keyOf(half));
+  check("(setup) the second search failed (an OpenAI 500): only the first's answer is recorded, and the row is tried again",
+    hw1.status === "queued" && Boolean(eh1?.answers?.[C31]) && !eh1.answers[C32], JSON.stringify({ status: hw1.status, eh1 }));
+  const hw2 = await work(hRow, { settings: S90 });
+  const eh2 = await ledgerOf(S, keyOf(half));
+  check("... the next pass keeps the first search's answer; the second searches and its answer is added",
+    hw2.paid.openai === 1 && eh2?.answers?.[C32]?.row_id === hRow && !markerOf(await searchCell(hRow, C31)), JSON.stringify({ paid: hw2.paid, eh2 }));
+
+  section("C13i. An OpenAI failure and a cap wait record nothing; the search that answers later is recorded once");
+  const err = company("slfail", "Acme Fail Search Dental");
+  plan("C31", err, { company_emails_found: "N/A" });
+  const eRow = await addCompanyRow(S, err);
+  net.openaiFail = [500];
+  const ew1 = await work(eRow, { settings: S90 });
+  net.openaiFail = [];
+  check("an OpenAI 500: the cell is an error, the row is tried again, nothing is recorded",
+    ew1.status === "queued" && (await searchCell(eRow, C31))?.status === "error" && !(await ledgerOf(S, keyOf(err))));
+  const ew2 = await work(eRow, { settings: ruleSettings({ caps: { ...HIGH_CAPS, openai_usd_per_day: { pipeline: 0, fit: 10_000 } } }) });
+  check("the day's OpenAI cap reached: the search waits, nothing is recorded",
+    ew2.status === "waiting" && (await searchCell(eRow, C31))?.status === "needs_key" && !(await ledgerOf(S, keyOf(err))), ew2.status);
+  const ew3 = await work(eRow, { settings: S90 });
+  check("once it can run, it searches and is recorded", ew3.paid.openai >= 1 && (await ledgerOf(S, keyOf(err)))?.answers?.[C31]?.row_id === eRow);
+
+  section("C13j. An answer from the shared answers records the company, dated at the payer's search; dates never move back");
+  const m = company("slmemo", "Acme Memory Dental");
+  plan("C31", m, { company_emails_found: "N/A" });
+  const mS = await runCompany(S, m, { settings: S90 }); // pays: remembered for every client
+  const mem = await one(`SELECT created_at FROM enrich_memory WHERE kind = 'email_extraction_claygent_v1_pages1' AND row_id = $1`, [mS.rowId]);
+  const mS2 = await runCompany(S, { ...m, id: `pvtest-${RUN}-m-${++seq}` }, { settings: S90 }); // the same company and office again, same client
+  const emS = await ledgerOf(S, keyOf(m));
+  check("a row of the same client answered from the shared answers: no call, and the record still names the row that paid (its search), not this one",
+    mS2.w.paid.openai === 0 && emS?.answers?.[C31]?.row_id === mS.rowId && !emS.answers[C31].memory && emS.reuses === 0,
+    JSON.stringify({ paid: mS2.w.paid, c31: emS?.answers?.[C31] }));
+  const mR = await runCompany(R, { ...m, id: `pvtest-${RUN}-m-${++seq}` }, { settings: R90 }); // the same company for another client
+  const em = await ledgerOf(R, keyOf(m));
+  const mNote = (await searchCell(mR.rowId, C31))?.note ?? "";
+  check("another client's row answered from the shared answers: no call, recorded for its own client, dated at the payer's search, naming its own row",
+    Boolean(mem) && mR.w.paid.openai === 0 && em?.answers?.[C31]?.memory === true && em.answers[C31].row_id === mR.rowId &&
+      em.answers[C31].at === new Date(mem.created_at).toISOString() && new RegExp(`^Reused: (found|nothing found) for ${S} on \\d{4}-\\d{2}-\\d{2}\\. General email searched for this company on `).test(mNote),
+    JSON.stringify({ paid: mR.w.paid, em: em?.answers?.[C31], mem, mNote }));
+  await pool.query(
+    `UPDATE enrich_search_ledger SET searched_at = now(),
+            answers = jsonb_set(answers, '{email_extraction_claygent,at}', to_jsonb(to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+      WHERE client_tag = $1 AND key = $2`,
+    [R, keyOf(m)]
+  );
+  const newer = (await ledgerOf(R, keyOf(m)))?.answers?.[C31]?.at;
+  await pool.query(`DELETE FROM enrich_cells WHERE row_id = $1 AND column_key = $2`, [mR.rowId, C31]);
+  await requeueIds([mR.rowId]);
+  const mR2 = await work(mR.rowId, { settings: ruleSettings({ days: 0, dup: true }) }); // 0 days: the record is not taken, so the shared answers answer again
+  check("an older shared answer never moves the record's date back", mR2.paid.openai === 0 && (await ledgerOf(R, keyOf(m)))?.answers?.[C31]?.at === newer,
+    JSON.stringify({ paid: mR2.paid, newer }));
+
+  section("C13l. enrich_search_ledger missing (42P01): the rule is off with one log line and tried again 5 minutes later; another missing relation is an error");
+  lines.length = 0;
+  resetSearchLedgerState();
+  const lr = await addCompanyRow(S, company("slmiss", "Acme Missing Ledger Dental"));
+  const l1 = await inMemory(S, lr, missingDb("enrich_search_ledger"), S90);
+  check("the row searches as today, the search is not recorded, and one line is logged",
+    l1.calls === 2 && l1.changed.get(C31)?.status === "done" && !/General email searched/.test(l1.changed.get(C31)?.note ?? "") && searchLedgerState().off &&
+      lines.length === 1 && lines[0] === LEDGER_MISSING_LOG, JSON.stringify({ calls: l1.calls, lines, note: l1.changed.get(C31)?.note }));
+  const quiet = countingDb();
+  const l2 = await inMemory(S, lr, quiet, S90);
+  check("... for 5 minutes the record is not even looked at, and nothing more is logged", quiet.ledger === 0 && lines.length === 1 && !l2.out.errors,
+    JSON.stringify({ ledger: quiet.ledger, lines }));
+  retryLedgerNow(); // as if the 5 minutes were over
+  const back = countingDb();
+  await inMemory(S, lr, back, S90);
+  check("... then it is tried again, with no restart: the record is read and written, and its return is logged once",
+    back.ledger >= 2 && !searchLedgerState().off && lines.length === 2 && lines[1] === LEDGER_BACK_LOG, JSON.stringify({ ledger: back.ledger, lines }));
+  resetSearchLedgerState();
+  const otherRow = await addCompanyRow(S, company("slmiss2", "Acme Other Missing Dental"));
+  const l4 = await inMemory(S, otherRow, missingDb("enrich_pvtest_other"), S90);
+  check("another missing relation is no outage: the search's cell is an error, tried again, with no call",
+    l4.changed.get(C31)?.status === "error" && /^The search record could not be read: relation "enrich_pvtest_other" does not exist/.test(l4.changed.get(C31)?.note ?? "") &&
+      Boolean(l4.out.retryable) && l4.calls === 0 && !searchLedgerState().off, JSON.stringify(l4.changed.get(C31)));
+  const writeFails = {
+    query: (/** @type {string} */ sql, /** @type {unknown[]} */ params) =>
+      /INSERT INTO enrich_search_ledger/.test(sql) ? Promise.reject(Object.assign(new Error("made-up write failure"), { code: "57014" })) : pool.query(sql, params),
+  };
+  const wfRow = await addCompanyRow(S, company("slwrite", "Acme Write Fail Dental"));
+  const l5 = await inMemory(S, wfRow, writeFails, S90);
+  check("a record that can't be written: the paid answer stands, its note says it was not recorded, and the row is not tried again for it",
+    l5.calls === 2 && l5.changed.get(C31)?.status === "done" && /\(not recorded for the 3-month rule: made-up write failure\)$/.test(l5.changed.get(C31)?.note ?? "") &&
+      !l5.out.retryable && !l5.out.errors, JSON.stringify(l5.changed.get(C31)));
+
+  section("C13m. A held inbox never reaches the rule; with the duplicate check on, a duplicate never reads or writes the record");
+  const heldCo = company("slheld", "Acme Held Inbox Dental");
+  await lead(at("slheld", "info"));
+  const hr = await addCompanyRow(S, heldCo);
+  const hc = countingDb();
+  const hm = await inMemory(S, hr, hc, S90);
+  check("a company whose inbox the database holds: the email searches don't run, and the record is not read",
+    hc.ledger === 0 && hm.calls === 0 && hm.changed.get(C31)?.status === "skipped", JSON.stringify({ ledger: hc.ledger, c31: hm.changed.get(C31) }));
+  const dupOwn = await runCompany(R, company("sldupown", "Acme Dupe Search Dental"), { settings: R90 });
+  const dupRow = await addCompanyRow(R, company("sldupown2", "Acme Dupe Search Dental", { hq: OAK }));
+  const dc = countingDb();
+  const dm = await inMemory(R, dupRow, dc, R90);
+  check("a duplicate: no email search runs, and the record is neither read nor written",
+    dm.out.values.duplicate_of?.row_id === dupOwn.rowId && dc.ledger === 0 && dm.calls === 0, JSON.stringify({ dup: dm.out.values.duplicate_of, ledger: dc.ledger }));
+
+  section("C13n. A row with no company key is recorded under its own r1 key");
+  const kl = company("slr1", "Acme Keyless Dental", { hq: NO_CITY, website: null, domain: null });
+  plan("C24", kl, { response: `https://www.${dom("slr1")}` });
+  plan("C31", kl, { company_emails_found: "N/A" });
+  const rk = await runCompany(E, kl, { settings: SDUP });
+  const rowKey = (await one(`SELECT row_key FROM enrich_rows WHERE id = $1`, [rk.rowId]))?.row_key;
+  const er1 = await ledgerOf(E, `r1|${rowKey}|IL|-|-`);
+  check("no city and no website of its own (the one C#24 finds never changes a key): recorded as r1|<row key>|IL|-|-",
+    Boolean(rk.cells.duplicate_of?.note?.startsWith("Not checked for duplicates:")) && er1?.answers?.[C31]?.row_id === rk.rowId,
+    JSON.stringify({ er1, rowKey, dup: rk.cells.duplicate_of?.note }));
+
+  section("C13r. The Clay cell panel's line, through the cell route (read at display time)");
+  const loader = routeLoader(randomUUID());
+  const cellRoute = await loader.route("enrich/cell");
+  const panel = await loader.call(cellRoute.GET, { query: { row: String(rb.rowId), col: C31 } });
+  const want = generalSearchLine(generalSearchSummary(await ledgerOf(S, ka), { days: SA.company_pipeline.general_search_days }));
+  check("an email search's panel: 'General email last searched on <day> by row <id>: nothing found. Not searched again before <day>.'",
+    panel.status === 200 && panel.body?.general_search?.line === want && panel.body.general_search.by_row === rb.rowId && panel.body.general_search.found === 0 &&
+      /^General email last searched on [A-Z][a-z]{2} \d{1,2}, \d{4} by row \d+: nothing found\. Not searched again before /.test(want),
+    JSON.stringify(panel.body?.general_search ?? panel.body));
+  const outPanel = await loader.call(cellRoute.GET, { query: { row: String(rb.rowId), col: "company_outcome" } });
+  const otherPanel = await loader.call(cellRoute.GET, { query: { row: String(rb.rowId), col: "check_if_url_is_valid" } });
+  const unrecorded = await loader.call(cellRoute.GET, { query: { row: String(rg.rowId), col: C31 } });
+  check("... the Outcome's panel too; another column's panel has none; a company never recorded says so",
+    outPanel.body?.general_search?.line === want && otherPanel.status === 200 && !("general_search" in (otherPanel.body ?? {})) &&
+      unrecorded.body?.general_search?.line === "No general email search recorded for this company yet.",
+    JSON.stringify([outPanel.body?.general_search, unrecorded.body?.general_search]));
+  setLedgerLog(console.log);
+}
+
 // ── H. The C6 scripts: the recompile, and today's duplicates ────────────────
 
 const H_WORKER = "pvtest-worker";
@@ -1747,6 +2174,9 @@ function cli(script, args) {
 }
 const recompile = (...args) => cli("recompile-pipeline-tables.mjs", [`--client=${H}`, ...args]);
 const backfill = (...args) => cli("mark-duplicate-companies.mjs", [`--client=${H}`, "--settle-seconds=0", ...args]);
+const seedLedger = (...args) => cli("seed-search-ledger.mjs", [`--client=${H}`, ...args]);
+/** What the scripts wait for the worker to list: the "Duplicate of" step (C6) and the 3-month rule (C7). */
+const BOTH_CAPS = [COMPANY_RECORDS_CAPABILITY, GENERAL_SEARCH_CAPABILITY];
 /** The test worker's heartbeat, listing these capabilities (seen now). */
 const heartbeat = (caps) =>
   pool.query(
@@ -1855,7 +2285,7 @@ async function partH1() {
 
   const c31 = await column("email_extraction_claygent");
   await pool.query(`UPDATE enrich_columns SET config = config || '{"pvtest_changed": true}'::jsonb WHERE table_id = $1 AND key = 'email_extraction_claygent'`, [ht]);
-  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  await heartbeat(BOTH_CAPS);
   const paidChange = recompile();
   const paidApply = recompile("--apply");
   check("a paid step whose config would change (its saved answers would be paid for again): the dry run and --apply stop, naming it, writing nothing",
@@ -1880,6 +2310,10 @@ async function partH1() {
   check("--apply refuses while the worker running doesn't list company_records, and writes nothing",
     noCap.code === 2 && /^Stopped: the enrichment worker running now \(.*pvtest-worker.*\) does not list company_records/m.test(noCap.out) && !(await column("duplicate_of")), noCap.out);
   await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  const noRule = recompile("--apply");
+  check("... and while it lists company_records but not general_search (the 3-month rule, whose taken answers the Outcome's new line reads)",
+    noRule.code === 2 && /does not list general_search/.test(noRule.out) && !(await column("duplicate_of")), noRule.out);
+  await heartbeat(BOTH_CAPS);
   const cpBefore = await storedCompanyPipeline();
   await storeCompanyPipeline({ bulk_write_limit_gib: 1 });
   const tight = recompile("--apply");
@@ -1888,7 +2322,7 @@ async function partH1() {
     tight.code === 2 && /^Stopped: the database [0-9.]+ GiB \+ its WAL [0-9.]+ GiB = [0-9.]+ GiB, at or over the limit of 1 GiB \(company_pipeline\.bulk_write_limit_gib\)\. Nothing written\./m.test(tight.out) &&
       !(await column("duplicate_of")), tight.out);
 
-  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  await heartbeat(BOTH_CAPS);
   const applied = recompile("--apply");
   const dupCol = await column("duplicate_of");
   const order = (await all(`SELECT key FROM enrich_columns WHERE table_id = $1 ORDER BY position`, [ht])).map((x) => x.key);
@@ -2017,6 +2451,10 @@ async function partH3(h) {
   const noCap = backfill("--apply");
   check("--apply refuses while the worker running doesn't list company_records", noCap.code === 2 && /does not list company_records/.test(noCap.out), noCap.out);
   await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  const noRule = backfill("--apply");
+  check("... or lists it but not general_search (the switch also lets a company's rows share its recorded search)",
+    noRule.code === 2 && /does not list general_search/.test(noRule.out), noRule.out);
+  await heartbeat(BOTH_CAPS);
   await pool.query(`DELETE FROM enrich_columns WHERE table_id = $1 AND key = 'duplicate_of'`, [tables[H].companies]);
   const noColumn = backfill("--apply");
   check("... and while a Companies table in scope lacks the 'Duplicate of' column (the recompile first)",
@@ -2050,7 +2488,7 @@ async function partH3(h) {
   const keysBefore = await cellKeys();
   const countsBefore = await countsOf();
   const yRecord = await one(`SELECT claimed_at::text AS at FROM enrich_company_records WHERE client_tag = $1 AND key = $2`, [H, k2]);
-  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  await heartbeat(BOTH_CAPS);
   const applied = backfill("--apply", `--verdicts=${h.verdicts}`);
   check("--apply: the verdict written, the shared sites refreshed, the check switched on, 5 rows marked in 2 groups, 2 unlisted, the own row relisted",
     applied.code === 0 && /The review's verdicts: 1 split\(s\) written/.test(applied.out) && /^Shared websites refreshed: /m.test(applied.out) &&
@@ -2104,14 +2542,14 @@ async function partH3(h) {
     JSON.stringify({ v: a3w.values.duplicate_of, paid: a3w.paid }));
 
   const stateBefore = await hState();
-  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  await heartbeat(BOTH_CAPS);
   const second = backfill("--apply", `--verdicts=${h.verdicts}`);
   check("a second run changes nothing: no row marked, no record, mark, split, cell, summary or row written",
     second.code === 0 && /^Marked 0 rows as duplicates/m.test(second.out) && /The review's verdicts: 0 split\(s\) written, 1 already there/.test(second.out) &&
       JSON.stringify({ ...JSON.parse(await hState()), stamp: null, sites: null }) === JSON.stringify({ ...JSON.parse(stateBefore), stamp: null, sites: null }),
     second.out);
   await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = $1`, [a6.rowId]);
-  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  await heartbeat(BOTH_CAPS);
   const third = backfill("--apply");
   check("the row that was being worked is caught by the next run", third.code === 0 && /^Marked 1 rows as duplicates/m.test(third.out) && (await markOf(a6.rowId))?.holder === String(a1.rowId),
     third.out);
@@ -2144,6 +2582,68 @@ async function partH3(h) {
   await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = ANY($1::bigint[])`, [[a3.rowId, a7.rowId]]);
 }
 
+async function partH4() {
+  section("H4. The search record's seed (scripts/seed-search-ledger.mjs): the dry run, its refusals, --apply, a second run, a newer live entry kept");
+  // Two rows of one company searched one after the other, the duplicate check off: the first finds nothing with both searches,
+  // the second finds an address with its first search (so its second search does not run).
+  const s1 = company("hseed1", "Seed Acme Dental");
+  const seedKey = keyOf(s1);
+  plan("C31", s1, { company_emails_found: "N/A" });
+  const sr1 = await runCompany(H, s1, { settings: SA });
+  plan("C31", s1, { company_emails_found: at("hseed2", "office") });
+  reoon({ [at("hseed2", "office")]: "safe" });
+  const sr2 = await runCompany(H, company("hseed2", "Seed Acme Dental", { hq: OAK }), { settings: SA });
+  const live = await ledgerOf(H, seedKey);
+  check("(setup) as worked, the record holds the second row's found address for the first search, and the first row's second search",
+    live?.answers?.[C31]?.row_id === sr2.rowId && live.answers[C31].found === true && live.answers[C32]?.row_id === sr1.rowId, JSON.stringify(live?.answers));
+  await pool.query(`DELETE FROM enrich_search_ledger WHERE client_tag = $1`, [H]); // as before the worker recorded searches
+
+  const dry = seedLedger();
+  check("the dry run: how many rows were searched since when, how many companies it would record; nothing written",
+    dry.code === 0 && /^Dry run: [\d,]+ company rows searched since \d{4}-\d{2}-\d{2}; [\d,]+ companies to record /m.test(dry.out) && /Nothing written\./.test(dry.out) &&
+      (await ledgerCount(H)) === 0, dry.out);
+  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  const noCap = seedLedger("--apply");
+  check("--apply refuses while the worker running doesn't list general_search, and writes nothing",
+    noCap.code === 2 && /does not list general_search/.test(noCap.out) && (await ledgerCount(H)) === 0, noCap.out);
+  await heartbeat(BOTH_CAPS);
+  const cpBefore = await storedCompanyPipeline();
+  await storeCompanyPipeline({ bulk_write_limit_gib: 1 });
+  const tight = seedLedger("--apply");
+  await pool.query(`UPDATE enrich_settings SET value = $1::jsonb WHERE key = 'company_pipeline'`, [JSON.stringify(cpBefore)]);
+  check("--apply refuses at or over the bulk write limit, printing the numbers, and writes nothing (fix e)",
+    tight.code === 2 && /^Stopped: the database [0-9.]+ GiB \+ its WAL [0-9.]+ GiB = [0-9.]+ GiB, at or over the limit of 1 GiB/m.test(tight.out) && (await ledgerCount(H)) === 0,
+    tight.out);
+
+  const applied = seedLedger("--apply");
+  const seeded = await ledgerOf(H, seedKey);
+  check("--apply: one entry per company, the newest answer of each column across its rows, exactly as the live path recorded it",
+    applied.code === 0 && /^Shared websites refreshed: /m.test(applied.out) && /^Recorded [\d,]+ companies \([\d,]+ new, 0 merged into a record there\)/m.test(applied.out) &&
+      sameJson(seeded?.answers, live?.answers) && seeded?.searched_at?.getTime() === live?.searched_at?.getTime(),
+    `${applied.out}\n${JSON.stringify({ seeded: seeded?.answers, live: live?.answers })}`);
+  const stray = await one(
+    `SELECT count(*)::int AS n FROM enrich_search_ledger l CROSS JOIN LATERAL jsonb_each(l.answers) AS a(col, ans)
+      WHERE l.client_tag = $1 AND NOT EXISTS (
+        SELECT 1 FROM enrich_cell_runs r WHERE r.row_id = (a.ans ->> 'row_id')::bigint AND r.column_key = a.col AND r.status = 'done'
+           AND r.started_at = (a.ans ->> 'at')::timestamptz)`,
+    [H]
+  );
+  check("... every answer it wrote is a paid search of its row, dated at that answered run", stray?.n === 0 && (await ledgerCount(H)) > 1, JSON.stringify(stray));
+  // A newer answer recorded since by the worker is kept; a second run writes nothing.
+  await pool.query(
+    `UPDATE enrich_search_ledger SET searched_at = now() + interval '1 day',
+            answers = jsonb_set(answers, '{email_extraction_claygent,at}', to_jsonb(to_char((now() + interval '1 day') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+      WHERE client_tag = $1 AND key = $2`,
+    [H, seedKey]
+  );
+  const newer = await ledgerOf(H, seedKey);
+  const again = seedLedger("--apply");
+  const after = await ledgerOf(H, seedKey);
+  check("a second run writes nothing, and keeps a newer live entry as it is",
+    again.code === 0 && /^Recorded 0 companies \(0 new, 0 merged into a record there\); [\d,]+ left as they were/m.test(again.out) &&
+      sameJson(after?.answers, newer?.answers) && after?.searched_at?.getTime() === newer?.searched_at?.getTime(), again.out);
+}
+
 async function partH() {
   const saved = await hGlobal();
   const tmp = mkdtempSync(join(tmpdir(), "pvtest-h-"));
@@ -2153,6 +2653,7 @@ async function partH() {
     resetClientChecks();
     await partH1();
     await partH3(await partH2(tmp));
+    await partH4();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
     await hPutBack(saved);
@@ -2181,8 +2682,9 @@ async function cleanup() {
   await pool.query(`DELETE FROM suppressed_emails WHERE reason = $1 OR email LIKE $2`, [SUPPRESS_REASON, `%.${HOST}`]);
   await pool.query(`DELETE FROM client_targeting WHERE starts_with(client_tag, $1)`, [PREFIX]);
   await pool.query(`DELETE FROM client_tags WHERE starts_with(tag, $1)`, [PREFIX]);
-  // C12's company records, marks and splits (162: no foreign key, so by client tag), and the shared sites' stamp it wrote.
-  for (const t of ["enrich_company_records", "enrich_company_duplicates", "enrich_company_splits"]) {
+  // C12's company records, marks and splits, and every client's search record (C7 records every client's searches)
+  // (162: no foreign key, so by client tag), and the shared sites' stamp it wrote.
+  for (const t of ["enrich_company_records", "enrich_company_duplicates", "enrich_company_splits", "enrich_search_ledger"]) {
     if ((await one(`SELECT to_regclass($1) IS NOT NULL AS ok`, [`public.${t}`])).ok) await pool.query(`DELETE FROM ${t} WHERE starts_with(client_tag, $1)`, [PREFIX]);
   }
   if ((await one(`SELECT to_regclass('public.enrich_shared_sites') IS NOT NULL AS ok`)).ok) await pool.query(`DELETE FROM enrich_shared_sites WHERE domain LIKE $1`, [`%.${HOST}`]);
@@ -2228,6 +2730,7 @@ try {
   await partF();
   await partG();
   await partC12();
+  await partC13();
   await partH();
   check("nothing tried to reach any other address", net.calls.refused === 0, `${net.calls.refused} refused`);
 } catch (e) {
@@ -2246,6 +2749,7 @@ try {
             (SELECT count(*)::int FROM enrich_company_records WHERE starts_with(client_tag, $1)) AS company_records,
             (SELECT count(*)::int FROM enrich_company_duplicates WHERE starts_with(client_tag, $1)) AS company_marks,
             (SELECT count(*)::int FROM enrich_company_splits WHERE starts_with(client_tag, $1)) AS company_splits,
+            (SELECT count(*)::int FROM enrich_search_ledger WHERE starts_with(client_tag, $1)) AS search_record,
             (SELECT count(*)::int FROM enrich_settings WHERE key = $3 AND value->>'test' = 'pvtest') AS sites_stamp,
             (SELECT count(*)::int FROM enrich_shared_sites WHERE domain LIKE $2) AS shared_sites,
             (SELECT count(*)::int FROM enrich_worker_state WHERE id = $4) AS heartbeat,

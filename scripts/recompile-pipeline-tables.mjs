@@ -20,8 +20,10 @@
 // --apply   the same plan first (any refusal stops it, nothing written), then
 //           one transaction a client under its pipeline-tables lock: planned
 //           again, then ensurePipelineTables(). It refuses (exit 2) until the
-//           enrichment worker running lists company_records (the new worker
-//           is uploaded first), and while the database and its WAL take
+//           enrichment worker running lists company_records and
+//           general_search (the new worker is uploaded first: it runs the
+//           "Duplicate of" step and reads the Outcome's "Searched before,
+//           nothing found"), and while the database and its WAL take
 //           company_pipeline.bulk_write_limit_gib (78 GiB) or more. Rows are
 //           not worked again and no cell is touched: the next pass of each
 //           row reuses its saved answers. Safe to run again: a client already
@@ -37,11 +39,18 @@ import pg from "pg";
 import { checkHeadroom } from "./lib/enrich/headroom.mjs";
 import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
 import { applyRecompile, describePlan, planRecompile, refusalLines } from "./lib/enrich/recompile.mjs";
+import { GENERAL_SEARCH_CAPABILITY } from "./lib/enrich/search-ledger.mjs";
 import { readSettings } from "./lib/enrich/settings.mjs";
 import { workerHasCapability } from "./lib/enrich/worker-check.mjs";
 
-/** What the worker must list before --apply: it runs the "Duplicate of" step the recompile adds. */
-const REQUIRED = Object.freeze([{ capability: COMPANY_RECORDS_CAPABILITY, what: 'the "Duplicate of" step' }]);
+/**
+ * What the worker must list before --apply: it runs the "Duplicate of" step the recompile adds, and the 3-month
+ * general email rule whose taken answers the Outcome's new line reads.
+ */
+const REQUIRED = Object.freeze([
+  { capability: COMPANY_RECORDS_CAPABILITY, what: 'the "Duplicate of" step' },
+  { capability: GENERAL_SEARCH_CAPABILITY, what: "the 3-month general email rule" },
+]);
 
 const argv = process.argv.slice(2);
 const KNOWN = new Set(["apply", "client", "except", "verbose"]);

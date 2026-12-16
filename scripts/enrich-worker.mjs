@@ -152,6 +152,16 @@
 // up, was deleted or parked in error, or a reviewer split it) and drops the marks of deleted rows, for the clients on
 // the duplicate check. The heartbeat lists company_records; the recompile and the backfill wait for it.
 //
+// The 3-month general email rule (C7, migration 162, scripts/lib/enrich/search-ledger.mjs): the engine records every
+// paid general email search of a Companies (pipeline) row against the company (enrich_search_ledger), and within
+// company_pipeline.general_search_days a row takes the recorded answer instead of searching again. The heartbeat lists
+// general_search; the recompile, the backfill and the seed wait for it. A missing enrich_search_ledger turns the rule
+// off with one log line and it is tried again every 5 minutes. The daily upkeep (looked at every 10 minutes, not
+// awaited, with a busy flag and a pool of its own, 1 connection; never in a draining run): once the shared websites
+// (enrich_shared_sites, the company key's list of domains more than 3 names use) are a day old, they are counted again
+// (refreshSharedSites), and the search record's answers older than twice the days (at least 180) are dropped, their
+// dates kept (pruneAnswers). A failed upkeep is tried again an hour later.
+//
 // New clients join the pipeline lists (2026-12-16, no migration, scripts/lib/enrich/new-client-lists.mjs): every 15
 // minutes (the first sweep at once, a minute later after a lock wait), not awaited, with a busy flag and on a pool of
 // its own (1 connection), an Active client never handled before joins the five pipeline client lists (company pulls,
@@ -201,6 +211,8 @@ import { projectCompanyV2 } from "./lib/enrich/project-company.mjs";
 import { projectContact } from "./lib/enrich/project-contacts.mjs";
 import { reoonBalanceInfo, requeueRowsForHeldKeys, requeueWaitingTemplateRows } from "./lib/enrich/company-actions.mjs";
 import { COMPANY_RECORDS_CAPABILITY, DUPLICATES_SWEEP_MS, sweepCompanyDuplicates } from "./lib/enrich/company-records.mjs";
+import { refreshSharedSites, SHARED_SITE_NAMES, SHARED_SITES_STAMP_KEY } from "./lib/enrich/company-key-lists.mjs";
+import { GENERAL_SEARCH_CAPABILITY, pruneAnswers, setLedgerLog } from "./lib/enrich/search-ledger.mjs";
 import { absentKeyNote, OPTIONAL_KEYS } from "./lib/enrich/pipeline-actions.mjs";
 import { originalsSummary } from "./lib/enrich/compile-original.mjs";
 import { spentToday } from "./lib/enrich/spend.mjs";
@@ -275,6 +287,9 @@ CAPABILITIES.push("company_parts");
 // company_records (C6, migration 162): this worker runs the "Duplicate of" step (company_record) and its gate, and
 // sweeps the marks; the recompile and the backfill refuse while the worker running lacks it.
 CAPABILITIES.push(COMPANY_RECORDS_CAPABILITY);
+// general_search (C7, migration 162): this worker records every general email search against the company and applies
+// the 3-month rule; the recompile, the backfill and the seed refuse while the worker running lacks it.
+CAPABILITIES.push(GENERAL_SEARCH_CAPABILITY);
 // Waiting template rows are looked at again every 5 minutes (it was hourly), so a row waiting on a key or a day's cap
 // runs within minutes of it clearing.
 const SWEEP_WAITING_MS = 5 * 60_000;
@@ -1154,6 +1169,54 @@ async function newClientsStep() {
   }
 }
 
+// ── The daily upkeep of the company key and the search record (C6 and C7, migration 162) ──
+// Every 10 minutes it looks at the shared websites' stamp (enrich_settings 'shared_sites'). Once that is a day old,
+// or missing, the domains more than 3 names use are counted again over every client's Companies rows
+// (refreshSharedSites: one transaction replaces enrich_shared_sites; this worker reads its lists again at once, other
+// workers within 30 s), then the search record's answers older than twice company_pipeline.general_search_days (at
+// least 180 days) are dropped, their dates kept (pruneAnswers). Not awaited, with a busy flag and a pool of its own
+// (1 connection). A failure is logged and tried again an hour later. Never in a draining run (ENRICH_ONCE): the
+// suites' spawned workers must not touch the shared list.
+
+const UPKEEP_LOOK_MS = 10 * 60_000;
+const UPKEEP_EVERY_MS = 24 * 60 * 60_000;
+const UPKEEP_RETRY_MS = 60 * 60_000;
+const upkeepPool = new pg.Pool({
+  connectionString: env.DATABASE_URL,
+  max: 1,
+  keepAlive: true,
+  connectionTimeoutMillis: 30_000,
+  idleTimeoutMillis: 30_000,
+  query_timeout: 120_000,
+});
+upkeepPool.on("error", (e) => log(`daily upkeep pool idle-client error: ${e.message}`)); // never crash the loop
+let upkeepBusy = false;
+let upkeepInFlight = Promise.resolve();
+let upkeepDueAt = 0; // the first look at once
+
+async function upkeepStep() {
+  if (upkeepBusy) return;
+  upkeepBusy = true;
+  let wait = UPKEEP_LOOK_MS;
+  try {
+    const { rows: [stamp] } = await upkeepPool.query(`SELECT value ->> 'refreshed_at' AS at FROM enrich_settings WHERE key = $1`, [SHARED_SITES_STAMP_KEY]);
+    const last = Date.parse(stamp?.at ?? "");
+    if (Number.isFinite(last) && Date.now() - last < UPKEEP_EVERY_MS) return;
+    const r = await refreshSharedSites(upkeepPool);
+    log(`shared websites refreshed: ${r.domains.toLocaleString("en-US")} domains used by more than ${SHARED_SITE_NAMES} names ` +
+      `(${r.rowsRead.toLocaleString("en-US")} company rows read)`);
+    const settings = await readSettings(upkeepPool);
+    const p = await pruneAnswers(upkeepPool, { days: settings.company_pipeline.general_search_days });
+    if (p.entries) log(`search record: the answers of ${p.entries.toLocaleString("en-US")} companies not searched for ${p.keepDays} days dropped (their dates kept)`);
+  } catch (e) {
+    wait = UPKEEP_RETRY_MS;
+    log(`daily upkeep (shared websites, search record): ${e?.message ?? e}; trying again in an hour`);
+  } finally {
+    upkeepDueAt = Date.now() + wait;
+    upkeepBusy = false;
+  }
+}
+
 // ── Question variables (migration 139) ──────────────────────────────────────
 // One step a loop, not awaited, with a busy flag (scripts/lib/questions/jobs.mjs).
 // Its statements run on a pool of their own, so a long gather page or a slice's
@@ -1538,6 +1601,8 @@ async function main() {
   log(`enrich-worker ${WORKER_ID}: concurrency ${CONCURRENCY}, keys: ` +
     [...PROVIDER_KEYS, "AIARK_API_KEY", "CLAY_API_KEY"].map((k) => `${k} ${env[k] ? "set" : "missing"}`).join(", ") +
     (env.AIARK_DEMO === "1" ? ", AI Ark demo on" : "") + (ONCE ? " (drain and exit)" : ""));
+  // C7: the 3-month rule's lines (enrich_search_ledger missing, and back) go to this log.
+  setLedgerLog(log);
   await heartbeat({ starting: true });
   lastBeat = Date.now();
   const runs = aiarkLoop();
@@ -1589,6 +1654,8 @@ async function main() {
       // New clients join the pipeline lists: every 15 minutes, a minute after a lock wait; never while draining (ENRICH_ONCE:
       // the suites' spawned workers must not touch the shared lists). A sweep still busy keeps its own promise.
       if (!ONCE && !newClientsBusy && Date.now() >= newClientsDueAt) newClientsInFlight = newClientsStep();
+      // The daily upkeep of the shared websites and the search record (C6, C7): never while draining, as above.
+      if (!ONCE && !upkeepBusy && Date.now() >= upkeepDueAt) upkeepInFlight = upkeepStep();
       if (Date.now() - lastClientRuns > CLIENT_RUNS_LOOK_MS) {
         lastClientRuns = Date.now();
         // A look still busy keeps its own promise, so a stopping worker waits for it.
@@ -1649,6 +1716,9 @@ async function main() {
   // And the new client lists sweep in flight: one short transaction.
   await newClientsInFlight;
   await newClientsPool.end().catch(() => {});
+  // And the daily upkeep in flight: a refresh is one transaction, pruning a few batches.
+  await upkeepInFlight;
+  await upkeepPool.end().catch(() => {});
   // And the lead runs look in flight: told to stop, it ends after the run it is on; then the lease is given back.
   await clientRunsInFlight;
   await releaseLease(clientRunsPool, CLIENT_RUNS_OWNER).catch(() => {});

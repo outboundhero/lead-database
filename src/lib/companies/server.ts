@@ -20,6 +20,7 @@ import { cleanNewLeadBatches, newLeadBatchesFrom } from "../../../scripts/lib/ne
 import { cleanClientRuns, clientRunsFrom } from "../../../scripts/lib/client-runs/settings.mjs";
 import { questionSettingsFrom } from "../../../scripts/lib/questions/settings.mjs";
 import { competitorsFor, geo, modes } from "@/lib/aiark/server";
+import { generalSearchedAt } from "@/lib/enrich/search-ledger";
 import type { RowStatus, WorkerState } from "@/lib/enrich/types";
 import { contactsFor } from "./people";
 import {
@@ -1219,7 +1220,7 @@ const PAGE_FIELDS = `e.row_id, e.table_id, e.company, e.domain, e.website, e.cit
   e.fit_score, e.home_office, e.fit_reason,
   to_char(e.found_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS found_key, lower(e.company) AS name_key`;
 
-type PageRow = Omit<CompanyRow, "row_id" | "linkedin" | "run" | "found_at" | "contacts"> & {
+type PageRow = Omit<CompanyRow, "row_id" | "linkedin" | "run" | "found_at" | "contacts" | "general_searched_at"> & {
   row_id: string | number;
   found_at: Date | string;
   found_key: string;
@@ -1227,10 +1228,31 @@ type PageRow = Omit<CompanyRow, "row_id" | "linkedin" | "run" | "found_at" | "co
 };
 
 /**
+ * When the page's companies' general email was last searched (C7, migration
+ * 162): a separate read after the page, behind a cached to_regclass check
+ * (src/lib/enrich/search-ledger.ts), under a savepoint, so a missing table or
+ * a failed read leaves the dates out and the page loads.
+ */
+async function searchedDates(c: PoolClient, tag: string, rowIds: number[]): Promise<Map<number, string>> {
+  if (!rowIds.length) return new Map();
+  await c.query("SAVEPOINT general_searched");
+  try {
+    const out = await generalSearchedAt(c, { tag, rowIds });
+    await c.query("RELEASE SAVEPOINT general_searched");
+    return out;
+  } catch (e) {
+    await c.query("ROLLBACK TO SAVEPOINT general_searched");
+    console.error("companies/list: the search record:", e);
+    return new Map();
+  }
+}
+
+/**
  * One page of a client's listed companies, newest first or A to Z. Each page
  * reads on from the last row of the one before (keyset, on the partial indexes
  * of migration 124), so its cost depends on the page size, not on how many
- * companies the client has. A to Z puts companies with no name last.
+ * companies the client has. A to Z puts companies with no name last. Each
+ * company carries when its general email was last searched (C7), when recorded.
  */
 export async function listCompanies(c: PoolClient, p: ListParams): Promise<CompaniesPage> {
   const params: unknown[] = [p.tag];
@@ -1314,6 +1336,8 @@ export async function listCompanies(c: PoolClient, p: ListParams): Promise<Compa
 
   // The first general emails and people of each company on the page (enrich_contacts), best first.
   const contacts = await contactsFor(c, { tag: p.tag, rowIds: ids });
+  // When each company's general email was last searched (C7's record), when recorded.
+  const searched = await searchedDates(c, p.tag, ids);
 
   let states: CompaniesPage["states"];
   if (!after) {
@@ -1340,6 +1364,7 @@ export async function listCompanies(c: PoolClient, p: ListParams): Promise<Compa
         run: x?.run_id
           ? { id: x.run_id, created_at: new Date(x.run_at!).toISOString(), mode: x.run_mode === "demo" ? "demo" : "live", copied: x.copied === true }
           : null,
+        general_searched_at: searched.get(Number(r.row_id)) ?? null,
         contacts: contacts.get(Number(r.row_id)) ?? { general: [], people: [] },
       } satisfies CompanyRow;
     }),

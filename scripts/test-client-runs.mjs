@@ -3918,6 +3918,10 @@ async function partR() {
   const dupLines = words.stepLines("companies_aiark", { outcomes: { "Duplicate of another row": 12 } });
   check("a duplicate row (C6) is filed under 'we already had it', in the page's words",
     words.outcomeGroup("Duplicate of another row") === "alreadyHad" && same(dupLines.alreadyHad, ["Duplicate of another row: 12 companies."]), JSON.stringify(dupLines));
+  const searchedLines = words.stepLines("companies_aiark", { outcomes: { "Searched before, nothing found": 4 } });
+  check("a company whose general email was searched within the days with nothing found (C7) is filed under 'we already had it' too",
+    words.outcomeGroup("Searched before, nothing found") === "alreadyHad" && same(searchedLines.alreadyHad, ["Searched before, nothing found: 4 companies."]),
+    JSON.stringify(searchedLines));
   const pu = words.stepLines("push", { handed_over: 2, batches: 1, sent: 2, new_leads: 1, reused_leads: 1, held: 2, dropped: 1, waiting: 0, skipped: 3, held_at_cap: 1, failed: 0 });
   check("the push: into campaigns (new and reused), left out as already pushed, held back at the cap and otherwise",
     same(pu.campaigns, ["2 new leads handed to the push in 1 push batch.", "2 leads in the client's campaigns (1 new, 1 reused)."]) && same(pu.alreadyHad, ["1 lead already in one of the client's pushes, so left out."]) &&

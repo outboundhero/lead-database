@@ -39,10 +39,10 @@ export function duplicatesSentence(cp) {
 
 /**
  * The 3-month rule (company_pipeline.general_search_days, C7). After the
- * days, a row's own saved answer still counts: only a search asked for on
- * purpose searches again (should-fix b). Another row of the company takes a
- * recorded answer only for clients on the duplicate check (should-fix c).
- * Null when the setting is not there to read.
+ * days, a row's saved answer still counts: only a search asked for on
+ * purpose, or a row with no answer yet, searches again (should-fix b).
+ * Another row of the company takes a recorded answer only for clients on the
+ * duplicate check (should-fix c). Null when the setting is not there to read.
  *
  * @param {CompanyRecordSettings | null | undefined} cp
  * @returns {string | null}
@@ -53,9 +53,9 @@ export function generalSearchSentence(cp) {
   if (n === 0) return "A company's general email is searched whenever its row needs it; searches are still recorded.";
   return (
     `A company's general email is not searched again for ${days(n)} after a search, even when nothing was found: ` +
-    "kept per company (name, city and state) inside each client. After that, a row's own saved answer still counts; " +
-    "the company is searched again only when its email search is re-run on purpose. Another row of the same company " +
-    "takes the recorded answer only for the clients on the duplicate check."
+    "kept per company (name, city and state) inside each client. After that, a row's own saved answer still counts: " +
+    "the company is searched again when its email search is re-run on purpose, or for a row with no answer yet. " +
+    "Another row of the same company takes the recorded answer only for the clients on the duplicate check."
   );
 }
 

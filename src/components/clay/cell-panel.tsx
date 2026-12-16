@@ -190,6 +190,8 @@ export function CellPanel({
               </div>
               {shown.cell?.value !== null && shown.cell?.value !== undefined && <Code text={pretty(shown.cell.value)} limit={1500} />}
               {shown.cell?.note && <p className="text-[12.5px] text-muted-foreground">{shown.cell.note}</p>}
+              {/* C7: the company's general email search record (the email searches and the Outcome of a Companies row). */}
+              {shown.general_search && <p className="text-[12.5px] text-muted-foreground">{shown.general_search.line}</p>}
               {shown.row.last_error && shown.row.run_status !== "done" && (
                 <p className="text-[12.5px] text-destructive">Row: {shown.row.last_error}</p>
               )}

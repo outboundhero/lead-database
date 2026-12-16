@@ -78,7 +78,10 @@ import { CLIENT_ACTIONS, resetClientChecks } from "./lib/enrich/client-checks.mj
 import { mapReoonStatus, requeueWaitingTemplateRows, resetCompanyActions } from "./lib/enrich/company-actions.mjs";
 import * as companyTemplate from "./lib/enrich/company-template.mjs";
 import { COMPANY_SEARCH_KEYS, companyInputs, DIRECTORY_BLOCKLIST, JUNK_DOMAINS, JUNK_LOCAL_PARTS, ROLE_PREFIX_SOURCE, SOURCE_BOUGHT } from "./lib/enrich/company-template.mjs";
-import { COMPANY_ABSENT_KEYS, COMPANY_COLUMNS_V2, COMPANY_OUTCOMES, DUPLICATE_ROW_OUTCOME, LISTED_OUTCOMES_V2 } from "./lib/enrich/company-template-v2.mjs";
+import {
+  COMPANY_ABSENT_KEYS, COMPANY_COLUMNS_V2, COMPANY_OUTCOMES, DUPLICATE_ROW_OUTCOME, LISTED_OUTCOMES_V2, SEARCHED_BEFORE_OUTCOME,
+} from "./lib/enrich/company-template-v2.mjs";
+import { generalSearchedText } from "./lib/enrich/search-ledger-words.mjs";
 import { INBOX_COLUMNS } from "./lib/enrich/inbox-template.mjs";
 import { PEOPLE_COLUMNS } from "./lib/enrich/people-template.mjs";
 import { emailsIn } from "./lib/enrich/pipeline-actions.mjs";
@@ -1831,6 +1834,38 @@ async function partD(routes, c) {
   check("the same domain and office are listed once: the second is Listed under another row, and cost nothing",
     ts.outcome === "Listed under another row" && !ts.listed && tp.openai === 0 && tp.reoon === 0, JSON.stringify({ outcome: ts.outcome, paid: tp }));
 
+  section("D1b. When each listed company's general email was last searched (C7's record, migration 162): a separate read per page");
+  const pageG = await call(list.GET, { query: { tag: G, size: "200" } });
+  const byId = new Map((pageG.body?.rows ?? []).map((r) => [r.row_id, r]));
+  const s1Entry = await one(
+    `SELECT searched_at FROM enrich_search_ledger WHERE client_tag = $1 AND answers -> 'email_extraction_claygent' ->> 'row_id' = $2`,
+    [G, String(rows.s1.rowId)]
+  );
+  check("a listed company whose general email was searched shows its record's date; one whose inbox the database held shows none",
+    pageG.status === 200 && Boolean(s1Entry) && byId.get(rows.s1.rowId)?.general_searched_at === new Date(s1Entry.searched_at).toISOString() &&
+      byId.has(rows.s6.rowId) && byId.get(rows.s6.rowId)?.general_searched_at === null,
+    JSON.stringify({ s1: byId.get(rows.s1.rowId)?.general_searched_at, s1Entry, s6: byId.get(rows.s6.rowId)?.general_searched_at }));
+  const { listCompanies } = await srcModule("lib/companies/server.ts");
+  const { resetSearchLedgerCheck } = await srcModule("lib/enrich/search-ledger.ts");
+  const hiddenClient = await pool.connect();
+  let hidden = null;
+  try {
+    resetSearchLedgerCheck();
+    await hiddenClient.query("BEGIN");
+    // As before migration 162: the record's table is not there (renamed inside this transaction, rolled back).
+    await hiddenClient.query("ALTER TABLE enrich_search_ledger RENAME TO enrich_search_ledger_cptest_hidden");
+    hidden = await listCompanies(hiddenClient, { tag: G, sort: "newest", size: 200, after: null, q: "", state: null, status: null, foundBy: null, hideHeld: false });
+  } finally {
+    await hiddenClient.query("ROLLBACK").catch(() => {});
+    hiddenClient.release();
+    resetSearchLedgerCheck();
+  }
+  check("... with the record's table missing, the page loads with no dates and no error (a cached to_regclass check)",
+    (hidden?.rows?.length ?? 0) === byId.size && hidden.rows.every((r) => r.general_searched_at === null), JSON.stringify(hidden?.rows?.length));
+  check("... and the tab draws the date under a listed company's general email ('General email searched Dec 1, 2026')",
+    /generalSearchedText\(row\.general_searched_at\)/.test(source("src/components/companies/companies-table.tsx")) &&
+      generalSearchedText("2026-12-01T10:00:00Z") === "General email searched Dec 1, 2026");
+
   section("D2. Keyset paging over 2,500 companies");
   await addClient(I, { places: [IL("Springfield")] });
   const tI = (await ensureTemplateTable(pool, I)).id;
@@ -1954,6 +1989,12 @@ async function partD(routes, c) {
   check("... in the Outcome's order: after the client's rules and the never-contact list, before the held inbox",
     at(DUPLICATE_ROW_OUTCOME) === at("On the never-contact list") + 1 && at("General inbox already in the database") === at(DUPLICATE_ROW_OUTCOME) + 1 &&
       COMPANY_OUTCOMES.indexOf(DUPLICATE_ROW_OUTCOME) === COMPANY_OUTCOMES.indexOf("On the never-contact list") + 1, JSON.stringify(chips.map((x) => x.outcome)));
+  const searchedChip = chips.find((x) => x.outcome === SEARCHED_BEFORE_OUTCOME);
+  check("C7's chip 'Searched before, nothing found': linked to the rows whose Outcome reads it, with its hover, after 'No working website' (the Outcome's order)",
+    searchedChip?.label === SEARCHED_BEFORE_OUTCOME && !searchedChip.noLink && !searchedChip.status &&
+      /^Its general email was searched recently with nothing found .*The date it can be searched again is in its cell\./.test(searchedChip.title ?? "") &&
+      at(SEARCHED_BEFORE_OUTCOME) === at("No working website") + 1 && at("No general email found") === at(SEARCHED_BEFORE_OUTCOME) + 1 &&
+      COMPANY_OUTCOMES.indexOf(SEARCHED_BEFORE_OUTCOME) === COMPANY_OUTCOMES.indexOf("No working website") + 1, JSON.stringify(searchedChip));
 
   section("D4. Deletes");
   const victim = rows.s14.rowId;
@@ -2067,6 +2108,10 @@ async function cleanup() {
   await pool.query(`DELETE FROM aiark_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
   const tables = (await all(`SELECT id FROM enrich_tables WHERE starts_with(client_tag, $1)`, [PREFIX])).map((r) => r.id);
   await pool.query(`DELETE FROM enrich_memory WHERE starts_with(client_tag, $1) OR table_id = ANY($2::uuid[])`, [PREFIX, tables]);
+  // C7 (162) records every client's general email searches; by client tag (no foreign key).
+  if ((await one(`SELECT to_regclass('public.enrich_search_ledger') IS NOT NULL AS ok`)).ok) {
+    await pool.query(`DELETE FROM enrich_search_ledger WHERE starts_with(client_tag, $1)`, [PREFIX]);
+  }
   await pool.query(`DELETE FROM enrich_tables WHERE id = ANY($1::uuid[])`, [tables]);
   await pool.query(`DELETE FROM enrich_counters WHERE table_id = ANY($1::uuid[])`, [tables]).catch(() => {});
   await pool.query(`DELETE FROM email_validations WHERE email LIKE $1`, [`%.${TEST_HOST}`]);
@@ -2149,6 +2194,7 @@ try {
             (SELECT count(*)::int FROM suppressed_emails WHERE email LIKE $2) AS never_contact,
             (SELECT count(*)::int FROM bison_leads WHERE instance_url = $4) AS bison,
             (SELECT count(*)::int FROM enrich_worker_state WHERE id = $5) AS heartbeat,
+            (SELECT count(*)::int FROM enrich_search_ledger WHERE starts_with(client_tag, $1)) AS search_record,
             (SELECT count(*)::int FROM enrich_originals WHERE starts_with(variant, 'cptest')) AS originals`,
     [PREFIX, `%.${TEST_HOST}`, baseline.registry, TEST_HOST, WORKER_ID]
   );

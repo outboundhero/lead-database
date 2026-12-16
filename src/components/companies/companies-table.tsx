@@ -13,6 +13,7 @@ import { IosToggle } from "@/components/ui/ios/ios-toggle";
 import { Card, fmt } from "./pull-panel";
 import { ContactLine, ContactsList } from "./contacts-list";
 import { PAGE_SIZES, type CompaniesPage, type CompanyCounts, type CompanyRow, type FoundBy, type ListHas, type ListHome, type ListSort } from "@/lib/companies/types";
+import { generalSearchedText } from "../../../scripts/lib/enrich/search-ledger-words.mjs";
 
 // The Companies tab's list side: the counts strip (listed companies by what
 // lists them, the people and inboxes by verdict, and every other outcome as a
@@ -56,6 +57,12 @@ const NOT_LISTED: { outcome: string; label: string; status?: "waiting" | "error"
   { outcome: "People already in the database", label: "People already in the database" },
   { outcome: "General emails sent to checks", label: "Emails being checked" },
   { outcome: "No working website", label: "No working website" },
+  // C7 (migration 162): the company's general email was searched recently with nothing found, so not again.
+  {
+    outcome: "Searched before, nothing found",
+    label: "Searched before, nothing found",
+    title: "Its general email was searched recently with nothing found (a search counts for the days in the settings, 90 unless changed), so it was not searched again. The date it can be searched again is in its cell. Opens these rows in the Clay section.",
+  },
   { outcome: "No general email found", label: "No general email found" },
   { outcome: "Waiting for a key", label: "Waiting for a key", status: "waiting" },
   { outcome: "Error", label: "Errors", status: "error" },
@@ -314,6 +321,8 @@ function CompanyLine({ row, tag }: { row: CompanyRow; tag: string }) {
             <span className="text-muted-foreground">none usable</span>
           )}
           {row.found_by && <p className="mt-0.5 text-[12px] text-muted-foreground">Found by {FOUND_LABEL[row.found_by] ?? row.found_by}</p>}
+          {/* C7: when this company's general email was last searched (its search record). */}
+          {row.general_searched_at && <p className="mt-0.5 text-[12px] text-muted-foreground">{generalSearchedText(row.general_searched_at)}</p>}
         </td>
         <td className="px-3 py-2.5">
           {people.length ? (
