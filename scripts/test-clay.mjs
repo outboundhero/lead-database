@@ -42,8 +42,10 @@
 // and searched for it at the end.
 //
 //   A. no database: the setting (defaults = 158's seed, but for run 2's
-//      numbers, at_companies, which 161 adds unseeded; reading, the save's
-//      checks, the three switches), the allowance (period and search quotas,
+//      numbers, at_companies, which 161 adds unseeded, and the Clay count's,
+//      count, which 166 adds unseeded: each read on its own, a check-in over
+//      the ceiling read as the ceiling; reading, the save's checks, the three
+//      switches), the allowance (period and search quotas,
 //      the reserve, a page's size, a Start's room, the run of failed pages,
 //      a 402's limit and reset, the pause), the refusals, the key's checks,
 //      the client for a mode
@@ -81,8 +83,9 @@
 //      an add is there, else back to 158's state
 //   S. the settings route: clay_search read off, saved for a made-up client
 //      with its audit line, refused when wrong, a field left out kept, a key
-//      the sheet doesn't know kept; run 2's numbers (at_companies) read as
-//      their defaults, saved with their audit line, refused out of range
+//      the sheet doesn't know kept; run 2's numbers (at_companies) and the
+//      Clay count's (count) read as their defaults, saved with their audit
+//      lines, refused out of range (and a check-in over the ceiling)
 //   H. the worker's free reads: /me once, the balance every 15 minutes, a
 //      failure in plain words, no email; the worker's wiring (the Clay loop,
 //      waited for at shutdown, counted in the drain, the clay_search capability,
@@ -228,7 +231,9 @@ import {
 } from "./lib/clay/refusals.mjs";
 import { CLAY_READ_EVERY_MS, createClayHealth } from "./lib/clay/health.mjs";
 import { clientRunsFrom, triggerRefusal } from "./lib/client-runs/settings.mjs";
-import { CLAY_SEARCH_RANGES, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
+import {
+  CLAY_COUNT_LABELS, CLAY_SEARCH_RANGES, clayCountFrom, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom,
+} from "./lib/enrich/settings.mjs";
 import { CLAY_COMPANY_SIZES, CLAY_COMPANY_TYPES, CLAY_INDUSTRIES, clayIndustriesFor, clayIndustry, claySeniority, isClayCountry, sizeParts } from "./lib/clay/fields.mjs";
 import {
   AT_BATCH_IDS_MAX, AT_COMPANIES_BATCH_IDS, AT_COMPANIES_FIELD, AT_COMPANIES_QUERY_CHARS, AT_COMPANIES_TEMPLATE, AT_INLINE_IDS_MAX, AT_QUERY_CHARS_MAX, atCompaniesParts,
@@ -367,19 +372,23 @@ function partA() {
   section("A1. The clay_search setting as read (shipped off) and as 158 seeds it");
   const D = SETTINGS_DEFAULTS.clay_search;
   const AT = { run_size: 200, recheck_days: 90, batch_ids: 100, query_chars: 12000, state_guard: true };
+  const COUNT = { check_in: 25_000, ceiling: 200_000, page_size: 500, keep_days: 90, remake_max: 20_000, disk_line_gib: 118 };
   check("the defaults: off, no client, 100 a page, 13 a company, 15% kept back, lead runs 200 people and 500 companies, 8,000 characters, 200 held records, no company lookup; " +
-    "run 2 (161, the pilot probe's numbers): 200 in a lead run, 90 days before a company is asked again, 100 companies a query, queries of 12,000 characters, kept to the client's states",
+    "run 2 (161, the pilot probe's numbers): 200 in a lead run, 90 days before a company is asked again, 100 companies a query, queries of 12,000 characters, kept to the client's states; " +
+    "the Clay count (166, C10's plan): asks to go on after 25,000, reads at most 200,000, pages of 500, a counted record kept 90 days, a dropped search read again only under 20,000, the disk line at 118 GiB",
     same(D, { enabled: false, tags: [], page_size: 100, people_per_company: 13, reserve_pct: 15, run_sizes: { people: 200, companies: 500 },
-      query_chars: 8000, exclude_max: 200, people_company_lookup: false, at_companies: AT }), JSON.stringify(D));
+      query_chars: 8000, exclude_max: 200, people_company_lookup: false, at_companies: AT, count: COUNT }), JSON.stringify(D));
   const lead = { ...D };
   delete lead.at_companies;
-  check("... 158 seeds exactly these but run 2's numbers (161 seeds nothing), which its row reads as their defaults",
+  delete lead.count;
+  check("... 158 seeds exactly these but run 2's numbers (161 seeds nothing) and the count's (166 seeds nothing), which its row reads as their defaults",
     same(seeded(), lead) && same(claySearchFrom(seeded()), D), JSON.stringify(seeded()));
   check("nothing stored, or something not a setting: the defaults", [undefined, null, [], "on", 5].every((x) => same(claySearchFrom(x), D)));
   check("... and settingsFrom with no row reads it off: no client is on", same(settingsFrom([]).clay_search, D) && !settingsFrom([]).flagOn("clay_search", "CLTEST_A"));
   const odd = claySearchFrom({
     enabled: "true", tags: [" cltest_a ", "CLTEST_A", "*", 7, ""], page_size: 501, people_per_company: 0, reserve_pct: 91, run_sizes: { people: 0, companies: 50_001 },
     query_chars: 999, exclude_max: 1001, people_company_lookup: "yes", at_companies: { run_size: -1, recheck_days: 366, batch_ids: 0, query_chars: 999, state_guard: "yes" },
+    count: { check_in: 0, ceiling: 1_000_001, page_size: 501, keep_days: 366, remake_max: -1, disk_line_gib: 0 },
   });
   check("a value of the wrong type or out of range reads as its default; tags trimmed, upper case, once each",
     same(odd, { ...D, tags: ["CLTEST_A"] }), JSON.stringify(odd));
@@ -397,6 +406,23 @@ function partA() {
     same(good.run_sizes, { people: 1, companies: 50_000 }) && good.query_chars === 100_000 && good.exclude_max === 0 && good.people_company_lookup === true &&
     same(good.at_companies, { run_size: 0, recheck_days: 0, batch_ids: 1, query_chars: 1_000, state_guard: false }) &&
     same(good2, { run_size: 50_000, recheck_days: 365, batch_ids: 500, query_chars: 30_000, state_guard: true }));
+  // The Clay count's numbers (clay_search.count, 166): each on its own, and a check-in over the ceiling read as the ceiling.
+  const lows = { check_in: 1, ceiling: 1, page_size: 1, keep_days: 0, remake_max: 0, disk_line_gib: 1 };
+  const highs = { check_in: 50_000, ceiling: 1_000_000, page_size: 500, keep_days: 365, remake_max: 1_000_000, disk_line_gib: 100_000 };
+  check("the count's bounds themselves are kept, both ends, and clayCountFrom reads the block as claySearchFrom does",
+    same(claySearchFrom({ count: lows }).count, lows) && same(claySearchFrom({ count: highs }).count, highs) && same(clayCountFrom(highs), highs) &&
+      same(clayCountFrom(undefined), COUNT) && same(clayCountFrom({ keep_days: 30 }), claySearchFrom({ count: { keep_days: 30 } }).count));
+  check("... each on its own: one bad field (out of range, not whole, a number as text, null) leaves the others as stored",
+    same(claySearchFrom({ count: { check_in: 50_001, ceiling: 300_000, page_size: 2.5, keep_days: "30", remake_max: null, disk_line_gib: 120 } }).count,
+      { ...COUNT, ceiling: 300_000, disk_line_gib: 120 }) &&
+      same(claySearchFrom({ count: { check_in: 10_000, ceiling: 0, page_size: 250, keep_days: 0, remake_max: 1_000_001, disk_line_gib: 100_001 } }).count,
+        { ...COUNT, check_in: 10_000, page_size: 250, keep_days: 0 }));
+  check("... a count block that isn't one reads as the defaults", [undefined, null, "on", 5, [1], true].every((x) => same(claySearchFrom({ count: x }).count, COUNT)));
+  check("... a check-in over the ceiling reads as the ceiling (a count stops at its ceiling whatever its check-in), the stored one or the default",
+    same(clayCountFrom({ check_in: 40_000, ceiling: 30_000 }), { ...COUNT, check_in: 30_000, ceiling: 30_000 }) &&
+      same(clayCountFrom({ ceiling: 10_000 }), { ...COUNT, check_in: 10_000, ceiling: 10_000 }) &&
+      same(clayCountFrom({ check_in: 30_000, ceiling: 30_000 }), { ...COUNT, check_in: 30_000, ceiling: 30_000 }) &&
+      clayCountFrom({ check_in: 30_000, ceiling: 1_000_001 }).check_in === 30_000);
 
   section("A2. The three switches");
   check("clay_search, clay_companies and clay_people are known switches", ["clay_search", "clay_companies", "clay_people"].every((f) => FLAGS.includes(f)));
@@ -474,6 +500,47 @@ function partA() {
   check("... and a run 2 block that isn't one: refused", cleanClaySearch({ at_companies: 5 }, storedAt).value === null &&
     /^Clay searches: run 2's settings must be/.test(cleanClaySearch({ at_companies: [] }, storedAt).errors[0] ?? "") &&
     cleanClaySearch({ at_companies: { run_size: -1 } }, storedAt).errors.length === 1);
+  // The Clay count's numbers (166).
+  const N = D.count;
+  const storedN = { ...D, count: { check_in: 10_000, ceiling: 100_000, page_size: 250, keep_days: 30, remake_max: 5_000, disk_line_gib: 110 } };
+  const nAll = { check_in: 50_000, ceiling: 1_000_000, page_size: 500, keep_days: 365, remake_max: 1_000_000, disk_line_gib: 100_000 };
+  const nLow = { check_in: 1, ceiling: 1, page_size: 1, keep_days: 0, remake_max: 0, disk_line_gib: 1 };
+  check("the count's numbers saved, both ends of each range", same(cleanClaySearch({ count: nAll }, D).value?.count, nAll) &&
+    same(cleanClaySearch({ count: nLow }, D).value?.count, nLow), JSON.stringify(cleanClaySearch({ count: nAll }, D)));
+  check("... a field of them left out keeps its stored value, and so does the block left out (before 166: the defaults); the rest of clay_search untouched",
+    same(cleanClaySearch({ count: { keep_days: 60 } }, storedN).value?.count, { ...storedN.count, keep_days: 60 }) &&
+      same(cleanClaySearch({ reserve_pct: 20 }, storedN).value?.count, storedN.count) && same(cleanClaySearch({ reserve_pct: 20 }, lead).value?.count, N) &&
+      same(cleanClaySearch({ count: { page_size: 300 } }, storedN).value?.at_companies, storedN.at_companies));
+  const nBad = cleanClaySearch({ count: { check_in: 50_001, ceiling: 1_000_001, page_size: 501, keep_days: 366, remake_max: 1_000_001, disk_line_gib: 100_001 } }, storedN);
+  check("... out of range: refused, each with its reason in words, nothing replaced",
+    nBad.value === null && same(nBad.errors, [
+      "Clay counts: the results a count reads before it asks to go on must be a whole number from 1 to 50,000.",
+      "Clay counts: the most one count reads must be a whole number from 1 to 1,000,000.",
+      "Clay counts: results a page must be a whole number from 1 to 500.",
+      "Clay counts: the days a counted record is kept for later pulls must be a whole number from 0 to 365.",
+      "Clay counts: the most a dropped search may have read to be read again must be a whole number from 0 to 1,000,000.",
+      "Clay counts: the disk line (GiB of the database and its WAL) must be a whole number from 1 to 100,000.",
+    ]), JSON.stringify(nBad.errors));
+  check("... the lower ends too, and a number that isn't whole or is text",
+    same(cleanClaySearch({ count: { check_in: 0, ceiling: 0, page_size: 0, keep_days: -1, remake_max: -1, disk_line_gib: 0 } }, storedN).errors.length, 6) &&
+      cleanClaySearch({ count: { disk_line_gib: 117.5 } }, storedN).errors[0] === `${CLAY_COUNT_LABELS.disk_line_gib} must be a whole number from 1 to 100,000.` &&
+      cleanClaySearch({ count: { page_size: "500" } }, storedN).value === null);
+  check("... a check-in over the ceiling: refused in words, whether both are sent or the ceiling alone is lowered under the stored check-in; equal is fine",
+    same(cleanClaySearch({ count: { check_in: 30_000, ceiling: 20_000 } }, storedN).errors,
+      ["Clay counts: the results a count reads before it asks to go on (30,000) must be no more than the most one count reads (20,000)."]) &&
+      same(cleanClaySearch({ count: { ceiling: 5_000 } }, storedN).errors,
+        ["Clay counts: the results a count reads before it asks to go on (10,000) must be no more than the most one count reads (5,000)."]) &&
+      same(cleanClaySearch({ count: { check_in: 20_000, ceiling: 20_000 } }, storedN).value?.count, { ...storedN.count, check_in: 20_000, ceiling: 20_000 }));
+  check("... a count block that isn't one: refused", cleanClaySearch({ count: 5 }, storedN).value === null &&
+    /^Clay counts: the count's settings must be/.test(cleanClaySearch({ count: [] }, storedN).errors[0] ?? "") && cleanClaySearch({ count: null }, storedN).errors.length === 1);
+  check("the count's ranges: the check-in at most what one pull reads (CLAY_SIZE_MAX), the ceiling at most a count's size in the database (CLAY_COUNT_SIZE_MAX, 166), " +
+    "pages as Clay takes them (at most 500, as the pulls' page_size), the disk line as a whole number of GiB",
+    same(CLAY_SEARCH_RANGES.count, {
+      check_in: { min: 1, max: 50_000 }, ceiling: { min: 1, max: 1_000_000 }, page_size: { min: 1, max: 500 }, keep_days: { min: 0, max: 365 },
+      remake_max: { min: 0, max: 1_000_000 }, disk_line_gib: { min: 1, max: 100_000 },
+    }) && CLAY_SEARCH_RANGES.count.check_in.max === CLAY_SIZE_MAX && CLAY_SEARCH_RANGES.count.ceiling.max === CLAY_COUNT_SIZE_MAX &&
+      same(CLAY_SEARCH_RANGES.count.page_size, CLAY_SEARCH_RANGES.page_size) && N.check_in <= N.ceiling && N.ceiling <= CLAY_COUNT_SIZE_MAX &&
+      Object.keys(CLAY_COUNT_LABELS).join() === Object.keys(N).join());
 
   section("A4. The allowance: what an answer says, the reserve, a page's size");
   const pq = periodQuotaOf({ limit: 1_000_000, used: 400_000, remaining: 600_000, resets_at: "2027-01-01T00:00:00Z", display_message: "1M a year" });
@@ -1510,11 +1577,12 @@ async function partM6() {
     z.add1m = await run("CLTEST_M6S", { purpose: "add", size: 1_000_000 });
     z.addOver = await run("CLTEST_M6S", { purpose: "add", size: 1_000_001 });
     z.count200k = await run("CLTEST_M6S", { purpose: "count", size: 200_000 });
-    check("the size: a pull still 1 to 50,000 (CLAY_SIZE_MAX); a count or an add 1 to 1,000,000 (CLAY_COUNT_SIZE_MAX), 200,000 among them",
+    check("the size: a pull still 1 to 50,000 (CLAY_SIZE_MAX); a count or an add 1 to 1,000,000 (CLAY_COUNT_SIZE_MAX), the count's default ceiling (200,000) among them",
       z.pull50k === "ok" && z.pullOver === "23514 clay_runs_pull_size_check" && z.pullZero === "23514 clay_runs_size_requested_check" && z.count1m === "ok" &&
         z.countOver === "23514 clay_runs_size_requested_check" && z.countZero === "23514 clay_runs_size_requested_check" && z.add1m === "ok" &&
         z.addOver === "23514 clay_runs_size_requested_check" && z.count200k === "ok" && CLAY_SIZE_MAX === 50_000 && CLAY_COUNT_SIZE_MAX === 1_000_000 &&
-        SHAPES_166.pullSize.includes(`(size_requested <= ${CLAY_SIZE_MAX})`) && SHAPES_166.size.includes(`(size_requested <= ${CLAY_COUNT_SIZE_MAX})`), JSON.stringify(z));
+        SHAPES_166.pullSize.includes(`(size_requested <= ${CLAY_SIZE_MAX})`) && SHAPES_166.size.includes(`(size_requested <= ${CLAY_COUNT_SIZE_MAX})`) &&
+        SETTINGS_DEFAULTS.clay_search.count.ceiling <= CLAY_COUNT_SIZE_MAX, JSON.stringify(z));
 
     // One open pull or count a client and kind; one open add beside them.
     const o = {};
@@ -1711,6 +1779,51 @@ async function partS() {
   });
   check("run 2's numbers out of range, or not on or off: refused (400) with every reason, nothing written",
     atBad.status === 400 && (atBad.body.errors ?? []).length === 5 && same(await row(), r3), JSON.stringify(atBad.body?.errors));
+
+  // The Clay count's numbers (clay_search.count, 166): read as their defaults while the row lacks them, saved on their own
+  // with each change in the audit line, refused out of range or with the check-in over the ceiling.
+  now = await call(settings.GET);
+  const n0 = now.body.value.clay_search.count;
+  check("the count's numbers are read, as their defaults while the row lacks them, and the sheet's body carries them",
+    same(n0, claySearchFrom(await row()).count) && ((await row()).count !== undefined || same(n0, SETTINGS_DEFAULTS.clay_search.count)) &&
+      same(settingsInputOf(now.body.value).clay_search.count, n0), JSON.stringify(n0));
+  const nWant = {
+    check_in: n0.check_in === 20_000 ? 21_000 : 20_000,
+    ceiling: n0.ceiling === 150_000 ? 160_000 : 150_000,
+    page_size: n0.page_size === 250 ? 300 : 250,
+    keep_days: n0.keep_days === 30 ? 31 : 30,
+    remake_max: n0.remake_max === 10_000 ? 11_000 : 10_000,
+    disk_line_gib: n0.disk_line_gib === 100 ? 101 : 100,
+  };
+  T.audits = [];
+  const nSave = await call(settings.PUT, { body: edit((x) => { x.clay_search.count = { ...nWant }; }) });
+  const r4 = await row();
+  check("the count's numbers saved on their own; the rest of clay_search (run 2's numbers, the switch and a key the sheet doesn't know) kept",
+    nSave.status === 200 && same(r4.count, nWant) && same(r4.at_companies, r3.at_companies) && r4.enabled === r3.enabled && same(r4.tags, r3.tags) &&
+      r4.note === "kept by the save" && same(nSave.body.value.clay_search.count, nWant), JSON.stringify({ status: nSave.status, r4, errors: nSave.body?.errors }));
+  check("... each change in the audit line",
+    [`Clay results a count reads before it asks to go on ${fmt(n0.check_in)} to ${fmt(nWant.check_in)}`,
+      `the most one Clay count reads ${fmt(n0.ceiling)} to ${fmt(nWant.ceiling)}`,
+      `Clay results a count page ${fmt(n0.page_size)} to ${fmt(nWant.page_size)}`,
+      `days a counted Clay record is kept for later pulls ${fmt(n0.keep_days)} to ${fmt(nWant.keep_days)}`,
+      `the most a dropped Clay search may have read to be read again by a count ${fmt(n0.remake_max)} to ${fmt(nWant.remake_max)}`,
+      `the disk line for Clay counts and adds (GiB) ${fmt(n0.disk_line_gib)} to ${fmt(nWant.disk_line_gib)}`]
+      .every((w) => (nSave.body.changes ?? []).includes(w)) && (nSave.body.changes ?? []).length === 6 &&
+      T.audits.some((a) => a.action === "enrich_settings" && a.details.includes("the most one Clay count reads")), JSON.stringify(nSave.body?.changes));
+  now = await call(settings.GET);
+  const nAgain = await call(settings.PUT, { body: edit() });
+  check("... saved again as read: nothing changes, nothing written", nAgain.status === 200 && (nAgain.body.changes ?? []).length === 0 && same(await row(), r4));
+  now = await call(settings.GET);
+  const nBadSave = await call(settings.PUT, {
+    body: edit((x) => { x.clay_search.count = { check_in: 50_001, ceiling: 0, page_size: 501, keep_days: 366, remake_max: -1, disk_line_gib: 0 }; }),
+  });
+  check("the count's numbers out of range: refused (400) with every reason, nothing written",
+    nBadSave.status === 400 && (nBadSave.body.errors ?? []).length === 6 && same(await row(), r4), JSON.stringify(nBadSave.body?.errors));
+  const nOver = await call(settings.PUT, { body: edit((x) => { x.clay_search.count = { ceiling: 10_000 }; }) });
+  check("... a ceiling lowered under the stored check-in: refused (400) in words, nothing written",
+    nOver.status === 400 &&
+      same(nOver.body.errors, [`Clay counts: the results a count reads before it asks to go on (${fmt(nWant.check_in)}) must be no more than the most one count reads (10,000).`]) &&
+      same(await row(), r4), JSON.stringify(nOver.body?.errors));
 
   // A manager's pull (client_runs, 161; C2 stage 9a): its switch and its numbers on the same sheet, read as client_runs
   // holds them, saved through cleanClientRuns with only triggers.pull and the pull block written, refused in words.

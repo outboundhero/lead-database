@@ -247,12 +247,14 @@ export function normalizeSettings(rows: { key: string; value: unknown }[]): Pipe
     linkedin_sources: { enabled: s.linkedin_sources.enabled, tags: [...s.linkedin_sources.tags], people_per_company: s.linkedin_sources.people_per_company },
     // A missing row (before its first save) reads as switched off.
     aiark_clay_lists: { enabled: s.aiark_clay_lists.enabled, tags: [...s.aiark_clay_lists.tags] },
-    // The Clay searches (158): a missing row (before 158) reads as off with no client; run 2's numbers (161) as their defaults.
+    // The Clay searches (158): a missing row (before 158) reads as off with no client; run 2's numbers (161) and the
+    // count's (166) as their defaults.
     clay_search: {
       ...s.clay_search,
       tags: [...s.clay_search.tags],
       run_sizes: { ...s.clay_search.run_sizes },
       at_companies: { ...s.clay_search.at_companies },
+      count: { ...s.clay_search.count },
     },
     // Promotion's switch and client list, the push into campaigns (140), and what the sheet says of it; min_fit_score
     // and batch_max stay server side.
@@ -435,8 +437,9 @@ const PEOPLE_PER_COMPANY_MAX = 100;
  * aiark_clay_lists (P3, "Clay lists in AI Ark searches": the switch and its
  * client list), written only when it changes; its first save makes its row.
  * So is clay_search (158, the Clay searches: the switch, its client list and
- * its numbers, checked by settings.mjs cleanClaySearch): a field left out
- * keeps what is stored, and the row is written only when it changes. So is
+ * its numbers, run 2's (161) and the Clay count's (166, count), checked by
+ * settings.mjs cleanClaySearch): a field left out keeps what is stored, and
+ * the row is written only when it changes. So is
  * pulls (161, a manager's one pull on the Clay tab: client_runs.triggers.pull
  * and the pull block, checked by scripts/lib/client-runs/settings.mjs
  * cleanClientRuns): a field left out keeps what is stored, only those keys are
@@ -731,6 +734,15 @@ export function cleanSettingsInput(
     diff("companies in one run-2 Clay query", at0.batch_ids, at1.batch_ids, fmt);
     diff("longest run-2 Clay query (characters)", at0.query_chars, at1.query_chars, fmt);
     diff("run 2 kept to the client's own states", at0.state_guard, at1.state_guard, said);
+    // The Clay count's numbers (166).
+    const n0 = cs0.count;
+    const n1 = claySearch.count;
+    diff("Clay results a count reads before it asks to go on", n0.check_in, n1.check_in, fmt);
+    diff("the most one Clay count reads", n0.ceiling, n1.ceiling, fmt);
+    diff("Clay results a count page", n0.page_size, n1.page_size, fmt);
+    diff("days a counted Clay record is kept for later pulls", n0.keep_days, n1.keep_days, fmt);
+    diff("the most a dropped Clay search may have read to be read again by a count", n0.remake_max, n1.remake_max, fmt);
+    diff("the disk line for Clay counts and adds (GiB)", n0.disk_line_gib, n1.disk_line_gib, fmt);
     claySearchChanged = changes.length > beforeClaySearch;
   }
   // The four rows below are written only when they change (a save of the
@@ -953,6 +965,7 @@ export function settingsInputOf(v: PipelineSettings): SettingsInput {
       tags: [...v.clay_search.tags],
       run_sizes: { ...v.clay_search.run_sizes },
       at_companies: { ...v.clay_search.at_companies },
+      count: { ...v.clay_search.count },
     },
     promotion: { promote_to_leads: v.promotion.promote_to_leads, tags: [...v.promotion.tags], auto_push: v.promotion.auto_push },
     overlap_sharing: {

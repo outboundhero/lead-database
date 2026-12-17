@@ -73,7 +73,14 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     while the row lacks them): its size in a lead run (0 to 50,000; 0: no
 //     run 2), the days before a company is asked about again (0 to 365), the
 //     companies in one query (1 to 500), its own longest query (1,000 to
-//     30,000 characters) and the state guard. A field left out keeps its
+//     30,000 characters) and the state guard; and the Clay count's numbers
+//     (count, C10 step 2, migration 166, read as their defaults while the row
+//     lacks them; nothing else reads them yet): the results a count reads
+//     before it asks to go on (1 to 50,000), the most one count reads (1 to
+//     1,000,000, at least the check-in), results a page (1 to 500), the days a
+//     counted record is kept (0 to 365), the most a dropped search may have
+//     read to be read again (0 to 1,000,000) and the disk line (1 to 100,000
+//     GiB). A field left out keeps its
 //     stored value; written only when it changes. No Clay key is read or sent
 //     here.
 //     Also optional, left out = kept as stored: pulls (161, a manager's one

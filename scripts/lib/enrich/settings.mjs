@@ -54,7 +54,13 @@
 // query keeps to the client's own states. A run-2 pull, started from the Clay
 // tab's Find People sheet, reads them all (start.mjs, query.mjs,
 // companies.mjs); lead runs make no run 2 yet, so run_size is only the size
-// the sheet offers run 2 at.
+// the sheet offers run 2 at. clay_search.count (C10 step 2, migration 166; no
+// seed: a missing key reads as its defaults) holds the Clay count's numbers:
+// the results a count reads before it asks to go on, the most one count
+// reads, its page size, the days a counted record stays in the list, the most
+// a dropped search may have read to be read again, and the disk line. Nothing
+// reads them yet but the settings route (read, save, audit): the count engine,
+// its route and its card come with steps 3 to 5.
 //
 // company_pipeline holds three keys of C6 and C7 too (migration 164, which
 // writes each only when missing; a missing key reads as its default), shown
@@ -176,6 +182,21 @@ export const PEOPLE_PER_COMPANY = 13;
  *                       At most 500: Clay refuses a query of more than 1,000 inline identifiers, and the companies
  *                       share them with the query's held addresses (the pilot probe, 2026-12-15)
  *     query_chars       run 2's own longest query (the probe saw 31,979 characters taken; run 1 keeps query_chars)
+ *   count               the Clay count (C10 step 2, migration 166): read every match into our own list, no rows
+ *     check_in          the results a count reads before it stops, at the end of the search it is on, to ask "Keep
+ *                       counting" or "Stop here". Inside one search it reads at most what one pull reads (50,000,
+ *                       start.mjs CLAY_SIZE_MAX) before it asks, so this is at most that too
+ *     ceiling           the most one count reads in all ("Keep counting" raises its size to this): at least the
+ *                       check-in (a check-in over it reads as the ceiling), at most 1,000,000 (a count's
+ *                       clay_runs.size_requested, 166, and the most one Clay search returns)
+ *     page_size         results one call asks Clay for in a count (Clay: at most 500 a call); pulls keep page_size
+ *     keep_days         the days a counted record no add has written stays in the list for a later pull to take
+ *                       first (C10 step 6); 0: none is taken
+ *     remake_max        the most a search may have read for a count to read it again from the top after Clay dropped
+ *                       it (404: every result read again counts again); past it the count stops and says so
+ *     disk_line_gib     the database's size plus its WAL, in GiB, at or over which a count is refused at its Start
+ *                       and an add waits (118: the line agreed with the database session on 2026-12-17 for the
+ *                       135 GB disk)
  */
 export const CLAY_SEARCH_RANGES = Object.freeze({
   page_size: Object.freeze({ min: 1, max: 500 }),
@@ -189,6 +210,14 @@ export const CLAY_SEARCH_RANGES = Object.freeze({
     recheck_days: Object.freeze({ min: 0, max: 365 }),
     batch_ids: Object.freeze({ min: 1, max: 500 }),
     query_chars: Object.freeze({ min: 1_000, max: 30_000 }),
+  }),
+  count: Object.freeze({
+    check_in: Object.freeze({ min: 1, max: 50_000 }),
+    ceiling: Object.freeze({ min: 1, max: 1_000_000 }),
+    page_size: Object.freeze({ min: 1, max: 500 }),
+    keep_days: Object.freeze({ min: 0, max: 365 }),
+    remake_max: Object.freeze({ min: 0, max: 1_000_000 }),
+    disk_line_gib: Object.freeze({ min: 1, max: 100_000 }),
   }),
 });
 
@@ -325,7 +354,11 @@ export const SETTINGS_DEFAULTS = frozen({
    * at_companies (161, not seeded): run 2's size in a lead run 200, a company asked about again 90 days
    * after it settles, at most 100 company domains a query and queries of at most 12,000 characters (the
    * pilot probe's numbers: more companies a query left more people at none of them), and its query kept
-   * to the client's own states.
+   * to the client's own states. count (C10 step 2, migration 166, not seeded; nothing reads it until the
+   * count engine, step 3): a count asks to go on after 25,000 results, reads at most 200,000 in all, in
+   * pages of 500; a counted record stays in the list 90 days; a dropped search that had read over 20,000
+   * is not read again from the top; and the disk line is 118 GiB (the database and its WAL), the line
+   * agreed with the database session on 2026-12-17.
    */
   clay_search: {
     enabled: false,
@@ -338,6 +371,7 @@ export const SETTINGS_DEFAULTS = frozen({
     exclude_max: 200,
     people_company_lookup: false,
     at_companies: { run_size: 200, recheck_days: 90, batch_ids: 100, query_chars: 12000, state_guard: true },
+    count: { check_in: 25_000, ceiling: 200_000, page_size: 500, keep_days: 90, remake_max: 20_000, disk_line_gib: 118 },
   },
   /** The excluded keywords of a client with no LinkedIn row (D-P4-5): empty until the seed writes them. */
   linkedin_starter_keywords: { items: [], version: null, source: null, sha256: null, seeded_at: null },
@@ -744,16 +778,43 @@ export function scraperCardsFrom(v) {
 
 /**
  * @typedef {{ run_size: number, recheck_days: number, batch_ids: number, query_chars: number, state_guard: boolean }} ClayAtCompanies
+ * @typedef {{ check_in: number, ceiling: number, page_size: number, keep_days: number, remake_max: number, disk_line_gib: number }} ClayCount
  * @typedef {{ enabled: boolean, tags: string[], page_size: number, people_per_company: number, reserve_pct: number,
  *             run_sizes: { people: number, companies: number }, query_chars: number, exclude_max: number,
- *             people_company_lookup: boolean, at_companies: ClayAtCompanies }} ClaySearch
+ *             people_company_lookup: boolean, at_companies: ClayAtCompanies, count: ClayCount }} ClaySearch
  */
+
+/**
+ * The Clay count's numbers (clay_search.count, C10 step 2, migration 166; not
+ * seeded) as stored, each laid over its default on its own: a value of the
+ * wrong type or out of range reads as its default, and a block that isn't one
+ * reads as the defaults. A check-in over the ceiling reads as the ceiling (a
+ * count stops at its ceiling whatever its check-in says).
+ *
+ * @param {unknown} v  clay_search.count as stored
+ * @returns {ClayCount}
+ */
+export function clayCountFrom(v) {
+  const n = objectOr(v);
+  const d = SETTINGS_DEFAULTS.clay_search.count;
+  const C = CLAY_SEARCH_RANGES.count;
+  const ceiling = whole(n.ceiling, C.ceiling.min, C.ceiling.max, d.ceiling);
+  return {
+    check_in: Math.min(whole(n.check_in, C.check_in.min, C.check_in.max, d.check_in), ceiling),
+    ceiling,
+    page_size: whole(n.page_size, C.page_size.min, C.page_size.max, d.page_size),
+    keep_days: whole(n.keep_days, C.keep_days.min, C.keep_days.max, d.keep_days),
+    remake_max: whole(n.remake_max, C.remake_max.min, C.remake_max.max, d.remake_max),
+    disk_line_gib: whole(n.disk_line_gib, C.disk_line_gib.min, C.disk_line_gib.max, d.disk_line_gib),
+  };
+}
 
 /**
  * The Clay searches' setting as stored (migration 158), laid over the
  * defaults field by field: a value of the wrong type or out of range reads as
  * its default, and a missing row reads as off with no client. Run 2's numbers
- * (at_companies, 161) read the same way, each on its own.
+ * (at_companies, 161) and the count's (count, 166: clayCountFrom) read the
+ * same way, each on its own.
  *
  * @param {unknown} v
  * @returns {ClaySearch}
@@ -785,14 +846,26 @@ export function claySearchFrom(v) {
       query_chars: whole(at.query_chars, A.query_chars.min, A.query_chars.max, d.at_companies.query_chars),
       state_guard: bool(at.state_guard, d.at_companies.state_guard),
     },
+    count: clayCountFrom(s.count),
   };
 }
+
+/** The count's numbers in a save's words (cleanClaySearch's reasons, and their order). */
+export const CLAY_COUNT_LABELS = Object.freeze({
+  check_in: "Clay counts: the results a count reads before it asks to go on",
+  ceiling: "Clay counts: the most one count reads",
+  page_size: "Clay counts: results a page",
+  keep_days: "Clay counts: the days a counted record is kept for later pulls",
+  remake_max: "Clay counts: the most a dropped search may have read to be read again",
+  disk_line_gib: "Clay counts: the disk line (GiB of the database and its WAL)",
+});
 
 /**
  * The settings sheet's edits of the Clay searches, checked for a save. A
  * field left out keeps its stored value (so an older sheet changes nothing it
  * doesn't show); a field sent must be valid, or the save is refused with its
- * reason, never quietly replaced.
+ * reason, never quietly replaced. The count's numbers (count, 166) the same
+ * way, each on its own, and its check-in may not be over its ceiling.
  *
  * @param {unknown} input
  * @param {unknown} stored  the clay_search value as stored (or undefined before 158)
@@ -842,6 +915,28 @@ export function cleanClaySearch(input, stored) {
       };
     }
   }
+  // The count's numbers (166): each field left out keeps its stored value; the check-in no more than the ceiling.
+  let count = before.count;
+  if (v.count !== undefined) {
+    if (!isObject(v.count)) {
+      errors.push(
+        "Clay counts: the count's settings must be the results it reads before it asks to go on, the most it reads, its page size, the days a counted record is kept, the most a dropped search may have read to be read again and the disk line."
+      );
+    } else {
+      const n = /** @type {Record<string, unknown>} */ (v.count);
+      const C = R.count;
+      const was = before.count;
+      const num = (/** @type {keyof ClayCount} */ k) => (n[k] === undefined ? was[k] : c.num(n[k], C[k].min, C[k].max, CLAY_COUNT_LABELS[k]));
+      const before0 = errors.length;
+      count = {
+        check_in: num("check_in"), ceiling: num("ceiling"), page_size: num("page_size"), keep_days: num("keep_days"), remake_max: num("remake_max"),
+        disk_line_gib: num("disk_line_gib"),
+      };
+      if (errors.length === before0 && count.check_in > count.ceiling) {
+        errors.push(`${CLAY_COUNT_LABELS.check_in} (${fmt(count.check_in)}) must be no more than the most one count reads (${fmt(count.ceiling)}).`);
+      }
+    }
+  }
   /** @type {ClaySearch} */
   const value = {
     enabled: pick("enabled", (x) => c.flag(x, "Clay searches")),
@@ -854,6 +949,7 @@ export function cleanClaySearch(input, stored) {
     exclude_max: pick("exclude_max", (x) => c.num(x, R.exclude_max.min, R.exclude_max.max, "Clay searches: held records left out in a query")),
     people_company_lookup: pick("people_company_lookup", (x) => c.flag(x, "Clay searches: fetching each person's company from Clay")),
     at_companies: at,
+    count,
   };
   return errors.length ? { value: null, errors } : { value, errors };
 }

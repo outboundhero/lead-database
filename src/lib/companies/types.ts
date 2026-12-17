@@ -237,7 +237,7 @@ export interface PullsSettings {
  * inside one, and whether each person's company is fetched from Clay (1 result
  * each) or built from their job (free). Ships off. at_companies (161, not
  * seeded) holds run 2's numbers, "Find People from LinkedIn (Clay): at its
- * companies".
+ * companies"; count (C10 step 2, migration 166, not seeded) the Clay count's.
  */
 export interface ClaySearchSettings {
   enabled: boolean;
@@ -250,6 +250,29 @@ export interface ClaySearchSettings {
   exclude_max: number;
   people_company_lookup: boolean;
   at_companies: ClayAtCompaniesSettings;
+  count: ClayCountSettings;
+}
+
+/**
+ * The Clay count's numbers (clay_search.count, C10 step 2, migration 166; a
+ * missing key reads as these defaults, and nothing reads them yet but this
+ * sheet's save): the results a count reads before it stops, at the end of the
+ * search it is on, to ask to go on (25,000; 1 to 50,000, what one pull
+ * reads); the most one count reads in all (200,000; 1 to 1,000,000, and at
+ * least the check-in); results a page in a count (500; 1 to 500, Clay's most
+ * a call); the days a counted record no add has written stays in the list for
+ * a later pull to take first (90; 0 to 365); the most a dropped search may
+ * have read to be read again from the top (20,000; 0 to 1,000,000); and the
+ * disk line, the GiB of the database and its WAL at which a count is refused
+ * and an add waits (118; 1 to 100,000).
+ */
+export interface ClayCountSettings {
+  check_in: number;
+  ceiling: number;
+  page_size: number;
+  keep_days: number;
+  remake_max: number;
+  disk_line_gib: number;
 }
 
 /**
