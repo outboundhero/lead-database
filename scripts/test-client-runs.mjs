@@ -101,8 +101,10 @@
 //   L. the floor on a pull a client run started (runs.mjs), and none on a
 //      pull started by hand
 //   P. one person a company in the client's order, stopping at the first
-//      good email, sized by the budget, buying with no Buy click; the
-//      decision makers' numbers read from their people run
+//      good email (a company marked a duplicate during the run too: its
+//      person counts by the row it was found under), sized by the budget,
+//      buying with no Buy click; the decision makers' numbers read from
+//      their people run
 //   M. the push of a run's AI Ark leads (src/lib/client-runs/push.ts) through
 //      its stand-in campaigns: one forced batch of the new leads, held and
 //      dropped ones, never twice; the campaign room check; the two routes'
@@ -3402,6 +3404,9 @@ async function partP() {
   section("P2. Bought in the client's order, stopping at the first good email, with no Buy click");
   const tx = createDemoTransport({ companies: [coA.record, coB.record, coC.record, coX.record], balance: 5_000 });
   const cf = demoClient(tx);
+  // The first company is marked a duplicate of the fourth once the run has taken it (the backfill's --apply, or a
+  // takeover, while the run is open): the people found there are listed under the fourth (C6 build stage 10).
+  await pool.query(`UPDATE enrich_companies SET duplicate_of = $2 WHERE row_id = $1`, [rowA, rowX]);
   // A: a good email at once. B: none from the facility manager, then a good one. C: none anywhere.
   const outcomeFor = (v) => {
     const row = Number(v.company_row);
@@ -3432,6 +3437,13 @@ async function partP() {
   const tracksAt = (row) => boughtAt(row).sort((x, y) => Number(x.row_id) - Number(y.row_id)).map((c) => c.track);
   check("a company whose facility or office manager has a good email: just that one person, the best-ranked of the role",
     same(tracksAt(rowA), ["facility_office"]) && boughtAt(rowA)[0].person_id === bestOf(coA.people, "facility_office").id, JSON.stringify(tracksAt(rowA)));
+  const atA = await all(
+    `SELECT k.company_row_id::bigint AS under, k.moved_from::bigint AS moved, k.usable FROM aiark_people_candidates c JOIN enrich_contacts k ON k.row_id = c.row_id
+      WHERE c.run_id = $1 AND c.company_row_id = $2`,
+    [run.id, rowA]
+  );
+  check("... though it was marked a duplicate of another row once the run took it: its person is listed under that row (moved_from it) and still counts as its find, so nobody else is bought there",
+    atA.length === 1 && Number(atA[0].under) === rowX && Number(atA[0].moved) === rowA && atA[0].usable === true, JSON.stringify(atA));
   check("no good email from the facility manager: operations next, and that good email ends it (no CEO bought)", same(tracksAt(rowB), ["facility_office", "operations"]), JSON.stringify(tracksAt(rowB)));
   check("no good email anywhere: each role tried once, in the client's order", same(tracksAt(rowC), ["facility_office", "operations", "ceo"]), JSON.stringify(tracksAt(rowC)));
   check("one person at a time: no company ever had two picks waiting", cands.every((c) => c.pick !== "picked") && Number(after.picked) === 3);

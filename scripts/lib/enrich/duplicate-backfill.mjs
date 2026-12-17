@@ -62,11 +62,14 @@
 //     base, a waiting or error row showing its status until it is worked again
 //     (never listed: a duplicate is never wanted); on any other row whose
 //     contacts moved, so its counts are right.
-// After each page the rows other than the marked ones that lost contacts are
-// relisted, then the own rows that gained contacts or waited "Listed under
-// another row", then each listing key a listed duplicate gave up
-// (relistFreedKey). Nothing is deleted: rows, cells, contacts, General and
-// People rows and leads all stay.
+// After each page the marked rows' contacts are followed once more (a contact
+// the worker wrote while the page's transaction held its row may have landed
+// under that row; projectContact also reads the marks again after its write),
+// then the rows other than the marked ones that lost contacts are relisted,
+// then the own rows that gained contacts or waited "Listed under another
+// row", then each listing key a listed duplicate gave up (relistFreedKey).
+// Nothing is deleted: rows, cells, contacts, General and People rows and leads
+// all stay.
 //
 // --undo switches the check off, puts each untouched mark of the backfill's
 // back (the Outcome cell's answer and the relist base: no row is queued, so
@@ -1036,7 +1039,8 @@ const CELLS_SQL = `
 /**
  * The marks of one client, written a page at a time (see the top of this
  * file), each marked row's contacts moved under its own row in the same
- * transaction (build stage 10). Then the rows other than the marked ones that
+ * transaction (build stage 10), and followed once more after its commit (a
+ * contact written meanwhile). Then the rows other than the marked ones that
  * lost contacts are relisted, then the own rows that gained contacts or waited
  * on a listing key a duplicate gave up, then each freed key (relistFreedKey).
  * checkRoom, when given, is asked between pages and stops the writes while it
@@ -1066,6 +1070,7 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
       const res = {
         marked: 0, outcomes: 0, unlisted: 0, changed: 0, busy: 0, freed: /** @type {Array<{ key: string, except: string }>} */ ([]),
         owns: /** @type {Set<string>} */ (new Set()), moved: { moved: 0, general: 0, people: 0, usableNew: 0, left: /** @type {string[]} */ ([]), reached: /** @type {string[]} */ ([]) },
+        ids: /** @type {string[]} */ ([]),
       };
       const ids = page.map((m) => m.row.id);
       const { rows: locked } = await c.query(
@@ -1134,7 +1139,8 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
         [JSON.stringify(dups.map((d) => ({ row_id: d.row_id, holder: d.holder })))]
       );
       // Their contacts follow the company's own row (build stage 10), in this transaction.
-      res.moved = await followOwnRows(c, dups.map((d) => d.row_id));
+      res.ids = dups.map((d) => String(d.row_id));
+      res.moved = await followOwnRows(c, res.ids);
       // A duplicate is never wanted, so these only ever unlist (no listing key is taken here): the passing ones with
       // their outcome as base, then any other marked row whose contacts moved, so its counts drop to 0.
       const marked = new Set(dups.map((d) => String(d.row_id)));
@@ -1147,20 +1153,26 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
       res.moved.left = res.moved.left.filter((id) => !marked.has(id));
       return res;
     }, { retryMs });
+    // The marked rows' contacts followed once more after the commit (only what changes is written): a contact the worker
+    // wrote while its row's mark was being written here waited for the row's lock and may have gone under the row it was
+    // found under (projectContact reads the marks again after its write too; this narrows it from this side).
+    const late = r.ids.length ? await inTransaction(pool, (c) => followOwnRows(c, r.ids), { retryMs }) : null;
     out.marked += r.marked;
     out.outcomes += r.outcomes;
     out.unlisted += r.unlisted;
     out.changed += r.changed;
     out.busy += r.busy;
-    out.contacts += r.moved.moved;
-    out.general += r.moved.general;
-    out.people += r.moved.people;
-    out.usableNew += r.moved.usableNew;
+    out.contacts += r.moved.moved + (late?.moved ?? 0);
+    out.general += r.moved.general + (late?.general ?? 0);
+    out.people += r.moved.people + (late?.people ?? 0);
+    out.usableNew += r.moved.usableNew + (late?.usableNew ?? 0);
+    const left = [...new Set([...r.moved.left, ...(late?.left ?? [])])];
+    const reached = [...new Set([...r.moved.reached, ...(late?.reached ?? [])])];
     // Any other row that lost contacts first (a listing key it gives up is free), then the company's own rows that gained
     // contacts or waited on a freed listing key, then anyone else waiting on a freed key.
-    const freedLeft = await relistLeft(pool, r.moved.left);
-    for (const id of new Set([...r.owns, ...r.moved.reached])) {
-      if (!r.moved.reached.includes(id) && ownById.get(id)?.outcome !== LISTED_WORDS.taken) continue;
+    const freedLeft = await relistLeft(pool, left);
+    for (const id of new Set([...r.owns, ...reached])) {
+      if (!reached.includes(id) && ownById.get(id)?.outcome !== LISTED_WORDS.taken) continue;
       const x = await relist(pool, id);
       if (x.listed && !x.wasListed) out.relisted++;
     }

@@ -19,10 +19,12 @@
 // enrich_contacts.moved_from the row it was found under (null for a contact
 // under the row it was found under). So the duplicate's counts drop to 0, and
 // the own row is listed, and promoted, with them. projectContact() puts a
-// contact there when its row finishes; followOwnRows() moves the contacts of
-// rows whose mark changed (the projection of a company row, the backfill's
-// --apply and --undo), back under the row they were found under once it is no
-// longer a duplicate. Nothing is deleted.
+// contact there when its row finishes (and reads the marks again after its
+// write, for a mark written meanwhile); followOwnRows() moves the contacts of
+// rows whose mark changed (the projection of a company row, with the rows
+// marked under the company an own row holds; the backfill's --apply and
+// --undo), back under the row they were found under once it is no longer a
+// duplicate. Nothing is deleted.
 //
 // Nothing here reads or writes leads.
 
@@ -134,8 +136,11 @@ export function contactSummary(kind, values, { waiting = false, failed = false }
 const OWN_ROW_JOIN = (/** @type {string} */ d) => `LEFT JOIN enrich_companies o ON o.row_id = ${d}.duplicate_of AND o.duplicate_of IS NULL`;
 
 // The contact's row, fenced on its claim token. f: where it is listed (above); the summary of the row it was found
-// under is locked FOR SHARE, so a projection of that row changing its mark waits for this write (and then moves it
-// with the rest, followOwnRows), or this write reads the mark it wrote. old: where it was listed before, to relist.
+// under is locked FOR SHARE, so a mark of that row written after this write waits for it (and its followOwnRows then
+// moves the contact with the rest). A mark written while this write waits for that lock is not seen whole: Postgres
+// reads the locked row again (its new duplicate_of) but keeps the outer join's own row as it first read it (none), so
+// the contact lands under the row it was found under; projectContact reads the marks again after the write (PLACE)
+// and follows them. old: where it was listed before, to relist.
 const UPSERT = `
   WITH ok AS (SELECT 1 FROM enrich_rows WHERE id = $1 AND claim_token = $2),
   x AS (
@@ -169,6 +174,10 @@ const UPSERT = `
         rank = EXCLUDED.rank, city = EXCLUDED.city, state = EXCLUDED.state, outcome = EXCLUDED.outcome, updated_at = now()
   RETURNING company_row_id, moved_from, (SELECT company_row_id FROM old) AS was_under`;
 
+// Where a contact found under row $1 belongs now, read in a statement of its own (OWN_ROW_JOIN): row $1's own row, else
+// row $1 itself; no row when row $1 has no summary (the contact then stays where it is, as followOwnRows leaves it).
+const PLACE = `SELECT coalesce(o.row_id, d.row_id)::text AS own FROM enrich_companies d ${OWN_ROW_JOIN("d")} WHERE d.row_id = $1`;
+
 /**
  * @typedef {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} Db
  */
@@ -183,7 +192,11 @@ const UPSERT = `
  * C6 (build stage 10): a contact found under a row marked "Duplicate of row
  * N" is written under row N, the company's own row (moved_from: the row it
  * was found under), and both rows are relisted: the one it left (or was found
- * under) first, then the one it is under.
+ * under) first, then the one it is under. Once written, the marks are read
+ * again in a statement of their own (PLACE): a mark written while the write
+ * waited for the found row's lock, or the own row marked meanwhile, would
+ * leave the contact where the marks no longer put it, so it is followed
+ * there (followOwnRows).
  *
  * @param {Db} db
  * @param {{ rowId: number | string, claimToken: string, tableId: string, clientTag: string, kind: "general" | "person",
@@ -198,13 +211,31 @@ export async function projectContact(db, { rowId, claimToken, tableId, clientTag
   if (!s.company_row_id) return { written: false, listed: null, why: "The row has no company_row input" };
   const { rows } = await db.query(UPSERT, [rowId, claimToken, JSON.stringify({ ...s, table_id: tableId, client_tag: clientTag, kind })]);
   if (!rows[0]) return { written: false, listed: null, why: "The row is no longer held by this worker" };
-  const under = String(rows[0].company_row_id);
-  const movedFrom = rows[0].moved_from == null ? null : String(rows[0].moved_from);
+  let under = String(rows[0].company_row_id);
+  let movedFrom = rows[0].moved_from == null ? null : String(rows[0].moved_from);
   const was = rows[0].was_under == null ? null : String(rows[0].was_under);
+  // The marks read again, in a statement of its own, once the write is in: a mark of the found row written while the
+  // write waited for its lock (UPSERT's comment), or its own row marked meanwhile (this write locks only the found row),
+  // leaves the contact where the marks no longer put it, and the projection that wrote the mark may already have
+  // followed its contacts. followOwnRows then puts it where they say now; when they agree, as nearly always, nothing
+  // more is done.
+  const found = String(s.company_row_id);
+  /** @type {{ left: string[], reached: string[] }} */
+  let late = { left: [], reached: [] };
+  const { rows: [now] } = await db.query(PLACE, [found]);
+  if (now && now.own !== under) {
+    late = await followOwnRows(db, [found]);
+    const { rows: [c] } = await db.query(`SELECT company_row_id::text AS under, moved_from::text AS moved FROM enrich_contacts WHERE row_id = $1`, [rowId]);
+    if (c) {
+      under = c.under;
+      movedFrom = c.moved ?? null;
+    }
+  }
   // The rows it left or was found under first (they only lose it), so a listing key one gives up is free for the row it
-  // is under now.
-  const freed = await relistLeft(db, [...new Set([was, movedFrom].filter((id) => id !== null && id !== under))]);
+  // is under now; then any other row a late move reached.
+  const freed = await relistLeft(db, [...new Set([was, movedFrom, ...late.left].filter((id) => id !== null && id !== under))]);
   const { listed } = await relist(db, under);
+  for (const id of new Set(late.reached)) if (id !== under) await relist(db, id);
   for (const f of freed) await relistFreedKey(db, f);
   return { written: true, listed, companyRowId: under, movedFrom };
 }

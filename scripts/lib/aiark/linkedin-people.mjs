@@ -577,11 +577,20 @@ async function pickByArea(ctx, kit) {
       [run.id]
     );
     const ids = [...new Set(rows.map((r) => r.company_id))];
+    // Each usable contact counts for the company row it was found under (C6 build stage 10: moved_from, while it is
+    // listed under its company's own row), so a row marked a duplicate keeps the room it had.
     const { rows: usable } = ids.length
       ? await c.query(
           `SELECT substr(r.row_key, 7) AS company_id, count(*)::int AS n
-             FROM enrich_contacts e JOIN enrich_rows r ON r.id = e.company_row_id
-            WHERE e.client_tag = $1 AND e.kind = 'person' AND e.usable AND r.table_id = $2 AND r.row_key = ANY($3::text[])
+             FROM enrich_rows r
+             CROSS JOIN LATERAL (
+               SELECT 1 FROM enrich_contacts e
+                WHERE e.company_row_id = r.id AND e.moved_from IS NULL AND e.client_tag = $1 AND e.kind = 'person' AND e.usable
+               UNION ALL
+               SELECT 1 FROM enrich_contacts e
+                WHERE e.moved_from IS NOT NULL AND e.moved_from = r.id AND e.client_tag = $1 AND e.kind = 'person' AND e.usable
+             ) e
+            WHERE r.table_id = $2 AND r.row_key = ANY($3::text[])
             GROUP BY 1`,
           [run.client_tag, run.companies_table_id, ids.map((id) => `aiark:${id}`)]
         )

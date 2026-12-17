@@ -27,7 +27,10 @@
 //              (enrich_contacts, as companies.mjs's good lead and
 //              people_at_company's found read it), from run 2 or any other
 //              source; found_row_id names that person (the round's own when
-//              it is one);
+//              it is one). Under it: listed under it, or found under it and
+//              listed under its company's own row since it was marked a
+//              duplicate (C6 build stage 10, moved_from), so its round still
+//              ends found;
 //   all_roles  every role of its round has been asked (roles_done holds
 //              roles_total of them, the rule companies.mjs keeps such a
 //              company out by until it settles) and nobody there is usable;
@@ -122,7 +125,8 @@ const isPool = (/** @type {any} */ db) =>
  * The asking companies that settle now, and how, as CTEs ending in `d` (each with usable_row: the person that makes it
  * found, else null; roles_done and roles_total). keyed: only the companies named in $1 ([{ row_id, demo }]); else every
  * one, of the clients in $2 (null: every client). Each company's usable person is read once (u: enrich_contacts'
- * (company_row_id, kind) index), and the People rows still in work only for the clients with a company that would
+ * (company_row_id, kind) index, and the partial index of the moved contacts for those found under it), and the People
+ * rows still in work only for the clients with a company that would
  * settle (pe, in_work: one People table at a time through enrich_rows' (table_id, run_status) index, then each row's
  * company_row cell by the primary key, as companies.mjs reads them), so a client whose companies all have a role left
  * costs no more than that one read each.
@@ -141,9 +145,13 @@ const settling = (keyed) => `
        AND NOT EXISTS (SELECT 1 FROM clay_runs q WHERE q.id = x.last_run_id AND q.status IN ('queued', 'running'))
   ), u AS MATERIALIZED (
     SELECT a0.*,
-           (SELECT c.row_id FROM enrich_contacts c
-             WHERE c.company_row_id = a0.company_row_id AND c.kind = 'person' AND (c.usable OR c.verdict = 'enrichley')
-             ORDER BY c.row_id = a0.found_row_id DESC NULLS LAST, c.row_id
+           (SELECT k.row_id
+              FROM (SELECT c.row_id FROM enrich_contacts c
+                     WHERE c.company_row_id = a0.company_row_id AND c.kind = 'person' AND (c.usable OR c.verdict = 'enrichley')
+                    UNION ALL
+                    SELECT c.row_id FROM enrich_contacts c
+                     WHERE c.moved_from IS NOT NULL AND c.moved_from = a0.company_row_id AND c.kind = 'person' AND (c.usable OR c.verdict = 'enrichley')) k
+             ORDER BY k.row_id = a0.found_row_id DESC NULLS LAST, k.row_id
              LIMIT 1) AS usable_row
       FROM a0
   ), cand AS MATERIALIZED (

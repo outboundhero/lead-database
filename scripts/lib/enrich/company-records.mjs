@@ -71,7 +71,9 @@
 // marked under (enrich_contacts.moved_from keeps the row they were found
 // under), and go back once it is no longer a duplicate. relist() never lists
 // a duplicate, and a duplicate that was listed hands its listing key to a row
-// of the same company and office (project-company.mjs).
+// of the same company and office (project-company.mjs). An own row's
+// projection also moves the contacts of the rows marked under its key
+// (keyDuplicateRows) that waited while it was itself still marked.
 
 import { companyKeyOf, isSplit, noKeyReason, noPlaceRange, parseCompanyKey } from "./company-key.mjs";
 import { keyLists, resetKeyListsCache } from "./company-key-lists.mjs";
@@ -179,6 +181,34 @@ async function requeueKeyDuplicates(db, pairs, { except = [], errorToo = true } 
     [pairs.map((p) => p[0]), pairs.map((p) => p[1]), except]
   );
   return requeueRows(db, rows.map((r) => r.row_id), { errorToo });
+}
+
+/**
+ * The rows marked duplicates under the company this row holds (its record's
+ * key, through enrich_company_records' row index and then the marks' (client_tag,
+ * key) index), but itself; none for a row that holds no company. Its
+ * projection follows their contacts too (C6 build stage 10,
+ * project-company.mjs): a duplicate projected while this row was itself still
+ * marked (a takeover, or a key given up and claimed again, until this row's
+ * pass ends) left its contacts waiting under itself, and its own pass may be
+ * over.
+ *
+ * @param {Db} db
+ * @param {unknown} rowId
+ * @returns {Promise<string[]>}
+ */
+export async function keyDuplicateRows(db, rowId) {
+  const id = savedRowId(rowId);
+  if (!id) return [];
+  const { rows } = await db.query(
+    `SELECT d.row_id::text AS row_id
+       FROM enrich_company_records r
+       JOIN enrich_company_duplicates d ON d.client_tag = r.client_tag AND d.key = r.key
+      WHERE r.row_id = $1::bigint AND d.row_id <> $1::bigint
+      ORDER BY d.row_id`,
+    [id]
+  );
+  return rows.map((r) => r.row_id);
 }
 
 // The key's holder and its row, this row's mark, and whether this row holds another key.

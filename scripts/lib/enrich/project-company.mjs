@@ -22,14 +22,16 @@
 // under another row" is listed in its place. Its contacts follow the company's
 // own row (build stage 10, followOwnRows): each pass puts the contacts found
 // under the row where its mark says, under the own row while it is a
-// duplicate and back under itself once it is not.
+// duplicate and back under itself once it is not. An own row's pass also
+// takes the contacts that waited under the rows marked under its company
+// while it was itself still marked (a takeover: keyDuplicateRows).
 //
 // Nothing here reads or writes leads.
 
 import { isLinkedinSource, LINKEDIN_LABELS } from "../aiark/linkedin-labels.mjs";
 import { CLAY_LABELS, isClaySource } from "../clay/labels.mjs";
 import { listingKeyOf } from "./company-key.mjs";
-import { DUPLICATE_COLUMN } from "./company-records.mjs";
+import { DUPLICATE_COLUMN, keyDuplicateRows } from "./company-records.mjs";
 import { COMPANY_TEMPLATE_V2, DUPLICATE_ROW_OUTCOME } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
 import { MAPS_SOURCE } from "./maps-place.mjs";
@@ -133,8 +135,11 @@ const UPSERT = `
  * duplicate that was listed gives its listing key up to a row of the same
  * company and office that waited "Listed under another row" (relistFreedKey).
  * The contacts found under the row follow its company (C6 build stage 10,
- * followOwnRows): the rows they left are relisted before this one, the rows
- * they reached after it, so a listing key given up is free for them.
+ * followOwnRows), and so, for a row that is no duplicate, do those of the rows
+ * marked under the company it holds (keyDuplicateRows: a duplicate projected
+ * while this row was itself still marked left them waiting): the rows they
+ * left are relisted before this one, the rows they reached after it, so a
+ * listing key given up is free for them.
  * Returns { written, listed, outcome }: the outcome the tab shows; moved: the
  * contacts moved.
  *
@@ -148,7 +153,11 @@ export async function projectCompanyV2(db, { rowId, claimToken, tableId, clientT
   const { rows } = await db.query(UPSERT, [rowId, claimToken, JSON.stringify(summary)]);
   if (!rows[0]) return { written: false, listed: null, outcome: null };
   const self = String(rowId);
-  const moved = await followOwnRows(db, [self]);
+  // A row that is no duplicate also takes the contacts of the rows marked under the company it holds: one projected
+  // while this row was itself still marked (a takeover, or a key given up and claimed again, before this pass ended)
+  // left its contacts waiting under itself, and nothing else moves them once its own pass is over.
+  const marked = summary.duplicate_of ? [] : await keyDuplicateRows(db, self);
+  const moved = await followOwnRows(db, [self, ...marked]);
   const freed = await relistLeft(db, moved.left.filter((id) => id !== self));
   const { listed, outcome } = await relist(db, rowId, { base: summary.outcome });
   for (const id of moved.reached) if (id !== self) await relist(db, id);

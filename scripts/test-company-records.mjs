@@ -30,7 +30,10 @@
 //         duplicate's General and People summaries under its own row and back exactly, a second call changes
 //         nothing, the duplicate's counts drop to 0, the rows' relists (a listing key given up), projectContact
 //         puts a new contact there, promotion sees them under the listed own row, a mark not settled (the own row
-//         itself a duplicate) and a found row deleted leave them where they are
+//         itself a duplicate) and a found row deleted leave them where they are; a contact written while its found
+//         row's mark is written in another transaction (it waits for the row's lock) still ends under the own row;
+//         a takeover projected out of order (a duplicate before the new own row) leaves nothing waiting
+//         (keyDuplicateRows)
 //   D1    (no database) CLAUDE.md's C6 and C7 sections (build stage 11): there once each, the deploy order's
 //         gos in order, the file map's files, every file and script flag they name, the capabilities,
 //         the settings and the engine's writes as the code has them
@@ -51,7 +54,7 @@ import { keyLists, refreshSharedSites, resetKeyListsCache, SHARED_SITE_NAMES, SH
 import * as domainLists from "./lib/enrich/domain.mjs";
 import { DIRECTORY_BLOCKLIST } from "./lib/enrich/company-template.mjs";
 import { hostProblem as clayHostProblem, WEBSITE_BUILDERS as CLAY_BUILDERS } from "./lib/clay/companies.mjs";
-import { companySummaryV2 } from "./lib/enrich/project-company.mjs";
+import { companySummaryV2, projectCompanyV2 } from "./lib/enrich/project-company.mjs";
 import { COMPANY_RECORD_RANGES, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
 import { bulkWriteSentence, companyRecordSentences, duplicatesSentence, generalSearchSentence } from "./lib/enrich/company-records-words.mjs";
 import { checkHeadroom, databaseSize, GIB, headroomVerdict } from "./lib/enrich/headroom.mjs";
@@ -60,7 +63,7 @@ import {
   answerFrom, asideCell, asideOf, countReuse, decide, FIRST_SEARCH, GENERAL_SEARCH_CAPABILITY, GENERAL_SEARCH_KIND, LEDGER_UPSERT, markerOf,
   mergeAnswer, pruneAnswers, readLedger, recordAnswers, SECOND_SEARCH, takenCell,
 } from "./lib/enrich/search-ledger.mjs";
-import { addCompanySplit, COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
+import { addCompanySplit, COMPANY_RECORDS_CAPABILITY, DUPLICATE_COLUMN, keyDuplicateRows } from "./lib/enrich/company-records.mjs";
 import { followOwnRows, projectContact, relist, relistLeft } from "./lib/enrich/project-contacts.mjs";
 import { promotable } from "./lib/enrich/promote.mjs";
 import {
@@ -956,6 +959,106 @@ async function partFollow() {
   const m5 = await followOwnRows(pool, [O]);
   check("a found row deleted (its summary gone): its contacts stay under the own row, moved_from kept, and nothing fails",
     m5.moved === 0 && same(await placed([gd, pd]), { [gd]: `${O}/${D}`, [pd]: `${O}/${D}` }), JSON.stringify(m5));
+
+  const tokenOf = async (/** @type {string} */ id) => (await one(`SELECT claim_token::text AS t FROM enrich_rows WHERE id = $1`, [id])).t;
+  const personValues = (/** @type {string} */ foundUnder, /** @type {string} */ email) =>
+    ({ person_outcome: "Approved email", use_work_email: email, company_row: foundUnder, question: "made up?", found_by: "aiark", track: "operations" });
+
+  // A contact written while its found row's mark is being written in another transaction (the backfill's page: the mark,
+  // followOwnRows, then the commit): the write waits for the found row's lock, and Postgres then reads that row again with
+  // its mark but not the own row the mark names, so the write lands under the found row. projectContact reads the marks
+  // again once its write is in, and follows them.
+  const RO = await row(tc, "race-own");
+  const RD = await row(tc, "race-dup");
+  await company(RO, "frown");
+  await company(RD, "frdup");
+  const rp = await row(tp, "race-p", "running");
+  const rpToken = await tokenOf(rp);
+  const marker = await pool.connect();
+  let waited = false;
+  /** @type {any} */
+  let inTx = null;
+  /** @type {any} */
+  let raced = null;
+  try {
+    await marker.query("BEGIN");
+    await marker.query(`UPDATE enrich_companies SET duplicate_of = $2 WHERE row_id = $1`, [RD, RO]);
+    inTx = await followOwnRows(marker, [RD]);
+    const write = projectContact(pool, { rowId: rp, claimToken: rpToken, tableId: tp, clientTag: B, kind: "person", values: personValues(RD, `max@${dom("frdup")}`) });
+    for (let i = 0; i < 75 && !waited; i++) {
+      await new Promise((r) => setTimeout(r, 40));
+      waited = (await one(
+        `SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO enrich_contacts AS c%'`
+      )).n > 0;
+    }
+    await marker.query("COMMIT");
+    raced = await write;
+  } catch (e) {
+    await marker.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    marker.release();
+  }
+  check("a contact written while its found row's mark is written elsewhere (the write waited for the row's lock): under the own row once the write is in, moved_from the found row; the own row listed with it, nothing left under the duplicate",
+    waited && inTx?.moved === 0 && raced?.written === true && raced.companyRowId === RO && raced.movedFrom === RD && raced.listed === true &&
+      same(await placed([rp]), { [rp]: `${RO}/${RD}` }) && (await summary(RD)).people_total === 0 && (await summary(RO)).listed === true,
+    JSON.stringify({ waited, inTx, raced, placed: await placed([rp]), d: await summary(RD), o: await summary(RO) }));
+
+  // A takeover projected out of order: the own row parked in error, its first duplicate takes the company over in its
+  // pass (the record and the marks as claimCompanyRecord leaves them, the second duplicate queued), and the second
+  // duplicate, which pays for nothing, finishes first while the new own row's summary still says it is a duplicate.
+  const KEY = `n1|krtestfollowtakeover${RUN}|IL|springfield`;
+  const TO = await row(tc, "tk-own");
+  const T1 = await row(tc, "tk-one");
+  const T2 = await row(tc, "tk-two");
+  /** A pass of a company row ending: its summary projected as the worker projects it (projectCompanyV2), then finished. */
+  const projectCo = async (/** @type {string} */ id, /** @type {string} */ slug, /** @type {string | null} */ duplicateOf, failed = false) => {
+    await pool.query(`UPDATE enrich_rows SET run_status = 'running', claim_token = gen_random_uuid() WHERE id = $1`, [id]);
+    const r = await projectCompanyV2(pool, {
+      rowId: id, claimToken: await tokenOf(id), tableId: tc, clientTag: B, failed,
+      values: {
+        company: `KrTest Takeover ${RUN}`, use_domain: dom(slug), use_city: "Springfield", use_state: "IL", passes_filters: true,
+        company_outcome: duplicateOf ? "Duplicate of another row" : "No general email found", ...(duplicateOf ? { [DUPLICATE_COLUMN]: { row_id: Number(duplicateOf) } } : {}),
+      },
+    });
+    await pool.query(`UPDATE enrich_rows SET run_status = $2 WHERE id = $1`, [id, failed ? "error" : "done"]);
+    return r;
+  };
+  await projectCo(TO, "ftkown", null);
+  await projectCo(T1, "ftkone", TO);
+  await projectCo(T2, "ftktwo", TO);
+  const tg = await row(ti, "tk-g");
+  const tpp = await row(tp, "tk-p");
+  await projectContact(pool, {
+    rowId: tg, claimToken: await tokenOf(tg), tableId: ti, clientTag: B, kind: "general",
+    values: { inbox_outcome: "Approved", general_email: `office@${dom("ftkone")}`, company_row: T1, question: "made up?", found_in: "aiark" },
+  });
+  await projectContact(pool, { rowId: tpp, claimToken: await tokenOf(tpp), tableId: tp, clientTag: B, kind: "person", values: personValues(T2, `sam@${dom("ftktwo")}`) });
+  await pool.query(`INSERT INTO enrich_company_records (client_tag, key, row_id, passes) VALUES ($1, $2, $3, true)`, [B, KEY, TO]);
+  await pool.query(`INSERT INTO enrich_company_duplicates (row_id, client_tag, key, holder_row_id, passes) VALUES ($1, $3, $4, $2, true), ($5, $3, $4, $2, true)`, [T1, TO, B, KEY, T2]);
+  const tkBefore = await placed([tg, tpp]);
+  await projectCo(TO, "ftkown", null, true); // parked in error
+  await pool.query(`UPDATE enrich_company_records SET row_id = $3 WHERE client_tag = $1 AND key = $2`, [B, KEY, T1]); // the takeover
+  await pool.query(`INSERT INTO enrich_company_duplicates (row_id, client_tag, key, holder_row_id, passes) VALUES ($1, $2, $3, $4, true)`, [TO, B, KEY, T1]);
+  await pool.query(`DELETE FROM enrich_company_duplicates WHERE row_id = $1`, [T1]);
+  await pool.query(`UPDATE enrich_company_duplicates SET holder_row_id = $2 WHERE row_id = $1`, [T2, T1]); // the second duplicate's claim
+  await projectCo(T2, "ftktwo", T1);
+  const tkWaiting = await placed([tg, tpp]);
+  const marks = await keyDuplicateRows(pool, T1);
+  const t1p = await projectCo(T1, "ftkone", null);
+  const tkAfter = await placed([tg, tpp]);
+  const promoted = (await promotable(pool, { tag: B, kind: "person", limit: 50, settings: settingsFrom([]) })).map((x) => [String(x.row_id), String(x.company_row_id)]);
+  check("(setup) a takeover's company: the own row's two duplicates, their general email and person listed under it",
+    same(tkBefore, { [tg]: `${TO}/${T1}`, [tpp]: `${TO}/${T2}` }) && same(tkWaiting[tg], `${TO}/${T1}`), JSON.stringify({ tkBefore, tkWaiting }));
+  check("the second duplicate projected first, while the new own row still reads as a duplicate: its person waits under it, never listed",
+    same(tkWaiting[tpp], `${T2}/-`) && (await summary(T2)).listed === false, JSON.stringify(tkWaiting));
+  check("keyDuplicateRows: the rows marked under the company a row holds (the old own row and the second duplicate), none for a row that holds none",
+    same(marks, [TO, T2]) && same(await keyDuplicateRows(pool, T2), []) && same(await keyDuplicateRows(pool, "0"), []), JSON.stringify(marks));
+  check("then the new own row's projection takes both: its own general email back from the old own row and the person that waited under the second duplicate (moved_from it); listed with both",
+    t1p.written && t1p.moved === 2 && same(tkAfter, { [tg]: `${T1}/-`, [tpp]: `${T1}/${T2}` }) && t1p.listed === true && t1p.outcome === "General and people emails" &&
+      (await summary(T2)).people_total === 0 && (await summary(TO)).general_emails === 0 && (await summary(TO)).people_total === 0,
+    JSON.stringify({ t1p, tkAfter, t2: await summary(T2), to: await summary(TO) }));
+  check("... and promotion sees the person under it", promoted.some(([id, under]) => id === tpp && under === T1), JSON.stringify(promoted));
 }
 
 // ── D: CLAUDE.md's C6 and C7 sections (build stage 11) ──────────────────────

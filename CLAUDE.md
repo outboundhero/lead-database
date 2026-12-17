@@ -5322,7 +5322,9 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
      tries used, or no candidate left, with none of its People rows still being worked;
      a settled company's row is queued again (the second pass of its row).
   A duplicate of another row (since 162) is never one of a run's companies: its company's
-  own row is (`eligibleCompanies`, `eligibilityCounts`).
+  own row is (`eligibleCompanies`, `eligibilityCounts`). A person counts for the row it
+  was found under (`moved_from` when set, stage 10), so a company marked a duplicate
+  while its run is open still sees the people bought there and buys no more than before.
   Brakes: `searches x pages_per_search + ceil(max_people x 1.25) + 10` credits, lost
   answers counted at full price; AI Ark's balance must stay at or above
   `people_pipeline.min_balance` (500); 3 lost Preview answers in a row stop the run, 5
@@ -8567,18 +8569,26 @@ order" below.
   Nothing is deleted.
   - *Where it happens* (`scripts/lib/enrich/project-contacts.mjs`): `projectContact` puts a
     contact there when its row finishes (the found row's summary locked `FOR SHARE`, so a
-    projection changing its mark waits for it), and relists both rows. `followOwnRows` (one
-    statement, writing only the contacts that change, so a second call changes nothing)
-    moves the contacts of rows whose mark changed: each company row's projection (a row the
-    live step marks takes its contacts' listing to its own row; a row that is no longer a
-    duplicate, after a takeover, a split or the check switched off, gets them back), and the
-    backfill's `--apply` and `--undo`. The rows the contacts left are relisted first (a
-    listing key one gives up is free), then the rows they reached. A move leaves
-    `updated_at` as it is: it is not a re-work, so promotion takes a held-back contact again
-    only once its row is worked again.
+    mark written after the write waits for it, and its `followOwnRows` moves the contact),
+    and relists both rows. A mark written while the write waits for that lock is not seen
+    whole (Postgres reads the locked row again, but not the own row its mark names), and
+    the own row can be marked meanwhile, so once the write is in `projectContact` reads the
+    marks again in a statement of its own and, when they no longer put the contact where it
+    landed, follows them. `followOwnRows` (one statement, writing only the contacts that
+    change, so a second call changes nothing) moves the contacts of rows whose mark changed:
+    each company row's projection (a row the live step marks takes its contacts' listing to
+    its own row; a row that is no longer a duplicate, after a takeover, a split or the check
+    switched off, gets them back; an own row also takes the contacts that waited under the
+    rows marked under its company, `keyDuplicateRows`), and the backfill's `--apply` and
+    `--undo`. The rows the contacts left are relisted first (a listing key one gives up is
+    free), then the rows they reached. A move leaves `updated_at` as it is: it is not a
+    re-work, so promotion takes a held-back contact again only once its row is worked again.
   - *A mark not settled:* while the own row is itself marked (a takeover, until the rows'
     next passes) or has no summary, a contact waits under the row it was found under, never
-    listed. A found row deleted leaves its moved contacts under the own row.
+    listed. The own row's next projection takes it: it follows the contacts of every row
+    marked under its company (`enrich_company_records` and `enrich_company_duplicates` by
+    the key), so a duplicate whose pass ended first, while the new own row was still marked,
+    leaves nothing waiting. A found row deleted leaves its moved contacts under the own row.
   - *Deleting an own row* in the Clay section (`src/app/api/enrich/rows/route.ts`) first puts
     the contacts it lists for its duplicates back under the rows they were found under, in
     the same transaction (`enrich_contacts.company_row_id` cascades on delete); the sweep then
@@ -8588,7 +8598,13 @@ order" below.
     its contact is listed under the duplicate's own row.
   - A client run's "general emails" step (`scripts/lib/client-runs/tally.mjs`) counts each
     inbox under the row it was found under (`moved_from` when set), so a run's numbers don't
-    change when its rows are marked later.
+    change when its rows are marked later. So do the paid steps that ask whether someone is
+    found at a company: a people run's settle (`people-runs.mjs`: a company marked during
+    its run still sees the person bought there and buys no other) and a LinkedIn people
+    run's room (`linkedin-people.mjs`, a company's usable contacts). Clay run 2's sweep
+    (`scripts/lib/clay/asks.mjs`) settles a round found by a person found under its company
+    or listed under it, so a round that found someone before its row was marked still ends
+    found, and so does its own row's (whose picker, `companies.mjs`, reads the listed ones).
 - **Today's duplicates** (`scripts/mark-duplicate-companies.mjs`, its rules in
   `scripts/lib/enrich/duplicate-backfill.mjs`; exit 0 done, 2 refused or stopped, 1 failed):
   rows worked before the step was on, grouped and marked as the step would mark them.
@@ -8632,12 +8648,14 @@ order" below.
     Outcome it had, for `--undo`), the Outcome cell (on a done row that passes the client's
     rules and is not never-contact), the mark, `duplicate_of`, the row's contacts moved under
     its own row (`followOwnRows`, in the same transaction), and a relist with that base.
-    After each page any other row the contacts left, then the own rows that gained contacts or
-    waited "Listed under another row", then each listing key a listed duplicate gave up are
-    relisted; rows no longer marked are queued; one catch-up pass ends it. It prints how many
-    contacts moved. Nothing is deleted. Run it again about an hour later: it changes only the
-    rows finished in between. It keeps about 1.4 KB a worked row in memory (about 600 MB for
-    430,000 rows): run it in `--client` batches if that is too much.
+    After each page the marked rows' contacts are followed once more (a contact the worker
+    wrote while the page held its row), then any other row the contacts left, then the own
+    rows that gained contacts or waited "Listed under another row", then each listing key a
+    listed duplicate gave up are relisted; rows no longer marked are queued; one catch-up
+    pass ends it. It prints how many contacts moved. Nothing is deleted. Run it again about
+    an hour later: it changes only the rows finished in between. It keeps about 1.4 KB a
+    worked row in memory (about 600 MB for 430,000 rows): run it in `--client` batches if
+    that is too much.
   - `--undo [--client=ABC] [--dry-run]`: switches the check off (for those clients, or for
     all) and waits 35 s, puts each mark of this script that the worker has not touched back
     (the Outcome cell's answer and the relist base: no row is queued, nothing is paid), clears
@@ -8711,11 +8729,17 @@ order" below.
   `test-rate-limit-retry.mjs` include the sweep. Contacts following the own row (stage 10):
   `test-company-records.mjs` C12s (the move in SQL: under the own row and back exactly, a
   second call changing nothing, the counts and the freed listing key, `projectContact`,
-  promotion, a mark not settled, a found row deleted) and `test-pipeline-v2.mjs` C12h, C12j
-  (a person found under a duplicate listed and promoted under its own row, back after a
-  split, never deleted with an own row deleted through the route) and H2/H3 (the dry run's
-  counts, `--apply` moving the marked rows' contacts, `--undo` putting every one back);
-  `test-client-runs.mjs` (a run's general emails counted by the row they were found under).
+  promotion, a mark not settled, a found row deleted, a contact written while its found
+  row's mark is written in another transaction (it waits for the row's lock) ending under
+  the own row, and a takeover projected out of order: the duplicate first, then the new own
+  row, which takes its contacts) and `test-pipeline-v2.mjs` C12h, C12j (a person found under
+  a duplicate listed and promoted under its own row, back after a split, never deleted with
+  an own row deleted through the route) and H2/H3 (the dry run's counts, `--apply` moving
+  the marked rows' contacts, `--undo` putting every one back); `test-client-runs.mjs` (a
+  run's general emails counted by the row they were found under; P2, a company marked a
+  duplicate during its people run still buys one person); `test-clay.mjs` P11h (run 2's
+  rounds at a marked company and at its own row both settle found); `test-linkedin.mjs`
+  (a contact listed under another row still takes room at the company it was found at).
 
 ### The 3-month general email rule (C7, migration 162, 2026-12-17)
 
@@ -8973,7 +8997,9 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
      move; stage 10 is built).
   9. **Go 6: the backfill's `--apply --verdicts=<the reviewed file>`**: the splits, the claims,
      the switch on for the clients, the marks, the marked rows' contacts moved under their own
-     rows, and the relists. Run it again about an hour later.
+     rows, and the relists. Run it again about an hour later. People runs and client runs
+     open meanwhile need no pause: they count a person by the row it was found under, so a
+     company marked during its run buys no one more.
   10. **The next day:** the counts below and in the two sections above, and one client's
       "Duplicate (same name and town)" and "Searched before, nothing found" chips.
 

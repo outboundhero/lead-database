@@ -189,7 +189,9 @@
 //      on at its next role by a later pull, settled by the sweep once its
 //      person was worked, asked again only after its days (the setting's, read
 //      at each Start: 90, then 30), and a Start the sweep overtakes refused
-//      (409 companies_changed)
+//      (409 companies_changed); a company marked a duplicate after its round
+//      found someone (the person listed under its own row since C6 build
+//      stage 10) settles found, and so does its own row's round
 //   Z. nothing reached a network, the key in no log line, the settings back,
 //      nothing made left
 
@@ -250,6 +252,7 @@ import { linkedinSwitchRefusal } from "./lib/aiark/linkedin-refusals.mjs";
 import { COMPANY_ACTIONS } from "./lib/enrich/company-actions.mjs";
 import { CLIENT_ACTIONS, geoFor, resetClientChecks } from "./lib/enrich/client-checks.mjs";
 import { companySummaryV2 } from "./lib/enrich/project-company.mjs";
+import { followOwnRows } from "./lib/enrich/project-contacts.mjs";
 import { COMPANY_CLAY_INPUT_KEYS, COMPANY_INPUT_KEYS_V2 } from "./lib/enrich/company-template-v2.mjs";
 
 const url = localDatabaseUrl();
@@ -4799,6 +4802,26 @@ async function partP11() {
   check("never twice: a row already queued is left; once its pass reads the settle it is never queued again; the other client's when its own sweep comes",
     same(q2.requeued, []) && same(q3.requeued, []) && same(q4.requeued, [ho]) && (await statusOf(ho)) === "queued", JSON.stringify({ q2: q2.requeued, q3: q3.requeued, q4: q4.requeued }));
   await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = $1`, [ho]);
+
+  section("P11i. A company marked a duplicate after its round found someone (C6 build stage 10: the person then listed under its own row): both rounds settle found");
+  /** @type {Record<number, number>} */
+  const hd = {};
+  for (const n of [19, 20]) hd[n] = await r2Company(mt, M, 400 + n, { domain: md(n) });
+  // The nineteenth's round found someone usable at its first role; then it is marked a duplicate of the twentieth (asked
+  // at its first role, nobody found there), and its person follows to the twentieth.
+  const ph = await r4Person(mt, M, hd[19], "p19", { usable: true });
+  await pool.query(`UPDATE enrich_companies SET duplicate_of = $2 WHERE row_id = $1`, [hd[19], hd[20]]);
+  const hm = await followOwnRows(pool, [hd[19]]);
+  await r4Ask(M, hd[19], md(19), { done: [R1], found: ph, run: ended });
+  await r4Ask(M, hd[20], md(20), { done: [R1], run: ended });
+  const placedH = await one(`SELECT company_row_id::bigint AS under, moved_from::bigint AS moved FROM enrich_contacts WHERE row_id = $1`, [ph]);
+  const hs = await sweep();
+  const [h19, h20] = [await r4AskOf(hd[19]), await r4AskOf(hd[20])];
+  check("the duplicate's round settles found by the person found under it (listed under the own row, moved_from it); the own row's by that person listed under it; a role left on each",
+    hm.moved === 1 && Number(placedH?.under) === hd[20] && Number(placedH?.moved) === hd[19] &&
+      h19?.state === "settled" && h19.settled_why === "found" && Number(h19.found_row_id) === ph &&
+      h20?.state === "settled" && h20.settled_why === "found" && Number(h20.found_row_id) === ph && same(h19.roles_done, [R1]) && same(h20.roles_done, [R1]),
+    JSON.stringify({ hm, placedH, h19: r4Brief(h19), h20: r4Brief(h20), sweep: got(hs) }));
 }
 
 /**

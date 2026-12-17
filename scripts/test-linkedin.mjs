@@ -1414,13 +1414,18 @@ async function partC() {
   await pool.query(`INSERT INTO aiark_companies (company_id, demo, run_id, name, domain, place_keys, hq_keys, record) VALUES ($1, true, NULL, $2, $3, '{}', '{}', $4)
                     ON CONFLICT (company_id) DO UPDATE SET record = EXCLUDED.record, name = EXCLUDED.name`, [n3.id, regRec.summary.name, `registry-${RUN}.${TEST_HOST}`.toLowerCase(), JSON.stringify(regRec)]);
   created.registry = [n3.id];
-  // A usable contact the client's People table already holds at n4: its room is one less.
+  // A usable contact the client's People table already holds at n4: its room is one less. It was found under n4's row
+  // and is listed under its company's own row (C6 build stage 10: n4's row marked a duplicate), so it counts by the row
+  // it was found under.
   const lpTables = await inPoolTx((c) => ensurePipelineTables(c, T_PEOPLE));
   const { rows: [n4Row] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) VALUES ($1, $2, '', 'done') RETURNING id`, [lpTables.companies, `aiark:${n4.id}`]);
+  const ownKey = `aiark:litest-own-${RUN}`;
+  const { rows: [n4Own] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) VALUES ($1, $2, '', 'done') RETURNING id`, [lpTables.companies, ownKey]);
   const { rows: [heldPerson] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) VALUES ($1, $2, '', 'done') RETURNING id`, [lpTables.people, `aiark:litest-held-${RUN}`]);
   await pool.query(
-    `INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, email, verdict, usable, outcome) VALUES ($1, $2, $3, $4, 'person', $5, 'approved', true, 'Approved email')`,
-    [heldPerson.id, n4Row.id, lpTables.people, T_PEOPLE, `held.${RUN}@${TEST_HOST}`.toLowerCase()]
+    `INSERT INTO enrich_contacts (row_id, company_row_id, moved_from, table_id, client_tag, kind, email, verdict, usable, outcome)
+     VALUES ($1, $2, $3, $4, $5, 'person', $6, 'approved', true, 'Approved email')`,
+    [heldPerson.id, n4Own.id, n4Row.id, lpTables.people, T_PEOPLE, `held.${RUN}@${TEST_HOST}`.toLowerCase()]
   );
 
   // Migration 147: a client whose LinkedIn row holds its own Clay lists. The run (rolled back) takes its people a company.
@@ -1490,7 +1495,7 @@ async function partC() {
   const coRows = await all(`SELECT r.id, r.row_key FROM enrich_rows r WHERE r.table_id = $1`, [lpTables.companies]);
   const coKeys = new Set(coRows.map((r) => r.row_key));
   check("each written person's company is in the client's Companies table, one row per company", written.every((c) => coKeys.has(`aiark:${c.company_id}`)) && coKeys.size === coRows.length);
-  const brought = await Promise.all(coRows.filter((r) => r.row_key !== `aiark:${n4.id}`).map(async (r) => ({ r, v: await cellsOf(r.id) })));
+  const brought = await Promise.all(coRows.filter((r) => r.row_key !== `aiark:${n4.id}` && r.row_key !== ownKey).map(async (r) => ({ r, v: await cellsOf(r.id) })));
   check("a company brought in: the LinkedIn people label, judged on any office (no hq_only)", brought.length > 0 && brought.every(({ v }) => v.source === LINKEDIN_LABELS.personCompanies && !("hq_only" in v) && !("linkedin_run" in v)));
   check("a run a client run started (156): the People rows it writes and the companies it brings in carry the run",
     (await stampsOf([...written.map((c) => c.row_id), ...brought.map(({ r }) => r.id)])).every((x) => x === LINKS.people.id) &&

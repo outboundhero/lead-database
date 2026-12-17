@@ -1174,7 +1174,8 @@ async function pickBatch(ctx, batch) {
  * Where each unsettled company's tracks stand, and which settle now. A track
  * is settled when none of its People rows (from this run: bought or copied) is
  * queued or running, and it has a person found (usable, or waiting for
- * Enrichley), a row waiting on a key (no more is bought for it), used its
+ * Enrichley; found under the company's row, wherever it is listed since C6
+ * build stage 10), a row waiting on a key (no more is bought for it), used its
  * tries, or no candidate left. A track that could still buy but the run may
  * not (its most people bought) stays open.
  *
@@ -1207,10 +1208,15 @@ async function settle(ctx, { canBuy }) {
       GROUP BY 1, 2`,
     [run.id, ids]
   );
+  // A person counts for the row it was found under (C6 build stage 10: moved_from, while it is listed under its
+  // company's own row), so a company marked a duplicate during the run still sees the people bought there and buys no
+  // more than it would unmarked; one found under another row and listed under this one is not this company's find.
   const { rows: found } = await pool.query(
     `SELECT company_row_id::bigint AS company_row_id, track FROM enrich_contacts
-      WHERE company_row_id = ANY($1::bigint[]) AND kind = 'person' AND track IS NOT NULL AND (usable OR verdict = 'enrichley')
-      GROUP BY 1, 2`,
+      WHERE company_row_id = ANY($1::bigint[]) AND moved_from IS NULL AND kind = 'person' AND track IS NOT NULL AND (usable OR verdict = 'enrichley')
+     UNION
+     SELECT moved_from::bigint, track FROM enrich_contacts
+      WHERE moved_from IS NOT NULL AND moved_from = ANY($1::bigint[]) AND kind = 'person' AND track IS NOT NULL AND (usable OR verdict = 'enrichley')`,
     [ids]
   );
   const key = (row, t) => `${row}|${t}`;
