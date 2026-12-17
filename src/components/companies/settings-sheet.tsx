@@ -81,7 +81,12 @@ import { companyRecordSentences } from "../../../scripts/lib/enrich/company-reco
 // never here: it is set on the enrich-worker only. With them run 2's own
 // numbers (at_companies, 161): the days before a company is asked about again,
 // the companies in one query, its longest query and the state guard (its size
-// in a lead run waits for lead runs to make a run 2).
+// in a lead run waits for lead runs to make a run 2). And the Clay counts'
+// (count, C10 step 4, shipped off with no client): their switch and clients,
+// the results a count reads before it asks, the most one count reads and its
+// page size; its other numbers (the days a counted record is kept, the most a
+// dropped search may have read to be read again, the disk line) go back as
+// read.
 // And a manager's one pull on the Clay tab (client_runs, 161: on unless
 // switched off): its switch, the size the Pull card starts at and the sizes it
 // offers, the split of the one size over its four stages, and the most hours
@@ -122,7 +127,15 @@ function toInput(v: PipelineSettings): SettingsInput {
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
     ...(v.aiark_clay_lists ? { aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] } } : {}),
     ...(v.clay_search
-      ? { clay_search: { ...v.clay_search, tags: [...v.clay_search.tags], run_sizes: { ...v.clay_search.run_sizes }, at_companies: { ...v.clay_search.at_companies } } }
+      ? {
+          clay_search: {
+            ...v.clay_search,
+            tags: [...v.clay_search.tags],
+            run_sizes: { ...v.clay_search.run_sizes },
+            at_companies: { ...v.clay_search.at_companies },
+            count: { ...v.clay_search.count, tags: [...v.clay_search.count.tags] },
+          },
+        }
       : {}),
     ...(v.pulls ? { pulls: { ...v.pulls, presets: [...v.pulls.presets], split: { ...v.pulls.split } } } : {}),
     promotion: { promote_to_leads: v.promotion.promote_to_leads, tags: [...v.promotion.tags], auto_push: v.promotion.auto_push },
@@ -409,6 +422,10 @@ export function SettingsSheet({
     setForm((f) => (f?.clay_search ? { ...f, clay_search: { ...f.clay_search, run_sizes: { ...f.clay_search.run_sizes, [k]: n } } } : f));
   const setAtCompanies = <K extends keyof ClaySearchSettings["at_companies"]>(k: K, v: ClaySearchSettings["at_companies"][K]) =>
     setForm((f) => (f?.clay_search ? { ...f, clay_search: { ...f.clay_search, at_companies: { ...f.clay_search.at_companies, [k]: v } } } : f));
+  // The Clay count's settings (C10 step 4): the sheet shows its switch, its clients, the check-in, the ceiling and the
+  // page size; its other numbers go back as read.
+  const setClayCount = <K extends keyof ClaySearchSettings["count"]>(k: K, v: ClaySearchSettings["count"][K]) =>
+    setForm((f) => (f?.clay_search ? { ...f, clay_search: { ...f.clay_search, count: { ...f.clay_search.count, [k]: v } } } : f));
   const setPulls = <K extends keyof PullsSettings>(k: K, v: PullsSettings[K]) => setForm((f) => (f?.pulls ? { ...f, pulls: { ...f.pulls, [k]: v } } : f));
   const setPullShare = (k: keyof PullsSettings["split"], n: number) =>
     setForm((f) => (f?.pulls ? { ...f, pulls: { ...f.pulls, split: { ...f.pulls.split, [k]: n } } } : f));
@@ -747,6 +764,48 @@ export function SettingsSheet({
                     checked={cs.at_companies.state_guard}
                     onChange={(v) => setAtCompanies("state_guard", v)}
                   />
+                  <p className="pt-1 text-[12.5px] font-medium">Clay counts: how many match, before anything is added</p>
+                  <Switch
+                    label="Clay counts"
+                    hint={
+                      cs.count.enabled
+                        ? "On, for the clients listed below (each also needs the Clay searches on, and people runs for Find People): managers can count how many match on a Find sheet's How many match? card. A count reads every match into our own list and adds nothing to the client's tables, but each match Clay returns is one of the workspace's search results, as a pull's are."
+                        : "Off: no count starts, and none is kept counting or continued. A count already going reads on to its check-in or its end unless it is cancelled."
+                    }
+                    checked={cs.count.enabled}
+                    onChange={(v) => setClayCount("enabled", v)}
+                  />
+                  <Clients label="Clay counts" tags={cs.count.tags} onChange={(t) => setClayCount("tags", t)} />
+                  <div className="flex flex-wrap gap-3">
+                    <NumberField
+                      label="Results before a count asks"
+                      hint="Clay search results a count reads before it stops, at the end of the search it is on (at most 50,000 in one search), to ask Keep counting or Stop here, 1 to 50,000."
+                      value={cs.count.check_in}
+                      min={1}
+                      max={50000}
+                      onChange={(n) => setClayCount("check_in", n)}
+                    />
+                    <NumberField
+                      label="Most one count reads"
+                      hint="Keep counting raises a count to this, 1 to 1,000,000, and at least the results before a count asks."
+                      value={cs.count.ceiling}
+                      min={1}
+                      max={1000000}
+                      onChange={(n) => setClayCount("ceiling", n)}
+                    />
+                    <NumberField
+                      label="Results a count page"
+                      hint="Results one call to Clay asks for in a count, 1 to 500 (pulls keep the results a page above)."
+                      value={cs.count.page_size}
+                      min={1}
+                      max={500}
+                      onChange={(n) => setClayCount("page_size", n)}
+                    />
+                  </div>
+                  <p className="text-[12px] leading-relaxed text-muted-foreground">
+                    A count&apos;s other settings keep what is stored: the days a counted record is kept for later pulls, the most a search Clay
+                    dropped may have read to be read again, and the disk line (the database and its WAL), which is set with the database session.
+                  </p>
                   <p className="text-[12px] leading-relaxed text-muted-foreground">
                     Find Companies also needs company pulls on for the client; Find People needs people runs and company pulls on. Clay
                     returns no emails, so every person goes to the email finders. The Clay key is set on the enrich-worker only, never here.

@@ -21,9 +21,19 @@
 // least N match" when answers were lost: a page Clay served can't be asked for again), or that it stopped at its size
 // with Clay having more; a Find People pull's row also lists its job types. No imports but types and the Clay labels
 // (constants): the sheet and the tests read it.
+//
+// And the count card, "How many match?" (C10 step 4, migration 166), above the Pull card on Find Companies and on Find
+// People in its places: Clay can't count without reading, so a count reads every match into our own list and writes
+// no row; its words are here: why Count matches can't go now (the switches and the counts' own, 166, the worker and
+// clay_count, the pause, the plan, a pull or count going, the disk line, the reserve), the allowance and the check-in
+// under the button, the live progress (by search and job type), the result (exact or at least N, each record by where
+// it landed), what came back twice, a search Clay dropped, the results used and left, the examples read free from the
+// list, the Add estimate (marked as one: adding is step 5's), Keep counting / Stop here at the check-in, Continue
+// counting, the waits and the confirms. On Find People at its companies (run 2) the card is run 2's free count, read
+// from the client's own tables.
 
 import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";
-import type { ClayAtCompaniesView, ClayMode, ClayQuotaView, ClayRunView, ClaySearchSetup, ClayWho } from "./types";
+import type { ClayAtCompaniesView, ClayCountView, ClayMode, ClayQuotaView, ClayRunView, ClaySearchSetup, ClayWho } from "./types";
 
 const fmt = (n: number | null | undefined) => (n ?? 0).toLocaleString("en-US");
 const plural = (n: number, one: string, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
@@ -140,7 +150,8 @@ function openWords(open: ClayRunView, run2: boolean) {
  * switches, the mode (the worker, the key), Clay's pause, the plan not read. Then the choice's own: run 1's plan
  * blockers; or run 2's plan not read, a worker that doesn't run it, its blockers (its parts, no company that
  * qualifies, the companies not counted in time), never run 1's. Then a pull going (one Find People pull a client at a
- * time, run 1 or run 2), the size, and the reserve. Run 1's reasons, words and order are as before the choice.
+ * time, run 1 or run 2), a count going (C10 step 4: it holds the same slot), the size, and the reserve. Run 1's reasons,
+ * words and order are as before the choice.
  */
 export function startRefusal({
   setup,
@@ -149,6 +160,7 @@ export function startRefusal({
   size,
   quota: q,
   runs,
+  count = null,
 }: {
   setup: ClaySearchSetup;
   who: ClayWho;
@@ -157,6 +169,8 @@ export function startRefusal({
   /** The allowance of the mode chosen. */
   quota: ClayQuotaView | null;
   runs: ClayRunView[];
+  /** The newest count of this kind (C10 step 4): one going holds the client's one slot of the kind, as a pull does. */
+  count?: Pick<ClayCountView, "status"> | null;
 }): string | null {
   const run2 = isRun2(setup, who);
   const at = run2 ? setup.atCompanies : null;
@@ -176,6 +190,7 @@ export function startRefusal({
     (setup.planError ? `The plan could not be read: ${setup.planError}` : null) ??
     own ??
     (open ? openWords(open, run2) : null) ??
+    (isCountOpen(count) ? COUNT_GOING_FOR_PULL : null) ??
     (!Number.isInteger(size) || size < 1 || size > max ? `The size is a whole number from 1 to ${fmt(max)}.` : null) ??
     (tooBig ? `A pull of ${fmt(size)} would leave under ${q?.reservePct}% of Clay's search results for this period. The largest pull now is ${fmt(q?.largest)}.` : null)
   );
@@ -404,4 +419,395 @@ export function lastAtWords(r: ClayRunView): string {
   const parts = runParts(r).filter((p) => !p.startsWith("query "));
   const said = parts.join(", ");
   return `Last pull at its companies (${day(r.finished_at ?? r.created_at)}): ${said.charAt(0).toLowerCase()}${said.slice(1)}.${r.stop_reason ? ` ${r.stop_reason}` : ""}`;
+}
+
+// ── The count card (C10 step 4): How many match? ────────────────────────────
+
+/** The card's title. */
+export const COUNT_TITLE = "How many match?";
+
+/** A pull's Start while a count of the kind is going (they share the client's one slot). */
+export const COUNT_GOING_FOR_PULL = "A count for this client is going, and a pull shares its one slot. Cancel the count or let it finish first.";
+
+/** Is a count going (queued or running)? */
+export const isCountOpen = (c: Pick<ClayCountView, "status"> | null | undefined) => Boolean(c) && (c?.status === "queued" || c?.status === "running");
+
+const nounOf = (kind: ClayCountView["kind"], n: number) => (kind === "people" ? (n === 1 ? "person" : "people") : n === 1 ? "company" : "companies");
+
+/** The card's lead: Clay can't count without reading; what a count spends, and what it doesn't. */
+export function countIntro(tag: string): string {
+  return (
+    `Clay can't count without reading. Counting reads every match into our own list, and Clay counts each one as one of this period's search ` +
+    `results, the same as a pull, even ones ${tag} already has. Nothing goes into ${tag}'s tables and nothing else is paid for: adding what was ` +
+    `counted comes in a later step, and will use no more Clay search results.`
+  );
+}
+
+/** Count matches' own words: when it stops to ask, or (a check-in at the ceiling) the most it reads. */
+export function countButtonWords(n: { check_in: number; ceiling: number }): string {
+  return n.check_in >= n.ceiling
+    ? `Count matches (reads at most ${fmt(n.ceiling)} Clay search results)`
+    : `Count matches (asks you after ${fmt(n.check_in)} Clay search results)`;
+}
+
+/** The line under the button: the results left, what is kept back, and where a count stops to ask and stops for good. */
+export function countAllowanceWords(q: ClayQuotaView | null | undefined, n: { check_in: number; ceiling: number; search_max: number }): string {
+  const rules =
+    n.check_in >= n.ceiling
+      ? `One count never reads more than ${fmt(n.ceiling)}.`
+      : `Once a count has read ${fmt(n.check_in)}, it stops at the end of the search it is on (at most ${fmt(n.search_max)} in one search) and asks ` +
+        `before going on, and one count never reads more than ${fmt(n.ceiling)}.`;
+  if (!q?.known) {
+    return `Clay's search results left this period: not read yet (a count's first page asks for 25 to learn them). ${rules}`;
+  }
+  const kept = Math.ceil(((q.limit ?? 0) * q.reservePct) / 100);
+  return (
+    `${fmt(q.remaining)} of ${fmt(q.limit)} Clay search results are left this period${q.resetsAt ? ` (it resets on ${day(q.resetsAt)})` : ""}. ` +
+    `${fmt(kept)} are always kept back. ${rules}`
+  );
+}
+
+/**
+ * Why Count matches can't go now, in plain words (the first reason), or null: the count card not read; the switches
+ * and the counts' own switch and client list; migration 166; the mode (the worker, its key or demo, and its heartbeat
+ * listing clay_count); Clay's pause; the plan not read, or its blockers; a count or a pull of this kind going (one
+ * slot a client and kind); the disk line; the reserve (the check-in past the room above it).
+ */
+export function countRefusal({
+  setup,
+  mode,
+  quota: q,
+  runs,
+  count,
+}: {
+  setup: ClaySearchSetup;
+  mode: ClayMode;
+  quota: ClayQuotaView | null;
+  runs: ClayRunView[];
+  count: Pick<ClayCountView, "status"> | null;
+}): string | null {
+  const c = setup.count;
+  if (!c) return setup.countError ? `The count could not be read: ${setup.countError}` : "The count could not be read.";
+  const n = c.numbers.check_in;
+  const tooBig = q?.known && q.largest != null && n > q.largest;
+  return (
+    c.blocked?.error ??
+    (!c.migrated ? "Clay counts need migration 166, which is not applied yet." : null) ??
+    (!c.modes[mode].ready ? c.modes[mode].why : null) ??
+    (q?.pause ? pauseWords(q.pause) : null) ??
+    (setup.planError ? `The plan could not be read: ${setup.planError}` : null) ??
+    (setup.plan?.blockers.length ? setup.plan.blockers.join(" ") : null) ??
+    (isCountOpen(count) ? "A count for this client is going. Cancel it or let it finish first." : null) ??
+    (runs.some(isOpen) ? "A pull for this client is going, and a count shares its one slot. Cancel the pull or let it finish first." : null) ??
+    c.disk.why ??
+    (tooBig
+      ? `A count that reads ${fmt(n)} before it stops to ask would leave under ${q?.reservePct}% of Clay's search results for this period. The most a count can read now is ${fmt(q?.largest)}.`
+      : null)
+  );
+}
+
+/** The question Count matches asks first. */
+export function countConfirm({ tag, kind, mode, numbers: n }: { tag: string; kind: ClayCountView["kind"]; mode: ClayMode; numbers: { check_in: number; ceiling: number } }): string {
+  const what = kind === "people" ? "people in its places" : "companies";
+  const madeUp = mode === "demo" ? " (made up)" : "";
+  const most = n.check_in >= n.ceiling ? `at most ${fmt(n.ceiling)}` : `up to ${fmt(n.check_in)} before it asks you, and at most ${fmt(n.ceiling)} in all`;
+  return (
+    `Count every match of ${tag}'s ${what} on Clay${madeUp}? Each match Clay returns is one of this period's search results (${most}), ` +
+    `whether or not ${tag} already has it. Nothing is added to ${tag}'s tables.`
+  );
+}
+
+/** How long a count has been at it, in words: "less than a minute so far", "2 minutes so far", "1 hour 5 minutes so far". */
+export function countSoFarWords(startedAt: string | null | undefined, now: number = Date.now()): string | null {
+  if (!startedAt) return null;
+  const m = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 60_000));
+  if (!Number.isFinite(m)) return null;
+  if (m < 1) return "less than a minute so far";
+  if (m < 60) return `${plural(m, "minute")} so far`;
+  const h = Math.floor(m / 60);
+  return `${plural(h, "hour")}${m % 60 ? ` ${plural(m % 60, "minute")}` : ""} so far`;
+}
+
+/** Where a count's records landed, in words, after its head (new, in the tables, the same as another match, and the rest). */
+function landedParts(v: ClayCountView, tag: string): string[] {
+  const c = v.card;
+  return [
+    `${fmt(c.counted)} new to ${tag}`,
+    c.in_tables ? `${fmt(c.in_tables)} already in ${tag}'s tables` : "",
+    c.web ? `${fmt(c.web)} sharing a web address with another match` : "",
+    c.person ? `${fmt(c.person)} the same person as another match` : "",
+    c.seen_before ? `${fmt(c.seen_before)} from an earlier Clay pull` : "",
+    c.over_room ? `${fmt(c.over_room)} past ${c.per_company ? fmt(c.per_company) : "the people"} at one company` : "",
+    c.no_company ? `${fmt(c.no_company)} with no company` : "",
+    c.no_id ? `${fmt(c.no_id)} with no Clay id` : "",
+  ].filter(Boolean);
+}
+
+/** Whether Clay has more for a count going: it has read something and a search is still to end. */
+function countHasMore(v: ClayCountView): boolean {
+  if (v.status !== "running" || !(v.card.used > 0)) return false;
+  for (let i = 0; i < v.queries; i++) if (!v.ended?.[String(i)]) return true;
+  return false;
+}
+
+/**
+ * A count going, in one line (C10 step 4): "Counting: 4,100 found so far · 3,950 new to TAG · 150 already in TAG's
+ * tables · Clay has more · 2 minutes so far"; queued, "Queued", what it has so far if it was put back in the queue.
+ */
+export function countLiveWords(v: ClayCountView, tag: string, now: number = Date.now()): string {
+  const head = v.status === "running" ? "Counting" : "Queued";
+  if (v.status !== "running" && !(v.card.used > 0)) return `${head}: the worker starts it within a minute or so.`;
+  const parts = [`${fmt(v.card.matches)} found so far`, ...landedParts(v, tag), countHasMore(v) ? "Clay has more" : "", countSoFarWords(v.started_at, now) ?? ""];
+  return `${head}: ${parts.filter(Boolean).join(" · ")}`;
+}
+
+/**
+ * A count's searches by job type (Find People in its places: each role's searches, in the client's order) or by search
+ * (Find Companies with more than one), in one line: each one's results read, then "(all)" once its searches ended with
+ * Clay having no more ("Clay had no more" when results may be missing), "so far, Clay has more" while it is read,
+ * "Clay has more" when it was cut short, "next" for the next one while the count goes and "not read yet" after it
+ * ("not read" once it has stopped). Null with a single search or job type, or before its first page.
+ */
+export function countBySearchWords(v: ClayCountView): string | null {
+  if (!v.read && !v.ended) return null;
+  const roles = v.kind === "people" && Array.isArray(v.query_roles) && v.query_roles.length === v.queries ? v.query_roles : null;
+  const groups: Array<{ name: string; at: number[] }> = [];
+  for (let i = 0; i < v.queries; i++) {
+    const key = roles ? roles[i]?.role ?? null : String(i);
+    if (key === null) return null;
+    let g = groups.find((x) => x.name === (roles ? roles[i]?.label || key.replace(/_/g, " ") : `search ${i + 1}`));
+    if (!g) groups.push((g = { name: roles ? roles[i]?.label || key.replace(/_/g, " ") : `search ${i + 1}`, at: [] }));
+    g.at.push(i);
+  }
+  if (groups.length < 2) return null;
+  const open = isCountOpen(v);
+  const missing = v.card.missing > 0;
+  let nextSaid = false;
+  const parts = groups.map((g) => {
+    const read = g.at.reduce((n, i) => n + (Number(v.read?.[String(i)]) || 0), 0);
+    const name = g.name.charAt(0).toUpperCase() + g.name.slice(1);
+    const endedOf = (i: number) => v.ended?.[String(i)] ?? null;
+    if (g.at.every((i) => endedOf(i) === "no_more_results")) return missing ? `${name} ${fmt(read)}, Clay had no more` : `${name} ${fmt(read)} (all)`;
+    if (open && g.at.includes(v.query_at)) return read > 0 ? `${name} ${fmt(read)} so far, Clay has more` : `${name}: reading now`;
+    if (read > 0 || g.at.some((i) => endedOf(i) !== null)) return `${name} ${fmt(read)}, Clay has more`;
+    if (!open) return `${name}: not read`;
+    if (!nextSaid) {
+      nextSaid = true;
+      return `${name}: next`;
+    }
+    return `${name}: not read yet`;
+  });
+  return `${roles ? "By job type" : "By search"}: ${parts.join(" · ")}`;
+}
+
+/**
+ * A count once it has stopped, in one line: "6,242 companies match · 5,982 new to TAG · ..." when every search was
+ * read to its end with nothing missing, else "At least N match · ..." (it stopped early, or a search ended at a limit
+ * Clay stopped it at, or results may be missing), then where each record landed.
+ */
+export function countResultWords(v: ClayCountView, tag: string): string {
+  const c = v.card;
+  const head = c.exact
+    ? `${fmt(c.matches)} ${nounOf(v.kind, c.matches)} ${c.matches === 1 ? "matches" : "match"}`
+    : `At least ${fmt(c.matches)} ${nounOf(v.kind, c.matches)} ${c.matches === 1 ? "matches" : "match"}`;
+  return [head, ...landedParts(v, tag)].join(" · ");
+}
+
+/**
+ * Results Clay returned that were not new records: the same record again (a person under a second job type, or a
+ * search Clay dropped read again from the top) or twice on one page. Counted once here, but Clay counted each one.
+ */
+export function countAgainWords(v: ClayCountView): string | null {
+  const c = v.card;
+  const n = c.same_record + c.twice;
+  if (!n) return null;
+  const these = v.queries > 1 ? `these ${fmt(v.queries)} searches` : "this search";
+  const why =
+    v.kind === "people" && !c.dropped.length && v.queries > 1
+      ? "came back under a second job type"
+      : c.dropped.length
+        ? "came back a second time (read again after Clay dropped a search, or in a second search)"
+        : "came back a second time";
+  return `Clay returned ${plural(c.fetched, "result")} for ${these}. ${fmt(n)} ${nounOf(v.kind, n)} ${why}. They're counted once here, but Clay counted each one.`;
+}
+
+/** A count's search by name: a people count's job type ("the Owner or CEO search"), else "search N" (or "the search"). */
+function countSearchNameOf(v: ClayCountView, q: number): string {
+  const label = v.kind === "people" ? v.query_roles?.[q]?.label : null;
+  if (label) return `the ${label} search`;
+  return v.queries > 1 ? `search ${fmt(q + 1)}` : "the search";
+}
+
+/**
+ * The searches Clay dropped (404) and that were read again from the top: each with what it had read then. A search a
+ * count stopped at instead (its stop code remake) is in its stop words.
+ */
+export function countDroppedWords(v: ClayCountView): string[] {
+  const what = v.kind === "people" ? "people" : "companies";
+  return v.card.dropped
+    .filter((d) => !(v.card.stop_code === "remake" && d.query === v.query_at))
+    .map(
+      (d) =>
+        `Clay dropped ${countSearchNameOf(v, d.query)} after ${fmt(d.read)} ${what}. It was started again from the top, so Clay counted what it returned again. Each is still counted once here.`
+    );
+}
+
+/** The results a count used and those left: "Counted on 16 December 2026. This count used 6,242 Clay search results; 967,541 are left this period." */
+export function countUsedWords(v: ClayCountView, q: ClayQuotaView | null | undefined): string {
+  const c = v.card;
+  const lost = c.lost ? ` (and possibly ${fmt(c.lost)} more, in answers that were lost)` : "";
+  const left = q?.known && q.remaining != null ? `; ${fmt(q.remaining)} are left this period` : "";
+  const used = `${plural(c.fetched, "Clay search result")}${lost}${left}`;
+  return isCountOpen(v) ? `So far this count has used ${used}.` : `Counted on ${day(v.finished_at ?? v.created_at)}. This count used ${used}.`;
+}
+
+/** The check-in's question, with the ceiling Keep counting raises it to (the setting now). */
+export function countCheckInWords(v: ClayCountView, ceiling: number): string {
+  return (
+    `At least ${fmt(v.card.matches)} match so far, and Clay has more. Going on uses one more Clay search result for each match, up to ` +
+    `${fmt(ceiling)} in all. Clay doesn't say how long it keeps a search: if it has dropped this one, counting starts it again from the top and ` +
+    `those results count again. What was counted stays in the list either way.`
+  );
+}
+
+/** A time of day, in the person's own clock: "3:15 PM". */
+const timeOf = (iso: string) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+
+/**
+ * Why a count going waits, or null: Clay paused after a 402 ("Waiting: ..." in its pause's words), or a slice that
+ * failed and is tried again later ("Waiting: <why>. Trying again at 3:15 PM (try 3 of 12).").
+ */
+export function countWaitWords(v: ClayCountView): string | null {
+  if (!isCountOpen(v)) return null;
+  if (v.waiting?.why) return `Waiting: ${v.waiting.why}`;
+  const t = v.card.tries;
+  if (t.failed > 0 && v.last_error) {
+    return `Waiting: ${v.last_error.trim().replace(/[.\s]+$/, "")}. Trying again at ${timeOf(v.next_try_at)} (try ${fmt(t.failed + 1)} of ${fmt(t.most)}).`;
+  }
+  return null;
+}
+
+/**
+ * What the card offers a count that has stopped (the route decides, in words, whether it may): Keep counting and Stop
+ * here at its check-in; Continue counting where something is left to read and the most it may read is not used up
+ * ("Continue counting anyway" after Clay dropped a search it had read much of); nothing once every search was read to
+ * its end, or while it goes. `ceiling`: the setting now (Continue after Stop here, or at the ceiling, reads on to it).
+ */
+export function countNext(v: ClayCountView, ceiling: number): { keep: boolean; stop: boolean; cont: string | null } {
+  const none = { keep: false, stop: false, cont: null };
+  if (isCountOpen(v) || v.query_at >= v.queries) return none;
+  const c = v.card;
+  if (v.status === "stopped" && c.stop_code === "check_in") return { keep: true, stop: true, cont: null };
+  if (c.stop_code === "by_you" || c.stop_code === "ceiling") return ceiling > c.used ? { ...none, cont: "Continue counting" } : none;
+  if (c.used >= c.most) return none;
+  return { ...none, cont: c.stop_code === "remake" ? "Continue counting anyway" : "Continue counting" };
+}
+
+/** The question Keep counting or Continue counting asks first. */
+export function countContinueConfirm(v: ClayCountView, { keep, ceiling }: { keep: boolean; ceiling: number }): string {
+  const c = v.card;
+  if (c.stop_code === "remake") {
+    const read = c.dropped.find((d) => d.query === v.query_at)?.read ?? 0;
+    return `Continue counting anyway? Clay dropped this search, so it is read again from the top: about ${fmt(read)} of Clay's search results are used again, and every match after them costs one more.`;
+  }
+  const most = keep || c.stop_code === "by_you" || c.stop_code === "ceiling" ? ceiling : c.most;
+  return `${keep ? "Keep counting" : "Continue counting"}? It reads on from where it stopped, one more Clay search result for each match, up to ${fmt(most)} in all.`;
+}
+
+/** The question Cancel asks first, for a count. */
+export const COUNT_CANCEL_CONFIRM =
+  "Cancel this count? Nothing more is asked of Clay. A page Clay already answered is still read into the list, what was counted stays there, and Continue counting reads on later.";
+
+/** The examples' columns, by kind: a company as its row would hold it, a person by the job they were matched on. */
+export const COUNT_EXAMPLE_COLUMNS: Record<ClayCountView["kind"], ReadonlyArray<{ key: string; label: string }>> = {
+  companies: [
+    { key: "name", label: "Company" },
+    { key: "website", label: "Website" },
+    { key: "office", label: "Head office" },
+    { key: "employees", label: "Employees" },
+    { key: "industry", label: "Industry" },
+  ],
+  people: [
+    { key: "name", label: "Name" },
+    { key: "title", label: "Job title" },
+    { key: "company", label: "Company" },
+    { key: "place", label: "Lives in" },
+  ],
+};
+
+/** The examples' heading, or null with none. */
+export function countExamplesHead(v: ClayCountView): string | null {
+  if (!v.examples?.length) return null;
+  return `Examples from the count, ${fmt(v.examples.length)} of the ${fmt(v.card.counted)} new. They are kept in our own list, so reading them used no Clay search result.`;
+}
+
+/**
+ * What adding one new record costs, from one client's December 2026 rows (C10's plan: its measured costs per Clay result,
+ * the people's with the company rows built for them, turned per new record, and the database's own memory of each row
+ * added): OpenAI dollars, paid email-finder and checker calls, kB of database space (WAL aside) and worker-hours a
+ * thousand. `leftOut`: about how many new ones never became leads on those rows, and why. Estimates only: vendor prices
+ * aren't recorded, and every client's rows differ.
+ */
+export const ADD_ESTIMATE: Record<ClayCountView["kind"], { openaiUsd: number; paidCalls: number; kb: number; hoursPer1000: number; leftOut: string }> = {
+  companies: { openaiUsd: 0.0401, paidCalls: 1.16, kb: 74.7, hoursPer1000: 0.34, leftOut: "about 1 in 6 new companies was left out by the client's rules or had no working website" },
+  people: { openaiUsd: 0.0276, paidCalls: 2.53, kb: 67.3, hoursPer1000: 0.32, leftOut: "about 1 in 3 new people was left out by the client's rules or was already in the database" },
+};
+
+/** A number as an estimate says it: whole under 100, else to two figures (6,927 is 6,900; 42,922 is 43,000). */
+export function aboutNumber(x: number): number {
+  const n = Math.round(Math.max(0, x));
+  if (n < 100) return n;
+  const p = 10 ** (String(n).length - 2);
+  return Math.round(n / p) * p;
+}
+
+/** Dollars, space and time as an estimate says them. */
+const aboutUsd = (x: number) => (x < 1 ? "under $1" : `about $${fmt(aboutNumber(x))}`);
+const aboutSpace = (kb: number) => {
+  const gb = kb / 1e6;
+  if (gb >= 10) return `about ${fmt(aboutNumber(gb))} GB`;
+  if (gb >= 0.1) return `about ${(Math.round(gb * 10) / 10).toLocaleString("en-US")} GB`;
+  return `about ${fmt(Math.max(1, aboutNumber(kb / 1e3)))} MB`;
+};
+const aboutTime = (hours: number) => {
+  if (hours < 1) return `about ${plural(Math.max(1, Math.round(hours * 60)), "minute")}`;
+  return `about ${plural(aboutNumber(hours), "hour")}`;
+};
+
+/**
+ * The Add estimate for what a count found new, marked as an estimate (C10 step 4: adding itself is step 5's): what each
+ * new company or person would then go through, and about how much OpenAI, how many paid finder and checker calls, how
+ * much database space and how long of the worker that is (ADD_ESTIMATE); for people, the companies they work at that the
+ * client doesn't have yet, which would be added too. Null with nothing new.
+ */
+export function countAddEstimateWords(v: ClayCountView, tag: string): string | null {
+  const n = v.card.counted;
+  if (!n) return null;
+  const e = ADD_ESTIMATE[v.kind];
+  const costs = `${aboutUsd(n * e.openaiUsd)} of OpenAI, about ${fmt(aboutNumber(n * e.paidCalls))} paid email-finder and checker calls, ${aboutSpace(n * e.kb)} of database space and ${aboutTime((n * e.hoursPer1000) / 1000)} of the worker`;
+  const later = "Adding them comes in a later step and uses no more Clay search results.";
+  if (v.kind === "people") {
+    const cos = v.companies?.new
+      ? ` They work at about ${fmt(v.companies.new)} ${v.companies.new === 1 ? "company" : "companies"} ${tag} doesn't have yet, which would be added too.`
+      : "";
+    return (
+      `If the ${plural(n, "new person", "new people")} were added:${cos} Each new person gets the free database check first, then the email finders: ` +
+      `from one client's December rows that is ${costs}. On those rows ${e.leftOut}. These are estimates. ${later}`
+    );
+  }
+  return (
+    `If the ${plural(n, "new company", "new companies")} were added, each would go through the usual steps: website, general emails and decision ` +
+    `makers. From one client's December rows that is ${costs}. On those rows ${e.leftOut}. These are estimates. ${later}`
+  );
+}
+
+/** Run 2's free count (Find People at its companies): read from the client's own tables, no Clay search result used. */
+export function atFreeCountWords(at: Pick<ClayAtCompaniesView, "counts" | "askedMost">, tag: string): string | null {
+  if (!at.counts) return null;
+  const k = at.counts.ready;
+  return (
+    `${fmt(k)} of ${tag}'s companies ${k === 1 ? "has" : "have"} no good lead yet and ${k === 1 ? "qualifies" : "qualify"} now. Asking Clay about them uses about one ` +
+    `result for every four companies (the pilot client's). One pull asks about at most ${fmt(at.askedMost)} of them. This number is free: it is read from ` +
+    `${tag}'s own tables, with no Clay search result used.`
+  );
 }

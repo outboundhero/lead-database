@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ChevronDown, ChevronRight, Loader2, Play, RefreshCw, Square, Table2, Unlock } from "lucide-react";
+import { ChevronDown, ChevronRight, Hash, Loader2, Play, RefreshCw, Square, Table2, Unlock } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -12,10 +12,15 @@ import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
 import { Card, fmt } from "@/components/companies/pull-panel";
 import { LinkedinSettingsCard } from "@/components/aiark/linkedin-settings-card";
 import {
-  atAskLines, atSizeWords, day, isAtCompanies, isOpen, isRun2, jobTypeWords, largestPull, lastAtWords, pauseWords, qualifyWords, readToEnd, runChip, runLabel,
-  runParts, runPct, runSizeWords, startBody, startConfirm, startRefusal, TITLE_MODE, WHO_CHOICES, WHO_DEFAULT, whoHint,
+  atAskLines, atFreeCountWords, atSizeWords, COUNT_CANCEL_CONFIRM, COUNT_EXAMPLE_COLUMNS, COUNT_TITLE, countAddEstimateWords, countAgainWords,
+  countAllowanceWords, countBySearchWords, countButtonWords, countCheckInWords, countConfirm, countContinueConfirm, countDroppedWords, countExamplesHead,
+  countIntro, countLiveWords, countNext, countRefusal, countResultWords, countUsedWords, countWaitWords, day, isAtCompanies, isCountOpen, isOpen, isRun2,
+  jobTypeWords, largestPull, lastAtWords, pauseWords, qualifyWords, readToEnd, runChip, runLabel, runParts, runPct, runSizeWords, startBody, startConfirm,
+  startRefusal, TITLE_MODE, WHO_CHOICES, WHO_DEFAULT, whoHint,
 } from "@/lib/clay/sheet";
-import type { ClayAtCompaniesView, ClayKind, ClayMode, ClayQuotaView, ClayRunView, ClayRunsPoll, ClaySearchSetup, ClayWho } from "@/lib/clay/types";
+import type {
+  ClayAtCompaniesView, ClayCountView, ClayKind, ClayMode, ClayQuotaView, ClayRunView, ClayRunsPoll, ClaySearchSetup, ClayWho,
+} from "@/lib/clay/types";
 
 // The Clay searches panel of a client on the Clay tab (migration 158): "Find
 // Companies from LinkedIn (Clay)", into the client's Companies (pipeline)
@@ -40,8 +45,19 @@ import type { ClayAtCompaniesView, ClayKind, ClayMode, ClayQuotaView, ClayRunVie
 // use, what Clay will be asked and why it can't start). Both start from the
 // same route under the same rules; the pulls list says which each one was,
 // run 2's with its own counts.
+// Above the Pull card, the count card, "How many match?" (C10 step 4,
+// migration 166; its words in src/lib/clay/sheet.ts): Count matches reads
+// every match into our own list and writes no row (POST
+// /api/clay/search/count), with its progress while it goes (by search and job
+// type), its result once it stops (exact or at least N, each record by where
+// it landed), the results used and left, a few counted records read free from
+// the list, the Add estimate (an estimate: adding is step 5's), Keep counting
+// and Stop here at its check-in, Continue counting and Cancel. Refused, in
+// words, until the counts' switch is on for the client and the worker's
+// heartbeat lists clay_count. On Find People at its companies (run 2) the card
+// is run 2's free count, read from the client's own tables.
 // Read when it opens and polled only while it is open: every 5 s while a pull
-// is going, else every 20 s; a hung request is given up after 30 s.
+// or a count is going, else every 20 s; a hung request is given up after 30 s.
 
 const ABOUT: Record<ClayKind, string> = {
   companies:
@@ -151,6 +167,9 @@ function Body({ kind, tag, onChanged, initialWho }: { kind: ClayKind; tag: strin
   const [setup, setSetup] = useState<ClaySearchSetup | null>(null);
   const [runs, setRuns] = useState<ClayRunView[]>([]);
   const [quota, setQuota] = useState<ClaySearchSetup["quota"] | null>(null);
+  // The newest count of this kind (C10 step 4): the setup's has its examples once it has stopped; the poll's only its
+  // numbers, so the examples read are kept while the poll says the same count is where it was.
+  const [count, setCount] = useState<ClayCountView | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Find People only: who a pull looks for, today's pull unless a manager picks run 2 (each time the sheet opens), or
   // the view it was opened at (the one pull's run 2: at its companies).
@@ -167,23 +186,31 @@ function Body({ kind, tag, onChanged, initialWho }: { kind: ClayKind; tag: strin
     setSetup(r.body);
     setRuns(r.body.runs);
     setQuota(r.body.quota);
+    setCount(r.body.count?.latest ?? null);
   }, [q]);
 
   useEffect(() => {
     load();
   }, [load]);
 
-  const going = runs.some(isOpen);
+  const going = runs.some(isOpen) || isCountOpen(count);
   const tick = useCallback(async () => {
     const r = await getJson<ClayRunsPoll>(`/api/clay/search/runs?${q}`);
     if (r.body) {
+      const polled = r.body.count ?? null;
       setRuns(r.body.runs);
       setQuota(r.body.quota);
+      setCount((prev) =>
+        polled && prev && prev.id === polled.id && prev.status === polled.status && prev.finished_at === polled.finished_at
+          ? { ...polled, examples: prev.examples, companies: prev.companies }
+          : polled
+      );
     }
   }, [q]);
   usePoll(setup !== null, going, tick);
 
-  // A pull that ends: the Clay tab's tables and the plan (its held domains) are read again.
+  // A pull or a count that ends: the Clay tab's tables and the plan (its held domains) are read again, and a count's
+  // examples with it.
   const was = useRef(false);
   useEffect(() => {
     if (was.current && !going) {
@@ -239,6 +266,12 @@ function Body({ kind, tag, onChanged, initialWho }: { kind: ClayKind; tag: strin
   return (
     <div className="flex flex-col gap-4 px-4 pb-8">
       {setup.kind === "people" && <WhoPicker tag={tag} who={who} onPick={setWho} />}
+      {/* How many match? (C10 step 4): a count on Find Companies and Find People in its places; run 2's free count at its companies */}
+      {run2 ? (
+        <AtFreeCountCard setup={setup} />
+      ) : (
+        <CountCard setup={setup} quota={quota ?? setup.quota} runs={runs} count={count} onCount={setCount} onReload={load} />
+      )}
       {/* keyed: each choice starts at its own size and mode */}
       <PullCard
         key={who}
@@ -246,6 +279,7 @@ function Body({ kind, tag, onChanged, initialWho }: { kind: ClayKind; tag: strin
         who={who}
         quota={quota ?? setup.quota}
         runs={runs}
+        count={count}
         onStarted={(run) => {
           setRuns((rs) => [run, ...rs.filter((r) => r.id !== run.id)]);
           onChanged();
@@ -319,6 +353,7 @@ function PullCard({
   who,
   quota,
   runs,
+  count,
   onStarted,
   onReload,
 }: {
@@ -327,6 +362,8 @@ function PullCard({
   who: ClayWho;
   quota: ClaySearchSetup["quota"];
   runs: ClayRunView[];
+  /** The newest count of this kind: one going holds the client's one slot of the kind (C10 step 4). */
+  count: ClayCountView | null;
   onStarted: (run: ClayRunView) => void;
   onReload: () => void;
 }) {
@@ -344,7 +381,7 @@ function PullCard({
   const last = runs.find((r) => !isOpen(r) && isAtCompanies(r) === run2) ?? null;
   // The first reason a Start can't go, in plain words: the switches, the worker, Clay's pause and reserve for both
   // choices; run 1's plan blockers, or run 2's own (src/lib/clay/sheet.ts).
-  const why = startRefusal({ setup, who, mode, size, quota: q, runs });
+  const why = startRefusal({ setup, who, mode, size, quota: q, runs, count });
   // Run 2: what a pull of this size asks about and would likely use.
   const sizeWords = at ? atSizeWords(at, size) : null;
 
@@ -507,6 +544,259 @@ function PullCard({
           )}
         </div>
       </div>
+    </Card>
+  );
+}
+
+// ── How many match? (C10 step 4) ─────────────────────────────────────────────
+
+/** A count's state on its chip. */
+const COUNT_STATUS: Record<string, { label: string; cls: string }> = {
+  queued: { label: "Queued", cls: "bg-muted text-muted-foreground" },
+  running: { label: "Counting", cls: "bg-primary/12 text-primary" },
+  done: { label: "Done", cls: "bg-[var(--success)]/15 text-[var(--success)]" },
+  check_in: { label: "Asks you", cls: "bg-[var(--warning)]/15 text-[var(--warning)]" },
+  stopped: { label: "Stopped", cls: "bg-[var(--warning)]/15 text-[var(--warning)]" },
+  error: { label: "Failed", cls: "bg-destructive/12 text-destructive" },
+  cancelled: { label: "Cancelled", cls: "bg-muted text-muted-foreground" },
+};
+
+/**
+ * The count card: Count matches (a count reads every match into our own list and writes no row), and the newest count
+ * of this kind: its progress while it goes, its result once it stops, the results used and left, its examples, the Add
+ * estimate, and what it offers next (Keep counting / Stop here at its check-in, Continue counting, Cancel).
+ */
+function CountCard({
+  setup,
+  quota,
+  runs,
+  count,
+  onCount,
+  onReload,
+}: {
+  setup: ClaySearchSetup;
+  quota: ClaySearchSetup["quota"];
+  runs: ClayRunView[];
+  count: ClayCountView | null;
+  /** A count started, stopped, continued or cancelled: the card shows it as the route answered. */
+  onCount: (count: ClayCountView) => void;
+  onReload: () => void;
+}) {
+  const c = setup.count;
+  const [mode, setMode] = useState<ClayMode>(c?.modes.live.ready || !c?.modes.demo.ready ? "live" : "demo");
+  const [busy, setBusy] = useState<string | null>(null);
+  const q = mode === "demo" ? quota.demo : quota.live;
+  const why = countRefusal({ setup, mode, quota: q, runs, count });
+
+  const post = async (what: string, url: string, body: Record<string, unknown>, done: string) => {
+    setBusy(what);
+    try {
+      const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        // The plan changed since the sheet read it: read the sheet again.
+        if (j.changed) onReload();
+        throw new Error(j.error ?? `Could not ${what}`);
+      }
+      toast.success(done);
+      if (j.count) onCount(j.count as ClayCountView);
+      else onReload();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : `Could not ${what}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (!c) {
+    return (
+      <Card title={COUNT_TITLE}>
+        <p className="text-[13px] text-muted-foreground">{setup.countError ? `The count could not be read: ${setup.countError}` : "Not read yet."}</p>
+      </Card>
+    );
+  }
+
+  const start = () => {
+    if (!window.confirm(countConfirm({ tag: setup.tag, kind: setup.kind, mode, numbers: c.numbers }))) return;
+    post("count", "/api/clay/search/count", { tag: setup.tag, kind: setup.kind, mode, version: setup.plan?.version }, "Count queued: the worker reads Clay a page at a time.");
+  };
+
+  return (
+    <Card
+      title={COUNT_TITLE}
+      sub={mode === "demo" ? `Demo: made-up ${setup.kind === "people" ? "people" : "companies"}, nothing is asked of Clay.` : undefined}
+    >
+      <div className="space-y-3 text-[13px]">
+        <p className="text-muted-foreground">{countIntro(setup.tag)}</p>
+        {count && (
+          <CountNow
+            tag={setup.tag}
+            count={count}
+            quota={count.mode === "demo" ? quota.demo : quota.live}
+            ceiling={c.numbers.ceiling}
+            busy={busy}
+            onCancel={() => {
+              if (window.confirm(COUNT_CANCEL_CONFIRM)) post("cancel the count", "/api/clay/search/runs/cancel", { id: count.id }, "Count cancelled");
+            }}
+            onKeep={() => {
+              if (window.confirm(countContinueConfirm(count, { keep: true, ceiling: c.numbers.ceiling }))) {
+                post("keep counting", "/api/clay/search/runs/continue", { id: count.id, keep: true }, "Counting goes on");
+              }
+            }}
+            onStop={() => post("stop here", "/api/clay/search/count/stop", { id: count.id }, "Stopped here: what was counted stays in the list")}
+            onContinue={() => {
+              if (window.confirm(countContinueConfirm(count, { keep: false, ceiling: c.numbers.ceiling }))) {
+                post("continue counting", "/api/clay/search/runs/continue", { id: count.id }, "Counting goes on");
+              }
+            }}
+          />
+        )}
+        {c.modes.demo.ready && (
+          <div className="flex items-center gap-2">
+            <span className="w-16 shrink-0 text-muted-foreground">From</span>
+            <IosSegmentedControl
+              size="sm"
+              value={mode}
+              onChange={setMode}
+              options={[
+                { value: "live", label: "Clay" },
+                { value: "demo", label: "Demo" },
+              ]}
+            />
+          </div>
+        )}
+        <p className="text-[12.5px] text-muted-foreground">{countAllowanceWords(q, c.numbers)}</p>
+        {why && <p className="text-[12.5px] text-[var(--warning)]">{why}</p>}
+        <Button size="sm" disabled={Boolean(why) || busy !== null} onClick={start} title={why ?? undefined}>
+          {busy === "count" ? <Loader2 className="animate-spin" /> : <Hash />} {countButtonWords(c.numbers)}
+        </Button>
+      </div>
+    </Card>
+  );
+}
+
+/** The newest count: its state, progress or result, waits, what came back twice, a search Clay dropped, its use, its examples and the Add estimate. */
+function CountNow({
+  tag,
+  count: v,
+  quota,
+  ceiling,
+  busy,
+  onCancel,
+  onKeep,
+  onStop,
+  onContinue,
+}: {
+  tag: string;
+  count: ClayCountView;
+  quota: ClayQuotaView | null;
+  ceiling: number;
+  busy: string | null;
+  onCancel: () => void;
+  onKeep: () => void;
+  onStop: () => void;
+  onContinue: () => void;
+}) {
+  const open = isCountOpen(v);
+  const checkIn = v.status === "stopped" && v.card.stop_code === "check_in";
+  const st = COUNT_STATUS[checkIn ? "check_in" : v.status] ?? { label: v.status, cls: "bg-muted text-muted-foreground" };
+  const when = new Date(v.started_at ?? v.created_at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const byJob = countBySearchWords(v);
+  const wait = countWaitWords(v);
+  const again = countAgainWords(v);
+  const next = countNext(v, ceiling);
+  const examples = countExamplesHead(v);
+  const estimate = open ? null : countAddEstimateWords(v, tag);
+  const cols = COUNT_EXAMPLE_COLUMNS[v.kind];
+  return (
+    <div className="space-y-1.5 rounded-xl bg-muted/50 p-3 text-[12.5px]">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-semibold", st.cls)}>
+          {v.status === "running" && <Loader2 className="mr-1 inline size-3 animate-spin" />}
+          {st.label}
+        </span>
+        {v.mode === "demo" && <span className="rounded-full bg-muted px-1.5 text-[12px] text-muted-foreground">demo</span>}
+        <span className="text-[12px] text-muted-foreground">
+          {v.started_at ? "Started" : "Queued"} {when}
+          {v.created_by_name ? ` by ${v.created_by_name}` : ""}
+        </span>
+        {open && (
+          <Button size="xs" variant="outline" className="ml-auto text-destructive" disabled={busy !== null} onClick={onCancel}>
+            <Square className="size-3" /> Cancel
+          </Button>
+        )}
+      </div>
+      <p className={cn("tabular-nums", open ? "font-medium" : "text-[13px] font-semibold")}>{open ? countLiveWords(v, tag) : countResultWords(v, tag)}</p>
+      {byJob && <p className="tabular-nums text-muted-foreground">{byJob}</p>}
+      {wait && <p className="text-[var(--warning)]">{wait}</p>}
+      {!open && !checkIn && v.stop_reason && <p className="text-muted-foreground">{v.stop_reason}</p>}
+      {v.status === "error" && v.last_error && <p className="text-destructive">{v.last_error}</p>}
+      {again && <p className="text-muted-foreground">{again}</p>}
+      {countDroppedWords(v).map((d) => (
+        <p key={d} className="text-muted-foreground">
+          {d}
+        </p>
+      ))}
+      <p className="text-muted-foreground">{countUsedWords(v, quota)}</p>
+      {next.keep && (
+        <div className="space-y-2 rounded-xl bg-[var(--warning)]/10 p-2.5">
+          <p>{countCheckInWords(v, ceiling)}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="xs" disabled={busy !== null} onClick={onKeep}>
+              {busy === "keep counting" ? <Loader2 className="animate-spin" /> : <Play />} Keep counting
+            </Button>
+            <Button size="xs" variant="outline" disabled={busy !== null} onClick={onStop}>
+              <Square className="size-3" /> Stop here
+            </Button>
+          </div>
+        </div>
+      )}
+      {next.cont && (
+        <Button size="xs" variant="outline" disabled={busy !== null} onClick={onContinue}>
+          {busy === "continue counting" ? <Loader2 className="animate-spin" /> : <Play />} {next.cont}
+        </Button>
+      )}
+      {examples && v.examples && (
+        <div className="space-y-1 pt-1">
+          <p className="text-muted-foreground">{examples}</p>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12px]">
+              <thead>
+                <tr className="text-muted-foreground">
+                  {cols.map((col) => (
+                    <th key={col.key} className="py-0.5 pr-3 font-medium">
+                      {col.label}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {v.examples.map((x, i) => (
+                  <tr key={i} className="align-top">
+                    {cols.map((col) => (
+                      <td key={col.key} className="max-w-[220px] truncate py-0.5 pr-3">
+                        {(x as unknown as Record<string, string>)[col.key] || "-"}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+      {estimate && <p className="pt-1 text-muted-foreground">{estimate}</p>}
+    </div>
+  );
+}
+
+/** Run 2's free count on the count card (Find People at its companies): read from the client's own tables, no Clay search result used. */
+function AtFreeCountCard({ setup }: { setup: ClaySearchSetup }) {
+  const at = setup.atCompanies;
+  const words = at ? atFreeCountWords(at, setup.tag) : null;
+  return (
+    <Card title={COUNT_TITLE}>
+      <p className="text-[13px]">{words ?? (setup.atCompaniesError ? `Its companies could not be read: ${setup.atCompaniesError}` : "Not counted in time. Read again in a minute.")}</p>
     </Card>
   );
 }
