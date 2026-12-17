@@ -561,18 +561,19 @@ src/lib/pull/href.ts                       - pullHref: /leads/clay?client=TAG&cl
 src/components/pull/                       - The section (a sheet on the Clay tab): the Pull card, the Maps pull button, the history
 scripts/test-maps-pull.mjs                 - Local checks for the Maps pull (a scraper app stand-in on 127.0.0.1, a made-up key)
 
-── LinkedIn pulls on Clay's search (158 and 159, 2026-12-14; run 2 with 161, 2026-12-15; C10's count with 166, 2026-12-18; see the section of that name) ──
+── LinkedIn pulls on Clay's search (158 and 159, 2026-12-14; run 2 with 161, 2026-12-15; C10's count with 166 and its engine, 2026-12-18; see the section of that name) ──
 scripts/lib/clay/client.mjs                - Clay's client: the key in its header only, one call at a time, every answer sorted (429, 402, 404, 5xx)
 scripts/lib/clay/quota.mjs                 - The allowance, the 15% reserve, a 402's pause, and clay_quota
 scripts/lib/clay/fields.mjs                - Clay's own values, pinned: industries, sizes, company types, countries, seniority
 scripts/lib/clay/query.mjs                 - The queries from a client's Clay lists, places and keywords, and what gives way when one is too long (run 2's T3 queries too)
-scripts/lib/clay/start.mjs                 - startClayPull: every check, then the tables, the delivery and the queued pull (the Clay tab and lead runs; run 2's plan and Start)
-scripts/lib/clay/runs.mjs                  - The engine: one page a slice, written in one statement, the dedupe, every answer acted on (run 2 role by role)
+scripts/lib/clay/start.mjs                 - startClayPull: every check, then the tables, the delivery and the queued pull (the Clay tab and lead runs; run 2's plan and Start); a count's Start, Keep counting, Stop here and Continue (C10 step 3)
+scripts/lib/clay/runs.mjs                  - The engine: one page a slice, written in one statement, the dedupe, every answer acted on (run 2 role by role; counts, C10 step 3)
+scripts/lib/clay/count.mjs                 - A count's own numbers and stop words (C10 step 3), pure: the engine, the Start and step 4's card share it
 scripts/lib/clay/map.mjs                   - A Clay record as a Companies or People row's inputs (P#1 for a person); run 2's match back (matchedJobAt)
 scripts/lib/clay/companies.mjs             - Run 2's companies: which of a client's Companies rows qualify, and why the others are left out (read only)
 scripts/lib/clay/asks.mjs                  - Run 2's companies settled by the worker's sweep (found, all_roles), so the days before a new round count from then; AI Ark company rows queued again once their ask settles
 scripts/lib/clay/labels.mjs                - The pulls' names (CLAY_LABELS), run 2's too
-scripts/lib/clay/refusals.mjs              - Why a pull can't start, in the words the routes and the lead runs share
+scripts/lib/clay/refusals.mjs              - Why a pull can't start, in the words the routes and the lead runs share (a count's too: clay_count, the disk line)
 scripts/lib/clay/health.mjs                - The worker's free reads of Clay for its heartbeat (info.clay)
 scripts/lib/clay/demo.mjs                  - The stand-in Clay for the tests and CLAY_DEMO=1 (made-up records)
 src/app/api/clay/search/                   - setup, runs (GET to poll, POST to start), runs/cancel, pause/clear (admins)
@@ -6259,7 +6260,8 @@ People from LinkedIn (Clay)" (run 1), "Find People from LinkedIn (Clay): at its
 companies" (run 2, the company-matched run, 2026-12-15, migration 161), "LinkedIn (AI
 Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay", and "Count
 first, then add" (C10: a count that reads every match into our own list before any row is
-written; its step 2, migration 166 and the count settings, is built and inert).
+written; its steps 2 and 3, migration 166, the count settings and the count engine, are
+built and inert until step 4's routes).
 
 - **What runs where.**
   - *The web app* (`lead-database`) holds no Clay key and never asks Clay. It draws the
@@ -6346,8 +6348,8 @@ written; its step 2, migration 166 and the count settings, is built and inert).
   | 402 per request | Asked once more with 50 (Free and Trial take 50 a request). |
   | 402 naming the period's limit | Every Clay pull of the workspace pauses until the reset: the first date in Clay's words still ahead, else the last reset read. Clay's words are kept and shown, with the free credit balance read beside them (to tell which limit was hit). |
   | Any other 402 (per search, credits, a usage limit, or words we can't read) | The same pause, but until a person clears it with "Clear the pause" on the Clay tab's panel (admins). |
-  | 404 on a run | The search expired: it is made again from the top, with this pull's own records left out first. At most twice a query; the third time stops the pull. |
-  | 429 | Waited out: Retry-After, else 2, 4 and 8 s; at most 60 s a wait, 3 waits and 2 minutes in all. Still limited, the pull tries again later (at most 6 tries). A stopping worker stops waiting at once. |
+  | 404 on a run | The search expired: it is made again from the top, with this pull's own records left out first. At most twice a query; the third time stops the pull. A count's search that had read more than `clay_search.count.remake_max` (20,000) is not made again: the count stops and says so, and Continue makes it again (C10 step 3). |
+  | 429 | Waited out: Retry-After, else 2, 4 and 8 s; at most 60 s a wait, 3 waits and 2 minutes in all. Still limited, the pull tries again later (at most 6 tries; a count 12, about 1.8 hours of backoff). A stopping worker stops waiting at once. |
   | Server error or no answer, on a create | Asked once more after 2 s (a create is free). |
   | Server error or no answer, on a run | Asked once more only when no data came back, and the failed call counts as possibly used (`lost_results`). 3 such pages in a row stop the pull. |
   | 200 with no list of results | Counted as possibly used, and never asked again. |
@@ -6371,7 +6373,8 @@ written; its step 2, migration 166 and the count settings, is built and inert).
     has no more, at most its size, and each pull's row says how far it read and whether
     Clay has more (2026-12-16, "The pull rows' words" under the panel below). C10 builds
     a count that reads every match into our own list and writes no row until a person
-    presses Add ("Count first, then add"; steps 3 to 5 not built yet).
+    presses Add ("Count first, then add"; step 3, the count engine, is built; steps 4 and 5
+    not yet).
   - *No emails or phones.* Every Clay person goes to the email finders.
   - *No filter on a company's name or on an industry's wording.* The pull's whole
     excluded-keyword list is checked after the pull, as whole words in the name, industry
@@ -6773,8 +6776,9 @@ needs company pulls and the Clay searches switched on, and the client on both li
   (no AI Ark id).
 - **The worker** (`scripts/enrich-worker.mjs`): `clayLoop` beside the AI Ark loop, never
   sharing its throttle, on a pool of its own (2 connections); the heartbeat lists the
-  capability `clay_search` and `info.clay.loop` (slices, the pull last worked, idle, the
-  last error). **A stopping worker asks Clay nothing new** (every wait ends,
+  capability `clay_search` (and since C10 step 3 `clay_count`: it counts, and works a count or
+  a pull put back in the queue; it never claims an add) and `info.clay.loop` (slices, the
+  pull last worked, idle, the last error). **A stopping worker asks Clay nothing new** (every wait ends,
   `shouldStop`), writes the page in flight and is waited for (`await clays`) before the
   pools close; a draining worker (`ENRICH_ONCE`) exits only once the Clay loop is idle
   and no Clay pull is due (`clayRunDue`; issue 3). **Upload the worker only when no Clay
@@ -7408,7 +7412,7 @@ lead runs and the Clay searches are off, and 159 is run only after the Clay pilo
   words read `CLAY_LABELS`) and H (off the screens, the editor on the Clay tab, 159);
   `scripts/test-clay.mjs` M4 (159, rolled back).
 
-#### Count first, then add (C10; step 2, migration 166 and the count settings, 2026-12-18)
+#### Count first, then add (C10; step 2, migration 166 and the count settings, and step 3, the count engine, 2026-12-18)
 
 C10's plan (2026-12-16): Clay can't count a search without reading it, and every result it
 returns counts against the workspace's search results for the year, so a count costs what a
@@ -7421,8 +7425,10 @@ own go:
 1. honest words on today's pulls (web only, live since 2026-12-16: "The pull rows' words"
    above);
 2. **migration 166 and the count settings, inert** (this part);
-3. the count engine (the worker: the page statement for counts, the check-in, Continue, 12
-   tries, `remake_max`, the disk line at Start);
+3. **the count engine, inert until step 4's routes** (this part: the worker's page statement
+   for counts, its own duplicates, the check-in, Keep counting, Stop here, Continue for counts
+   and pulls, exact or at-least words, 12 tries, `remake_max`, and the Start with the disk line;
+   the heartbeat lists `clay_count`);
 4. the count route and the count card (web), refused until the worker's heartbeat lists counts;
 5. Add from the count (worker and web), refused until the heartbeat lists adds;
 
@@ -7431,9 +7437,14 @@ the one pull's section ("The one pull on the Clay tab", below; AI Ark's Count ma
 `POST /api/companies/count` stay); 8, parts for very big searches; 9, run 2 over every
 qualifying company.
 
-**Step 2 ships inert.** Nothing makes a count or an add, no code reads `clay_runs.purpose`,
-and the count settings read as their defaults with nothing reading them but the settings
-route.
+**Step 2 ships inert.** By itself nothing makes a count or an add, no code reads
+`clay_runs.purpose`, and the count settings read as their defaults with nothing reading them
+but the settings route.
+
+**Step 3 ships inert too.** Nothing calls `startClayCount`, `continueClayRun` or
+`stopCountHere` until step 4's routes, so the push changes nothing the web does, and with no
+count in the table the worker's count path never runs. What the worker upload changes for
+pulls is listed under its deploy step below.
 
 - **Migration 166** (`supabase/migrations/166_clay_count_add.sql`). 166 is a placeholder
   number (164 and 165 are held by other work): at the push, renumber the file, its messages,
@@ -7457,27 +7468,31 @@ route.
   - **`clay_client_records_counted_idx`** (new): `(client_tag, kind, demo, last_seen_at)`
     where `outcome = 'counted' AND row_id IS NULL`, the records a count kept that no add has
     written yet: what an add reads, and what a later pull takes first within `keep_days`.
-    158's outcome check already takes `counted`. A record keeps its first sighting's outcome
-    (the page statement never updates it), so a counted record an add writes keeps `counted`
-    with its `row_id`: read "counted and not added" as `row_id IS NULL`, never by outcome
-    alone.
+    158's outcome check already takes `counted` (and step 3's `duplicate`). Since step 3 a
+    record a count only listed (outcome `counted` or `duplicate`, `row_id` null) takes what
+    the next pull or count did with it (written, with its row; already held; counted again),
+    so the list stays the records no row was made for; read "counted and not added" as
+    `outcome = 'counted' AND row_id IS NULL`, as the index does. Step 5's add sets the
+    `row_id` of what it writes.
   - A size check or one-open index of any other shape (a hotfix made since 158, or missing)
     stops the file with nothing changed. No table is added, so the access rules stay 158's
     (server-only).
-  - Until step 3, `startClayPull` still refuses a Start while any row of the client and kind
-    is open (it never reads `purpose`), which is the same rule while every row is a pull: so
-    this push changes nothing with or without 166. Step 5 narrows that check to pulls and
-    counts, so a pull can start beside an open add.
+  - `startClayPull` still refuses a Start while any row of the client and kind is open (since
+    step 3 it reads `purpose`, through `to_jsonb`, only to name a count going), which is the
+    same rule while every row is a pull or a count: so step 2's push changes nothing with or
+    without 166. Step 5 narrows that check to pulls and counts, so a pull can start beside an
+    open add.
   - **Back-out** (the lines in the file's comment, in one transaction): refused while any row
     is a count or an add; otherwise it drops the two new indexes and the column and puts
-    158's size check and one-open index back. Only while no code makes or reads counts or
-    adds, that is before step 3's worker.
+    158's size check and one-open index back. Only while no count or add exists. Step 3's
+    worker runs without 166 too (it reads `purpose` through `to_jsonb`, so every row is a
+    pull), and a count's Start is refused without it (`not_migrated`).
 - **The count settings** (`clay_search.count`, not seeded: a missing key, or a block that
   isn't an object, reads as the defaults; each field read on its own, a value of the wrong
   type or out of range as its default; `clayCountFrom` in `scripts/lib/enrich/settings.mjs`,
   which `claySearchFrom` uses):
 
-  | Field | Default | Range | What it is for (from step 3) |
+  | Field | Default | Range | What it is for (read by step 3's engine and Start) |
   |---|---|---|---|
   | `check_in` | 25,000 | 1 to 50,000 | results a count reads before it stops, at the end of the search it is on, to ask "Keep counting" or "Stop here"; inside one search it reads at most what one pull reads (`CLAY_SIZE_MAX`) before it asks |
   | `ceiling` | 200,000 | 1 to 1,000,000, and at least the check-in | the most one count reads in all ("Keep counting" raises its size to this); a stored check-in over it reads as the ceiling |
@@ -7493,6 +7508,99 @@ route.
   whether both are sent or the ceiling alone is lowered under the stored check-in. The
   sheet's fields for the check-in, the ceiling and the page size come with step 4. Once step
   3 is in, a change here changes what a count may spend: each with its own go.
+- **The count engine** (step 3; `scripts/lib/clay/runs.mjs`, with a count's numbers and words in
+  `scripts/lib/clay/count.mjs`). A count is a `clay_runs` row of purpose `count`. The Clay loop
+  works it as a pull (the claim and its 10-minute lease, the switches, the pause, the reserve
+  page by page, the search, one page a slice, every answer Clay gives), but each page is
+  written by one statement fenced as a pull's (`COUNT_SQL`): `clay_records`,
+  `clay_client_records` (outcome `counted`, or `already_held`, `duplicate`, `seen_before`,
+  `over_room` or `skipped`; no `row_id`), the counters and the cursor, counted once by its page
+  id. No row, cell, company row or delivery, so no first pass, OpenAI or finder call.
+  - *Pages* ask `clay_search.count.page_size` (500; pulls keep 100), 25 while the allowance is
+    unknown or over an hour old, never past the room above the reserve. Each page's Clay answer
+    time is kept (`progress.answer`: the pages timed, the last, the longest and the sum, in ms;
+    a pull's too), since a 500-result page is not measured yet.
+  - *Its dedupe* is a pull's plus its own records, since it writes no row: the same Clay record
+    again (under a second job type, or read again after Clay dropped a search) is already held
+    and counted once (`progress.dupes.record`); another record with a web address it counted
+    (one live pull's 260 "already in the table" were all these), or a person with a LinkedIn address or a name at the same company it
+    counted, is a `duplicate` (`dupes.web`, `dupes.person`: the same company or person, never
+    held by the client); a record from an earlier pull that has its row is `seen_before`; a
+    domain or a person in the client's tables (any source) is `already_held`; and the room at a
+    company counts the People table's people there and the people this count counted there (by
+    the domain index; a company known only by its name, among the records the count read first).
+    The counters: `fetched` (the results Clay returned), `progress.counted` (new to the client),
+    `already_held` (the duplicates in it), `seen_before`, `over_room`, `skipped`.
+  - *Weighed again.* A record a count only listed (`counted` or `duplicate`, no row) is new to
+    the client until a row is made: every later pull and count, of both kinds, weighs it again
+    and it takes what that run did with it (the pulls' statements too). The held lists
+    (`heldDomains`, `heldPeople`, `heldPeopleAt`) never leave it out of a query, except a
+    count's own when its search is made again.
+  - *The check-in.* A count's size is its check-in (`check_in`, 25,000). Once it has used that
+    many results it reads on to the end of the search it is on, at most `search_max` (50,000,
+    what one pull reads) inside one search, then stops (status `stopped`, code `check_in`) to
+    ask. **Keep counting** raises its size to the ceiling as set then, and it reads on (in the
+    same search when it stopped mid-search) with no second question. **Stop here** keeps what
+    it counted (code `by_you`).
+  - *How it ends* (its stop code; its words from `countStopWords`): `done` when every search
+    ended, exact ("All 6,242 matches counted: Clay had no more companies for this search.")
+    only when every search ended with Clay having no more and no page is missing, else "At
+    least N match: ..."; `ceiling` (status done: "At least 200,000 match: one count reads at
+    most 200,000 of Clay's search results (a setting)."); and, stopped, `check_in`, `by_you`,
+    `reserve`, `lost` (3 lost answers in a row), `expired` (Clay dropped its search 3 times) and
+    `remake`. N counts each record once. A page is missing (`progress.missing`) only when Clay
+    may have served it and it never reached us: a page in flight when the worker stopped, or a
+    200 with no list. An answer lost and asked again is served again, so it is only possibly
+    charged twice (`lost_results`), never missing.
+  - *Tries.* A failing slice backs off from 30 s, doubling to 15 minutes: a count gets 12 tries
+    (about 1.8 hours) before it ends in error; a pull keeps 6.
+  - *Expired searches.* Under `remake_max` (20,000 read), Clay's dropped search is made again
+    from the top with the count's own records left out first (a record read again is counted
+    once, though Clay counts it again; `progress.dropped`), at most twice. Past it the count
+    stops (code `remake`), saying how many would be read again, and Continue makes it again
+    anyway (`progress.remake_ok`).
+  - *Its tables* are only read: a client with none yet holds nothing, and the count looks them
+    up again each slice while it has none. *Demo:* a demo count (`CLAY_DEMO=1` on the worker)
+    reads the stand-in's made-up matches.
+  - The claim and the due check never take an add (step 5's), and read `purpose` through
+    `to_jsonb`, so the worker runs before 166 too.
+  - What step 4's card reads (all in the row): the counters above, `size_requested` (the
+    check-in, then the ceiling), `filters.count`, `stop_code`, `stop_reason`, `attempts` and
+    `next_try_at` ("try 3 of 12"), and in `progress`: `counted`, `dupes`, `read` and `ended` by
+    search, `query`, `answer`, `missing`, `dropped`, `remade`, `continued`.
+- **The Start, Keep counting, Stop here and Continue** (step 3; `scripts/lib/clay/start.mjs`,
+  for step 4's routes; each in the caller's transaction):
+  - `startClayCount`: run 1 only (`who` places: the companies run 2 would ask about are counted
+    from our own tables, free); 166 applied (`not_migrated`); under the client's Clay lock, the
+    switches; one open pull or count of the client and kind (they share the slot, so a count
+    open also makes a pull's Start, and the one pull's Clay stage, wait: `pull_active`); the
+    worker online with the pipeline's originals, the Clay searches and the key (demo:
+    `CLAY_DEMO`), and its heartbeat listing `clay_count` (`worker_count`); no phase 1 table, the
+    originals loaded (an add writes rows they work), the client; Clay not paused, and its
+    check-in within the room above the reserve (`clay_quota`: "A count that reads 25,000 before
+    it stops to ask would leave under 15% ..."); the database and its WAL under
+    `disk_line_gib` (`disk_line`; a size that can't be read, `disk_unknown`); the plan's version
+    and blockers. Then the row: purpose `count`, its size its check-in, today's plan of
+    searches, and `filters.count` (`check_in`, `ceiling`, `remake_max`, `search_max`) as set at
+    its Start. No table, delivery or row is written: it names the client's tables when it has
+    them, only to read them.
+  - `continueClayRun` puts a stopped, cancelled or failed count or pull back in the queue, the
+    same row (`finished_at` cleared, as 158's closed check allows): its counters, records and
+    progress kept; its stop code, words, error, tries and run of lost answers cleared
+    (`progress.continued` counts the times). A count at its check-in, stopped there by a person
+    or at its ceiling has its size raised to the ceiling as set now (`keep: true` is Keep
+    counting, only at the check-in); any other reads on to its own most. A search Clay dropped
+    too often (or, for a count, past `remake_max`) is made again. Refused: an add, one still
+    going, one a worker's slice still holds (cancelled mid-page: `finishing`, until it lets go
+    or its claim is older than the lease), run 2 (a new pull carries each company on), a lead
+    run's pull (its run has moved on), one whose every search was read, one at its size or
+    ceiling; then a Start's checks for
+    what is left (the switches, the slot, the worker and `clay_count`, the pause, some room
+    above the reserve; for a count, the disk line).
+  - `stopCountHere`: a count waiting at its check-in becomes stopped by the person (`by_you`:
+    "At least N match. You stopped counting here."); Continue still reads on to its ceiling.
+  - `databaseSize`: `pg_database_size`, and `pg_ls_waldir()` where the role may read it
+    (`pg_monitor`), as the disk watcher reads them.
 - **Deploy order** (each step with a go):
   1. **Migration 166** (renumbered first) in the SQL editor, before the push. If it times out
      on the 5 s lock wait, run it again at a quiet moment: it is idempotent. Then check:
@@ -7506,30 +7614,72 @@ route.
      -- A pull still stops at 50,000: CHECK (((purpose <> 'pull'::text) OR (size_requested <= 50000)))
      SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'clay_runs_pull_size_check';
      ```
-  2. **The push** to main. The web deploys by itself: the settings route reads, saves and
-     audits `clay_search.count` (its defaults until saved). Nothing else changes, and there
-     is no worker upload: the worker's copies of `settings.mjs` and `start.mjs` change only
-     what it doesn't read, so its upload waits for step 3.
-  3. **Later steps**, each with its own go: step 3's push and the enrich-worker upload, only
-     when no Clay pull is mid-page (`SELECT count(*) FROM clay_runs WHERE claim_token IS NOT
-     NULL AND claimed_at > now() - interval '10 minutes';` reads 0); step 4's push; step 5's
-     push and upload, with the same check. Before any Add, the disk line is confirmed with
-     the database session; and any live count names its spend (each match is one of the
-     year's Clay search results, whether or not it is added).
-- **Files:** `supabase/migrations/166_clay_count_add.sql`; `scripts/fixtures/migration-166.mjs`
-  (apply, back-out and status of 166 on the shared local test database, until 166 is on
-  main); `scripts/lib/enrich/settings.mjs` (`CLAY_SEARCH_RANGES.count`, the defaults,
-  `clayCountFrom`, `cleanClaySearch`, `CLAY_COUNT_LABELS`); `scripts/lib/clay/start.mjs`
-  (`CLAY_PURPOSES` and `CLAY_COUNT_SIZE_MAX` beside `CLAY_SIZE_MAX`); `src/lib/companies/types.ts`
-  (`ClayCountSettings`), `src/lib/companies/server.ts` (the copies and the audit lines) and
-  `src/app/api/companies/settings/route.ts` (its comment).
+  2. **The push** of step 2 to main. The web deploys by itself: the settings route reads,
+     saves and audits `clay_search.count` (its defaults until saved). Nothing else changes,
+     and there is no worker upload: the worker's copies of `settings.mjs` and `start.mjs`
+     change only what it doesn't read, so its upload waits for step 3.
+  3. **Step 3's push** to main (after 166; with step 2's if that is not pushed yet). The web
+     deploys by itself and changes nothing it does: no route calls `startClayCount`,
+     `continueClayRun` or `stopCountHere` until step 4, and with no count in the table the
+     held lists and a Start's words are as before.
+  4. **Step 3's enrich-worker upload**, with its own go, from a clean clone, only when no Clay
+     pull is mid-page (`SELECT count(*) FROM clay_runs WHERE claim_token IS NOT NULL AND
+     claimed_at > now() - interval '10 minutes';` reads 0). Then check that its heartbeat lists
+     the capability:
+
+     ```sql
+     -- true once the new worker beats:
+     SELECT info -> 'capabilities' ? 'clay_count' AS counts FROM enrich_worker_state ORDER BY last_seen DESC LIMIT 1;
+     ```
+
+     What it changes for pulls: a pull whose last page fills its size and ends its last
+     search now ends "All matches pulled: ..." (it ended with no words); each page's Clay
+     answer time is kept (`progress.answer`), and a page lost to a worker stop or an answer
+     with no list in `progress.missing`. A pull's tries (6), its expired searches (made again
+     twice, then it stops) and how it reads and writes are as before, and the rules for
+     records a count listed act only once a count exists. No count can be made until step 4.
+  5. **Later steps**, each with its own go: step 4's push (its route refused until a heartbeat
+     lists `clay_count`); step 5's push and upload, with the same mid-page check. Before any
+     Add, the disk line is confirmed with the database session; and any live count names its
+     spend (each match is one of the year's Clay search results, whether or not it is added).
+- **Files:** step 2's: `supabase/migrations/166_clay_count_add.sql`;
+  `scripts/fixtures/migration-166.mjs` (apply, back-out and status of 166 on the shared local
+  test database, until 166 is on main); `scripts/lib/enrich/settings.mjs`
+  (`CLAY_SEARCH_RANGES.count`, the defaults, `clayCountFrom`, `cleanClaySearch`,
+  `CLAY_COUNT_LABELS`); `scripts/lib/clay/start.mjs` (`CLAY_PURPOSES` and `CLAY_COUNT_SIZE_MAX`
+  beside `CLAY_SIZE_MAX`); `src/lib/companies/types.ts` (`ClayCountSettings`),
+  `src/lib/companies/server.ts` (the copies and the audit lines) and
+  `src/app/api/companies/settings/route.ts` (its comment). Step 3's:
+  `scripts/lib/clay/count.mjs` (new: `clayPurposeOf`, `countNumbersOf`, `countAhead`,
+  `countMost`, `countMatchesOf`, `countExact`, `countStopWords`, `COUNT_ATTEMPTS`,
+  `COUNT_SEARCH_MAX`; pure, so step 4's card can read it without the engine);
+  `scripts/lib/clay/runs.mjs` (`COUNT_SQL`, the count's sort, its stops, `PULL_ATTEMPTS`, the
+  weighed-again rules, the claim never taking an add, the pulls' end words);
+  `scripts/lib/clay/start.mjs` (`startClayCount`, `continueClayRun`, `stopCountHere`,
+  `databaseSize`, the held lists, `clayWorkerView`'s `count`); `scripts/lib/clay/refusals.mjs`
+  (`CLAY_COUNT_CAPABILITY`, `countWorkerRefusal`, `countDiskRefusal`, a count's words);
+  `scripts/lib/clay/quota.mjs` (`startRoom` and `reserveStopText` in a count's words);
+  `scripts/enrich-worker.mjs` (the heartbeat lists `clay_count`).
 - **Tests** (local database only, under the shared lock; this branch applies 166 for each
   suite's run and backs it out after with the fixture, comparing the two tables' state
   before and after): `scripts/test-clay.mjs` A1 and A3 (the count settings read and checked),
   S (the route: read, saved, audited, refused), and M6 (166 in a transaction rolled back:
   applied twice, every earlier row a pull, the purposes, the sizes, the one-open rules, the
   counted index serving an add's read, a shape it refuses, its end-state check and its
-  back-out).
+  back-out). Step 3's: part K (made-up clients `CLTEST_K...`, the count's settings small, the
+  stand-in with each search's own scripted pages, or the demo stand-in itself): K0 the
+  numbers and words with no database; K1 a Start's refusals in words with nothing written, and
+  the count (no table, delivery or row); K2 and K3 the dedupe across pages and the records
+  weighed again by a later pull and count, the next query never leaving a listed record out;
+  K4 and K5 the check-in, Keep counting, the ceiling, Stop here and Continue after it; K6 a
+  people count (duplicates by LinkedIn address and name across job types, the room with the
+  table's people and its own, no row) and a later people pull writing listed people; K7 to
+  K12 lost answers and Continue (exact: nothing missing), Continue for a pull and its
+  refusals, a search dropped under and past `remake_max`, a third expiry, a 402 pause, a 429
+  backing off to a count's twelfth try (a pull's sixth), a cancel; K13 the pulls' end words;
+  K14 a demo count through `clayFor`; K15 the claim never taking an add (rolled back). H2
+  checks the worker lists `clay_count`. Every count made is removed, so 166's back-out finds
+  none after the run.
 
 ### The one pull on the Clay tab, and the Maps pull (C2 and C5, 2026-12-17; no migration)
 
