@@ -321,6 +321,10 @@ CLAY_API_KEY                  # enrich-worker ONLY: the Clay searches' Public AP
 CLAY_RPS                      # optional, enrich-worker: Clay calls a second (default 1; Clay allows 300 a minute per
                               #   workspace, shared with every key and the CLI)
 CLAY_DEMO                     # optional: "1" turns on demo Clay searches with made-up records (local work only)
+ANYAPI_API_KEY                # enrich-worker ONLY: the Facebook steps' AnyAPI key (C8), a "Run APIs" key with a daily spend
+                              #   limit, saved by the account holder in the Railway dashboard; never in the repo, a log line,
+                              #   the heartbeat or the database. Without it those steps are skipped and no row waits. See
+                              #   "Facebook emails (C8, migration 167, 2026-12-18)"
 GMAPS_UI_URL                  # web service ONLY: the scraper app's (gmaps-ui) https address alone, no path, for the Maps pull
                               #   (C5 contract v1). The owner saves it. Without it, or without MAPS_RUN_KEY, the Maps pull
                               #   says "Not connected yet" and nothing is asked of the scraper app. See "The one pull on the
@@ -616,6 +620,20 @@ scripts/mark-duplicate-companies.mjs       - Today's duplicates (dry run and rev
 scripts/seed-search-ledger.mjs             - Past general email searches into the search record (dry run, then --apply)
 src/lib/enrich/search-ledger.ts            - The screens' reads of the record (the cell panel's line, the Companies tab's dates)
 scripts/test-company-records.mjs           - Local checks: the key, its lists, the settings, 164, the bulk write limit, C7's rules, the SQL in these sections
+```
+
+```
+── Facebook emails (C8, 167 a placeholder number, 2026-12-18; see "Facebook emails (C8, migration 167, 2026-12-18)") ──
+supabase/migrations/167_facebook_found_by.sql - enrich_companies.found_by may say facebook, with its back-out
+scripts/lib/enrich/facebook.mjs            - Pure: Facebook page links and keys, name words, the city followed by its state, the rule over a search's results, the location check
+scripts/lib/enrich/anyapi.mjs              - The AnyAPI adapter: the two APIs and their price caps, the Idempotency-Key, the day's calls, the dollars, the pauses
+scripts/lib/enrich/facebook-actions.mjs    - The five actions of the Facebook columns (the free link, the search, the pick, the page read, the check)
+scripts/lib/enrich/company-template-v2.mjs - Also: the six Facebook columns after C#36, FACEBOOK_ELIGIBLE, C#36's instance, the four outcomes
+scripts/lib/enrich/page-read.mjs           - Also: readSite lists the Facebook page links of the pages it read, when asked (a client on the switch)
+scripts/lib/enrich/recompile.mjs           - Also: RECOMPILE_NEW_PAID, the Facebook paid columns a recompile may add behind their switch
+scripts/fixtures/anyapi-standin.mjs        - AnyAPI's stand-in for the tests (a made-up world, faults, idempotency)
+scripts/fixtures/migration-167.mjs         - apply / back-out / status of 167 on the shared local database, until 167 is on main
+scripts/test-facebook.mjs                  - Checks with no database: the helpers, the adapter against the stand-in, the six columns through runRow
 ```
 
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
@@ -8611,7 +8629,10 @@ scraper: a URL is pasted on the client's card there like a Clay URL.
   an admin sets a number. Edited on the Companies tab's settings sheet (admin), under
   the spend caps; optional in `PUT /api/companies/settings` (left out, the stored caps
   are kept; sent, all four are checked, 400 with the reason), one audit line per
-  change ("Findymail calls a day 0 to 200").
+  change ("Findymail calls a day 0 to 200"). Since C8 the same object holds `anyapi`
+  (the Facebook steps' AnyAPI calls, 0 by default; see "Facebook emails (C8, migration
+  167, 2026-12-18)"), which a sheet opened before it may leave out: the stored one is
+  then kept.
 - **The release** (`scripts/lib/enrich/held.mjs`, `releaseHeldRows()`): the worker's
   60-second block runs it right after the stale sweep. Held rows become queued in
   pages of 5,000, oldest first, at most 20 pages a minute, and only in `companies_v2`
@@ -9659,6 +9680,129 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   -- 164's objects (all true once it is applied):
   SELECT to_regclass('public.enrich_company_records') IS NOT NULL AS records, to_regclass('public.enrich_company_duplicates') IS NOT NULL AS duplicates, to_regclass('public.enrich_company_splits') IS NOT NULL AS splits, to_regclass('public.enrich_search_ledger') IS NOT NULL AS ledger, to_regclass('public.enrich_shared_sites') IS NOT NULL AS shared_sites, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_companies'::regclass AND attname = 'duplicate_of' AND NOT attisdropped) AS duplicate_of, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_contacts'::regclass AND attname = 'moved_from' AND NOT attisdropped) AS moved_from;
   ```
+
+### Facebook emails (C8, migration 167, 2026-12-18)
+
+A company's general email from **its own location's Facebook page**, for the companies the whole email chain found
+no address for (for a franchise, the market's own page, not the brand's). Behind the switch `facebook_emails`, which
+ships off for every client, and AnyAPI's daily calls, which ship at 0 (no call at all). The push alone spends nothing
+and changes no outcome.
+
+- **Which rows run it** (`FACEBOOK_ELIGIBLE`, `scripts/lib/enrich/company-template-v2.mjs`, on all six columns): the
+  company passes the client's rules (C#17) and is safe to run (C#13), holds no usable general inbox (T#25) and no
+  first general email (C#30's place), is not a duplicate (C6), has a city and a state, and C#36 wrote no address.
+  Exactly the rows that would end "No working website", "Searched before, nothing found" or "No general email found".
+  Strict mode holds: a failed or waiting C#31, C#32, C#34 or C#36 makes the Facebook columns fail or wait with it.
+  Not covered: companies whose found addresses were all rejected later by the General checks (a later build).
+- **The six columns, cheapest first** (between `general_email_write_to` and `people_at_company`; actions in
+  `scripts/lib/enrich/facebook-actions.mjs`, helpers in `scripts/lib/enrich/facebook.mjs`):
+  1. `facebook_link` (Facebook link, free): a page the row already points at: its website on record (a Google Maps
+     listing's), the page its website redirects to (C#27's final address), or a link the email searches' page read
+     found on the company's own site (recorded in C#31's or C#32's run record as `request.pages.facebook`, only for a
+     client on the switch; used only when `siteProblem` finds the site is the business's own and the link names a
+     word of the company, or is its only one). Empty, with what was looked at, when there is none.
+  2. `facebook_search` (Facebook page search, AnyAPI `google.search`, at most $0.0009): only with no free link;
+     `"<company> <city> <ST> facebook"`, the first 10 results kept. Remembered 90 days (`facebook_search_v1`, the
+     query in lower case) for every row and client.
+  3. `facebook_page` (Facebook page, free): the free link, else the first result that is a Facebook page whose title
+     names the company (60% of its distinctive words) and the city followed by its state ("Springfield, IL"; never
+     "Springfield Ave" or "Springfield, MO"); `{url: null, why}` when none passes.
+  4. `facebook_page_contact` (Facebook page contact, AnyAPI `facebook.page_contact`, at most $0.0012): that one
+     page's email, phone, website, address and category. Facebook's "no such page" and AnyAPI's refusal of a link
+     (400 `provider_rejected_request`) cost nothing and are kept like a found page. Remembered a year
+     (`facebook_page_contact_v1`, the page key) for every row and client.
+  5. `facebook_email` (Facebook email check, free): `no_page`, `no_email`, `rejected` (the page's name does not name
+     the company; its address is another place's; a matching phone passes both; or a company in another city already
+     has the address as its general email, a brand or head-office address) or `email`, with the why.
+  6. `facebook_email_write_to` (Facebook email to General): C#36 compiled a second time, reading `facebook_email`
+     where C#36 reads C#34, its mapping and inboxes cap C#36's own. One General row, found in `facebook`.
+- **The same checks as every general email.** The General row runs the client's own General columns unchanged
+  (G#4 the database, G#37 the brand list, G#38, Reoon, Enrichley, the outcome); `projectContact` counts it only when
+  Approved or Already in the database, `relist()` lists the company ("Has a general email", found by `facebook`,
+  which needs 167), and promotion takes it on its own terms. The Facebook columns write no lead, contact or company
+  summary themselves.
+- **The Outcome:** four lines right after "General emails sent to checks": "Facebook email sent to checks",
+  "Facebook page not this location's", "No email on its Facebook page", "No Facebook page found" (chips on the
+  Companies tab; "Found by Facebook page"; Facebook page in the found-by filter; the run pages' found group). A row
+  switched off, skipped for the key or not eligible keeps its outcome.
+- **Never paid twice:** the shared memory (above), the cell cache, one Idempotency-Key per request (`ohfb1-` and 40
+  hex of the sha256 of `<api>|<cap>|<body>`: AnyAPI answers a retry or a second row in flight from the first call,
+  409 while it runs, then replayed, for 24 hours), the C6 gate on duplicates, and the run conditions.
+- **The switch:** `enrich_settings.facebook_emails` `{enabled, tags}`; no migration, a missing row reads as off. On
+  for a client only while its company pulls are on (`flagOn`). Set on the Companies tab's settings sheet ("Facebook
+  emails", admin), with audit lines. Never one of the new-client sweep's lists: every client is added by hand.
+- **The cap:** AnyAPI in `spend_caps.vendor_calls_per_day.anyapi` (the sheet's "AnyAPI" beside the email finders),
+  one cap for both APIs, 0 by default: no call, and the rows wait ("No daily cap is set for AnyAPI yet"). One call is
+  taken right before each request (a 429 waited out in place takes no second; a row's retry does). What AnyAPI said
+  it charged goes to `enrich_spend_daily.anyapi_usd` (no cap; the heartbeat's `spend_today`). The per-call caps
+  (`max_cost_usd` 0.0009 and 0.0012) are constants in `scripts/lib/enrich/anyapi.mjs`, never settings: the worst
+  case is the cap times $0.0012 a day.
+- **The key:** `ANYAPI_API_KEY`, on the enrich-worker only (an optional key: the heartbeat says whether it is held,
+  never its value). Without it the two AnyAPI columns are skipped ("Needs ANYAPI_API_KEY (not held)") and no row
+  waits; the waiting sweep queues them again once it is set. AnyAPI receives the company name, city and state, and
+  the page link, never a client tag or a row id.
+- **Refusals and pauses** (in the worker's memory; a restart clears them; the heartbeat's `anyapi.paused`): a 401 or
+  403 pauses every AnyAPI call 60 minutes; a 402 (the balance, the key's spend limit) until the next UTC day; a
+  refusal that no source is within the call's cap pauses that API 15 minutes; an answer that cost more than its cap
+  is used and pauses every call until the next UTC day. A paused cell waits with a note that starts "AnyAPI calls are
+  paused until HH:MM UTC"; the waiting sweep queues it again only once no pause is in force, and then one call tries
+  again while the others wait for its answer. A 409, a 429 past its waits, a 5xx and no answer are errors the row
+  tries again (the lost-send guard stops a cell after 2 sends with no answer); a 400 on a search is an error a person
+  looks at.
+- **Migration 167** (`supabase/migrations/167_facebook_found_by.sql`; a placeholder number, renumbered to the next free
+  one at the push): `enrich_companies_found_by_check` takes `'facebook'`, NOT VALID under a 3 s lock wait, then
+  validated and checked. Widening only, idempotent. Its header has the back-out, which refuses while any company
+  says found by facebook. On the shared local database it is applied only for this branch's runs and backed out after
+  (`scripts/fixtures/migration-167.mjs`).
+- **What the push alone changes:** nothing a client sees but the sheet's switch (off, no client) and AnyAPI's row
+  (0), the found-by filter's Facebook page (0 companies) and four chips that show only at 1 or more. Tables compiled
+  after it (a pull's `ensurePipelineTables`, the recompile) carry the six columns, switched off: "Switched off:
+  facebook_emails" cells, every outcome as before. An older worker meeting them reads the unknown switch as off. No
+  AnyAPI or OpenAI call, no spend.
+- **Deploy order** (each step with its own go; nothing here spends by itself):
+  1. **Before the push:** the gate (every suite under the shared lock with 167 applied for its run, `npx tsc
+     --noEmit`, eslint on the changed files, `next build`, a scan of the added lines for client tags, names, emails,
+     keys and local paths), and the owner's go on the design.
+  2. **Go 1: migration 167** (its real number then) in the SQL editor; check that the constraint shows `'facebook'`
+     (the statement below). Pure widening: safe before the code.
+  3. **Go 2: the push to main.** The web deploys by itself.
+  4. **Go 3: the enrich-worker upload**, from a clean clone of the pushed commit (`railway up --service
+     enrich-worker`, when no Clay pull is mid-page). Its heartbeat must list `facebook_emails`, say
+     `keys.ANYAPI_API_KEY` false, and show `spend_today.anyapi_calls` 0.
+  5. **Go 4: the AnyAPI key**, by the account holder (we never see or type it): the old key deleted, a new "Run APIs"
+     key with a daily spend limit (about $1 a day for a pilot) and response retention set to none, saved as
+     `ANYAPI_API_KEY` on the enrich-worker. Check `keys.ANYAPI_API_KEY` true; still no call (switch off, cap 0).
+  6. **Go 5: the pilot client's tables:** `scripts/recompile-pipeline-tables.mjs --client=<TAG>` dry run (the six
+     columns added, nothing refused; it also proves C#36's instance compiles on the real originals), then `--apply`
+     (it waits for a worker listing `facebook_emails`).
+  7. **Go 6: the cap:** "AnyAPI" in the sheet's paid calls a day, 20 for the first day, then a working number.
+  8. **Go 7: the switch for that client**, after the owner's written yes on the Facebook terms question: "Facebook
+     emails" on, the client listed. On the first day read the first run records (HTTP status and lane); before the
+     cap goes up, a person opens about 50 accepted pages in a browser and checks they are the location's.
+  9. **Go 8, each batch: the backlog.** The rows of that client (the statement below), at most 5,000 ids a request
+     and no more than the day's cap, through `POST /api/enrich/run {table, scope: "rows", rows}` with force off. Only
+     the Facebook columns pay; every other answer comes from the cell cache. Rows past the cap wait for the next day.
+  10. **More clients**, one go each, after the pilot's numbers.
+
+  **Turning it off:** take the client off the list, or switch it off (the next pass skips the columns; nothing is
+  deleted); setting AnyAPI's cap to 0 stops every call at once (the rows wait).
+
+  ```sql
+  -- 167 applied (true once it is):
+  SELECT position('''facebook''' IN pg_get_constraintdef(oid)) > 0 AS facebook_allowed FROM pg_constraint WHERE conrelid = 'public.enrich_companies'::regclass AND conname = 'enrich_companies_found_by_check';
+  -- The switch and AnyAPI's cap as stored (no facebook_emails row: off, no client):
+  SELECT (SELECT value FROM enrich_settings WHERE key = 'facebook_emails') AS facebook_emails, (SELECT value #> '{vendor_calls_per_day,anyapi}' FROM enrich_settings WHERE key = 'spend_caps') AS anyapi_cap;
+  -- Today's AnyAPI calls and dollars:
+  SELECT kind, used FROM enrich_spend_daily WHERE day = (now() AT TIME ZONE 'utc')::date AND kind IN ('anyapi_calls', 'anyapi_usd');
+  -- A client's backlog, read-only (TAG made up here; at most 5,000 ids a request):
+  SELECT e.row_id FROM enrich_companies e WHERE e.client_tag = 'TAG' AND e.passes AND NOT e.listed AND e.duplicate_of IS NULL AND e.outcome IN ('No working website', 'No general email found', 'Searched before, nothing found') ORDER BY e.row_id LIMIT 5000;
+  -- What the Facebook steps did for a client's rows (verdicts):
+  SELECT c.value ->> 'verdict' AS verdict, count(*) FROM enrich_cells c JOIN enrich_tables t ON t.id = c.table_id WHERE t.client_tag = 'TAG' AND c.column_key = 'facebook_email' AND c.status = 'done' GROUP BY 1;
+  ```
+- **The files:** see "── Facebook emails (C8 ..." in Key Files. Not in this build: a small-model pick of the page (the
+  12-16 test found it would add 1 right page in 43), the company's LinkedIn page from the same search, the rows whose
+  found addresses were all rejected later, AI Ark's own Facebook link, fb.me short links, a backup source, any direct
+  Facebook fetch, login or proxy.
 
 ### Upload no-email rows (migration 130)
 
