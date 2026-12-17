@@ -25,9 +25,11 @@
 //        counts only (no Bison call, nothing written)
 //   node --env-file=.env.local scripts/bounce-recovery-bison.mjs --max N --commit [--install <domain>] [--pace 300]
 //        changes at most N contacts (N at most 20,000); needs the 'bounce_recovery' switch on and its bison_reset key true
-//   node --env-file=.env.local scripts/bounce-recovery-bison.mjs --undo <run id> [--commit]
+//   node --env-file=.env.local scripts/bounce-recovery-bison.mjs --undo <run id> [--only-out] [--commit]
 //        sets each contact that run changed, and that still reads "unverified", to "unsubscribed"
-//        (Bison can't set "bounced" back, and loads no unsubscribed contact); an undo needs no switch
+//        (Bison can't set "bounced" back, and loads no unsubscribed contact); an undo needs no switch.
+//        --only-out takes back only the contacts whose address is 'out' NOW (a hard bounce on any install,
+//        e.g. one a later read of older bounces found); the rest of the run stays reset.
 import {
   TTL_DAYS, argOf, finishRun, intArg, makePool, readSwitch, startRun, targetOf, tx,
 } from "./lib/bounce-recovery.mjs";
@@ -36,16 +38,18 @@ import {
 } from "./lib/bounce-recovery-bison.mjs";
 
 const argv = process.argv.slice(2);
-const KNOWN = new Set(["--commit", "--max", "--install", "--pace", "--undo"]);
+const KNOWN = new Set(["--commit", "--max", "--install", "--pace", "--undo", "--only-out"]);
 for (const a of argv) if (a.startsWith("--") && !KNOWN.has(a)) throw new Error(`unknown option ${a}`);
 const COMMIT = argv.includes("--commit");
 const UNDO = argOf(argv, "undo");
+const ONLY_OUT = argv.includes("--only-out");
+if (ONLY_OUT && UNDO === null) throw new Error("--only-out goes with --undo <run id>");
 const INSTALL = argOf(argv, "install");
 const PACE = intArg(argv, "pace", 300, 0, 10_000);
 const MAX = argOf(argv, "max") === null ? null : intArg(argv, "max", 0, 1, RESET_MAX);
 
 const pool = makePool();
-console.log(`bounce-recovery-bison: ${targetOf()}${UNDO ? ` undo of run ${UNDO}` : ""}${COMMIT ? "" : " (dry run: no Bison call, nothing written)"}`);
+console.log(`bounce-recovery-bison: ${targetOf()}${UNDO ? ` undo of run ${UNDO}${ONLY_OUT ? " (only the contacts now 'out')" : ""}` : ""}${COMMIT ? "" : " (dry run: no Bison call, nothing written)"}`);
 let runId = null;
 const counts = {};
 try {
@@ -111,15 +115,15 @@ async function undo(ofRunId) {
   const { rows: [run] } = await pool.query("SELECT id, kind, status FROM bounce_recovery_runs WHERE id = $1", [ofRunId]);
   if (!run) throw new Error(`no run ${ofRunId}`);
   if (run.kind !== "bison_reset") throw new Error(`run ${ofRunId} is a ${run.kind} run, not a bison_reset run`);
-  const rows = await undoCandidates(pool, ofRunId);
-  Object.assign(counts, { undoOf: ofRunId, contacts: rows.length });
+  const rows = await undoCandidates(pool, ofRunId, { onlyOut: ONLY_OUT });
+  Object.assign(counts, { undoOf: ofRunId, onlyOut: ONLY_OUT, contacts: rows.length });
   console.log(JSON.stringify(counts, null, 1));
   if (!COMMIT) {
     console.log("dry run: nothing changed (add --commit to undo)");
     return;
   }
   const keys = bisonKeys();
-  runId = await startRun(pool, "bison_undo", { undoOf: ofRunId, pace: PACE }, ofRunId);
+  runId = await startRun(pool, "bison_undo", { undoOf: ofRunId, onlyOut: ONLY_OUT, pace: PACE }, ofRunId);
   const done = await undoBison(pool, runId, rows, { client: bisonClient({ keys }), paceMs: PACE });
   Object.assign(counts, { runId, done });
   await finishRun(pool, runId, counts);

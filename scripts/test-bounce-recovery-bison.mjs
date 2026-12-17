@@ -15,6 +15,7 @@
 //   C. the script: dry run, and every refusal
 //   D. the reset: each Bison answer, the log, the counts, a second run
 //   E. the undo
+//   F. the undo of only the contacts now 'out' (--only-out)
 import path from "node:path";
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -271,6 +272,60 @@ try {
   check("the script's undo dry run counts them and changes nothing", undoDry.code === 0 && undoDry.json?.contacts === 2 && /dry run/.test(undoDry.out), undoDry.out + undoDry.err);
   const wrongKind = run(["--undo", String(undoRun)]);
   check("undoing a run that is not a bison_reset run is refused", wrongKind.code === 1 && /not a bison_reset run/.test(wrongKind.err), wrongKind.err);
+
+  // ── F. The undo of only the contacts now 'out' ──────────────────────────
+  // A later read of older bounces can find a hard bounce for a contact a reset already brought back
+  // (12-17: 277 of them). --only-out takes back just those; the rest of the run stays reset.
+  section("F. The undo of only the contacts now 'out' (fake Bison)");
+  const run3 = await startRun(pool, "bison_reset", { test: true });
+  // n, the reset's install and Bison id, the Bison status now, the address's bounce_recovery rows [install, verdict, class]
+  const later = [
+    ["o1", A, 401, RESET_TO, [[A, "hard", "out"]]], // a hard bounce found later on the same install: taken back
+    ["o2", B, 402, RESET_TO, [[B, "policy", "recheck"]]], // still only our side: stays reset
+    ["o3", A, 403, RESET_TO, [[A, "policy", "recheck"], [B, "hard", "out"]]], // hard on ANOTHER install: taken back
+    ["o4", B, 404, RESET_TO, []], // no bounce_recovery row at all: stays reset
+    ["o5", A, 405, "verified", [[A, "hard", "out"]]], // out, but changed in Bison since: left alone, counted
+  ];
+  for (const [n, inst, id, now, rows] of later) {
+    for (const [i, verdict, cls] of rows) {
+      await q(
+        `INSERT INTO bounce_recovery (instance_url, email, bison_lead_id, last_reply_id, last_bounced_at, verdict, evidence, bison_status, address_class)
+         VALUES ($1, $2, $3, $4, $5, $6, 'test', 'bounced', $7)`,
+        [i, em(n), i === inst ? id : null, 5000 + id, ago(400), verdict, cls]
+      );
+    }
+    await q(
+      `INSERT INTO bounce_recovery_bison (run_id, instance_url, bison_lead_id, email, outcome, status_before, status_after)
+       VALUES ($1, $2, $3, $4, 'reset', 'bounced', $5)`,
+      [run3, inst, id, em(n), RESET_TO]
+    );
+    fake(inst, id, n, now);
+  }
+  const localsOf = (rs) => rs.map((r) => r.email.split("@")[0]).join(",");
+  const all3 = await undoCandidates(pool, run3);
+  const out3 = await undoCandidates(pool, run3, { onlyOut: true });
+  check("without --only-out the undo still looks at every contact the run changed (5)", all3.length === 5, localsOf(all3));
+  check("with --only-out: only the contacts whose address is out now, on any install (o1, o3, o5)", localsOf(out3) === "o1,o3,o5", localsOf(out3));
+  const onlyDry = run(["--undo", String(run3), "--only-out"]);
+  check("the script's --only-out dry run counts them, says so, and changes nothing",
+    onlyDry.code === 0 && onlyDry.json?.contacts === 3 && onlyDry.json?.onlyOut === true &&
+      /only the contacts now 'out'/.test(onlyDry.out) && /dry run/.test(onlyDry.out), onlyDry.out + onlyDry.err);
+  const alone = run(["--only-out"]);
+  check("--only-out without --undo is refused", alone.code === 1 && /--only-out goes with --undo/.test(alone.err), alone.err);
+  const undoRun3 = await startRun(pool, "bison_undo", { test: true, onlyOut: true }, run3);
+  bison.calls.length = 0;
+  const undone3 = await undoBison(pool, undoRun3, out3, { client: client(), paceMs: 0 });
+  check("o1 and o3 are set to unsubscribed; o5 (changed since) is left alone",
+    undone3.undone === 2 && undone3.changedSince === 1 && bison.contacts.get(key(A, 401)).status === UNDO_TO &&
+      bison.contacts.get(key(A, 403)).status === UNDO_TO && bison.contacts.get(key(A, 405)).status === "verified", JSON.stringify(undone3));
+  check("the contacts not out stay as the reset left them (o2, o4 unverified; no call to their install)",
+    bison.contacts.get(key(B, 402)).status === RESET_TO && bison.contacts.get(key(B, 404)).status === RESET_TO &&
+      !bison.calls.some((c) => c.dom === B), JSON.stringify(bison.calls.map((c) => c.dom)));
+  const marks3 = await q(`SELECT string_agg(split_part(email, '@', 1), ',' ORDER BY id) FILTER (WHERE undone_at IS NOT NULL AND undo_run_id = $2) AS undone,
+                                 string_agg(split_part(email, '@', 1), ',' ORDER BY id) FILTER (WHERE undone_at IS NULL) AS open
+                            FROM bounce_recovery_bison WHERE run_id = $1`, [run3, undoRun3]);
+  check("the log marks o1 and o3 undone by that run; o2, o4, o5 stay open", marks3[0].undone === "o1,o3" && marks3[0].open === "o2,o4,o5", JSON.stringify(marks3));
+  check("a second --only-out look finds only o5 (still out, still open)", localsOf(await undoCandidates(pool, run3, { onlyOut: true })) === "o5");
 } catch (e) {
   check(`the run stopped: ${e?.stack ?? e}`, false);
 } finally {

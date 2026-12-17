@@ -197,12 +197,18 @@ export async function resetBison(pool, runId, contacts, { client, paceMs = 300, 
   return counts;
 }
 
-/** The contacts a reset run changed and no undo has taken back. */
-export async function undoCandidates(pool, ofRunId) {
+/**
+ * The contacts a reset run changed and no undo has taken back. With onlyOut, only those whose address is
+ * 'out' now (a hard bounce on any install, e.g. one a later read of older bounces found); the rest stay reset.
+ */
+export async function undoCandidates(pool, ofRunId, { onlyOut = false } = {}) {
   const { rows } = await pool.query(
-    `SELECT id, instance_url, bison_lead_id::text AS bison_lead_id, email
-       FROM bounce_recovery_bison WHERE run_id = $1 AND outcome = 'reset' AND undone_at IS NULL ORDER BY id`,
-    [ofRunId]
+    `SELECT b.id, b.instance_url, b.bison_lead_id::text AS bison_lead_id, b.email
+       FROM bounce_recovery_bison b
+      WHERE b.run_id = $1 AND b.outcome = 'reset' AND b.undone_at IS NULL
+        AND (NOT $2::boolean OR EXISTS (SELECT 1 FROM bounce_recovery o WHERE o.email = b.email AND o.address_class = 'out'))
+      ORDER BY b.id`,
+    [ofRunId, onlyOut]
   );
   return rows;
 }

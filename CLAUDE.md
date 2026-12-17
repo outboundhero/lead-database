@@ -675,6 +675,10 @@ everything else is re-checked and the valid ones come back.
   - `--max` (at most 20,000) is required with `--commit`.
   - `--undo <run>` sets the contacts that still read `unverified` to
     `unsubscribed`, because Bison can't set "bounced" back.
+  - `--undo <run> --only-out` takes back only the contacts whose address is
+    `out` now (a hard bounce on any install, e.g. found by a later read of
+    older bounces); the rest of the run stays reset. Run it once per
+    `bison_reset` run that holds such contacts.
 - **Back into campaigns:** `scripts/bounce-recovery-repush.mjs` (rules in
   `scripts/lib/bounce-recovery-repush.mjs`). After the reset no push sends a
   contact back to its own client, because pushes leave out leads already sent
