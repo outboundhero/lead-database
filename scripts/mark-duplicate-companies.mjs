@@ -48,8 +48,11 @@
 //               puts each untouched mark of this script back (its outcome and
 //               listing, no row queued, nothing paid), clears the rest and
 //               queues those rows (they then work as before the switch and
-//               may pay), and drops the clients' company records. The bulk
-//               write limit applies. --undo --dry-run counts what it would do.
+//               may pay), queues each company's own row whose general email
+//               search holds another row's answer (with the check off a row
+//               keeps only its own: it searches for itself and may pay), and
+//               drops the clients' company records. The bulk write limit
+//               applies. --undo --dry-run counts what it would do.
 // --client      only these clients (a careful first run; the tests).
 //
 // Env: DATABASE_URL. Exit 0 done, 2 refused or stopped, 1 failed.
@@ -60,8 +63,8 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { COMPANY_RECORDS_CAPABILITY, DUPLICATE_COLUMN } from "./lib/enrich/company-records.mjs";
 import {
-  applyBackfill, BACKFILL_NOTE, dryRunLists, insideRepo, parseVerdicts, planClient, readRecords, REVIEW_SEED, reviewCsv, reviewDetails,
-  reviewSample, scanRows, totals, undoBackfill, withSplits,
+  applyBackfill, BACKFILL_NOTE, copiedAnswerRows, dryRunLists, insideRepo, parseVerdicts, planClient, readRecords, REVIEW_SEED, reviewCsv,
+  reviewDetails, reviewSample, scanRows, totals, undoBackfill, withSplits,
 } from "./lib/enrich/duplicate-backfill.mjs";
 import { checkHeadroom } from "./lib/enrich/headroom.mjs";
 import { GENERAL_SEARCH_CAPABILITY } from "./lib/enrich/search-ledger.mjs";
@@ -279,8 +282,10 @@ async function undo() {
       [tags, BACKFILL_NOTE, DUPLICATE_COLUMN]
     );
     const c = await counts();
+    const copied = (await copiedAnswerRows(pool, { tags })).filter((x) => x.run_status === "done" || x.run_status === "waiting").length;
     console.log(`Dry run: --undo would switch the duplicate check off${tags ? ` for ${tags.join(", ")}` : ""}, put ${fmt(r.untouched)} marks of this script back ` +
       `(no row queued), clear ${fmt(r.marked - r.untouched)} marks of the worker's and queue those rows, and drop ${fmt(c.records)} company records. Nothing written.`);
+    if (copied) console.log(`It would also queue ${fmt(copied)} company own rows whose general email search holds another row's answer (they search for themselves and may pay).`);
     return 0;
   }
   const settings = await readSettings(pool, { maxAgeMs: 0 });
@@ -290,6 +295,7 @@ async function undo() {
   const r = await undoBackfill(pool, { tags, settleMs: settleS * 1000, log: (l) => console.log(l) });
   console.log(`Duplicate check off${tags ? ` for ${tags.join(", ")}` : ""}; ${fmt(r.restored + r.cleared)} marks cleared and their outcomes put back ` +
     `(${fmt(r.restored)} of this script's, no row queued); ${fmt(r.queued)} rows marked by the worker queued again; ${fmt(r.records)} company records dropped.`);
+  if (r.copied) console.log(`${fmt(r.copied)} company own rows whose general email search held another row's answer queued again (they search for themselves and may pay).`);
   if (r.busy) {
     console.log(`${fmt(r.busy)} rows were being worked and were left as they are: run --undo again in a few minutes.`);
     return 2;

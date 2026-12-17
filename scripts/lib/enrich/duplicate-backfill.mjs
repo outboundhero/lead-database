@@ -66,7 +66,10 @@
 // back (the Outcome cell's answer and the relist base: no row is queued, so
 // nothing is paid), clears the marks and records of the clients, and queues
 // the rows the live step marked (done or waiting), which then work as before
-// the switch and may pay.
+// the switch and may pay. It also queues each company's own row whose general
+// email search holds another row's answer (C7 copies one only while the check
+// is on): with the check off a row keeps only its own answers, so it then
+// searches for itself and may pay.
 //
 // The review file (reviewSample, reviewCsv): 50 groups on a fixed seed,
 // over-sampling the riskiest merges (should-fix d): two or more different
@@ -89,6 +92,7 @@ import { DUPLICATE_ROW_OUTCOME } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
 import { inTransaction, readOnly } from "./bulk-write.mjs";
 import { LISTED_WORDS, relist, relistFreedKey } from "./project-contacts.mjs";
+import { FIRST_SEARCH, SECOND_SEARCH } from "./search-ledger.mjs";
 import { normTag } from "./settings.mjs";
 
 /** Rows the scan reads a page, and marks a page writes. */
@@ -778,9 +782,11 @@ export function withSplits(lists, splits) {
 
 /**
  * Writes the reviewer's splits (addCompanySplit, which also queues the rows
- * it concerns). A row split is written only while the row is still under that
- * key (its own key; a row matched by name and website, under the own row's),
- * so a verdict on a row that has changed since the review is left out.
+ * it concerns, and takes a row taken out of its company out of the company's
+ * general email record). A row split is written only while the row is still
+ * under that key (its own key; a row matched by name and website, under the
+ * own row's), so a verdict on a row that has changed since the review is left
+ * out.
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {ReturnType<typeof parseVerdicts>["splits"]} splits
@@ -1139,13 +1145,43 @@ export async function applyBackfill(pool, { tags, switchTags = null, verdicts = 
 
 // ── --undo ──────────────────────────────────────────────────────────────────
 
+// The companies' own rows (their records) of these clients ($1, all when null) whose general email search ($2: the two
+// columns) holds another row's answer: C7's reused_search marker on a taken answer, or on a first search that stepped
+// aside for one, naming a row that is not this one.
+const COPIED_ANSWERS_SQL = `
+  SELECT DISTINCT r.row_id::text AS id, x.run_status
+    FROM enrich_company_records r
+    JOIN enrich_rows x ON x.id = r.row_id
+    JOIN enrich_cells c ON c.row_id = r.row_id AND c.column_key = ANY($2::text[])
+   WHERE ($1::text[] IS NULL OR r.client_tag = ANY($1::text[]))
+     AND (c.value -> 'reused_search' ->> 'row') IS NOT NULL
+     AND (c.value -> 'reused_search' ->> 'row') <> r.row_id::text
+   ORDER BY 1`;
+
+/**
+ * The own rows of the clients (all when tags is null) whose general email
+ * search holds another row's answer (C7 takes one only while the duplicate
+ * check is on), with their status. With the check off a row keeps only its
+ * own answers (search-ledger.mjs), so --undo queues the done or waiting ones:
+ * they then search for themselves, and may pay.
+ *
+ * @param {Db} pool
+ * @param {{ tags?: string[] | null }} [opts]
+ * @returns {Promise<Array<{ id: string, run_status: string }>>}
+ */
+export async function copiedAnswerRows(pool, { tags = null } = {}) {
+  const { rows } = await pool.query(COPIED_ANSWERS_SQL, [tags?.length ? tags : null, [FIRST_SEARCH, SECOND_SEARCH]]);
+  return rows;
+}
+
 /**
  * Undoes the marks of the clients (all when tags is null): switches the check
  * off (see setDuplicateSwitch) and waits for the worker to read it, then a page
  * at a time puts each untouched backfill mark back (the Outcome cell's answer
  * as it was, the relist base) and clears the rest, queues the done or waiting
- * rows the live step marked, and drops the clients' records. Rows being worked
- * are left (run it again).
+ * rows the live step marked and the done or waiting own rows whose email
+ * search holds another row's answer (copied: they search for themselves), and
+ * drops the clients' records. Rows being worked are left (run it again).
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {{ tags: string[] | null, settleMs?: number, retryMs?: number, log?: (line: string) => void }} opts
@@ -1157,7 +1193,7 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
     await new Promise((r) => setTimeout(r, settleMs));
   }
   const scope = tags?.length ? tags : null;
-  const out = { switched, restored: 0, cleared: 0, queued: 0, busy: 0, records: 0, marksDropped: 0 };
+  const out = { switched, restored: 0, cleared: 0, queued: 0, copied: 0, busy: 0, records: 0, marksDropped: 0 };
   let after = "0";
   for (;;) {
     const { rows: ids } = await pool.query(
@@ -1220,6 +1256,18 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
     // Each restored row relisted once its mark is gone (on the pool: a relist that lists may meet another row's
     // listing of the same key at that moment, and tries again, which a transaction could not).
     for (const x of r.relists) await relist(pool, x.id, { base: x.base });
+  }
+  // The own rows whose general email search holds another row's answer, read while the records still name them: queued,
+  // so each searches for itself with the check off (a running one keeps the copy until its next pass drops it).
+  const copied = (await copiedAnswerRows(pool, { tags: scope })).filter((x) => x.run_status === "done" || x.run_status === "waiting").map((x) => x.id);
+  if (copied.length) {
+    const q = await inTransaction(pool, (c) =>
+      c.query(
+        `UPDATE enrich_rows SET run_status = 'queued', next_run_at = now(), attempts = 0, last_error = NULL, updated_at = now()
+          WHERE id = ANY($1::bigint[]) AND run_status IN ('done', 'waiting')`,
+        [copied]
+      ), { retryMs });
+    out.copied = q.rowCount ?? 0;
   }
   // The marks left (of rows gone, or with no summary), and the clients' records: the check is off, so nothing reads
   // them until it is on again. While a row was being worked, only the marks of rows that are gone (run it again).

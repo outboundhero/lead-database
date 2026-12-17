@@ -39,8 +39,9 @@
 //   C12. duplicate rows (C6, migration 162): the "Duplicate of" step switched off and on, the claim (two rows at
 //      once, the no-name and no-place forms), the engine's gate (no paid call, saved answers kept, forcing never
 //      passes, it fails closed, the column first, no column no gate), the takeovers and re-queues whatever the
-//      order (own row stops passing, moves, is deleted, is parked in error; a running or held duplicate), a
-//      reviewer's split, and the listing (a duplicate is never listed; its own row is). Needs 162 applied; the
+//      order (own row stops passing, moves, is deleted, is parked in error; a new own row that fails too, with
+//      neither row queued again; a running or held duplicate), a reviewer's split, and the listing (a duplicate
+//      is never listed; its own row is). Needs 162 applied; the
 //      shared sites' stamp is written for the run when there is none, and put back
 //   H. the C6 scripts (build stages 6 and 7), run as commands on a made-up client (PVTEST_H): H1 the recompile
 //      (scripts/recompile-pipeline-tables.mjs: the dry run on an older compile, its refusals, the worker's capability
@@ -57,9 +58,11 @@
 //   C13. the 3-month general email rule (C7, migration 162) on made-up clients PVTEST_S (the duplicate check off) and
 //      PVTEST_R (on): what is recorded (provider answers, memory hits dated at the payer's search; not errors or cap
 //      waits), the record key (C6's; r1 for a row with none), a row's own saved answer kept after the days (should-fix
-//      b), another row's answer taken only with the duplicate check on (should-fix c), taking and stepping aside, the
-//      reuse count, the 0-day switch, forcing, a missing enrich_search_ledger, a held inbox or a duplicate never
-//      reading the record, and the cell panel's line through the cell route
+//      b), another row's answer taken only with the duplicate check on (should-fix c), taking and stepping aside (a
+//      step-aside kept past the days too), the reuse count, the 0-day switch, forcing, a missing
+//      enrich_search_ledger, a held inbox or a duplicate never reading the record, a reviewer's split (by hand and
+//      through addCompanySplit, of a row or a whole company) and the check switched off dropping an answer taken
+//      from another row (and --undo's rows holding one), and the cell panel's line through the cell route
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -88,10 +91,10 @@ import {
 } from "./lib/enrich/company-records.mjs";
 import { companySummaryV2, DUPLICATE_ROW_OUTCOME } from "./lib/enrich/project-company.mjs";
 import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
-import { parseCsv, parseVerdicts, REVIEW_COLUMNS, reviewSample, STRATA } from "./lib/enrich/duplicate-backfill.mjs";
+import { copiedAnswerRows, parseCsv, parseVerdicts, REVIEW_COLUMNS, reviewSample, STRATA } from "./lib/enrich/duplicate-backfill.mjs";
 import { keyLists } from "./lib/enrich/company-key-lists.mjs";
 import {
-  GENERAL_SEARCH_CAPABILITY, markerOf, resetSearchLedgerState, retryLedgerNow, searchLedgerState, setLedgerLog,
+  asideOf, GENERAL_SEARCH_CAPABILITY, markerOf, resetSearchLedgerState, retryLedgerNow, searchLedgerState, setLedgerLog,
 } from "./lib/enrich/search-ledger.mjs";
 import {
   generalSearchLine, generalSearchSummary, LEDGER_BACK_LOG, LEDGER_MISSING_LOG, searchedAgainNote, searchedNote, SEARCHED_ON_REQUEST, takenNote,
@@ -1607,15 +1610,39 @@ async function partC12() {
   const s4 = await sweepCompanyDuplicates(pool, { settings: SDUP });
   check("own row parked in error: the sweep queues its passing duplicate", p4.okAtStart && (s4.why.holder_error ?? 0) >= 1 && (await statusOf(p4.B)) === "queued", JSON.stringify(s4));
   const p4b = await work(p4.B, { settings: SDUP });
-  check("... which takes over, saying so; the earlier row is marked its duplicate and queued, so it marks itself",
+  check("... which takes over, saying so; the earlier row is marked its duplicate and left parked in error (a takeover never queues a row in error)",
     p4b.cell("duplicate_of")?.note === `This row is now the company's own row: row ${p4.A} stopped with an error.` && (await recordOf(D, p4.key))?.row_id === String(p4.B) &&
-      (await markOf(p4.A))?.holder === String(p4.B) && (await statusOf(p4.A)) === "queued", JSON.stringify(p4b.cell("duplicate_of")));
+      (await markOf(p4.A))?.holder === String(p4.B) && (await statusOf(p4.A)) === "error", JSON.stringify({ cell: p4b.cell("duplicate_of"), a: await statusOf(p4.A) }));
+  await requeueIds([p4.A]); // a person's Retry errors
   const p4a = await work(p4.A, { settings: SDUP });
-  check("... the earlier row reads 'Duplicate of row <new>', keeps its saved answers, pays nothing, and is unlisted",
+  check("... retried by a person, the earlier row reads 'Duplicate of row <new>', keeps its saved answers, pays nothing, and is unlisted",
     p4a.values.duplicate_of?.row_id === p4.B && paidCalls(p4a) === 0 && saved(await paidCells(p4.A)) === saved(p4saved) &&
       Number((await summaryOf(p4.A)).duplicate_of) === p4.B && (await summaryOf(p4.A)).listed === false);
   const again = await sweepCompanyDuplicates(pool, { settings: SDUP });
   check("a second sweep finds nothing to queue (nothing loops)", again.queued === 0 && again.split === 0, JSON.stringify(again));
+
+  // The new own row's pass ends in error too (a failure every row of the company meets): before the review of 12-17 the
+  // takeover queued the errored row back, which then took the company back from the new one, and so on for ever.
+  const p7 = await pair("dperr2", "Acme Error Twice Dental");
+  await pool.query(`UPDATE enrich_rows SET run_status = 'error', last_error = 'made-up: parked' WHERE id = $1`, [p7.A]);
+  const s7 = await sweepCompanyDuplicates(pool, { settings: SDUP });
+  await pool.query(`DELETE FROM enrich_search_ledger WHERE client_tag = $1 AND key = $2`, [D, p7.key]); // nothing to take: its first email search runs
+  net.openaiFail = [400]; // ... and OpenAI refuses it for good (not retried): the pass ends in error
+  const p7b = await work(p7.B, { settings: SDUP });
+  net.openaiFail = [];
+  check("own row parked in error, its duplicate takes over and its own pass ends in error too: the earlier row is not queued",
+    p7.okAtStart && (s7.why.holder_error ?? 0) >= 1 && p7b.status === "error" && p7b.paid.openai >= 1 && (await recordOf(D, p7.key))?.row_id === String(p7.B) &&
+      (await statusOf(p7.A)) === "error" && (await markOf(p7.A))?.holder === String(p7.B),
+    JSON.stringify({ status: p7b.status, paid: p7b.paid, a: await statusOf(p7.A), record: await recordOf(D, p7.key) }));
+  const s7b = [await sweepCompanyDuplicates(pool, { settings: SDUP }), await sweepCompanyDuplicates(pool, { settings: SDUP })];
+  check("... and the sweeps after it queue neither row: both stay parked, the company with the row that failed last (nothing moves back and forth)",
+    s7b.every((s) => s.queued === 0 && s.split === 0) && (await statusOf(p7.A)) === "error" && (await statusOf(p7.B)) === "error" &&
+      (await recordOf(D, p7.key))?.row_id === String(p7.B), JSON.stringify(s7b));
+  await requeueIds([p7.A]); // a person's Retry errors on the first row
+  const p7a = await work(p7.A, { settings: SDUP });
+  check("... a person's retry of the first row takes the company back once; the row in error is not queued, so it ends there",
+    p7a.cell("duplicate_of")?.note === `This row is now the company's own row: row ${p7.B} stopped with an error.` && (await statusOf(p7.B)) === "error" &&
+      (await sweepCompanyDuplicates(pool, { settings: SDUP })).queued === 0, JSON.stringify({ cell: p7a.cell("duplicate_of"), b: await statusOf(p7.B) }));
 
   const p5 = await pair("dprun", "Acme Running Dental");
   await pool.query(`UPDATE enrich_rows SET run_status = 'running' WHERE id = $1`, [p5.B]);
@@ -2019,8 +2046,22 @@ async function partC13() {
   check("the new own row's first search steps aside (read as empty), naming the second search; the second takes its answer: no call, 'Searched before, nothing found'",
     asideW.paid.openai === 0 && as31?.status === "skipped" && Boolean(as31.note?.startsWith("Not searched: this company's general email was searched on ")) &&
       Boolean(as31.note?.includes(`by the second email search (row ${asideOwn.rowId})`)) && markerOf(await searchCell(asideDup.rowId, C32))?.from === C32 &&
-      asideW.values.company_outcome === SEARCHED_BEFORE_OUTCOME,
+      asideW.values.company_outcome === SEARCHED_BEFORE_OUTCOME && asideOf(as31)?.row === asideOwn.rowId && asideOf(as31)?.key === keyOf(asideCo) &&
+      Boolean(asideOf(as31)?.input_hash),
     JSON.stringify({ paid: asideW.paid, as31, outcome: asideW.values.company_outcome }));
+  // Past the days (1 day here, the record moved back 2), a re-work with the same inputs: the step-aside counts as the row's
+  // own, as a taken answer does (fix b; before the review of 12-17 the first search searched here).
+  await ageLedger(R, keyOf(asideCo), 2);
+  await requeueIds([asideDup.rowId]);
+  const asideLate = await work(asideDup.rowId, { settings: ruleSettings({ days: 1, dup: true }) });
+  check("... re-worked past the days with its inputs unchanged: the step-aside and the taken answer are kept as they are, no call",
+    asideLate.paid.openai === 0 && (await searchCell(asideDup.rowId, C31))?.at === as31?.at && markerOf(await searchCell(asideDup.rowId, C32))?.row === asideOwn.rowId,
+    JSON.stringify(asideLate.paid));
+  await requeueIds([asideDup.rowId]);
+  const asideOff = await work(asideDup.rowId, { settings: ruleSettings({ days: 1, dup: false }) });
+  check("... with the duplicate check off, the step-aside and the answer taken from another row are dropped: both searches search for this row",
+    asideOff.paid.openai >= 2 && !asideOf(await searchCell(asideDup.rowId, C31)) && markerOf(await searchCell(asideDup.rowId, C32))?.row !== asideOwn.rowId,
+    JSON.stringify(asideOff.paid));
   const half = company("slhalf", "Acme Half Dental");
   plan("C31", half, { company_emails_found: "N/A" });
   const hRow = await addCompanyRow(S, half);
@@ -2138,6 +2179,105 @@ async function partC13() {
   check("no city and no website of its own (the one C#24 finds never changes a key): recorded as r1|<row key>|IL|-|-",
     Boolean(rk.cells.duplicate_of?.note?.startsWith("Not checked for duplicates:")) && er1?.answers?.[C31]?.row_id === rk.rowId,
     JSON.stringify({ er1, rowKey, dup: rk.cells.duplicate_of?.note }));
+
+  section("C13o. A reviewer's 'not the same company', and the check switched off: another row's answer is no longer taken or kept (the review of 12-17)");
+  // The company's own row (A) found an address; a reviewer takes it out by hand (the record still holds its answer). Its
+  // duplicate (B) never took anything: it claims the company once A keys apart, and must search rather than take A's address.
+  const g0 = company("slfree1", "Acme Freed Split Dental");
+  plan("C31", g0, { company_emails_found: at("slfree1", "office") });
+  reoon({ [at("slfree1", "office")]: "safe" });
+  const G0 = await runCompany(R, g0, { settings: R90 });
+  const G1 = await runCompany(R, company("slfree2", "Acme Freed Split Dental", { hq: OAK }), { settings: R90 });
+  await pool.query(`INSERT INTO enrich_company_splits (client_tag, key, row_id, note) VALUES ($1, $2, $3, 'made up: not the same company')`, [R, keyOf(g0), G0.rowId]);
+  resetKeyListsCache();
+  await requeueIds([G0.rowId]);
+  await work(G0.rowId, { settings: R90 }); // it keys apart and gives the company's key up: its duplicate is queued
+  plan("C31", g0, { company_emails_found: "N/A" }); // the stub answers by name: a search of the other row now finds nothing
+  const g1w = await work(G1.rowId, { settings: R90 });
+  check("a reviewer takes the company's own row out by hand (its found address still in the record): the next row claims the company and searches for itself",
+    G1.cells.duplicate_of?.value?.row_id === G0.rowId && (await recordOf(R, keyOf(g0)))?.row_id === String(G1.rowId) && g1w.paid.openai >= 1 &&
+      (await ledgerOf(R, keyOf(g0)))?.answers?.[C31]?.row_id === G0.rowId && !JSON.stringify((await searchCell(G1.rowId, C31))?.value ?? null).includes(at("slfree1", "office")),
+    JSON.stringify({ paid: g1w.paid, c31: await searchCell(G1.rowId, C31) }));
+
+  /** A company's own row (A) that found an address, its duplicate (B) at another street; A parked in error, B takes over and takes the address. */
+  const tookOver = async (/** @type {string} */ slug, /** @type {string} */ name) => {
+    const a = company(`${slug}1`, name);
+    const address = at(`${slug}1`, "office");
+    plan("C31", a, { company_emails_found: address });
+    reoon({ [address]: "safe" });
+    const own = await runCompany(R, a, { settings: R90 });
+    const dup = await runCompany(R, company(`${slug}2`, name, { hq: OAK }), { settings: R90 });
+    await pool.query(`UPDATE enrich_rows SET run_status = 'error', last_error = 'made-up: parked' WHERE id = $1`, [own.rowId]);
+    await sweepCompanyDuplicates(pool, { settings: R90 });
+    const w = await work(dup.rowId, { settings: R90 });
+    const c31 = await searchCell(dup.rowId, C31);
+    plan("C31", a, { company_emails_found: "N/A" }); // the stub answers by name: a later search of the second row finds nothing
+    return {
+      A: own.rowId, B: dup.rowId, key: keyOf(a), address,
+      ok: dup.cells.duplicate_of?.value?.row_id === own.rowId && w.paid.openai === 0 && markerOf(c31)?.row === own.rowId && markerOf(c31)?.key === keyOf(a),
+    };
+  };
+  const notTaken = async (/** @type {number} */ rowId, /** @type {string} */ address) => {
+    const c = await searchCell(rowId, C31);
+    return !markerOf(c) && !JSON.stringify(c?.value ?? null).includes(address);
+  };
+
+  const h1 = await tookOver("slhand", "Acme Hand Split Dental");
+  await pool.query(`INSERT INTO enrich_company_splits (client_tag, key, row_id, note) VALUES ($1, $2, $3, 'made up: not the same company')`, [R, h1.key, h1.A]);
+  resetKeyListsCache();
+  const hs = await sweepCompanyDuplicates(pool, { settings: R90 });
+  check("(setup) the new own row took the address the first row found; a reviewer then takes that first row out by hand: the sweep queues the own row",
+    h1.ok && hs.split >= 1 && (await statusOf(h1.B)) === "queued" && (await ledgerOf(R, h1.key))?.answers?.[C31]?.row_id === h1.A, JSON.stringify({ h1, hs }));
+  const h1w = await work(h1.B, { settings: R90 });
+  check("... worked again, it drops that address (its inputs unchanged) and searches for itself; the record's answer of the row taken out is not taken",
+    h1w.paid.openai >= 1 && (await notTaken(h1.B, h1.address)), JSON.stringify({ paid: h1w.paid, c31: await searchCell(h1.B, C31) }));
+
+  const h2 = await tookOver("slapi", "Acme Api Split Dental");
+  const sp2 = await addCompanySplit(pool, { clientTag: R, key: h2.key, rowId: h2.A, note: "made up: not the same company" });
+  check("(setup) the same through addCompanySplit: the first row's answers leave the company's record, and the own row that took one is queued at once",
+    h2.ok && sp2.added && sp2.answers === 1 && !(await ledgerOf(R, h2.key))?.answers?.[C31] && (await statusOf(h2.B)) === "queued",
+    JSON.stringify({ sp2, record: await ledgerOf(R, h2.key) }));
+  const h2w = await work(h2.B, { settings: R90 });
+  check("... it drops the address and searches for itself, and its own answer is the company's record now",
+    h2w.paid.openai >= 1 && (await notTaken(h2.B, h2.address)) && (await ledgerOf(R, h2.key))?.answers?.[C31]?.row_id === h2.B,
+    JSON.stringify({ paid: h2w.paid, record: await ledgerOf(R, h2.key) }));
+
+  const h3 = await tookOver("slwhole", "Acme Whole Took Dental");
+  const sp3 = await addCompanySplit(pool, { clientTag: R, key: h3.key, rowId: 0, note: "made up: all different" });
+  check("(setup) a whole company split: the own row that took the first row's address is queued (it holds the key)", h3.ok && sp3.added && (await statusOf(h3.B)) === "queued");
+  const h3w = await work(h3.B, { settings: R90 });
+  check("... it keys apart, so the address taken under the company's key is dropped and it searches for itself",
+    h3w.paid.openai >= 1 && (await notTaken(h3.B, h3.address)) && (await recordOf(R, `${h3.key}|r${h3.B}`))?.row_id === String(h3.B), JSON.stringify(h3w.paid));
+
+  const h4 = await tookOver("sloff", "Acme Off Took Dental");
+  const copied = await copiedAnswerRows(pool, { tags: [R] });
+  check("--undo's own rows holding another row's answer (it queues them): the own row that took the address is one; one that searched for itself is not",
+    h4.ok && copied.some((x) => x.id === String(h4.B)) && !copied.some((x) => x.id === String(h1.B)), JSON.stringify(copied));
+  await requeueIds([h4.B]);
+  const h4w = await work(h4.B, { settings: ruleSettings({ dup: false }) });
+  check("with the duplicate check off (switched off, or --undo), the copied address is dropped and the row searches for itself; it is no longer one of --undo's rows",
+    h4w.paid.openai >= 1 && (await notTaken(h4.B, h4.address)) && !(await copiedAnswerRows(pool, { tags: [R] })).some((x) => x.id === String(h4.B)),
+    JSON.stringify(h4w.paid));
+
+  section("C13p. A first search that stepped aside for the row's own second search, re-worked past the days with its inputs unchanged: no search (fix b)");
+  const sa = company("slaside3", "Acme Late Aside Dental");
+  net.dead.add(dom("slaside3"));
+  const saRow = await runCompany(S, sa, { settings: S90 }); // a dead website: only its second search runs (its own answer, recorded)
+  net.dead.delete(dom("slaside3"));
+  await requeueIds([saRow.rowId], ["check_if_url_is_valid"]); // the website answers now
+  const sa2 = await work(saRow.rowId, { settings: S90 });
+  const sa31 = await searchCell(saRow.rowId, C31);
+  check("(setup) the website answers again: the first search may run, and steps aside for the row's own second search, with no call",
+    sa2.paid.openai === 0 && sa31?.status === "skipped" && asideOf(sa31)?.row === saRow.rowId && Boolean(asideOf(sa31)?.input_hash), JSON.stringify({ paid: sa2.paid, sa31 }));
+  await ageLedger(S, keyOf(sa), 2);
+  await requeueIds([saRow.rowId]); // Run all, past the days
+  const sa3 = await work(saRow.rowId, { settings: ruleSettings({ days: 1 }) });
+  check("Run all past the days: the step-aside is kept as it is, the second search keeps its answer, no call",
+    sa3.paid.openai === 0 && (await searchCell(saRow.rowId, C31))?.at === sa31?.at, JSON.stringify(sa3.paid));
+  await requeueIds([saRow.rowId], [C31]);
+  const sa4 = await work(saRow.rowId, { settings: ruleSettings({ days: 1 }) });
+  check("... only a search asked for on purpose (Re-run this cell) searches it",
+    sa4.paid.openai >= 1 && Boolean((await searchCell(saRow.rowId, C31))?.note?.startsWith(SEARCHED_ON_REQUEST)), JSON.stringify(sa4.paid));
 
   section("C13r. The Clay cell panel's line, through the cell route (read at display time)");
   const loader = routeLoader(randomUUID());

@@ -7,9 +7,18 @@
 // Companies tab as "Dec 16, 2026" (UTC).
 //
 // Plain JavaScript with no imports: the worker, the routes, the cell panel and
-// the tests share it.
+// the tests share it. It also names the record's kind and the two searches'
+// columns: search-ledger.mjs re-exports them, and company-records.mjs (which
+// search-ledger.mjs imports, so it can't import that module back) reads them
+// here.
 
 const DAY_MS = 86_400_000;
+
+/** The record's kind for the general email searches (enrich_search_ledger.kind). */
+export const GENERAL_SEARCH_KIND = "general_email";
+/** The two email searches of the Companies (pipeline) template, by column key (C#31, C#32). */
+export const FIRST_SEARCH = "email_extraction_claygent";
+export const SECOND_SEARCH = "email_extraction_claygent_2";
 
 /** A time (ms, an ISO text or a Date) as ms, or null. */
 export function timeMs(/** @type {unknown} */ v) {

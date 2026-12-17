@@ -52,12 +52,13 @@ import { bulkWriteSentence, companyRecordSentences, duplicatesSentence, generalS
 import { checkHeadroom, databaseSize, GIB, headroomVerdict } from "./lib/enrich/headroom.mjs";
 import { cityKey } from "./lib/aiark/geo.mjs";
 import {
-  answerFrom, asideCell, countReuse, decide, FIRST_SEARCH, GENERAL_SEARCH_CAPABILITY, GENERAL_SEARCH_KIND, LEDGER_UPSERT, markerOf, mergeAnswer,
-  pruneAnswers, readLedger, recordAnswers, SECOND_SEARCH, takenCell,
+  answerFrom, asideCell, asideOf, countReuse, decide, FIRST_SEARCH, GENERAL_SEARCH_CAPABILITY, GENERAL_SEARCH_KIND, LEDGER_UPSERT, markerOf,
+  mergeAnswer, pruneAnswers, readLedger, recordAnswers, SECOND_SEARCH, takenCell,
 } from "./lib/enrich/search-ledger.mjs";
-import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
+import { addCompanySplit, COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
 import {
-  generalSearchedText, generalSearchLine, generalSearchSummary, searchedAgainNote, searchedNote, SEARCHED_ON_REQUEST,
+  FIRST_SEARCH as WORDS_FIRST, GENERAL_SEARCH_KIND as WORDS_KIND, generalSearchedText, generalSearchLine, generalSearchSummary, searchedAgainNote,
+  searchedNote, SEARCHED_ON_REQUEST, SECOND_SEARCH as WORDS_SECOND,
 } from "./lib/enrich/search-ledger-words.mjs";
 import { companyOutcomeFormula, SEARCHED_BEFORE_OUTCOME } from "./lib/enrich/company-template-v2.mjs";
 import { evaluate, makeContext } from "./lib/enrich/formula.mjs";
@@ -694,6 +695,17 @@ function partSearchRules() {
     decide({ column: FIRST_SEARCH, record: null, rowId: "6", crossRow: true, days: 90, now: NOW }).kind === "none");
   check("a found answer kept after a later nothing-found search counts from that later search",
     decide({ column: FIRST_SEARCH, record: { searched_at: ago(5), answers: { [FIRST_SEARCH]: { ...found, at: ago(95), nothing_since: ago(5) } } }, rowId: "5", crossRow: false, days: 90, now: NOW }).kind === "take");
+  // A reviewer took row 5 out of the company (fix d): its answers are another company's, whatever the duplicate check says.
+  const out5 = (/** @type {unknown} */ r) => String(r) === "5";
+  const byFive = { searched_at: ago(5), answers: { [FIRST_SEARCH]: found, [SECOND_SEARCH]: { ...na, row_id: 5 } } };
+  check("an answer of a row a reviewer took out of the company is never taken, with the check on: not by the first search, not by the second, and no step-aside for it",
+    decide({ column: FIRST_SEARCH, record: byFive, rowId: "9", crossRow: true, days: 90, now: NOW, splitOut: out5 }).kind === "none" &&
+      decide({ column: SECOND_SEARCH, record: byFive, rowId: "9", crossRow: true, days: 90, now: NOW, splitOut: out5 }).kind === "none" &&
+      decide({ column: FIRST_SEARCH, record: { searched_at: ago(5), answers: { [SECOND_SEARCH]: { ...na, row_id: 5 } } }, rowId: "9", crossRow: true, days: 90, now: NOW, splitOut: out5 }).kind === "none" &&
+      decide({ column: SECOND_SEARCH, record: onlyFirst(found), rowId: "9", crossRow: true, days: 90, now: NOW, splitOut: out5 }).kind === "none");
+  check("... while another row's answer, and the split row's own, are taken as before",
+    decide({ column: FIRST_SEARCH, record: byFive, rowId: "9", crossRow: true, days: 90, now: NOW, splitOut: (r) => String(r) === "7" }).kind === "take" &&
+      decide({ column: FIRST_SEARCH, record: byFive, rowId: "5", crossRow: true, days: 90, now: NOW, splitOut: out5 }).kind === "take");
 
   section("C13. The taken cell and its notes; the first search stepping aside");
   const t = takenCell({ column: FIRST_SEARCH, answer: na, from: FIRST_SEARCH, rowId: "9", days: 90, hash: "h1" });
@@ -709,9 +721,21 @@ function partSearchRules() {
   check("the second search taking the first's address says so", second.note.startsWith(`Not searched again: the first email search found this company's general email on ${ago(10).slice(0, 10)} (row 5, 2 addresses found).`), second.note);
   const keptNote = takenCell({ column: FIRST_SEARCH, answer: kept, from: FIRST_SEARCH, rowId: "6", days: 90, hash: "h4" });
   check("a found answer kept after a later nothing-found search gives both dates", /was found on .* \(row 5, 2 addresses found\); a search on .* found nothing new\./.test(keptNote.note), keptNote.note);
+  const keyed = takenCell({ column: FIRST_SEARCH, answer: na, from: FIRST_SEARCH, rowId: "9", days: 90, hash: "h5", key: "n1|krtestco|IL|springfield" });
+  check("the engine's taken answer also names the key it was taken under (a row whose key changes no longer keeps another row's answer)",
+    keyed.value.reused_search.key === "n1|krtestco|IL|springfield" && keyed.value.reused_search.input_hash === "h5" && !("key" in t.value.reused_search));
   const aside = asideCell({ answer: na, rowId: "6", days: 90 });
   check("the first search stepping aside: skipped (read as empty), naming the second search",
     aside.status === "skipped" && aside.note.startsWith(`Not searched: this company's general email was searched on ${ago(5).slice(0, 10)} by the second email search (this row).`), aside.note);
+  const asideKeyed = asideCell({ answer: na, rowId: "9", days: 90, hash: "h6", key: "n1|krtestco|IL|springfield" });
+  check("... its value is only the marker (the answer it stepped aside for, the key, its inputs' hash), shown as nothing: a step-aside, not a taken answer",
+    asideKeyed.status === "skipped" && asideKeyed.display === null &&
+      same(asideKeyed.value, { reused_search: { aside: true, row: 6, from: SECOND_SEARCH, at: ago(5), key: "n1|krtestco|IL|springfield", input_hash: "h6" } }) &&
+      asideOf(asideKeyed) === asideKeyed.value.reused_search && markerOf(asideKeyed) === null && asideOf(t) === null && asideOf({ status: "skipped", value: null }) === null,
+    JSON.stringify(asideKeyed));
+  check("C7's names: the kind and the two columns, defined once (the words module) and the same through search-ledger.mjs",
+    GENERAL_SEARCH_KIND === WORDS_KIND && FIRST_SEARCH === WORDS_FIRST && SECOND_SEARCH === WORDS_SECOND && GENERAL_SEARCH_KIND === "general_email" &&
+      FIRST_SEARCH === "email_extraction_claygent" && SECOND_SEARCH === "email_extraction_claygent_2");
 
   section("C13. The words: the paid search's note, the cell panel's line, the Companies tab's date");
   check("a paid search's note, and its forms past the days and on request",
@@ -782,6 +806,24 @@ async function partLedgerSql() {
   check("pruning drops the answers of a company not searched for twice the days (at least 180) and keeps its date; a recent one is kept",
     p.keepDays === 180 && p.entries >= 1 && same(old?.answers, {}) && old?.dated === true && Object.keys(recent?.answers ?? {}).length === 2, JSON.stringify({ p, old }));
   check("... and twice the days when that is longer", (await pruneAnswers(pool, { days: 120 })).keepDays === 240);
+
+  // A reviewer takes a row out of a company (fix d): its answers are another company's, so they leave the record.
+  const sk = `n1|krtestsplit${RUN}|IL|springfield`;
+  await recordAnswers(pool, { tag, key: sk, answers: { [FIRST_SEARCH]: answerFrom({ value: { company_emails_found: "info@krtest-s.example" }, at: at(9), rowId: 21 }) }, days: 90 });
+  await recordAnswers(pool, { tag, key: sk, answers: { [SECOND_SEARCH]: answerFrom({ value: { company_emails_found: "N/A" }, at: at(3), rowId: 22 }) }, days: 90 });
+  const s1 = await addCompanySplit(pool, { clientTag: tag, key: sk, rowId: 22, note: "made up: not the same company" });
+  const left = await readLedger(pool, { tag, key: sk });
+  check("a row a reviewer takes out of a company (addCompanySplit): its answers leave the company's record, the others stay, dated by the newest search left",
+    s1.added && s1.answers === 1 && Object.keys(left?.answers ?? {}).join() === FIRST_SEARCH && left?.answers?.[FIRST_SEARCH]?.row_id === 21 && left?.searched_at === at(9),
+    JSON.stringify({ s1, left }));
+  const s2 = await addCompanySplit(pool, { clientTag: tag, key: sk, rowId: 22 });
+  check("... a second call changes nothing", !s2.added && s2.answers === 0 && same(await readLedger(pool, { tag, key: sk }), left));
+  const s3 = await addCompanySplit(pool, { clientTag: tag, key: sk, rowId: 21 });
+  check("... a record left with no answer is dropped", s3.added && s3.answers === 1 && (await readLedger(pool, { tag, key: sk })) === null);
+  const kept = await readLedger(pool, { tag, key });
+  const s4 = await addCompanySplit(pool, { clientTag: tag, key, rowId: 0 });
+  check("a whole company split leaves its record as it is (every row then keys apart, and none reads it)",
+    s4.added && s4.answers === 0 && same(await readLedger(pool, { tag, key }), kept));
 }
 
 // ── D: CLAUDE.md's C6 and C7 sections (build stage 11) ──────────────────────

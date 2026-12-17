@@ -88,7 +88,8 @@
 // search asked for on purpose (run_force naming the column, on a done or
 // empty cell) searches; otherwise, inside company_pipeline.general_search_days,
 // the search takes the recorded answer (another row's only while the duplicate
-// check is on for the client), or C#31 steps aside for C#32's, with no call.
+// check is on for the client, and never one of a row a reviewer took out of
+// the company), or C#31 steps aside for C#32's, with no call.
 // A record that can't be read makes the cell an error unless a saved answer
 // stands; a missing enrich_search_ledger turns the rule off for 5 minutes. In-
 // memory rows (id 0) never read or write the record.

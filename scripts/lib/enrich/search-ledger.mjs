@@ -49,16 +49,25 @@
 //     A row takes another row's answer only while the duplicate check
 //     (company_duplicates) is on for its client (should-fix c): before the
 //     owner reviewed the company key, nothing is copied between rows, though
-//     every search is still recorded. A row always takes its own.
+//     every search is still recorded. It never takes the answer of a row a
+//     reviewer took out of the company (enrich_company_splits, fix d): that is
+//     another company's. A row always takes its own.
 //   - A taken answer keeps its status, value and display; its value gains
-//     reused_search { on, again_from, row, found, from, at, input_hash,
+//     reused_search { on, again_from, row, found, from, at, key, input_hash,
 //     memory? }, it is saved with runs 0 and input_hash NULL, and its note
 //     gives the date, the row that answered and "It can be searched again
-//     from <date>". Every later pass reads the record again; once the days are
-//     over, or with 0 days, a taken answer whose inputs are unchanged
-//     (reused_search.input_hash) counts as the row's own (should-fix b).
-//     The record's reuses rises once each time a taken answer changes, not
-//     once a pass.
+//     from <date>". A first search that steps aside is skipped with the same
+//     kind of marker on its value ({ aside: true, row, from, at, key,
+//     input_hash }). Every later pass reads the record again; once the days
+//     are over, or with 0 days, a taken answer or a step-aside whose inputs
+//     are unchanged (its input_hash) counts as the row's own (should-fix b),
+//     while it is still the row's to keep: its own answer always, another
+//     row's only while the duplicate check is on, under the same key (a whole
+//     company split by a reviewer, or a moved office, gives the row another)
+//     and not from a row a reviewer took out of the company. Otherwise it is
+//     dropped and the column goes on as if the cell were empty: it takes what
+//     the record still gives, or searches. The record's reuses rises once each
+//     time a taken answer changes, not once a pass.
 //   - Past the days, with no saved answer of its own, the row searches
 //     ("Searched again: the last search was on ..., more than 90 days ago.").
 //
@@ -75,7 +84,7 @@
 // keeps the date. The seed (scripts/seed-search-ledger.mjs) folds past
 // searches with mergeAnswer and writes them with the same statement.
 
-import { companyKeyOf, ledgerKeyOf } from "./company-key.mjs";
+import { companyKeyOf, isSplit, ledgerKeyOf } from "./company-key.mjs";
 import { keyLists } from "./company-key-lists.mjs";
 import { savedRowId } from "./company-records.mjs";
 import { COMPANY_TEMPLATE_V2 } from "./company-template-v2.mjs";
@@ -83,17 +92,17 @@ import { jsonbSafe } from "./jsonb.mjs";
 import { emailsIn } from "./pipeline-actions.mjs";
 import { flagOn, normTag } from "./settings.mjs";
 import {
-  asideNote, firstFoundNote, isoDay, lastSearchedMs, LEDGER_BACK_LOG, LEDGER_MISSING_LOG, notRecordedNote, readErrorNote, SEARCHED_ON_REQUEST,
-  searchedAgainNote, searchedNote, takenNote, timeMs,
+  asideNote, FIRST_SEARCH, firstFoundNote, GENERAL_SEARCH_KIND, isoDay, lastSearchedMs, LEDGER_BACK_LOG, LEDGER_MISSING_LOG, notRecordedNote,
+  readErrorNote, SEARCHED_ON_REQUEST, searchedAgainNote, searchedNote, SECOND_SEARCH, takenNote, timeMs,
 } from "./search-ledger-words.mjs";
 
-/** The record's kind for the general email searches (enrich_search_ledger.kind). */
-export const GENERAL_SEARCH_KIND = "general_email";
+/**
+ * The record's kind for the general email searches (enrich_search_ledger.kind), and the two email searches of the
+ * Companies (pipeline) template by column key: named in search-ledger-words.mjs, which company-records.mjs reads too.
+ */
+export { FIRST_SEARCH, GENERAL_SEARCH_KIND, SECOND_SEARCH };
 /** What the worker's heartbeat lists once it runs the rule: the recompile, the backfill and the seed wait for it. */
 export const GENERAL_SEARCH_CAPABILITY = "general_search";
-/** The two email searches of the Companies (pipeline) template, by column key. */
-export const FIRST_SEARCH = "email_extraction_claygent";
-export const SECOND_SEARCH = "email_extraction_claygent_2";
 export const GENERAL_SEARCH_COLUMNS = Object.freeze([FIRST_SEARCH, SECOND_SEARCH]);
 /** How long the rule stays off after enrich_search_ledger was found missing, before it is tried again. */
 export const LEDGER_RETRY_MS = 5 * 60_000;
@@ -190,17 +199,22 @@ export function mergeAnswer(kept, next, days) {
  * saved answer of its own with the same hash and the search is not asked for
  * on purpose: take an answer, step aside (C#31 only), or search ("none").
  * crossRow: the duplicate check is on for the client, so another row's answer
- * may be taken; a row always takes its own. last (with "none"): the column's
- * last search when it is past the days, for the note of the search.
+ * may be taken; a row always takes its own. splitOut: whether a reviewer took
+ * a row out of this row's company (enrich_company_splits): that row's answer
+ * is another company's, never taken by either search (fix d), even with the
+ * check on. last (with "none"): the column's last search when it is past the
+ * days, for the note of the search.
  *
- * @param {{ column: string, record: LedgerEntry | null | undefined, rowId: unknown, crossRow: boolean, days: number, now: number }} p
+ * @param {{ column: string, record: LedgerEntry | null | undefined, rowId: unknown, crossRow: boolean, days: number, now: number,
+ *           splitOut?: ((rowId: unknown) => boolean) | null }} p
  * @returns {{ kind: "take", answer: Answer, from: string } | { kind: "aside", answer: Answer } | { kind: "none", last: number | null }}
  */
-export function decide({ column, record, rowId, crossRow, days, now }) {
+export function decide({ column, record, rowId, crossRow, days, now, splitOut = null }) {
   const answers = record?.answers && typeof record.answers === "object" ? record.answers : {};
   const first = usable(answers[FIRST_SEARCH]);
   const second = usable(answers[SECOND_SEARCH]);
-  const ok = (/** @type {Answer | null} */ a) => Boolean(a) && isFresh(a, days, now) && (crossRow || String(a?.row_id) === String(rowId));
+  const ok = (/** @type {Answer | null} */ a) =>
+    Boolean(a) && isFresh(a, days, now) && (String(a?.row_id) === String(rowId) || (crossRow && !splitOut?.(a?.row_id)));
   if (column === FIRST_SEARCH) {
     if (ok(first)) return { kind: "take", answer: /** @type {Answer} */ (first), from: FIRST_SEARCH };
     if (ok(second)) return { kind: "aside", answer: /** @type {Answer} */ (second) };
@@ -219,16 +233,24 @@ export function markerOf(/** @type {{ status?: string, value?: any } | null | un
   return m && typeof m === "object" ? m : null;
 }
 
+/** A first search's step-aside marker (reused_search on its skipped cell's value), or null. */
+export function asideOf(/** @type {{ status?: string, value?: any } | null | undefined} */ cell) {
+  const m = cell?.status === "skipped" && cell.value && typeof cell.value === "object" ? cell.value.reused_search : null;
+  return m && typeof m === "object" && m.aside === true ? m : null;
+}
+
 /** Which recorded answer a marker names: a change of it is one more reuse. */
 const identity = (/** @type {any} */ m) => (m ? `${m.from}|${m.at}|${m.row}` : null);
 
 /**
  * The cell of an email search that takes a recorded answer: its status,
  * value and display, the value marked reused_search, runs 0, input_hash NULL.
+ * key: the record key the answer was taken under (the engine always gives
+ * it): a row whose key changes no longer keeps another row's answer.
  *
- * @param {{ column: string, answer: Answer, from: string, rowId: unknown, days: number, hash: string }} p
+ * @param {{ column: string, answer: Answer, from: string, rowId: unknown, days: number, hash: string, key?: string | null }} p
  */
-export function takenCell({ column, answer, from, rowId, days, hash }) {
+export function takenCell({ column, answer, from, rowId, days, hash, key = null }) {
   const last = /** @type {number} */ (lastSearchedMs(answer));
   const marker = {
     on: isoDay(last),
@@ -237,6 +259,7 @@ export function takenCell({ column, answer, from, rowId, days, hash }) {
     found: answer.found === true,
     from,
     at: answer.at,
+    ...(key ? { key } : {}),
     input_hash: hash,
     ...(answer.memory ? { memory: true } : {}),
   };
@@ -251,9 +274,25 @@ export function takenCell({ column, answer, from, rowId, days, hash }) {
   };
 }
 
-/** The cell of the first email search stepping aside for the second's recorded answer (read as empty). */
-export function asideCell(/** @type {{ answer: Answer, rowId: unknown, days: number }} */ p) {
-  return { status: "skipped", note: asideNote(p) };
+/**
+ * The cell of the first email search stepping aside for the second's
+ * recorded answer: skipped (read as empty), its value only the marker
+ * (reused_search { aside: true, row, from, at, key, input_hash }), so past the
+ * days a re-work with the same inputs keeps it, as it keeps a taken answer
+ * (should-fix b), rather than searching.
+ *
+ * @param {{ answer: Answer, rowId: unknown, days: number, hash?: string | null, key?: string | null }} p
+ */
+export function asideCell({ answer, rowId, days, hash = null, key = null }) {
+  const marker = {
+    aside: true,
+    row: Number(answer.row_id),
+    from: SECOND_SEARCH,
+    at: answer.at,
+    ...(key ? { key } : {}),
+    ...(hash ? { input_hash: hash } : {}),
+  };
+  return { status: "skipped", value: { reused_search: marker }, display: null, note: asideNote({ answer, rowId, days }) };
 }
 
 // ── The record in the database ──────────────────────────────────────────────
@@ -436,23 +475,27 @@ export function resetSearchLedgerState() {
  * the worker's lists (the shared sites and a reviewer's splits), else its own
  * r1 key (its row_key, read only then). The values are the row's, as the
  * "Duplicate of" step reads them: company, use_city, use_state, domain.
+ * splitOut tells whether a reviewer took a row out of this row's company
+ * (the whole company split, or that row; enrich_company_splits, read with
+ * the same lists): its answers are another company's. An r1 key holds one
+ * row's searches only, so no row is ever split out of it.
  *
  * @param {Db} db
  * @param {{ rowId: string, tag: string, values: Record<string, any>, rowKey?: string | null }} p
- * @returns {Promise<{ key: string, rule: string } | null>}
+ * @returns {Promise<{ key: string, rule: string, splitOut: (rowId: unknown) => boolean } | null>}
  */
 export async function ledgerKeyForRow(db, { rowId, tag, values, rowKey = null }) {
   const lists = await keyLists(db);
   const input = { company: values.company, city: values.use_city, state: values.use_state, domain: values.domain, clientTag: tag, rowId };
   const company = companyKeyOf(input, lists);
-  if (company) return { key: company.key, rule: company.rule };
+  if (company) return { key: company.key, rule: company.rule, splitOut: (/** @type {unknown} */ other) => isSplit(lists, tag, company.base, other) };
   let rk = rowKey;
   if (rk == null) {
     const { rows: [r] } = await db.query(`SELECT row_key FROM enrich_rows WHERE id = $1::bigint`, [rowId]);
     rk = r?.row_key ?? null;
   }
   const k = ledgerKeyOf({ ...input, rowKey: rk }, lists);
-  return k ? { key: k.key, rule: k.rule } : null;
+  return k ? { key: k.key, rule: k.rule, splitOut: () => false } : null;
 }
 
 /**
@@ -477,7 +520,7 @@ export function generalSearchPass({ db, row, table, values, settings, now = Date
   } catch {
     crossRow = false; // settings made before 162: off
   }
-  /** @type {Promise<{ key: string, rule: string } | null> | null} */
+  /** @type {Promise<{ key: string, rule: string, splitOut: (rowId: unknown) => boolean } | null> | null} */
   let keyP = null;
   /** @type {Promise<LedgerEntry | null> | null} */
   let recordP = null;
@@ -489,6 +532,23 @@ export function generalSearchPass({ db, row, table, values, settings, now = Date
       noteThere();
       return r;
     }));
+  /**
+   * Is a kept marker (a taken answer, or a first search that stepped aside)
+   * still this row's to keep? Its own answer always. Another row's only while
+   * the duplicate check is on for the client (should-fix c), under the key it
+   * was taken under (a reviewer's whole-company split, or a moved office,
+   * gives this row another key), and never one of a row a reviewer took out of
+   * the company (fix d): with the check switched off (the backfill's --undo
+   * too) or after such a verdict, a copied answer is dropped.
+   *
+   * @param {any} m
+   */
+  const stillOurs = async (m) => {
+    if (String(m?.row ?? "") === rowId) return true;
+    if (!crossRow || typeof m?.key !== "string" || !m.key) return false;
+    const k = await keyOf();
+    return Boolean(k) && k?.key === m.key && !k?.splitOut(m.row);
+  };
 
   /**
    * One answer recorded (a paid one, or a memory hit), and the words added to
@@ -538,30 +598,41 @@ export function generalSearchPass({ db, row, table, values, settings, now = Date
       const marker = markerOf(prev);
       // The row's own saved answer with the same hash: kept, inside the days and after (should-fix b).
       if (saved && !marker && prev.input_hash === hash) return { kind: "keep" };
-      const takenSame = Boolean(marker) && marker.input_hash === hash;
-      if (days === 0 || ledgerOff()) return takenSame ? { kind: "keep" } : { kind: "search", why: null };
+      // A taken answer, or a first search that stepped aside, with the same inputs: when the record gives nothing (past
+      // the days, at 0 days, the rule off), kept as the row's own (should-fix b) while it is still the row's to keep.
+      const kept = marker ?? asideOf(prev);
+      const keepSame = async () => {
+        if (!kept || kept.input_hash !== hash) return false;
+        try {
+          return await stillOurs(kept);
+        } catch {
+          return true; // its key can't be read now: kept as it is, and looked at again on the next pass
+        }
+      };
+      if (days === 0 || ledgerOff()) return (await keepSame()) ? { kind: "keep" } : { kind: "search", why: null };
       let rec;
       try {
         rec = await record();
       } catch (e) {
         if (ledgerMissing(e)) {
           noteMissing();
-          return takenSame ? { kind: "keep" } : { kind: "search", why: null };
+          return (await keepSame()) ? { kind: "keep" } : { kind: "search", why: null };
         }
-        if (takenSame) return { kind: "keep" };
+        if (await keepSame()) return { kind: "keep" };
         return { kind: "put", cell: { status: "error", note: readErrorNote(msg(e)) }, retryable: `${col.name ?? col.key}: the search record could not be read` };
       }
-      const d = decide({ column: col.key, record: rec, rowId, crossRow, days, now });
+      // Resolved: the record was read under it.
+      const k = await keyOf();
+      const d = decide({ column: col.key, record: rec, rowId, crossRow, days, now, splitOut: k?.splitOut ?? null });
       if (d.kind === "take") {
-        const cell = takenCell({ column: col.key, answer: d.answer, from: d.from, rowId, days, hash });
-        if (identity(marker) !== identity(cell.value.reused_search)) {
-          const k = await keyOf().catch(() => null);
-          if (k) await countReuse(db, { tag, key: k.key }).catch(() => {}); // a counter: the answer stands either way
+        const cell = takenCell({ column: col.key, answer: d.answer, from: d.from, rowId, days, hash, key: k?.key ?? null });
+        if (k && identity(marker) !== identity(cell.value.reused_search)) {
+          await countReuse(db, { tag, key: k.key }).catch(() => {}); // a counter: the answer stands either way
         }
         return { kind: "put", cell };
       }
-      if (d.kind === "aside") return { kind: "put", cell: asideCell({ answer: d.answer, rowId, days }) };
-      if (takenSame) return { kind: "keep" };
+      if (d.kind === "aside") return { kind: "put", cell: asideCell({ answer: d.answer, rowId, days, hash, key: k?.key ?? null }) };
+      if (await keepSame()) return { kind: "keep" };
       return { kind: "search", why: d.last !== null ? searchedAgainNote({ last: d.last, days }) : null };
     },
     /**

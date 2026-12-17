@@ -24,7 +24,7 @@
 //             is parked in error (or, on an older record, doesn't pass) and this
 //             row passes: then this row takes over by compare-and-set, and the
 //             earlier row is marked this row's duplicate and queued, so it marks
-//             itself (fix a)
+//             itself (fix a); one parked in error stays parked (below)
 //   settle    one statement, only when something changed: the keys this row no
 //             longer has are given up (an office or name change, a row that
 //             stopped passing, a key it lost), and its mark is written, changed
@@ -44,13 +44,22 @@
 // not running, a duplicate whose own row no longer holds its key, and a
 // passing duplicate whose own row was deleted or is parked in error (it takes
 // over). It also queues the rows of a key a reviewer split, and drops the
-// marks of deleted rows. Held rows are never queued.
+// marks of deleted rows. Held rows are never queued. A takeover queues the
+// key's done or waiting rows only: a row parked in error, the earlier own row
+// it took the company from included, stays parked (marked the new own row's
+// duplicate) until a person retries it. So a company whose paid steps fail on
+// every row never moves back and forth between its rows: each takeover hands
+// the company to a row that has not failed yet (the review of 12-17).
 //
 // A reviewer's "not the same company" (fix d, enrich_company_splits): the
 // claim reads the splits through companyKeyOf (keyLists), so a split row keys
 // as <key>|r<row id> and holds a company of its own; the no-place lookup skips
 // split keys and keys split for its row. addCompanySplit and
-// removeCompanySplit write a verdict and queue the rows it concerns.
+// removeCompanySplit write a verdict and queue the rows it concerns. A row
+// taken out of a key also leaves the company's general email record (C7,
+// enrich_search_ledger: its answers are another company's), and the key's own
+// row that took one of them is queued, so it drops it (search-ledger.mjs);
+// the sweep queues such an own row too, for a split written some other way.
 //
 // The company_record action (COMPANY_ACTIONS) runs the claim on every pass
 // (free, never cached). In-memory rows (id 0) are never checked. A database
@@ -65,6 +74,8 @@
 import { companyKeyOf, isSplit, noKeyReason, noPlaceRange, parseCompanyKey } from "./company-key.mjs";
 import { keyLists, resetKeyListsCache } from "./company-key-lists.mjs";
 import { bareDomain } from "./domain.mjs";
+// C7's names, from its words module: search-ledger.mjs imports this module, so it can't be imported here.
+import { FIRST_SEARCH, GENERAL_SEARCH_KIND, SECOND_SEARCH } from "./search-ledger-words.mjs";
 
 /** The column's key in the Companies (pipeline) template, and its switch (settings.mjs flagOn). */
 export const DUPLICATE_COLUMN = "duplicate_of";
@@ -117,21 +128,24 @@ const NO_CHANGE = Object.freeze({ released: [], requeued: Object.freeze({ queued
 
 /**
  * Queues rows again so their "Duplicate of" step runs: done, waiting or error
- * rows at once (as the run route queues them); a running duplicate is marked
- * recheck_at, and the sweep queues it once it is not running. Held and queued
- * rows are left as they are (they run the step when they are worked).
+ * rows at once (as the run route queues them), or done and waiting ones only
+ * with errorToo false (a takeover's: a row parked in error stays parked); a
+ * running duplicate is marked recheck_at, and the sweep queues it once it is
+ * not running. Held and queued rows are left as they are (they run the step
+ * when they are worked).
  *
  * @param {Db} db
  * @param {Iterable<unknown>} ids
+ * @param {{ errorToo?: boolean }} [opts]
  * @returns {Promise<{ queued: number, marked: number }>}
  */
-export async function requeueRows(db, ids) {
+export async function requeueRows(db, ids, { errorToo = true } = {}) {
   const list = [...new Set([...ids].map(savedRowId).filter((x) => x !== null))];
   if (!list.length) return { queued: 0, marked: 0 };
   const { rows: [r] } = await db.query(
     `WITH q AS (
        UPDATE enrich_rows SET ${REQUEUE}
-        WHERE id = ANY($1::bigint[]) AND run_status IN ('done', 'waiting', 'error')
+        WHERE id = ANY($1::bigint[]) AND run_status = ANY($2::text[])
        RETURNING id
      ), m AS (
        UPDATE enrich_company_duplicates d SET recheck_at = now()
@@ -140,7 +154,7 @@ export async function requeueRows(db, ids) {
        RETURNING 1
      )
      SELECT (SELECT count(*) FROM q)::int AS queued, (SELECT count(*) FROM m)::int AS marked`,
-    [list]
+    [list, errorToo ? ["done", "waiting", "error"] : ["done", "waiting"]]
   );
   return { queued: r.queued, marked: r.marked };
 }
@@ -151,9 +165,9 @@ export async function requeueRows(db, ids) {
  *
  * @param {Db} db
  * @param {Array<[string, string]>} pairs  [client tag, key]
- * @param {{ except?: string[] }} [opts]
+ * @param {{ except?: string[], errorToo?: boolean }} [opts]
  */
-async function requeueKeyDuplicates(db, pairs, { except = [] } = {}) {
+async function requeueKeyDuplicates(db, pairs, { except = [], errorToo = true } = {}) {
   if (!pairs.length) return { queued: 0, marked: 0 };
   const { rows } = await db.query(
     `SELECT d.row_id::text AS row_id
@@ -162,7 +176,7 @@ async function requeueKeyDuplicates(db, pairs, { except = [] } = {}) {
       WHERE NOT (d.row_id = ANY($3::bigint[]))`,
     [pairs.map((p) => p[0]), pairs.map((p) => p[1]), except]
   );
-  return requeueRows(db, rows.map((r) => r.row_id));
+  return requeueRows(db, rows.map((r) => r.row_id), { errorToo });
 }
 
 // The key's holder and its row, this row's mark, and whether this row holds another key.
@@ -350,8 +364,10 @@ export async function claimCompanyRecord(db, { clientTag, rowId, company, city, 
       if (!t.rowCount) continue; // another row took it over first: read again
       if (!r.holder_gone) await db.query(MARK_EARLIER, [r.holder, tag, k.key, id, r.holder_passes === true]);
       const result = await own("took_over", { row: r.holder, why });
-      // The earlier own row and the key's other duplicates are queued, so each names this row.
-      const more = await requeueKeyDuplicates(db, [[tag, k.key]], { except: [id] });
+      // The earlier own row and the key's other duplicates are queued, so each names this row: done or waiting ones only.
+      // A row parked in error (the earlier own row, taken over for it, included) stays parked until a person retries it,
+      // so a company whose paid steps fail on every row never moves back and forth between its rows (the review of 12-17).
+      const more = await requeueKeyDuplicates(db, [[tag, k.key]], { except: [id], errorToo: false });
       return { ...result, requeued: { queued: result.requeued.queued + more.queued, marked: result.requeued.marked + more.marked } };
     }
     // A deleted own row is no own row: a row that doesn't pass is then no one's duplicate.
@@ -493,7 +509,9 @@ const SWEEP = `
    ORDER BY d.row_id
    LIMIT $3`;
 
-// The rows of a key a reviewer split that still hold it or are marked under it.
+// The rows of a key a reviewer split that still hold it or are marked under it, and (C7) the key's own row when one of
+// its general email searches holds an answer taken from a row taken out of the key ($3: the two searches' columns; its
+// next pass drops it). Only the own row: a duplicate never reaches the searches (the gate keeps its saved answers).
 const SPLIT_ROWS = `
   SELECT DISTINCT x.id::text AS row_id
     FROM enrich_company_splits s
@@ -503,10 +521,18 @@ const SPLIT_ROWS = `
       UNION ALL
       SELECT d.row_id FROM enrich_company_duplicates d
        WHERE d.client_tag = s.client_tag AND d.key = s.key AND (s.row_id = 0 OR d.row_id = s.row_id)
+      UNION ALL
+      SELECT r.row_id FROM enrich_company_records r
+        JOIN enrich_cells v ON v.row_id = r.row_id AND v.column_key = ANY($3::text[])
+       WHERE s.row_id <> 0 AND r.client_tag = s.client_tag AND r.key = s.key AND r.row_id <> s.row_id
+         AND v.value -> 'reused_search' ->> 'row' = s.row_id::text
     ) a
     JOIN enrich_rows x ON x.id = a.row_id AND x.run_status IN ('done', 'waiting')
    WHERE s.client_tag = ANY($1::text[])
      AND EXISTS (SELECT 1 FROM enrich_columns c WHERE c.table_id = x.table_id AND c.key = $2::text)`;
+
+/** The two general email searches' columns (C7), whose answers a split can make another company's. */
+const SEARCH_COLUMNS = [FIRST_SEARCH, SECOND_SEARCH];
 
 /**
  * The worker's sweep of the marks (every DUPLICATES_SWEEP_MS), for the
@@ -517,9 +543,14 @@ const SPLIT_ROWS = `
  *   - a done or waiting duplicate whose own row no longer holds its key;
  *   - a done or waiting duplicate that passes, whose own row was deleted or is
  *     parked in error (or, on an older record, doesn't pass): it takes over;
- *   - the done or waiting rows of a key a reviewer split (fix d);
- * and drops the marks of rows that are gone, for every client. A row in error
- * is never queued again by its own row's state alone, so nothing loops.
+ *   - the done or waiting rows of a key a reviewer split (fix d), and the
+ *     key's own row whose email search took an answer from a row taken out
+ *     of it (C7: its next pass drops that answer);
+ * and drops the marks of rows that are gone, for every client. Neither the
+ * sweep nor a takeover queues a row parked in error because of its own row's
+ * state (the sweep queues one only for a recheck_at mark, once), so a company
+ * whose paid steps keep failing never moves back and forth between its rows:
+ * nothing loops.
  *
  * @param {Db} db
  * @param {{ settings: { company_pipeline?: { duplicates?: { enabled?: boolean, tags?: string[] } } } | null, limit?: number }} opts
@@ -551,7 +582,7 @@ export async function sweepCompanyDuplicates(db, { settings, limit = 5000 }) {
       out.why[r.why] = (out.why[r.why] ?? 0) + 1;
     }
   }
-  const { rows: split } = await db.query(SPLIT_ROWS, [tags, DUPLICATE_COLUMN]);
+  const { rows: split } = await db.query(SPLIT_ROWS, [tags, DUPLICATE_COLUMN, SEARCH_COLUMNS]);
   for (const r of split) {
     if (!queue.has(r.row_id)) out.split++;
     queue.add(r.row_id);
@@ -584,6 +615,43 @@ function splitKeyOf(key) {
   return /** @type {string} */ (key);
 }
 
+// A row taken out of a key (C7): its answers leave the company's general email record (enrich_search_ledger), so no row of
+// the company takes them and the company's own searches are recorded again (the merge never lets a later nothing-found
+// answer replace a fresh found one). The record's date becomes the newest search left; a record left with no answer is
+// dropped. One statement, the record locked while it is read. $1 the client, $2 the key, $3 the row, $4 the kind.
+const SPLIT_ANSWERS_OUT = `
+  WITH e AS (
+    SELECT l.kind, l.client_tag, l.key,
+           (SELECT coalesce(jsonb_object_agg(x.k, x.v), '{}'::jsonb) FROM jsonb_each(l.answers) AS x(k, v)
+             WHERE (x.v ->> 'row_id') IS DISTINCT FROM $3::text) AS kept
+      FROM enrich_search_ledger l
+     WHERE l.kind = $4::text AND l.client_tag = $1::text AND l.key = $2::text
+       AND EXISTS (SELECT 1 FROM jsonb_each(l.answers) AS x(k, v) WHERE (x.v ->> 'row_id') = $3::text)
+     FOR UPDATE
+  ), dropped AS (
+    DELETE FROM enrich_search_ledger l USING e
+     WHERE l.kind = e.kind AND l.client_tag = e.client_tag AND l.key = e.key AND e.kept = '{}'::jsonb
+    RETURNING 1
+  ), kept AS (
+    UPDATE enrich_search_ledger l
+       SET answers = e.kept,
+           searched_at = coalesce((SELECT max(greatest((x.v ->> 'at')::timestamptz, (x.v ->> 'nothing_since')::timestamptz))
+                                     FROM jsonb_each(e.kept) AS x(k, v)), l.searched_at)
+      FROM e
+     WHERE l.kind = e.kind AND l.client_tag = e.client_tag AND l.key = e.key AND e.kept <> '{}'::jsonb
+    RETURNING 1
+  )
+  SELECT (SELECT count(*) FROM dropped)::int + (SELECT count(*) FROM kept)::int AS changed`;
+
+// The key's own row whose general email search holds an answer taken from a row (C7's reused_search marker: a taken
+// answer, or a first search that stepped aside for one). $1 the client, $2 the key, $3 the row, $4 the searches' columns.
+const TOOK_FROM = `
+  SELECT DISTINCT r.row_id::text AS row_id
+    FROM enrich_company_records r
+    JOIN enrich_cells v ON v.row_id = r.row_id AND v.column_key = ANY($4::text[])
+   WHERE r.client_tag = $1::text AND r.key = $2::text AND r.row_id <> $3::bigint
+     AND v.value -> 'reused_search' ->> 'row' = $3::text`;
+
 /**
  * A reviewer's "not the same company" (enrich_company_splits): the whole key
  * (rowId 0, every row its own company) or one row taken out of it. Written once
@@ -591,11 +659,16 @@ function splitKeyOf(key) {
  * keys itself again (the key's own row and its duplicates for a whole key; the
  * row alone otherwise), and this process's lists are read again; other
  * workers see the split within 30 s (keyLists), and the sweep queues any row
- * still under the key after that.
+ * still under the key after that. A row taken out also leaves the company's
+ * general email record (C7; answers: the records changed, 0 or 1), and the
+ * key's own row is queued when its email search took one of that row's
+ * answers, so it drops it (search-ledger.mjs). A whole key split needs
+ * neither: every row then keys apart, and no row keeps an answer taken under
+ * the key it had.
  *
  * @param {Db} db
  * @param {{ clientTag: unknown, key: unknown, rowId?: unknown, note?: string | null }} p
- * @returns {Promise<{ added: boolean, queued: number, marked: number }>}
+ * @returns {Promise<{ added: boolean, queued: number, marked: number, answers: number }>}
  */
 export async function addCompanySplit(db, { clientTag, key, rowId = 0, note = null }) {
   const tag = tagOf(clientTag);
@@ -608,6 +681,13 @@ export async function addCompanySplit(db, { clientTag, key, rowId = 0, note = nu
     [tag, k, row, note == null ? null : String(note).slice(0, 500)]
   );
   resetKeyListsCache();
+  let answers = 0;
+  /** @type {string[]} */
+  let took = [];
+  if (row !== "0") {
+    answers = (await db.query(SPLIT_ANSWERS_OUT, [tag, k, row, GENERAL_SEARCH_KIND])).rows[0]?.changed ?? 0;
+    took = (await db.query(TOOK_FROM, [tag, k, row, SEARCH_COLUMNS])).rows.map((r) => r.row_id);
+  }
   const { rows } = await db.query(
     `SELECT r.row_id::text AS row_id FROM enrich_company_records r
       WHERE r.client_tag = $1::text AND r.key = $2::text AND ($3::bigint = 0 OR r.row_id = $3::bigint)
@@ -616,8 +696,8 @@ export async function addCompanySplit(db, { clientTag, key, rowId = 0, note = nu
       WHERE d.client_tag = $1::text AND d.key = $2::text AND ($3::bigint = 0 OR d.row_id = $3::bigint)`,
     [tag, k, row]
   );
-  const q = await requeueRows(db, rows.map((r) => r.row_id));
-  return { added: (ins.rowCount ?? 0) > 0, ...q };
+  const q = await requeueRows(db, [...rows.map((r) => r.row_id), ...took]);
+  return { added: (ins.rowCount ?? 0) > 0, ...q, answers };
 }
 
 /**

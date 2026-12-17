@@ -8466,7 +8466,10 @@ order" below.
     way, since every paid step needs the client's rules).
   - A later row is the holder's duplicate, unless the holder's row was deleted or is parked
     in error and this row passes: then it takes over by compare-and-set, and the earlier row
-    is marked its duplicate and queued, so it marks itself.
+    is marked its duplicate and queued, so it marks itself. A takeover queues done or waiting
+    rows only: an earlier row parked in error stays parked (marked) until a person retries it,
+    so a company whose paid steps fail on every row never moves back and forth between its
+    rows (each takeover goes to a row that has not failed yet).
   - A holder that stops passing, whose name or office changes, or that loses its key gives
     the key up, and the key's duplicates are queued at once (a running one gets
     `recheck_at`), so a passing duplicate claims it.
@@ -8509,12 +8512,15 @@ order" below.
   the worker's sweep (`sweepCompanyDuplicates`, in the 60-second block at most every 5
   minutes, for the clients on the check) queues a marked row with `recheck_at` once it is not
   running, a done or waiting duplicate whose own row no longer holds its key, a passing one
-  whose own row was deleted or is parked in error (it takes over), and the rows of a key a
-  reviewer split; it drops the marks of deleted rows (every client). Held rows are never
-  queued, and a row in error is never queued again by its own row's state alone, so nothing
-  loops. The admin delete route has no hook: after an own row is deleted, the sweep queues
-  its passing duplicates within about 5 minutes (one that doesn't pass stays marked: it pays
-  for nothing either way).
+  whose own row was deleted or is parked in error (it takes over), the rows of a key a
+  reviewer split, and a key's own row whose general email search took an answer from a row
+  a reviewer took out of the key (C7: its next pass drops it); it drops the marks of deleted
+  rows (every client). Held rows are never queued, and neither the sweep nor a takeover
+  queues a row in error because of its own row's state, so nothing loops (the review of
+  12-17 found a takeover that queued the errored own row back, which then took the company
+  back once the new own row failed too, over and over). The admin delete route has no hook:
+  after an own row is deleted, the sweep queues its passing duplicates within about 5
+  minutes (one that doesn't pass stays marked: it pays for nothing either way).
 - **A reviewer's "not the same company"** (the review's fix d; `enrich_company_splits`:
   `row_id` 0 splits the whole key, every row its own company; a row id takes that row out of
   its group). A split row keys `<key>|r<row id>`, which no other row shares. The claim, the
@@ -8522,7 +8528,11 @@ order" below.
   reviewer split, and the no-place lookup skips split keys. `addCompanySplit` and
   `removeCompanySplit` write or take back a verdict and queue the rows it concerns; the
   backfill's `--verdicts` writes the review file's answers; by hand, see the statements
-  below.
+  below. C7 never hands a row's general email answer to the rest of the company once a
+  reviewer took that row out: the search skips it, `addCompanySplit` also takes the row's
+  answers out of the company's search record, and an own row that took one is queued and
+  drops it (a split written by hand leaves the record as it is; the search still skips it,
+  and the sweep queues that own row).
 - **Where a duplicate goes:**
   - Its Outcome reads "Duplicate of another row", a line after the client's rules and the
     never-contact list (the review's nit 5: a duplicate that fails the client's rules keeps
@@ -8595,7 +8605,9 @@ order" below.
     all) and waits 35 s, puts each mark of this script that the worker has not touched back
     (the Outcome cell's answer and the relist base: no row is queued, nothing is paid), clears
     the marks the worker made and queues those rows (done or waiting: they then work as before
-    the switch and may pay), drops the clients' company records, and keeps the reviewer's
+    the switch and may pay), queues each company's own row whose general email search holds
+    another row's answer (with the check off a row keeps only its own answers, so it searches
+    for itself and may pay), drops the clients' company records, and keeps the reviewer's
     splits. A marked row that is running is left (and the records kept): run it again. The
     bulk write limit applies; `--dry-run` counts what it would do.
 - **The statements** (TAG: a client's tag; KEY: a company key, as the review file's `key`
@@ -8630,7 +8642,8 @@ order" below.
     it (the statement above); the new-client sweep does not add it.
   - Taking over from an own row parked in error makes the new own row pay its chain again
     (C#24, C#41 and so on) rather than retrying the errored row (the review's nit 6, which
-    conflicts with fix a as worded).
+    conflicts with fix a as worded). The errored row is not queued back, so each row of a
+    company pays at most once more however its paid steps fail, as it would without C6.
   - Duplicate rows are still inserted and kept, only marked; no grid filter hides them (the
     review's nit 17).
   - No index on `enrich_companies.duplicate_of` (`enrich_company_duplicates` is what is
@@ -8646,7 +8659,8 @@ order" below.
   statement in a rolled-back transaction); `test-pipeline-v2.mjs` C12 (switched off and on,
   two rows at once, the gate with no paid call of any kind, saved answers kept with stale
   hashes, forcing, failing closed, the column first, no column no gate, every takeover with
-  the duplicate worked first, rules 2 and 4, splits, listing, the outcome) and H0 to H3 (the
+  the duplicate worked first, a takeover whose new own row fails too with neither row
+  queued again, rules 2 and 4, splits, listing, the outcome) and H0 to H3 (the
   review sample and verdicts, the recompile and the backfill run as commands, the global
   state they touch put back); `test-companies.mjs` (the listing key, the settings read-only
   and kept by a save, the chip), `test-people.mjs`, `test-clay.mjs` (P9b, P9g),
@@ -8697,17 +8711,24 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
      recorded C#31 found nothing and no C#32 answer is inside the days.
   4. **Another row's answer is taken only while the duplicate check is on for the client**
      (`company_duplicates`, the review's fix c): until the owner has reviewed the key and
-     switched it on, nothing is copied between rows, though every search is recorded. A row
+     switched it on, nothing is copied between rows, though every search is recorded. Nor is
+     the answer of a row a reviewer took out of the company (fix d), by either search. A row
      always takes its own (its inputs changed inside the days). With the check on, a
      duplicate never reaches C#31 or C#32, so the record serves the own row's repeats, a new
      own row after a takeover, and the tracking.
   5. A taken answer keeps its status, value and display; its value gains `reused_search`
-     (`on`, `again_from`, `row`, `found`, `from`, `at`, `input_hash`, and `memory`), and it is
-     saved with `runs` 0 and `input_hash` NULL, so every later pass reads the record again.
-     Its note: "Not searched again: this company's general email was searched on 2026-12-01
-     (row 48211, nothing found). It can be searched again from 2027-03-01." The record's
-     `reuses` rises once each time a taken answer changes, not once a pass. After the days,
-     or at 0 days, a taken answer whose inputs are unchanged counts as the row's own.
+     (`on`, `again_from`, `row`, `found`, `from`, `at`, `key`, `input_hash`, and `memory`),
+     and it is saved with `runs` 0 and `input_hash` NULL, so every later pass reads the record
+     again. Its note: "Not searched again: this company's general email was searched on
+     2026-12-01 (row 48211, nothing found). It can be searched again from 2027-03-01." The
+     record's `reuses` rises once each time a taken answer changes, not once a pass. A first
+     search that steps aside carries the same kind of marker on its skipped cell
+     (`reused_search` `{aside: true, row, from, at, key, input_hash}`). After the days, or at
+     0 days, a taken answer or a step-aside whose inputs are unchanged counts as the row's own
+     (fix b), while it is still the row's to keep: its own answer always; another row's only
+     while the duplicate check is on, under the same key, and not from a row a reviewer took
+     out of the company. Otherwise (the check switched off, `--undo`, a reviewer's split) it
+     is dropped, and the column takes what the record still gives or searches.
   6. Past the days, a row with no answer of its own searches ("Searched again: the last
      search was on 2026-09-01, more than 90 days ago."). A recorded search's note ends
      "General email searched for this company on 2026-12-16. Not searched again before
@@ -8775,13 +8796,16 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   every row still pays for every row: an explicit, audited choice.
 - **Tests:** `test-pipeline-v2.mjs` C13 (made-up `PVTEST_S` with the duplicate check off and
   `PVTEST_R` with it on: what is recorded, the key, a row's own answer kept after the days,
-  another row's answer only with the check on, taking and stepping aside, the reuse count, 0
-  days, forcing, failures and cap waits, memory hits, a missing `enrich_search_ledger`, a held
-  inbox or a duplicate never reading the record, the cell panel's line through the cell
-  route) and H4 (the seed as a command); `test-company-records.mjs` C13 and C13s (the pure
-  rules, the words, the merge in SQL, pruning); `test-companies.mjs` D1b and D3b (the date, a
-  missing table, the chip); `test-client-runs.mjs` (the outcome's group); `test-held-caps.mjs`
-  deletes its record rows.
+  another row's answer only with the check on, taking and stepping aside (a step-aside kept
+  after the days too), the reuse count, 0 days, forcing, failures and cap waits, memory hits,
+  a missing `enrich_search_ledger`, a held inbox or a duplicate never reading the record, a
+  reviewer's split (by hand and by `addCompanySplit`, of a row or a whole company) and the
+  check switched off dropping a copied answer, `--undo`'s copied rows, the cell panel's line
+  through the cell route) and H4 (the seed as a command); `test-company-records.mjs` C13 and
+  C13s (the pure rules, a split row's answer never taken, the words, the merge in SQL, a
+  split row's answers taken out of the record, pruning); `test-companies.mjs` D1b and D3b
+  (the date, a missing table, the chip); `test-client-runs.mjs` (the outcome's group);
+  `test-held-caps.mjs` deletes its record rows.
 
 ### C6 and C7: what writes what, the bulk write limit and the deploy order (migration 162)
 
@@ -8805,7 +8829,7 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   - *The "Duplicate of" step* (an action, `company-records.mjs`): `enrich_company_records`
     (claims, takeovers, keys given up) and `enrich_company_duplicates` (marks), and it queues
     the rows a change concerns in `enrich_rows` (never a held or running row: a running one
-    gets `recheck_at`).
+    gets `recheck_at`; a takeover never queues one in error).
   - *The worker*: the projection writes `enrich_companies.duplicate_of` and relists
     (`relist`, `relistFreedKey`); the 60-second block's sweep queues rows, clears
     `recheck_at` and drops the marks of deleted rows; the daily upkeep (looked at every 10
@@ -8815,9 +8839,10 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   - *The scripts*, only with `--apply` or `--undo`: the recompile (the tables' columns,
     through `ensurePipelineTables`; no cell), the seed (`enrich_shared_sites`,
     `enrich_search_ledger`), the backfill (`enrich_shared_sites`, `enrich_company_splits`,
-    `enrich_company_records`, the switch with an audit row, two cells of each marked row,
-    `enrich_company_duplicates`, `enrich_companies.duplicate_of` and listings, and queued
-    rows). Their dry runs write nothing.
+    `enrich_search_ledger` (a row its verdicts take out of a company leaves the company's
+    record), `enrich_company_records`, the switch with an audit row, two cells of each
+    marked row, `enrich_company_duplicates`, `enrich_companies.duplicate_of` and listings,
+    and queued rows). Their dry runs write nothing.
   - *The web* writes none of these: the cell route and the Companies tab read the record (a
     savepoint, a cached `to_regclass`), and the settings sheet's saves keep the three
     settings as stored.
