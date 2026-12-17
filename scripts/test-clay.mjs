@@ -9,7 +9,10 @@
 // routes and the worker's Clay loop.
 //
 // LOCAL DATABASE ONLY, under the shared local-database lock. It applies 158
-// and 161 (each idempotent) and leaves them applied; it writes made-up
+// and 161 (each idempotent) and leaves them applied; it checks 166 (C10 step 2,
+// a placeholder number) only inside transactions it rolls back, so it leaves
+// 166 as it found it (this branch's gate applies 166 for the whole run and
+// backs it out after: scripts/fixtures/migration-166.mjs); it writes made-up
 // clay_quota rows (workspace ids starting cltest-) and removes them; it saves
 // every enrich_settings row the settings route reads and puts them back as
 // they were.
@@ -67,7 +70,15 @@
 //      seeded off, the new column, applied twice; migration 159 (LinkedIn (AI
 //      Ark data) switched off with its clients kept, nothing else touched, run
 //      twice, a missing or odd row left as it is; rolled back); migration 161's
-//      clay_company_asks (server-only, its checks and its key; rolled back)
+//      clay_company_asks (server-only, its checks and its key; rolled back);
+//      M6, migration 166 (rolled back): from 158's state (its own back-out
+//      first when the run has it applied), applied and applied again with
+//      nothing changed, every row before it a pull; what a row is for, the
+//      size by it (a pull still at 50,000), one open pull or count and one
+//      open add a client and kind; the counted records' index serving the
+//      add's read; a check or index of another shape stopping it with nothing
+//      changed, and its end-state check; its back-out refused while a count or
+//      an add is there, else back to 158's state
 //   S. the settings route: clay_search read off, saved for a made-up client
 //      with its audit line, refused when wrong, a field left out kept, a key
 //      the sheet doesn't know kept; run 2's numbers (at_companies) read as
@@ -200,6 +211,7 @@ import dns from "node:dns";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dropPaidKeys, inTx, localDatabaseUrl, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
+import { backOutSql, SHAPES_158, SHAPES_166, status166 } from "./fixtures/migration-166.mjs";
 import {
   CLAY_BASE_URL, ClayError, clayFor, createClay, keyFingerprint, keyProblem, REQUEST_MAX, REQUEST_MAX_SMALL, resetClayClients, rpsOf,
 } from "./lib/clay/client.mjs";
@@ -231,8 +243,8 @@ import {
 import { CLAY_FOUND_BY, CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
 import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue, PERSON_COMPANY_ROW_SQL, REFUSED_MAX, REWEIGHED_OUTCOMES } from "./lib/clay/runs.mjs";
 import {
-  atCompaniesDefaultSize, atCompaniesFirst, atCompaniesPlan, atCompaniesRunFilters, atCompaniesVersion, cancelClayRun, CLAY_SIZE_MAX, CLAY_WHO, clayPlan,
-  clayRunsFor, heldDomains, heldPeople, heldPeopleAt, startClayPull,
+  atCompaniesDefaultSize, atCompaniesFirst, atCompaniesPlan, atCompaniesRunFilters, atCompaniesVersion, cancelClayRun, CLAY_COUNT_SIZE_MAX, CLAY_PURPOSES,
+  CLAY_SIZE_MAX, CLAY_WHO, clayPlan, clayRunsFor, heldDomains, heldPeople, heldPeopleAt, startClayPull,
 } from "./lib/clay/start.mjs";
 import { ensurePipelineTables } from "./lib/enrich/templates.mjs";
 import {
@@ -1380,6 +1392,229 @@ async function partM() {
     k.release();
   }
   check("... all of it rolled back", (await one(`SELECT count(*)::int AS n FROM clay_company_asks WHERE client_tag = 'CLTEST_ASK'`))?.n === 0);
+
+  await partM6();
+}
+
+/** Migration 166 (C10 step 2, a placeholder number), every check inside one transaction that is rolled back. */
+async function partM6() {
+  section("M6. 166: what a clay_runs row is for, the size by it, the one-open rules, the counted records' index (all in a transaction rolled back)");
+  const m166 = source("supabase/migrations/166_clay_count_add.sql");
+  const open166 = m166.indexOf("\nBEGIN;\n");
+  const close166 = m166.lastIndexOf("\nCOMMIT;\n");
+  const body166 = open166 >= 0 && close166 > open166 ? m166.slice(open166 + "\nBEGIN;\n".length, close166).trim() : "";
+  check("166 is one transaction (lock_timeout 5 s, statement_timeout 60 s) that seeds no setting and ends with its end-state check; the schema reloaded after",
+    /^-- clay_runs and clay_client_records are written by the worker[^\n]*\n[^\n]*\nSET LOCAL lock_timeout = '5s';\nSET LOCAL statement_timeout = '60s';\n/.test(body166) &&
+      /-- ── The end state, or nothing ─+\n\nDO \$\$[\s\S]*END \$\$;$/.test(body166) && m166.trimEnd().endsWith("NOTIFY pgrst, 'reload schema';") &&
+      !/enrich_settings/.test(body166) && (m166.match(/^BEGIN;$/gm) ?? []).length === 1 && (m166.match(/^COMMIT;$/gm) ?? []).length === 1,
+    body166.slice(0, 300));
+  const start166 = await status166(pool);
+  check("the database holds 166 whole or not at all (this branch's gate applies it for the run and backs it out after; alone, 158's state)",
+    start166.applied || start166.absent, JSON.stringify(start166.objects));
+  const AS_158 = { column: null, purpose: null, size: SHAPES_158.size, pull_size: null, one_open: SHAPES_158.oneOpen, one_open_add: null, counted: null };
+  const AS_166 = {
+    column: SHAPES_166.column, purpose: SHAPES_166.purpose, size: SHAPES_166.size, pull_size: SHAPES_166.pullSize, one_open: SHAPES_166.oneOpen,
+    one_open_add: SHAPES_166.oneOpenAdd, counted: SHAPES_166.counted,
+  };
+  const m = await pool.connect();
+  /** Runs one statement under a savepoint: null when it passes, else the error's message (the savepoint rolled back). */
+  const msgOf = async (sql, params = []) => {
+    await m.query("SAVEPOINT m6");
+    try {
+      await m.query(sql, params);
+      await m.query("RELEASE SAVEPOINT m6");
+      return null;
+    } catch (e) {
+      await m.query("ROLLBACK TO SAVEPOINT m6");
+      return String(e?.message ?? e);
+    }
+  };
+  /** An insert under a savepoint: "ok", or the error's code and the constraint it names. */
+  const codeOf = async (sql, params = []) => {
+    await m.query("SAVEPOINT m6");
+    try {
+      await m.query(sql, params);
+      await m.query("RELEASE SAVEPOINT m6");
+      return "ok";
+    } catch (e) {
+      await m.query("ROLLBACK TO SAVEPOINT m6");
+      return `${e?.code ?? "?"}${e?.constraint ? ` ${e.constraint}` : ""}`;
+    }
+  };
+  /** A made-up clay_runs row (demo): closed unless queued or running; purpose left out unless given. */
+  const run = (tag, { kind = "companies", status = "done", size = 25, purpose } = {}) => {
+    const open = status === "queued" || status === "running";
+    const cols = ["client_tag", "kind", "mode", "status", "size_requested", ...(purpose === undefined ? [] : ["purpose"])];
+    const vals = [tag, kind, "demo", status, size, ...(purpose === undefined ? [] : [purpose])];
+    const marks = vals.map((_, i) => `$${i + 1}`);
+    return codeOf(`INSERT INTO clay_runs (${cols.join(", ")}${open ? "" : ", finished_at"}) VALUES (${marks.join(", ")}${open ? "" : ", now()"})`, vals);
+  };
+  const objectIds = async () => (await m.query(
+    `SELECT (SELECT json_object_agg(conname, oid::text) FROM pg_constraint WHERE conrelid = 'public.clay_runs'::regclass) AS checks,
+            (SELECT json_object_agg(c.relname, c.oid::text) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+              WHERE i.indrelid IN ('public.clay_runs'::regclass, 'public.clay_client_records'::regclass)) AS indexes,
+            (SELECT attnum FROM pg_attribute WHERE attrelid = 'public.clay_runs'::regclass AND attname = 'purpose' AND NOT attisdropped) AS col`
+  )).rows[0];
+  try {
+    await m.query("BEGIN");
+    // 158's state first: 166's own back-out (the lines in its comment, which the fixture runs too) when the run has it applied.
+    if (start166.applied) await m.query(backOutSql());
+    const s158 = await status166(m);
+    check("from 158's state (166's own back-out first when the run has it applied)", s158.absent && same(s158.objects, AS_158), JSON.stringify(s158.objects));
+
+    // Rows from before 166, one closed and one open: each reads as a pull once it is applied.
+    const pre = (await m.query(
+      `INSERT INTO clay_runs (client_tag, kind, mode, status, size_requested, finished_at)
+       VALUES ('CLTEST_M6A', 'companies', 'demo', 'done', 50000, now()), ('CLTEST_M6A', 'people', 'demo', 'queued', 25, NULL) RETURNING id`
+    )).rows.map((r) => r.id);
+    await m.query(body166);
+    const s1 = await status166(m);
+    check("applied: purpose (text, not null, default 'pull', one of pull, count, add), the size 1 to 1,000,000 with a pull kept at 50,000, " +
+      "one open pull or count and one open add a client and kind, the counted records' index", s1.applied && same(s1.objects, AS_166), JSON.stringify(s1.objects));
+    const preRows = (await m.query(`SELECT purpose FROM clay_runs WHERE id = ANY($1::uuid[])`, [pre])).rows;
+    check("... every row from before it reads as a pull (an open one and a closed one)", preRows.length === 2 && preRows.every((r) => r.purpose === "pull"),
+      JSON.stringify(preRows));
+    const o1 = await objectIds();
+    await m.query(body166);
+    const o2 = await objectIds();
+    check("applied again: nothing changes (every check, index and the column the same objects)", same(o1, o2) && (await status166(m)).applied, JSON.stringify({ o1, o2 }));
+    const comments = (await m.query(
+      `SELECT col_description('public.clay_runs'::regclass, (SELECT attnum FROM pg_attribute WHERE attrelid = 'public.clay_runs'::regclass AND attname = 'purpose')) AS col,
+              obj_description(to_regclass('public.clay_runs_one_open_add'), 'pg_class') AS add_idx`
+    )).rows[0];
+    check("... the column and the new indexes say what they are", /pull \(reads Clay, writes rows\), count/.test(comments?.col ?? "") && /One open add/.test(comments?.add_idx ?? ""),
+      JSON.stringify(comments));
+
+    // What a row is for.
+    const r = {};
+    r.left = await run("CLTEST_M6B");
+    r.leftReads = (await m.query(`SELECT purpose FROM clay_runs WHERE client_tag = 'CLTEST_M6B'`)).rows.map((x) => x.purpose);
+    r.count = await run("CLTEST_M6B", { purpose: "count" });
+    r.add = await run("CLTEST_M6B", { purpose: "add" });
+    r.other = await run("CLTEST_M6B", { purpose: "preview" });
+    r.upper = await run("CLTEST_M6B", { purpose: "Count" });
+    r.none = await run("CLTEST_M6B", { purpose: null });
+    check("what a row is for: left out reads pull, count and add taken (CLAY_PURPOSES), anything else or nothing refused",
+      r.left === "ok" && same(r.leftReads, ["pull"]) && r.count === "ok" && r.add === "ok" && r.other === "23514 clay_runs_purpose_check" &&
+        r.upper === "23514 clay_runs_purpose_check" && r.none === "23502" && same(CLAY_PURPOSES, ["pull", "count", "add"]) &&
+        CLAY_PURPOSES.every((p) => SHAPES_166.purpose.includes(`'${p}'::text`)), JSON.stringify(r));
+
+    // The size by what a row is for.
+    const z = {};
+    z.pull50k = await run("CLTEST_M6S", { size: 50_000 });
+    z.pullOver = await run("CLTEST_M6S", { size: 50_001 });
+    z.pullZero = await run("CLTEST_M6S", { size: 0 });
+    z.count1m = await run("CLTEST_M6S", { purpose: "count", size: 1_000_000 });
+    z.countOver = await run("CLTEST_M6S", { purpose: "count", size: 1_000_001 });
+    z.countZero = await run("CLTEST_M6S", { purpose: "count", size: 0 });
+    z.add1m = await run("CLTEST_M6S", { purpose: "add", size: 1_000_000 });
+    z.addOver = await run("CLTEST_M6S", { purpose: "add", size: 1_000_001 });
+    z.count200k = await run("CLTEST_M6S", { purpose: "count", size: 200_000 });
+    check("the size: a pull still 1 to 50,000 (CLAY_SIZE_MAX); a count or an add 1 to 1,000,000 (CLAY_COUNT_SIZE_MAX), 200,000 among them",
+      z.pull50k === "ok" && z.pullOver === "23514 clay_runs_pull_size_check" && z.pullZero === "23514 clay_runs_size_requested_check" && z.count1m === "ok" &&
+        z.countOver === "23514 clay_runs_size_requested_check" && z.countZero === "23514 clay_runs_size_requested_check" && z.add1m === "ok" &&
+        z.addOver === "23514 clay_runs_size_requested_check" && z.count200k === "ok" && CLAY_SIZE_MAX === 50_000 && CLAY_COUNT_SIZE_MAX === 1_000_000 &&
+        SHAPES_166.pullSize.includes(`(size_requested <= ${CLAY_SIZE_MAX})`) && SHAPES_166.size.includes(`(size_requested <= ${CLAY_COUNT_SIZE_MAX})`), JSON.stringify(z));
+
+    // One open pull or count a client and kind; one open add beside them.
+    const o = {};
+    o.pull = await run("CLTEST_M6C", { status: "queued" });
+    o.countBeside = await run("CLTEST_M6C", { purpose: "count", status: "queued" });
+    o.secondPull = await run("CLTEST_M6C", { status: "running" });
+    o.addBeside = await run("CLTEST_M6C", { purpose: "add", status: "queued" });
+    o.secondAdd = await run("CLTEST_M6C", { purpose: "add", status: "running" });
+    o.otherKind = await run("CLTEST_M6C", { kind: "people", purpose: "count", status: "running" });
+    o.otherClient = await run("CLTEST_M6D", { purpose: "count", status: "running" });
+    o.addBesideCount = await run("CLTEST_M6D", { purpose: "add", status: "queued" });
+    o.pullBesideCount = await run("CLTEST_M6D", { status: "queued" });
+    o.preOpen = await run("CLTEST_M6A", { kind: "people", purpose: "count", status: "queued" });
+    o.closed = await run("CLTEST_M6E", { purpose: "count", status: "done" });
+    o.closedAgain = await run("CLTEST_M6E", { purpose: "count", status: "cancelled" });
+    o.openAfterClosed = await run("CLTEST_M6E", { purpose: "count", status: "queued" });
+    check("one open pull or count a client and kind (a count beside an open pull, or a pull beside an open count, refused), and one open add beside them",
+      o.pull === "ok" && o.countBeside === "23505 clay_runs_one_open" && o.secondPull === "23505 clay_runs_one_open" && o.addBeside === "ok" &&
+        o.secondAdd === "23505 clay_runs_one_open_add" && o.pullBesideCount === "23505 clay_runs_one_open" && o.addBesideCount === "ok", JSON.stringify(o));
+    check("... another kind, another client and closed rows are free; a pull open from before 166 holds its slot against a count",
+      o.otherKind === "ok" && o.otherClient === "ok" && o.preOpen === "23505 clay_runs_one_open" && o.closed === "ok" && o.closedAgain === "ok" && o.openAfterClosed === "ok",
+      JSON.stringify(o));
+
+    // The counted records' index: what an add reads (a client's counted records no add has written, newest first).
+    await m.query(
+      `INSERT INTO clay_client_records (client_tag, kind, clay_id, demo, outcome, row_id, last_seen_at)
+       SELECT 'CLTEST_M6R', 'companies', '9660' || g, false, CASE WHEN g <= 7 THEN 'counted' ELSE 'written' END,
+              CASE WHEN g <= 5 THEN NULL ELSE 966000 + g END, now() - g * interval '1 minute'
+         FROM generate_series(1, 600) g`
+    );
+    const ADD_READ = `SELECT clay_id FROM clay_client_records
+                       WHERE client_tag = $1 AND kind = 'companies' AND demo = false AND outcome = 'counted' AND row_id IS NULL
+                         AND last_seen_at >= now() - interval '90 days' ORDER BY last_seen_at DESC LIMIT 500`;
+    await m.query("SET LOCAL enable_seqscan = off");
+    const plan = (await m.query(`EXPLAIN ${ADD_READ}`, ["CLTEST_M6R"])).rows.map((x) => x["QUERY PLAN"]).join("\n");
+    await m.query("SET LOCAL enable_seqscan = on");
+    const listed = (await m.query(ADD_READ, ["CLTEST_M6R"])).rows.map((x) => x.clay_id);
+    check("the counted records' index serves an add's read: an index scan on it with nothing filtered after; only the counted records with no row, newest first",
+      /Index Scan (Backward )?using clay_client_records_counted_idx on clay_client_records/.test(plan) && !/Filter:/.test(plan) &&
+        same(listed, ["96601", "96602", "96603", "96604", "96605"]), `${plan} ${JSON.stringify(listed)}`);
+
+    // Its back-out: refused while a count or an add is there; with only pulls, back to 158's state.
+    const holds = (await m.query(`SELECT count(*)::int AS n FROM clay_runs WHERE purpose <> 'pull'`)).rows[0].n;
+    const refused = await msgOf(backOutSql());
+    check("the back-out refuses while a count or an add is there: 166 stays, nothing changed",
+      holds > 0 && refused === "166 back-out: clay_runs holds a count or an add, so 166 stays" && (await status166(m)).applied, refused);
+    await m.query(`DELETE FROM clay_runs WHERE purpose <> 'pull' AND starts_with(client_tag, 'CLTEST_M6')`);
+    const pullsKept = (await m.query(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, 'CLTEST_M6')`)).rows[0].n;
+    const backed = await msgOf(backOutSql());
+    const s2 = await status166(m);
+    check("... with only pulls there: back to 158's state (the column, both size checks, the one-open rule and the two indexes), every pull kept",
+      backed === null && s2.absent && same(s2.objects, AS_158) &&
+        (await m.query(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, 'CLTEST_M6')`)).rows[0].n === pullsKept && pullsKept > 0,
+      `${backed} ${JSON.stringify(s2.objects)}`);
+
+    // From 158's state again: a check or an index of another shape stops 166 with nothing changed; its end-state check.
+    const stops = async (setup, re) => {
+      await m.query("SAVEPOINT shape");
+      try {
+        await m.query(setup);
+        const msg = await msgOf(body166);
+        const st = await status166(m);
+        return re.test(msg ?? "") && !st.applied && st.objects.column === (/ADD COLUMN purpose/.test(setup) ? st.objects.column : null) && st.objects.counted === null
+          ? "stopped"
+          : `${msg} ${JSON.stringify(st.objects)}`;
+      } finally {
+        await m.query("ROLLBACK TO SAVEPOINT shape");
+      }
+    };
+    const g = {};
+    // A hotfix made in production since 158 (pulls to 60,000, say) is never undone by 166.
+    g.size = await stops(
+      `ALTER TABLE clay_runs DROP CONSTRAINT clay_runs_size_requested_check, ADD CONSTRAINT clay_runs_size_requested_check CHECK (size_requested BETWEEN 1 AND 60000)`,
+      /^166: clay_runs_size_requested_check is neither 158's \(1 to 50,000\) nor 166's \(1 to 1,000,000\), so it is left alone: CHECK \(\(\(size_requested >= 1\) AND \(size_requested <= 60000\)\)\)$/
+    );
+    g.sizeGone = await stops(`ALTER TABLE clay_runs DROP CONSTRAINT clay_runs_size_requested_check`, /so it is left alone: missing$/);
+    g.oneOpen = await stops(
+      `DROP INDEX clay_runs_one_open; CREATE INDEX clay_runs_one_open ON clay_runs (client_tag, kind) WHERE status IN ('queued', 'running')`,
+      /^166: clay_runs_one_open is neither 158's \(one open row a client and kind\) nor 166's \(one open pull or count\), so it is left alone: btree \(client_tag, kind\)/
+    );
+    g.oneOpenGone = await stops(`DROP INDEX clay_runs_one_open`, /^166: clay_runs_one_open is neither .* so it is left alone: missing$/);
+    g.addIndex = await stops(
+      `ALTER TABLE clay_runs ADD COLUMN purpose text NOT NULL DEFAULT 'pull';
+       CREATE INDEX clay_runs_one_open_add ON clay_runs (client_tag, kind) WHERE status IN ('queued', 'running') AND purpose = 'add'`,
+      /^166: the indexes are not 166's: clay_runs_one_open_add is btree \(client_tag, kind\) WHERE/
+    );
+    g.column = await stops(`ALTER TABLE clay_runs ADD COLUMN purpose varchar(10) NOT NULL DEFAULT 'pull'`,
+      /^166: clay_runs\.purpose should be text, not null, default 'pull': character varying\(10\) NOT NULL DEFAULT 'pull'::character varying$/);
+    check("a size check or a one-open index of another shape (or missing) stops 166, nothing changed; so does its end-state check (a column or an index of the wrong shape already there)",
+      Object.values(g).every((x) => x === "stopped") && (await status166(m)).absent, JSON.stringify(g));
+  } finally {
+    await m.query("ROLLBACK").catch(() => {});
+    m.release();
+  }
+  const end166 = await status166(pool);
+  check("... all of it rolled back: 166 as the run found it, no made-up row left",
+    end166.applied === start166.applied && end166.absent === start166.absent && same(end166.objects, start166.objects) &&
+      (await one(`SELECT (SELECT count(*) FROM clay_runs WHERE starts_with(client_tag, 'CLTEST_M6'))::int
+                       + (SELECT count(*) FROM clay_client_records WHERE starts_with(client_tag, 'CLTEST_M6'))::int AS n`))?.n === 0,
+    JSON.stringify(end166.objects));
 }
 
 // ── S. The settings route ───────────────────────────────────────────────────

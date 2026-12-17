@@ -91,8 +91,23 @@ export const CLAY_KINDS_BUILT = Object.freeze(["companies", "people"]);
  * "places" only.
  */
 export const CLAY_WHO = Object.freeze(["places", "companies"]);
-/** A pull reads 1 to 50,000 results (clay_runs.size_requested). No other cap: the reserve is the one limit. */
+/**
+ * A pull reads 1 to 50,000 results (clay_runs.size_requested; 166's clay_runs_pull_size_check keeps a pull there in
+ * the database too). No other cap: the reserve is the one limit.
+ */
 export const CLAY_SIZE_MAX = 50_000;
+/**
+ * What a clay_runs row is for (clay_runs.purpose, C10 step 2, migration 166): a pull (reads Clay and writes rows:
+ * every row before 166, and every row this file makes), a count (reads every match into our own list and writes no
+ * row: step 3) or an add (writes counted records as rows and asks Clay nothing: step 5). Nothing makes a count or an
+ * add yet, and nothing here reads purpose, so a Start works the same with or without 166.
+ */
+export const CLAY_PURPOSES = Object.freeze(["pull", "count", "add"]);
+/**
+ * A count or an add holds 1 to 1,000,000 results (166's clay_runs_size_requested_check): a count up to its ceiling
+ * (clay_search.count.ceiling, at most this), an add up to what was counted. A pull keeps CLAY_SIZE_MAX.
+ */
+export const CLAY_COUNT_SIZE_MAX = 1_000_000;
 /** The sizes the Clay tab offers beside its own number. */
 export const CLAY_SIZE_PRESETS = Object.freeze([25, 100, 500, 1000]);
 /** The 10 newest pulls a client's panel shows. */
