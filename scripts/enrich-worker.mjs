@@ -247,7 +247,7 @@ import {
 import { advanceClientRuns, CLIENT_RUNS_CAPABILITY, PULL_CAPABILITY, releaseLease } from "./lib/client-runs/advance.mjs";
 import { createClayHealth } from "./lib/clay/health.mjs";
 import { advanceOneClayRun, clayRunDue } from "./lib/clay/runs.mjs";
-import { CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";
+import { CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";
 import { CLAY_ASKS_SETTLE_LIMIT, CLAY_ASKS_SETTLE_MS, settleClayAsks, settleLogLine } from "./lib/clay/asks.mjs";
 import { CLAY_LABELS } from "./lib/clay/labels.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
@@ -1383,9 +1383,17 @@ async function clayHealthStep() {
 // again until its people_at_company reads run 2 as settled, so its own AI
 // searches (C#41, C#56), which wait for a people source, run (the one-button
 // build's hold; never a Google Maps or Clay company row).
+//
+// clay_count (C10 step 3): this loop counts (a clay_runs row of purpose
+// 'count': every match read into our own list, no row written; runs.mjs),
+// stops at a count's check-in, and works a count or a pull put back in the
+// queue (Continue, Keep counting: start.mjs continueClayRun). A count's Start,
+// Keep counting and Continue are refused until a heartbeat lists it, so no
+// older worker ever reads a count. It never claims an add (step 5).
 
 CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);
 CAPABILITIES.push(CLAY_AT_COMPANIES_CAPABILITY);
+CAPABILITIES.push(CLAY_COUNT_CAPABILITY);
 const clayPool = new pg.Pool({
   connectionString: env.DATABASE_URL,
   max: 2,

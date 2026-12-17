@@ -224,10 +224,11 @@ import {
 } from "./lib/clay/demo.mjs";
 import {
   clearClayPause, dateIn, LOST_PAGES_MAX, lostPageStreak, pageAsk, pauseAfter402, pauseOf, pauseText, periodQuotaOf, PROBE_SIZE, quota402,
-  QUOTA_FRESH_MS, readClayQuota, recordClayPause, recordPeriodQuota, reserveOf, RESERVE_PCT, roomOf, searchQuotaOf, startRoom,
+  QUOTA_FRESH_MS, readClayQuota, recordClayPause, recordPeriodQuota, reserveOf, RESERVE_PCT, reserveStopText, roomOf, searchQuotaOf, startRoom,
 } from "./lib/clay/quota.mjs";
 import {
-  atCompaniesLeftOut, atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal,
+  atCompaniesLeftOut, atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal,
+  clayStateRefusal, countDiskRefusal, countWorkerRefusal,
 } from "./lib/clay/refusals.mjs";
 import { CLAY_READ_EVERY_MS, createClayHealth } from "./lib/clay/health.mjs";
 import { clientRunsFrom, triggerRefusal } from "./lib/client-runs/settings.mjs";
@@ -246,11 +247,16 @@ import {
   MATCH_MISSES, MATCH_TIERS, matchedJobAt, nameKey, officePlaceOf, personCompanyInputs, personCompanyRowKey, personPlaceOf, personSourceObject,
 } from "./lib/clay/map.mjs";
 import { CLAY_FOUND_BY, CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs";
-import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue, PERSON_COMPANY_ROW_SQL, REFUSED_MAX, REWEIGHED_OUTCOMES } from "./lib/clay/runs.mjs";
+import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue, PERSON_COMPANY_ROW_SQL, PULL_ATTEMPTS, REFUSED_MAX, REWEIGHED_OUTCOMES } from "./lib/clay/runs.mjs";
 import {
   atCompaniesDefaultSize, atCompaniesFirst, atCompaniesPlan, atCompaniesRunFilters, atCompaniesVersion, cancelClayRun, CLAY_COUNT_SIZE_MAX, CLAY_PURPOSES,
-  CLAY_SIZE_MAX, CLAY_WHO, clayPlan, clayRunsFor, heldDomains, heldPeople, heldPeopleAt, startClayPull,
+  CLAY_SIZE_MAX, CLAY_WHO, clayPlan, clayRunsFor, clayWorkerView, continueClayRun, databaseSize, heldDomains, heldPeople, heldPeopleAt, startClayCount, startClayPull,
+  stopCountHere,
 } from "./lib/clay/start.mjs";
+import {
+  CLAY_PURPOSE_KINDS, clayPurposeOf, COUNT_ATTEMPTS, COUNT_SEARCH_MAX, countAhead, countExact, countMatchesOf, countMost, countNumbersOf, countSearchName, countStopWords,
+  isClayCount,
+} from "./lib/clay/count.mjs";
 import { ensurePipelineTables } from "./lib/enrich/templates.mjs";
 import {
   AT_COMPANIES_REASONS, AT_COMPANIES_SQL, AT_COMPANIES_TIMEOUT_MS, atCompaniesCounts, atCompaniesFor, atCompaniesRead, hostProblem, WEBSITE_BUILDERS,
@@ -1938,7 +1944,10 @@ async function partH() {
       w.includes("advanceOneClayRun({ pool: clayPool, env, log, shouldStop: () => shuttingDown })"));
   check("... and that its Clay loop works run 2's roles (clay_at_companies, which a run-2 Start requires), imported from the refusals' one name for it",
     w.includes("CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);\nCAPABILITIES.push(CLAY_AT_COMPANIES_CAPABILITY);") && CLAY_AT_COMPANIES_CAPABILITY === "clay_at_companies" &&
-      w.includes(`import { CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";`));
+      w.includes(`import { CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";`));
+  check("... and that it counts (clay_count, C10 step 3: a count's Start, Keep counting and Continue are refused until a heartbeat lists it), from the same one name",
+    w.includes("CAPABILITIES.push(CLAY_AT_COMPANIES_CAPABILITY);\nCAPABILITIES.push(CLAY_COUNT_CAPABILITY);") && CLAY_COUNT_CAPABILITY === "clay_count" &&
+      clayWorkerView({ online: true, capabilities: ["clay_count"] }).count === true && clayWorkerView({ online: true, capabilities: ["clay_search"] }).count === false);
   check("a stopping worker waits for the Clay slice in flight before the pools close (issue 3)",
     w.indexOf("await clays;") > w.indexOf("while (inFlight > 0 && Date.now() < deadline)") && w.indexOf("await clays;") < w.indexOf("await clayPool.end()") &&
       w.indexOf("await clays;") < w.indexOf("await pool.end();"));
@@ -1958,7 +1967,7 @@ async function partH() {
       w.includes("requeued: clayState.asks.requeued + r.requeued.length"));
   const lib = (f) => source(`scripts/lib/clay/${f}`);
   const CLAY_LIB = ["client.mjs", "quota.mjs", "demo.mjs", "refusals.mjs", "health.mjs", "fields.mjs", "query.mjs", "map.mjs", "labels.mjs", "runs.mjs", "start.mjs",
-    "companies.mjs", "asks.mjs"];
+    "companies.mjs", "asks.mjs", "count.mjs"];
   check("scripts/lib/clay writes no console line; only clayFor (client.mjs) and the health reads (whether it is set) read CLAY_API_KEY",
     CLAY_LIB.every((f) => !/console\./.test(lib(f))) &&
       CLAY_LIB.filter((f) => f !== "client.mjs" && f !== "health.mjs").every((f) => !/env\.CLAY_API_KEY/.test(lib(f))) && lib("client.mjs").includes("env.CLAY_API_KEY"));
@@ -5755,6 +5764,616 @@ async function partR() {
   T.role = null;
 }
 
+// ── K. Clay counts (C10 step 3) on the stand-in (local database) ────────────
+// Made-up clients (tags CLTEST_K...): companies clients as part E makes them, a
+// people client as part P makes it, and one for a demo count; company pulls,
+// people runs and the Clay searches on for them only, with the count's own
+// settings small (clay_search.count: a check-in of 30, a ceiling of 100, pages
+// of 40, remake_max 40), all put back at the end. Clay is the stand-in, each
+// search with its own scripted pages (kRig), or the demo stand-in itself
+// (clayFor with CLAY_DEMO=1). Every count, pull, record and row made is removed
+// (eCleanup), so 166's back-out finds no count after the run. Needs 166 (this
+// branch's gate applies it for the run and backs it out after).
+
+const K_TAGS = {
+  lost: `${CL}KC1`, dedupe: `${CL}KC2`, checkIn: `${CL}KC3`, stopHere: `${CL}KC4`, pull: `${CL}KC5`, remake: `${CL}KC6`, expired: `${CL}KC7`, waits: `${CL}KC8`,
+  cancel: `${CL}KC9`, pullEnd: `${CL}KCA`, demo: `${CL}KD1`, people: `${CL}KP1`,
+};
+eMade.tags.push(...Object.values(K_TAGS));
+const K_ALL = Object.values(K_TAGS);
+/** The count's settings part K runs with. */
+const K_COUNT = Object.freeze({ check_in: 30, ceiling: 100, page_size: 40, keep_days: 90, remake_max: 40, disk_line_gib: 500 });
+
+/**
+ * A client on the stand-in whose searches each have their own scripted pages: the n-th search made takes the n-th list
+ * of `searches` (each a list of pages, each a list of records), and a run call takes its search's next page, with
+ * has_more true while that search has pages left. Faults (tx.state.faults) still apply first; a search made expired
+ * (tx.state.searches) answers 404. `hooks.onRun` runs before a run call is answered.
+ */
+function kRig({ searches = [], periodLimit = 1_000_000, periodUsed = 0 } = {}) {
+  const clk = clock();
+  const tx = createClayDemoTransport({ key: KEY, periodLimit, periodUsed, matches: 100_000, resetsAt: RESET });
+  const script = { searches: searches.map((s) => [...s]), byId: new Map(), asked: [], hooks: { onRun: null } };
+  const transport = async (req) => {
+    const path = new URL(req.url).pathname.replace(/^\/public\/v0/, "");
+    const isCreate = req.method === "POST" && path === "/search/query-mode";
+    const isRun = req.method === "POST" && /\/run$/.test(path);
+    if (isRun) {
+      script.asked.push(JSON.parse(req.body).limit);
+      if (script.hooks.onRun) await script.hooks.onRun();
+    }
+    const res = await tx(req);
+    if (isCreate && res.status === 200) {
+      script.byId.set(JSON.parse(res.text).search_id, [...(script.searches.shift() ?? [])]);
+      return res;
+    }
+    if (!isRun || res.status !== 200) return res;
+    const body = JSON.parse(res.text);
+    if (!Array.isArray(body.data)) return res;
+    const pages = script.byId.get(decodeURIComponent(path.split("/")[3])) ?? [];
+    body.data = (pages.shift() ?? []).slice(0, JSON.parse(req.body).limit);
+    body.has_more = pages.length > 0;
+    if (!body.has_more) body.exhaustion_reason = "no_more_results";
+    else delete body.exhaustion_reason;
+    return { ...res, text: JSON.stringify(body) };
+  };
+  const client = createClay({ key: KEY, transport, rps: 5, wait: clk.wait, now: clk.now });
+  return { clk, tx, state: tx.state, client, script, clientFor: () => ({ client }) };
+}
+
+/** The worker as a count's Start reads it: eWorker's, with clay_count (each overridable). */
+const kWorker = (over = {}) => eWorker({ capabilities: ["company_runs", "pipeline_v2", "clay_search", "clay_count"], ...over });
+/** The database's size as a count's Start reads it, made up: `gib` GiB and `walGib` of WAL. */
+const kDisk = (gib, walGib = 0) => async () => ({ bytes: gib * 1024 ** 3, walBytes: walGib * 1024 ** 3 });
+const kStart = (tag, opts = {}) => inTx(pool, (c) => startClayCount(c, { tag, kind: "companies", mode: "live", createdBy: null, worker: kWorker(), disk: kDisk(1), ...opts }));
+const kContinue = (id, opts = {}) => inTx(pool, (c) => continueClayRun(c, { id, worker: kWorker(), disk: kDisk(1), ...opts }));
+const kStop = (id) => inTx(pool, (c) => stopCountHere(c, { id }));
+/** Company pulls and the Clay searches on for part K's clients, pages of 25 for pulls, and the count's settings. */
+const kSwitches = (count = K_COUNT, over = {}) => eSwitches({ tags: K_ALL, ...over, extra: { page_size: 25, count } });
+/** Made-up companies from..from+n-1 (fakeCompany), each with its own web address. */
+const kCompanies = (from, n) => Array.from({ length: n }, (_, i) => fakeCompany(from + i));
+/** A client's records (clay_client_records) of a kind, by Clay id. */
+const kRecords = async (tag, kind = "companies") => new Map((await all(`SELECT * FROM clay_client_records WHERE client_tag = $1 AND kind = $2`, [tag, kind])).map((r) => [r.clay_id, r]));
+/** Works one slice of this pull or count: every other made-up open one is put off an hour first, so this one is taken. */
+async function kSlice(id, clientFor, opts = {}) {
+  await pool.query(`UPDATE clay_runs SET next_try_at = now() + interval '1 hour' WHERE status IN ('queued', 'running') AND id <> $1 AND starts_with(client_tag, $2)`, [id, CL]);
+  await pool.query(`UPDATE clay_runs SET next_try_at = now() WHERE id = $1`, [id]);
+  return advanceOneClayRun({ pool, clientFor, log: eLog, ...opts });
+}
+/** Works its slices until it ends (or `limit` slices). */
+async function kDrive(id, clientFor, { limit = 40, ...opts } = {}) {
+  for (let i = 0; i < limit; i++) {
+    const r = await eRun(id);
+    if (!["queued", "running"].includes(r.status)) return r;
+    await kSlice(id, clientFor, opts);
+  }
+  return eRun(id);
+}
+const kBrief = (r) => ({
+  st: r?.status, sz: r?.size_requested, f: r?.fetched, w: r?.written, h: r?.already_held, sb: r?.seen_before, o: r?.over_room, s: r?.skipped, l: r?.lost_results,
+  a: r?.attempts, sr: r?.stop_reason, e: r?.last_error, code: r?.progress?.stop_code, c: r?.progress?.counted, d: r?.progress?.dupes, m: r?.progress?.missing, q: r?.progress?.query,
+});
+const ended = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [i, "no_more_results"]));
+/** The made-up workspace's allowance forgotten, so a count's first page probes (25) again. */
+const kUnknown = () => pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+const lostTwice = () => [{ on: "run", lost: true, billed: true }, { on: "run", lost: true, billed: true }];
+const four429 = () => Array.from({ length: 4 }, () => ({ on: "run", status: 429, retryAfter: "1" }));
+
+async function partK() {
+  section("K0. A count's numbers and words (count.mjs), its refusals' words, and the web's side of it (no database)");
+  const kRow = (over = {}) => ({
+    kind: "companies", size_requested: 30, fetched: 0, lost_results: 0, queries: [{ text: "q" }],
+    filters: { count: { check_in: 30, ceiling: 100, remake_max: 40, search_max: 50_000 } }, progress: {}, ...over,
+  });
+  const counted = (over = {}) => ({ ...kRow(over), purpose: "count" });
+  check("what a row is for: a count, an add, else a pull (a row before 166 has none); a count's tries 12, a pull's 6; the most one count's search reads before it asks is what one pull reads",
+    clayPurposeOf({ purpose: "count" }) === "count" && clayPurposeOf({ purpose: "add" }) === "add" && clayPurposeOf({}) === "pull" && clayPurposeOf({ purpose: "x" }) === "pull" &&
+      isClayCount({ purpose: "count" }) && !isClayCount({}) && same(CLAY_PURPOSE_KINDS, CLAY_PURPOSES) && COUNT_ATTEMPTS === 12 && PULL_ATTEMPTS === 6 &&
+      COUNT_SEARCH_MAX === CLAY_SIZE_MAX);
+  check("a count's own numbers: as its Start kept them, each in bounds (one missing reads as the setting's default), search_max at least its check-in and at most what one pull reads",
+    same(countNumbersOf(kRow()), { check_in: 30, ceiling: 100, remake_max: 40, search_max: 50_000 }) &&
+      same(countNumbersOf({ filters: {} }), { check_in: 25_000, ceiling: 200_000, remake_max: 20_000, search_max: 50_000 }) &&
+      countNumbersOf(kRow({ filters: { count: { check_in: 30, ceiling: 100, search_max: 10 } } })).search_max === 30 &&
+      countNumbersOf(kRow({ filters: { count: { check_in: 30, ceiling: 100, search_max: 80_000 } } })).search_max === 50_000 &&
+      countNumbersOf(kRow({ filters: { count: { check_in: 500, ceiling: 100 } } })).check_in === 100);
+  check("its check-in is ahead while its size is under its ceiling (Keep counting raises it); the most it reads now is its ceiling either way; a pull has no check-in",
+    countAhead(counted()) && countMost(counted()) === 100 && !countAhead(counted({ size_requested: 100 })) && countMost(counted({ size_requested: 100 })) === 100 &&
+      !countAhead(kRow()) && countMost(kRow({ size_requested: 77 })) === 77);
+  check("the records it read, each once (less the same record twice on a page or again later); exact only when every search ended with Clay having no more and no page is missing",
+    countMatchesOf({ fetched: 13, progress: { skipped_why: { twice: 1 }, dupes: { record: 2 } } }) === 10 && countMatchesOf({}) === 0 &&
+      countExact({ queries: 2, progress: { ended: ended(2) } }) && !countExact({ queries: 2, progress: { ended: ended(1) } }) &&
+      !countExact({ queries: 1, progress: { ended: { 0: "query_limit" } } }) && !countExact({ queries: 1, progress: { ended: ended(1), missing: 25 } }) &&
+      countExact({ queries: [{}], progress: { ended: ended(1), lost_pages: 2 } }) && countSearchName(kRow(), 0) === "the search");
+  const words = {
+    exact: countStopWords(counted({ fetched: 31, progress: { ended: ended(1), dupes: { record: 1 } } }), "done"),
+    people: countStopWords(counted({ kind: "people", queries: [{}, {}], fetched: 13, progress: { ended: ended(2), dupes: { record: 1 } } }), "done"),
+    none: countStopWords(counted({ progress: { ended: ended(1) } }), "done"),
+    missing: countStopWords(counted({ fetched: 10, lost_results: 25, progress: { ended: ended(1), missing: 25 } }), "done"),
+    limit: countStopWords(counted({ fetched: 10, progress: { ended: { 0: "query_limit" } } }), "done"),
+    checkIn: countStopWords(counted({ fetched: 50 }), "check_in"),
+    ceiling: countStopWords(counted({ size_requested: 100, fetched: 100 }), "ceiling"),
+    reserve: countStopWords(counted({ fetched: 10 }), "reserve", { quota: { resetsAt: RESET }, pct: 15 }),
+    lost: countStopWords(counted({ fetched: 25 }), "lost", { streak: 3 }),
+    expired: countStopWords(counted({ fetched: 10 }), "expired", { remade: 3 }),
+    remake: countStopWords(counted({
+      kind: "people", fetched: 65, queries: [{ role: "owner" }], filters: { ...kRow().filters, sent: { roles: [{ role: "owner", label: "Owner or CEO" }] } }, progress: { dupes: { record: 10 } },
+    }), "remake", { query: 0, read: 65 }),
+    byYou: countStopWords(counted({ fetched: 50 }), "by_you"),
+  };
+  check("its stop words, exact or at least N, each as its stop says it", words.exact === "All 30 matches counted: Clay had no more companies for this search." &&
+    words.people === "All 12 matches counted: Clay had no more people for these searches." && words.none === "Nothing matches: Clay had no companies for this search." &&
+    words.missing === "At least 10 match: every search was read to its end, but 25 results Clay may have served never reached us, so up to that many may be missing." &&
+    words.limit === "At least 10 match: Clay stopped the search at its own limit, so it may have more." &&
+    words.checkIn === "At least 50 match so far, and Clay has more. Counting stopped after 50 of Clay's search results to ask: keep counting (one count reads at most 100 in all) or stop here." &&
+    words.ceiling === "At least 100 match: one count reads at most 100 of Clay's search results (a setting)." &&
+    words.reserve === `At least 10 match. Stopped: counting more would leave under 15% of Clay's search results for this period (it resets on ${RESET_DAY}).` &&
+    words.lost === "At least 25 match. Stopped: Clay's answer was lost 3 times in a row, so nothing more was asked." &&
+    words.expired === "At least 10 match. Stopped: Clay dropped the search 3 times (404), so nothing more was asked." &&
+    words.remake === `At least 55 match. Clay dropped the "Owner or CEO" search after 65 people. Reading it again from the top would use about 65 of Clay's search results again, so counting stopped here; Continue counting reads it again.` &&
+    words.byYou === "At least 50 match. You stopped counting here.", JSON.stringify(words));
+  const room = startRoom({ size: 30, quota: { limit: 1000, remaining: 170, resetsAt: RESET }, noun: "count" });
+  const noRoom = startRoom({ size: 30, quota: { limit: 1000, remaining: 100, resetsAt: RESET }, noun: "count" });
+  const pullRoom = startRoom({ size: 30, quota: { limit: 1000, remaining: 170, resetsAt: RESET } });
+  check("the reserve at a count's Start, in a count's words (a pull's unchanged)",
+    room.largest === 20 &&
+      room.reason === `A count that reads 30 before it stops to ask would leave under 15% of Clay's search results for this period (170 left, resetting on ${RESET_DAY}). The most a count can read now is 20.` &&
+      noRoom.reason === `No Clay count can start: 100 search results are left this period, resetting on ${RESET_DAY}, and 15% of the period's 1,000 is kept back.` &&
+      pullRoom.reason === `A pull of 30 would leave under 15% of Clay's search results for this period (170 left, resetting on ${RESET_DAY}). The largest pull now is 20.` &&
+      reserveStopText(null, 15) === "Stopped: pulling more would leave under 15% of Clay's search results for this period." &&
+      reserveStopText(null, 15, "count") === "Stopped: counting more would leave under 15% of Clay's search results for this period.", JSON.stringify([room, noRoom, pullRoom]));
+  const GIB = 1024 ** 3;
+  check("the disk line: refused at or over it (the database and its WAL), in words; under it nothing; its size unread: refused (never counted blind); the WAL unread: the database's own size checked",
+    countDiskRefusal({ bytes: 117 * GIB, walBytes: 1 * GIB }, 118)?.error ===
+      "Not counted: the database is nearly full (118.0 GiB with its WAL, at or over the 118 GiB line). A count keeps about 1.5 KB for each match (about 0.3 GB for 200,000), so counting waits until room is made." &&
+      countDiskRefusal({ bytes: 116 * GIB, walBytes: 1.9 * GIB }, 118) === null && countDiskRefusal({ bytes: null }, 118)?.code === "disk_unknown" &&
+      countDiskRefusal({ bytes: 117.5 * GIB, walBytes: null }, 118) === null && countDiskRefusal({ bytes: 118 * GIB, walBytes: null }, 118)?.code === "disk_line" &&
+      /^Not continued: /.test(countDiskRefusal({ bytes: 200 * GIB }, 118, "continued")?.error ?? ""));
+  check("a worker that doesn't count: refused in words, for a Start and for Continue",
+    countWorkerRefusal(true) === null && countWorkerRefusal(false)?.code === "worker_count" &&
+      countWorkerRefusal(false)?.error === "The worker that is running can't count Clay matches yet, so nothing was counted. Deploy the latest worker first." &&
+      countWorkerRefusal(false, "continued")?.error === "The worker that is running can't go on with a Clay count or pull it stopped yet, so nothing was continued. Deploy the latest worker first.");
+  const lib = (f) => source(`scripts/lib/clay/${f}`);
+  check("the web's side (start.mjs, which the routes import) never imports the engine or the Clay client; count.mjs only the settings and the allowance's words",
+    !/from "\.\/(runs|client)\.mjs"/.test(lib("start.mjs")) && !/from "\.\/(runs|client|demo|start)\.mjs"/.test(lib("count.mjs")));
+
+  const has166 = (await one(`SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.clay_runs'::regclass AND attname = 'purpose' AND NOT attisdropped) AS ok`)).ok;
+  check("166 is applied for the count's checks (this branch's gate applies it for the run: scripts/fixtures/migration-166.mjs apply)", has166 === true);
+  if (!has166) return;
+
+  section("K1. A count's Start: a pull's refusals in a count's words and its own (clay_count, run 2, the disk line, its check-in past the reserve), nothing written; the count: no table, delivery or row, its numbers kept");
+  for (const k of ["lost", "dedupe", "checkIn", "stopHere", "pull", "remake", "expired", "waits", "cancel", "pullEnd", "demo"]) await eClient(K_TAGS[k]);
+  await pClient(K_TAGS.people);
+  await kSwitches();
+  await pPeople({ tags: [K_TAGS.people] });
+  const T = K_TAGS.lost;
+  const kRuns = async () => (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, $1)`, [`${CL}K`])).n;
+  const runsBefore = await kRuns();
+  let r = await kStart(T, { worker: eWorker() });
+  check("a worker whose heartbeat doesn't list clay_count: refused (worker_count), in words", r.code === "worker_count" && /can't count Clay matches yet/.test(r.error), JSON.stringify(r));
+  r = await kStart(T, { who: "companies" });
+  const rKind = await kStart(T, { kind: "places" });
+  const rMode = await kStart(T, { mode: "test" });
+  check("run 2 is not counted (its companies are counted from our own tables), nor a kind or a mode there isn't (400)",
+    r.code === "who" && r.status === 400 && rKind.code === "kind" && rMode.code === "mode", JSON.stringify([r, rKind, rMode]));
+  r = await kStart(T, { disk: kDisk(499, 1) });
+  const rUnknown = await kStart(T, { disk: async () => ({ bytes: null, walBytes: null }) });
+  check("the database at the disk line (500 GiB here, with its WAL): refused in words; its size unread: refused too",
+    r.code === "disk_line" && /nearly full \(500\.0 GiB with its WAL/.test(r.error) && rUnknown.code === "disk_unknown", JSON.stringify([r, rUnknown]));
+  const size = await inTx(pool, (c) => databaseSize(c));
+  check("the database's size as a Start reads it (pg_database_size, and the WAL where the role may read it)", size.bytes > 0 && (size.walBytes === null || size.walBytes >= 0), JSON.stringify(size));
+  await recordPeriodQuota(pool, { workspaceId: E_WS, quota: periodQuotaOf({ limit: 1000, used: 830, remaining: 170, resets_at: RESET }) });
+  r = await kStart(T);
+  check("its check-in past the room above the reserve: refused with the most a count can read now, in a count's words",
+    r.code === "clay_quota" && r.largest === 20 && /^A count that reads 30 before it stops to ask/.test(r.error) && /Nothing was counted\.$/.test(r.error), JSON.stringify(r));
+  await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1`, [E_WS]);
+  await recordClayPause(pool, { workspaceId: E_WS, message: "Not enough data credits." });
+  r = await kStart(T);
+  check("Clay paused after a 402: refused (clay_paused), nothing counted", r.code === "clay_paused" && /Nothing was counted\.$/.test(r.error), JSON.stringify(r));
+  await clearClayPause(pool, { workspaceId: E_WS });
+  await kSwitches(K_COUNT, { clay: false });
+  r = await kStart(T);
+  check("the Clay searches off: refused (clay_off), nothing counted", r.code === "clay_off" && /nothing was counted/.test(r.error), JSON.stringify(r));
+  await kSwitches();
+  r = await kStart(T, { mode: "demo" });
+  const rOff = await kStart(T, { worker: kWorker({ online: false }) });
+  check("demo counts off on the worker (demo_off) and the worker off (worker_offline), in a count's words",
+    r.code === "demo_off" && /^Demo Clay counts are off/.test(r.error) && rOff.code === "worker_offline" && /^Counts can't start yet/.test(rOff.error), JSON.stringify([r, rOff]));
+  r = await kStart(T, { version: "an old version" });
+  check("a plan changed since the page loaded it: 409 changed, nothing counted", r.code === "changed" && r.changed === true && /nothing was counted/.test(r.error), JSON.stringify(r));
+  check("... none of them wrote anything", (await kRuns()) === runsBefore);
+  const plan = await inTx(pool, async (c) => clayPlan(c, { tag: T, kind: "companies", settings: settingsFrom(await all(`SELECT key, value FROM enrich_settings`)) }));
+  const cnt = (await kStart(T, { version: plan.version })).run;
+  check("the count: purpose count, its size its check-in (30), its own numbers kept (filters.count), today's plan of searches, the workspace; no delivery, and no table for a client that has none",
+    cnt?.purpose === "count" && cnt.status === "queued" && cnt.size_requested === 30 && same(cnt.filters.count, { check_in: 30, ceiling: 100, remake_max: 40, search_max: 50_000 }) &&
+      cnt.queries.length === plan.plan.queries.length && cnt.queries[0].text === plan.plan.queries[0].text && cnt.queries[0].search_id === null && cnt.filters.version === plan.version &&
+      cnt.workspace_id === E_WS && cnt.source_id === null && cnt.company_source_id === null && cnt.table_id === null &&
+      (await one(`SELECT count(*)::int AS n FROM enrich_tables WHERE client_tag = $1`, [T])).n === 0, JSON.stringify(cnt).slice(0, 600));
+  r = await kStart(T);
+  const rPull = await eStart(T);
+  check("one open pull or count a client and kind: a second count refused, and a pull's Start names the count going (pull_active)",
+    r.code === "pull_active" && r.error === `${T} already has a Find Companies from LinkedIn (Clay) count going. Cancel it or let it finish first.` &&
+      rPull.code === "pull_active" && rPull.error === r.error, JSON.stringify([r, rPull]));
+
+  section("K2. A count's pages: records and outcomes in one statement, no row, cell or delivery; its own page size; the same record again and a web address it counted already (across pages), the client's table (any source), an earlier pull's record, one an earlier count only listed (weighed again)");
+  const D = K_TAGS.dedupe;
+  const dTables = await inTx(pool, (c) => ensurePipelineTables(c, D));
+  await pRow(dTables.companies, "aiark:cltest-k-held", { company: "Held K Co", domain: "held-k.cltest.example", client_tag: D });
+  const otherRun = randomUUID();
+  await pool.query(
+    `INSERT INTO clay_client_records (client_tag, kind, clay_id, demo, first_run_id, last_run_id, row_id, outcome, domain)
+     VALUES ($1, 'companies', '880009001', false, $2, $2, 123456789, 'written', 'co9001.cltest.example'),
+            ($1, 'companies', '880009002', false, $2, $2, NULL, 'counted', 'co9002.cltest.example')`,
+    [D, otherRun]
+  );
+  const dRows = async () => (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE table_id = ANY($1::uuid[])`, [[dTables.companies, dTables.people]])).n;
+  const dSources = async () => (await one(`SELECT count(*)::int AS n FROM enrich_sources WHERE table_id = ANY($1::uuid[])`, [[dTables.companies, dTables.people]])).n;
+  const [rowsBefore, sourcesBefore] = [await dRows(), await dSources()];
+  const dCount = (await kStart(D)).run;
+  check("a client with tables: the count names its Companies table (made none), and its query leaves out what the client holds but never a record a count only listed",
+    dCount?.table_id === dTables.companies && dCount.queries[0].text.includes(`"held-k.cltest.example"`) && dCount.queries[0].text.includes(`"co9001.cltest.example"`) &&
+      !dCount.queries[0].text.includes("co9002.cltest.example"), dCount?.queries?.[0]?.text?.slice(-300));
+  const kd = kRig({
+    searches: [[
+      [...kCompanies(9101, 20), fakeCompany(9001), fakeCompany(9002), fakeCompany(9121, { domain: "held-k.cltest.example" }), fakeCompany(9122), fakeCompany(9123, { domain: "co9122.cltest.example" })],
+      [fakeCompany(9101), fakeCompany(9130, { domain: "co9105.cltest.example" }), ...kCompanies(9131, 5)],
+    ]],
+  });
+  const dEnd = await kDrive(dCount.id, kd.clientFor);
+  check("pages of 25 (the probe), then of the count's own size (40, where pulls ask 25); 32 read: 27 counted, 4 already held, 1 seen before; nothing written",
+    same(kd.script.asked, [25, 40]) && dEnd.fetched === 32 && dEnd.progress.counted === 27 && dEnd.already_held === 4 && dEnd.seen_before === 1 && dEnd.skipped === 0 && dEnd.written === 0 &&
+      same(dEnd.progress.dupes, { record: 1, web: 2, person: 0 }), JSON.stringify(kBrief(dEnd)));
+  check("its search ended with Clay having no more and no page lost: done, exact (31 matches: the same record read twice is one)",
+    dEnd.status === "done" && dEnd.progress.stop_code === "done" && dEnd.stop_reason === "All 31 matches counted: Clay had no more companies for this search." &&
+      dEnd.progress.answer?.pages === 2 && dEnd.progress.answer.total_ms >= 0 && dEnd.progress.answer.max_ms >= dEnd.progress.answer.last_ms, JSON.stringify(kBrief(dEnd)));
+  check("no row, cell or delivery: the client's tables hold what they held", (await dRows()) === rowsBefore && (await dSources()) === sourcesBefore &&
+    (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE starts_with(row_key, 'clay:88000910')`)).n === 0);
+  const dRec = await kRecords(D);
+  const rec = (n) => dRec.get(String(880_000_000 + n));
+  check("which client got which record: counted (no row), the same record again kept as counted, an earlier count's listed one now this count's, the table's held, another record with a web address it counted a duplicate (never held), the earlier pull's untouched",
+    rec(9101)?.outcome === "counted" && rec(9101).row_id === null && rec(9101).seen_count === 2 && rec(9101).last_run_id === dCount.id &&
+      rec(9002)?.outcome === "counted" && rec(9002).first_run_id === otherRun && rec(9002).last_run_id === dCount.id &&
+      rec(9001)?.outcome === "written" && String(rec(9001).row_id) === "123456789" && rec(9121)?.outcome === "already_held" && rec(9123)?.outcome === "duplicate" &&
+      rec(9130)?.outcome === "duplicate" && rec(9130).row_id === null && (await one(`SELECT count(*)::int AS n FROM clay_records WHERE first_run_id = $1`, [dCount.id])).n === 31,
+    JSON.stringify([9101, 9002, 9001, 9121, 9123, 9130].map((n) => rec(n) && [n, rec(n).outcome, rec(n).seen_count])));
+
+  section("K3. Weighed again: a record a count only listed is new to the client until a row is made: a later pull writes it (it leaves the list) or finds it held now; the next query never leaves it out; a later count counts it again");
+  await pRow(dTables.companies, "aiark:cltest-k-held-2", { company: "Held K Co 2", domain: "co9132.cltest.example", client_tag: D });
+  const heldNow = await heldDomains(pool, { tag: D, tableId: dTables.companies, demo: false, limit: 200 });
+  check("the next query's held domains: the table's and the earlier pull's, never one a count only listed (counted, or a duplicate of one it counted)",
+    heldNow.includes("held-k.cltest.example") && heldNow.includes("co9001.cltest.example") && !heldNow.includes("co9105.cltest.example") && !heldNow.includes("co9002.cltest.example"),
+    JSON.stringify(heldNow));
+  const dPull = (await eStart(D, { size: 30 })).run;
+  const kdp = kRig({ searches: [[[fakeCompany(9105), fakeCompany(9130, { domain: "co9105.cltest.example" }), fakeCompany(9132), fakeCompany(9001)]]] });
+  const dPullEnd = await kDrive(dPull.id, kdp.clientFor);
+  const dRec2 = await kRecords(D);
+  check("a later pull: the listed record written (a row, and it leaves the list), its duplicate weighed again and held now, the one held now already held (it leaves the list too), the earlier pull's seen before",
+    dPullEnd.written === 1 && dPullEnd.already_held === 2 && dPullEnd.seen_before === 1 && dRec2.get("880009105")?.outcome === "written" && dRec2.get("880009105").row_id !== null &&
+      dRec2.get("880009130")?.outcome === "already_held" &&
+      dRec2.get("880009105").first_run_id === dCount.id && dRec2.get("880009105").last_run_id === dPull.id && dRec2.get("880009132")?.outcome === "already_held" &&
+      dRec2.get("880009132").row_id === null &&
+      (await one(`SELECT count(*)::int AS n FROM clay_client_records WHERE client_tag = $1 AND outcome = 'counted' AND row_id IS NULL`, [D])).n === 25,
+    JSON.stringify({ p: kBrief(dPullEnd), r: ["880009105", "880009132"].map((id) => dRec2.get(id) && [dRec2.get(id).outcome, dRec2.get(id).row_id]) }));
+  const dCount2 = (await kStart(D)).run;
+  const kd2 = kRig({ searches: [[[fakeCompany(9106), fakeCompany(9105)]]] });
+  const dCount2End = await kDrive(dCount2.id, kd2.clientFor);
+  check("a later count: the one still only listed is counted again (this count's now), the one written since is seen before",
+    dCount2End.progress.counted === 1 && dCount2End.seen_before === 1 && (await kRecords(D)).get("880009106")?.last_run_id === dCount2.id &&
+      (await kRecords(D)).get("880009106")?.outcome === "counted" && dCount2End.stop_reason === "All 2 matches counted: Clay had no more companies for this search.",
+    JSON.stringify(kBrief(dCount2End)));
+
+  section("K4. The check-in: past it, a count reads on to the end of the search it is on, at most the most one search reads, then stops to ask; Keep counting raises its size to the ceiling and reads on in the same search; then its ceiling");
+  await kUnknown();
+  const C3 = (await kStart(K_TAGS.checkIn)).run;
+  await pool.query(`UPDATE clay_runs SET filters = jsonb_set(filters, '{count,search_max}', '50') WHERE id = $1`, [C3.id]);
+  const ck = kRig({ searches: [[kCompanies(9201, 25), kCompanies(9226, 25), kCompanies(9251, 40), kCompanies(9291, 40), kCompanies(9331, 40)]] });
+  await kSlice(C3.id, ck.clientFor);
+  let c3 = await eRun(C3.id);
+  check("page 1 (25, the probe): under its check-in, it reads on", c3.status === "running" && c3.fetched === 25 && same(ck.script.asked, [25]), JSON.stringify(kBrief(c3)));
+  await kSlice(C3.id, ck.clientFor);
+  c3 = await eRun(C3.id);
+  check("page 2 asks only what the search may still read before it asks (25 of its 50); past its check-in, at the most one search reads, it stops to ask, its search kept",
+    same(ck.script.asked, [25, 25]) && c3.status === "stopped" && c3.progress.stop_code === "check_in" && c3.fetched === 50 && c3.progress.query === 0 && Boolean(c3.queries[0].search_id) &&
+      c3.stop_reason === "At least 50 match so far, and Clay has more. Counting stopped after 50 of Clay's search results to ask: keep counting (one count reads at most 100 in all) or stop here." &&
+      Boolean(c3.finished_at), JSON.stringify(kBrief(c3)));
+  r = await kContinue(C3.id, { keep: true, worker: eWorker() });
+  check("Keep counting with a worker that doesn't count: refused (worker_count), nothing changed", r.code === "worker_count" && (await eRun(C3.id)).status === "stopped", JSON.stringify(r));
+  r = await kContinue(C3.id, { keep: true });
+  c3 = await eRun(C3.id);
+  check("Keep counting: its size raised to the ceiling (100), back in the queue, its stop words and code gone, what it read kept",
+    r.run?.id === C3.id && c3.status === "queued" && c3.size_requested === 100 && c3.filters.count.ceiling === 100 && c3.finished_at === null && c3.stop_reason === null &&
+      !c3.progress.stop_code && c3.fetched === 50 && c3.progress.continued === 1, JSON.stringify(kBrief(c3)));
+  const searchId3 = c3.queries[0].search_id;
+  const c3End = await kDrive(C3.id, ck.clientFor);
+  check("it reads on in the same search (none made again), past its check-in with no second question, to its ceiling: at least 100 match",
+    c3End.status === "done" && c3End.progress.stop_code === "ceiling" && c3End.fetched === 100 && same(ck.script.asked, [25, 25, 40, 10]) && c3End.queries[0].search_id === searchId3 &&
+      ck.state.calls.filter((x) => x.path === "/search/query-mode").length === 1 &&
+      c3End.stop_reason === "At least 100 match: one count reads at most 100 of Clay's search results (a setting).", JSON.stringify(kBrief(c3End)));
+  r = await kContinue(C3.id);
+  check("... at its ceiling: Continue refused (at_ceiling)", r.code === "at_ceiling", JSON.stringify(r));
+
+  section("K5. Stop here at the check-in: its words say so; Continue still reads on (to the ceiling, no second question)");
+  await kUnknown();
+  const C4 = (await kStart(K_TAGS.stopHere)).run;
+  await pool.query(`UPDATE clay_runs SET filters = jsonb_set(filters, '{count,search_max}', '50') WHERE id = $1`, [C4.id]);
+  const sh = kRig({ searches: [[kCompanies(9401, 25), kCompanies(9426, 25), kCompanies(9451, 20)]] });
+  await kSlice(C4.id, sh.clientFor);
+  await kSlice(C4.id, sh.clientFor);
+  const stopped = await kStop(C4.id);
+  const c4 = await eRun(C4.id);
+  const stopAgain = await kStop(C4.id);
+  const keepAfter = await kContinue(C4.id, { keep: true });
+  check("Stop here: stopped by the person, in words; asked again, or Keep counting after it: refused (not_at_check_in)",
+    stopped.run?.id === C4.id && c4.status === "stopped" && c4.progress.stop_code === "by_you" && c4.stop_reason === "At least 50 match. You stopped counting here." &&
+      stopAgain.code === "not_at_check_in" && keepAfter.code === "not_at_check_in", JSON.stringify({ c4: kBrief(c4), stopAgain, keepAfter }));
+  r = await kContinue(C4.id);
+  const c4End = await kDrive(C4.id, sh.clientFor);
+  check("Continue after Stop here: its size raised to the ceiling, the search read to its end: every match counted",
+    r.run?.size_requested === 100 && c4End.status === "done" && c4End.fetched === 70 && c4End.progress.stop_code === "done" && same(sh.script.asked, [25, 25, 40]) &&
+      c4End.stop_reason === "All 70 matches counted: Clay had no more companies for this search.", JSON.stringify(kBrief(c4End)));
+  r = await kContinue(C4.id);
+  check("... every search read to its end: Continue refused (read_to_end)", r.code === "read_to_end", JSON.stringify(r));
+
+  section("K6. A people count: its own LinkedIn addresses and names (on a page, across pages and job types), the same person under a second job type counted once, the room at a company with the People table's people and its own, no company; no People or company row written");
+  const P = K_TAGS.people;
+  const pTables = await inTx(pool, (c) => ensurePipelineTables(c, P));
+  const co20 = await pRow(pTables.companies, "aiark:cltest-k-co20", { company: "Made-up People Co 5020", domain: "pco5020.cltest.example", client_tag: P });
+  await pRow(pTables.people, "aiark:cltest-k-held-person", {
+    find_people_from_linkedin_company_url: { name: "Held K Person", url: "https://www.linkedin.example/in/cltest-k-held/" }, company_row: String(co20), client_tag: P, found_by: "aiark",
+  }, { status: "held" });
+  const pRowsOf = async () => (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE table_id = ANY($1::uuid[])`, [[pTables.companies, pTables.people]])).n;
+  const pRowsBefore = await pRowsOf();
+  const pc = (await kStart(P, { kind: "people" })).run;
+  const pk = kRig({
+    searches: [
+      [
+        [
+          fakePerson(5001, { co: 5001 }), fakePerson(5002, { co: 5001 }), fakePerson(5003, { co: 5002 }),
+          fakePerson(5004, { co: 5004, linkedin_url: "https://www.linkedin.example/in/cltest-person-5003/" }), fakePerson(5005, { matched_experiences: [] }),
+          fakePerson(5020, { co: 5020 }), fakePerson(5022, { co: 5022, linkedin_url: "https://www.linkedin.example/in/cltest-k-held/" }),
+        ],
+        [fakePerson(5006, { co: 5001 }), fakePerson(5021, { co: 5020 })],
+      ],
+      [[fakePerson(5001, { co: 5001 }), fakePerson(5007, { co: 5002, name: "Person5003 Cltest", first_name: "Person5003" }), fakePerson(5009, { co: 5001 }), fakePerson(5008, { co: 5003 })]],
+    ],
+  });
+  const pEnd = await kDrive(pc.id, pk.clientFor);
+  check("one search a job type, read in turn: 13 read, 5 counted, 4 already held (the People table's, its own on a page, by name at the same company, the same person again), 3 past the room, 1 with no company",
+    pc.queries.length >= 2 && pEnd.status === "done" && pEnd.fetched === 13 && pEnd.progress.counted === 5 && pEnd.already_held === 4 && pEnd.over_room === 3 && pEnd.skipped === 1 &&
+      pEnd.seen_before === 0 && same(pEnd.progress.dupes, { record: 1, web: 0, person: 2 }) && pEnd.written === 0 &&
+      pEnd.stop_reason === "All 12 matches counted: Clay had no more people for these searches.", JSON.stringify(kBrief(pEnd)));
+  const pRec = await kRecords(P, "people");
+  const pr = (n) => pRec.get(String(770_000_000 + n));
+  check("the room at a company: the People table's people there and those this count counted (across pages and job types); the same person as one counted a duplicate; the records keep their keys",
+    pr(5020)?.outcome === "counted" && pr(5021)?.outcome === "over_room" && pr(5006)?.outcome === "over_room" && pr(5009)?.outcome === "over_room" &&
+      pr(5001)?.outcome === "counted" && pr(5001).seen_count === 2 && pr(5005)?.outcome === "skipped" && pr(5004)?.outcome === "duplicate" && pr(5007)?.outcome === "duplicate" &&
+      pr(5022)?.outcome === "already_held" &&
+      pr(5020).company_key === "pco5020.cltest.example" && pr(5020).name_key === "person5020 cltest|pco5020.cltest.example" && pr(5020).row_id === null,
+    JSON.stringify([5001, 5004, 5005, 5006, 5009, 5020, 5021, 5022].map((n) => pr(n) && [n, pr(n).outcome])));
+  check("no People row and no company row written (the tables hold what they held)", (await pRowsOf()) === pRowsBefore, String(await pRowsOf()));
+  const pp = (await pStart(P, { size: 25 })).run;
+  const ppk = kRig({ searches: [[[fakePerson(5002, { co: 5001 }), fakePerson(5008, { co: 5003 })]]] });
+  const ppEnd = await kDrive(pp.id, ppk.clientFor);
+  const pRec2 = await kRecords(P, "people");
+  check("a later people pull: the people a count only listed are weighed again and written (held rows), and leave the list",
+    ppEnd.written === 2 && pRec2.get("770005002")?.outcome === "written" && pRec2.get("770005002").row_id !== null && pRec2.get("770005002").first_run_id === pc.id &&
+      pRec2.get("770005002").last_run_id === pp.id && pRec2.get("770005008")?.outcome === "written", JSON.stringify(kBrief(ppEnd)));
+
+  section("K7. Lost answers: three in a row stop a count at least N; Continue reads on from its cursor (a lost answer asked again is served again: possibly used, never missing, so the count is exact)");
+  await pool.query(`UPDATE clay_runs SET filters = jsonb_set(filters, '{count,ceiling}', '1000') WHERE id = $1`, [cnt.id]);
+  const lr = kRig({ searches: [[kCompanies(9501, 25), kCompanies(9526, 30)]] });
+  await kSlice(cnt.id, lr.clientFor);
+  for (let i = 0; i < 3; i++) {
+    lr.state.faults.push(...lostTwice());
+    await kSlice(cnt.id, lr.clientFor);
+  }
+  const c1 = await eRun(cnt.id);
+  check("stopped after 3 lost answers in a row: at least 25 match, every failed call possibly used, nothing missing",
+    c1.status === "stopped" && c1.progress.stop_code === "lost" && c1.fetched === 25 && c1.lost_results === 240 && !c1.progress.missing &&
+      c1.stop_reason === "At least 25 match. Stopped: Clay's answer was lost 3 times in a row, so nothing more was asked.", JSON.stringify(kBrief(c1)));
+  const notCounting = await kContinue(cnt.id, { worker: eWorker() });
+  const pullMeanwhile = await eStart(T, { size: 25 });
+  const busy = await kContinue(cnt.id);
+  await cancelClayRun(pool, { id: pullMeanwhile.run?.id ?? randomUUID() });
+  r = await kContinue(cnt.id);
+  const going = await kContinue(cnt.id);
+  check("Continue: refused while the worker doesn't count (worker_count) or a pull of the kind is going (pull_active); then back in the queue (the run of lost answers begun again); again: still going",
+    notCounting.code === "worker_count" && /nothing was continued/.test(notCounting.error) && Boolean(pullMeanwhile.run) && busy.code === "pull_active" && /pull going/.test(busy.error) &&
+      r.run?.status === "queued" && r.run.progress.lost_in_row === 0 && r.run.progress.continued === 1 && r.run.size_requested === 30 && going.code === "going",
+    JSON.stringify({ notCounting, busy: busy.code, r: kBrief(r.run), going }));
+  const c1End = await kDrive(cnt.id, lr.clientFor);
+  check("it reads on from its cursor (its tables made meanwhile only read) to Clay's end: every match counted, the lost answers still possibly used",
+    c1End.status === "done" && c1End.fetched === 55 && c1End.lost_results === 240 && c1End.progress.counted === 55 &&
+      c1End.stop_reason === "All 55 matches counted: Clay had no more companies for this search." &&
+      (await one(`SELECT count(*)::int AS n FROM enrich_rows r JOIN enrich_tables t ON t.id = r.table_id WHERE t.client_tag = $1`, [T])).n === 0, JSON.stringify(kBrief(c1End)));
+
+  section("K8. Continue for a pull: it reads on from its cursor to its size or Clay's end; refused for run 2, a lead run's pull, one at its size, an add, one not there");
+  const P5 = K_TAGS.pull;
+  const pl = (await eStart(P5, { size: 200 })).run;
+  const plr = kRig({ searches: [[kCompanies(9601, 25), kCompanies(9626, 20)]] });
+  await kSlice(pl.id, plr.clientFor);
+  for (let i = 0; i < 3; i++) {
+    plr.state.faults.push(...lostTwice());
+    await kSlice(pl.id, plr.clientFor);
+  }
+  const p5 = await eRun(pl.id);
+  r = await kContinue(pl.id);
+  const p5End = await kDrive(pl.id, plr.clientFor);
+  check("a pull stopped on lost answers, continued: it reads on from its cursor, writes its rows and ends as a pull ends",
+    p5.status === "stopped" && p5.progress.stop_code === "lost" && r.run?.status === "queued" && p5End.status === "done" && p5End.fetched === 45 && p5End.written === 45 &&
+      p5End.stop_reason === "All matches pulled: Clay had no more companies for this search.", JSON.stringify({ p5: kBrief(p5), end: kBrief(p5End) }));
+  const closed = async (over) => (await one(
+    `INSERT INTO clay_runs (client_tag, kind, mode, status, size_requested, queries, filters, progress, fetched, finished_at, purpose)
+     VALUES ($1, $2, 'live', $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8, now(), $9) RETURNING id`,
+    [P5, over.kind ?? "companies", over.status ?? "stopped", over.size ?? 50, JSON.stringify([{ text: "x" }]), JSON.stringify(over.filters ?? {}), JSON.stringify({ query: 0 }),
+      over.fetched ?? 0, over.purpose ?? "pull"]
+  )).id;
+  const refusedCodes = [
+    await kContinue(await closed({ kind: "people", filters: { phase: "at_companies" } })), await kContinue(await closed({ filters: { client_run: { id: randomUUID(), step: "companies_linkedin" } } })),
+    await kContinue(await closed({ status: "done", size: 10, fetched: 10 })), await kContinue(await closed({ purpose: "add", size: 10 })), await kContinue(randomUUID()), await kContinue("not-an-id"),
+  ].map((x) => x.code);
+  check("refused: run 2 (its next pull carries each company on), a lead run's pull, a pull at its size, an add, one not there", same(refusedCodes, ["run2", "client_run", "at_size", "not_continued", "not_found", "not_found"]),
+    JSON.stringify(refusedCodes));
+
+  section("K9. Clay drops a count's search: made again from the top while it had read at most remake_max (its own records left out first, each still counted once); past it, the count stops and says so, and Continue reads it again");
+  await kUnknown();
+  const C6 = (await kStart(K_TAGS.remake)).run;
+  const firstPage = kCompanies(9701, 25);
+  const rm = kRig({ searches: [[firstPage, kCompanies(9801, 25)], [[...firstPage.slice(0, 10), ...kCompanies(9726, 30)], kCompanies(9901, 25)], [kCompanies(9756, 35)]] });
+  await kSlice(C6.id, rm.clientFor);
+  let c6 = await eRun(C6.id);
+  rm.state.searches.get(c6.queries[0].search_id).expired = true;
+  await kSlice(C6.id, rm.clientFor);
+  c6 = await eRun(C6.id);
+  check("dropped after 25 (under remake_max, 40): made again from the top, the count's own web addresses left out first",
+    c6.status === "running" && c6.queries[0].search_id === null && c6.progress.remade?.[0] === 1 && c6.progress.dropped?.[0] === 25 &&
+      /clay\.exclude_company_identifiers\(\("co97\d\d\.cltest\.example"/.test(c6.queries[0].text), JSON.stringify({ b: kBrief(c6), q: c6.queries[0].text.slice(-200) }));
+  await kSlice(C6.id, rm.clientFor);
+  c6 = await eRun(C6.id);
+  check("the search made again reads from the top: the records it read already are already held (each counted once), the rest counted",
+    c6.fetched === 65 && c6.progress.counted === 55 && c6.progress.dupes.record === 10 && c6.already_held === 10 && same(rm.script.asked, [25, 40, 40]), JSON.stringify(kBrief(c6)));
+  rm.state.searches.get(c6.queries[0].search_id).expired = true;
+  await kSlice(C6.id, rm.clientFor);
+  c6 = await eRun(C6.id);
+  check("dropped again after 65 (past remake_max): the count stops and says so, and reads nothing again",
+    c6.status === "stopped" && c6.progress.stop_code === "remake" && c6.progress.dropped?.[0] === 65 &&
+      c6.stop_reason === "At least 55 match. Clay dropped the search after 65 companies. Reading it again from the top would use about 65 of Clay's search results again, so counting stopped here; Continue counting reads it again." &&
+      rm.state.calls.filter((x) => x.path === "/search/query-mode").length === 2, JSON.stringify(kBrief(c6)));
+  r = await kContinue(C6.id);
+  const c6End = await kDrive(C6.id, rm.clientFor);
+  check("Continue counting: the search made again anyway (the person's choice), read to its end: every match counted, each once",
+    r.run?.progress?.remake_ok === 0 && c6End.status === "done" && c6End.fetched === 100 && c6End.progress.counted === 90 && !("remake_ok" in c6End.progress) &&
+      c6End.stop_reason === "All 90 matches counted: Clay had no more companies for this search." && rm.state.calls.filter((x) => x.path === "/search/query-mode").length === 3,
+    JSON.stringify(kBrief(c6End)));
+
+  section("K10. Clay drops a count's search three times: it stops, at least N; Continue reads on");
+  const C7 = (await kStart(K_TAGS.expired)).run;
+  const first7 = kCompanies(10001, 10);
+  const ex = kRig({ searches: [[first7, kCompanies(10101, 10)], [], [[...first7.slice(0, 5), ...kCompanies(10011, 5)]]] });
+  await kSlice(C7.id, ex.clientFor);
+  for (let i = 0; i < 3; i++) {
+    ex.state.faults.push({ on: "run", status: 404, message: "Search not found or expired" });
+    await kSlice(C7.id, ex.clientFor);
+  }
+  const c7 = await eRun(C7.id);
+  check("dropped three times (each under remake_max): stopped, at least 10 match",
+    c7.status === "stopped" && c7.progress.stop_code === "expired" && c7.progress.remade?.[0] === 3 &&
+      c7.stop_reason === "At least 10 match. Stopped: Clay dropped the search 3 times (404), so nothing more was asked.", JSON.stringify(kBrief(c7)));
+  r = await kContinue(C7.id);
+  const c7End = await kDrive(C7.id, ex.clientFor);
+  check("Continue: it reads on in the search it was on, to its end: every match counted, each once",
+    r.run?.progress?.remade?.[0] === undefined && c7End.status === "done" && c7End.fetched === 20 && c7End.progress.counted === 15 &&
+      c7End.stop_reason === "All 15 matches counted: Clay had no more companies for this search.", JSON.stringify(kBrief(c7End)));
+
+  section("K11. A 402 pauses a count as it pauses a pull, and it reads on once cleared; a 429 given up backs it off, try by try: a count's twelfth try ends it, a pull's sixth");
+  const C8 = (await kStart(K_TAGS.waits)).run;
+  const wr = kRig({ searches: [[kCompanies(10201, 25), kCompanies(10226, 25), kCompanies(10251, 25)]] });
+  wr.state.faults.push({ on: "run", status: 402, message: `Your workspace has used its period result limit of 1,000,000 results. The limit resets at ${RESET}.` });
+  await kSlice(C8.id, wr.clientFor);
+  let c8 = await eRun(C8.id);
+  const q8 = await readClayQuota(pool, { workspaceId: E_WS });
+  check("a 402 naming the period's limit: Clay paused until the reset, the count waits (not ended), saying why",
+    q8?.pause?.paused === true && c8.status === "running" && c8.claim_token === null && /402/.test(c8.progress.waiting?.why ?? "") && c8.fetched === 0, JSON.stringify(kBrief(c8)));
+  await clearClayPause(pool, { workspaceId: E_WS });
+  await kSlice(C8.id, wr.clientFor);
+  c8 = await eRun(C8.id);
+  check("cleared: it reads on, the wait gone", c8.fetched === 25 && !c8.progress.waiting && c8.status === "running", JSON.stringify(kBrief(c8)));
+  wr.state.faults.push(...four429());
+  await kSlice(C8.id, wr.clientFor);
+  c8 = await eRun(C8.id);
+  check("still limited after the waits: backed off, one try counted, nothing counted as used",
+    c8.status === "running" && c8.attempts === 1 && /429/.test(c8.last_error ?? "") && c8.lost_results === 0 && Date.parse(c8.next_try_at) > Date.now() + 10_000, JSON.stringify(kBrief(c8)));
+  await pool.query(`UPDATE clay_runs SET attempts = 10 WHERE id = $1`, [C8.id]);
+  wr.state.faults.push(...four429());
+  await kSlice(C8.id, wr.clientFor);
+  const c8Eleven = await eRun(C8.id);
+  wr.state.faults.push(...four429());
+  await kSlice(C8.id, wr.clientFor);
+  c8 = await eRun(C8.id);
+  check("a count gets 12 tries: the eleventh backs off again, the twelfth ends it in error",
+    c8Eleven.status === "running" && c8Eleven.attempts === 11 && c8.status === "error" && /^Gave up after 12 tries: /.test(c8.last_error ?? ""), JSON.stringify([kBrief(c8Eleven), kBrief(c8)]));
+  const PE = K_TAGS.pullEnd;
+  const p6 = (await eStart(PE, { size: 100 })).run;
+  await pool.query(`UPDATE clay_runs SET attempts = 4 WHERE id = $1`, [p6.id]);
+  const tr = kRig({ searches: [[kCompanies(10501, 25)]] });
+  tr.state.faults.push(...four429());
+  await kSlice(p6.id, tr.clientFor);
+  const p6Five = await eRun(p6.id);
+  tr.state.faults.push(...four429());
+  await kSlice(p6.id, tr.clientFor);
+  const p6End = await eRun(p6.id);
+  check("... a pull keeps 6: its fifth backs off, its sixth ends it in error",
+    p6Five.status === "running" && p6Five.attempts === 5 && p6End.status === "error" && /^Gave up after 6 tries: /.test(p6End.last_error ?? ""), JSON.stringify([kBrief(p6Five), kBrief(p6End)]));
+
+  section("K12. Cancel: seen before a page is asked; a page Clay already answered is still written, and what was counted stays in the list; Continue reads on");
+  const C9 = (await kStart(K_TAGS.cancel)).run;
+  const cr = kRig({ searches: [[kCompanies(10301, 25), kCompanies(10326, 25), kCompanies(10351, 10)]] });
+  await kSlice(C9.id, cr.clientFor);
+  cr.script.hooks.onRun = async () => {
+    cr.script.hooks.onRun = null;
+    await cancelClayRun(pool, { id: C9.id });
+  };
+  await kSlice(C9.id, cr.clientFor);
+  const c9 = await eRun(C9.id);
+  const listed9 = (await one(`SELECT count(*)::int AS n FROM clay_client_records WHERE client_tag = $1 AND outcome = 'counted' AND row_id IS NULL`, [K_TAGS.cancel])).n;
+  check("cancelled while Clay answered: the page is written, the count stays cancelled, the 50 it counted stay in the list",
+    c9.status === "cancelled" && c9.fetched === 50 && c9.progress.counted === 50 && c9.claim_token === null && listed9 === 50 && !c9.progress.inflight, JSON.stringify(kBrief(c9)));
+  r = await kContinue(C9.id);
+  const c9End = await kDrive(C9.id, cr.clientFor);
+  check("Continue after a cancel: it reads on from its cursor (past its check-in, to the end of the search it is on): every match counted",
+    r.run?.status === "queued" && c9End.status === "done" && c9End.fetched === 60 && c9End.stop_reason === "All 60 matches counted: Clay had no more companies for this search.",
+    JSON.stringify(kBrief(c9End)));
+
+  section("K13. A pull whose last page fills its size and ends its search: Clay had no more, in words (the size was checked first, so it ended with none)");
+  const pe = (await eStart(PE, { size: 30 })).run;
+  const per = kRig({ searches: [[kCompanies(10401, 25), kCompanies(10426, 5)]] });
+  const peEnd = await kDrive(pe.id, per.clientFor);
+  check("done at its size with its search read to its end: All matches pulled",
+    peEnd.status === "done" && peEnd.fetched === 30 && same(per.script.asked, [25, 5]) && peEnd.stop_reason === "All matches pulled: Clay had no more companies for this search.",
+    JSON.stringify(kBrief(peEnd)));
+
+  section("K14. A demo count on the stand-in itself (CLAY_DEMO=1 on the worker): the stand-in's own matches read to their end, every one counted");
+  const demoQuotaBefore = await one(`SELECT 1 AS x FROM clay_quota WHERE workspace_id = $1 AND demo = true`, [DEMO_WORKSPACE.id]);
+  await kSwitches({ ...K_COUNT, ceiling: 1000 });
+  const dm = (await kStart(K_TAGS.demo, { mode: "demo", worker: kWorker({ clay: { key: false, demo: true, workspace: null } }) })).run;
+  resetClayClients();
+  let dmEnd = await eRun(dm.id);
+  for (let i = 0; i < 40 && dmEnd && ["queued", "running"].includes(dmEnd.status); i++) {
+    await pool.query(`UPDATE clay_runs SET next_try_at = now() + interval '1 hour' WHERE status IN ('queued', 'running') AND id <> $1 AND starts_with(client_tag, $2)`, [dm.id, CL]);
+    await pool.query(`UPDATE clay_runs SET next_try_at = now() WHERE id = $1`, [dm.id]);
+    await advanceOneClayRun({ pool, env: { CLAY_DEMO: "1" }, log: eLog });
+    dmEnd = await eRun(dm.id);
+  }
+  resetClayClients();
+  check("a demo count: the demo workspace, the stand-in's 250 matches read to their end, every one counted, kept as demo records",
+    dm?.mode === "demo" && dm.workspace_id === DEMO_WORKSPACE.id && dmEnd?.status === "done" && dmEnd.fetched === 250 && dmEnd.progress.counted === 250 &&
+      dmEnd.stop_reason === "All 250 matches counted: Clay had no more companies for this search." &&
+      (await one(`SELECT count(*)::int AS n FROM clay_client_records WHERE client_tag = $1 AND demo = true AND outcome = 'counted'`, [K_TAGS.demo])).n === 250, JSON.stringify(kBrief(dmEnd)));
+  if (!demoQuotaBefore) await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1 AND demo = true`, [DEMO_WORKSPACE.id]);
+  await kSwitches();
+
+  section("K15. The worker never claims an add (step 5's), and the due check doesn't count one; a count due is (in a transaction rolled back)");
+  const c = await pool.connect();
+  try {
+    await c.query("BEGIN");
+    await c.query(`UPDATE clay_runs SET next_try_at = now() + interval '1 day' WHERE status IN ('queued', 'running')`);
+    const { rows: [add] } = await c.query(
+      `INSERT INTO clay_runs (client_tag, kind, mode, purpose, size_requested, next_try_at) VALUES ($1, 'companies', 'live', 'add', 10, now() - interval '1 hour') RETURNING id`,
+      [PE]
+    );
+    const dueAdd = await clayRunDue(c);
+    const worked = await advanceOneClayRun({ pool: c, clientFor: () => ({ client: null, why: "no client in this check" }), log: eLog });
+    const { rows: [addAfter] } = await c.query(`SELECT status, claim_token FROM clay_runs WHERE id = $1`, [add.id]);
+    await c.query(`INSERT INTO clay_runs (client_tag, kind, mode, purpose, size_requested, next_try_at) VALUES ($1, 'people', 'live', 'count', 10, now() - interval '1 hour')`, [PE]);
+    const dueCount = await clayRunDue(c);
+    check("an add that is due is never claimed (nothing worked, the add untouched) nor seen as due; a count due is",
+      dueAdd === false && worked === null && addAfter?.status === "queued" && addAfter.claim_token === null && dueCount === true, JSON.stringify({ dueAdd, worked, addAfter, dueCount }));
+  } finally {
+    await c.query("ROLLBACK").catch(() => {});
+    c.release();
+  }
+  check("K. nothing of part K's is left open", (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, $1) AND status IN ('queued', 'running')`, [`${CL}K`])).n === 0);
+}
+
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 const t0 = Date.now();
@@ -5775,6 +6394,7 @@ try {
   await partP10();
   await partP9();
   await partP11();
+  await partK();
   await eRestore();
   await partS();
   await partH();
