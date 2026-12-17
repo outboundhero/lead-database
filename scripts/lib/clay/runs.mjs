@@ -122,6 +122,37 @@
 // the run in filters.client_run, and every row it writes carries the run's id
 // in enrich_rows.client_run_id; a pull with none writes its rows as before.
 //
+// Counts (C10 step 3; 166's clay_runs purpose 'count', made by start.mjs
+// startClayCount; count.mjs holds a count's numbers and words). A count works
+// as a pull does (the claim, the switches, the pause, the reserve, the search,
+// one page at a time, every answer Clay gives) but writes no row, cell or
+// delivery: each page keeps, in one statement fenced as a pull's, the
+// registry (clay_records), which client got which record (clay_client_records:
+// outcome 'counted', or already_held, duplicate, seen_before, over_room or
+// skipped, no row_id), the counters (progress.counted: the new ones) and the
+// cursor. Its pages ask clay_search.count.page_size (500), and each page's Clay
+// answer time is kept (progress.answer, pulls' too). Its dedupe is a pull's
+// plus its own records, since it writes no row: another record with a web
+// address, a LinkedIn address or a name at the company it counted already is
+// a duplicate (the same company or person: counted once, and never held by
+// the client), the same record again (under a second job type, or read again
+// after Clay dropped a search) is already held (counted once), and, for the
+// room at a company, the people it counted there count (progress.dupes: each
+// of its own). A record a count only listed (counted or a duplicate, no row)
+// is weighed again by every later pull and count, of both kinds: it takes what
+// that run did with it. A count stops at its check-in: once it has
+// used its size (its check-in) it reads on to the end of the search it is on
+// (at most search_max, what one pull reads, inside one search), then stops
+// (code check_in) to ask; Keep counting (start.mjs continueClayRun) raises its
+// size to its ceiling. It ends exact ("All N matches counted") only when every
+// search ended with Clay having no more and no page Clay may have served was
+// lost on the way (progress.missing), else "at least N". It tries a failing
+// slice 12 times (a pull 6), and a search Clay dropped after it had read more
+// than clay_search.count.remake_max is not read again from the top (code
+// remake) unless a person continues. Continue (start.mjs continueClayRun) puts
+// a stopped count or pull back in the queue: this engine reads on from its
+// cursor. An add (step 5) is never claimed here.
+//
 // Plain JavaScript: the worker and the tests share it.
 
 import { randomUUID } from "node:crypto";
@@ -140,13 +171,16 @@ import {
 } from "./query.mjs";
 import { lostPageStreak, pageAsk, pauseAfter402, pauseText, readClayQuota, recordPeriodQuota } from "./quota.mjs";
 import { claySwitchRefusal } from "./refusals.mjs";
-import { atCompaniesHeld, heldDomains, heldPeople, heldPeopleAt } from "./start.mjs";
+import { atCompaniesHeld, clayTableOf, companiesTableOf, heldDomains, heldPeople, heldPeopleAt } from "./start.mjs";
+import { COUNT_ATTEMPTS, countAhead, countMost, countNumbersOf, countStopWords, isClayCount } from "./count.mjs";
 import { bareDomain } from "../enrich/domain.mjs";
 
 /** A slice holds its pull this long; a pull claimed longer ago is taken again. */
 export const CLAY_LEASE_MIN = 10;
-/** Tries of a failing slice (no answer, a 5xx, a rate limit given up) before the pull ends in error. */
-const MAX_ATTEMPTS = 6;
+/** Tries of a failing slice (no answer, a 5xx, a rate limit given up) before a pull ends in error (a count's: COUNT_ATTEMPTS, 12). */
+export const PULL_ATTEMPTS = 6;
+/** The tries a row's failing slices get: a count's 12, a pull's 6. */
+const attemptsOf = (run) => (isClayCount(run) ? COUNT_ATTEMPTS : PULL_ATTEMPTS);
 const BACKOFF_MAX_MS = 15 * 60_000;
 /** How long a paused pull waits before it looks at the pause again (a pause a person clears has no end time). */
 export const PAUSE_LOOK_MS = 15 * 60_000;
@@ -169,6 +203,38 @@ const fmt = (n) => Number(n).toLocaleString("en-US");
 const backoffMs = (attempts) => Math.min(30_000 * 2 ** Math.max(0, attempts - 1), BACKOFF_MAX_MS);
 const text = (v) => (v == null ? "" : String(v).trim());
 const HAS_WORK = `q.status IN ('queued', 'running')`;
+/**
+ * The rows this worker works (C10 step 3): pulls and counts. An add (step 5) is left for a worker that does adds. Read
+ * through to_jsonb, so before 166 (no purpose column) every row is a pull.
+ */
+const WORKED = `coalesce(to_jsonb(q) ->> 'purpose', 'pull') IN ('pull', 'count')`;
+
+/**
+ * A record a count only listed (C10 step 3): counted (new to the client), or a duplicate of one it counted (another
+ * record with its web address, LinkedIn address or name at the company), and no row written for it yet. Neither is
+ * held by the client: every later pull and count weighs it again, and it takes what that run did with it. `t` the
+ * table's alias.
+ */
+const LISTED_ONLY = (t) => `(${t}.outcome IN ('counted', 'duplicate') AND ${t}.row_id IS NULL)`;
+/** The same, as a prior record reads in a page's sort. */
+const listedOnly = (p) => (p?.outcome === "counted" || p?.outcome === "duplicate") && (p.row_id === null || p.row_id === undefined);
+
+/** "count" or "pull", in a log line. */
+const nounOf = (run) => (isClayCount(run) ? "count" : "pull");
+
+/** A count as it stands in this slice (its counters and progress as written so far), for its numbers and words. */
+const countRow = (ctx) => ({ ...ctx.run, fetched: ctx.fetched, lost_results: ctx.lost, progress: ctx.progress, queries: ctx.queries });
+
+/**
+ * A page's Clay answer time kept (C10 step 3: Clay's time for a 500-result page is not measured yet), in progress.answer:
+ * the pages timed, the last, the longest and the sum, in ms. Small at any size.
+ */
+function answerTimes(prev, ms) {
+  const p = prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {};
+  const n = (v) => Math.max(0, Math.floor(Number(v) || 0));
+  const t = Math.max(0, Math.round(Number(ms) || 0));
+  return { pages: n(p.pages) + 1, last_ms: t, max_ms: Math.max(n(p.max_ms), t), total_ms: n(p.total_ms) + t };
+}
 
 /** Is the pull run 2, "Find People from LinkedIn (Clay): at its companies" (a people pull whose filters say phase at_companies)? */
 const atCompaniesPull = (run) => run?.kind === "people" && run?.filters?.phase === "at_companies";
@@ -288,12 +354,12 @@ const refusedEntry = (one) => ({ row_id: Number(one.row_id), domain: text(one.do
 class LostClaim extends Error {}
 class Cancelled extends Error {}
 
-/** Is any Clay pull due now? (The worker's drain-and-exit mode asks.) False before migration 158. */
+/** Is any Clay pull or count due now? (The worker's drain-and-exit mode asks.) False before migration 158. */
 export async function clayRunDue(pool) {
   try {
     const { rows } = await pool.query(
       `SELECT EXISTS (SELECT 1 FROM clay_runs q WHERE ${HAS_WORK} AND q.next_try_at <= now()
-                       AND (q.claim_token IS NULL OR q.claimed_at < now() - make_interval(mins => $1))) AS due`,
+                       AND (q.claim_token IS NULL OR q.claimed_at < now() - make_interval(mins => $1)) AND ${WORKED}) AS due`,
       [CLAY_LEASE_MIN]
     );
     return rows[0].due === true;
@@ -310,7 +376,7 @@ async function claimRun(pool) {
       WHERE r.id = (
         SELECT q.id FROM clay_runs q
          WHERE ${HAS_WORK} AND q.next_try_at <= now()
-           AND (q.claim_token IS NULL OR q.claimed_at < now() - make_interval(mins => $2))
+           AND (q.claim_token IS NULL OR q.claimed_at < now() - make_interval(mins => $2)) AND ${WORKED}
          ORDER BY q.next_try_at, q.created_at
          LIMIT 1
            FOR UPDATE SKIP LOCKED)
@@ -365,8 +431,25 @@ async function finish(ctx, { status, stopReason = null, lastError = null, code =
   );
   if (r?.source_id) await ctx.pool.query(`UPDATE enrich_sources SET received = $2, created = $3 WHERE id = $1`, [r.source_id, r.fetched, r.written]);
   if (r?.company_source_id) await ctx.pool.query(`UPDATE enrich_sources SET received = $2, created = $2 WHERE id = $1`, [r.company_source_id, r.companies_made]);
-  ctx.log?.(`${labelOf(ctx.run)} pull ${ctx.run.id.slice(0, 8)} (${ctx.run.client_tag}): ${r?.status ?? "?"}${stopReason ? `: ${stopReason}` : ""}${lastError ? ` (${lastError})` : ""}`);
+  ctx.log?.(`${labelOf(ctx.run)} ${nounOf(ctx.run)} ${ctx.run.id.slice(0, 8)} (${ctx.run.client_tag}): ${r?.status ?? "?"}${stopReason ? `: ${stopReason}` : ""}${lastError ? ` (${lastError})` : ""}`);
   return r?.status;
+}
+
+/**
+ * Ends a count (C10 step 3) with its stop code and its words (count.mjs countStopWords): done when every search ended
+ * (exact or at least) or at its ceiling, else stopped (its check-in, the reserve, lost answers, a search dropped too
+ * often or past remake_max). Answers the count's id.
+ *
+ * @param {any} ctx
+ * @param {"done" | "ceiling" | "check_in" | "reserve" | "lost" | "expired" | "remake"} code
+ * @param {Record<string, any>} [extra]  what the words name (countStopWords)
+ * @param {string | null} [lastError]
+ */
+async function endCount(ctx, code, extra = {}, lastError = null) {
+  ctx.progress = settled(ctx.progress);
+  const status = code === "done" || code === "ceiling" ? "done" : "stopped";
+  await finish(ctx, { status, stopReason: countStopWords(countRow(ctx), code, extra), code, lastError });
+  return ctx.run.id;
 }
 
 /** A pull's label in a log line. */
@@ -419,7 +502,9 @@ function atEndReason(ctx, why) {
 
 // One statement: rows and input cells (new records), the registry, which
 // client got which record, the counters and the cursor. Stamped (a pull a
-// lead run started) it writes the run's id on the rows it inserts.
+// lead run started) it writes the run's id on the rows it inserts. A record a
+// count only listed (LISTED_ONLY: counted or a duplicate, no row), weighed again, takes what
+// this pull did with it (written, with its row; or already held).
 const writeSql = (stamp) => `
   WITH st AS (
     SELECT status, claim_token = $2 AS held, (progress->>'last_page') IS NOT DISTINCT FROM $7::text AS repeat
@@ -457,6 +542,7 @@ const writeSql = (stamp) => `
     ON CONFLICT (client_tag, kind, clay_id, demo) DO UPDATE
       SET last_run_id = EXCLUDED.last_run_id, seen_count = clay_client_records.seen_count + 1, last_seen_at = now(),
           row_id = coalesce(clay_client_records.row_id, EXCLUDED.row_id),
+          outcome = CASE WHEN ${LISTED_ONLY("clay_client_records")} THEN EXCLUDED.outcome ELSE clay_client_records.outcome END,
           domain = coalesce(clay_client_records.domain, EXCLUDED.domain),
           linkedin_key = coalesce(clay_client_records.linkedin_key, EXCLUDED.linkedin_key),
           company_key = coalesce(clay_client_records.company_key, EXCLUDED.company_key)
@@ -488,8 +574,9 @@ const WRITE_SQL_STAMPED = writeSql(true);
 // registry, which client got which record (with the dedupe keys), the counters
 // (over_room too) and the cursor. Stamped (a pull a lead run started), every
 // row it inserts carries the run's id. A record kept as not written (fix 6:
-// REWEIGHED_OUTCOMES) takes what this pull did with it, and, written now, the
-// keys of the row it was written as (run 2: the company asked about).
+// REWEIGHED_OUTCOMES; and, C10 step 3, one a count only listed: LISTED_ONLY)
+// takes what this pull did with it, and, written now, the keys of the row it
+// was written as (run 2: the company asked about).
 //
 // Run 2's page (`at`) also keeps its companies' asks rows, in the same
 // statement: the marks ($20, stamped $21: [{ row_id, role }], the companies of
@@ -502,8 +589,9 @@ const WRITE_SQL_STAMPED = writeSql(true);
 // found and settled is added to progress.at; a page written before keeps the
 // progress it wrote then.
 const writePeopleSql = (stamp, at = false) => {
+  const weighed = `(clay_client_records.outcome IN (${REWEIGHED_SQL}) OR ${LISTED_ONLY("clay_client_records")})`;
   const rekeyed = (col) =>
-    `CASE WHEN clay_client_records.outcome IN (${REWEIGHED_SQL}) AND EXCLUDED.outcome = 'written'
+    `CASE WHEN ${weighed} AND EXCLUDED.outcome = 'written'
                THEN coalesce(EXCLUDED.${col}, clay_client_records.${col}) ELSE coalesce(clay_client_records.${col}, EXCLUDED.${col}) END`;
   const marks = `$${stamp ? 21 : 20}`;
   // Settled "all_roles": every role of the round asked once the marks are in, and nobody written in the round.
@@ -602,9 +690,10 @@ const writePeopleSql = (stamp, at = false) => {
     ON CONFLICT (client_tag, kind, clay_id, demo) DO UPDATE
       SET last_run_id = EXCLUDED.last_run_id, seen_count = clay_client_records.seen_count + 1, last_seen_at = now(),
           row_id = coalesce(clay_client_records.row_id, EXCLUDED.row_id),
-          -- Not written before (past the room, at another company than the one asked about, or with no company) and
-          -- weighed again now: what this pull did with it; written now, the keys of the row it was written as.
-          outcome = CASE WHEN clay_client_records.outcome IN (${REWEIGHED_SQL}) THEN EXCLUDED.outcome ELSE clay_client_records.outcome END,
+          -- Not written before (past the room, at another company than the one asked about, with no company, or only
+          -- listed by a count) and weighed again now: what this pull did with it; written now, the keys of the row it
+          -- was written as.
+          outcome = CASE WHEN ${weighed} THEN EXCLUDED.outcome ELSE clay_client_records.outcome END,
           domain = ${rekeyed("domain")},
           linkedin_key = coalesce(clay_client_records.linkedin_key, EXCLUDED.linkedin_key),
           company_key = ${rekeyed("company_key")},
@@ -634,6 +723,71 @@ const WRITE_PEOPLE_SQL = writePeopleSql(false);
 const WRITE_PEOPLE_SQL_STAMPED = writePeopleSql(true);
 const WRITE_PEOPLE_AT_SQL = writePeopleSql(false, true);
 const WRITE_PEOPLE_AT_SQL_STAMPED = writePeopleSql(true, true);
+
+// A count's page (C10 step 3), one statement for both kinds: the registry,
+// which client got which record (outcome counted, already_held, duplicate,
+// seen_before, over_room or skipped; no row, so no row_id), the counters and
+// the cursor (fenced on the claim, as a pull's). No row, cell or delivery. A
+// record of another run's that was only listed by a count (LISTED_ONLY), or
+// (people) not written then (REWEIGHED_OUTCOMES), takes what this count did
+// with it, and its keys; one
+// this count read already (last_run_id is this count: the same record again)
+// keeps what it has. A page id (progress.last_page) makes a retried write count
+// once. $1 the count, $2 its claim, $3 the records, $4 demo, $5 the page id,
+// $6 the results read, $7 already held, $8 seen before, $9 skipped, $10
+// possibly used by answers that were lost, $11 the kind, $12 the client, $13
+// the progress, $14 past the room.
+const AGAIN = `(o.last_run_id IS DISTINCT FROM EXCLUDED.last_run_id AND (${LISTED_ONLY("o")} OR o.outcome IN (${REWEIGHED_SQL})))`;
+const rekeyedCount = (col) => `CASE WHEN ${AGAIN} THEN coalesce(EXCLUDED.${col}, o.${col}) ELSE coalesce(o.${col}, EXCLUDED.${col}) END`;
+const COUNT_SQL = `
+  WITH st AS (
+    SELECT status, claim_token = $2 AS held, (progress->>'last_page') IS NOT DISTINCT FROM $5::text AS repeat
+      FROM clay_runs WHERE id = $1 FOR UPDATE
+  ), x AS (
+    SELECT * FROM jsonb_to_recordset($3::jsonb)
+           AS x(clay_id text, record jsonb, name text, domain text, linkedin_key text, company_key text, name_key text, outcome text)
+  ), g AS (
+    INSERT INTO clay_records (kind, clay_id, demo, name, domain, linkedin_key, record, first_run_id)
+    SELECT $11, x.clay_id, $4::boolean, x.name, x.domain, x.linkedin_key, x.record, $1::uuid FROM x
+     WHERE NOT (SELECT repeat FROM st)
+    ON CONFLICT (kind, clay_id, demo) DO UPDATE
+      SET seen_count = clay_records.seen_count + 1, last_seen_at = now(), record = EXCLUDED.record,
+          name = coalesce(EXCLUDED.name, clay_records.name), domain = coalesce(EXCLUDED.domain, clay_records.domain),
+          linkedin_key = coalesce(EXCLUDED.linkedin_key, clay_records.linkedin_key)
+    RETURNING 1
+  ), k AS (
+    INSERT INTO clay_client_records AS o (client_tag, kind, clay_id, demo, first_run_id, last_run_id, outcome, domain, linkedin_key, company_key, name_key)
+    SELECT $12, $11, x.clay_id, $4::boolean, $1::uuid, $1::uuid, x.outcome, x.domain, x.linkedin_key, x.company_key, x.name_key FROM x
+     WHERE NOT (SELECT repeat FROM st)
+    ON CONFLICT (client_tag, kind, clay_id, demo) DO UPDATE
+      SET last_run_id = EXCLUDED.last_run_id, seen_count = o.seen_count + 1, last_seen_at = now(),
+          outcome = CASE WHEN ${AGAIN} THEN EXCLUDED.outcome ELSE o.outcome END,
+          domain = ${rekeyedCount("domain")},
+          linkedin_key = coalesce(o.linkedin_key, EXCLUDED.linkedin_key),
+          company_key = ${rekeyedCount("company_key")},
+          name_key = ${rekeyedCount("name_key")}
+    RETURNING 1
+  ), u AS (
+    UPDATE clay_runs q
+       SET fetched = q.fetched + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $6::int END,
+           already_held = q.already_held + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $7::int END,
+           seen_before = q.seen_before + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $8::int END,
+           skipped = q.skipped + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $9::int END,
+           lost_results = q.lost_results + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $10::int END,
+           over_room = q.over_room + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $14::int END,
+           progress = CASE WHEN (SELECT held FROM st) THEN $13::jsonb ELSE q.progress END,
+           claimed_at = CASE WHEN q.claim_token = $2 THEN now() ELSE q.claimed_at END
+     WHERE q.id = $1
+    RETURNING q.fetched, q.lost_results
+  )
+  SELECT (SELECT held FROM st) AS held, (SELECT status FROM st) AS status, (SELECT repeat FROM st) AS repeat,
+         (SELECT count(*) FROM g)::int AS registered, (SELECT count(*) FROM k)::int AS kept,
+         (SELECT fetched FROM u) AS fetched, (SELECT lost_results FROM u) AS lost`;
+
+/** The client's records a count's page reads before it sorts (the same in a pull's): what each earlier run did with them. */
+const PRIOR_SQL = (kind) =>
+  `SELECT clay_id, first_run_id, last_run_id, outcome, row_id FROM clay_client_records
+    WHERE client_tag = $1 AND kind = '${kind}' AND demo = $2 AND clay_id = ANY($3::text[])`;
 
 /**
  * Run 2: a company Clay refused alone, settled "refused" with Clay's words (the days before it is asked again count
@@ -780,10 +934,22 @@ const words = (v) => (text(v).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join
  * entry (run 2: its batch). Run 2 also answers `mapped`: the companies asked
  * about that a person was matched back to, whatever was done with them (the
  * role counts as asked there).
+ *
+ * A count (C10 step 3) sorts as run 1 does, but a new person is counted (no
+ * row, no company row, no cells) and, since it writes no row, its own records
+ * join the checks: the same record it read already (under a second job type,
+ * or again after Clay dropped a search) is already held (dupes.record, counted
+ * once); a LinkedIn address or a name at the same company it counted already
+ * (on the page or before) is a duplicate (dupes.person: the same person, never
+ * held by the client); and the room at a company counts the people it counted
+ * there with those the People table holds. A record a count only listed
+ * (counted or a duplicate, no row) is weighed again, by a pull or a count.
  */
 async function sortPeople(ctx, data, query = null) {
   const { run, pool } = ctx;
   const demo = run.mode === "demo";
+  const count = isClayCount(run);
+  const fresh = count ? "counted" : "written";
   const tracks = run.filters?.tracks ?? null;
   const at = atCompaniesPull(run);
   const perCompany = at ? 1 : Math.max(1, Math.floor(Number(run.filters?.people_per_company) || PEOPLE_PER_COMPANY));
@@ -831,13 +997,10 @@ async function sortPeople(ctx, data, query = null) {
     out.push({ id, rec, job, ckey, domain, target, room, lkey: linkedinKey(rec.linkedin_url), name, nkey: nameKey(name, ckey) });
   }
   const ids = out.map((x) => x.id);
-  const { rows: prior } = ids.length
-    ? await pool.query(
-        `SELECT clay_id, first_run_id, outcome FROM clay_client_records WHERE client_tag = $1 AND kind = 'people' AND demo = $2 AND clay_id = ANY($3::text[])`,
-        [run.client_tag, demo, ids]
-      )
-    : { rows: [] };
+  const { rows: prior } = ids.length ? await pool.query(PRIOR_SQL("people"), [run.client_tag, demo, ids]) : { rows: [] };
   const before = new Map(prior.map((p) => [p.clay_id, p]));
+  /** Weighed again: one not written then (REWEIGHED_OUTCOMES), or one a count only listed. */
+  const weighable = (p) => REWEIGHED.has(p.outcome) || listedOnly(p);
   const lkeys = [...new Set(out.map((x) => x.lkey).filter(Boolean))];
   const { rows: heldL } = lkeys.length && run.table_id ? await pool.query(HELD_LINKEDIN_SQL, [run.table_id, lkeys]) : { rows: [] };
   const heldLinkedin = new Set(heldL.map((r) => r.key));
@@ -876,20 +1039,65 @@ async function sortPeople(ctx, data, query = null) {
     for (const [k, id] of rowOf) taken.set(k, heldAt.get(id) ?? 0);
   }
 
+  // A count's own (C10 step 3): it writes no row, so what it counted is read from its records: the LinkedIn addresses
+  // and names it counted (by their indexes), and how many people it counted at each company (by the domain index, the
+  // company key being its domain when it has one; a company known by name only, among the records this count read
+  // first, by the run index), which join the room.
+  /** @type {Set<string>} */
+  const mineL = new Set();
+  /** @type {Set<string>} */
+  const mineN = new Set();
+  if (count && out.length) {
+    const nkeys = [...new Set(out.map((x) => x.nkey).filter(Boolean))];
+    if (lkeys.length || nkeys.length) {
+      const { rows: mine } = await pool.query(
+        `SELECT linkedin_key, name_key FROM clay_client_records
+          WHERE client_tag = $1 AND kind = 'people' AND demo = $2 AND last_run_id = $3 AND outcome = 'counted'
+            AND (linkedin_key = ANY($4::text[]) OR name_key = ANY($5::text[]))`,
+        [run.client_tag, demo, run.id, lkeys, nkeys]
+      );
+      for (const m of mine) {
+        if (m.linkedin_key) mineL.add(m.linkedin_key);
+        if (m.name_key) mineN.add(m.name_key);
+      }
+    }
+    const doms = [...new Set(out.map((x) => x.domain).filter(Boolean))];
+    const byName = [...new Set(out.filter((x) => x.ckey && !x.domain).map((x) => x.ckey))];
+    if (doms.length || byName.length) {
+      const { rows: mineAt } = await pool.query(
+        `SELECT company_key, count(*)::int AS n FROM clay_client_records
+          WHERE client_tag = $1 AND kind = 'people' AND demo = $2 AND last_run_id = $3 AND outcome = 'counted' AND company_key IS NOT NULL
+            AND (domain = ANY($4::text[]) OR (first_run_id = $3 AND company_key = ANY($5::text[])))
+          GROUP BY 1`,
+        [run.client_tag, demo, run.id, doms, byName]
+      );
+      for (const m of mineAt) taken.set(m.company_key, (taken.get(m.company_key) ?? 0) + Number(m.n));
+    }
+  }
+
   const rows = [];
   /** @type {Map<string, { row_key: string, search: string, cells: Record<string, string> }>} */
   const built = new Map();
-  const counts = { written: 0, already_held: 0, seen_before: 0, over_room: 0, skipped: 0 };
+  const counts = { written: 0, counted: 0, already_held: 0, seen_before: 0, over_room: 0, skipped: 0 };
+  /** A count's own duplicates (part of already_held): the same record again; a person it counted already by LinkedIn address or name. */
+  const dupes = { record: 0, web: 0, person: 0 };
   const onPage = { linkedin: new Set(), names: new Set() };
   for (const x of out) {
-    let outcome = "written";
+    let outcome = fresh;
     const p = before.get(x.id);
     if (at && !x.target) outcome = "other_company";
     else if (!x.ckey) outcome = "no_company";
-    else if (p && !REWEIGHED.has(p.outcome)) outcome = p.first_run_id === run.id ? "already_held" : "seen_before";
-    else if ((x.lkey && (heldLinkedin.has(x.lkey) || onPage.linkedin.has(x.lkey))) || (x.nkey && onPage.names.has(x.nkey)) || heldByName(x)) outcome = "already_held";
-    else if ((taken.get(x.room) ?? 0) >= perCompany) outcome = "over_room";
-    if (outcome === "written") {
+    else if (count && p && p.last_run_id === run.id) {
+      outcome = "already_held"; // this count read this record already: counted once
+      dupes.record++;
+    } else if (p && !weighable(p)) outcome = p.first_run_id === run.id ? "already_held" : "seen_before";
+    else if ((x.lkey && heldLinkedin.has(x.lkey)) || heldByName(x)) outcome = "already_held";
+    else if ((x.lkey && (onPage.linkedin.has(x.lkey) || mineL.has(x.lkey))) || (x.nkey && (onPage.names.has(x.nkey) || mineN.has(x.nkey)))) {
+      // The same person twice on the page; a count's: the same person as one it counted (kept as a duplicate, never held).
+      outcome = count ? "duplicate" : "already_held";
+      if (count) dupes.person++;
+    } else if ((taken.get(x.room) ?? 0) >= perCompany) outcome = "over_room";
+    if (outcome === fresh) {
       taken.set(x.room, (taken.get(x.room) ?? 0) + 1);
       if (x.lkey) onPage.linkedin.add(x.lkey);
       if (x.nkey) onPage.names.add(x.nkey);
@@ -897,7 +1105,7 @@ async function sortPeople(ctx, data, query = null) {
     if (outcome === "no_company" || outcome === "other_company") {
       why[outcome] = (why[outcome] ?? 0) + 1;
       counts.skipped++;
-    } else counts[/** @type {"written" | "already_held" | "seen_before" | "over_room"} */ (outcome)]++;
+    } else counts[/** @type {"written" | "counted" | "already_held" | "seen_before" | "over_room"} */ (outcome === "duplicate" ? "already_held" : outcome)]++;
     let cells = {};
     let companyRowId = null;
     let companyRowKey = null;
@@ -940,20 +1148,27 @@ async function sortPeople(ctx, data, query = null) {
   }
   return {
     rows, companies: [...built.values()], counts, skipped: why.no_id + why.twice + why.no_company + (why.other_company ?? 0), why,
-    matched: at ? matched : null, mapped: at ? [...mapped] : null,
+    matched: at ? matched : null, mapped: at ? [...mapped] : null, dupes,
   };
 }
 
 /**
  * A page's companies sorted before the write: a record with no Clay id is
  * skipped; the same record twice on a page once; a record this client got
- * from an earlier Clay pull is seen_before (from this pull: already_held);
- * a domain already in the client's Companies table, from any source, or
- * earlier on the page, is already_held; the rest are written.
+ * from an earlier Clay pull is seen_before (from this pull: already_held),
+ * unless a count only listed it (counted or a duplicate, no row: weighed again); a domain
+ * already in the client's Companies table, from any source, or earlier on the
+ * page, is already_held; the rest are written. A count (C10 step 3): the rest
+ * are counted (no row, no cells), and its own records join the checks, since
+ * it writes no row: the same record it read already is already held
+ * (dupes.record), and another record with a web address it counted already is
+ * a duplicate (dupes.web: one live pull's 260 "already in the table" were all these; never held by the client).
  */
 async function sortCompanies(ctx, data) {
   const { run, pool } = ctx;
   const demo = run.mode === "demo";
+  const count = isClayCount(run);
+  const fresh = count ? "counted" : "written";
   const out = [];
   const why = { no_id: 0, twice: 0 };
   const seenIds = new Set();
@@ -971,15 +1186,10 @@ async function sortCompanies(ctx, data) {
     out.push({ id, rec, domain: bareDomain(rec.domain) ?? null });
   }
   const ids = out.map((x) => x.id);
-  const { rows: prior } = ids.length
-    ? await pool.query(
-        `SELECT clay_id, first_run_id FROM clay_client_records WHERE client_tag = $1 AND kind = 'companies' AND demo = $2 AND clay_id = ANY($3::text[])`,
-        [run.client_tag, demo, ids]
-      )
-    : { rows: [] };
-  const before = new Map(prior.map((p) => [p.clay_id, p.first_run_id]));
+  const { rows: prior } = ids.length ? await pool.query(PRIOR_SQL("companies"), [run.client_tag, demo, ids]) : { rows: [] };
+  const before = new Map(prior.map((p) => [p.clay_id, p]));
   const domains = [...new Set(out.map((x) => x.domain).filter(Boolean))];
-  const { rows: inTable } = domains.length
+  const { rows: inTable } = domains.length && run.table_id
     ? await pool.query(
         `SELECT DISTINCT value #>> '{}' AS domain FROM enrich_cells
           WHERE table_id = $1 AND column_key = 'domain' AND status = 'done' AND value #>> '{}' = ANY($2::text[])`,
@@ -987,14 +1197,33 @@ async function sortCompanies(ctx, data) {
       )
     : { rows: [] };
   const held = new Set(inTable.map((r) => r.domain));
+  // A count's own web addresses (clay_client_records_domain_idx): one it counted is the same company to the client.
+  const { rows: mine } = count && domains.length
+    ? await pool.query(
+        `SELECT DISTINCT domain FROM clay_client_records
+          WHERE client_tag = $1 AND kind = 'companies' AND domain = ANY($2::text[]) AND demo = $3 AND last_run_id = $4 AND outcome = 'counted'`,
+        [run.client_tag, domains, demo, run.id]
+      )
+    : { rows: [] };
+  const counted = new Set(mine.map((r) => r.domain));
   const rows = [];
-  const counts = { written: 0, already_held: 0, seen_before: 0 };
+  const counts = { written: 0, counted: 0, already_held: 0, seen_before: 0 };
+  /** A count's own duplicates (part of already_held): the same record again; a web address it counted already. */
+  const dupes = { record: 0, web: 0, person: 0 };
   for (const x of out) {
-    let outcome = "written";
-    if (before.has(x.id)) outcome = before.get(x.id) === run.id ? "already_held" : "seen_before";
+    let outcome = fresh;
+    const p = before.get(x.id);
+    if (count && p && p.last_run_id === run.id) {
+      outcome = "already_held"; // this count read this record already: counted once
+      dupes.record++;
+    } else if (p && !listedOnly(p)) outcome = p.first_run_id === run.id ? "already_held" : "seen_before";
     else if (x.domain && held.has(x.domain)) outcome = "already_held";
-    if (outcome === "written" && x.domain) held.add(x.domain); // a second company with the same domain on this page is held
-    counts[outcome]++;
+    else if (x.domain && counted.has(x.domain)) {
+      outcome = "duplicate"; // the same company as one this count counted: kept as a duplicate, never held
+      dupes.web++;
+    }
+    if (outcome === fresh && x.domain) (count ? counted : held).add(x.domain); // a second company with the same domain on this page is held
+    counts[outcome === "duplicate" ? "already_held" : outcome]++;
     const cells = outcome === "written" ? clayCompanyInputs(x.rec, { runId: run.id, clientTag: run.client_tag }) : {};
     rows.push({
       clay_id: x.id,
@@ -1009,7 +1238,7 @@ async function sortCompanies(ctx, data) {
       outcome,
     });
   }
-  return { rows, counts, skipped: why.no_id + why.twice, why };
+  return { rows, counts, skipped: why.no_id + why.twice, why, dupes };
 }
 
 /**
@@ -1019,16 +1248,30 @@ async function sortCompanies(ctx, data) {
 async function writePage(ctx, args) {
   const people = ctx.run.kind === "people";
   const at = people && atCompaniesPull(ctx.run);
-  const params = [
-    ctx.run.id, ctx.run.claim_token, ctx.run.table_id, ctx.run.source_id, JSON.stringify(args.rows), ctx.run.mode === "demo", args.pageId,
-    args.fetched, args.held, args.seenBefore, args.skipped, args.lost, ctx.run.kind, ctx.run.client_tag, JSON.stringify(args.progress),
-    ...(people ? [JSON.stringify(args.companies ?? []), ctx.run.companies_table_id, ctx.run.company_source_id, args.overRoom ?? 0] : []),
-    ...(ctx.clientRunId ? [ctx.clientRunId] : []),
-    ...(at ? [JSON.stringify(args.marks ?? [])] : []),
-  ];
-  const sql = people
-    ? at ? (ctx.clientRunId ? WRITE_PEOPLE_AT_SQL_STAMPED : WRITE_PEOPLE_AT_SQL) : ctx.clientRunId ? WRITE_PEOPLE_SQL_STAMPED : WRITE_PEOPLE_SQL
-    : ctx.clientRunId ? WRITE_SQL_STAMPED : WRITE_SQL;
+  const count = isClayCount(ctx.run);
+  // A count's page (COUNT_SQL): its records, counters and cursor, no row (its records without a row's fields).
+  const params = count
+    ? [
+        ctx.run.id, ctx.run.claim_token,
+        JSON.stringify(args.rows.map((x) => ({
+          clay_id: x.clay_id, record: x.record, name: x.name, domain: x.domain, linkedin_key: x.linkedin_key, company_key: x.company_key,
+          name_key: x.name_key ?? null, outcome: x.outcome,
+        }))),
+        ctx.run.mode === "demo", args.pageId, args.fetched, args.held, args.seenBefore, args.skipped, args.lost, ctx.run.kind, ctx.run.client_tag,
+        JSON.stringify(args.progress), args.overRoom ?? 0,
+      ]
+    : [
+        ctx.run.id, ctx.run.claim_token, ctx.run.table_id, ctx.run.source_id, JSON.stringify(args.rows), ctx.run.mode === "demo", args.pageId,
+        args.fetched, args.held, args.seenBefore, args.skipped, args.lost, ctx.run.kind, ctx.run.client_tag, JSON.stringify(args.progress),
+        ...(people ? [JSON.stringify(args.companies ?? []), ctx.run.companies_table_id, ctx.run.company_source_id, args.overRoom ?? 0] : []),
+        ...(ctx.clientRunId ? [ctx.clientRunId] : []),
+        ...(at ? [JSON.stringify(args.marks ?? [])] : []),
+      ];
+  const sql = count
+    ? COUNT_SQL
+    : people
+      ? at ? (ctx.clientRunId ? WRITE_PEOPLE_AT_SQL_STAMPED : WRITE_PEOPLE_AT_SQL) : ctx.clientRunId ? WRITE_PEOPLE_SQL_STAMPED : WRITE_PEOPLE_SQL
+      : ctx.clientRunId ? WRITE_SQL_STAMPED : WRITE_SQL;
   for (let tries = 0; ; tries++) {
     try {
       const { rows: [r] } = await ctx.pool.query(sql, params);
@@ -1062,8 +1305,8 @@ async function writePage(ctx, args) {
 // ── One slice ───────────────────────────────────────────────────────────────
 
 /**
- * Claims one due Clay pull, works one slice of it and lets go. Answers the
- * pull's id when one was worked, null when none was due (or before 158).
+ * Claims one due Clay pull or count, works one slice of it and lets go. Answers
+ * its id when one was worked, null when none was due (or before 158).
  *
  * `clientFor(mode)` replaces clayFor (the tests hand in a client on the
  * stand-in). `shouldStop()` turning true stops every wait and asks nothing new.
@@ -1081,17 +1324,21 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     throw e;
   }
   if (!run) return null;
+  const count = isClayCount(run);
   const ctx = {
     pool, log, run, shouldStop, now, progress: run.progress ?? {}, queries: Array.isArray(run.queries) ? run.queries : [],
     fetched: Number(run.fetched), lost: Number(run.lost_results), clientRunId: clientRunIdOf(run), client: null,
   };
   const demo = run.mode === "demo";
 
-  // A page asked for while the last slice died: Clay may have served and counted it, and it can't be asked again.
+  // A page asked for while the last slice died: Clay may have served and counted it, and it can't be asked again (its
+  // records may be missing: a count read past it is "at least").
   if (ctx.progress.inflight) {
     const ask = Math.max(0, Math.floor(Number(ctx.progress.inflight.ask) || 0));
     const streak = lostPageStreak(ctx.progress.lost_in_row, { failed: true });
-    ctx.progress = { ...settled(ctx.progress), lost_in_row: streak.streak, lost_pages: Number(ctx.progress.lost_pages ?? 0) + 1 };
+    ctx.progress = {
+      ...settled(ctx.progress), lost_in_row: streak.streak, lost_pages: Number(ctx.progress.lost_pages ?? 0) + 1, missing: Number(ctx.progress.missing ?? 0) + ask,
+    };
     try {
       await savePosition(ctx, { lost: ask });
     } catch (e) {
@@ -1102,22 +1349,27 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
       if (e instanceof LostClaim) return run.id;
       throw e;
     }
-    log(`${labelOf(run)} pull ${run.id.slice(0, 8)}: a page asked for before the worker stopped was never written; ${fmt(ask)} results counted as possibly used`);
+    log(`${labelOf(run)} ${nounOf(run)} ${run.id.slice(0, 8)}: a page asked for before the worker stopped was never written; ${fmt(ask)} results counted as possibly used`);
     if (streak.stop) {
+      if (count) return await endCount(ctx, "lost", { streak: streak.streak });
       await finish(ctx, { status: "stopped", stopReason: lostStopText(streak.streak), code: "lost" });
       return run.id;
     }
   }
 
   if (run.kind !== "companies" && run.kind !== "people") {
-    await finish(ctx, { status: "error", lastError: `This worker can't do a Clay pull of kind "${String(run.kind).slice(0, 20)}".` });
+    await finish(ctx, { status: "error", lastError: `This worker can't do a Clay ${nounOf(run)} of kind "${String(run.kind).slice(0, 20)}".` });
     return run.id;
   }
-  if (!run.table_id) {
+  if (count) {
+    // A count writes no row: the client's tables are only read (what it holds), and a client with none yet holds
+    // nothing. Looked up again while there is none (no write).
+    if (!run.table_id) run.table_id = await clayTableOf(pool, run.client_tag, run.kind);
+    if (run.kind === "people" && !run.companies_table_id) run.companies_table_id = await companiesTableOf(pool, run.client_tag);
+  } else if (!run.table_id) {
     await finish(ctx, { status: "error", lastError: `The client's ${run.kind === "people" ? "People" : "Companies"} table was deleted, so the pull has nowhere to write.` });
     return run.id;
-  }
-  if (run.kind === "people" && !run.companies_table_id) {
+  } else if (run.kind === "people" && !run.companies_table_id) {
     await finish(ctx, { status: "error", lastError: "The client's Companies table was deleted, so the people's companies have nowhere to go." });
     return run.id;
   }
@@ -1154,34 +1406,54 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     }
 
     const at2 = atCompaniesPull(run);
-    const want = run.size_requested - ctx.fetched - ctx.lost;
-    if (want <= 0) {
-      await finish(ctx, { status: "done", ...(at2 ? { stopReason: atEndReason(ctx, "size") } : {}) });
-      return run.id;
-    }
     let qi = Math.max(0, Math.floor(Number(ctx.progress.query) || 0));
-    // Run 2: an entry whose piece's search ended moves on to its next piece first (the page was written, the piece not
-    // yet made when the last slice ended).
-    if (at2 && qi < ctx.queries.length && atProgress(ctx.progress).next_piece === qi) {
-      await nextPiece(ctx, qi);
-      qi = Math.max(0, Math.floor(Number(ctx.progress.query) || 0));
-    }
-    if (qi >= ctx.queries.length) {
-      // Run 2 (check issue 1): every query read, the companies still open are asked their next role, and the pull ends
-      // only when there is none.
-      if (at2 && (await extendAtCompanies(ctx))) {
-        await release(ctx, { attempts: 0 });
+    let want;
+    if (count) {
+      // A count (C10 step 3): every search read, it is done; at the most it reads now (its ceiling), it ends there; past
+      // its check-in with the search it was on ended (or past the most one search reads before it asks), it stops to
+      // ask. Else a page asks at most what is left of its ceiling and, while its check-in is ahead, of the search's own
+      // most.
+      const row = countRow(ctx);
+      const nums = countNumbersOf(row);
+      const ahead = countAhead(row);
+      const used = ctx.fetched + ctx.lost;
+      const readHere = Math.max(0, Math.floor(Number(ctx.progress.read?.[qi]) || 0));
+      if (qi >= ctx.queries.length) return await endCount(ctx, "done");
+      if (used >= countMost(row)) return await endCount(ctx, "ceiling");
+      if (ahead && used >= run.size_requested && (readHere >= nums.search_max || (readHere === 0 && !ctx.queries[qi]?.search_id))) {
+        return await endCount(ctx, "check_in");
+      }
+      want = Math.min(countMost(row) - used, ahead ? nums.search_max - readHere : Number.POSITIVE_INFINITY);
+    } else {
+      want = run.size_requested - ctx.fetched - ctx.lost;
+      if (want <= 0) {
+        await finish(ctx, { status: "done", ...(at2 ? { stopReason: atEndReason(ctx, "size") } : {}) });
         return run.id;
       }
-      await finish(ctx, { status: "done", stopReason: at2 ? atEndReason(ctx, "all") : endReason(ctx.progress, ctx.queries.length, run.kind) });
-      return run.id;
+      // Run 2: an entry whose piece's search ended moves on to its next piece first (the page was written, the piece
+      // not yet made when the last slice ended).
+      if (at2 && qi < ctx.queries.length && atProgress(ctx.progress).next_piece === qi) {
+        await nextPiece(ctx, qi);
+        qi = Math.max(0, Math.floor(Number(ctx.progress.query) || 0));
+      }
+      if (qi >= ctx.queries.length) {
+        // Run 2 (check issue 1): every query read, the companies still open are asked their next role, and the pull
+        // ends only when there is none.
+        if (at2 && (await extendAtCompanies(ctx))) {
+          await release(ctx, { attempts: 0 });
+          return run.id;
+        }
+        await finish(ctx, { status: "done", stopReason: at2 ? atEndReason(ctx, "all") : endReason(ctx.progress, ctx.queries.length, run.kind) });
+        return run.id;
+      }
     }
     const searchLeft = ctx.progress.search_left?.[qi];
     const plan = pageAsk({
-      want, pageSize: cs.page_size, quota: q?.quota ?? null, readAt: q?.readAt ?? null, pct: cs.reserve_pct, requestMax: q?.request_max ?? null,
-      searchRemaining: typeof searchLeft === "number" ? searchLeft : null, now: now(),
+      want, pageSize: count ? cs.count.page_size : cs.page_size, quota: q?.quota ?? null, readAt: q?.readAt ?? null, pct: cs.reserve_pct,
+      requestMax: q?.request_max ?? null, searchRemaining: typeof searchLeft === "number" ? searchLeft : null, now: now(),
     });
     if (plan.stop?.code === "clay_reserve") {
+      if (count) return await endCount(ctx, "reserve", { quota: q?.quota ?? null, pct: cs.reserve_pct });
       await finish(ctx, { status: "stopped", stopReason: plan.stop.reason, code: "reserve" });
       return run.id;
     }
@@ -1198,6 +1470,7 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
       return run.id;
     }
     if (plan.stop) {
+      if (count) return await endCount(ctx, countAhead(countRow(ctx)) ? "check_in" : "ceiling");
       await finish(ctx, { status: "done", ...(at2 ? { stopReason: atEndReason(ctx, "size") } : {}) });
       return run.id;
     }
@@ -1228,11 +1501,13 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     delete ctx.progress.waiting;
     await savePosition(ctx); // a cancel is seen here, before anything is asked
     let page;
+    const askedAt = now();
     try {
       page = await ctx.client.run(query.search_id, { limit: plan.ask, clamp: true, stop: shouldStop });
     } catch (e) {
       return await afterFailedPage(ctx, e, { qi, workspaceId, demo, attempts: run.attempts });
     }
+    const answerMs = now() - askedAt;
 
     const sorted = run.kind === "people" ? await sortPeople(ctx, page.data, query) : await sortCompanies(ctx, page.data);
     const streak = lostPageStreak(ctx.progress.lost_in_row, { possiblyCharged: page.possiblyCharged });
@@ -1299,6 +1574,16 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
         : {}),
       // Run 2's own: the role read, the companies matched back in this pass, the asks counted in the write itself.
       ...(atNext ? { at: atNext } : {}),
+      // Clay's answer time for the page (C10 step 3: pages of 500 are not measured yet).
+      answer: answerTimes(ctx.progress.answer, answerMs),
+      // A count's own: the new records it counted, and its own duplicates (the same record again, already held; another
+      // with a web address or a person it counted already, a duplicate: both part of already_held).
+      ...(count
+        ? {
+            counted: Number(ctx.progress.counted ?? 0) + sorted.counts.counted,
+            dupes: Object.fromEntries(["record", "web", "person"].map((k) => [k, Number(ctx.progress.dupes?.[k] ?? 0) + Number(sorted.dupes?.[k] ?? 0)])),
+          }
+        : {}),
       last_page: pageId,
     };
     const w = await writePage(ctx, {
@@ -1316,11 +1601,29 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     try {
       await recordPeriodQuota(pool, { workspaceId, demo, quota: page.periodQuota, requestMax: page.requestMax });
     } catch (e) {
-      log(`${labelOf(run)} pull ${run.id.slice(0, 8)}: the allowance could not be kept (${String(e?.message ?? e).slice(0, 200)})`);
+      log(`${labelOf(run)} ${nounOf(run)} ${run.id.slice(0, 8)}: the allowance could not be kept (${String(e?.message ?? e).slice(0, 200)})`);
     }
     if (w.status === "cancelled") throw new Cancelled();
+    if (count) {
+      // A count's page end, in this order: lost answers in a row; every search read (done, even when the last page
+      // also reached its ceiling); at its ceiling; past its check-in with the search it was on ended (or at the most one
+      // search reads before it asks): it stops to ask; else it reads on.
+      const row = countRow(ctx);
+      const used = ctx.fetched + ctx.lost;
+      const readHere = Math.max(0, Math.floor(Number(ctx.progress.read?.[qi]) || 0));
+      if (streak.stop) await endCount(ctx, "lost", { streak: streak.streak });
+      else if (advance && qi + 1 >= ctx.queries.length) await endCount(ctx, "done");
+      else if (used >= countMost(row)) await endCount(ctx, "ceiling");
+      else if (countAhead(row) && used >= run.size_requested && (advance || readHere >= countNumbersOf(row).search_max)) await endCount(ctx, "check_in");
+      else await release(ctx, { attempts: 0 });
+      return run.id;
+    }
     if (streak.stop) {
       await finish(ctx, { status: "stopped", stopReason: lostStopText(streak.streak), code: "lost" });
+    } else if (!at2 && advance && qi + 1 >= ctx.queries.length) {
+      // Every query read to its end: Clay had no more, even when the last page also filled the size (C10 step 3: the
+      // size was checked first, so such a pull ended with no words).
+      await finish(ctx, { status: "done", stopReason: endReason(ctx.progress, ctx.queries.length, run.kind) });
     } else if (ctx.fetched + ctx.lost >= run.size_requested) {
       await finish(ctx, { status: "done", ...(at2 ? { stopReason: atEndReason(ctx, "size") } : {}) });
     } else if (piecesLeft) {
@@ -1336,7 +1639,7 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     }
   } catch (e) {
     if (e instanceof LostClaim) {
-      log(`${labelOf(run)} pull ${run.id.slice(0, 8)}: claim lost mid-slice (reclaimed elsewhere), stopped`);
+      log(`${labelOf(run)} ${nounOf(run)} ${run.id.slice(0, 8)}: claim lost mid-slice (reclaimed elsewhere), stopped`);
     } else if (e instanceof Cancelled) {
       ctx.progress = settled(ctx.progress);
       await finish(ctx, { status: "cancelled" });
@@ -1347,13 +1650,14 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
       ctx.progress = settled(ctx.progress);
       await finish(ctx, { status: "error", lastError: e.message });
     } else {
-      // Anything else (no answer to a create, a rate limit given up, the database): backed off. A page in flight stays
-      // marked, so the next slice counts it.
+      // Anything else (no answer to a create, a rate limit given up, the database): backed off (a count 12 tries, a pull
+      // 6). A page in flight stays marked, so the next slice counts it.
       const attempts = run.attempts + 1;
+      const most = attemptsOf(run);
       const msg = String(e?.message ?? e).slice(0, 300);
-      if (attempts >= MAX_ATTEMPTS) await finish(ctx, { status: "error", lastError: `Gave up after ${attempts} tries: ${msg}` }).catch(() => {});
+      if (attempts >= most) await finish(ctx, { status: "error", lastError: `Gave up after ${attempts} tries: ${msg}` }).catch(() => {});
       else await release(ctx, { inMs: backoffMs(attempts), attempts, lastError: msg }).catch(() => {});
-      log(`${labelOf(run)} pull ${run.id.slice(0, 8)}: ${msg} (try ${attempts} of ${MAX_ATTEMPTS})`);
+      log(`${labelOf(run)} ${nounOf(run)} ${run.id.slice(0, 8)}: ${msg} (try ${attempts} of ${most})`);
     }
   }
   return run.id;
@@ -1615,11 +1919,24 @@ async function afterFailedPage(ctx, e, { qi, workspaceId, demo, attempts }) {
     return run.id;
   }
   const lost = Math.max(0, Math.floor(Number(e.possiblyCharged) || 0));
+  const count = isClayCount(run);
+  const most = attemptsOf(run);
   if (e.kind === "expired") {
+    const read = Math.max(0, Math.floor(Number(ctx.progress.read?.[qi]) || 0));
+    if (count && read > countNumbersOf(countRow(ctx)).remake_max && ctx.progress.remake_ok !== qi) {
+      // A count (C10 step 3): Clay dropped a search that had read more than remake_max. Reading it again from the top
+      // would use those results again, so the count stops and says so; Continue (a person's choice) reads it again.
+      ctx.progress = { ...settled(ctx.progress), dropped: { ...(ctx.progress.dropped ?? {}), [qi]: read } };
+      await savePosition(ctx, { lost });
+      return await endCount(ctx, "remake", { query: qi, read });
+    }
     const remade = Number(ctx.progress.remade?.[qi] ?? 0) + 1;
-    ctx.progress = { ...settled(ctx.progress), remade: { ...(ctx.progress.remade ?? {}), [qi]: remade } };
+    const { remake_ok: _ok, ...kept } = settled(ctx.progress);
+    void _ok;
+    ctx.progress = { ...kept, remade: { ...(ctx.progress.remade ?? {}), [qi]: remade }, ...(count ? { dropped: { ...(ctx.progress.dropped ?? {}), [qi]: read } } : {}) };
     if (remade > REMAKES_MAX) {
       await savePosition(ctx, { lost });
+      if (count) return await endCount(ctx, "expired", { remade });
       await finish(ctx, { status: "stopped", stopReason: `Stopped: Clay's search expired ${remade} times (404), so nothing more was asked. A new pull starts it afresh.`, code: "expired" });
       return run.id;
     }
@@ -1657,7 +1974,7 @@ async function afterFailedPage(ctx, e, { qi, workspaceId, demo, attempts }) {
     const wait = pause.until ? Math.max(0, Date.parse(pause.until) - ctx.now()) : PAUSE_LOOK_MS;
     ctx.progress = { ...ctx.progress, waiting: { why: e.message, since: new Date(ctx.now()).toISOString() } };
     await release(ctx, { inMs: Math.min(wait, PAUSE_LOOK_MS) || PAUSE_LOOK_MS, attempts, lastError: e.message });
-    ctx.log?.(`${labelOf(run)} pull ${run.id.slice(0, 8)}: ${e.message} Clay pulls are paused (${pause.kind}).`);
+    ctx.log?.(`${labelOf(run)} ${nounOf(run)} ${run.id.slice(0, 8)}: ${e.message} Clay pulls are paused (${pause.kind}).`);
     return run.id;
   }
   if (e.kind === "stopped") {
@@ -1668,14 +1985,21 @@ async function afterFailedPage(ctx, e, { qi, workspaceId, demo, attempts }) {
   }
   if (e.kind === "network" || e.kind === "server") {
     const streak = lostPageStreak(ctx.progress.lost_in_row, { failed: true, possiblyCharged: lost });
-    ctx.progress = { ...settled(ctx.progress), lost_in_row: streak.streak, lost_pages: Number(ctx.progress.lost_pages ?? 0) + (lost ? 1 : 0) };
+    // A 200 with no list: Clay served the page and it is gone (its records may be missing). A call that failed with no
+    // answer or a 5xx is served again when asked again, so it is only possibly charged twice.
+    const gone = e.kind === "server" && e.status >= 200 && e.status < 300 ? lost : 0;
+    ctx.progress = {
+      ...settled(ctx.progress), lost_in_row: streak.streak, lost_pages: Number(ctx.progress.lost_pages ?? 0) + (lost ? 1 : 0),
+      ...(gone ? { missing: Number(ctx.progress.missing ?? 0) + gone } : {}),
+    };
     await savePosition(ctx, { lost });
     if (streak.stop) {
+      if (count) return await endCount(ctx, "lost", { streak: streak.streak }, e.message);
       await finish(ctx, { status: "stopped", stopReason: lostStopText(streak.streak), lastError: e.message, code: "lost" });
       return run.id;
     }
     const next = attempts + 1;
-    if (next >= MAX_ATTEMPTS) await finish(ctx, { status: "error", lastError: `Gave up after ${next} tries: ${e.message}` });
+    if (next >= most) await finish(ctx, { status: "error", lastError: `Gave up after ${next} tries: ${e.message}` });
     else await release(ctx, { inMs: backoffMs(next), attempts: next, lastError: e.message });
     return run.id;
   }
@@ -1687,7 +2011,7 @@ async function afterFailedPage(ctx, e, { qi, workspaceId, demo, attempts }) {
   if (e.kind === "bad_request" && atEntry(run, query) && atProgress(ctx.progress).paged !== query.search_id) return await refusedAtCompanies(ctx, qi, e);
   if (e.kind === "rate") {
     const next = attempts + 1;
-    if (next >= MAX_ATTEMPTS) await finish(ctx, { status: "error", lastError: `Gave up after ${next} tries: ${e.message}` });
+    if (next >= most) await finish(ctx, { status: "error", lastError: `Gave up after ${next} tries: ${e.message}` });
     else await release(ctx, { inMs: backoffMs(next), attempts: next, lastError: e.message });
     return run.id;
   }
