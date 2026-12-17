@@ -269,7 +269,9 @@ const bearer = (k = AUTO_KEY) => ({ authorization: `Bearer ${k}` });
 
 // ── Settings and the location run's record ──────────────────────────────────
 
-const SWITCHES = ["promotion", "question_variables"];
+// spend_caps goes back as they do: each save of the sheet below writes that row, and a save adds anyapi: 0 to its
+// daily calls when the row has none (C8).
+const SWITCHES = ["promotion", "question_variables", "spend_caps"];
 let switchesBefore = null;
 let cronBefore;
 async function setSwitch(key, value) {
