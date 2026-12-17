@@ -244,6 +244,7 @@ const isPool = (/** @type {any} */ db) =>
  * rolled back to after the read (it wrote nothing), which also puts the
  * caller's own timeout back. A pool, or a client outside any transaction: a
  * read-only transaction of its own. SET LOCAL only, never a session SET.
+ * start.mjs reads a people count's companies with it too (C10 step 4).
  *
  * @param {any} db
  * @param {string} sql
@@ -251,7 +252,7 @@ const isPool = (/** @type {any} */ db) =>
  * @param {number} timeoutMs  a whole number of milliseconds, 1 or more (checked by the caller)
  * @returns {Promise<any[] | null>}
  */
-async function rowsWithin(db, sql, params, timeoutMs) {
+export async function rowsWithin(db, sql, params, timeoutMs) {
   const pooled = isPool(db);
   const c = pooled ? await db.connect() : db;
   try {

@@ -5,6 +5,11 @@
 // Keep counting, Stop here and Continue (start.mjs) and, from step 4, the web's
 // count card read it, so the web never imports the engine or the Clay client.
 //
+// countCardOf (C10 step 4) gives the count card a count's numbers: what it
+// read, each once, by where it landed (new, in the client's tables, the same
+// company or person as another match, from an earlier pull, past the room, no
+// company or no Clay id), the results it used, and its tries.
+//
 // A count reads every match of today's plan of searches into our own list
 // (clay_records, and clay_client_records with outcome 'counted'; another
 // record of a company or person it counted is kept as 'duplicate') and writes
@@ -164,4 +169,77 @@ export function countStopWords(row, code, extra = {}) {
     default:
       return `${atLeast(n)}.`;
   }
+}
+
+/**
+ * @typedef {{
+ *   matches: number, counted: number, in_tables: number, same_record: number, web: number, person: number, seen_before: number,
+ *   over_room: number, no_company: number, no_id: number, twice: number, fetched: number, lost: number, used: number, exact: boolean,
+ *   stop_code: string | null, missing: number, dropped: Array<{ query: number, read: number }>, continued: number,
+ *   check_in: number, ceiling: number, search_max: number, ahead: boolean, most: number, per_company: number | null,
+ *   tries: { failed: number, most: number }
+ * }} CountCard
+ */
+
+/**
+ * A count's numbers as the count card shows them (C10 step 4), pure, from a count as the web lists it (start.mjs
+ * CLAY_COUNT_FIELDS: its counters, its progress, filters.count as count_numbers, and per_company, the room at a company
+ * a people count kept). Every record a count read lands in one of these, each once: counted (new to the client),
+ * in_tables (already in its tables: its Companies table by web address, its People table by LinkedIn address or name
+ * at the company), web or person (another record of a company or person this count counted: a duplicate, never held),
+ * seen_before (from an earlier Clay pull that has its row), over_room (people past the room at their company),
+ * no_company (people with no company) and no_id (no Clay id), so matches is their sum. Not records, but Clay's results
+ * all the same: same_record (the same record again, under a second job type or read again after Clay dropped a
+ * search: counted once here, though Clay counted each) and twice (twice on one page). used: the results it used
+ * (fetched, and possibly `lost` more in answers that were lost).
+ *
+ * @param {any} row
+ * @returns {CountCard}
+ */
+export function countCardOf(row) {
+  const p = row?.progress && typeof row.progress === "object" ? row.progress : {};
+  const dupes = p.dupes && typeof p.dupes === "object" ? p.dupes : {};
+  const why = p.skipped_why && typeof p.skipped_why === "object" ? p.skipped_why : {};
+  const sameRecord = whole(dupes.record);
+  const web = whole(dupes.web);
+  const person = whole(dupes.person);
+  const twice = whole(why.twice);
+  const noCompany = whole(why.no_company);
+  const fetched = whole(row?.fetched);
+  const lost = whole(row?.lost_results);
+  const shaped = { ...row, purpose: "count", filters: { ...(row?.filters ?? {}), count: row?.count_numbers ?? row?.filters?.count } };
+  const nums = countNumbersOf(shaped);
+  const droppedAt = p.dropped && typeof p.dropped === "object" ? p.dropped : {};
+  const perCompany = Number(row?.per_company ?? row?.filters?.people_per_company);
+  return {
+    matches: countMatchesOf(row),
+    counted: whole(p.counted),
+    in_tables: Math.max(0, whole(row?.already_held) - sameRecord - web - person),
+    same_record: sameRecord,
+    web,
+    person,
+    seen_before: whole(row?.seen_before),
+    over_room: whole(row?.over_room),
+    no_company: noCompany,
+    no_id: whole(why.no_id),
+    twice,
+    fetched,
+    lost,
+    used: fetched + lost,
+    exact: countExact(row),
+    stop_code: typeof p.stop_code === "string" ? p.stop_code : null,
+    missing: whole(p.missing),
+    dropped: Object.entries(droppedAt)
+      .map(([q, n]) => ({ query: whole(q), read: whole(n) }))
+      .filter((d) => d.read > 0)
+      .sort((a, b) => a.query - b.query),
+    continued: whole(p.continued),
+    check_in: nums.check_in,
+    ceiling: nums.ceiling,
+    search_max: nums.search_max,
+    ahead: countAhead(shaped),
+    most: countMost(shaped),
+    per_company: Number.isInteger(perCompany) && perCompany > 0 ? perCompany : null,
+    tries: { failed: whole(row?.attempts), most: COUNT_ATTEMPTS },
+  };
 }

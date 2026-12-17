@@ -5,7 +5,10 @@
 // pull, the results left in the workspace's period, the progress and Cancel.
 // Find People's two choices (who): people in the client's places (run 1) and
 // people at its companies with no good lead yet (run 2, atCompanies), each
-// pull listed with its own label and counts (src/lib/clay/sheet.ts).
+// pull listed with its own label and counts (src/lib/clay/sheet.ts). Since
+// C10 step 4 (migration 166) the panel also has the count card ("How many
+// match?"): a count reads every match into our own list and writes no row
+// (ClayCountSetup, ClayCountView); the pulls list holds pulls only.
 
 export type ClayKind = "companies" | "people";
 export type ClayMode = "live" | "demo";
@@ -240,6 +243,128 @@ export interface ClayAtCompaniesView {
   worker: ClayModeView;
 }
 
+/**
+ * A count's numbers as the count card shows them (scripts/lib/clay/count.mjs countCardOf). Every record the count read
+ * lands in one of counted, in_tables, web, person, seen_before, over_room, no_company and no_id, so `matches` is their
+ * sum; same_record and twice are results that were not new records (Clay counted them all the same).
+ */
+export interface ClayCountCard {
+  /** The records it read, each once. */
+  matches: number;
+  /** New to the client: no row in its tables, from any source, and not the same company or person as another match. */
+  counted: number;
+  /** Already in the client's tables (its Companies table by web address; its People table by LinkedIn address or name at the company). */
+  in_tables: number;
+  /** The same record again (under a second job type, or read again after Clay dropped a search): counted once here. */
+  same_record: number;
+  /** Another company with a web address it counted already. */
+  web: number;
+  /** Another record of a person it counted already (their LinkedIn address, or their name at the same company). */
+  person: number;
+  /** From an earlier Clay pull, which made its row. */
+  seen_before: number;
+  /** People past the room at their company. */
+  over_room: number;
+  no_company: number;
+  no_id: number;
+  /** The same record twice on one page. */
+  twice: number;
+  fetched: number;
+  /** Possibly used by answers that were lost. */
+  lost: number;
+  /** Clay search results it used: read, and possibly lost. */
+  used: number;
+  /** Every search read to its end with Clay having no more and nothing missing. */
+  exact: boolean;
+  /** How it stopped: done, check_in, ceiling, reserve, lost, expired, remake or by_you (null while it goes). */
+  stop_code: string | null;
+  missing: number;
+  /** Searches Clay dropped, and what each had read then. */
+  dropped: Array<{ query: number; read: number }>;
+  continued: number;
+  check_in: number;
+  ceiling: number;
+  search_max: number;
+  /** Its check-in still ahead (Keep counting not pressed). */
+  ahead: boolean;
+  /** The most it reads now. */
+  most: number;
+  /** The most people a company a people count keeps (its room), or null. */
+  per_company: number | null;
+  /** Its failed tries so far, and the most it gets before it ends in error. */
+  tries: { failed: number; most: number };
+}
+
+/** A counted company as the count card shows it (read free from the count's own list). */
+export interface ClayCountCompanyExample {
+  name: string;
+  website: string;
+  office: string;
+  employees: string;
+  industry: string;
+}
+
+/** A counted person as the count card shows it (read free from the count's own list). */
+export interface ClayCountPersonExample {
+  name: string;
+  title: string;
+  company: string;
+  place: string;
+}
+
+/** One Clay count as the count card shows it (clay_runs purpose 'count', migration 166; C10 step 4). */
+export interface ClayCountView {
+  id: string;
+  client_tag: string;
+  kind: ClayKind;
+  mode: ClayMode;
+  status: ClayRunStatus;
+  /** Its check-in while that is ahead, then its ceiling (Keep counting). */
+  size_requested: number;
+  attempts: number;
+  next_try_at: string;
+  stop_reason: string | null;
+  last_error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  /** The searches it holds, and the one it is on (0-based). */
+  queries: number;
+  query_at: number;
+  /** Why it waits (Clay paused after a 402), or null. */
+  waiting: { why?: string; since?: string } | null;
+  /** Results each search read, and why each ended, keyed by the search's place from 0 (as a pull's). */
+  read: Record<string, number> | null;
+  ended: Record<string, string> | null;
+  /** Find People: each search's job type in order, its role and its words; null for Find Companies. */
+  query_roles: Array<{ role: string | null; label: string | null }> | null;
+  created_by_name: string | null;
+  card: ClayCountCard;
+  /** A few of the records it counted, read free from its list; null when not read in this answer (while it goes, and in the poll). */
+  examples: Array<ClayCountCompanyExample | ClayCountPersonExample> | null;
+  /**
+   * Find People: the companies its people work at, and those the client has no row for yet; null for Find Companies,
+   * while it goes, in the poll, or when they could not be counted in time.
+   */
+  companies: { companies: number; new: number } | null;
+}
+
+/** What the count card needs beside the count itself (GET /api/clay/search/setup; C10 step 4). */
+export interface ClayCountSetup {
+  /** Migration 166 applied (a count needs it). */
+  migrated: boolean;
+  /** The count settings now: what a new count reads before it asks, the most one count reads, its page and the most inside one search. */
+  numbers: { check_in: number; ceiling: number; page_size: number; search_max: number };
+  /** Why the switches keep a count from starting (a pull's, then the counts' own switch and client list), in words before a click; or null. */
+  blocked: { code: string; error: string } | null;
+  /** Why a count of each mode can't start (the worker, its key or demo, and its heartbeat listing clay_count), or ready. */
+  modes: { live: ClayModeView; demo: ClayModeView };
+  /** The database and its WAL against the disk line (GiB): `why` refuses a count, in words. */
+  disk: { gib: number | null; line: number; why: string | null };
+  /** The newest count of this kind, with its examples (and a people count's companies) once it has stopped. */
+  latest: ClayCountView | null;
+}
+
 /** GET /api/clay/search/setup: everything the panel shows for a client and kind. */
 export interface ClaySearchSetup {
   tag: string;
@@ -255,6 +380,8 @@ export interface ClaySearchSetup {
     capable: boolean;
     /** It runs run 2 (Find People from LinkedIn (Clay): at its companies). */
     atCompanies: boolean;
+    /** It counts (its heartbeat lists clay_count, C10 step 3). */
+    count: boolean;
     key: boolean;
     demo: boolean;
     workspace: { id: string; name: string | null } | null;
@@ -268,6 +395,9 @@ export interface ClaySearchSetup {
   atCompanies: ClayAtCompaniesView | null;
   atCompaniesError: string | null;
   runs: ClayRunView[];
+  /** The count card (C10 step 4), or null (not built, or it could not be read: countError). */
+  count: ClayCountSetup | null;
+  countError: string | null;
   /** The client's table this kind writes into (Companies, or People for people), once it has one. */
   table: string | null;
   /** Whether this person may clear a pause (admin). */
@@ -278,4 +408,6 @@ export interface ClaySearchSetup {
 export interface ClayRunsPoll {
   runs: ClayRunView[];
   quota: { live: ClayQuotaView | null; demo: ClayQuotaView | null };
+  /** The newest count of this kind (C10 step 4), without its examples; null when there is none. */
+  count: ClayCountView | null;
 }

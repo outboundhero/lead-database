@@ -66,13 +66,18 @@
 // line (the database and its WAL under clay_search.count.disk_line_gib).
 // continueClayRun puts a stopped count or pull back in the queue (Continue;
 // a count at its check-in has its size raised to its ceiling: Keep counting),
-// and stopCountHere marks a count at its check-in stopped by a person. The
-// routes for them are step 4's; until then nothing calls these. A pull and a
-// count of a kind share the client's one open slot (166's clay_runs_one_open),
-// so a Start names a count going as it names a pull. A record a count only
-// listed (counted, no row) is not held: the held lists below never leave it
-// out of a query, so a later pull or count is given it again and weighs it
-// again.
+// and stopCountHere marks a count at its check-in stopped by a person. Step
+// 4's routes call them (POST /api/clay/search/count, its /stop, and
+// /api/clay/search/runs/continue), each refused while the counts' own switch
+// is off for the client (refusals.mjs countSwitchRefusal); the count card
+// reads a count with clayCountsFor (CLAY_COUNT_FIELDS), a few counted records
+// with clayCountExamples and a people count's companies with
+// clayCountCompanies, and the Pulls list (clayRunsFor) holds pulls only. A
+// pull and a count of a kind share the client's one open slot (166's
+// clay_runs_one_open), so a Start names a count going as it names a pull. A
+// record a count only listed (counted, no row) is not held: the held lists
+// below never leave it out of a query, so a later pull or count is given it
+// again and weighs it again.
 //
 // Plain JavaScript: the Next.js routes and the worker share it. Every query
 // runs on the caller's client, inside the caller's transaction.
@@ -85,10 +90,10 @@ import { geoFor } from "../enrich/client-checks.mjs";
 import { originalsSummary } from "../enrich/compile-original.mjs";
 import { normTag, settingsFrom } from "../enrich/settings.mjs";
 import { ensurePipelineTables, hasRetiredV1, lockPipelineTables, variantFor } from "../enrich/templates.mjs";
-import { AT_COMPANIES_TIMEOUT_MS, atCompaniesRead } from "./companies.mjs";
+import { AT_COMPANIES_TIMEOUT_MS, atCompaniesRead, rowsWithin } from "./companies.mjs";
 import { DEMO_WORKSPACE } from "./demo.mjs";
 import { CLAY_LABELS } from "./labels.mjs";
-import { linkedinKey, linkedinUrlOf } from "./map.mjs";
+import { clayCompanyInputs, headOfficeOf, linkedinKey, linkedinUrlOf, personSourceObject } from "./map.mjs";
 import {
   AT_INLINE_IDS_MAX, atCompaniesParts, atCompaniesQueries, companyQueryPlan, notCovered, PEOPLE_EXCLUDE_FN, peopleQueryPlan, QUERIES_MAX, withHeld,
 } from "./query.mjs";
@@ -1024,8 +1029,8 @@ function openRefusal(tag, kind, open) {
   return { status: 409, error: `${tag} already has a ${going} ${noun} going. Cancel it or let it finish first.`, code: "pull_active" };
 }
 
-/** Whether clay_runs has 166's purpose column (a count needs it). */
-async function hasPurposeColumn(db) {
+/** Whether clay_runs has 166's purpose column (a count needs it; the web lists pulls and counts apart by it, C10 step 4). */
+export async function hasPurposeColumn(db) {
   const { rows: [r] } = await db.query(
     `SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.clay_runs') AND attname = 'purpose' AND NOT attisdropped) AS ok`
   );
@@ -1092,7 +1097,7 @@ async function createClayCount(db, { tag, kind, mode, plan, effective, version, 
  *   - Clay: not paused, and its check-in (clay_search.count.check_in) within the room above the reserve;
  *   - the disk line: the database and its WAL under clay_search.count.disk_line_gib (refusals.mjs countDiskRefusal);
  *   - the plan's version and blockers.
- * Then createClayCount. The S4 route (POST /api/clay/search/count) calls this.
+ * Then createClayCount. Step 4's route (POST /api/clay/search/count) calls this.
  *
  * @param {Db} db
  * @param {{ tag: string, kind: string, mode: string, version?: string | null, createdBy?: string | null,
@@ -1405,24 +1410,171 @@ export const CLAY_RUN_FIELDS = `r.id, r.client_tag, r.kind, r.mode, r.status, r.
   up.full_name AS created_by_name`;
 
 /**
- * A client's newest pulls of a kind.
+ * A client's newest pulls of a kind: pulls only (166's purpose 'pull'; before 166 every row is one). Its counts are
+ * the count card's (clayCountsFor, C10 step 4), and an add is step 5's.
  *
  * @param {Db} db
  * @param {{ tag: string, kind: string, limit?: number }} p
  */
 export async function clayRunsFor(db, { tag, kind, limit = CLAY_RUNS_SHOWN }) {
+  const pullsOnly = (await hasPurposeColumn(db)) ? `AND r.purpose = 'pull'` : "";
   const { rows } = await db.query(
     `SELECT ${CLAY_RUN_FIELDS} FROM clay_runs r LEFT JOIN user_profiles up ON up.id = r.created_by
-      WHERE r.client_tag = $1 AND r.kind = $2 ORDER BY r.created_at DESC LIMIT $3`,
+      WHERE r.client_tag = $1 AND r.kind = $2 ${pullsOnly} ORDER BY r.created_at DESC LIMIT $3`,
     [tag, kind, Math.max(1, Math.min(50, limit))]
   );
   return rows;
 }
 
+// ── The count card (C10 step 4): what the web shows of a count ──────────────
+
 /**
- * Cancels a queued or running pull: nothing more is asked of Clay after the
- * page in flight, which is still written (Clay counted it). Its delivery gets
- * its counts now. Answers the pull, or null when it is not open.
+ * The fields a count is listed with on the count card (clay_runs r, user_profiles up): its counters; its progress
+ * whole (small: at most 100 searches' entries; count.mjs countCardOf reads it, and the card its read, ended and
+ * waiting); its own numbers (filters.count, as count_numbers); the room at a company a people count kept
+ * (per_company); run 1's job types (query_roles, as a pull's); how many searches it holds and the one it is on. Never
+ * its queries' text. Only the web lists counts with these.
+ */
+export const CLAY_COUNT_FIELDS = `r.id, r.client_tag, r.kind, r.mode, r.status, r.size_requested, r.table_id, r.workspace_id,
+  r.fetched, r.already_held, r.seen_before, r.over_room, r.skipped, r.lost_results, r.attempts, r.next_try_at,
+  r.stop_reason, r.last_error, r.created_at, r.started_at, r.finished_at, jsonb_array_length(r.queries) AS queries,
+  coalesce((r.progress ->> 'query')::int, 0) AS query_at, r.progress, r.filters -> 'count' AS count_numbers,
+  CASE WHEN jsonb_typeof(r.filters -> 'people_per_company') = 'number' THEN (r.filters ->> 'people_per_company')::numeric::int END AS per_company,
+  ${QUERY_ROLES_FIELD} AS query_roles, up.full_name AS created_by_name`;
+
+/**
+ * A client's newest counts of a kind (C10 step 4), newest first (the count card shows the newest); none before 166.
+ *
+ * @param {Db} db
+ * @param {{ tag: string, kind: string, limit?: number }} p
+ */
+export async function clayCountsFor(db, { tag, kind, limit = 1 }) {
+  if (!(await hasPurposeColumn(db))) return [];
+  const { rows } = await db.query(
+    `SELECT ${CLAY_COUNT_FIELDS} FROM clay_runs r LEFT JOIN user_profiles up ON up.id = r.created_by
+      WHERE r.client_tag = $1 AND r.kind = $2 AND r.purpose = 'count' ORDER BY r.created_at DESC LIMIT $3`,
+    [tag, kind, Math.max(1, Math.min(10, limit))]
+  );
+  return rows;
+}
+
+/**
+ * One count as the count card lists it, by its id, or null (none, or not a count; none before 166).
+ *
+ * @param {Db} db
+ * @param {string} id
+ */
+export async function clayCountById(db, id) {
+  if (typeof id !== "string" || !/^[0-9a-f-]{36}$/i.test(id) || !(await hasPurposeColumn(db))) return null;
+  const { rows } = await db.query(
+    `SELECT ${CLAY_COUNT_FIELDS} FROM clay_runs r LEFT JOIN user_profiles up ON up.id = r.created_by WHERE r.id = $1 AND r.purpose = 'count'`,
+    [id]
+  );
+  return rows[0] ?? null;
+}
+
+/** The examples a count's card shows, read free from its list (no Clay call). */
+export const COUNT_EXAMPLES = 5;
+
+/**
+ * @typedef {{ name: string, website: string, office: string, employees: string, industry: string }} CountCompanyExample
+ * @typedef {{ name: string, title: string, company: string, place: string }} CountPersonExample
+ */
+
+/**
+ * A counted record as the count card shows it, from the record Clay gave (clay_records.record), as a row would hold
+ * it: a company's name, website, head office ("City, State"), employees and industry; a person's name, job title and
+ * company (the job they were matched on) and where they live. Text only; "" where Clay gave nothing.
+ *
+ * @param {"companies" | "people"} kind
+ * @param {Record<string, any> | null | undefined} record
+ * @returns {CountCompanyExample | CountPersonExample}
+ */
+export function countExampleOf(kind, record) {
+  if (kind === "people") {
+    const so = personSourceObject(record);
+    return { name: so.name, title: so.latest_experience_title, company: so.latest_experience_company, place: so.location_name };
+  }
+  const c = clayCompanyInputs(record ?? {}, { runId: "", clientTag: "" });
+  const o = headOfficeOf(record?.location, record?.country);
+  return {
+    name: c.company ?? "",
+    website: c.website ?? "",
+    office: o ? [o.city, o.state].filter(Boolean).join(", ") || o.country : "",
+    employees: c.employees ?? "",
+    industry: c.industry ?? "",
+  };
+}
+
+/**
+ * A few of the records a count counted (new to the client, no row made for them yet), read free from its own list
+ * (clay_client_records joined to the record Clay gave, by 166's counted records' index), the newest first, as the
+ * count card shows them (countExampleOf). Only the count's own: a record a later pull wrote has left its list.
+ *
+ * @param {Db} db
+ * @param {{ id: string, tag: string, kind: "companies" | "people", demo: boolean, limit?: number }} p
+ */
+export async function clayCountExamples(db, { id, tag, kind, demo, limit = COUNT_EXAMPLES }) {
+  const { rows } = await db.query(
+    `SELECT g.record FROM clay_client_records k
+       JOIN clay_records g ON g.kind = k.kind AND g.clay_id = k.clay_id AND g.demo = k.demo
+      WHERE k.client_tag = $1 AND k.kind = $2 AND k.demo = $3 AND k.outcome = 'counted' AND k.row_id IS NULL AND k.last_run_id = $4
+      ORDER BY k.last_seen_at DESC, k.clay_id
+      LIMIT $5`,
+    [tag, kind, demo === true, id, Math.max(1, Math.min(20, Math.floor(Number(limit) || COUNT_EXAMPLES)))]
+  );
+  return rows.map((r) => countExampleOf(kind, r.record));
+}
+
+/** The most time the count card's read of a people count's companies may take (it is never read as none). */
+export const COUNT_COMPANIES_TIMEOUT_MS = 3_000;
+
+/**
+ * The companies a people count's people work at (each once, by the company key the count kept), and those the
+ * client's Companies table has no row for yet: none with its web address (any source), and none a Clay people pull
+ * built for that company. An add would build those (step 5), as a people pull does. $1 the client, $2 demo, $3 the
+ * count, $4 the client's Companies table (null: none yet, so every company is new).
+ */
+const COUNT_COMPANIES_SQL = `
+  WITH k AS (
+    SELECT company_key, max(domain) AS domain FROM clay_client_records
+     WHERE client_tag = $1 AND kind = 'people' AND demo = $2 AND last_run_id = $3 AND outcome = 'counted' AND row_id IS NULL
+       AND company_key IS NOT NULL
+     GROUP BY company_key
+  ), d AS (
+    SELECT DISTINCT c.value #>> '{}' AS domain FROM enrich_cells c
+     WHERE $4::uuid IS NOT NULL AND c.table_id = $4::uuid AND c.column_key = 'domain' AND c.status = 'done'
+       AND c.value #>> '{}' IN (SELECT k.domain FROM k WHERE k.domain IS NOT NULL)
+  ), b AS (
+    SELECT r.row_key FROM enrich_rows r
+     WHERE $4::uuid IS NOT NULL AND r.table_id = $4::uuid AND r.row_key IN (SELECT 'clay-co:' || k.company_key FROM k)
+  )
+  SELECT count(*)::int AS companies, count(*) FILTER (WHERE d.domain IS NULL AND b.row_key IS NULL)::int AS new_companies
+    FROM k LEFT JOIN d ON d.domain = k.domain LEFT JOIN b ON b.row_key = 'clay-co:' || k.company_key`;
+
+/**
+ * The companies a people count's people work at, and how many the client doesn't have yet (COUNT_COMPANIES_SQL), read
+ * within its own time limit (companies.mjs rowsWithin: a savepoint in the caller's transaction); null when it ran past
+ * it ("not counted in time", never read as none).
+ *
+ * @param {Db} db
+ * @param {{ id: string, tag: string, demo: boolean, timeoutMs?: number }} p
+ * @returns {Promise<{ companies: number, new: number } | null>}
+ */
+export async function clayCountCompanies(db, { id, tag, demo, timeoutMs = COUNT_COMPANIES_TIMEOUT_MS }) {
+  const table = await companiesTableOf(db, tag);
+  const ms = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 1 ? Math.floor(Number(timeoutMs)) : COUNT_COMPANIES_TIMEOUT_MS;
+  const rows = await rowsWithin(db, COUNT_COMPANIES_SQL, [tag, demo === true, id, table], ms);
+  if (!rows) return null;
+  return { companies: Number(rows[0]?.companies ?? 0), new: Number(rows[0]?.new_companies ?? 0) };
+}
+
+/**
+ * Cancels a queued or running pull or count: nothing more is asked of Clay
+ * after the page in flight, which is still written (Clay counted it). A pull's
+ * delivery gets its counts now; a count keeps what it counted in the list
+ * (Continue reads on). Answers the row (with what it is for, `purpose`, and a
+ * count's new records so far, `counted`), or null when it is not open.
  *
  * @param {Db} db
  * @param {{ id: string }} p
@@ -1434,7 +1586,8 @@ export async function cancelClayRun(db, { id }) {
   const { rows: [r] } = await db.query(
     `UPDATE clay_runs SET status = 'cancelled', finished_at = coalesce(finished_at, now())
       WHERE id = $1 AND status IN ('queued', 'running')
-      RETURNING id, client_tag, kind, fetched, written, source_id`,
+      RETURNING id, client_tag, kind, fetched, written, source_id, coalesce(to_jsonb(clay_runs) ->> 'purpose', 'pull') AS purpose,
+                CASE WHEN jsonb_typeof(progress -> 'counted') = 'number' THEN (progress ->> 'counted')::numeric::int ELSE 0 END AS counted`,
     [id]
   );
   if (!r) return null;

@@ -12,6 +12,9 @@ import { CLAY_LABELS } from "../../../../../../scripts/lib/clay/labels.mjs";
 //      panel polls this. A run-2 pull carries its own counts (at: the
 //      companies it asks about, someone new found, the people at another
 //      company, the role it is on), which the Find People sheet lists it with.
+//      Since C10 step 4 (166) the list holds pulls only, and `count` is the
+//      client's newest Clay count of the kind with its numbers (the count
+//      card's live progress; its examples come with the setup), or null.
 // POST /api/clay/search/runs {tag, kind, mode, size, version}: queues a Clay
 //      pull (migration 158): "Find Companies from LinkedIn (Clay)" (kind
 //      companies) or "Find People from LinkedIn (Clay)" (kind people). The

@@ -13,7 +13,8 @@ import { claySetup, isClayKind } from "@/lib/clay/server";
 // those checked after, what is not sent and why, the held domains or LinkedIn
 // addresses left out, and each query's exact text),
 // the workspace's search results left and when they reset, the sizes, and the
-// 10 newest pulls. Clay has no count before a pull, so there is none here.
+// 10 newest pulls. Clay has no count before a pull: a count reads every
+// match (the count card, below).
 // For people it also carries run 2 (atCompanies), the Find People sheet's
 // other choice, "People at its companies with no good lead yet": its version
 // (what its Start sends back), the client's companies that qualify now and
@@ -22,6 +23,13 @@ import { claySetup, isClayKind } from "@/lib/clay/server";
 // most one pull could ask, the roles in order, the companies a query, where
 // the people may live and the state guard, its first query, and why it can't
 // start; read in a savepoint of its own, so run 1's panel never depends on it.
+// And the count card (C10 step 4, migration 166; `count`, in a savepoint of
+// its own too): the count settings now, why a count can't start before a
+// click (the switches and the counts' own switch and client list, each mode's
+// worker and its clay_count, the disk line: pg_database_size and the WAL
+// where the role may read it), and the newest count of the kind with a few of
+// the records it counted and, for people, the companies they work at, read
+// free from its own list once it has stopped (no Clay call).
 // Read-only; nothing is asked of Clay (the worker holds the only key). Manager
 // and up, as the pulls themselves.
 

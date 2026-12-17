@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";
-import { CLAY_RUN_FIELDS, clayQuotaView, clayWorkerView } from "../../../scripts/lib/clay/start.mjs";
+import { CLAY_RUN_FIELDS, clayQuotaView, clayWorkerView, hasPurposeColumn } from "../../../scripts/lib/clay/start.mjs";
 import { companyChainBrake, OPEN_STATUSES } from "../../../scripts/lib/client-runs/advance.mjs";
 import { planPull, PULL_CAPABILITY, pullReceiveCheck, type pullWorkerNow } from "../../../scripts/lib/client-runs/pull.mjs";
 import { CLIENT_RUNS_RANGES, PULL_STAGES, readClientRunSettings, triggerRefusal } from "../../../scripts/lib/client-runs/settings.mjs";
@@ -671,15 +671,19 @@ async function peopleRunEntries(c: PoolClient, tag: string, before: string | nul
   });
 }
 
-/** Clay pulls (Find Companies and Find People from LinkedIn (Clay)) no client run started. */
+/**
+ * Clay pulls (Find Companies and Find People from LinkedIn (Clay)) no client run started. Pulls only: a Clay count (C10
+ * step 4, migration 166's purpose 'count') writes no row and lives on its Find sheet's count card, not in this history.
+ */
 async function clayEntries(c: PoolClient, tag: string, before: string | null, take: number, kind: "companies" | "people" | null) {
+  const pullsOnly = (await hasPurposeColumn(c)) ? `AND r.purpose = 'pull'` : "";
   const { rows } = await c.query<Row>(
     `SELECT r.id::text AS id, r.kind, r.mode, r.status, r.size_requested, r.fetched, r.written, r.lost_results, r.table_id::text AS table_id,
             r.stop_reason, r.last_error, r.created_at, r.finished_at, r.filters ->> 'phase' AS phase,
             coalesce(nullif(btrim(up.full_name), ''), up.email) AS by_name, ${CURSOR("r.created_at")}
        FROM clay_runs r LEFT JOIN user_profiles up ON up.id = r.created_by
       WHERE r.client_tag = $1 AND NOT (r.filters ? 'client_run') AND ($2::timestamptz IS NULL OR r.created_at < $2::timestamptz)
-        AND ($4::text IS NULL OR r.kind = $4)
+        AND ($4::text IS NULL OR r.kind = $4) ${pullsOnly}
       ORDER BY r.created_at DESC LIMIT $3`,
     [tag, before, take, kind]
   );

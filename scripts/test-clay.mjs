@@ -267,12 +267,12 @@ import { CLAY_FOUND_BY, CLAY_LABELS, isClaySource } from "./lib/clay/labels.mjs"
 import { advanceOneClayRun, CLAY_LEASE_MIN, clayRunDue, PERSON_COMPANY_ROW_SQL, PULL_ATTEMPTS, REFUSED_MAX, REWEIGHED_OUTCOMES } from "./lib/clay/runs.mjs";
 import {
   atCompaniesDefaultSize, atCompaniesFirst, atCompaniesPlan, atCompaniesRunFilters, atCompaniesVersion, cancelClayRun, CLAY_COUNT_SIZE_MAX, CLAY_PURPOSES,
-  CLAY_SIZE_MAX, CLAY_WHO, clayPlan, clayRunsFor, clayWorkerView, continueClayRun, databaseSize, heldDomains, heldPeople, heldPeopleAt, startClayCount, startClayPull,
-  stopCountHere,
+  CLAY_SIZE_MAX, CLAY_WHO, clayCountById, clayCountCompanies, clayCountExamples, clayCountsFor, clayPlan, clayRunsFor, clayWorkerView, continueClayRun,
+  COUNT_EXAMPLES, countExampleOf, databaseSize, heldDomains, heldPeople, heldPeopleAt, startClayCount, startClayPull, stopCountHere,
 } from "./lib/clay/start.mjs";
 import {
-  CLAY_PURPOSE_KINDS, clayPurposeOf, COUNT_ATTEMPTS, COUNT_SEARCH_MAX, countAhead, countExact, countMatchesOf, countMost, countNumbersOf, countSearchName, countStopWords,
-  isClayCount,
+  CLAY_PURPOSE_KINDS, clayPurposeOf, COUNT_ATTEMPTS, COUNT_SEARCH_MAX, countAhead, countCardOf, countExact, countMatchesOf, countMost, countNumbersOf, countSearchName,
+  countStopWords, isClayCount,
 } from "./lib/clay/count.mjs";
 import { ensurePipelineTables } from "./lib/enrich/templates.mjs";
 import {
@@ -5844,7 +5844,7 @@ async function partR() {
 
 const K_TAGS = {
   lost: `${CL}KC1`, dedupe: `${CL}KC2`, checkIn: `${CL}KC3`, stopHere: `${CL}KC4`, pull: `${CL}KC5`, remake: `${CL}KC6`, expired: `${CL}KC7`, waits: `${CL}KC8`,
-  cancel: `${CL}KC9`, pullEnd: `${CL}KCA`, demo: `${CL}KD1`, people: `${CL}KP1`,
+  cancel: `${CL}KC9`, pullEnd: `${CL}KCA`, demo: `${CL}KD1`, people: `${CL}KP1`, routes: `${CL}KCB`,
 };
 eMade.tags.push(...Object.values(K_TAGS));
 const K_ALL = Object.values(K_TAGS);
@@ -6008,7 +6008,7 @@ async function partK() {
   if (!has166) return;
 
   section("K1. A count's Start: a pull's refusals in a count's words and its own (clay_count, run 2, the disk line, its check-in past the reserve), nothing written; the count: no table, delivery or row, its numbers kept");
-  for (const k of ["lost", "dedupe", "checkIn", "stopHere", "pull", "remake", "expired", "waits", "cancel", "pullEnd", "demo"]) await eClient(K_TAGS[k]);
+  for (const k of ["lost", "dedupe", "checkIn", "stopHere", "pull", "remake", "expired", "waits", "cancel", "pullEnd", "demo", "routes"]) await eClient(K_TAGS[k]);
   await pClient(K_TAGS.people);
   await kSwitches();
   await pPeople({ tags: [K_TAGS.people] });
@@ -6462,6 +6462,168 @@ async function partK() {
     await c.query("ROLLBACK").catch(() => {});
     c.release();
   }
+
+  section("K16. The count card's numbers (count.mjs countCardOf) and reads (start.mjs): every record by where it landed, the results used, a few counted records read free from the list, a people count's companies, the Pulls list without counts");
+  const dRow = await clayCountById(pool, dCount.id);
+  const dCard = countCardOf(dRow);
+  check("a companies count's numbers: 31 match (the same record again counted once), 27 new, 1 in the client's table, 2 sharing a web address with another match, 1 from an earlier pull; 32 results used; exact; its own numbers",
+    same({ m: dCard.matches, c: dCard.counted, t: dCard.in_tables, r: dCard.same_record, w: dCard.web, p: dCard.person, s: dCard.seen_before, o: dCard.over_room, u: dCard.used },
+      { m: 31, c: 27, t: 1, r: 1, w: 2, p: 0, s: 1, o: 0, u: 32 }) && dCard.exact && dCard.stop_code === "done" && dCard.check_in === 30 && dCard.ceiling === 100 &&
+      dCard.tries.most === COUNT_ATTEMPTS && dCard.per_company === null &&
+      dCard.matches === dCard.counted + dCard.in_tables + dCard.web + dCard.person + dCard.seen_before + dCard.over_room + dCard.no_company + dCard.no_id,
+    JSON.stringify(dCard));
+  const pRow2 = await clayCountById(pool, pc.id);
+  const pCard = countCardOf(pRow2);
+  check("a people count's numbers: 12 match, 5 new, 1 in the People table, 2 the same person as another match, 3 past the room of 2 a company, 1 with no company; Clay's 13 results, one the same person again",
+    same({ m: pCard.matches, c: pCard.counted, t: pCard.in_tables, r: pCard.same_record, p: pCard.person, o: pCard.over_room, n: pCard.no_company, u: pCard.used, pc: pCard.per_company },
+      { m: 12, c: 5, t: 1, r: 1, p: 2, o: 3, n: 1, u: 13, pc: 2 }) && pCard.exact &&
+      pCard.matches === pCard.counted + pCard.in_tables + pCard.web + pCard.person + pCard.seen_before + pCard.over_room + pCard.no_company + pCard.no_id,
+    JSON.stringify(pCard));
+  check("... a count still ahead of its check-in, at it, and one whose search Clay dropped (what it had read then, by search)",
+    countCardOf({ ...dRow, size_requested: 30 }).ahead && !countCardOf({ ...dRow, size_requested: 100 }).ahead && countCardOf({ ...dRow, size_requested: 100 }).most === 100 &&
+      same(countCardOf({ ...dRow, progress: { ...dRow.progress, dropped: { 1: 65, 0: 40 } } }).dropped, [{ query: 0, read: 40 }, { query: 1, read: 65 }]) &&
+      countCardOf({ ...dRow, attempts: 3 }).tries.failed === 3);
+  const dEx = await clayCountExamples(pool, { id: dCount.id, tag: D, kind: "companies", demo: false });
+  check(`a few of the companies it counted (${COUNT_EXAMPLES}), read free from its list: name, website, head office, employees, industry, as a row would hold them`,
+    dEx.length === COUNT_EXAMPLES && dEx.every((x) => /^Made-up Co \d+$/.test(x.name) && /^https:\/\/co\d+\.cltest\.example$/.test(x.website) && x.office === "Springfield, Illinois" &&
+      x.employees === "11-50 employees" && x.industry === "Facilities Services"), JSON.stringify(dEx));
+  const pEx = await clayCountExamples(pool, { id: pc.id, tag: P, kind: "people", demo: false });
+  check("... a people count's: only those still in its list (a later pull wrote two of its five, so three), with their name, job title, company and where they live",
+    pEx.length === 3 && pEx.every((x) => /^Person\d+ Cltest$/.test(x.name) && x.title === "Facilities Manager" && /^Made-up People Co \d+$/.test(x.company) &&
+      x.place === "Springfield, Illinois, United States") && same(countExampleOf("people", fakePerson(5901, { co: 5901 })),
+      { name: "Person5901 Cltest", title: "Facilities Manager", company: "Made-up People Co 5901", place: "Springfield, Illinois, United States" }), JSON.stringify(pEx));
+  const pCos = await inTx(pool, (c) => clayCountCompanies(c, { id: pc.id, tag: P, demo: false }));
+  const pCosLate = await inTx(pool, (c) => clayCountCompanies(c, { id: pc.id, tag: P, demo: false, timeoutMs: 1 }).catch((e) => e));
+  check("a people count's companies: the 3 its listed people work at, 1 the client has no row for (one has its web address in the Companies table, one a company row K6's later people pull built); past its time limit, null (never none)",
+    same(pCos, { companies: 3, new: 1 }) && (pCosLate === null || same(pCosLate, { companies: 3, new: 1 })), JSON.stringify([pCos, pCosLate]));
+  const dCounts = await clayCountsFor(pool, { tag: D, kind: "companies", limit: 5 });
+  const dPulls = await clayRunsFor(pool, { tag: D, kind: "companies" });
+  check("the count card's list holds counts only, the newest first; the Pulls list pulls only",
+    dCounts.length === 2 && dCounts[0].id === dCount2.id && dCounts[1].id === dCount.id && dPulls.length === 1 && dPulls[0].id === dPull.id &&
+      (await clayCountById(pool, dPull.id)) === null && (await clayCountById(pool, "not-a-count")) === null, JSON.stringify([dCounts.map((x) => x.id), dPulls.map((x) => x.id)]));
+
+  section("K17. The routes: a count's Start (POST /api/clay/search/count), Stop here (/count/stop), Continue and Keep counting (/runs/continue), Cancel; roles, refusals in words, the audit lines");
+  const RL2 = loader();
+  const countRoute = await RL2.route("clay/search/count");
+  const stopRoute = await RL2.route("clay/search/count/stop");
+  const contRoute = await RL2.route("clay/search/runs/continue");
+  const setupRoute = await RL2.route("clay/search/setup");
+  const runsRoute = await RL2.route("clay/search/runs");
+  const cancelRoute = await RL2.route("clay/search/runs/cancel");
+  const { T: RT, call: rcall } = RL2;
+  const RTAG = K_TAGS.routes;
+  const kHeartbeat = (caps = ["company_runs", "pipeline_v2", "clay_search", "clay_count"]) => ({
+    id: "routes-test", online: true, seconds_ago: 2, info: { capabilities: caps, clay: { key: true, demo: false, workspace: { id: E_WS, name: "Made-up workspace" } } },
+  });
+  RT.worker = kHeartbeat();
+  await kUnknown();
+  RT.role = "viewer";
+  check("a viewer can't count, stop, continue or keep counting (403); no session: 401",
+    (await rcall(countRoute.POST, { body: { tag: RTAG } })).status === 403 && (await rcall(stopRoute.POST, { body: { id: randomUUID() } })).status === 403 &&
+      (await rcall(contRoute.POST, { body: { id: randomUUID(), keep: true } })).status === 403 &&
+      (RT.role = null, (await rcall(countRoute.POST, { body: { tag: RTAG } })).status === 401));
+  RT.role = "manager";
+  let rs = await rcall(setupRoute.GET, { query: { tag: RTAG, kind: "companies" } });
+  const cs0 = rs.body.count;
+  check("the panel's count card: 166 applied, the count settings now, nothing blocking, live ready, the disk under its line, no count yet",
+    rs.status === 200 && cs0?.migrated === true && same(cs0.numbers, { check_in: 30, ceiling: 100, page_size: 40, search_max: 50_000 }) && cs0.blocked === null &&
+      cs0.modes.live.ready === true && cs0.modes.demo.ready === false && cs0.disk.why === null && cs0.disk.line === 500 && cs0.disk.gib > 0 && cs0.latest === null &&
+      rs.body.countError === null && rs.body.worker.count === true, JSON.stringify({ count: cs0, err: rs.body.countError }));
+  const version = rs.body.plan.version;
+  const bad = [
+    await rcall(countRoute.POST, { body: { tag: RTAG, kind: "companies", mode: "live" } }), await rcall(countRoute.POST, { body: { tag: RTAG, kind: "places", mode: "live", version } }),
+    await rcall(countRoute.POST, { body: { tag: RTAG, kind: "companies", mode: "test", version } }), await rcall(countRoute.POST, { body: { tag: "not a tag!", mode: "live", version } }),
+    await rcall(countRoute.POST, { body: { tag: RTAG, kind: "people", mode: "live", version, who: "companies" } }),
+  ];
+  check("refused 400: no version (load the search first), a kind, a mode or a tag there isn't, and run 2 (counted from our own tables)",
+    same(bad.map((x) => x.status), [400, 400, 400, 400, 400]) && /version/.test(bad[0].body.error) && bad[4].body.code === "who", JSON.stringify(bad.map((x) => x.body)));
+  RT.worker = kHeartbeat(["company_runs", "pipeline_v2", "clay_search"]);
+  rs = await rcall(setupRoute.GET, { query: { tag: RTAG, kind: "companies" } });
+  let rc = await rcall(countRoute.POST, { body: { tag: RTAG, kind: "companies", mode: "live", version } });
+  check("a worker whose heartbeat doesn't list clay_count: the card says so before a click, and a count is refused (409 worker_count)",
+    rs.body.count.modes.live.why === "The worker that is running can't count Clay matches yet. Deploy the latest worker first." && rc.status === 409 &&
+      rc.body.code === "worker_count" && /nothing was counted/.test(rc.body.error), JSON.stringify([rs.body.count.modes, rc.body]));
+  RT.worker = kHeartbeat();
+  await kSwitches({ ...K_COUNT, enabled: false });
+  rs = await rcall(setupRoute.GET, { query: { tag: RTAG, kind: "companies" } });
+  rc = await rcall(countRoute.POST, { body: { tag: RTAG, kind: "companies", mode: "live", version } });
+  await kSwitches({ ...K_COUNT, disk_line_gib: 1 });
+  const rsDisk = await rcall(setupRoute.GET, { query: { tag: RTAG, kind: "companies" } });
+  const rcDisk = await rcall(countRoute.POST, { body: { tag: RTAG, kind: "companies", mode: "live", version } });
+  await kSwitches();
+  check("the counts' switch off: the card says so before a click, and a count is refused (409 count_off); the disk at its line (1 GiB here): the same (409 disk_line)",
+    same(rs.body.count.blocked, { code: "count_off", error: "Clay counts are off. An admin can switch them on in the settings." }) && rc.status === 409 && rc.body.code === "count_off" &&
+      /^The database is nearly full \(/.test(rsDisk.body.count.disk.why ?? "") && rcDisk.status === 409 && rcDisk.body.code === "disk_line" && /^Not counted: /.test(rcDisk.body.error),
+    JSON.stringify([rs.body.count.blocked, rc.body, rsDisk.body.count.disk, rcDisk.body]));
+  RT.audits = [];
+  rc = await rcall(countRoute.POST, { body: { tag: RTAG, kind: "companies", mode: "live", version } });
+  const rCount = rc.body.count;
+  check("a count: 201 with the count as the card shows it (queued, its check-in its size, its own numbers, no examples while it goes), its audit line",
+    rc.status === 201 && rCount?.status === "queued" && rCount.size_requested === 30 && rCount.kind === "companies" && rCount.card.check_in === 30 && rCount.card.ceiling === 100 &&
+      rCount.card.matches === 0 && rCount.examples === null && rCount.companies === null && rCount.queries === 1 &&
+      RT.audits.some((a) => a.action === "clay_search_count" && a.details.includes(RTAG) && a.details.includes(rCount.id) && /before it asks to go on/.test(a.details) && !a.details.includes(KEY)),
+    JSON.stringify({ st: rc.status, body: rc.body, audits: RT.audits }));
+  const again2 = await rcall(countRoute.POST, { body: { tag: RTAG, kind: "companies", mode: "live", version } });
+  const pullAgain = await rcall(runsRoute.POST, { body: { tag: RTAG, kind: "companies", mode: "live", size: 25, version } });
+  check("one open pull or count a client and kind: a second count and a pull's Start both refused (409 pull_active), naming the count going",
+    again2.status === 409 && again2.body.code === "pull_active" && /count going/.test(again2.body.error) && pullAgain.status === 409 && pullAgain.body.code === "pull_active" &&
+      /count going/.test(pullAgain.body.error), JSON.stringify([again2.body, pullAgain.body]));
+  const poll2 = await rcall(runsRoute.GET, { query: { tag: RTAG, kind: "companies" } });
+  check("the poll: the count (its numbers, no examples), and the pulls list without it", poll2.status === 200 && poll2.body.count?.id === rCount.id &&
+    poll2.body.count.examples === null && !poll2.body.runs.some((x) => x.id === rCount.id), JSON.stringify(poll2.body).slice(0, 400));
+  const stopQueued = await rcall(stopRoute.POST, { body: { id: rCount.id } });
+  const keepQueued = await rcall(contRoute.POST, { body: { id: rCount.id, keep: true } });
+  check("Stop here and Keep counting on a count still going: refused (409), nothing changed",
+    stopQueued.status === 409 && stopQueued.body.code === "not_at_check_in" && keepQueued.status === 409 && keepQueued.body.code === "going" &&
+      (await eRun(rCount.id)).status === "queued", JSON.stringify([stopQueued.body, keepQueued.body]));
+  RT.audits = [];
+  const cancelled2 = await rcall(cancelRoute.POST, { body: { id: rCount.id } });
+  check("Cancel on a count: 200, cancelled, its audit line names a count (no row written)",
+    cancelled2.status === 200 && (await eRun(rCount.id)).status === "cancelled" &&
+      RT.audits.some((a) => a.action === "clay_search_cancel" && a.details === `${RTAG}: Find Companies from LinkedIn (Clay) count ${rCount.id} cancelled at 0 results read, 0 new counted (no row written)`),
+    JSON.stringify(RT.audits));
+  RT.audits = [];
+  const cont = await rcall(contRoute.POST, { body: { id: rCount.id } });
+  check("Continue counting a cancelled count: 200 with the count queued again, its audit line",
+    cont.status === 200 && cont.body.count?.id === rCount.id && cont.body.count.status === "queued" && cont.body.count.card.continued === 1 &&
+      RT.audits.some((a) => a.action === "clay_search_continue" && a.details.includes(rCount.id) && /count .* continued from 0/.test(a.details)), JSON.stringify([cont.body, RT.audits]));
+  await pool.query(`UPDATE clay_runs SET filters = jsonb_set(filters, '{count,search_max}', '50') WHERE id = $1`, [rCount.id]);
+  const rr = kRig({ searches: [[kCompanies(9901, 25), kCompanies(9926, 25), kCompanies(9951, 10)]] });
+  const atCheckIn = await kDrive(rCount.id, rr.clientFor);
+  RT.audits = [];
+  const stopped2 = await rcall(stopRoute.POST, { body: { id: rCount.id } });
+  check("at its check-in, Stop here: 200, stopped by the person in words, a few counted read free with it, its audit line",
+    atCheckIn.progress.stop_code === "check_in" && stopped2.status === 200 && stopped2.body.count.card.stop_code === "by_you" &&
+      stopped2.body.count.stop_reason === "At least 50 match. You stopped counting here." && stopped2.body.count.examples?.length === COUNT_EXAMPLES &&
+      RT.audits.some((a) => a.action === "clay_search_count_stop" && a.details.includes(rCount.id) && /at least 50 matching \(50 new\)/.test(a.details)),
+    JSON.stringify([kBrief(atCheckIn), stopped2.body, RT.audits]));
+  const keepAfterStop = await rcall(contRoute.POST, { body: { id: rCount.id, keep: true } });
+  const cont2 = await rcall(contRoute.POST, { body: { id: rCount.id } });
+  const rEnd = await kDrive(rCount.id, rr.clientFor);
+  rs = await rcall(setupRoute.GET, { query: { tag: RTAG, kind: "companies" } });
+  const latest = rs.body.count.latest;
+  check("... Keep counting after it refused (409 not_at_check_in); Continue counting reads on to its ceiling: every match counted, exact; the card's count with its examples",
+    keepAfterStop.status === 409 && keepAfterStop.body.code === "not_at_check_in" && cont2.status === 200 && cont2.body.count.size_requested === 100 &&
+      rEnd.status === "done" && rEnd.fetched === 60 && latest?.id === rCount.id && latest.card.exact === true && latest.card.matches === 60 && latest.card.counted === 60 &&
+      latest.examples?.length === COUNT_EXAMPLES && latest.companies === null && latest.stop_reason === "All 60 matches counted: Clay had no more companies for this search.",
+    JSON.stringify([keepAfterStop.body, kBrief(rEnd), latest]));
+  const readAll = await rcall(contRoute.POST, { body: { id: rCount.id } });
+  check("Continue on a count every search of which was read: refused (409 read_to_end); a bad id 400, one not there 404",
+    readAll.status === 409 && readAll.body.code === "read_to_end" && (await rcall(contRoute.POST, { body: { id: "x" } })).status === 400 &&
+      (await rcall(contRoute.POST, { body: { id: randomUUID() } })).status === 404 && (await rcall(contRoute.POST, { body: { id: rCount.id, keep: "yes" } })).status === 400 &&
+      (await rcall(stopRoute.POST, { body: { id: randomUUID() } })).status === 404);
+  const hist = await inTx(pool, async (c) => (await RL2.srcModule("lib/pull/server.ts")).pullHistory(c, { tag: RTAG, kind: "companies" }));
+  check("the one pull's history lists pulls only: no count in it", Array.isArray(hist.entries) && !hist.entries.some((e) => e.id === rCount.id), JSON.stringify(hist.entries?.map((e) => [e.kind, e.id])));
+
+  section("K18. A people count on the card: its numbers, a few people read free from its list, and the companies they work at that the client doesn't have yet");
+  rs = await rcall(setupRoute.GET, { query: { tag: P, kind: "people" } });
+  const pl2 = rs.body.count?.latest;
+  check("the Find People panel's count card: the newest people count, its numbers, its people and their companies (3, 1 new to the client)",
+    rs.status === 200 && pl2?.id === pc.id && pl2.kind === "people" && pl2.card.matches === 12 && pl2.card.counted === 5 && pl2.card.per_company === 2 &&
+      pl2.examples?.length === 3 && same(pl2.companies, { companies: 3, new: 1 }) && Array.isArray(pl2.query_roles) && pl2.query_roles.length === pl2.queries,
+    JSON.stringify({ c: rs.body.count, e: rs.body.countError }).slice(0, 700));
+  RT.worker = null;
+  RT.role = null;
   check("K. nothing of part K's is left open", (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, $1) AND status IN ('queued', 'running')`, [`${CL}K`])).n === 0);
 }
 
