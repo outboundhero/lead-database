@@ -1,9 +1,10 @@
 // What scripts/test-originals.mjs and scripts/test-pipeline-v2.mjs share:
 // the local-database guard, check(), the made-up originals seeded as a test
 // client's own variant, a fetch that answers OpenAI, Reoon, Google's DNS, the
-// email finders, Enrichley and made-up websites from stubs and refuses every
-// other address, the worker's pass over one row, and a loader for the routes'
-// TypeScript. Nothing here reaches a network or reads a paid key.
+// email finders, Enrichley, AnyAPI (C8, its stand-in: anyapi-standin.mjs) and
+// made-up websites from stubs and refuses every other address, the worker's
+// pass over one row, and a loader for the routes' TypeScript. Nothing here
+// reaches a network or reads a paid key.
 
 import { readFileSync } from "node:fs";
 import { createRequire, register } from "node:module";
@@ -17,6 +18,7 @@ import { order } from "../lib/enrich/formula.mjs";
 import { projectCompanyV2 } from "../lib/enrich/project-company.mjs";
 import { projectContact } from "../lib/enrich/project-contacts.mjs";
 import { setPageReadDeps } from "../lib/enrich/page-read.mjs";
+import { createAnyApiStandin, madeUpWorld } from "./anyapi-standin.mjs";
 
 /** DATABASE_URL, refused unless it is the local database. */
 export function localDatabaseUrl() {
@@ -40,6 +42,8 @@ export const PAID_KEYS = [
   // The Maps pull's scraper app and its key (C5): no test asks the real scraper app (test-maps-pull.mjs sets its own
   // stand-in on this machine).
   "GMAPS_UI_URL", "MAPS_RUN_KEY",
+  // AnyAPI (C8): no test calls AnyAPI; they use the stand-in (anyapi-standin.mjs), with a made-up key.
+  "ANYAPI_API_KEY", "ANYAPI_KEY",
 ];
 export function dropPaidKeys() {
   for (const k of PAID_KEYS) delete process.env[k];
@@ -126,8 +130,11 @@ export function installNet() {
     // HTML string, or { status, body, headers }. Any other page of a .example site is "<html></html>".
     pages: new Map(),
     read: [], // the page addresses opened, in order
+    // AnyAPI (C8): the stand-in, its made-up world (a suite may add to anyapi.world), its requests and faults.
+    anyapi: createAnyApiStandin({ world: madeUpWorld() }),
   };
   net.calls.page = 0;
+  net.calls.anyapi = 0;
   // The page reader's host check: a .example host resolves to a public address, nothing else resolves (no DNS).
   setPageReadDeps({ lookup: testLookup });
   globalThis.fetch = async (input, init = {}) => {
@@ -170,6 +177,10 @@ export function installNet() {
         const v = net.reoon.get(email) ?? "invalid";
         return json(200, typeof v === "string" ? reoonAnswer(email, v) : v);
       }
+    }
+    if (u.hostname === "api.getanyapi.com") {
+      net.calls.anyapi++;
+      return net.anyapi.fetch(input, init);
     }
     if (u.hostname === "dns.google.com") {
       net.calls.dns++;
@@ -234,10 +245,16 @@ export async function testLookup(host) {
   throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: "ENOTFOUND" });
 }
 
-/** The same rule for a spawned worker: websites under .example answer, nothing else does, and no host is looked up. */
-export const WORKER_PRELOAD = `globalThis.fetch = async (input) => {
+/**
+ * The same rule for a spawned worker: websites under .example answer, AnyAPI's stand-in answers AnyAPI (C8; with no
+ * key the worker never asks it), nothing else does, and no host is looked up.
+ */
+export const WORKER_PRELOAD = `const anyapi = (await import(${JSON.stringify(new URL("./anyapi-standin.mjs", import.meta.url).href)})).createAnyApiStandin();
+globalThis.fetch = async (input, init) => {
   const u = new URL(typeof input === "string" ? input : input.url);
   if (u.hostname.endsWith(".example")) return new Response("<html></html>", { status: 200 });
+  const a = await anyapi.fetch(input, init ?? {});
+  if (a) return a;
   throw Object.assign(new TypeError("fetch failed: no network in this test"), { cause: { code: "ECONNREFUSED" } });
 };
 const pageRead = await import(${JSON.stringify(new URL("../lib/enrich/page-read.mjs", import.meta.url).href)});
