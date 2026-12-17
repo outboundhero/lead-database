@@ -95,7 +95,7 @@ import {
 import { readClayQuota, roomOf, workspaceIdOf } from "./quota.mjs";
 import {
   atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal,
-  countDiskRefusal, countWorkerRefusal,
+  countDiskRefusal, countSwitchRefusal, countWorkerRefusal,
 } from "./refusals.mjs";
 import { COUNT_SEARCH_MAX, countMost, countStopWords, isClayCount } from "./count.mjs";
 
@@ -1084,7 +1084,8 @@ async function createClayCount(db, { tag, kind, mode, plan, effective, version, 
  * pull's Start makes (startClayPull), in a count's words, and two of its own:
  *   - who: run 1 only (run 2's companies to ask are counted from our own tables, free);
  *   - 166 applied (clay_runs.purpose);
- *   - the switches; one open pull or count of the client and kind (they share the slot);
+ *   - the switches, and the counts' own (clay_search.count.enabled and .tags, C10 step 4: off with no client until an
+ *     admin switches counts on); one open pull or count of the client and kind (they share the slot);
  *   - the worker online, the pipeline's originals and the Clay searches, the key (demo: CLAY_DEMO), and its heartbeat
  *     listing clay_count (refusals.mjs countWorkerRefusal), so no older worker ever reads a count;
  *   - no phase 1 table, the originals loaded (an add writes rows they work), the client;
@@ -1117,7 +1118,7 @@ export async function startClayCount(db, opts) {
   await lockClayRuns(db, tag, kind);
   const { rows: settingRows } = await db.query(`SELECT key, value FROM enrich_settings`);
   const settings = settingsFrom(settingRows);
-  const sw = claySwitchRefusal(settings, tag, kind, "counted");
+  const sw = claySwitchRefusal(settings, tag, kind, "counted") ?? countSwitchRefusal(settings, tag, "counted");
   if (sw) return { status: 409, error: sw.error, code: sw.code };
   const open = await openClayRun(db, tag, kind);
   if (open) return openRefusal(tag, kind, open);
@@ -1203,8 +1204,8 @@ async function lockedClayRun(db, id) {
  *     is made again even so: the person chose to.
  * Refused: an add, one still going, run 2 (its next pull carries each company on), one a lead run started (its run
  * has moved on), one whose every search was read to its end; then a Start's checks for what is left to read (the
- * switches, one open pull or count of the client and kind, the worker and clay_count, Clay's pause and some room above
- * the reserve; a count, the disk line).
+ * switches, and for a count the counts' own (C10 step 4); one open pull or count of the client and kind, the worker and
+ * clay_count, Clay's pause and some room above the reserve; a count, the disk line).
  *
  * @param {Db} db  a client inside the caller's transaction
  * @param {{ id: string, worker?: (db: Db) => Promise<WorkerNow | null>, keep?: boolean,
@@ -1258,7 +1259,7 @@ export async function continueClayRun(db, { id, worker = clayWorkerNow, keep = f
   } else if (used >= size) {
     return { status: 409, error: `This pull has read its size (${fmt(size)}), so there is nothing more for it to read: a new pull reads more.`, code: "at_size" };
   }
-  const sw = claySwitchRefusal(settings, r.client_tag, r.kind, "continued");
+  const sw = claySwitchRefusal(settings, r.client_tag, r.kind, "continued") ?? (count ? countSwitchRefusal(settings, r.client_tag, "continued") : null);
   if (sw) return { status: 409, error: sw.error, code: sw.code };
   const open = await openClayRun(db, r.client_tag, r.kind);
   if (open) return openRefusal(r.client_tag, r.kind, open);

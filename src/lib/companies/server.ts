@@ -254,7 +254,7 @@ export function normalizeSettings(rows: { key: string; value: unknown }[]): Pipe
       tags: [...s.clay_search.tags],
       run_sizes: { ...s.clay_search.run_sizes },
       at_companies: { ...s.clay_search.at_companies },
-      count: { ...s.clay_search.count },
+      count: { ...s.clay_search.count, tags: [...s.clay_search.count.tags] },
     },
     // Promotion's switch and client list, the push into campaigns (140), and what the sheet says of it; min_fit_score
     // and batch_max stay server side.
@@ -437,7 +437,8 @@ const PEOPLE_PER_COMPANY_MAX = 100;
  * aiark_clay_lists (P3, "Clay lists in AI Ark searches": the switch and its
  * client list), written only when it changes; its first save makes its row.
  * So is clay_search (158, the Clay searches: the switch, its client list and
- * its numbers, run 2's (161) and the Clay count's (166, count), checked by
+ * its numbers, run 2's (161) and the Clay count's (166, count: since C10 step
+ * 4 with its own switch and client list too), checked by
  * settings.mjs cleanClaySearch): a field left out keeps what is stored, and
  * the row is written only when it changes. So is
  * pulls (161, a manager's one pull on the Clay tab: client_runs.triggers.pull
@@ -734,9 +735,11 @@ export function cleanSettingsInput(
     diff("companies in one run-2 Clay query", at0.batch_ids, at1.batch_ids, fmt);
     diff("longest run-2 Clay query (characters)", at0.query_chars, at1.query_chars, fmt);
     diff("run 2 kept to the client's own states", at0.state_guard, at1.state_guard, said);
-    // The Clay count's numbers (166).
+    // The Clay count's settings (166): its switch and client list (C10 step 4), then its numbers.
     const n0 = cs0.count;
     const n1 = claySearch.count;
+    diff("Clay counts", n0.enabled, n1.enabled, said);
+    diff("Clay counts' clients", n0.tags, n1.tags, listText);
     diff("Clay results a count reads before it asks to go on", n0.check_in, n1.check_in, fmt);
     diff("the most one Clay count reads", n0.ceiling, n1.ceiling, fmt);
     diff("Clay results a count page", n0.page_size, n1.page_size, fmt);
@@ -965,7 +968,7 @@ export function settingsInputOf(v: PipelineSettings): SettingsInput {
       tags: [...v.clay_search.tags],
       run_sizes: { ...v.clay_search.run_sizes },
       at_companies: { ...v.clay_search.at_companies },
-      count: { ...v.clay_search.count },
+      count: { ...v.clay_search.count, tags: [...v.clay_search.count.tags] },
     },
     promotion: { promote_to_leads: v.promotion.promote_to_leads, tags: [...v.promotion.tags], auto_push: v.promotion.auto_push },
     overlap_sharing: {

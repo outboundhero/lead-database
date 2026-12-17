@@ -26,7 +26,10 @@
 //     (countWorkerRefusal), and the disk line (countDiskRefusal: the database
 //     and its WAL at or over clay_search.count.disk_line_gib). The switches,
 //     the pause and the reserve are a pull's, in a count's words (the
-//     reserve checked at the count's check-in).
+//     reserve checked at the count's check-in), and since C10 step 4 the
+//     counts' own switch and client list on top (countSwitchRefusal:
+//     clay_search.count.enabled and .tags, off with no client until an admin
+//     switches counts on).
 //
 // Plain JavaScript: the routes, the worker and the tests share it.
 
@@ -85,6 +88,27 @@ export function claySwitchRefusal(s, tag, kind, what = "started") {
   if (!s.clay_search?.enabled) return { code: "clay_off", error: `Clay searches are off, so nothing was ${what}. An admin can switch them on in the settings.` };
   if (!s.flagOn("clay_search", t)) {
     return { code: "clay_not_listed", error: `${t} is not on the Clay searches' client list, so nothing was ${what}. An admin adds it in the settings.` };
+  }
+  return null;
+}
+
+/**
+ * Why the counts' own switch keeps a Clay count from starting, keeping counting or being continued for the client, or
+ * null (C10 step 4): clay_search.count.enabled, then the client on clay_search.count.tags. Checked after
+ * claySwitchRefusal, so a client the Clay searches don't cover is named as such first. Shipped off with no client: the
+ * count route's push starts nothing until an admin switches counts on for a client.
+ *
+ * @param {{ clay_search?: { count?: { enabled?: boolean, tags?: string[] } } }} s  settingsFrom()'s value
+ * @param {string} tag
+ * @param {"counted" | "continued"} [what]
+ * @returns {{ code: "count_off" | "count_not_listed", error: string } | null}
+ */
+export function countSwitchRefusal(s, tag, what = "counted") {
+  const t = normTag(tag);
+  const c = s.clay_search?.count;
+  if (c?.enabled !== true) return { code: "count_off", error: `Clay counts are off, so nothing was ${what}. An admin can switch them on in the settings.` };
+  if (!Array.isArray(c.tags) || !c.tags.includes(t)) {
+    return { code: "count_not_listed", error: `${t} is not on the Clay counts' client list, so nothing was ${what}. An admin adds it in the settings.` };
   }
   return null;
 }

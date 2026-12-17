@@ -254,9 +254,11 @@ export interface ClaySearchSettings {
 }
 
 /**
- * The Clay count's numbers (clay_search.count, C10 step 2, migration 166; a
- * missing key reads as these defaults, and nothing reads them yet but this
- * sheet's save): the results a count reads before it stops, at the end of the
+ * The Clay count's settings (clay_search.count, C10 step 2, migration 166; a
+ * missing key reads as these defaults): the counts' own switch and client
+ * list (C10 step 4: off, no client, so no count starts until an admin
+ * switches counts on for a client; a count also needs the Clay searches on
+ * for it); the results a count reads before it stops, at the end of the
  * search it is on, to ask to go on (25,000; 1 to 50,000, what one pull
  * reads); the most one count reads in all (200,000; 1 to 1,000,000, and at
  * least the check-in); results a page in a count (500; 1 to 500, Clay's most
@@ -264,9 +266,13 @@ export interface ClaySearchSettings {
  * a later pull to take first (90; 0 to 365); the most a dropped search may
  * have read to be read again from the top (20,000; 0 to 1,000,000); and the
  * disk line, the GiB of the database and its WAL at which a count is refused
- * and an add waits (118; 1 to 100,000).
+ * and an add waits (118; 1 to 100,000). The sheet shows the switch, its
+ * clients, the check-in, the ceiling and the page size; the rest keep what is
+ * stored.
  */
 export interface ClayCountSettings {
+  enabled: boolean;
+  tags: string[];
   check_in: number;
   ceiling: number;
   page_size: number;

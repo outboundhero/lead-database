@@ -58,9 +58,12 @@
 // seed: a missing key reads as its defaults) holds the Clay count's numbers:
 // the results a count reads before it asks to go on, the most one count
 // reads, its page size, the days a counted record stays in the list, the most
-// a dropped search may have read to be read again, and the disk line. Nothing
-// reads them yet but the settings route (read, save, audit): the count engine,
-// its route and its card come with steps 3 to 5.
+// a dropped search may have read to be read again, and the disk line; and
+// (C10 step 4) the counts' own switch and client list (enabled, tags: off, no
+// client), so the count route's push starts nothing until an admin switches
+// counts on for a client (flagOn "clay_count", on top of the Clay searches'
+// own switch). The count engine reads the numbers from step 3; the count
+// route, Keep counting and Continue read the switch.
 //
 // company_pipeline holds three keys of C6 and C7 too (migration 164, which
 // writes each only when missing; a missing key reads as its default), shown
@@ -125,7 +128,7 @@ export const FLAGS = [
   "company_pipeline", "auto_buy", "promotion", "promotion_push", "fit_gate", "fit_scoring",
   "linkedin_sources", "linkedin_companies", "linkedin_people",
   "overlap_sharing", "share_push", "share_tag_writes", "weekly_topup", "topup_pull", "never_contact_inboxes",
-  "aiark_clay_lists", "clay_search", "clay_companies", "clay_people",
+  "aiark_clay_lists", "clay_search", "clay_companies", "clay_people", "clay_count",
   "company_duplicates",
 ];
 
@@ -183,6 +186,8 @@ export const PEOPLE_PER_COMPANY = 13;
  *                       share them with the query's held addresses (the pilot probe, 2026-12-15)
  *     query_chars       run 2's own longest query (the probe saw 31,979 characters taken; run 1 keeps query_chars)
  *   count               the Clay count (C10 step 2, migration 166): read every match into our own list, no rows
+ *     enabled, tags     the counts' own switch and client list (C10 step 4; off, no client): a count starts, keeps
+ *                       counting or is continued only for a client on this list too, with the Clay searches on for it
  *     check_in          the results a count reads before it stops, at the end of the search it is on, to ask "Keep
  *                       counting" or "Stop here". Inside one search it reads at most what one pull reads (50,000,
  *                       start.mjs CLAY_SIZE_MAX) before it asks, so this is at most that too
@@ -358,7 +363,8 @@ export const SETTINGS_DEFAULTS = frozen({
    * count engine, step 3): a count asks to go on after 25,000 results, reads at most 200,000 in all, in
    * pages of 500; a counted record stays in the list 90 days; a dropped search that had read over 20,000
    * is not read again from the top; and the disk line is 118 GiB (the database and its WAL), the line
-   * agreed with the database session on 2026-12-17.
+   * agreed with the database session on 2026-12-17. Its switch and client list (C10 step 4): off, no
+   * client, so no count starts until an admin switches counts on for a client.
    */
   clay_search: {
     enabled: false,
@@ -371,7 +377,7 @@ export const SETTINGS_DEFAULTS = frozen({
     exclude_max: 200,
     people_company_lookup: false,
     at_companies: { run_size: 200, recheck_days: 90, batch_ids: 100, query_chars: 12000, state_guard: true },
-    count: { check_in: 25_000, ceiling: 200_000, page_size: 500, keep_days: 90, remake_max: 20_000, disk_line_gib: 118 },
+    count: { enabled: false, tags: [], check_in: 25_000, ceiling: 200_000, page_size: 500, keep_days: 90, remake_max: 20_000, disk_line_gib: 118 },
   },
   /** The excluded keywords of a client with no LinkedIn row (D-P4-5): empty until the seed writes them. */
   linkedin_starter_keywords: { items: [], version: null, source: null, sha256: null, seeded_at: null },
@@ -778,18 +784,21 @@ export function scraperCardsFrom(v) {
 
 /**
  * @typedef {{ run_size: number, recheck_days: number, batch_ids: number, query_chars: number, state_guard: boolean }} ClayAtCompanies
- * @typedef {{ check_in: number, ceiling: number, page_size: number, keep_days: number, remake_max: number, disk_line_gib: number }} ClayCount
+ * @typedef {{ enabled: boolean, tags: string[], check_in: number, ceiling: number, page_size: number, keep_days: number, remake_max: number,
+ *             disk_line_gib: number }} ClayCount
  * @typedef {{ enabled: boolean, tags: string[], page_size: number, people_per_company: number, reserve_pct: number,
  *             run_sizes: { people: number, companies: number }, query_chars: number, exclude_max: number,
  *             people_company_lookup: boolean, at_companies: ClayAtCompanies, count: ClayCount }} ClaySearch
  */
 
 /**
- * The Clay count's numbers (clay_search.count, C10 step 2, migration 166; not
+ * The Clay count's settings (clay_search.count, C10 step 2, migration 166; not
  * seeded) as stored, each laid over its default on its own: a value of the
  * wrong type or out of range reads as its default, and a block that isn't one
  * reads as the defaults. A check-in over the ceiling reads as the ceiling (a
- * count stops at its ceiling whatever its check-in says).
+ * count stops at its ceiling whatever its check-in says). The counts' switch
+ * and client list (C10 step 4) read as off with no client unless stored, as
+ * every spending switch's do.
  *
  * @param {unknown} v  clay_search.count as stored
  * @returns {ClayCount}
@@ -800,6 +809,8 @@ export function clayCountFrom(v) {
   const C = CLAY_SEARCH_RANGES.count;
   const ceiling = whole(n.ceiling, C.ceiling.min, C.ceiling.max, d.ceiling);
   return {
+    enabled: bool(n.enabled, d.enabled),
+    tags: tagsOf(n.tags),
     check_in: Math.min(whole(n.check_in, C.check_in.min, C.check_in.max, d.check_in), ceiling),
     ceiling,
     page_size: whole(n.page_size, C.page_size.min, C.page_size.max, d.page_size),
@@ -850,8 +861,10 @@ export function claySearchFrom(v) {
   };
 }
 
-/** The count's numbers in a save's words (cleanClaySearch's reasons, and their order). */
+/** The count's settings in a save's words (cleanClaySearch's reasons, and their order): its switch and client list, then its numbers. */
 export const CLAY_COUNT_LABELS = Object.freeze({
+  enabled: "Clay counts",
+  tags: "Clay counts",
   check_in: "Clay counts: the results a count reads before it asks to go on",
   ceiling: "Clay counts: the most one count reads",
   page_size: "Clay counts: results a page",
@@ -915,20 +928,24 @@ export function cleanClaySearch(input, stored) {
       };
     }
   }
-  // The count's numbers (166): each field left out keeps its stored value; the check-in no more than the ceiling.
+  // The count's settings (166; its switch and client list, C10 step 4): each field left out keeps its stored value;
+  // the check-in no more than the ceiling.
   let count = before.count;
   if (v.count !== undefined) {
     if (!isObject(v.count)) {
       errors.push(
-        "Clay counts: the count's settings must be the results it reads before it asks to go on, the most it reads, its page size, the days a counted record is kept, the most a dropped search may have read to be read again and the disk line."
+        "Clay counts: the count's settings must be its switch and client list, the results it reads before it asks to go on, the most it reads, its page size, the days a counted record is kept, the most a dropped search may have read to be read again and the disk line."
       );
     } else {
       const n = /** @type {Record<string, unknown>} */ (v.count);
       const C = R.count;
       const was = before.count;
-      const num = (/** @type {keyof ClayCount} */ k) => (n[k] === undefined ? was[k] : c.num(n[k], C[k].min, C[k].max, CLAY_COUNT_LABELS[k]));
+      const num = (/** @type {"check_in" | "ceiling" | "page_size" | "keep_days" | "remake_max" | "disk_line_gib"} */ k) =>
+        n[k] === undefined ? was[k] : c.num(n[k], C[k].min, C[k].max, CLAY_COUNT_LABELS[k]);
       const before0 = errors.length;
       count = {
+        enabled: n.enabled === undefined ? was.enabled : c.flag(n.enabled, CLAY_COUNT_LABELS.enabled),
+        tags: n.tags === undefined ? was.tags : c.tags(n.tags, CLAY_COUNT_LABELS.tags),
         check_in: num("check_in"), ceiling: num("ceiling"), page_size: num("page_size"), keep_days: num("keep_days"), remake_max: num("remake_max"),
         disk_line_gib: num("disk_line_gib"),
       };
@@ -1394,6 +1411,9 @@ export function settingsFrom(rows) {
  *   clay_companies          company_pipeline and clay_search both on for the client (Find Companies from LinkedIn (Clay))
  *   clay_people             people_pipeline, company_pipeline and clay_search all on for the client (Find People from
  *                           LinkedIn (Clay): each person's company row is worked by the company pipeline)
+ *   clay_count              clay_search on for the client, and the counts' own switch on with the client on its list
+ *                           (clay_search.count.enabled and .tags, C10 step 4): a Clay count may start, keep counting or
+ *                           be continued (each still needs the pipelines its kind needs: refusals.mjs claySwitchRefusal)
  *   company_duplicates      company_pipeline.duplicates enabled, tag on its tags (164): the "Duplicate of" step, the
  *                           engine's gate on duplicates, and C7 sharing a recorded answer between rows of a company.
  *                           Not tied to company pulls (it never starts a paid step). SQL twin:
@@ -1480,6 +1500,9 @@ export function flagOn(settings, name, tag, ctx = {}) {
       return flagOn(s, "company_pipeline", t) && flagOn(s, "clay_search", t);
     case "clay_people":
       return flagOn(s, "people_pipeline", t) && flagOn(s, "company_pipeline", t) && flagOn(s, "clay_search", t);
+    case "clay_count":
+      // Fails closed on a settings object made before C10 step 4 (no count switch).
+      return flagOn(s, "clay_search", t) && s.clay_search?.count?.enabled === true && listed(s.clay_search?.count?.tags);
     case "company_duplicates":
       // Fails closed on a settings object made before 164 (no duplicates key).
       return Boolean(t) && s.company_pipeline?.duplicates?.enabled === true && listed(s.company_pipeline?.duplicates?.tags);
