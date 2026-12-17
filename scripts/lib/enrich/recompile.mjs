@@ -15,13 +15,17 @@
 //             the website check, Reoon, the write-tos) whose action, config,
 //             inputs, kind, run condition or phase would change (its answers
 //             would be paid for again, or overwritten); a new column that is
-//             not free; a column that would be pruned with its cells; a column
-//             changing kind; and a formula or waterfall change other than the
-//             Outcome's (company_outcome, whose new lines are C6's and C7's)
+//             not free (but the Facebook steps' paid columns, C8, each added
+//             behind the facebook_emails switch: RECOMPILE_NEW_PAID, so a
+//             client off never runs them); a column that would be pruned with
+//             its cells; a column changing kind; and a formula or waterfall
+//             change other than the Outcome's (company_outcome, whose new
+//             lines are C6's and C7's, and C8's four)
 //   free      a free action's inputs, config or run condition (it runs on
 //             every pass anyway): client_office and rule_match gained the Clay
 //             inputs since most tables were compiled
-//   added     a new input, formula or free action column ("Duplicate of")
+//   added     a new input, formula or free action column ("Duplicate of"),
+//             or one of RECOMPILE_NEW_PAID's (the Facebook steps, switched off)
 //   cosmetic  names, positions, descriptions, providers and the like: no
 //             hash reads them
 // One refusal anywhere stops the whole run before anything is written.
@@ -58,6 +62,7 @@ import {
 import { OriginalsMissing } from "./compile-original.mjs";
 import { normTag } from "./settings.mjs";
 import { readOnly, transient } from "./bulk-write.mjs";
+import { FACEBOOK_FLAG } from "./facebook.mjs";
 
 /** The template kinds, in the order they are compiled and shown. */
 export const KINDS = Object.freeze(/** @type {const} */ (["companies", "inboxes", "people"]));
@@ -65,8 +70,30 @@ export const KINDS = Object.freeze(/** @type {const} */ (["companies", "inboxes"
 /** Each kind's table as the Clay tab names it. */
 export const TABLE_WORDS = Object.freeze({ companies: "Companies", inboxes: "General", people: "People" });
 
-/** Formula or waterfall columns whose definition may change in a recompile: the Outcome's new lines (C6 and C7). */
+/** Formula or waterfall columns whose definition may change in a recompile: the Outcome's new lines (C6 and C7, then C8's). */
 export const RECOMPILE_ALLOWED = Object.freeze({ companies: Object.freeze(["company_outcome"]), inboxes: Object.freeze([]), people: Object.freeze([]) });
+
+/**
+ * New paid columns a recompile may add (C8): the Facebook steps' page search, page read and write-to, each only while
+ * it carries the facebook_emails switch (compiled with it, so a client off skips it and nothing is paid). Any other
+ * new paid column, or one of these without the switch, is refused as before.
+ */
+export const RECOMPILE_NEW_PAID = Object.freeze({
+  companies: Object.freeze({ keys: Object.freeze(["facebook_search", "facebook_page_contact", "facebook_email_write_to"]), flag: FACEBOOK_FLAG }),
+});
+
+/**
+ * May a recompile add this new column? A free one (or an input or formula) always; a paid one only when it is one of
+ * RECOMPILE_NEW_PAID's for its table and carries their switch.
+ *
+ * @param {Kind} kind
+ * @param {{ key: string, kind: string, action?: string | null, config?: Record<string, any> | null }} col  the compiled column
+ */
+export function newColumnAllowed(kind, col) {
+  if (col.kind !== "action" || isFreeAction(col.action)) return true;
+  const rule = /** @type {Record<string, { keys: readonly string[], flag: string } | undefined>} */ (RECOMPILE_NEW_PAID)[kind];
+  return Boolean(rule && rule.keys.includes(col.key) && Array.isArray(col.config?.flag) && col.config.flag.includes(rule.flag));
+}
 
 /** The fields whose change makes a paid column pay again or overwrite its answers. */
 const PAID_FIELDS = Object.freeze(["kind", "action", "config", "inputs", "run_if", "phase"]);
@@ -146,13 +173,16 @@ export async function pipelineClients(db, { tags = null, except = null } = {}) {
  * @param {Kind} kind
  * @param {Awaited<ReturnType<typeof diffTemplateColumns>>} d
  * @param {string | null} id  the table's id (null: not made yet)
+ * @param {Array<Record<string, any>>} cols  the kind's compiled columns (compileTemplates): a new paid column is allowed
+ *   only as newColumnAllowed says, by its compiled switch
  * @returns {Pick<ClientPlan, "refusals" | "added" | "free" | "allowed" | "cosmetic" | "pruned" | "changes">}
  */
-function sortDiff(kind, d, id) {
+function sortDiff(kind, d, id, cols) {
   /** @type {Pick<ClientPlan, "refusals" | "added" | "free" | "allowed" | "cosmetic" | "pruned" | "changes">} */
   const s = { refusals: [], added: [], free: [], allowed: [], cosmetic: [], pruned: [], changes: 0 };
   for (const a of d.added) {
-    if (a.kind === "action" && !isFreeAction(a.action)) s.refusals.push({ kind, key: a.key, why: "new_paid", action: a.action });
+    const col = cols.find((c) => c.key === a.key) ?? a;
+    if (!newColumnAllowed(kind, col)) s.refusals.push({ kind, key: a.key, why: "new_paid", action: a.action });
     else s.added.push({ kind, key: a.key, column: a.kind, action: a.action });
   }
   for (const p of d.pruned) s.refusals.push({ kind, key: p.key, why: "pruned", cells: p.cells, action: p.action });
@@ -224,7 +254,7 @@ export async function planClient(db, tag, { settings = null, kinds = KINDS } = {
   for (const kind of KINDS) {
     const id = tables.find((x) => x.kind === PIPELINE_TEMPLATES[kind].kind && x.template === PIPELINE_TEMPLATES[kind].template)?.id ?? null;
     plan.tables[kind] = id;
-    const s = sortDiff(kind, await diffTemplateColumns(db, id, cols[kind]), id);
+    const s = sortDiff(kind, await diffTemplateColumns(db, id, cols[kind]), id, cols[kind]);
     if (!chosen.includes(kind)) {
       plan.unchosen[kind] = { refusals: s.refusals, changes: s.changes };
       continue;

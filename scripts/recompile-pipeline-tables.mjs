@@ -38,10 +38,11 @@
 //           tables written as ensurePipelineTables() writes them
 //           (ensurePipelineKinds(), which ensurePipelineTables() is with all
 //           three). It refuses (exit 2), whatever the kinds, until the
-//           enrichment worker running lists company_records and
-//           general_search (the new worker is uploaded first: it runs the
-//           "Duplicate of" step and reads the Outcome's "Searched before,
-//           nothing found"), and while the database and its WAL take
+//           enrichment worker running lists company_records, general_search
+//           and facebook_emails (the new worker is uploaded first: it runs the
+//           "Duplicate of" step, reads the Outcome's "Searched before,
+//           nothing found" and knows the Facebook steps, C8, which the
+//           recompile adds switched off), and while the database and its WAL take
 //           company_pipeline.bulk_write_limit_gib (118 GiB) or more. Rows are
 //           not worked again and no cell is touched: the next pass of each
 //           row reuses its saved answers. Safe to run again: a client whose
@@ -56,18 +57,20 @@
 import pg from "pg";
 import { checkHeadroom } from "./lib/enrich/headroom.mjs";
 import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
+import { FACEBOOK_CAPABILITY } from "./lib/enrich/facebook.mjs";
 import { applyRecompile, chosenKinds, describePlan, KINDS, kindTables, planRecompile, refusalLines, TABLE_WORDS } from "./lib/enrich/recompile.mjs";
 import { GENERAL_SEARCH_CAPABILITY } from "./lib/enrich/search-ledger.mjs";
 import { readSettings } from "./lib/enrich/settings.mjs";
 import { workerHasCapability } from "./lib/enrich/worker-check.mjs";
 
 /**
- * What the worker must list before --apply: it runs the "Duplicate of" step the recompile adds, and the 3-month
- * general email rule whose taken answers the Outcome's new line reads.
+ * What the worker must list before --apply: it runs the "Duplicate of" step the recompile adds, the 3-month general
+ * email rule whose taken answers the Outcome's new line reads, and the Facebook steps (C8) the recompile adds.
  */
 const REQUIRED = Object.freeze([
   { capability: COMPANY_RECORDS_CAPABILITY, what: 'the "Duplicate of" step' },
   { capability: GENERAL_SEARCH_CAPABILITY, what: "the 3-month general email rule" },
+  { capability: FACEBOOK_CAPABILITY, what: "the Facebook steps" },
 ]);
 
 const argv = process.argv.slice(2);

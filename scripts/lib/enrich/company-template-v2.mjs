@@ -22,7 +22,11 @@
 // 164: the engine records each search against the company and, within the
 // days, a row takes the recorded answer instead of searching again;
 // search-ledger.mjs), C#34 and C#36 (each address its own row of the General
-// table), then the people side (people_at_company; with the AI searches on, C#41,
+// table), the Facebook steps (ours, C8: behind the facebook_emails switch; for a
+// row C#36 wrote no address for, the location's own Facebook page found and
+// read through AnyAPI, and its email written to the General table by C#36
+// compiled a second time: facebook-actions.mjs), then the people side
+// (people_at_company; with the AI searches on, C#41,
 // C#48, C#50, C#56 and their write-tos). C#41 and C#56 wait for a people run to
 // settle their track with nobody found (an AI Ark people run, or Clay's run 2
 // asking about the company role by role: people_at_company's sources), except
@@ -36,6 +40,7 @@ import { PEOPLE_INPUT_KEYS, PEOPLE_REFS, PEOPLE_WRITERS, PEOPLE_WRITTEN_KEYS, wr
 import { INBOX_REFS } from "./inbox-template.mjs";
 import { PAGE_READ_COLUMNS } from "./page-read.mjs";
 import { DUPLICATE_COLUMN, DUPLICATE_FLAG } from "./company-records.mjs";
+import { FACEBOOK_FLAG } from "./facebook.mjs";
 
 export const COMPANY_TEMPLATE_V2 = "companies_v2";
 /** The same name as phase 1's table: a client with a companies_v1 table is refused until the owner decides (D24). */
@@ -138,12 +143,53 @@ export const COMPANY_INPUT_KEYS_V2 = Object.freeze([
 const PEOPLE = ["people_pipeline"];
 const AI_SEARCH = ["people_pipeline", "ai_searches"];
 
+// ── The Facebook steps (C8, behind the facebook_emails switch) ──────────────
+
+/** The six Facebook columns, in order, right after C#36. */
+export const FACEBOOK_COLUMN_KEYS = Object.freeze([
+  "facebook_link", "facebook_search", "facebook_page", "facebook_page_contact", "facebook_email", "facebook_email_write_to",
+]);
+/** The key AnyAPI's two steps run with (anyapi.mjs; pipeline-actions.mjs OPTIONAL_KEYS). */
+export const FACEBOOK_KEY_ENV = "ANYAPI_API_KEY";
+/** The shared memory of the two AnyAPI steps: a search 90 days ("email"), a page's read a year ("website"). */
+export const FACEBOOK_MEMORY = Object.freeze({
+  search: Object.freeze({ memory: "facebook_search_v1", memory_days: "email" }),
+  page: Object.freeze({ memory: "facebook_page_contact_v1", memory_days: "website" }),
+});
+
+/**
+ * The rows the Facebook steps run on, on every one of the six: the company passes the client's rules (C#17), is safe
+ * to run (C#13: not never contact, no named people held), holds no usable general inbox (T#25) and no first general
+ * email (C#30's place), is not a duplicate (C6), has a city and a state, and C#36 wrote no address. Exactly the rows
+ * whose outcome would otherwise be "No working website", "Searched before, nothing found" or "No general email
+ * found". In strict mode a failed or waiting C#31, C#32, C#34 or C#36 makes these columns fail or wait with it.
+ */
+export const FACEBOOK_ELIGIBLE = [
+  "{{passes_filters}} === true",
+  "{{safe_to_run}} === true",
+  "!{{held_usable}}",
+  "!{{first_general_email}}",
+  `!{{${DUPLICATE_COLUMN}}}?.row_id`,
+  "!!{{use_city}}",
+  "!!{{use_state}}",
+  "!({{general_email_write_to}}?.written > 0)",
+].join(" && ");
+
+/** The page search's query, as the 12-16 test sent it: "<company> <city> <ST> facebook", single spaces. */
+export const FACEBOOK_QUERY = `[{{company}}, {{use_city}}, {{use_state}}, "facebook"].map((x) => String(x ?? "").trim()).filter(Boolean).join(" ").replace(/\\s+/g, " ")`;
+
+/** C#36's references for its second compile: C#34's place read from facebook_email, every other one as C#36 reads it. */
+export const FACEBOOK_WRITE_REFS = Object.freeze({ 34: "facebook_email" });
+
 /**
  * The computed columns, in order. from: "C#n" (compiled from the original),
  * "G#n" (an instance of an inbox original, D8), "T#n" (phase 1's own column,
  * unchanged) or null (ours). Our own formulas are given in full.
  *
- * @type {ReadonlyArray<import("./compile-original.mjs").ColumnSpec & { formula?: string, note?: string, run_if?: string, inputs?: Record<string, string> }>}
+ * instance_refs (the Facebook write-to, C8): the original is compiled a second time with these references replacing
+ * the template's own (C#36 reading facebook_email where it reads C#34).
+ *
+ * @type {ReadonlyArray<import("./compile-original.mjs").ColumnSpec & { formula?: string, note?: string, run_if?: string, inputs?: Record<string, string>, instance_refs?: Record<number, string> }>}
  */
 export const COMPANY_COLUMNS_V2 = Object.freeze([
   {
@@ -207,6 +253,39 @@ export const COMPANY_COLUMNS_V2 = Object.freeze([
   { key: "email_extraction_claygent_2", from: "C#32", kind: "action", action: "ai_web", model_setting: "email_extraction_claygent_2", tool: "web_search" },
   { key: "extract_urls_and_emails_from_text", from: "C#34", change: true, kind: "action", action: "find_emails_in_text", note: "A named stand-in for Clay's tool (D38): emails only, each tagged with where it was found." },
   { key: "general_email_write_to", from: "C#36", kind: "action", action: "write_to_table", note: "Each address its own row of the General table, mapping verbatim, at most company_pipeline.inboxes_per_company." },
+  // C8: cheapest first. Always in the template (switched off, a client off skips them), so a later switch never prunes
+  // them with their cells.
+  {
+    key: "facebook_link", from: null, kind: "action", action: "facebook_link", flag: [FACEBOOK_FLAG],
+    run_if: FACEBOOK_ELIGIBLE,
+    inputs: { company: "{{company}}", website: "{{website}}", redirect: "{{check_if_url_is_valid}}?.url", domain: "{{use_domain}}", source: "{{source}}" },
+  },
+  {
+    key: "facebook_search", from: null, kind: "action", action: "anyapi_google_search", flag: [FACEBOOK_FLAG], key_env: FACEBOOK_KEY_ENV,
+    run_if: `${FACEBOOK_ELIGIBLE} && !{{facebook_link}}?.url`,
+    inputs: { query: FACEBOOK_QUERY, memory_key: `(${FACEBOOK_QUERY}).toLowerCase()` },
+    config: { ...FACEBOOK_MEMORY.search },
+  },
+  {
+    key: "facebook_page", from: null, kind: "action", action: "facebook_page_pick", flag: [FACEBOOK_FLAG],
+    run_if: `${FACEBOOK_ELIGIBLE} && (!!{{facebook_link}}?.url || !!{{facebook_search}})`,
+    inputs: { company: "{{company}}", city: "{{use_city}}", state: "{{use_state}}", link: "{{facebook_link}}", search: "{{facebook_search}}" },
+  },
+  {
+    key: "facebook_page_contact", from: null, kind: "action", action: "anyapi_page_contact", flag: [FACEBOOK_FLAG], key_env: FACEBOOK_KEY_ENV,
+    run_if: `${FACEBOOK_ELIGIBLE} && !!{{facebook_page}}?.url`,
+    inputs: { page: "{{facebook_page}}?.url", memory_key: "{{facebook_page}}?.page_key" },
+    config: { ...FACEBOOK_MEMORY.page },
+  },
+  {
+    key: "facebook_email", from: null, kind: "action", action: "facebook_email_check", flag: [FACEBOOK_FLAG],
+    run_if: `${FACEBOOK_ELIGIBLE} && (!!{{facebook_page_contact}} || (!!{{facebook_page}} && !{{facebook_page}}?.url))`,
+    inputs: { company: "{{company}}", city: "{{use_city}}", state: "{{use_state}}", phone: "{{phone}}", page: "{{facebook_page}}", contact: "{{facebook_page_contact}}" },
+  },
+  {
+    key: "facebook_email_write_to", from: "C#36", kind: "action", action: "write_to_table", flag: [FACEBOOK_FLAG], name: "Facebook email to General",
+    instance_refs: FACEBOOK_WRITE_REFS,
+  },
   {
     key: "people_at_company", from: null, kind: "action", action: "people_at_company", flag: PEOPLE,
     run_if: "{{passes_filters}} && !{{never_contact}}",
@@ -283,6 +362,18 @@ export const DUPLICATE_ROW_OUTCOME = "Duplicate of another row";
  */
 export const SEARCHED_BEFORE_OUTCOME = "Searched before, nothing found";
 
+/**
+ * C8: the Facebook steps' four outcomes, right after "General emails sent to checks" (so a row whose own page gave an
+ * address says so rather than "No working website"). They apply only when the steps ran: a row switched off, skipped
+ * for the key or not eligible keeps its outcome.
+ */
+export const FACEBOOK_OUTCOMES = Object.freeze({
+  sent: "Facebook email sent to checks",
+  rejected: "Facebook page not this location's",
+  no_email: "No email on its Facebook page",
+  no_page: "No Facebook page found",
+});
+
 /** The company's own result (ours), the first that applies. The projection adds what its inboxes and people found. */
 export const COMPANY_OUTCOMES = Object.freeze([
   "Outside the client's area",
@@ -295,6 +386,10 @@ export const COMPANY_OUTCOMES = Object.freeze([
   "General inbox already in the database",
   "People already in the database",
   "General emails sent to checks",
+  FACEBOOK_OUTCOMES.sent,
+  FACEBOOK_OUTCOMES.rejected,
+  FACEBOOK_OUTCOMES.no_email,
+  FACEBOOK_OUTCOMES.no_page,
   "No working website",
   SEARCHED_BEFORE_OUTCOME,
   "No general email found",
@@ -317,6 +412,10 @@ const COMPANY_OUTCOME_LINES = Object.freeze([
   `: {{held_usable}} ? "General inbox already in the database"`,
   `: {{held_people}}?.count > 0 ? "People already in the database"`,
   `: {{general_email_write_to}}?.written > 0 ? "General emails sent to checks"`,
+  `: {{facebook_email_write_to}}?.written > 0 ? "${FACEBOOK_OUTCOMES.sent}"`,
+  `: {{facebook_email}}?.verdict === "rejected" ? "${FACEBOOK_OUTCOMES.rejected}"`,
+  `: {{facebook_email}}?.verdict === "no_email" ? "${FACEBOOK_OUTCOMES.no_email}"`,
+  `: {{facebook_email}}?.verdict === "no_page" ? "${FACEBOOK_OUTCOMES.no_page}"`,
   `: (!{{use_website}} || /^n\\/?a\\.?$/i.test(String({{use_website}}))) ? "No working website"`,
   `: ({{email_extraction_claygent_2}} ? {{email_extraction_claygent_2}}?.reused_search : {{email_extraction_claygent}}?.reused_search)?.found === false ? "${SEARCHED_BEFORE_OUTCOME}"`,
   `: "No general email found"`,
@@ -472,6 +571,31 @@ const OURS = {
       "Another row of this client with the same name, city and state (the street doesn't count; with no name, the same website, city and state; with no city or state, the same name and the same website) is the company's own row: this row reads \"Duplicate of row N\" and makes no paid step, and an answer it already has is kept. The first row worked that passes the client's rules is the company's own row; a row that passes takes over from one deleted or stopped with an error, and the rows marked under a company are worked again when its own row stops passing or changes. A reviewer can split a company (\"not the same company\"). Switched off: company_duplicates while the client is not on the duplicate check. Nothing is deleted.",
   },
   held_people: { name: "People held in the database", data_type: "json", provider: "Lead database" },
+  facebook_link: {
+    name: "Facebook link", data_type: "json", provider: "Free",
+    description:
+      "C8, behind the facebook_emails switch. A Facebook page the row already points at, free: its website on record (a Google Maps listing's), the page its website redirects to (the website check), or a link the email searches' page read found on the company's own site (only when the site is the business's own and the link names the company, or is its only one). Empty, with what was looked at, when there is none.",
+  },
+  facebook_search: {
+    name: "Facebook page search", data_type: "json", provider: "AnyAPI",
+    description:
+      "C8. Only with no free link: AnyAPI's google.search for \"<company> <city> <ST> facebook\", at most $0.0009 a call, the first 10 results kept. Needs ANYAPI_API_KEY (without it, skipped and read as empty), and one of the day's AnyAPI calls (none while the cap is 0: it waits). Remembered 90 days for every row and client with the same name, city and state.",
+  },
+  facebook_page: {
+    name: "Facebook page", data_type: "json", provider: "Free",
+    description:
+      "C8. The page to read: the free link, else the first search result that is a Facebook page whose title names the company and the city followed by its state (\"Springfield, IL\", never \"Springfield Ave\" or another state's). No page, with why, when no result passes.",
+  },
+  facebook_page_contact: {
+    name: "Facebook page contact", data_type: "json", provider: "AnyAPI",
+    description:
+      "C8. That one page's contact details from AnyAPI's facebook.page_contact, at most $0.0012 a call (email, phone, website, address, category). Facebook's \"no such page\" and AnyAPI's refusal of a link cost nothing and are kept too. Remembered a year per page, for every row and client.",
+  },
+  facebook_email: {
+    name: "Facebook email check", data_type: "json", provider: "Free",
+    description:
+      "C8. The location check: rejected when the page's name does not name the company, when its address is another place's (a matching phone passes both), or when a company in another city already has the address as its general email (a brand or head-office address). Else the address, for the General table, found in facebook.",
+  },
   people_at_company: { name: "People at the company", data_type: "json", provider: "AI Ark" },
   company_outcome: { name: "Outcome", data_type: "text", formula: COMPANY_OUTCOME_FORMULA, description: "The company's own result. The Companies tab shows what its inboxes and people found when it is listed." },
   fit_score: { name: "Fit score", data_type: "number", provider: "OpenAI" },
@@ -518,6 +642,19 @@ export function companyColumnsV2(originals) {
     // variant don't, and their C#17 does not read it.
     const at = parseFrom(spec.from);
     if (spec.optional && at && !originals.has(`${at.kind}:${at.position}`)) continue;
+    if (spec.instance_refs) {
+      // C8: C#36 compiled a second time, its mapping, object paths and inboxes cap its own, every reference it makes
+      // read as C#36 reads it but C#34's, which reads facebook_email; its own run condition kept, and the Facebook
+      // rows' condition with it. No Clay field id: no table holds two columns with one.
+      const mapped = refMap(originals, "companies", { ...COMPANY_REFS, ...spec.instance_refs });
+      const why = "The Facebook rows' condition (C8) added to its own.";
+      const row = compileColumn({ ...spec, changes: [{ in: "run_if", and: FACEBOOK_ELIGIBLE, why }] }, originals, { own: mapped, targets, cellFor: writeToCell });
+      const description =
+        `C8: ${spec.from}'s write to the General table compiled a second time, its mapping as C#36's, reading facebook_email where C#36 reads C#34. ${why} ` +
+        "Writes the address the Facebook steps accepted as its own General row (found in facebook), checked there like every general address.";
+      rows.push({ ...row, clay_field_id: null, description });
+      continue;
+    }
     if (String(spec.from ?? "").startsWith("T#")) {
       const p = PHASE1[spec.key];
       if (!p) throw new Error(`No phase 1 column ${spec.key}`);

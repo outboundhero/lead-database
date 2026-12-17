@@ -30,8 +30,8 @@ import { SERVICE_AREA_COLUMN } from "./people-template.mjs";
 export const INBOX_TEMPLATE = "inboxes_v1";
 export const INBOX_TABLE_NAME = "General (pipeline)";
 
-/** found_in: where C#34 found the address. */
-export const INBOX_FOUND_IN = Object.freeze(["database", "aiark", "claygent_1", "claygent_2"]);
+/** found_in: where C#34 found the address, or "facebook": the company's own Facebook page (C8, its C#36 instance). */
+export const INBOX_FOUND_IN = Object.freeze(["database", "aiark", "claygent_1", "claygent_2", "facebook"]);
 
 /** Row key of an inbox row. */
 export const inboxRowKey = (companyRowId, email) => `w:${companyRowId}:${String(email).trim().toLowerCase()}`;
@@ -59,7 +59,7 @@ export const INBOX_INPUTS = Object.freeze([
   { key: "company", from: "G#12", description: "C#5 company." },
   { key: "additional_category", from: "G#10", description: "C#66: always empty." },
   { key: "company_row", from: null, description: "The company row's id (enrich_rows.id of the client's Companies (pipeline) table), as text." },
-  { key: "found_in", from: null, description: "database, aiark, claygent_1 or claygent_2: where C#34 found the address (shown only)." },
+  { key: "found_in", from: null, description: "database, aiark, claygent_1 or claygent_2: where C#34 found the address; facebook: the company's own Facebook page (C8). Shown only." },
 ]);
 
 export const INBOX_INPUT_KEYS = Object.freeze(INBOX_INPUTS.map((c) => c.key));
