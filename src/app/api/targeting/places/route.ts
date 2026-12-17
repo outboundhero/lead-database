@@ -13,7 +13,7 @@ import { readPlacesFeed } from "@/lib/targeting/places-feed";
 // database's own rule, and terms_rule, the name of that rule: "contains"
 // (every term anywhere in the text) until the flip setting (the enrich_settings
 // row places_feed, {"terms_rule": "short-whole-word-5"}) names the client term
-// rule of migration 164 (a term of 5 characters or fewer as a whole word, a
+// rule of migration 163 (a term of 5 characters or fewer as a whole word, a
 // longer one anywhere). Read only: three SELECTs (that setting,
 // client_targeting, the geo lookup) in one READ ONLY transaction
 // (src/lib/targeting/places-feed.ts, where the payload, its ref_id, the rules

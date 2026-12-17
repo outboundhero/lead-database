@@ -62,7 +62,7 @@ export interface EmailContainsFilter {
 }
 
 // The Category search's modes: MatchMode, and "rule", the client term rule
-// (migration 164, fn_exclusion_term_regex): a term of 5 characters or fewer
+// (migration 163, fn_exclusion_term_regex): a term of 5 characters or fewer
 // as a whole word, a longer one anywhere, exactly as the push gate matches a
 // client's terms. Selecting a client sets it (APPLY_CLIENT_TARGETING), so the
 // Leads view, its exports and its pushes match the client's terms as the gate

@@ -12,7 +12,7 @@
 //   col M = Exclusion industries & keywords     -> exclude_industries (taxonomy)
 //                                                  + exclude_keywords, merged into
 //                                                  exclude_terms (the client term
-//                                                  rule, migration 164)
+//                                                  rule, migration 163)
 //   col O = Inclusion locations (ZIPs/counties/ -> include_locations [{country,state,city}]
 //           cities+states/radius prose)            validated against the geo reference
 //
@@ -111,7 +111,7 @@ const TEXT_MODEL = process.env.TARGETING_TEXT_MODEL || "gpt-4o";
 // sheet on every run (the cron is every six hours) and the sheet has no column
 // for these, so a row edited directly in the database would lose them silently.
 //
-// Matched by the client term rule like every other exclusion (migration 164,
+// Matched by the client term rule like every other exclusion (migration 163,
 // fn_exclusion_term_regex): each of these has 6 characters or more, so it
 // matches anywhere in the text, and "cleaning" catches "Cleaning", "cleanings",
 // "ABC Cleaning Co" and "Drycleaning" (migration 093's reason).
@@ -416,7 +416,7 @@ Return JSON keyed by each client's tag EXACTLY as it appears before the colon in
 
 // The client's own exclusion prompt (written for ChatGPT), with one rule of
 // ours: 10 (2026-12-17) teaches the client term rule every list is matched by
-// (migration 164; WHOLE_WORD_MAX in scripts/lib/enrich/client-checks.mjs). A
+// (migration 163; WHOLE_WORD_MAX in scripts/lib/enrich/client-checks.mjs). A
 // keyword of 5 characters or fewer only matches a whole word, so a list must
 // hold compound spellings itself ("pub" no longer catches "brewpub") and
 // Google's own category spellings, and no bare generic word ("barber" still

@@ -11,7 +11,7 @@
 // has a city, state and country.
 //
 // Stop the enrichment worker first — it would race this script for the runs.
-// Migration 164 (the client term rule) must be in the local database: C's
+// Migration 163 (the client term rule) must be in the local database: C's
 // oracle and the send gate both use fn_exclusion_term_regex.
 // Migration 162 (city aliases, accents) must be in it too: 162 is on main now
 // and the local database keeps it applied (scripts/fixtures/migration-162.mjs
@@ -3260,7 +3260,7 @@ async function partC({ r1 }) {
   const excl = await CLIENT_ACTIONS.client_exclusions.run({ inputs: { company: "Bistro Holdings", title: "Owner" }, table: { client_tag: TAG }, db: pool });
   check("a term of 6 characters or more anywhere in the company name", excl.status === "done" && /bistro/.test(excl.display));
   const sub = await CLIENT_ACTIONS.client_exclusions.run({ inputs: { company: "Barbershop Supply", title: "Owner" }, table: { client_tag: TAG }, db: pool });
-  check('"bar" no longer catches "Barbershop": a term of 5 characters or fewer is a whole word (migration 164, as the database does)',
+  check('"bar" no longer catches "Barbershop": a term of 5 characters or fewer is a whole word (migration 163, as the database does)',
     !/"bar"/.test(sub.display ?? ""), JSON.stringify(sub));
   const bar = await CLIENT_ACTIONS.client_exclusions.run({ inputs: { company: "Joe's Bar", title: "Owner" }, table: { client_tag: TAG }, db: pool });
   check('... and still catches "Joe\'s Bar"', bar.status === "done" && bar.display === '"bar" in the company name' && /as a whole word/.test(bar.note), JSON.stringify(bar));
@@ -3672,7 +3672,7 @@ async function companyText() {
     const r = await excluded({ company: "Northgate Realty", description });
     check(`description "${description}" is excluded: "${term}" is a word in it`, r.status === "done" && r.display === `"${term}" in the company description`, JSON.stringify(r));
   }
-  // The name and the industry follow the send gate's rule (migration 164): a term of 5 characters or fewer is a
+  // The name and the industry follow the send gate's rule (migration 163): a term of 5 characters or fewer is a
   // whole word there too, so "Republic Holdings" and "Public Safety" are clear and "Joe's Pub & Grill" is not.
   const named = [
     [{ company: "Republic Holdings" }, null],

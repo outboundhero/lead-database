@@ -253,7 +253,7 @@ scrollers (`max-h-[40vh] overflow-y-auto` on long lists) still compose fine.
 | `fn_lead_column_values(p_filters, p_column, p_search, p_limit, p_scan_cap)` | Per-column filter dropdown values (088); 20-name allowlist, `'__BLANK__'` sentinel | 25s |
 | `fn_export_leads(p_filters, p_cursor, p_limit, p_skip)` | Export — enforces `validation_status IN ('valid','catch_all') AND is_bounced = false` (migration 033) | 300s |
 | `fn_lead_filter_conditions(p_filters)` | Shared WHERE builder — browse/export gate, suppression escapable | n/a |
-| `fn_client_eligibility_conditions(...)` | Client send gate — suppression NOT escapable, exclusions match by the client term rule (164: 5 characters or fewer as whole words, longer anywhere; CONTAINS from 093) | n/a |
+| `fn_client_eligibility_conditions(...)` | Client send gate — suppression NOT escapable, exclusions match by the client term rule (163: 5 characters or fewer as whole words, longer anywhere; CONTAINS from 093) | n/a |
 | `fn_sync_companies(p_propagate_limit)` | Upsert companies → seed → propagate; **call in a loop** until under the limit | bounded |
 | `fn_dashboard_stats()` | Full GROUP BY for dashboard | 300s |
 | `fn_refresh_filter_cache()` | Repopulates `filter_options_cache` | 300s |
@@ -2411,7 +2411,7 @@ Detail worth carrying forward from these:
   "Barbershop" (~34,000 leads that whole-word kept). That is the client's call, so
   that they get `"cleaning"` catching "drycleaning"/"CleaningCo" for competitor
   exclusion. `fn_commercial_cleaning_condition` deliberately stays **whole-word**
-  for its 230 job titles. **Since 164 only terms of 6 characters or more match
+  for its 230 job titles. **Since 163 only terms of 6 characters or more match
   anywhere;** a term of 5 or fewer is a whole word again ("The client term rule").
 
 ---
@@ -2855,7 +2855,7 @@ before.
   sheet again and the next sync; New York, the Bronx and an accent through the
   Rules dialog and the sheet sync (N).
 
-## The client term rule (migration 164, 2026-12-17; placeholder number)
+## The client term rule (migration 163, 2026-12-17)
 
 One rule for every matcher of a client's exclusion and inclusion terms
 (`client_targeting.exclude_terms`, `include_terms`):
@@ -2878,7 +2878,7 @@ One rule for every matcher of a client's exclusion and inclusion terms
 | Matcher | Where |
 |---|---|
 | The push gate and everything that reads it (push worker, send-preview, push-batch, forecast, stats, availability, coverage, top-up, validation refill, campaign refill and cap trim, question variables, fit push, lead sharing) | `fn_client_eligibility_conditions`: `string_agg('(' \|\| fn_exclusion_term_regex(x) \|\| ')', '\|')` on its six columns |
-| The Leads page | `fn_lead_filter_conditions`: `categorySearch` takes a third mode, `'rule'` (`includeMode`, `excludeMode` or `matchMode`), one `fn_exclusion_term_regex` alternation on its seven columns; `'contains'` and `'exact'` are unchanged. Picking a client sets `'rule'` on each Category side its terms fill, if the side was empty (`APPLY_CLIENT_TARGETING` in `src/lib/hooks/use-filters.ts`; deselecting takes it back off a side it empties); the chip shows it as "Client rule", and `normalizeFilterState` keeps it for the Category search only. So the count, exports, send-preview, the direct push, push-batch and its worker match a client's terms as the gate does. Until 164 is applied the Leads filter reads `'rule'` as `'contains'`. A saved search or shared link keeps the modes it was saved with: one saved before this change matches its client's terms by `'contains'` until its Category sides are set to Client rule |
+| The Leads page | `fn_lead_filter_conditions`: `categorySearch` takes a third mode, `'rule'` (`includeMode`, `excludeMode` or `matchMode`), one `fn_exclusion_term_regex` alternation on its seven columns; `'contains'` and `'exact'` are unchanged. Picking a client sets `'rule'` on each Category side its terms fill, if the side was empty (`APPLY_CLIENT_TARGETING` in `src/lib/hooks/use-filters.ts`; deselecting takes it back off a side it empties); the chip shows it as "Client rule", and `normalizeFilterState` keeps it for the Category search only. So the count, exports, send-preview, the direct push, push-batch and its worker match a client's terms as the gate does. Until 163 is applied the Leads filter reads `'rule'` as `'contains'`. A saved search or shared link keeps the modes it was saved with: one saved before this change matches its client's terms by `'contains'` until its Category sides are set to Client rule |
 | The pipeline | `clientTermTest(term)` and `shortTermSource(term)` in `scripts/lib/enrich/client-checks.mjs`, through `companyTermHit` (the name and industry): `client_exclusions`, `client_inclusions` and the LinkedIn final check, so every row source and lead run |
 | The GMaps scraper (gmaps-ui, its G5) | Its own copy, picked by the places feed's `terms_rule`: `"contains"` (every term anywhere, as before) until the flip setting names `"short-whole-word-5"`, this rule. See "Places feed for the GMaps scraper" |
 
@@ -2927,9 +2927,9 @@ send `'rule'` for a picked client and keep exactly the made-up leads the gate ke
 `test-client-targeting` checks the page's modes without the database (both sides,
 hand-typed sides left alone, the trip through `normalizeFilterState`, deselecting).
 `test-fit` compares the gate with 093's body
-with 164's term helper swapped in, and `test-aiark`'s oracle and its name and industry
-checks follow the rule; both need 164 in the local database (`test-linkedin`'s check
-is pure). The local database lagged 141 on 2026-12-17, so apply 141 and 164 under the
+with 163's term helper swapped in, and `test-aiark`'s oracle and its name and industry
+checks follow the rule; both need 163 in the local database (`test-linkedin`'s check
+is pure). The local database lagged 141 on 2026-12-17, so apply 141 and 163 under the
 lock and put the two functions back afterwards (`pg_get_functiondef` before). Around
 the rule: `test-places-feed` (section U) checks the feed's `terms_rule`, its flip
 setting and that its contract names the word class and flags, `test-targeting-answers`
@@ -2995,8 +2995,8 @@ list as one alternation on six columns: locally, a 330-term list cost about 1.4 
    `[\p{L}\p{Nd}]` and the flags `"iu"`. It keeps matching by `"contains"` until the feed
    flips.
 2. **The push**, before the lists change and before the migration. Nothing in it waits
-   for 164: the Leads page's client prefill asks for `'rule'`, which the Leads filter
-   reads as `'contains'` until 164 is in (the gate's rule until then); the places feed
+   for 163: the Leads page's client prefill asks for `'rule'`, which the Leads filter
+   reads as `'contains'` until 163 is in (the gate's rule until then); the places feed
    sends `terms_rule: "contains"`, and no client's `terms_version` moves with it; the
    pipeline's `clientTermTest` runs only in the enrich-worker (no other service runs
    `client_exclusions`), uploaded by hand in step 6. Redeploy `client-sync` and
@@ -3029,7 +3029,7 @@ list as one alternation on six columns: locally, a 330-term list cost about 1.4 
    Rules dialog (the dry run names each list's terms), then run the dry run again.
 5. **The migration:** time the gate read-only on the largest clients first (the
    lookarounds roughly doubled the term-matching part of one client's count in the
-   2026-12-16 measurement), then apply 164 (renumbered at the push) in the SQL editor.
+   2026-12-16 measurement), then apply 163 in the SQL editor.
    The push gate, and everything that reads it, follows on its next cycle, and the
    Leads filter's `'rule'` takes effect for the page. Check, for two or three clients
    whose lists hold a short term: the Leads count with the client picked is above the
@@ -3125,7 +3125,7 @@ is in `src/lib/targeting/places-feed.ts`.
   has touched since goes out re-sorted, with the same terms (1 of 456 lists on
   the local copy). A client with none gets `[]`. `exclude_terms` is THE exclusion
   list: the send gate (`fn_client_eligibility_conditions`, the client term rule
-  since 164, contains from 093) and `client_exclusions` read it. The rule gmaps-ui
+  since 163, contains from 093) and `client_exclusions` read it. The rule gmaps-ui
   copies is `client_exclusions`' on a Maps row (`companyTermHit`): each term matched
   against the company name (its first non-empty `|` part, spaces collapsed) and the
   industry, there the place's Google category (a Maps row has no description, the
@@ -3134,7 +3134,7 @@ is in `src/lib/targeting/places-feed.ts`.
   that holds one, matched the same way; with none, every company passes.
 - **terms_rule (12-17):** how gmaps-ui must match both lists, the same for every
   client. `"contains"`: every term as a plain lower-case substring, the database's
-  rule from 093 until 164. `"short-whole-word-5"`: the client term rule (see "The
+  rule from 093 until 163. `"short-whole-word-5"`: the client term rule (see "The
   client term rule"): a term of 5 characters or fewer (the pipeline's
   `WHOLE_WORD_MAX`) as a whole word, plural "s" or "es", a longer one anywhere; built
   as the pipeline builds it (`[\p{L}\p{Nd}]` with the flags `"iu"`, a longer term by
@@ -4509,9 +4509,9 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   so the import takes them as `ImportConfig.extraFields`. Category stays empty.
   The company description stays in the pull's table, off the lead: the send gate reads
   `specific_industry` and the Leads page's exclusion filter also `company_overview`,
-  a term of 6 characters or more anywhere in the text (the client term rule, 164), so
+  a term of 6 characters or more anywhere in the text (the client term rule, 163), so
   "housing" would catch "warehousing" and refuse or hide the lead ("pub" caught
-  "public" there until 164).
+  "public" there until 163).
   Each person's result is the run table's `add_to_database` cell: running
   (being added), done (Added, or skipped with its reason), error (not stored;
   the next add retries). The engine never works that column (phase 4). A
@@ -5609,7 +5609,7 @@ score; `promotion.min_fit_score` is kept as stored and not read).
   `.fttest.example` domains, removed at the end; about 30 s). No network: OpenAI, Email
   Bison and Google's DNS answer from stubs, the removal worker and the re-push script run
   as child processes with a Bison stub. The rule exists only in memory; the suite checks
-  that with every switch off the counts, eligibility (against 093's body with 164's term
+  that with every switch off the counts, eligibility (against 093's body with 163's term
   helper), exports
   (against 050's), pushes and the AI Ark tab's auto-add list do not move. Promotion is
   switched on through the settings sheet's route and runs with no rule, no model, the

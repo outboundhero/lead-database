@@ -1,9 +1,6 @@
--- 164: one client term rule for every matcher of a client's exclusion and
--- inclusion terms (2026-12-17). PLACEHOLDER NUMBER: 162 and 163 are taken on
--- other branches, so renumber at push: the file name, the "164:" in the
--- messages below, and "migration 164" in scripts/lib/enrich/client-checks.mjs,
--- the tests (scripts/test-term-rule.mjs reads the number from the file name)
--- and CLAUDE.md.
+-- 163: one client term rule for every matcher of a client's exclusion and
+-- inclusion terms (2026-12-17). 163 is its final number (162 went to the city
+-- aliases).
 --
 -- The rule (fn_exclusion_term_regex, new). Case is ignored. A term of 5
 -- characters or fewer (every character of the trimmed term counts, spaces and
@@ -101,7 +98,7 @@ BEGIN
      AND h_filter IN ('12bff1a8d5ff68c171ebb08f31d974c5', '27b83e813e0c5146de587bff69e2ea47') THEN
     RETURN;
   END IF;
-  RAISE EXCEPTION '164: the live bodies differ from 127/141 (gate %, Leads filter %); rebase 164 on pg_get_functiondef first',
+  RAISE EXCEPTION '163: the live bodies differ from 127/141 (gate %, Leads filter %); rebase 163 on pg_get_functiondef first',
     h_elig, h_filter;
 END $$;
 
@@ -1145,15 +1142,15 @@ BEGIN
     ) AS v(term, txt, hit)
    WHERE (v.txt ~* public.fn_exclusion_term_regex(v.term)) IS DISTINCT FROM v.hit;
   IF bad IS NOT NULL THEN
-    RAISE EXCEPTION '164: the term rule answers these cases wrongly: %', bad;
+    RAISE EXCEPTION '163: the term rule answers these cases wrongly: %', bad;
   END IF;
   IF public.fn_exclusion_term_regex('') IS NOT NULL OR public.fn_exclusion_term_regex(E' \t ') IS NOT NULL
      OR public.fn_exclusion_term_regex(NULL) IS NOT NULL THEN
-    RAISE EXCEPTION '164: a blank term must give no regex';
+    RAISE EXCEPTION '163: a blank term must give no regex';
   END IF;
   IF public.fn_exclusion_term_regex('restaurants') IS DISTINCT FROM public.fn_regex_escape('restaurants')
      OR public.fn_exclusion_term_regex('shane co.') IS DISTINCT FROM public.fn_regex_escape('shane co.') THEN
-    RAISE EXCEPTION '164: a term of 6 characters or more must stay fn_regex_escape''s substring match';
+    RAISE EXCEPTION '163: a term of 6 characters or more must stay fn_regex_escape''s substring match';
   END IF;
 
   -- 2. Every client. The gate: the old conditions with only the term condition
@@ -1178,7 +1175,7 @@ BEGIN
                    ORDER BY i);
     got := public.fn_client_eligibility_conditions(c.tag);
     IF got IS DISTINCT FROM want THEN
-      RAISE EXCEPTION '164: the gate for % changed beyond its term condition', c.tag;
+      RAISE EXCEPTION '163: the gate for % changed beyond its term condition', c.tag;
     END IF;
     IF got IS DISTINCT FROM c.gate THEN
       n_changed := n_changed + 1;
@@ -1188,7 +1185,7 @@ BEGIN
                    WHERE NOT (e IS NOT DISTINCT FROM old_cond AND new_cond IS NULL)
                    ORDER BY i);
     IF public.fn_lead_filter_conditions(jsonb_build_object('applyClientTargeting', c.tag)) IS DISTINCT FROM want THEN
-      RAISE EXCEPTION '164: the Leads filter''s applyClientTargeting for % does not follow the gate', c.tag;
+      RAISE EXCEPTION '163: the Leads filter''s applyClientTargeting for % does not follow the gate', c.tag;
     END IF;
     IF public.fn_lead_filter_conditions(jsonb_build_object('categorySearch', jsonb_build_object(
          'include', to_jsonb(c.terms), 'exclude', to_jsonb(c.terms), 'includeMode', 'contains', 'excludeMode', 'contains'))) IS DISTINCT FROM c.contains_mode
@@ -1196,7 +1193,7 @@ BEGIN
          'include', to_jsonb(c.terms), 'exclude', to_jsonb(c.terms), 'includeMode', 'exact', 'excludeMode', 'exact'))) IS DISTINCT FROM c.exact_mode
        OR public.fn_lead_filter_conditions(jsonb_build_object('categorySearch', jsonb_build_object(
          'include', to_jsonb(c.terms), 'exclude', to_jsonb(c.terms), 'matchMode', 'exact'))) IS DISTINCT FROM c.match_mode THEN
-      RAISE EXCEPTION '164: the Leads filter''s contains or exact mode changed for %''s terms', c.tag;
+      RAISE EXCEPTION '163: the Leads filter''s contains or exact mode changed for %''s terms', c.tag;
     END IF;
     IF new_rx IS NOT NULL THEN
       got := public.fn_lead_filter_conditions(jsonb_build_object('categorySearch', jsonb_build_object(
@@ -1205,12 +1202,12 @@ BEGIN
               AND format(exc_tpl, new_rx, new_rx, new_rx, new_rx, new_rx, new_rx, new_rx) = ANY (got))
          OR public.fn_lead_filter_conditions(jsonb_build_object('categorySearch', jsonb_build_object(
               'include', to_jsonb(c.terms), 'exclude', to_jsonb(c.terms), 'matchMode', 'rule'))) IS DISTINCT FROM got THEN
-        RAISE EXCEPTION '164: the Leads filter''s rule mode does not give the gate''s alternation for %', c.tag;
+        RAISE EXCEPTION '163: the Leads filter''s rule mode does not give the gate''s alternation for %', c.tag;
       END IF;
     END IF;
   END LOOP;
   IF n_clients = 0 THEN
-    RAISE EXCEPTION '164: no client was checked';
+    RAISE EXCEPTION '163: no client was checked';
   END IF;
 
   -- 3. Both functions keep their owner, grants, volatility, settings and SECURITY DEFINER, and run the bodies written above.
@@ -1219,13 +1216,13 @@ BEGIN
    WHERE (p.proowner, p.provolatile, p.prosecdef, p.proconfig, p.proacl::text)
          IS DISTINCT FROM (a.proowner, a.provolatile, a.prosecdef, a.proconfig, a.acl);
   IF bad IS NOT NULL OR (SELECT count(*) FROM _term_rule_attrs) <> 2 THEN
-    RAISE EXCEPTION '164: the owner, grants or attributes changed for: %', coalesce(bad, 'a function that is missing');
+    RAISE EXCEPTION '163: the owner, grants or attributes changed for: %', coalesce(bad, 'a function that is missing');
   END IF;
   IF (SELECT md5(regexp_replace(btrim(p.prosrc), '\s+', ' ', 'g')) FROM pg_proc p
        WHERE p.oid = 'public.fn_client_eligibility_conditions(text)'::regprocedure) <> 'd1d7b53aba038bbf329bb1b4095b0fa4'
      OR (SELECT md5(regexp_replace(btrim(p.prosrc), '\s+', ' ', 'g')) FROM pg_proc p
           WHERE p.oid = 'public.fn_lead_filter_conditions(jsonb)'::regprocedure) <> '27b83e813e0c5146de587bff69e2ea47' THEN
-    RAISE EXCEPTION '164: the gate or the Leads filter does not run the body written here';
+    RAISE EXCEPTION '163: the gate or the Leads filter does not run the body written here';
   END IF;
 
   -- 4. The helper: IMMUTABLE, not SECURITY DEFINER, for postgres and service_role only.
@@ -1235,10 +1232,10 @@ BEGIN
      OR has_function_privilege('authenticated', 'public.fn_exclusion_term_regex(text)', 'EXECUTE')
      OR NOT has_function_privilege('service_role', 'public.fn_exclusion_term_regex(text)', 'EXECUTE')
      OR NOT has_function_privilege('postgres', 'public.fn_exclusion_term_regex(text)', 'EXECUTE') THEN
-    RAISE EXCEPTION '164: fn_exclusion_term_regex must be IMMUTABLE, owned by postgres and run by postgres and service_role only';
+    RAISE EXCEPTION '163: fn_exclusion_term_regex must be IMMUTABLE, owned by postgres and run by postgres and service_role only';
   END IF;
 
-  RAISE NOTICE '164: % clients checked; the term rule changed the gate of % of them', n_clients, n_changed;
+  RAISE NOTICE '163: % clients checked; the term rule changed the gate of % of them', n_clients, n_changed;
 END $$;
 
 COMMIT;

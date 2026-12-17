@@ -376,7 +376,7 @@ const A2_GEO = {
 // (the list's new terms, the shorter phrases they cover with, and what is left of
 // the room), the report's excludeTerms and competitors, the notes and `keywords`
 // changed. Fixture 2 sends no standard keywords and is byte for byte as before.
-// All three were taken again on 2026-12-17 (the client term rule, migration 164):
+// All three were taken again on 2026-12-17 (the client term rule, migration 163):
 // the one note on how the lead database matches the client's terms changed (a
 // term of 6 characters or more anywhere, a shorter one as a whole word), and with
 // the old note put back each answer hashes to its old snapshot.

@@ -5,7 +5,7 @@
 // Pure: no AI, no database, no network. The real prompts are read from the sync
 // script's source, so a reworded example line fails here instead of silently
 // turning the echo check off. The exclusion prompt is also held to the client
-// term rule (migration 164) its lists are matched by: its rule 10 names the
+// term rule (migration 163) its lists are matched by: its rule 10 names the
 // pipeline's whole-word limit (WHOLE_WORD_MAX), and its worked example holds
 // no bare generic word. And a reply's exclusion keywords are cleaned and
 // capped, never cut (cleanKeywords, EXCLUDE_KEYWORDS_MAX); test-client-location
@@ -56,7 +56,7 @@ const PLACES = exampleItems(promptText("CLIENT_LOCATION_PROMPT"), "returns:\n");
 check("the exclusion prompt's example holds its 22 terms", TERMS.size === 22, `got ${TERMS.size}: ${[...TERMS].join(", ")}`);
 check("from salon to wholesale bakery", TERMS.has("salon") && TERMS.has("wholesale bakery") && TERMS.has("homeowners association"));
 
-// The client term rule (migration 164): a term of WHOLE_WORD_MAX characters or fewer is a whole word, a longer one
+// The client term rule (migration 163): a term of WHOLE_WORD_MAX characters or fewer is a whole word, a longer one
 // matches anywhere. The prompt says so, and its example is a list that works under it.
 console.log("the exclusion prompt and the client term rule");
 const rule10 = EXCLUSION_PROMPT.slice(EXCLUSION_PROMPT.indexOf("\n10. "), EXCLUSION_PROMPT.indexOf("\n11. "));

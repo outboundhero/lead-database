@@ -265,7 +265,7 @@ export function filterReducer(state: FilterState, action: FilterAction): FilterS
         // the mode under a user's pre-existing terms would silently change what
         // those terms match.
         //
-        // "rule" is THE CLIENT TERM RULE (migration 164), the push gate's own
+        // "rule" is THE CLIENT TERM RULE (migration 163), the push gate's own
         // match for a client's terms (fn_exclusion_term_regex): a term of 5
         // characters or fewer as a whole word ("bar" catches "Sports Bars",
         // never "Barbershop"; "pub" never "Public"), a longer one anywhere, as
@@ -276,7 +276,7 @@ export function filterReducer(state: FilterState, action: FilterAction): FilterS
         // send-preview, the direct push, push-batch and its worker), and the
         // sending ones AND it with the gate, so in any other mode the Leads
         // view would disagree with the gate and its pushes would drop leads the
-        // gate lets through. Until 164 is applied the Leads filter reads "rule"
+        // gate lets through. Until 163 is applied the Leads filter reads "rule"
         // as "contains", which is the gate's rule until then.
         categorySearch: {
           ...state.categorySearch,

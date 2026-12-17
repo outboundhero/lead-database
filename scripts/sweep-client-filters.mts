@@ -69,8 +69,8 @@ async function main() {
            'city', jsonb_build_object('include',
               (select jsonb_agg(distinct e->>'city') from client_targeting t4, jsonb_array_elements(t4.include_locations::jsonb) e where t4.client_tag=$1),
               'exclude','[]'::jsonb,'includeMode','exact')),
-        -- the client's terms by the client term rule, as the page's client prefill sends them (migration 164;
-        -- a database without 164 reads 'rule' as 'contains', the push gate's rule there)
+        -- the client's terms by the client term rule, as the page's client prefill sends them (migration 163;
+        -- a database without 163 reads 'rule' as 'contains', the push gate's rule there)
         'categorySearch', jsonb_build_object('include',to_jsonb(coalesce(t.include_terms,'{}')),'exclude',to_jsonb(coalesce(t.exclude_terms,'{}')),
                                              'includeMode','rule','excludeMode','rule'),
         'commercialCleaning', true

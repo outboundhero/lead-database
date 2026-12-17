@@ -681,7 +681,7 @@ function partO3() {
   const wordPairs = [["Joe's Bar & Grill", "bar"], ["Barbershop", "bar"], ["City.gov services", ".gov"], ["Warehousing and Storage", "housing"], ["Quux-Gadget Emporium", "quux gadget"], ["Remote Sensing Labs", "Remote"]];
   check("it agrees with AI Ark's WORD match as the request builders model it (hasWords)",
     wordPairs.every(([t, kw]) => Boolean(companyKeywordHit({ company: t, industry: "", description: "" }, [kw.toLowerCase()])) === hasWords(t, kw)));
-  check("the client's sheet terms keep the lead database's match in the name and industry (migration 164: 5 characters or fewer as a whole word, longer anywhere)",
+  check("the client's sheet terms keep the lead database's match in the name and industry (migration 163: 5 characters or fewer as a whole word, longer anywhere)",
     companyTermHit({ company: "Acme", industry: "Public Safety", description: "" }, ["pub"]) === null &&
       companyTermHit({ company: "Barbershop Co", industry: "", description: "" }, ["bar"]) === null &&
       companyTermHit({ company: "Acme", industry: "Joe's Pub", description: "" }, ["pub"])?.label === "industry" &&

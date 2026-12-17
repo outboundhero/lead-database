@@ -83,7 +83,7 @@ function targetEntryLabel(e: LocationTargetEntry): string {
 
 // Tiny Contains/Exact toggle used beside Include/Exclude labels in the
 // tag-input chips (per-side match modes, migration 062). The Category chip
-// also offers "Client rule" (migration 164): the push gate's rule for a
+// also offers "Client rule" (migration 163): the push gate's rule for a
 // client's terms, which selecting a client sets.
 const MATCH_MODES = ["contains", "exact"] as const;
 const CATEGORY_MODES = ["contains", "exact", "rule"] as const;

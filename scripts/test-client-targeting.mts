@@ -166,11 +166,11 @@ async function main() {
     }
   }
 
-  // 7. The client term rule (migration 164). Picking a client must match its terms as the push gate does
+  // 7. The client term rule (migration 163). Picking a client must match its terms as the push gate does
   //    ("rule": 5 characters or fewer as whole words, longer anywhere), or every read built from the page's
   //    filters (the count, exports, send-preview, the direct push, push-batch) drops leads the gate lets
   //    through. Made-up terms; scripts/test-term-rule.mjs (C4) runs the same page code against the database.
-  console.log("\n── the client term rule on the Leads page (migration 164) ──");
+  console.log("\n── the client term rule on the Leads page (migration 163) ──");
   {
     const patch: TargetingPatch = {
       locations: { include: [], exclude: [] }, categorySearchInclude: ["spa"], keywordExclude: [], categorySearchExclude: ["bar", "pub", "cleaning"],

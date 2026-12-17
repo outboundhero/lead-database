@@ -25,7 +25,7 @@
 //
 // Each mirrors the database's own rule (fn_client_eligibility_conditions):
 // exclusion terms match the company name and industry by the term rule
-// (clientTermTest, migration 164: a term of 5 characters or fewer as a whole
+// (clientTermTest, migration 163: a term of 5 characters or fewer as a whole
 // word, a longer one anywhere in the text), cleaning titles match as whole
 // words, plural-tolerant, and a place counts only as the location resolver
 // (scripts/backfill-lead-locations.mjs) and then the gate would place it. The
@@ -100,7 +100,7 @@ export function wholeTermSource(term) {
   return `(?<![\\p{L}\\p{N}_])${escapeRx(term).replace(/\s+/g, "\\s+")}s?(?![\\p{L}\\p{N}_])`;
 }
 
-// ── The term rule (migration 164) ───────────────────────────────────────────
+// ── The term rule (migration 163) ───────────────────────────────────────────
 //
 // One rule for a client's exclusion and inclusion terms, shared by every
 // matcher: the send gate and the Leads page's client rule in SQL

@@ -10,7 +10,7 @@ import { cityKey } from "../../../scripts/lib/aiark/geo.mjs";
 // migration 078): gmaps-ui drops a scraped place by the very list the lead
 // database checks it against, with the database's own rule, instead of an
 // exclusion parse of its own. terms_rule names that rule (TERMS_RULES), so
-// gmaps-ui can ship the client term rule (migration 164) before the feed asks
+// gmaps-ui can ship the client term rule (migration 163) before the feed asks
 // for it: "contains" until the flip setting says otherwise (feedTermsRule).
 // Read only: the flip setting, one read of client_targeting and one lookup in
 // the geo reference, in a READ ONLY transaction. Nothing here writes.
@@ -47,8 +47,8 @@ export type FeedPlace = {
  * category (FeedClient.terms_rule). Case is ignored in both.
  *
  * - "contains": every term anywhere in the text, as a plain substring: the
- *   database's rule from migration 093 to 164, and what gmaps-ui did before G5.
- * - "short-whole-word-5": the client term rule (migration 164; CLAUDE.md "The
+ *   database's rule from migration 093 to 163, and what gmaps-ui did before G5.
+ * - "short-whole-word-5": the client term rule (migration 163; CLAUDE.md "The
  *   client term rule"; clientTermTest in scripts/lib/enrich/client-checks.mjs).
  *   A term of 5 characters or fewer (every character of the trimmed term)
  *   stands as a whole word: no letter or digit right before or right after it,

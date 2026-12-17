@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Checks for the client term rule (migration 164, 2026-12-17): one rule for
+// Checks for the client term rule (migration 163, 2026-12-17): one rule for
 // every matcher of a client's exclusion and inclusion terms. A term of 5
 // characters or fewer stands as a whole word (no letter or digit on either
 // side, one plural "s", or "es" after s, x, z, ch or sh; a run of spaces in the
@@ -39,7 +39,7 @@
 //
 // LOCAL DATABASE ONLY, under the shared local-database lock. Nothing is
 // committed: B and C run inside transactions that are rolled back, so the
-// local database is left as it was, whether or not 164 is applied to it.
+// local database is left as it was, whether or not 163 is applied to it.
 // Nothing reaches a network (fetch refuses every address).
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-term-rule.mjs
@@ -178,7 +178,7 @@ const web = {
 };
 const MIGRATION_FILE = readdirSync(new URL("../supabase/migrations/", import.meta.url)).find((f) => /^\d+_client_term_rule\.sql$/.test(f));
 const MIGRATION = MIGRATION_FILE ? source(`supabase/migrations/${MIGRATION_FILE}`) : "";
-const NUM = MIGRATION_FILE?.split("_")[0] ?? "164"; // a placeholder number until the push: its messages say "<NUM>: ..."
+const NUM = MIGRATION_FILE?.split("_")[0] ?? "163"; // its messages say "<NUM>: ..."
 check(`the migration file is there (${MIGRATION_FILE ?? "missing"})`, Boolean(MIGRATION));
 
 /** The helper's CREATE statement in the migration file, made a temporary function. */
@@ -338,18 +338,18 @@ const TAG = "TRTEST_";
     if (![gateLive, gateNew].includes(gateNow)) await db.query(statementOf(source("supabase/migrations/127_fit_gate.sql"), "fn_client_eligibility_conditions(p_tag text)"));
     if (![filterLive, filterNew].includes(filterNow)) await db.query(source("supabase/migrations/141_job_title_exclude_not_exists.sql"));
     const before = (await db.query(bodyMd5, ["public.fn_client_eligibility_conditions(text)"])).rows[0].h;
-    console.log(`        (local bodies: gate ${gateNow === gateLive ? "127's" : gateNow === gateNew ? "already 164's" : "brought to 127's"}, ` +
-      `Leads filter ${filterNow === filterLive ? "141's" : filterNow === filterNew ? "already 164's" : "brought to 141's"})`);
+    console.log(`        (local bodies: gate ${gateNow === gateLive ? "127's" : gateNow === gateNew ? "already 163's" : "brought to 127's"}, ` +
+      `Leads filter ${filterNow === filterLive ? "141's" : filterNow === filterNew ? "already 163's" : "brought to 141's"})`);
     /** One run of the migration in a savepoint: null, or the error it raised (and then nothing of it is kept). */
     const runMigration = async () => {
-      await db.query("SAVEPOINT m164");
+      await db.query("SAVEPOINT m163");
       try {
         await db.query(migrationBody());
         await db.query("DROP TABLE _term_rule_clients, _term_rule_before, _term_rule_attrs"); // ON COMMIT DROP: as a commit would
-        await db.query("RELEASE SAVEPOINT m164");
+        await db.query("RELEASE SAVEPOINT m163");
         return null;
       } catch (e) {
-        await db.query("ROLLBACK TO SAVEPOINT m164");
+        await db.query("ROLLBACK TO SAVEPOINT m163");
         return e.message;
       }
     };
