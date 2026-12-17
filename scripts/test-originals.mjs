@@ -190,8 +190,9 @@ function partA() {
       flags.current_employer === "linkedin_profile_reads" && flags.claygent === "personalisation" && flags.companys_website === "" && flags.email_extraction_claygent === "",
     JSON.stringify(flags));
   const keyed = Object.values(compiled).flat().filter((c) => c.config?.key_env);
-  check("the finders and Enrichley run by their key and never make a row wait",
-    keyed.length === 10 && keyed.every((c) => c.needs_env.length === 0 && ["FINDYMAIL_API_KEY", "PROSPEO_API_KEY", "ANYMAIL_FINDER_API_KEY", "ENRICHLEY_API_KEY"].includes(c.config.key_env)),
+  check("the finders, Enrichley and AnyAPI's two Facebook steps (C8) run by their key and never make a row wait",
+    keyed.length === 12 && keyed.every((c) => c.needs_env.length === 0 && ["FINDYMAIL_API_KEY", "PROSPEO_API_KEY", "ANYMAIL_FINDER_API_KEY", "ENRICHLEY_API_KEY", "ANYAPI_API_KEY"].includes(c.config.key_env)) &&
+      keyed.filter((c) => c.config.key_env === "ANYAPI_API_KEY").map((c) => c.key).join() === "facebook_search,facebook_page_contact",
     keyed.map((c) => `${c.key}:${c.config.key_env}`).join());
   const p48 = col("people", "find_work_email_anymail_finder");
   check("Anymail Finder's request as exported: method, URL and body compiled, the Authorization header left to the key",

@@ -965,7 +965,7 @@ async function partS({ tA, held }) {
   T.role = "admin";
   const got = await call(R.settings.GET);
   const caps0 = got.body?.value?.spend_caps?.vendor_calls_per_day;
-  check("the settings carry the four caps, each a whole number (0 until set)",
+  check("the settings carry the five caps (AnyAPI's too, C8), each a whole number (0 until set)",
     got.status === 200 && same(Object.keys(caps0 ?? {}).sort(), [...VENDOR_CAP_KEYS].sort()) && VENDOR_CAP_KEYS.every((k) => Number.isInteger(caps0[k])), JSON.stringify(caps0));
   check("the sheet's list is the worker's: the same keys, in order, with the same names",
     same(types.VENDOR_CAPS.map((v) => v.key), [...VENDOR_CAP_KEYS]) && types.VENDOR_CAPS.every((v) => v.label === VENDOR_CAP_LABELS[v.key]));
@@ -983,7 +983,7 @@ async function partS({ tA, held }) {
   }
   check("... and a refused save writes nothing", (await call(R.settings.GET)).body.version === got.body.version);
 
-  const want = Object.fromEntries(VENDOR_CAP_KEYS.map((k, i) => [k, caps0[k] === [200, 0, 50, 1_000][i] ? [200, 0, 50, 1_000][i] + 1 : [200, 0, 50, 1_000][i]]));
+  const want = Object.fromEntries(VENDOR_CAP_KEYS.map((k, i) => [k, caps0[k] === [200, 0, 50, 1_000, 20][i] ? [200, 0, 50, 1_000, 20][i] + 1 : [200, 0, 50, 1_000, 20][i]]));
   T.audits.length = 0;
   const saved = await call(R.settings.PUT, edit(got.body, (x) => { x.spend_caps.vendor_calls_per_day = { ...want }; }));
   const stored = (await one(`SELECT value FROM enrich_settings WHERE key = 'spend_caps'`)).value;
@@ -1007,6 +1007,15 @@ async function partS({ tA, held }) {
     keep.status === 200 && same((await one(`SELECT value FROM enrich_settings WHERE key = 'spend_caps'`)).value.vendor_calls_per_day, want) &&
       !keep.body.changes.some((c) => c.includes("calls a day")),
     JSON.stringify(keep.body.changes ?? keep.body));
+  const now1 = await call(R.settings.GET);
+  const older = await call(R.settings.PUT, edit(now1.body, (x) => {
+    delete x.spend_caps.vendor_calls_per_day.anyapi;
+    x.spend_caps.vendor_calls_per_day.findymail = want.findymail + 1;
+  }));
+  check("a sheet opened before AnyAPI's cap (C8) sends the others without it: saved, AnyAPI's kept as stored, only the changed cap listed",
+    older.status === 200 && (await one(`SELECT value FROM enrich_settings WHERE key = 'spend_caps'`)).value.vendor_calls_per_day.anyapi === want.anyapi &&
+      older.body.changes.some((c) => c === `Findymail calls a day ${fmt(want.findymail)} to ${fmt(want.findymail + 1)}`) && !older.body.changes.some((c) => c.startsWith("AnyAPI")),
+    JSON.stringify(older.body.changes ?? older.body));
 
   // A switched on (Company pulls on, A on its list, typed in lower case).
   const now2 = await call(R.settings.GET);

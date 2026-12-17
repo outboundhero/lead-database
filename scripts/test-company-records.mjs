@@ -70,7 +70,11 @@ import {
   FIRST_SEARCH as WORDS_FIRST, GENERAL_SEARCH_KIND as WORDS_KIND, generalSearchedText, generalSearchLine, generalSearchSummary, searchedAgainNote,
   searchedNote, SEARCHED_ON_REQUEST, SECOND_SEARCH as WORDS_SECOND,
 } from "./lib/enrich/search-ledger-words.mjs";
-import { companyOutcomeFormula, SEARCHED_BEFORE_OUTCOME } from "./lib/enrich/company-template-v2.mjs";
+import { companyOutcomeFormula, FACEBOOK_COLUMN_KEYS, SEARCHED_BEFORE_OUTCOME } from "./lib/enrich/company-template-v2.mjs";
+import { newColumnAllowed, RECOMPILE_NEW_PAID } from "./lib/enrich/recompile.mjs";
+import { compileTemplates } from "./lib/enrich/templates.mjs";
+import { originalRows, originalsMap } from "./lib/enrich/seed-originals.mjs";
+import { fixtureSeedExports } from "./fixtures/clay-originals/fixtures.mjs";
 import { evaluate, makeContext } from "./lib/enrich/formula.mjs";
 
 const url = localDatabaseUrl();
@@ -268,6 +272,23 @@ function partKey() {
 }
 
 // ── S: the settings (no database) ───────────────────────────────────────────
+
+/** R (C8): the recompile's rule for new paid columns (no database): the Facebook steps behind their switch, nothing else. */
+function partRecompileRule() {
+  section("R1. The recompile's new paid columns (C8): the Facebook steps behind facebook_emails, and nothing else");
+  const cols = compileTemplates(originalsMap(originalRows(fixtureSeedExports()))).companies;
+  const fb = cols.filter((c) => FACEBOOK_COLUMN_KEYS.includes(c.key));
+  check("the six Facebook columns may all be added (three free, three paid behind the switch), so the plan adds them, not refuses",
+    fb.length === 6 && fb.every((c) => newColumnAllowed("companies", c)) && same(RECOMPILE_NEW_PAID.companies.keys, ["facebook_search", "facebook_page_contact", "facebook_email_write_to"]) &&
+      RECOMPILE_NEW_PAID.companies.flag === "facebook_emails",
+    JSON.stringify(fb.map((c) => [c.key, c.action, newColumnAllowed("companies", c)])));
+  const search = fb.find((c) => c.key === "facebook_search");
+  const reoon = cols.find((c) => c.key === "aiark_email_reoon");
+  check("... a made-up new paid column is still refused, and so is a Facebook paid column without its switch or in another table",
+    !newColumnAllowed("companies", { key: "krtest_new_paid", kind: "action", action: "ai_web", config: { flag: ["facebook_emails"] } }) &&
+      !newColumnAllowed("companies", { ...search, config: { ...search.config, flag: [] } }) && !newColumnAllowed("inboxes", search) &&
+      !newColumnAllowed("companies", { ...reoon, key: "krtest_reoon" }) && newColumnAllowed("companies", { key: "krtest_formula", kind: "formula" }));
+}
 
 function partSettings() {
   section("S1. Migration 164's settings: defaults, kept values, out of range");
@@ -1439,6 +1460,7 @@ const t0 = Date.now();
 try {
   partKey();
   partSettings();
+  partRecompileRule();
   partSearchRules();
   partDocs();
   const ready = await one(`SELECT ${NEW_TABLES.map((t) => `to_regclass('public.${t}') IS NOT NULL`).join(" AND ")} AS ok`);

@@ -46,6 +46,14 @@
 //   A1b (2026-12-12). Every list in full: placeLists and the plan views'
 //      placeList / excludePlaceList (never stored on a pull), and the pull
 //      panel's source: no list cut to "and N more"
+//   C10 (C8). Facebook emails, end to end on made-up companies with AnyAPI's
+//      stand-in (scripts/fixtures/anyapi-standin.mjs): a Maps listing's page
+//      (one page read, no search) and a searched page, each address checked in
+//      the General table and the company listed "Found by Facebook page"; the
+//      rejected, no-email and no-page rows with their words; switched off, a
+//      cap of 0, another client's rows reusing the answers; four addresses
+//      that come out of the General checks exactly as C#36's would; the chips,
+//      the found-by filter, and the settings sheet's switch and cap (E4)
 //   A11, B15 (P3, 2026-12-12). One list order for company searches: a save
 //      first, the client's company Clay lists second (only while it is on the
 //      "Clay lists in AI Ark searches" switch), the standard lists third; the
@@ -95,6 +103,9 @@ import { companyRecordSentences } from "./lib/enrich/company-records-words.mjs";
 import { cityKey } from "./lib/aiark/geo.mjs";
 import { fixtureSeedExports } from "./fixtures/clay-originals/fixtures.mjs";
 import { reoonAnswer, seedFixtureVariant, WORKER_PRELOAD, workRow } from "./fixtures/test-support.mjs";
+import { ANYAPI_TEST_KEY, createAnyApiStandin, madeUpWorld } from "./fixtures/anyapi-standin.mjs";
+import { FACEBOOK_COLUMN_KEYS, FACEBOOK_OUTCOMES } from "./lib/enrich/company-template-v2.mjs";
+import { resetAnyApi } from "./lib/enrich/anyapi.mjs";
 
 const url = process.env.DATABASE_URL;
 if (!url || !["127.0.0.1", "localhost"].includes(new URL(url).hostname)) {
@@ -106,6 +117,8 @@ const PAID_KEYS = [
   "OPENAI_API_KEY", "ENRICH_REOON_API_KEY", "REOON_API_KEY", "FINDEMAIL_API_KEY", "ANTHROPIC_API_KEY",
   "AIARK_API_KEY", "AIARK_WEBHOOK_URL", "AIARK_AUTO_ADD_URL", "AIARK_AUTO_ADD_KEY",
   "FINDYMAIL_API_KEY", "PROSPEO_API_KEY", "ANYMAIL_FINDER_API_KEY", "ENRICHLEY_API_KEY", "ICYPEAS_API_KEY",
+  // AnyAPI (C8): the stand-in below answers it, with a made-up key.
+  "ANYAPI_API_KEY", "ANYAPI_KEY",
 ];
 for (const k of PAID_KEYS) delete process.env[k];
 process.env.AIARK_DEMO = "1";
@@ -122,10 +135,49 @@ const section = (s) => console.log(`\n${s}`);
 const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const bytes = (v) => Buffer.byteLength(JSON.stringify(v));
 const sorted = (o) => JSON.stringify(Object.fromEntries(Object.entries(o ?? {}).sort(([a], [b]) => a.localeCompare(b))));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 // The three pipeline templates compiled from the made-up originals, as each test client's tables are.
 const COMPILED = compileTemplates(originalsMap(originalRows(fixtureSeedExports())));
 
-// ── No network: OpenAI, Reoon and websites answer from here ─────────────────
+// ── No network: OpenAI, Reoon, AnyAPI and websites answer from here ─────────
+
+/**
+ * AnyAPI's stand-in (C8): the shared made-up world, plus made-up companies in Springfield, IL (the client's place),
+ * each page's address under this suite's host, so the cleanup takes them.
+ */
+const fbLink = (slug) => `https://www.facebook.com/${slug}/`;
+const FB_HOST = "cptest.example";
+const fbMail = (local, slug) => `${local}@zqxfb-${slug}.${FB_HOST}`;
+function companiesWorld() {
+  const w = madeUpWorld();
+  const page = (title, extra = {}) => ({ title, phone: "", address: "", ...extra });
+  const place = (company, slug) => ({ title: `${company} - Springfield, IL | Facebook`, link: fbLink(slug), snippet: `${company}, Springfield, IL.` });
+  Object.assign(w.searches, {
+    "zqxfb shine cleaning springfield il facebook": [
+      { title: "Zqxfb Shine Cleaning | Facebook", link: fbLink("zqxfb.shine.brand"), snippet: "The brand page." },
+      place("Zqxfb Shine Cleaning", "zqxfb.shine.springfield"),
+    ],
+    "zqxfb cedar care springfield il facebook": [place("Zqxfb Cedar Care", "zqxfb.cedar.springfield")],
+    "zqxfb maple maids springfield il facebook": [place("Zqxfb Maple Maids", "zqxfb.maple.springfield")],
+    "zqxfb harbor janitorial springfield il facebook": [{ title: "Zqxfb Harbor Janitorial - Peoria, IL | Facebook", link: fbLink("zqxfb.harbor.peoria"), snippet: "Peoria, IL." }],
+    "zqxfb never dental springfield il facebook": [place("Zqxfb Never Dental", "zqxfb.never.springfield")],
+    "zqxfb invalid dental springfield il facebook": [place("Zqxfb Invalid Dental", "zqxfb.invalid.springfield")],
+    "zqxfb lead dental springfield il facebook": [place("Zqxfb Lead Dental", "zqxfb.lead.springfield")],
+    "zqxfb outlet dental springfield il facebook": [place("Zqxfb Outlet Dental", "zqxfb.outlet.springfield")],
+  });
+  Object.assign(w.pages, {
+    "slug:zqxfb.listing.cptest": page("Zqxfb Listing Cleaners", { email: fbMail("hello", "listing"), phone: "(217) 555-0100" }),
+    "slug:zqxfb.shine.springfield": page("Zqxfb Shine Cleaning - Springfield", { email: fbMail("hello", "shine"), address: "100 Main St, Springfield, IL 62701" }),
+    "slug:zqxfb.cedar.springfield": page("Zqxfb Cedar Care", { email: fbMail("office", "cedar"), address: "40 Oak Ave, Peoria, IL 61602" }),
+    "slug:zqxfb.maple.springfield": page("Zqxfb Maple Maids", { email: "", address: "5 Lake Rd, Springfield, IL 62701" }),
+    "slug:zqxfb.never.springfield": page("Zqxfb Never Dental", { email: fbMail("never", "never") }),
+    "slug:zqxfb.invalid.springfield": page("Zqxfb Invalid Dental", { email: fbMail("bad", "invalid") }),
+    "slug:zqxfb.lead.springfield": page("Zqxfb Lead Dental", { email: fbMail("lead", "lead") }),
+    "slug:zqxfb.outlet.springfield": page("Zqxfb Outlet Dental", { email: fbMail("hello", "outlet") }),
+  });
+  return w;
+}
+const anyapi = createAnyApiStandin({ world: companiesWorld() });
 
 const net = {
   calls: { openai: 0, reoon: 0, balance: 0, probe: 0, refused: 0 },
@@ -136,6 +188,7 @@ const net = {
   verdicts: new Map(), // address -> Reoon's status word (invalid when not set)
   balance: { daily: 400, instant: 0 },
   openaiFail: [], // HTTP statuses OpenAI answers before its normal answers
+  refusedHosts: [], // the hosts refused, for the last check's detail
 };
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 globalThis.fetch = async (input, init = {}) => {
@@ -174,7 +227,10 @@ globalThis.fetch = async (input, init = {}) => {
     if (net.dead.has(u.hostname.replace(/^www\./, ""))) throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND" } });
     return new Response("<html></html>", { status: 200 });
   }
+  const fb = await anyapi.fetch(input, init);
+  if (fb) return fb;
   net.calls.refused++;
+  net.refusedHosts.push(u.hostname);
   throw Object.assign(new TypeError("fetch failed: test-companies allows no network"), { cause: { code: "ECONNREFUSED" } });
 };
 
@@ -628,8 +684,10 @@ async function partA(geo) {
     const c = byKey.get(key);
     return c ? [...refs(c.run_if ?? "")].some((k) => reaches(k, seen)) : false;
   };
-  const paid = COLS.filter((c) => c.phase === 1 && (c.action === "ai_web" || c.action === "reoon_verify"));
-  check("every paid column's run condition needs the client's rules (the Master Filter or passes_filters), directly or through the column it reads", paid.length === 8 && paid.every((c) => reaches(c.key)), paid.filter((c) => !reaches(c.key)).map((c) => c.key).join());
+  const paid = COLS.filter((c) => c.phase === 1 && ["ai_web", "reoon_verify", "anyapi_google_search", "anyapi_page_contact"].includes(c.action));
+  check("every paid column's run condition needs the client's rules (the Master Filter or passes_filters), directly or through the column it reads; AnyAPI's two (C8) too",
+    paid.length === 10 && paid.every((c) => reaches(c.key)) && paid.filter((c) => c.action.startsWith("anyapi_")).length === 2,
+    paid.filter((c) => !reaches(c.key)).map((c) => c.key).join());
   const c30 = byKey.get("first_general_email");
   const vendorNamed = Object.values(COMPILED).flat().filter((c) => /icypeas/i.test(`${c.name} ${c.description ?? ""} ${c.provider ?? ""}`));
   check("C#30's place is named First general email, and no compiled column names the vendor Clay called there (2026-11-30)",
@@ -1489,7 +1547,7 @@ async function partsB14(routes) {
 
 /** Company pulls on or off, with every test client on their client list (company_pipeline.tags). */
 async function setPipeline(enabled) {
-  const tags = ["A", "B", "C", "D", "E", "E2", "F", "K", "P", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "G", "H", "W", "I", "J", "CL"].map(tag);
+  const tags = ["A", "B", "C", "D", "E", "E2", "F", "K", "P", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "G", "H", "W", "I", "J", "CL", "FB", "FB2"].map(tag);
   await pool.query(
     `UPDATE enrich_settings SET value = value || jsonb_build_object('enabled', $1::boolean, 'tags', $2::jsonb) WHERE key = 'company_pipeline'`,
     [enabled, JSON.stringify(tags)]
@@ -1505,6 +1563,8 @@ async function setPipeline(enabled) {
 const G = tag("G"); // the rows here
 const H = tag("H"); // a second client with the same places: shared answers
 const W = tag("W"); // the real worker's rows
+const FBC = tag("FB"); // C8: Facebook emails, Springfield, on the facebook_emails switch
+const FBC2 = tag("FB2"); // C8: a second client with the same place: the answers reused
 
 const SPRINGFIELD = { street: "100 Main Street", city: "Springfield", state: "Illinois", country: "United States", postal_code: "62701" };
 const PEORIA = { street: "200 Oak Avenue", city: "Peoria", state: "IL", country: "United States", postal_code: "61602" };
@@ -1742,9 +1802,139 @@ async function partC() {
   const redo = await work(rows.s16.rowId, { settings: swapped });
   check("... and done cells are not paid for again", redo.status === "done" && redo.paid.openai === 0 && redo.paid.reoon === 0);
 
+  await facebookRows({ stored, HIGH, add, rows });
+
   section("C9. The real worker, draining its queue with no paid keys");
   await realWorker();
   return { tG, tH, rows, s1Found, SETTINGS };
+}
+
+/** C10 (C8): Facebook emails end to end, on made-up companies in Springfield with AnyAPI's stand-in. */
+async function facebookRows({ stored, HIGH, add, rows }) {
+  section("C10. Facebook emails (C8): the company's own location's Facebook page, through AnyAPI's stand-in");
+  const gCells = await all(`SELECT column_key, status, note FROM enrich_cells WHERE row_id = $1 AND column_key = ANY($2::text[])`, [rows.s11.rowId, FACEBOOK_COLUMN_KEYS]);
+  check("switched off (every client so far): no AnyAPI request, and a row's six Facebook cells say so",
+    anyapi.state.requests.length === 0 && gCells.length === 6 && gCells.every((c) => c.status === "skipped" && c.note === "Switched off: facebook_emails"),
+    JSON.stringify(gCells));
+  await addClient(FBC, { places: [IL("Springfield")] });
+  await addClient(FBC2, { places: [IL("Springfield")] });
+  resetClientChecks();
+  resetAnyApi();
+  for (const t of [FBC, FBC2]) pipelineTables[t] = (await ensureTemplateTable(pool, t)).tables;
+  const FB_ENV = { ...KEYS, ANYAPI_API_KEY: ANYAPI_TEST_KEY };
+  const fbSettings = ({ cap = 100, tags = [FBC, FBC2] } = {}) =>
+    settingsFrom([
+      ...stored.filter((r) => !["spend_caps", "facebook_emails"].includes(r.key)),
+      { key: "spend_caps", value: { ...HIGH.value, vendor_calls_per_day: { anyapi: cap } } },
+      { key: "facebook_emails", value: { enabled: true, tags } },
+    ]);
+  const ON = fbSettings();
+  /** A company of the Facebook client: its row worked, its General rows too; what AnyAPI was asked meanwhile. */
+  const fbAdd = async (label, record, { t = FBC, settings = ON, inputs = null } = {}) => {
+    const before = anyapi.state.requests.length;
+    let r;
+    if (inputs) {
+      const { rows: [row] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text) VALUES ($1, $2, '') RETURNING id`, [pipelineTables[t].companies, `aiark:${record.id}`]);
+      await pool.query(
+        `INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display)
+         SELECT $1, kv.key, $2, 'done', to_jsonb(kv.value), left(kv.value, 300) FROM jsonb_each_text($3::jsonb) AS kv`,
+        [row.id, pipelineTables[t].companies, JSON.stringify(inputs)]
+      );
+      const w = await work(Number(row.id), { settings, env: FB_ENV });
+      const followers = await drainTag(t, { settings, env: FB_ENV });
+      rows[label] = { rowId: Number(row.id), record };
+      r = { rowId: Number(row.id), w, followers, paid: paidOf(w, followers), s: await summaryOf(row.id) };
+    } else {
+      r = await add(label, record, { t, settings, env: FB_ENV });
+    }
+    const cells = Object.fromEntries((await all(`SELECT column_key, status, value, note FROM enrich_cells WHERE row_id = $1`, [r.rowId])).map((c) => [c.column_key, c]));
+    const inboxes = await all(
+      `SELECT r.id, (SELECT value #>> '{}' FROM enrich_cells WHERE row_id = r.id AND column_key = 'inbox_outcome') AS outcome,
+              (SELECT value #>> '{}' FROM enrich_cells WHERE row_id = r.id AND column_key = 'found_in') AS found_in,
+              (SELECT value #>> '{}' FROM enrich_cells WHERE row_id = r.id AND column_key = 'general_email') AS email
+         FROM enrich_rows r WHERE r.table_id = $1 AND starts_with(r.row_key, $2) ORDER BY r.id`,
+      [pipelineTables[t].inboxes, `w:${r.rowId}:`]
+    );
+    return { ...r, cells, inboxes, asked: anyapi.state.requests.slice(before).map((x) => x.api) };
+  };
+
+  // A Google Maps listing whose website is its own Facebook page. Its domain is one the originals' website steps drop
+  // (in the made-up originals a listings site; in the real ones a social site), so C#24, C#31 and C#32 never run and
+  // the row would end "No working website", as the 691 such Maps rows did on 12-08.
+  const listingRecord = company("fbl", "Zqxfb Listing Cleaners", { website: fbLink("zqxfb.listing.cptest"), domain: "listings.example" });
+  const listingInputs = { ...companyInputs(listingRecord, { source: SOURCE_BOUGHT }), client_tag: FBC, source: "Google Maps" };
+  verdicts({ [fbMail("hello", "listing")]: "safe" });
+  const listing = await fbAdd("fbl", listingRecord, { inputs: listingInputs });
+  check("a Maps listing that links its own page: no website search or email search, no AnyAPI search, one page read, its address checked in the General table (found in facebook) and approved",
+    same(listing.asked, ["facebook.page_contact"]) && listing.cells.facebook_link?.value?.source === "listing" && listing.paid.openai === 1 &&
+      ["companys_website", "email_extraction_claygent", "email_extraction_claygent_2"].every((k) => listing.cells[k]?.status === "skipped") &&
+      listing.cells.facebook_link?.note === "The place's Google Maps listing links this page" && listing.inboxes.length === 1 &&
+      listing.inboxes[0].found_in === "facebook" && listing.inboxes[0].email === fbMail("hello", "listing") && listing.inboxes[0].outcome === "Approved",
+    JSON.stringify({ asked: listing.asked, link: listing.cells.facebook_link, inboxes: listing.inboxes }));
+  check("... the company listed, Has a general email, found by facebook (migration 167), its own outcome Facebook email sent to checks",
+    listing.s?.listed === true && listing.s.outcome === "Has a general email" && listing.s.found_by === "facebook" && listing.s.general_email === fbMail("hello", "listing") &&
+      listing.w.values.company_outcome === FACEBOOK_OUTCOMES.sent,
+    JSON.stringify({ s: listing.s && { listed: listing.s.listed, outcome: listing.s.outcome, found_by: listing.s.found_by }, own: listing.w.values.company_outcome }));
+
+  const shine = company("fbs", "Zqxfb Shine Cleaning", { website: null, domain: null });
+  verdicts({ [fbMail("hello", "shine")]: "safe" });
+  const searched = await fbAdd("fbs", shine);
+  check("no website: one search, one page read (the brand page passed over for the location's), the address approved, listed found by facebook",
+    same(searched.asked, ["google.search", "facebook.page_contact"]) && searched.cells.facebook_page?.value?.position === 2 && searched.inboxes[0]?.outcome === "Approved" &&
+      searched.s?.listed === true && searched.s.found_by === "facebook",
+    JSON.stringify({ asked: searched.asked, page: searched.cells.facebook_page?.value, inboxes: searched.inboxes, s: searched.s?.outcome }));
+  const cedar = await fbAdd("fbc", company("fbc", "Zqxfb Cedar Care", { website: null, domain: null }));
+  const maple = await fbAdd("fbm", company("fbm", "Zqxfb Maple Maids", { website: null, domain: null }));
+  const harbor = await fbAdd("fbh", company("fbh", "Zqxfb Harbor Janitorial", { website: null, domain: null }));
+  check("another place's page, a page with no email, and no page: each its outcome, nothing written to the General table, not listed",
+    cedar.s?.outcome === FACEBOOK_OUTCOMES.rejected && maple.s?.outcome === FACEBOOK_OUTCOMES.no_email && harbor.s?.outcome === FACEBOOK_OUTCOMES.no_page &&
+      [cedar, maple, harbor].every((x) => x.inboxes.length === 0 && x.s.listed === false) && same(harbor.asked, ["google.search"]),
+    JSON.stringify([cedar, maple, harbor].map((x) => [x.s?.outcome, x.cells.facebook_email?.value?.why, x.asked])));
+
+  const before0 = anyapi.state.requests.length;
+  const capped = await fbAdd("fbz", company("fbz", "Zqxfb Capped Cleaning", { website: null, domain: null }), { settings: fbSettings({ cap: 0 }) });
+  check("a cap of 0: the search waits (No daily cap is set for AnyAPI yet), the row waits, nothing is sent",
+    anyapi.state.requests.length === before0 && capped.cells.facebook_search?.status === "needs_key" &&
+      capped.cells.facebook_search?.note === "No daily cap is set for AnyAPI yet (Companies settings)" && capped.w.status === "waiting" && capped.s?.outcome === "Waiting for a key",
+    JSON.stringify({ cell: capped.cells.facebook_search, status: capped.w.status, outcome: capped.s?.outcome }));
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [capped.rowId]);
+  const other = await fbAdd("fbo", company("fbo", "Zqxfb Shine Cleaning", { website: null, domain: null }), { t: FBC2 });
+  check("another client's row for the same company and place: no AnyAPI request, the answers reused, its own General row written",
+    other.asked.length === 0 && /^Reused: found for CPTEST_FB on /.test(other.cells.facebook_search?.note ?? "") && /^Reused/.test(other.cells.facebook_page_contact?.note ?? "") &&
+      other.inboxes.length === 1 && other.inboxes[0].found_in === "facebook",
+    JSON.stringify({ asked: other.asked, note: other.cells.facebook_search?.note, inboxes: other.inboxes }));
+
+  // The same checks as every general email (6): each made-up Facebook address comes out of the General table as the
+  // same address written by C#36 would, for a twin company whose email search found it.
+  await pool.query(`INSERT INTO suppressed_emails (email, reason) VALUES ($1, $2)`, [fbMail("never", "never"), SUPPRESS_REASON]);
+  await pool.query(`INSERT INTO leads (email, company) VALUES ($1, 'Companies test lead')`, [fbMail("lead", "lead")]);
+  created.leads++;
+  const cases = [
+    { slug: "fbn", name: "Zqxfb Never Dental", email: fbMail("never", "never"), outcome: "On the never-contact list" },
+    { slug: "fbi", name: "Zqxfb Invalid Dental", email: fbMail("bad", "invalid"), outcome: "Rejected by Reoon" },
+    { slug: "fbd", name: "Zqxfb Lead Dental", email: fbMail("lead", "lead"), outcome: "Already in the database" },
+    { slug: "fbx", name: "Zqxfb Outlet Dental", email: fbMail("hello", "outlet"), outcome: "Not checked: a large company", website: `https://www.bigbox.example/zqxfb-outlet-${RUN}` },
+  ];
+  const results = [];
+  for (const c of cases) {
+    const fbRecord = company(c.slug, c.name, { website: null, domain: null });
+    if (c.website) plan(fbRecord, { website: c.website });
+    const viaFb = await fbAdd(c.slug, fbRecord);
+    const twin = company(`${c.slug}t`, `${c.name} Twin`, c.website ? { website: null, domain: null } : {});
+    plan(twin, { ...(c.website ? { website: c.website } : {}), first: c.email });
+    const viaC36 = await add(`${c.slug}t`, twin);
+    const twinListed = (await summaryOf(viaC36.rowId))?.listed ?? null;
+    const twinInbox = await one(
+      `SELECT (SELECT value #>> '{}' FROM enrich_cells WHERE row_id = r.id AND column_key = 'inbox_outcome') AS outcome
+         FROM enrich_rows r WHERE r.table_id = $1 AND starts_with(r.row_key, $2)`,
+      [pipelineTables[G].inboxes, `w:${viaC36.rowId}:`]
+    );
+    results.push({ want: c.outcome, fb: viaFb.inboxes[0]?.outcome ?? null, found_in: viaFb.inboxes[0]?.found_in ?? null, c36: twinInbox?.outcome ?? null, listed: viaFb.s?.listed, twinListed });
+  }
+  check("never contact, Reoon's invalid, already a lead, a brand-list company: each Facebook address comes out of the General checks as C#36's twin does, and its company is listed as the twin is (only the lead's, as Already in the database)",
+    results.every((x) => x.fb === x.want && x.c36 === x.want && x.found_in === "facebook" && x.listed === x.twinListed) &&
+      results.map((x) => x.listed).join() === "false,false,true,false",
+    JSON.stringify(results));
 }
 
 async function realWorker() {
@@ -1795,6 +1985,10 @@ async function realWorker() {
       beat.info.keys?.ENRICH_REOON_API_KEY === false && "reoon" in beat.info &&
       beat.info.aiark?.company_slices === 0 && beat.info.optional_keys?.FINDYMAIL_API_KEY === false && typeof beat.info.originals?.default?.total === "number" && typeof beat.info.spend_today?.reoon_checks === "number",
     JSON.stringify(beat?.info ?? null).slice(0, 400));
+  check("... and the Facebook steps (C8): facebook_emails in its capabilities, no AnyAPI key held, AnyAPI's calls and dollars in spend_today, no pause",
+    beat?.info?.capabilities?.includes("facebook_emails") && beat.info.keys?.ANYAPI_API_KEY === false && beat.info.optional_keys?.ANYAPI_API_KEY === false &&
+      typeof beat.info.spend_today?.anyapi_calls === "number" && typeof beat.info.spend_today?.anyapi_usd === "number" && beat.info.anyapi?.paused === null,
+    JSON.stringify({ caps: beat?.info?.capabilities, keys: beat?.info?.keys, anyapi: beat?.info?.anyapi }));
   const listsAfter = await listsState();
   check("a draining worker (ENRICH_ONCE) never sweeps the new client lists: no setting row made, no list changed; its heartbeat lists new_client_lists with no sweep",
     listsAfter.rows === listsBefore.rows && JSON.stringify(listsAfter.at) === JSON.stringify(listsBefore.at) &&
@@ -1996,6 +2190,28 @@ async function partD(routes, c) {
       at(SEARCHED_BEFORE_OUTCOME) === at("No working website") + 1 && at("No general email found") === at(SEARCHED_BEFORE_OUTCOME) + 1 &&
       COMPANY_OUTCOMES.indexOf(SEARCHED_BEFORE_OUTCOME) === COMPANY_OUTCOMES.indexOf("No working website") + 1, JSON.stringify(searchedChip));
 
+  section("D3c. The Facebook chips (C8), 'Found by Facebook page' and the found-by filter");
+  const fbChips = [FACEBOOK_OUTCOMES.sent, FACEBOOK_OUTCOMES.rejected, FACEBOOK_OUTCOMES.no_email, FACEBOOK_OUTCOMES.no_page].map((o) => chips.find((x) => x.outcome === o));
+  check("four chips right after 'Emails being checked', in the Outcome's order, each linked to its rows and with its hover",
+    fbChips.every((x, i) => x && at(x.outcome) === at("General emails sent to checks") + 1 + i && !x.noLink && !x.status && /Opens these rows in the Clay section\.$/.test(x.title ?? "")) &&
+      fbChips[0].label === "Facebook email being checked" && at("No working website") === at(FACEBOOK_OUTCOMES.no_page) + 1 &&
+      COMPANY_OUTCOMES.indexOf(FACEBOOK_OUTCOMES.sent) === COMPANY_OUTCOMES.indexOf("General emails sent to checks") + 1,
+    JSON.stringify(fbChips));
+  const fbCounts = await call(runs.GET, { query: { tag: FBC } });
+  const fbOutcomes = fbCounts.body?.counts?.outcomes ?? {};
+  check("the Facebook client's counts: its rows by those outcomes, and its listed companies",
+    fbCounts.status === 200 && fbOutcomes[FACEBOOK_OUTCOMES.rejected] >= 1 && fbOutcomes[FACEBOOK_OUTCOMES.no_email] >= 1 && fbOutcomes[FACEBOOK_OUTCOMES.no_page] >= 1 &&
+      fbCounts.body.counts.listed.general >= 2,
+    JSON.stringify(fbOutcomes));
+  check("'Found by Facebook page' and Facebook page in the found-by filter",
+    /facebook: "Facebook page",/.test(tableSrc) && /const FOUND_FILTER: FoundBy\[\] = \[[^\]]*"facebook"\]/.test(tableSrc) && tableSrc.includes("Found by {FOUND_LABEL[row.found_by] ?? row.found_by}"));
+  const byFacebook = await call(list.GET, { query: { tag: FBC, found: "facebook", size: "50" } });
+  const fbNames = (byFacebook.body?.rows ?? []).map((r) => r.company).sort();
+  check("... the list filtered by found by facebook: the Facebook client's listed companies (the listing's, the searched one's and the lead's, held), each found by facebook",
+    byFacebook.status === 200 && same(fbNames, ["Zqxfb Lead Dental", "Zqxfb Listing Cleaners", "Zqxfb Shine Cleaning"]) &&
+      byFacebook.body.rows.every((r) => r.found_by === "facebook" && r.general_email),
+    JSON.stringify(byFacebook.body?.rows?.map((r) => [r.company, r.found_by]) ?? byFacebook.body));
+
   section("D4. Deletes");
   const victim = rows.s14.rowId;
   T.role = "admin";
@@ -2091,6 +2307,30 @@ async function partE(routes, c) {
       read.company_pipeline.general_search_days === 45 && read.flagOn("company_duplicates", J) && !read.flagOn("company_duplicates", G), JSON.stringify(cp));
   check("... and the worker reads what was saved", read.company_pipeline.max_pull_size === 500 && read.company_pipeline.enabled === true);
   check("a save over a newer version is refused (409)", (await call(settings.PUT, { body: edit() })).status === 409);
+
+  // C8: the Facebook emails switch (no row until its first save) and AnyAPI's calls a day, from the sheet.
+  const fb0 = await call(settings.GET);
+  const fbIn = settingsInputOf(fb0.body.value);
+  check("the route gives the Facebook switch (off, no client) and AnyAPI's calls a day (0 until set), and the sheet sends both back",
+    fb0.body.value?.facebook_emails?.enabled === false && JSON.stringify(fb0.body.value.facebook_emails.tags) === "[]" && fb0.body.value.spend_caps.vendor_calls_per_day.anyapi === 0 &&
+      JSON.stringify(fbIn.facebook_emails) === JSON.stringify({ enabled: false, tags: [] }) && fbIn.spend_caps.vendor_calls_per_day?.anyapi === 0,
+    JSON.stringify({ fb: fb0.body.value?.facebook_emails, caps: fb0.body.value?.spend_caps?.vendor_calls_per_day }));
+  T.audits.length = 0;
+  const fbSaved = await call(settings.PUT, {
+    body: { version: fb0.body.version, ...fbIn, facebook_emails: { enabled: true, tags: [J.toLowerCase()] },
+      spend_caps: { ...fbIn.spend_caps, vendor_calls_per_day: { ...fbIn.spend_caps.vendor_calls_per_day, anyapi: 7 } } },
+  });
+  const fbRow = await one(`SELECT value FROM enrich_settings WHERE key = 'facebook_emails'`);
+  const fbRead = settingsFrom(await all(`SELECT key, value FROM enrich_settings`));
+  const wantFb = ["Facebook emails off to on", `Facebook emails' clients no client to ${J}`, "AnyAPI calls a day 0 to 7"];
+  check("a save switching it on for a client with a cap: 200, each change listed and in the audit log, the row made, and the worker reads it",
+    fbSaved.status === 200 && wantFb.every((c) => fbSaved.body.changes.includes(c)) && T.audits.some((a) => a.action === "enrich_settings" && wantFb.every((c) => a.details.includes(c))) &&
+      fbRow?.value?.enabled === true && JSON.stringify(fbRow.value.tags) === JSON.stringify([J]) && fbRead.spend_caps.vendor_calls_per_day.anyapi === 7 &&
+      fbRead.flagOn("facebook_emails", J) && !fbRead.flagOn("facebook_emails", G),
+    JSON.stringify(fbSaved.body.changes ?? fbSaved.body));
+  const fb1 = await call(settings.GET);
+  const fbAgain = await call(settings.PUT, { body: { version: fb1.body.version, ...settingsInputOf(fb1.body.value) } });
+  check("... a save that leaves them alone writes nothing", fbAgain.status === 200 && fbAgain.body.changes.length === 0, JSON.stringify(fbAgain.body.changes));
   T.role = "manager";
 }
 
@@ -2099,6 +2339,8 @@ async function partE(routes, c) {
 const baseline = { leads: 0, push: 0, registry: 0 };
 let originalSettings = null;
 let spendBefore = null;
+/** The facebook_emails row before the run (C8; no row: undefined), put back at the end. */
+let facebookBefore = null;
 
 async function cleanup() {
   await pool.query(`UPDATE enrich_tables SET is_paused = false WHERE starts_with(client_tag, $1)`, [PREFIX]);
@@ -2131,6 +2373,11 @@ async function cleanup() {
   if (originalSettings) {
     for (const r of originalSettings) await pool.query(`UPDATE enrich_settings SET value = $2 WHERE key = $1`, [r.key, JSON.stringify(r.value)]);
   }
+  if (facebookBefore) {
+    if (facebookBefore.row) await pool.query(`UPDATE enrich_settings SET value = $1 WHERE key = 'facebook_emails'`, [JSON.stringify(facebookBefore.row.value)]);
+    else await pool.query(`DELETE FROM enrich_settings WHERE key = 'facebook_emails'`);
+  }
+  resetAnyApi();
 }
 
 const ready = await one(`SELECT to_regclass('public.aiark_company_runs') IS NOT NULL AND to_regclass('public.enrich_originals') IS NOT NULL AS ok`);
@@ -2150,6 +2397,7 @@ let enrichDb = null;
 try {
   await cleanup(); // anything an interrupted run left behind
   originalSettings = await all(`SELECT key, value FROM enrich_settings WHERE key IN ('company_pipeline', 'models', 'people_pipeline', 'personalisation', 'spend_caps') ORDER BY key`);
+  facebookBefore = { row: await one(`SELECT value FROM enrich_settings WHERE key = 'facebook_emails'`) };
   spendBefore = await all(`SELECT day::text AS day, kind, used::text AS used FROM enrich_spend_daily`);
   Object.assign(baseline, {
     leads: (await one(`SELECT count(*)::int AS n FROM leads`)).n,
@@ -2175,7 +2423,7 @@ try {
   const c = await partC();
   await partD(routes, c);
   await partE(routes, c);
-  check("nothing tried to reach any other address", net.calls.refused === 0, `${net.calls.refused} refused`);
+  check("nothing tried to reach any other address", net.calls.refused === 0, `${net.calls.refused} refused (${[...new Set(net.refusedHosts)].join(", ")})`);
 } catch (e) {
   failed++;
   console.error("\nUNEXPECTED:", e);

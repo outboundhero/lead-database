@@ -26,9 +26,11 @@
 //   M. Maps rows in the Companies (pipeline) template: the seven inputs, the
 //      office check by the place's own city and state, the Companies tab's
 //      source, a place worked after its release
-//   V. the daily caps of Findymail, Prospeo, Anymail Finder and Enrichley: no
-//      cap set, a cap of 2, steps that send nothing, the ledger, and the
-//      hourly sweep the next day
+//   V. the daily caps of Findymail, Prospeo, Anymail Finder, Enrichley and
+//      AnyAPI (C8, the Facebook steps' two APIs on one cap): no cap set, a cap
+//      of 2, steps that send nothing, the ledger, and the hourly sweep the
+//      next day; V5, the sweep and AnyAPI's waits: a new day or a higher cap,
+//      never at 0, and a pause's note only once the pause is over
 //   W. the worker offers held_release and runs it beside the stale sweep
 
 import pg from "pg";
@@ -46,6 +48,9 @@ import { absentKeyNote, KEYED_STEPS, OPTIONAL_KEYS, PIPELINE_ACTIONS } from "./l
 import { CAP_NOT_SET, CAP_REACHED, spendAllowed, spentToday, takeVendorCall, VENDOR_SPEND_KINDS, vendorKind } from "./lib/enrich/spend.mjs";
 import { settingsFrom, VENDOR_CAP_KEYS, VENDOR_CAP_LABELS } from "./lib/enrich/settings.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
+import { FACEBOOK_ACTIONS } from "./lib/enrich/facebook-actions.mjs";
+import { anyApiPauseNow, resetAnyApi, setAnyApiDeps } from "./lib/enrich/anyapi.mjs";
+import { ANYAPI_TEST_KEY } from "./fixtures/anyapi-standin.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -68,7 +73,9 @@ const at = (slug, local) => `${local}@${dom(slug)}`;
 const KEYS = { OPENAI_API_KEY: "made-up-openai", ENRICH_REOON_API_KEY: "made-up-reoon" };
 const VENDOR_KEYS = { FINDYMAIL_API_KEY: "made-up-fm", PROSPEO_API_KEY: "made-up-pr", ANYMAIL_FINDER_API_KEY: "made-up-am", ENRICHLEY_API_KEY: "made-up-en" };
 /** net.calls' name for each vendor cap. */
-const NET_NAME = { findymail: "findymail", prospeo: "prospeo", anymail_finder: "anymail", enrichley: "enrichley" };
+const NET_NAME = { findymail: "findymail", prospeo: "prospeo", anymail_finder: "anymail", enrichley: "enrichley", anyapi: "anyapi" };
+/** AnyAPI's made-up key (C8): the stand-in in test-support's network takes it. */
+const ANYAPI_KEYS = { ANYAPI_API_KEY: ANYAPI_TEST_KEY };
 const TODAY = `(now() AT TIME ZONE 'utc')::date`;
 const tables = {};
 
@@ -459,6 +466,65 @@ let colSeq = 0;
 const step = (action, settings, { env = VENDOR_KEYS, inputs = STEP_INPUTS()[action], row = { id: 0 }, column = null } = {}) =>
   PIPELINE_ACTIONS[action].run({ inputs, config: {}, row, table: { client_tag: HA }, column: column ?? { key: `zz_${action}_${++colSeq}` }, db: pool, env, settings });
 const vendorCalls = () => Object.fromEntries(VENDOR_CAP_KEYS.map((k) => [k, net.calls[NET_NAME[k]]]));
+/** AnyAPI's two steps (C8, facebook-actions.mjs) and what they send by default: a made-up company's search and page. */
+const FB_INPUTS = () => ({
+  anyapi_google_search: { query: "Zqxfb Shine Cleaning Northfield IL facebook" },
+  anyapi_page_contact: { page: "https://www.facebook.com/zqxfb.shine.northfield/" },
+});
+const fbStep = (action, settings, { env = ANYAPI_KEYS, inputs = FB_INPUTS()[action], row = { id: 0 }, column = null } = {}) =>
+  FACEBOOK_ACTIONS[action].run({ inputs, config: {}, row, table: { client_tag: HA }, column: column ?? { key: `zz_${action}_${++colSeq}` }, db: pool, env, settings });
+
+/** V5 (C8): AnyAPI's waits and the sweep, on a made-up waiting row of HA's Companies table. */
+async function partV5() {
+  section("V5. The sweep and AnyAPI's waits (C8): a new day or a higher cap, never at 0; a pause's note only once the pause is over");
+  const others = await one(`SELECT count(*)::int AS n FROM enrich_rows r JOIN enrich_tables t ON t.id = r.table_id WHERE t.template IS NOT NULL AND r.run_status = 'waiting'`);
+  if (others.n) {
+    check("no template row waiting before this part (the sweep would queue them too)", false, `${others.n} rows`);
+    return;
+  }
+  const { rows: [r] } = await pool.query(
+    `INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) VALUES ($1, $2, '', 'waiting') RETURNING id`,
+    [tables[HA].companies, `place:ibtest-${RUN}-fbwait`]
+  );
+  const wait = async (note) => {
+    await pool.query(`UPDATE enrich_rows SET run_status = 'waiting' WHERE id = $1`, [r.id]);
+    await pool.query(
+      `INSERT INTO enrich_cells (row_id, column_key, table_id, status, note) VALUES ($1, 'facebook_search', $2, 'needs_key', $3)
+       ON CONFLICT (row_id, column_key) DO UPDATE SET status = 'needs_key', note = EXCLUDED.note`,
+      [r.id, tables[HA].companies, note]
+    );
+  };
+  const S0 = settingsWith({ spend_caps: caps() });
+  const used = (await ledger()).anyapi_calls;
+  const full = settingsWith({ spend_caps: caps({ ...each(0), anyapi: Math.max(1, used) }) });
+  const room = settingsWith({ spend_caps: caps({ ...each(0), anyapi: used + 5 }) });
+  if (!used) await takeVendorCall(pool, "anyapi", full);
+  await wait(CAP_NOT_SET.anyapi_calls);
+  const notSet = await requeueWaitingTemplateRows(pool, KEYS, { settings: S0 });
+  check("no cap set (0): the sweep leaves the row waiting, and says why", notSet.queued === 0 && notSet.why === CAP_NOT_SET.anyapi_calls && (await statusOf(r.id)) === "waiting", JSON.stringify(notSet));
+  await wait(CAP_REACHED.anyapi_calls);
+  const usedUp = await requeueWaitingTemplateRows(pool, KEYS, { settings: full });
+  const higher = await requeueWaitingTemplateRows(pool, KEYS, { settings: room });
+  check("today's calls used up: still waiting; a higher cap: queued", usedUp.queued === 0 && usedUp.why === CAP_REACHED.anyapi_calls && higher.queued === 1 && (await statusOf(r.id)) === "queued",
+    JSON.stringify({ usedUp, higher }));
+  resetAnyApi();
+  const realNow = Date.now();
+  setAnyApiDeps({ now: () => realNow });
+  net.anyapi.fault({ api: "search", nth: net.anyapi.state.calls.search + 1, status: 401 });
+  const refused = await fbStep("anyapi_google_search", room, { inputs: { query: `Zqxfb Pause Check ${RUN} Springfield IL facebook` } });
+  await wait(refused.note);
+  const paused = await requeueWaitingTemplateRows(pool, KEYS, { settings: room });
+  setAnyApiDeps({ now: () => realNow + 61 * 60_000 });
+  const over = await requeueWaitingTemplateRows(pool, KEYS, { settings: room });
+  setAnyApiDeps({ now: () => Date.now() });
+  check("a refused key: the cell waits with the pause's note, which the sweep keeps until the pause is over, then queues the row",
+    refused.status === "needs_key" && /^AnyAPI calls are paused until /.test(refused.note ?? "") && paused.queued === 0 && /^AnyAPI calls are paused/.test(paused.why ?? "") &&
+      over.queued === 1 && anyApiPauseNow(realNow + 61 * 60_000) === null,
+    JSON.stringify({ refused, paused, over }));
+  resetAnyApi();
+  net.anyapi.clearFaults();
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [r.id]);
+}
 
 async function partV(m) {
   section("V1. No daily cap set (0, the default): every keyed step waits, with no call and nothing counted");
@@ -476,6 +542,12 @@ async function partV(m) {
   check("... no vendor was called and the ledger is unchanged",
     JSON.stringify(vendorCalls()) === JSON.stringify(calls0) && JSON.stringify(await ledger()) === JSON.stringify(led0),
     JSON.stringify({ calls: vendorCalls(), ledger: await ledger() }));
+  resetAnyApi();
+  const fbOuts = [await fbStep("anyapi_google_search", S0), await fbStep("anyapi_page_contact", S0)];
+  check("AnyAPI's two steps (C8) wait too: No daily cap is set for AnyAPI yet, nothing sent, nothing counted",
+    fbOuts.every((o) => o.status === "needs_key" && o.note === "No daily cap is set for AnyAPI yet (Companies settings)") && CAP_REACHED.anyapi_calls === "Today's AnyAPI calls are used up" &&
+      net.calls.anyapi === calls0.anyapi && JSON.stringify(await ledger()) === JSON.stringify(led0),
+    JSON.stringify(fbOuts));
 
   section("V2. A cap of 2 calls a day: the third call waits, and the counts land in enrich_spend_daily");
   const S2 = settingsWith({ spend_caps: caps(Object.fromEntries(VENDOR_CAP_KEYS.map((k) => [k, led0[vendorKind(k)] + 2]))) });
@@ -496,12 +568,18 @@ async function partV(m) {
       sent === 2 && res[0].status !== "needs_key" && res[1].status !== "needs_key" && res[2].status === "needs_key" && res[2].note === CAP_REACHED[kind],
       JSON.stringify({ sent, res: res.map((r) => [r.status, r.note]) }));
   }
+  const a0 = net.calls.anyapi;
+  const fbRes = [await fbStep("anyapi_google_search", S2), await fbStep("anyapi_page_contact", S2), await fbStep("anyapi_google_search", S2)];
+  check("AnyAPI: its two steps share one cap: a search and a page read go out, the next search waits with no call",
+    net.calls.anyapi - a0 === 2 && fbRes[0].status === "done" && fbRes[1].status === "done" && fbRes[2].status === "needs_key" && fbRes[2].note === CAP_REACHED.anyapi_calls,
+    JSON.stringify(fbRes.map((r) => [r.status, r.note])));
   const led2 = await ledger();
   check("enrich_spend_daily holds 2 more calls of each vendor today, under <vendor>_calls",
     VENDOR_SPEND_KINDS.every((k) => led2[k] === led0[k] + 2), JSON.stringify({ led0, led2 }));
   const spent = await spentToday(pool);
-  check("spentToday() (the worker's heartbeat spend_today) gives the four counts beside Reoon's and OpenAI's",
-    VENDOR_SPEND_KINDS.every((k) => spent[k] === led2[k]) && typeof spent.reoon_checks === "number" && typeof spent.openai_usd_pipeline === "number", JSON.stringify(spent));
+  check("spentToday() (the worker's heartbeat spend_today) gives the five counts beside Reoon's and OpenAI's, and AnyAPI's dollars",
+    VENDOR_SPEND_KINDS.every((k) => spent[k] === led2[k]) && typeof spent.reoon_checks === "number" && typeof spent.openai_usd_pipeline === "number" &&
+      spent.anyapi_usd >= 0.00044 + 0.0008 - 1e-9, JSON.stringify(spent));
   const usedUp = await spendAllowed(pool, "findymail_calls", S2);
   const notSet = await spendAllowed(pool, "findymail_calls", S0);
   const reoonZero = await spendAllowed(pool, "reoon_checks", settingsWith({ spend_caps: { ...caps(), reoon_checks_per_day: 0 } }));
@@ -524,6 +602,14 @@ async function partV(m) {
     [lostRow]
   );
   const lost = await step("prospeo_find_work_email", roomy, { row: { id: lostRow }, column: { key: "zz_lost" } });
+  const fbNoKey = await fbStep("anyapi_google_search", roomy, { env: {} });
+  const fbNoQuery = await fbStep("anyapi_google_search", roomy, { inputs: { query: "" } });
+  const fbNoPage = await fbStep("anyapi_page_contact", roomy, { inputs: { page: "https://www.facebook.com/groups/zqxfbgroup/" } });
+  const fbLost = await fbStep("anyapi_page_contact", roomy, { row: { id: lostRow }, column: { key: "zz_lost" } });
+  check("... AnyAPI's (C8) the same: no key (skipped), no query, a link that is not a page, two sends already lost",
+    fbNoKey.status === "skipped" && fbNoKey.note === absentKeyNote("ANYAPI_API_KEY") && fbNoQuery.status === "empty" && fbNoPage.status === "empty" &&
+      fbLost.status === "error" && /Sent 2 times with no answer/.test(fbLost.note ?? ""),
+    JSON.stringify({ fbNoKey, fbNoQuery, fbNoPage, fbLost: fbLost.note }));
   check("no key (skipped), no input, a host that isn't the vendor's, and two sends already lost: no call, nothing counted",
     noKey.status === "skipped" && noKey.note === absentKeyNote("FINDYMAIL_API_KEY") && noInput.status === "empty" && noName.status === "empty" &&
       elsewhere.status === "error" && lost.status === "error" && /Sent 2 times with no answer/.test(lost.note ?? "") &&
@@ -668,6 +754,7 @@ try {
   const h = await partH();
   const m = await partM(h);
   await partV(m);
+  await partV5();
   partW();
   check("nothing tried to reach any other address", net.calls.refused === 0, `${net.calls.refused} refused`);
 } catch (e) {

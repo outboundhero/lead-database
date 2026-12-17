@@ -18,8 +18,12 @@
 //       when the pages held an address, always for the second; the run record
 //   P5. the engine: the page-reading memory kind and input hash, "N/A"
 //       remembered for the nothing-found days, a website waterfall skipping "N/A"
+//   P6. the Facebook links (C8): readSite lists them only when asked (share,
+//       group and post links handled, at most 5); ai_web keeps them in its run
+//       record only for a client on the facebook_emails switch, and for any
+//       other the record and the request are exactly as before
 
-import { checker, installNet } from "./fixtures/test-support.mjs";
+import { checker, installNet, testLookup } from "./fixtures/test-support.mjs";
 import {
   baseDomain, cleanEmail, decodeCfEmail, decodeEntities, emailsIn, excerpt, isPublicAddress, PAGE_LIMIT, PAGE_MAX_BYTES,
   PAGE_READ_MEMORY, pageLinks, pageStart, pagesForPrompt, readSite, readsPages, setPageReadDeps, siteInPrompt,
@@ -338,6 +342,49 @@ await runRow({
   cells: new Map(inputCells), env, db: okDb, settings: engineSettings, hooks: {},
 });
 check("a found address is remembered for the email days (90)", [...okDb.memory.values()][0]?.days === 90, JSON.stringify([...okDb.memory.values()][0]));
+
+// ── P6 ──────────────────────────────────────────────────────────────────────
+section("P6. The Facebook links (C8)");
+const FB_PAGE = `<p>Zqxfb Shine</p><a href="/contact">Contact</a>
+  <a href="https://www.facebook.com/sharer/sharer.php?u=https%3A%2F%2Fshine.example">Share</a>
+  <a href="https://www.facebook.com/groups/zqxfbgroup/">Group</a>
+  <a href="https://www.facebook.com/zqxfb.shine.northfield/posts/123456789">Our post</a>
+  ${Array.from({ length: 7 }, (_, i) => `<a href="https://www.facebook.com/zqxfb.extra${i}">x</a>`).join("")}`;
+web = fakeWeb({ "https://shine.example/": FB_PAGE, "https://shine.example/contact": `<a href="mailto:hi@shine.example">hi</a><a href="https://m.facebook.com/zqxfb.shine.northfield">fb</a>` });
+const plainRead = await readSite("https://shine.example/");
+web = fakeWeb({ "https://shine.example/": FB_PAGE, "https://shine.example/contact": `<a href="mailto:hi@shine.example">hi</a><a href="https://m.facebook.com/zqxfb.shine.northfield">fb</a>` });
+const fbRead = await readSite("https://shine.example/", { facebook: true });
+check("readSite, asked: the Facebook page links of the pages read, each page once (a post as its page), share and group links dropped, at most 5",
+  Array.isArray(fbRead.facebook) && fbRead.facebook.length === 5 && fbRead.facebook[0] === "https://www.facebook.com/zqxfb.shine.northfield/" &&
+    !fbRead.facebook.some((l) => /sharer|groups/.test(l)) && new Set(fbRead.facebook).size === 5,
+  JSON.stringify(fbRead.facebook));
+check("... not asked: no facebook key at all, everything else the same", !("facebook" in plainRead) && same({ ...fbRead, facebook: undefined }, { ...plainRead, facebook: undefined }) &&
+  same(Object.keys(plainRead), ["start", "pages", "emails"]));
+setPageReadDeps({ lookup: testLookup }); // back to installNet's web for ai_web
+const fbSettings = (on) => settingsFrom([
+  { key: "models", value: { email_extraction_claygent: { model: "gpt-test", max_searches: 2 } } },
+  { key: "company_pipeline", value: { enabled: true, tags: ["PRTEST_FB"] } },
+  { key: "facebook_emails", value: { enabled: on, tags: ["PRTEST_FB"] } },
+]);
+net.pages.set("https://fbsite.example/", FB_PAGE);
+net.pages.set("https://fbsite.example/contact", `<a href="mailto:hi@fbsite.example">hi</a>`);
+net.openai.set("p6", { company_emails_found: "hi@fbsite.example" });
+const fbRun = async (on, tag = "PRTEST_FB") => {
+  const r = await ACTIONS.ai_web.run({
+    inputs: { prompt: PROMPT("fbsite.example", "p6"), site: "fbsite.example" }, config: cfg("email_extraction_claygent"), env, settings: fbSettings(on),
+    db: null, row: { id: 61 }, column: { key: "email_extraction_claygent" }, table: { client_tag: tag },
+  });
+  return { r, body: net.bodies.at(-1) };
+};
+const onRun = await fbRun(true);
+const offRun = await fbRun(false);
+const otherRun = await fbRun(true, "PRTEST_OTHER");
+check("ai_web: the run record keeps request.pages.facebook only for a client on the switch",
+  same(onRun.r.run.request.pages.facebook?.slice(0, 1), ["https://www.facebook.com/zqxfb.shine.northfield/"]) && !("facebook" in offRun.r.run.request.pages) &&
+    !("facebook" in otherRun.r.run.request.pages),
+  JSON.stringify({ on: onRun.r.run.request.pages.facebook, off: offRun.r.run.request.pages }));
+check("... and the request sent, and the rest of the record, are the same either way",
+  same(onRun.body, offRun.body) && same({ ...onRun.r.run.request, pages: { ...onRun.r.run.request.pages, facebook: undefined } }, { ...offRun.r.run.request, pages: { ...offRun.r.run.request.pages, facebook: undefined } }));
 
 console.log(`\n${count.passed} passed, ${count.failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
 process.exit(count.failed ? 1 : 0);

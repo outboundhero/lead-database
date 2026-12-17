@@ -24,6 +24,9 @@
 //   R5. the worker: the 60-second block and the heartbeat beside the rows on a
 //       pool of their own, a free slot claimed at once, the drain and the stop,
 //       promotion every 2 minutes, the waiting sweep every 5 minutes
+//   R6. AnyAPI (C8, the Facebook steps): a 429 waited out in place with one
+//       of the day's calls taken; a 402 and a 401 never sent again in place
+//       (the calls paused); the lost-send guard
 
 import { readFileSync } from "node:fs";
 import { checker } from "./fixtures/test-support.mjs";
@@ -33,6 +36,8 @@ import { ANYMAIL_TIMEOUT_MS, anymailFinder, enrichleyVerify, findymailByName, pr
 import { companyDomainProblem, DOMAIN_PROBLEMS } from "./lib/enrich/domain.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
 import { settingsFrom } from "./lib/enrich/settings.mjs";
+import { FACEBOOK_ACTIONS } from "./lib/enrich/facebook-actions.mjs";
+import { resetAnyApi } from "./lib/enrich/anyapi.mjs";
 
 const t0 = Date.now();
 const count = checker();
@@ -78,9 +83,14 @@ function fakeDb({ lost = 0 } = {}) {
   const db = {
     openaiSpend: [], // the dollars added, one entry per answered call
     vendorCalls: [], // the day's calls taken, by kind
+    anyapiUsd: [], // what AnyAPI said it charged (C8)
     async query(sql, params = []) {
       if (/FROM enrich_cell_runs/.test(sql)) return { rows: [{ n: lost }] };
       if (/INSERT INTO enrich_spend_daily/.test(sql)) {
+        if (params[0] === "anyapi_usd") {
+          db.anyapiUsd.push(Number(params[1]));
+          return { rows: [{ used: db.anyapiUsd.reduce((a, b) => a + b, 0) }] };
+        }
         if (/\$2::numeric/.test(sql)) {
           db.openaiSpend.push(Number(params[1]));
           return { rows: [{ used: db.openaiSpend.reduce((a, b) => a + b, 0) }] };
@@ -99,7 +109,7 @@ const settings = settingsFrom([
     key: "spend_caps",
     value: {
       openai_usd_per_day: { pipeline: 5, fit: 5 },
-      vendor_calls_per_day: { findymail: 100, prospeo: 100, anymail_finder: 100, enrichley: 100 },
+      vendor_calls_per_day: { findymail: 100, prospeo: 100, anymail_finder: 100, enrichley: 100, anyapi: 100 },
     },
   },
 ]);
@@ -109,6 +119,7 @@ const KEYS = {
   PROSPEO_API_KEY: "made-up-prospeo-key-r3",
   ANYMAIL_FINDER_API_KEY: "made-up-anymail-key-r4",
   ENRICHLEY_API_KEY: "made-up-enrichley-key-r5",
+  ANYAPI_API_KEY: "made-up-anyapi-key-r6",
 };
 const OPENAI = "api.openai.com";
 const answerOf = (text) => ({
@@ -561,6 +572,54 @@ check("promotion: at most one round per client every 2 minutes, timed from the c
 check("waiting rows are swept every 5 minutes", /const SWEEP_WAITING_MS = 5 \* 60_000;/.test(ws));
 check("the heartbeat carries OpenAI's latest rate-limit headers and the waits",
   ws.includes("openai_rate_limits: openAiRateLimits(),") && ws.includes("rate_limit_waits: rateLimitWaits(),"));
+
+// ── R6 ──────────────────────────────────────────────────────────────────────
+section("R6. AnyAPI (C8, the Facebook steps)");
+const ANYAPI = "api.getanyapi.com";
+const SEARCH_OK = { output: { found: true, data: { results: [] } }, costUsd: 0.00044, replayed: false, source: { name: "Search Lane A" }, resultId: "r1" };
+const fbCtx = (db, extra = {}) => ({ inputs: { query: "Zqxfb Shine Cleaning Northfield IL facebook" }, config: {}, env: KEYS, db, settings, row: { id: 9, run_force: [] }, column: { key: "facebook_search" }, ...extra });
+const search = (c) => FACEBOOK_ACTIONS.anyapi_google_search.run(c);
+
+fresh();
+resetAnyApi();
+db = fakeDb();
+plan(ANYAPI, { status: 429, body: { error: "this API is at capacity right now and nothing was charged; it is safe to retry after a short wait", code: "lane_capacity_full" }, headers: { "retry-after": "2" } }, { status: 200, body: SEARCH_OK });
+const s1 = await search(fbCtx(db));
+check("a 429 lane_capacity_full, then the answer: sent twice, waited as asked, one of the day's calls taken, its cost counted once",
+  s1.status === "done" && sentTo(ANYAPI).length === 2 && same(db.vendorCalls, ["anyapi_calls"]) && same(slept, [2000]) && same(db.anyapiUsd, [0.00044]) &&
+    same(s1.run?.response?.rate_limited, { retries: 1, waited_ms: 2000 }) && !JSON.stringify(s1).includes(KEYS.ANYAPI_API_KEY),
+  JSON.stringify({ status: s1.status, note: s1.note, calls: db.vendorCalls, slept, usd: db.anyapiUsd }));
+
+fresh();
+resetAnyApi();
+db = fakeDb();
+plan(ANYAPI, { status: 402, body: { error: "This API key has reached its spend limit", code: "insufficient_balance" } }, { status: 200, body: SEARCH_OK }, { status: 200, body: SEARCH_OK });
+const s402 = await search(fbCtx(db));
+const s402b = await search(fbCtx(db, { inputs: { query: "another made-up query" } }));
+check("a 402: one send, never sent again in place; the cell waits and every AnyAPI call pauses (the next one sends nothing, takes no call)",
+  sentTo(ANYAPI).length === 1 && slept.length === 0 && s402.status === "needs_key" && /^AnyAPI calls are paused until 00:00 UTC/.test(s402.note ?? "") &&
+    s402b.status === "needs_key" && same(db.vendorCalls, ["anyapi_calls"]),
+  JSON.stringify({ s402, s402b, calls: db.vendorCalls }));
+
+fresh();
+resetAnyApi();
+db = fakeDb();
+plan(ANYAPI, { status: 401, body: { error: "Invalid API key", code: "unauthorized" } }, { status: 200, body: SEARCH_OK });
+const s401 = await search(fbCtx(db));
+check("a 401: one send, never sent again in place; the cell waits (the calls paused 60 minutes)",
+  sentTo(ANYAPI).length === 1 && slept.length === 0 && s401.status === "needs_key" && /AnyAPI refused ANYAPI_API_KEY \(HTTP 401 unauthorized\)/.test(s401.note ?? ""),
+  JSON.stringify(s401));
+
+fresh();
+resetAnyApi();
+db = fakeDb({ lost: 2 });
+plan(ANYAPI, { status: 200, body: SEARCH_OK });
+const sLost = await search(fbCtx(db));
+check("the lost-send guard: a cell sent twice with no answer is not sent again (no call taken), until a person re-runs it",
+  sentTo(ANYAPI).length === 0 && sLost.status === "error" && /Sent 2 times with no answer/.test(sLost.note ?? "") && db.vendorCalls.length === 0);
+const sForced = await search(fbCtx(db, { row: { id: 9, run_force: ["facebook_search"] } }));
+check("... a forced re-run sends it once more", sentTo(ANYAPI).length === 1 && sForced.status === "done");
+resetAnyApi();
 
 console.log(`\n${count.passed} passed, ${count.failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
 process.exit(count.failed ? 1 : 0);

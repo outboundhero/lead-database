@@ -221,6 +221,9 @@ function partP() {
   const listsWhy = "lists must name some of company_pipeline, people_pipeline, personalisation, promotion, clay_search, each once";
   check("lists empty, unknown, twice, or not a list: not valid",
     [[], ["promotions"], ["promotion", "promotion"], "promotion", [7], null].every((v) => { const s = newClientListsFrom({ lists: v }); return !s.ok && s.why === listsWhy; }));
+  check("the Facebook emails switch (C8) is never one of the sweep's lists: a stored list naming it is refused, alone or with the others",
+    !NEW_CLIENT_LIST_KEYS.includes("facebook_emails") && !NEW_CLIENT_LISTS.some((l) => l.key === "facebook_emails") &&
+      [["facebook_emails"], [...FIVE, "facebook_emails"]].every((v) => { const s = newClientListsFrom({ lists: v }); return !s.ok && s.why === listsWhy; }));
   check("max_per_sweep 1 and 500 are taken", newClientListsFrom({ max_per_sweep: 1 }).max_per_sweep === 1 && newClientListsFrom({ max_per_sweep: 500 }).max_per_sweep === 500 &&
     NEW_CLIENTS_MAX_RANGE.min === 1 && NEW_CLIENTS_MAX_RANGE.max === 500);
   check("max_per_sweep 0, 501, 2.5 or '20': not valid",

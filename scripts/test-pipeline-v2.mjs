@@ -108,7 +108,8 @@ import {
 import {
   generalSearchLine, generalSearchSummary, LEDGER_BACK_LOG, LEDGER_MISSING_LOG, searchedAgainNote, searchedNote, SEARCHED_ON_REQUEST, takenNote,
 } from "./lib/enrich/search-ledger-words.mjs";
-import { SEARCHED_BEFORE_OUTCOME } from "./lib/enrich/company-template-v2.mjs";
+import { SEARCHED_BEFORE_OUTCOME, FACEBOOK_COLUMN_KEYS, FACEBOOK_ELIGIBLE, FACEBOOK_OUTCOMES } from "./lib/enrich/company-template-v2.mjs";
+import { FACEBOOK_CAPABILITY } from "./lib/enrich/facebook.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2382,6 +2383,8 @@ const backfill = (...args) => cli("mark-duplicate-companies.mjs", [`--client=${H
 const seedLedger = (...args) => cli("seed-search-ledger.mjs", [`--client=${H}`, ...args]);
 /** What the scripts wait for the worker to list: the "Duplicate of" step (C6) and the 3-month rule (C7). */
 const BOTH_CAPS = [COMPANY_RECORDS_CAPABILITY, GENERAL_SEARCH_CAPABILITY];
+/** And the recompile's --apply the Facebook steps too (C8). */
+const RECOMPILE_CAPS = [...BOTH_CAPS, FACEBOOK_CAPABILITY];
 /** The test worker's heartbeat, listing these capabilities (seen now). */
 const heartbeat = (caps) =>
   pool.query(
@@ -2470,10 +2473,16 @@ async function partH1() {
   const ht = tables[H].companies;
   const column = (key) => one(`SELECT key, formula, config FROM enrich_columns WHERE table_id = $1 AND key = $2`, [ht, key]);
   const dupLine = `\n: {{duplicate_of}}?.row_id ? "${DUPLICATE_ROW_OUTCOME}"`;
-  check("(setup) this code compiles the 'Duplicate of' column and the Outcome's line", Boolean(await column("duplicate_of")) && (await column("company_outcome")).formula.includes(dupLine));
-  // The older compile most tables are on: no "Duplicate of" column, and the Outcome without its line.
+  // C8's four lines, as the Outcome holds them.
+  const fbLines = (await column("company_outcome")).formula.split("\n").filter((l) => /facebook_email/.test(l)).map((l) => `\n${l}`);
+  check("(setup) this code compiles the 'Duplicate of' column and the Outcome's line, and C8's six columns and four lines",
+    Boolean(await column("duplicate_of")) && (await column("company_outcome")).formula.includes(dupLine) && fbLines.length === 4 &&
+      (await all(`SELECT key FROM enrich_columns WHERE table_id = $1 AND key = ANY($2::text[])`, [ht, FACEBOOK_COLUMN_KEYS])).length === 6);
+  // The older compile most tables are on: no "Duplicate of" column, and the Outcome without its line; and none of C8's.
   await pool.query(`DELETE FROM enrich_columns WHERE table_id = $1 AND key = 'duplicate_of'`, [ht]);
   await pool.query(`UPDATE enrich_columns SET formula = replace(formula, $2, '') WHERE table_id = $1 AND key = 'company_outcome'`, [ht, dupLine]);
+  await pool.query(`DELETE FROM enrich_columns WHERE table_id = $1 AND key = ANY($2::text[])`, [ht, FACEBOOK_COLUMN_KEYS]);
+  for (const l of fbLines) await pool.query(`UPDATE enrich_columns SET formula = replace(formula, $2, '') WHERE table_id = $1 AND key = 'company_outcome'`, [ht, l]);
   const r1 = company("hrc1", "Recompile Dental");
   plan("C31", r1, { company_emails_found: "N/A" });
   const w1 = await runCompany(H, r1, { settings: SA });
@@ -2487,6 +2496,8 @@ async function partH1() {
     dry.code === 0 && /^Dry run: 1 client's Companies tables and their General and People tables would be recompiled \(0 already current\); no paid step changes/m.test(dry.out) &&
       /companies\.duplicate_of: 1 table/.test(dry.out) && /companies\.company_outcome \(formula/.test(dry.out) && /Nothing written\./.test(dry.out) && !(await column("duplicate_of")),
     dry.out);
+  check("... and C8's six columns added, not refused: their three paid ones (the search, the page read, the write-to) behind facebook_emails",
+    FACEBOOK_COLUMN_KEYS.every((k) => dry.out.includes(`companies.${k}: 1 table`)) && !/new paid step/.test(dry.out), dry.out);
 
   const c31 = await column("email_extraction_claygent");
   await pool.query(`UPDATE enrich_columns SET config = config || '{"pvtest_changed": true}'::jsonb WHERE table_id = $1 AND key = 'email_extraction_claygent'`, [ht]);
@@ -2519,6 +2530,10 @@ async function partH1() {
   check("... and while it lists company_records but not general_search (the 3-month rule, whose taken answers the Outcome's new line reads)",
     noRule.code === 2 && /does not list general_search/.test(noRule.out) && !(await column("duplicate_of")), noRule.out);
   await heartbeat(BOTH_CAPS);
+  const noFacebook = recompile("--apply");
+  check("... and while it lists both but not facebook_emails (C8: the Facebook steps it adds)",
+    noFacebook.code === 2 && /does not list facebook_emails, so it would not run the Facebook steps/.test(noFacebook.out) && !(await column("duplicate_of")), noFacebook.out);
+  await heartbeat(RECOMPILE_CAPS);
   const cpBefore = await storedCompanyPipeline();
   await storeCompanyPipeline({ bulk_write_limit_gib: 1 });
   const tight = recompile("--apply");
@@ -2527,18 +2542,24 @@ async function partH1() {
     tight.code === 2 && /^Stopped: the database [0-9.]+ GiB \+ its WAL [0-9.]+ GiB = [0-9.]+ GiB, at or over the limit of 1 GiB \(company_pipeline\.bulk_write_limit_gib\)\. Nothing written\./m.test(tight.out) &&
       !(await column("duplicate_of")), tight.out);
 
-  await heartbeat(BOTH_CAPS);
+  await heartbeat(RECOMPILE_CAPS);
   const applied = recompile("--apply");
   const dupCol = await column("duplicate_of");
   const order = (await all(`SELECT key FROM enrich_columns WHERE table_id = $1 ORDER BY position`, [ht])).map((x) => x.key);
   check("--apply: the 'Duplicate of' column right after the client's rules, and the Outcome's line",
     applied.code === 0 && /^Room to write: /m.test(applied.out) && /^Recompiled 1 client's tables; no saved answer was touched\./m.test(applied.out) && Boolean(dupCol) &&
       order.indexOf("duplicate_of") === order.indexOf("passes_filters") + 1 && (await column("company_outcome")).formula.includes(dupLine), applied.out);
+  const outcomeNow = (await column("company_outcome")).formula;
+  check("... and C8's six columns right after C#36, and its four lines",
+    JSON.stringify(order.slice(order.indexOf("general_email_write_to") + 1, order.indexOf("general_email_write_to") + 7)) === JSON.stringify(FACEBOOK_COLUMN_KEYS) &&
+      fbLines.every((l) => outcomeNow.includes(l)),
+    JSON.stringify(order));
   check("... every saved cell of the row worked before is exactly as it was", (await savedCells(w1.rowId)) === cellsBefore);
   await requeueIds([w1.rowId]);
   const w1b = await work(w1.rowId, { settings: SA });
-  check("... and the row's next pass reuses every saved answer: no paid call, the new column switched off",
-    paidCalls(w1b) === 0 && w1b.cell("duplicate_of")?.status === "skipped" && w1b.cell("duplicate_of")?.note === "Switched off: company_duplicates", JSON.stringify(w1b.paid));
+  check("... and the row's next pass reuses every saved answer: no paid call, the new column switched off, and C8's six too",
+    paidCalls(w1b) === 0 && w1b.cell("duplicate_of")?.status === "skipped" && w1b.cell("duplicate_of")?.note === "Switched off: company_duplicates" &&
+      FACEBOOK_COLUMN_KEYS.every((k) => w1b.cell(k)?.note === "Switched off: facebook_emails"), JSON.stringify(w1b.paid));
   const again = recompile("--apply");
   const dryAgain = recompile();
   check("a second run finds the tables current: --apply recompiles nothing, the dry run says so",
@@ -3099,6 +3120,41 @@ async function cleanup() {
   }
 }
 
+/** C14 (C8): the Facebook steps as each client's Companies table holds them, compiled from the made-up originals. */
+async function partC14() {
+  section("C14. The Facebook steps (C8), compiled into the client's Companies table");
+  const cols = await all(`SELECT key, kind, action, formula, inputs, config, run_if, clay_field_id, position FROM enrich_columns WHERE table_id = $1 ORDER BY position`, [tables[A].companies]);
+  const keys = cols.map((c) => c.key);
+  const at = keys.indexOf("general_email_write_to");
+  const fb = cols.filter((c) => FACEBOOK_COLUMN_KEYS.includes(c.key));
+  check("the six columns right after C#36, in their order, each behind facebook_emails and on the Facebook rows' condition",
+    JSON.stringify(keys.slice(at + 1, at + 7)) === JSON.stringify(FACEBOOK_COLUMN_KEYS) && fb.every((c) => JSON.stringify(c.config?.flag) === '["facebook_emails"]') &&
+      fb.every((c) => (c.run_if ?? "").includes(FACEBOOK_ELIGIBLE)),
+    JSON.stringify(keys.slice(at, at + 8)));
+  const paid = fb.filter((c) => c.config?.key_env);
+  check("... the two AnyAPI steps keyed by ANYAPI_API_KEY, each with its own memory; the free three never cached",
+    paid.map((c) => `${c.key}:${c.action}:${c.config.key_env}:${c.config.memory}:${c.config.memory_days}`).join() ===
+      "facebook_search:anyapi_google_search:ANYAPI_API_KEY:facebook_search_v1:email,facebook_page_contact:anyapi_page_contact:ANYAPI_API_KEY:facebook_page_contact_v1:website" &&
+      ["facebook_link", "facebook_page", "facebook_email"].every((k) => ACTIONS[fb.find((c) => c.key === k).action]?.cache === false),
+    JSON.stringify(paid.map((c) => c.config)));
+  const c36 = cols.find((c) => c.key === "general_email_write_to");
+  const inst = cols.find((c) => c.key === "facebook_email_write_to");
+  const swap = (v) => JSON.stringify(v).split("{{extract_urls_and_emails_from_text}}").join("{{facebook_email}}");
+  check("C#36's instance: every input and object path as C#36's, reading facebook_email where C#36 reads C#34; its cells, its run condition with the Facebook rows'; no Clay field id",
+    swap(c36.inputs) === JSON.stringify(inst.inputs) && JSON.stringify(c36.config.cells) === JSON.stringify(inst.config.cells) &&
+      JSON.stringify(c36.config.object_paths) === JSON.stringify(inst.config.object_paths) && inst.config.mode === c36.config.mode &&
+      inst.run_if === `(${c36.run_if.split("{{extract_urls_and_emails_from_text}}").join("{{facebook_email}}")}\n) && ${FACEBOOK_ELIGIBLE}` &&
+      !JSON.stringify(inst).includes("extract_urls_and_emails_from_text") && inst.clay_field_id === null && Boolean(c36.clay_field_id),
+    JSON.stringify({ c36: c36.inputs.items, inst: inst.inputs.items, run_if: inst.run_if }));
+  const outcome = cols.find((c) => c.key === "company_outcome").formula.split("\n");
+  const after = outcome.findIndex((l) => l.includes(`"General emails sent to checks"`));
+  check("the Outcome: the four Facebook lines right after 'General emails sent to checks', each a word of COMPANY_OUTCOMES in its place",
+    [FACEBOOK_OUTCOMES.sent, FACEBOOK_OUTCOMES.rejected, FACEBOOK_OUTCOMES.no_email, FACEBOOK_OUTCOMES.no_page].every((w, i) => outcome[after + 1 + i]?.includes(`"${w}"`)) &&
+      COMPANY_OUTCOMES.indexOf(FACEBOOK_OUTCOMES.sent) === COMPANY_OUTCOMES.indexOf("General emails sent to checks") + 1 &&
+      COMPANY_OUTCOMES.indexOf("No working website") === COMPANY_OUTCOMES.indexOf(FACEBOOK_OUTCOMES.no_page) + 1,
+    outcome.slice(after, after + 6).join(" | "));
+}
+
 const t0 = Date.now();
 try {
   const ready = await one(`SELECT to_regclass('public.enrich_contacts') IS NOT NULL AS ok`);
@@ -3123,6 +3179,7 @@ try {
   resetCompanyActions();
   check("the made-up originals compile into each client's tables", Object.values(tables).every((x) => x.variant.startsWith("pvtest")) && (await one(`SELECT count(*)::int AS n FROM enrich_columns WHERE table_id = $1 AND inputs->>'prompt' LIKE $2`, [tables[A].companies, `%${FIXTURE_MARKER}%`])).n > 0);
   const c = await partC();
+  await partC14();
   await partD(c);
   await partE();
   await partL();
