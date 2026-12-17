@@ -444,6 +444,38 @@ function extractNdrText(replies) {
   return ndrTextOf(sorted[0]);
 }
 
+// The verdicts that read as our side of the send: they put a lead back in play (is_bounced false).
+const OUR_SIDE = ["sender", "gateway", "group", "policy"];
+
+/**
+ * What the worker writes for one lead. A bounce that reads as our side un-bounces the lead, EXCEPT when its address is
+ * 'out' in bounce_recovery: a hard bounce on any install, any date (the bounce recovery rule, migrations 150-151). Then
+ * the lead stays bounced and is written as 'hard', and the reason says why. Without this, the worker undid the rule:
+ * on 2026-12-17 about 37% of its backlog (the July-August imports) were 'out' addresses. Pure.
+ * @returns {{ type: string, isBounced: boolean, reason: string, keptOut: boolean }}
+ */
+export function finalVerdict(type, reason, isOut) {
+  const ourSide = OUR_SIDE.includes(type);
+  if (ourSide && isOut) {
+    return {
+      type: "hard",
+      isBounced: true,
+      reason: `[kept bounced: hard bounce on another install (bounce_recovery 'out'); this bounce read as ${type}] ${reason}`,
+      keptOut: true,
+    };
+  }
+  return { type, isBounced: !ourSide, reason, keptOut: false };
+}
+
+/** Whether the address has a hard bounce on any install (bounce_recovery 'out'; emails are stored lower case). */
+export async function isOutAddress(client, email) {
+  const { rowCount } = await client.query(
+    "SELECT 1 FROM bounce_recovery WHERE email = lower($1) AND address_class = 'out' LIMIT 1",
+    [email]
+  );
+  return rowCount > 0;
+}
+
 async function run({ dryRun }) {
   if (!DEFAULT_KEY && Object.keys(KEY_MAP).length === 0) {
     console.error("No Bison keys set (EMAILBISON_KEYS or EMAILBISON_API_KEY) — nothing to do.");
@@ -456,6 +488,9 @@ async function run({ dryRun }) {
 
   const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await client.connect();
+  // The 'out' check needs bounce_recovery (migration 150); a database without it keeps the old behaviour, said aloud.
+  const outCheck = (await client.query("SELECT to_regclass('public.bounce_recovery') IS NOT NULL AS ok")).rows[0].ok;
+  console.log(`bounce-worker: out check ${outCheck ? "on (an address 'out' in bounce_recovery is never un-bounced)" : "OFF (no bounce_recovery table)"}`);
 
   // Candidates: bounced leads never checked, re-bounced since last check, or
   // re-imports that re-flipped is_bounced on an already-'sender' lead.
@@ -483,7 +518,7 @@ async function run({ dryRun }) {
     return;
   }
 
-  const counts = { sender: 0, gateway: 0, hard: 0, unknown: 0, errors: 0 };
+  const counts = { sender: 0, gateway: 0, group: 0, policy: 0, hard: 0, unknown: 0, errors: 0, keptOut: 0 };
   let consecutiveErrors = 0;
 
   for (const lead of leads) {
@@ -516,6 +551,8 @@ async function run({ dryRun }) {
         }
       }
 
+      const isOut = outCheck && OUR_SIDE.includes(type) ? await isOutAddress(client, lead.email) : false;
+      const v = finalVerdict(type, reason, isOut);
       if (!dryRun) {
         await client.query(
           `UPDATE leads
@@ -525,12 +562,13 @@ async function run({ dryRun }) {
                is_bounced = $3,
                updated_at = now()
            WHERE id = $4`,
-          [type, reason.slice(0, REASON_MAX + 60), !["sender", "gateway", "group", "policy"].includes(type), lead.id]
+          [v.type, v.reason.slice(0, REASON_MAX + 60), v.isBounced, lead.id]
         );
       }
-      counts[type]++;
+      counts[v.type] = (counts[v.type] ?? 0) + 1;
+      if (v.keptOut) counts.keptOut++;
       consecutiveErrors = 0;
-      console.log(`  ${lead.email} -> ${type}${dryRun ? " (not written)" : ""}`);
+      console.log(`  ${lead.email} -> ${v.type}${v.keptOut ? ` (read as ${type}; kept bounced: 'out' in bounce_recovery)` : ""}${dryRun ? " (not written)" : ""}`);
     } catch (err) {
       if (err.fatal) {
         console.error(String(err.message));
@@ -550,7 +588,7 @@ async function run({ dryRun }) {
   }
 
   console.log(
-    `bounce-worker done: sender=${counts.sender} gateway=${counts.gateway} hard=${counts.hard} unknown=${counts.unknown} errors=${counts.errors}`
+    `bounce-worker done: sender=${counts.sender} gateway=${counts.gateway} group=${counts.group} policy=${counts.policy} hard=${counts.hard} unknown=${counts.unknown} errors=${counts.errors} kept_out=${counts.keptOut}`
   );
   await client.end();
 }

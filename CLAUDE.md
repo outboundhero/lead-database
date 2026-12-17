@@ -650,6 +650,15 @@ lead's email as the id) and classifies the NDR text:
 bounce.** Policy blocks and gateway rejections are recoverable, so four of the
 six verdicts restore the lead.
 
+**Except an address that is `out` in `bounce_recovery` (a hard bounce on any
+install, any date; bounce recovery, migrations 150-151):** the worker never
+un-bounces it. A `sender`/`gateway`/`group`/`policy` verdict for it is written
+as `hard`, `is_bounced` stays true, and the reason starts "[kept bounced: hard
+bounce on another install …]" (`finalVerdict`, `isOutAddress`; the run's last
+line counts them as `kept_out`; its first line says "out check on"). Before
+2026-12-18 the worker undid that rule: about 37% of its backlog, the July-August
+imports, were `out` addresses. Test: `scripts/test-bounce-worker-out.mjs`.
+
 Columns (migration 047): `bounce_type`, `bounce_reason` (NDR snippet),
 `bounce_checked_at`. The leads-page "Bounced" chip ("Include undeliverable",
 visible to all roles) un-hides hard/unknown leads in the table; exports always
