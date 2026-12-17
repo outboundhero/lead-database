@@ -5,7 +5,7 @@
 //
 // A company is listed when it passes the client's rules, is not on the
 // never-contact list, is not in error, is not a duplicate of another row (C6,
-// migration 162: enrich_companies.duplicate_of), and has at least one usable
+// migration 164: enrich_companies.duplicate_of), and has at least one usable
 // general email or usable person email (held ones included). The same company
 // and office (company_key) is listed once. relist() recomputes it in one
 // statement; projectCompanyV2() and projectContact() both call it, and the

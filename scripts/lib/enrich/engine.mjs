@@ -62,7 +62,7 @@
 // hooks too, as fit_lookup); add_to_database stays a later phase: only
 // promotion writes it.
 //
-// Duplicates (C6, migration 162): in a Companies (pipeline) table that has the
+// Duplicates (C6, migration 164): in a Companies (pipeline) table that has the
 // "Duplicate of" column (company-records.mjs; compiled right after the
 // client's rules, so it runs before every paid step), that column's cell as
 // this pass put it gates every action that is not free (impl.cache !== false:
@@ -78,7 +78,7 @@
 // column is skipped and gates nothing. The actions also get the cell as it
 // was saved (prev), which the "Duplicate of" step reads.
 //
-// The 3-month general email rule (C7, migration 162, search-ledger.mjs): on a
+// The 3-month general email rule (C7, migration 164, search-ledger.mjs): on a
 // Companies (pipeline) row the two email searches (C#31, C#32) are recorded
 // against the company (enrich_search_ledger) whenever a provider answers
 // (done, with a model) or shared memory does (dated at the memory row's

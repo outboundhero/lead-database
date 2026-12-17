@@ -41,7 +41,7 @@
 //      counts (and C6's "Duplicate (same name and town)" chip, its hover and
 //      its link), deletes, nothing written to leads
 //   E. shared code: CSV imports, the tables list, settings (the Maps intake's
-//      checks are in scripts/test-inbound.mjs; migration 162's duplicate check,
+//      checks are in scripts/test-inbound.mjs; migration 164's duplicate check,
 //      days and bulk write limit shown read-only and kept by a save)
 //   A1b (2026-12-12). Every list in full: placeLists and the plan views'
 //      placeList / excludePlaceList (never stored on a pull), and the pull
@@ -1834,7 +1834,7 @@ async function partD(routes, c) {
   check("the same domain and office are listed once: the second is Listed under another row, and cost nothing",
     ts.outcome === "Listed under another row" && !ts.listed && tp.openai === 0 && tp.reoon === 0, JSON.stringify({ outcome: ts.outcome, paid: tp }));
 
-  section("D1b. When each listed company's general email was last searched (C7's record, migration 162): a separate read per page");
+  section("D1b. When each listed company's general email was last searched (C7's record, migration 164): a separate read per page");
   const pageG = await call(list.GET, { query: { tag: G, size: "200" } });
   const byId = new Map((pageG.body?.rows ?? []).map((r) => [r.row_id, r]));
   const s1Entry = await one(
@@ -1852,7 +1852,7 @@ async function partD(routes, c) {
   try {
     resetSearchLedgerCheck();
     await hiddenClient.query("BEGIN");
-    // As before migration 162: the record's table is not there (renamed inside this transaction, rolled back).
+    // As before migration 164: the record's table is not there (renamed inside this transaction, rolled back).
     await hiddenClient.query("ALTER TABLE enrich_search_ledger RENAME TO enrich_search_ledger_cptest_hidden");
     hidden = await listCompanies(hiddenClient, { tag: G, sort: "newest", size: 200, after: null, q: "", state: null, status: null, foundBy: null, hideHeld: false });
   } finally {
@@ -1967,7 +1967,7 @@ async function partD(routes, c) {
       sorted(k.rows) === sorted(byStatus) && k.tableId === tG,
     JSON.stringify({ got: k?.listed, want: listed }));
 
-  section("D3b. The duplicate chip (C6, migration 162): its words, its hover and its link to the rows in the Clay section");
+  section("D3b. The duplicate chip (C6, migration 164): its words, its hover and its link to the rows in the Clay section");
   // The counts strip's chips (NOT_LISTED in the tab's component), read from its source: plain object literals.
   const tableSrc = source("src/components/companies/companies-table.tsx");
   const chipsText = /const NOT_LISTED: [^\n]*= \[([\s\S]*?)\n\];/.exec(tableSrc)?.[1] ?? "";
@@ -2058,7 +2058,7 @@ async function partE(routes, c) {
   T.role = "manager";
   check("managers can't read the settings (403)", (await call(settings.GET)).status === 403);
   T.role = "admin";
-  // 162's three settings, set as an admin would set them in SQL: the sheet shows them read-only and never sends them.
+  // 164's three settings, set as an admin would set them in SQL: the sheet shows them read-only and never sends them.
   await pool.query(`UPDATE enrich_settings SET value = value || $1::jsonb WHERE key = 'company_pipeline'`,
     [JSON.stringify({ duplicates: { enabled: true, tags: [J] }, general_search_days: 45, bulk_write_limit_gib: 77 })]);
   const now = await call(settings.GET);
@@ -2066,7 +2066,7 @@ async function partE(routes, c) {
   const { settingsInputOf } = await srcModule("lib/companies/server.ts");
   const input = settingsInputOf(now.body.value);
   const cpView = now.body.value?.company_pipeline ?? {};
-  check("the settings route gives 162's settings as the worker reads them: the duplicate check and its clients, the days, the bulk write limit",
+  check("the settings route gives 164's settings as the worker reads them: the duplicate check and its clients, the days, the bulk write limit",
     cpView.duplicates?.enabled === true && JSON.stringify(cpView.duplicates?.tags) === JSON.stringify([J]) && cpView.general_search_days === 45 &&
       cpView.bulk_write_limit_gib === 77, JSON.stringify(cpView));
   const sentences = companyRecordSentences(cpView);
@@ -2086,7 +2086,7 @@ async function partE(routes, c) {
   const cp = stored.find((r) => r.key === "company_pipeline")?.value;
   const models = stored.find((r) => r.key === "models")?.value;
   check("a save keeps what the sheet doesn't edit (memory_days, fit_score)", saved.status === 200 && cp?.memory_days?.website === 365 && "fit_score" in models && T.audits.some((x) => x.action === "enrich_settings"), JSON.stringify({ status: saved.status, cp }));
-  check("... and 162's settings as stored (the duplicate check, the days, the bulk write limit)",
+  check("... and 164's settings as stored (the duplicate check, the days, the bulk write limit)",
     cp?.duplicates?.enabled === true && JSON.stringify(cp?.duplicates?.tags) === JSON.stringify([J]) && cp?.general_search_days === 45 && cp?.bulk_write_limit_gib === 77 &&
       read.company_pipeline.general_search_days === 45 && read.flagOn("company_duplicates", J) && !read.flagOn("company_duplicates", G), JSON.stringify(cp));
   check("... and the worker reads what was saved", read.company_pipeline.max_pull_size === 500 && read.company_pipeline.enabled === true);
@@ -2108,7 +2108,7 @@ async function cleanup() {
   await pool.query(`DELETE FROM aiark_runs WHERE starts_with(client_tag, $1)`, [PREFIX]);
   const tables = (await all(`SELECT id FROM enrich_tables WHERE starts_with(client_tag, $1)`, [PREFIX])).map((r) => r.id);
   await pool.query(`DELETE FROM enrich_memory WHERE starts_with(client_tag, $1) OR table_id = ANY($2::uuid[])`, [PREFIX, tables]);
-  // C7 (162) records every client's general email searches; by client tag (no foreign key).
+  // C7 (164) records every client's general email searches; by client tag (no foreign key).
   if ((await one(`SELECT to_regclass('public.enrich_search_ledger') IS NOT NULL AS ok`)).ok) {
     await pool.query(`DELETE FROM enrich_search_ledger WHERE starts_with(client_tag, $1)`, [PREFIX]);
   }

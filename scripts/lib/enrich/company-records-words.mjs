@@ -1,4 +1,4 @@
-// What the settings sheet says, read-only, of migration 162's three settings
+// What the settings sheet says, read-only, of migration 164's three settings
 // on company_pipeline (scripts/lib/enrich/settings.mjs reads them): the
 // duplicate check (C6), the days a company's general email is not searched
 // again (C7), and the bulk write limit of the C6 and C7 scripts. None is

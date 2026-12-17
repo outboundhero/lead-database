@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // seed-search-ledger.mjs: fills the search record (enrich_search_ledger, C7,
-// migration 162, build stage 9) from the general email searches made before
+// migration 164, build stage 9) from the general email searches made before
 // the worker recorded them: every paid C#31 and C#32 answer of every
 // Companies (pipeline) row, one entry per company (the company key inside the
 // client, else the row's own r1 key) holding the newest answer of each column
@@ -86,7 +86,7 @@ try {
     `SELECT to_regclass('public.enrich_search_ledger') IS NOT NULL AND to_regclass('public.enrich_shared_sites') IS NOT NULL AS ok`
   );
   if (!ready.ok) {
-    console.log("Stopped: migration 162 is not applied (enrich_search_ledger, enrich_shared_sites). Nothing written.");
+    console.log("Stopped: migration 164 is not applied (enrich_search_ledger, enrich_shared_sites). Nothing written.");
     code = 2;
   } else {
     code = await seed();

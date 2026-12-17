@@ -1,4 +1,4 @@
-// The bulk write limit (migration 162): every production write step the C6
+// The bulk write limit (migration 164): every production write step the C6
 // and C7 scripts offer (mark-duplicate-companies.mjs --apply,
 // seed-search-ledger.mjs --apply, recompile-pipeline-tables.mjs --apply)
 // refuses to start while the database and its WAL take

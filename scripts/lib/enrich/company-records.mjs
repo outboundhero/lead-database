@@ -1,4 +1,4 @@
-// C6 (migration 162): the "Duplicate of" step. Inside each client's Companies
+// C6 (migration 164): the "Duplicate of" step. Inside each client's Companies
 // (pipeline) table a company is its key (company-key.mjs: the cleaned name,
 // city and state, with the no-name and no-place fallbacks). The first row of a
 // company worked that passes the client's rules is the company's own row: it

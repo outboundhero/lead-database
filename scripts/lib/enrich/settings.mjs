@@ -56,7 +56,7 @@
 // companies.mjs); lead runs make no run 2 yet, so run_size is only the size
 // the sheet offers run 2 at.
 //
-// company_pipeline holds three keys of C6 and C7 too (migration 162, which
+// company_pipeline holds three keys of C6 and C7 too (migration 164, which
 // writes each only when missing; a missing key reads as its default), shown
 // read-only on the settings sheet (company-records-words.mjs) and kept by
 // its saves:
@@ -111,7 +111,7 @@ export const TRACKS = ["operations", "facility_office", "ceo"];
 
 /**
  * Every switch flagOn() knows. The first four, and company_duplicates (the
- * "Duplicate of" column, 162), are the ones a template column can carry in
+ * "Duplicate of" column, 164), are the ones a template column can carry in
  * config.flag.
  */
 export const FLAGS = [
@@ -124,8 +124,8 @@ export const FLAGS = [
 ];
 
 /**
- * C7's days (company_pipeline.general_search_days, 162) and the bulk write
- * limit (company_pipeline.bulk_write_limit_gib, 162): each one's range. A
+ * C7's days (company_pipeline.general_search_days, 164) and the bulk write
+ * limit (company_pipeline.bulk_write_limit_gib, 164): each one's range. A
  * stored value out of range, or not a number of the right kind (days are
  * whole), reads as its default.
  */
@@ -226,9 +226,9 @@ function frozen(v) {
 
 /**
  * What applies until the table says otherwise: the values migrations 124 to
- * 126, 128, 134 to 136, 158 and 162 seed (126's fit settings, 128's LinkedIn ones,
+ * 126, 128, 134 to 136, 158 and 164 seed (126's fit settings, 128's LinkedIn ones,
  * 134 to 136's sharing, top-up and never-contact ones, 158's Clay searches
- * and 162's duplicate check, days and bulk write limit included, so the shape
+ * and 164's duplicate check, days and bulk write limit included, so the shape
  * is the same before they are applied).
  */
 export const SETTINGS_DEFAULTS = frozen({
@@ -240,11 +240,11 @@ export const SETTINGS_DEFAULTS = frozen({
     inboxes_per_company: 5,
     min_balance: 500,
     memory_days: { website: 365, email: 90, nothing_found: 30 },
-    /** C6 (162): the duplicate check, off, for no client. */
+    /** C6 (164): the duplicate check, off, for no client. */
     duplicates: { enabled: false, tags: [] },
-    /** C7 (162): a company's general email is not searched again for this many days (0: never skipped, still recorded). */
+    /** C7 (164): a company's general email is not searched again for this many days (0: never skipped, still recorded). */
     general_search_days: 90,
-    /** 162: the bulk scripts' writes refuse to start while the database and its WAL take this many GiB or more. */
+    /** 164: the bulk scripts' writes refuse to start while the database and its WAL take this many GiB or more. */
     bulk_write_limit_gib: 118,
   },
   people_pipeline: {
@@ -1078,7 +1078,7 @@ export function settingsFrom(rows) {
 
   const cp = objectOr(byKey.get("company_pipeline"));
   const days = objectOr(cp.memory_days);
-  // 162: the duplicate check is a switch with its client list ({enabled, tags}); anything else stored there reads as off.
+  // 164: the duplicate check is a switch with its client list ({enabled, tags}); anything else stored there reads as off.
   const dup = objectOr(cp.duplicates);
   const RR = COMPANY_RECORD_RANGES;
   const company_pipeline = {
@@ -1298,7 +1298,7 @@ export function settingsFrom(rows) {
  *   clay_companies          company_pipeline and clay_search both on for the client (Find Companies from LinkedIn (Clay))
  *   clay_people             people_pipeline, company_pipeline and clay_search all on for the client (Find People from
  *                           LinkedIn (Clay): each person's company row is worked by the company pipeline)
- *   company_duplicates      company_pipeline.duplicates enabled, tag on its tags (162): the "Duplicate of" step, the
+ *   company_duplicates      company_pipeline.duplicates enabled, tag on its tags (164): the "Duplicate of" step, the
  *                           engine's gate on duplicates, and C7 sharing a recorded answer between rows of a company.
  *                           Not tied to company pulls (it never starts a paid step). SQL twin:
  *                           fn_enrich_switch_value_on(value -> 'duplicates', tag) on the company_pipeline row (129)
@@ -1385,7 +1385,7 @@ export function flagOn(settings, name, tag, ctx = {}) {
     case "clay_people":
       return flagOn(s, "people_pipeline", t) && flagOn(s, "company_pipeline", t) && flagOn(s, "clay_search", t);
     case "company_duplicates":
-      // Fails closed on a settings object made before 162 (no duplicates key).
+      // Fails closed on a settings object made before 164 (no duplicates key).
       return Boolean(t) && s.company_pipeline?.duplicates?.enabled === true && listed(s.company_pipeline?.duplicates?.tags);
     default:
       throw new Error(`Unknown switch "${name}"`);

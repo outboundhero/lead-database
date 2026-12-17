@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Checks for the company key and migration 162 (C6 and C7, build stages 1
+// Checks for the company key and migration 164 (C6 and C7, build stages 1
 // and 2): the one key both use, the lists it reads, the settings, the bulk
 // write limit and the migration itself; and the rules of the 3-month general
 // email rule (C7, build stages 8 and 9) that need no pipeline: its merge, its
@@ -11,7 +11,7 @@
 // at the end; enrich_shared_sites, its stamp and the company_pipeline setting
 // are put back as they were (both are global).
 //
-//   node scripts/test-company-records.mjs   (DATABASE_URL: the local database, migration 162 applied)
+//   node scripts/test-company-records.mjs   (DATABASE_URL: the local database, migration 164 applied)
 //
 //   C12a  (no database) names: case, punctuation and spaces only; NFC; accents kept
 //   C12b  (no database) keys: the four forms and none, shared sites, phone and street never read,
@@ -19,7 +19,7 @@
 //   K     (no database) long names, placeholders, a reviewer's splits, a key's parts, the no-city range
 //   S     (no database) the settings: defaults, kept values, out of range, the switch, the sheet's sentences
 //   H     the bulk write limit: the verdict (no database) and the local database's size
-//   M     migration 162: the end state, a second run changes nothing, a kept value stays, its checks,
+//   M     migration 164: the end state, a second run changes nothing, a kept value stays, its checks,
 //         the primary key's range scan, the switch's SQL twin
 //   L     the key lists: refreshSharedSites, keyLists' cache and stamp, splits read back, a missing table
 //   C13   (no database) C7's rules: what is recorded (found, its addresses), the per-column merge, the
@@ -87,7 +87,7 @@ const A = `${PREFIX}A`;
 const B = `${PREFIX}B`;
 /** A made-up domain of its own (its own registrable domain under .example). */
 const dom = (slug) => `krtest-${slug}-${RUN}.example`;
-const MIGRATION = fileURLToPath(new URL("../supabase/migrations/162_company_records_search_ledger.sql", import.meta.url));
+const MIGRATION = fileURLToPath(new URL("../supabase/migrations/164_company_records_search_ledger.sql", import.meta.url));
 const NEW_TABLES = ["enrich_company_records", "enrich_company_duplicates", "enrich_company_splits", "enrich_search_ledger", "enrich_shared_sites"];
 /** Objects compared with their keys sorted (jsonb hands keys back in its own order). */
 const sortKeys = (v) => (Array.isArray(v) ? v.map(sortKeys) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])])) : v);
@@ -208,7 +208,7 @@ function partKey() {
   const lk = companyKeyOf({ company: long, city: "Springfield", state: "IL" });
   const lk2 = companyKeyOf({ company: `${long}X`, city: "Springfield", state: "IL" });
   const lk3 = companyKeyOf({ company: long, city: "Springfield", state: "IL" });
-  check("a 400-character name is cut to 200 with a hash ending it: the key fits 162's check, stays the same, and differs from a name differing past the cut",
+  check("a 400-character name is cut to 200 with a hash ending it: the key fits 164's check, stays the same, and differs from a name differing past the cut",
     lk !== null && Array.from(lk.name).length === KEY_PART_MAX.name && /~[0-9a-f]{14}$/.test(lk.name) && lk.key.length <= KEY_MAX.record &&
       lk3?.key === lk.key && lk2?.key !== lk.key && lk2 !== null && Array.from(lk2.name).length === KEY_PART_MAX.name, JSON.stringify(lk?.key.length));
   const astral = companyKeyOf({ company: "\u{1D504}".repeat(250), city: "Springfield", state: "IL" });
@@ -218,7 +218,7 @@ function partKey() {
   const longIn = { company: long, city: "c".repeat(400), state: "S".repeat(40), clientTag: A, rowId: "9223372036854775807" };
   const longBase = companyKeyOf(longIn, LISTS)?.key ?? "";
   const longestN = companyKeyOf(longIn, { ...LISTS, splits: new Map([[A, { keys: new Set([longBase]), rows: new Set() }]]) });
-  check("every part is cut, so the longest keys fit 162's checks (600 a record, 800 the search record)",
+  check("every part is cut, so the longest keys fit 164's checks (600 a record, 800 the search record)",
     longest !== null && longest.key.length <= KEY_MAX.ledger && longestN?.split === true && longestN.key === `${longBase}|r9223372036854775807` &&
       longestN.key.length <= KEY_MAX.record, JSON.stringify([longest?.key.length, longestN?.key.length]));
   check("a placeholder name ('N/A', 'None', 'unknown', 'NULL') counts as no name: s1 with its own site, else no key",
@@ -270,7 +270,7 @@ function partKey() {
 // ── S: the settings (no database) ───────────────────────────────────────────
 
 function partSettings() {
-  section("S1. Migration 162's settings: defaults, kept values, out of range");
+  section("S1. Migration 164's settings: defaults, kept values, out of range");
   const d = settingsFrom([]).company_pipeline;
   check("defaults: the duplicate check off for no client, 90 days, 118 GiB",
     same(d.duplicates, { enabled: false, tags: [] }) && d.general_search_days === 90 && d.bulk_write_limit_gib === 118 &&
@@ -296,7 +296,7 @@ function partSettings() {
   check("a known switch, on only for a listed client and only while enabled; not tied to company pulls",
     FLAGS.includes("company_duplicates") && on.flagOn("company_duplicates", A) && on.flagOn("company_duplicates", " krtest_a ") &&
       !on.flagOn("company_duplicates", B) && !on.flagOn("company_duplicates", "") && !off.flagOn("company_duplicates", A) && on.company_pipeline.enabled === false);
-  check("off on a settings object made before 162 (no duplicates key), without throwing",
+  check("off on a settings object made before 164 (no duplicates key), without throwing",
     flagOn(/** @type {any} */ ({ company_pipeline: { enabled: true, tags: [A] } }), "company_duplicates", A) === false &&
       flagOn(/** @type {any} */ ({}), "company_duplicates", A) === false && settingsFrom([]).flagOn("company_duplicates", A) === false);
 
@@ -362,9 +362,9 @@ async function partHeadroom() {
       !tight.ok && /^Stopped: the database [0-9.]+ GiB \+ its WAL [0-9.]+ GiB = [0-9.]+ GiB, at or over the limit of/.test(tight.text), `${roomy.text} | ${tight.text}`);
 }
 
-// ── M: migration 162 ────────────────────────────────────────────────────────
+// ── M: migration 164 ────────────────────────────────────────────────────────
 
-/** The schema and the setting 162 touches, as text: equal before and after a second run. */
+/** The schema and the setting 164 touches, as text: equal before and after a second run. */
 async function snapshot() {
   const r = await one(
     `SELECT md5(string_agg(x, ';' ORDER BY x)) AS h FROM (
@@ -618,7 +618,7 @@ async function partLists() {
   check("past 10 minutes they are read again, and callers at the same moment share one read", p1 === p2 && p1 !== l6);
 
   section("L5. A missing table, and a failed look");
-  /** A database that has none of 162's tables. */
+  /** A database that has none of 164's tables. */
   const old = {
     query: async (/** @type {string} */ sql) => {
       if (/to_regclass\('public\.enrich_shared_sites'\)/.test(sql) && /refreshed_at/.test(sql)) return { rows: [{ sites: false, splits: false, refreshed_at: null }] };
@@ -629,15 +629,15 @@ async function partLists() {
     },
   };
   resetKeyListsCache();
-  const before162 = await keyLists(old);
-  check("before 162: the shared list not loaded and no split (nothing read from a missing table)", before162.shared === null && before162.splits.size === 0 && before162.freemail.has("krtest-freemail.example"));
+  const before164 = await keyLists(old);
+  check("before 164: the shared list not loaded and no split (nothing read from a missing table)", before164.shared === null && before164.splits.size === 0 && before164.freemail.has("krtest-freemail.example"));
   let refused = "";
   try {
     await refreshSharedSites(old);
   } catch (e) {
     refused = String(/** @type {any} */ (e).message);
   }
-  check("refreshSharedSites refuses before 162, saying so", /migration 162 is not applied/.test(refused), refused);
+  check("refreshSharedSites refuses before 164, saying so", /migration 164 is not applied/.test(refused), refused);
   resetKeyListsCache();
   const good = await keyLists(pool);
   const failing = { query: async () => { throw Object.assign(new Error("connection lost"), { code: "57P01" }); } };
@@ -1067,12 +1067,12 @@ const repoPath = (/** @type {string} */ p) => fileURLToPath(new URL(`../${p}`, i
 const repoText = (/** @type {string} */ p) => readFileSync(repoPath(p), "utf8");
 const DOCS = repoText("CLAUDE.md");
 const DOC_SECTIONS = Object.freeze({
-  c6: "### Duplicate rows (C6, migration 162, 2026-12-17)",
-  c7: "### The 3-month general email rule (C7, migration 162, 2026-12-17)",
-  deploy: "### C6 and C7: what writes what, the bulk write limit and the deploy order (migration 162)",
+  c6: "### Duplicate rows (C6, migration 164, 2026-12-17)",
+  c7: "### The 3-month general email rule (C7, migration 164, 2026-12-17)",
+  deploy: "### C6 and C7: what writes what, the bulk write limit and the deploy order (migration 164)",
 });
 /** The file map's heading line for C6 and C7 in "Key Files". */
-const FILE_MAP_HEAD = "── Duplicate rows and the 3-month general email rule (C6 and C7, 162";
+const FILE_MAP_HEAD = "── Duplicate rows and the 3-month general email rule (C6 and C7, 164";
 
 /** A section of CLAUDE.md: from its heading to the next heading of its level or above. */
 function docSection(/** @type {string} */ title) {
@@ -1126,20 +1126,20 @@ function partDocs() {
     Object.values(DOC_SECTIONS).filter((t) => DOCS.indexOf(t) < 0).join(" | "));
 
   const order = docBullet(parts.deploy, "Deploy order");
-  const gos = ["**Go 1: migration 162**", "**Go 2: the enrich-worker upload**", "**Go 3: the push to main.**", "**Go 4: the recompile.**", "**Go 5: the seed,**",
+  const gos = ["**Go 1: migration 164**", "**Go 2: the enrich-worker upload**", "**Go 3: the push to main.**", "**Go 4: the recompile.**", "**Go 5: the seed,**",
     "**Go 6: the backfill's `--apply"];
   const at = gos.map((g) => order.indexOf(g));
   const limit = order.indexOf("**The bulk write limit,**");
   const review = order.indexOf("**The backfill's dry run**");
-  check("the deploy order: gos 1 to 6 once each and in order (162, the worker, the push, the recompile, the seed, the backfill); the bulk write limit before go 4, the review before go 6",
+  check("the deploy order: gos 1 to 6 once each and in order (164, the worker, the push, the recompile, the seed, the backfill); the bulk write limit before go 4, the review before go 6",
     at.every((i, n) => i >= 0 && order.indexOf(gos[n], i + 1) < 0 && (n === 0 || i > at[n - 1])) && limit > at[2] && limit < at[3] && review > at[4] && review < at[5],
     JSON.stringify({ at, limit, review }));
-  check("... the quick gate and the renumbering come before go 1", order.indexOf("**Before the push:**") >= 0 && order.indexOf("**Before the push:**") < at[0] &&
-    /renumber 162/.test(order));
+  check("... the quick gate comes before go 1, and nothing is left to renumber (164 is final)", order.indexOf("**Before the push:**") >= 0 && order.indexOf("**Before the push:**") < at[0] &&
+    !/renumber/.test(order));
 
   const files = docFileMap();
   const absent = files.filter((f) => !existsSync(repoPath(f)));
-  const wanted = ["supabase/migrations/162_company_records_search_ledger.sql", "scripts/lib/enrich/company-key.mjs", "scripts/lib/enrich/company-key-lists.mjs",
+  const wanted = ["supabase/migrations/164_company_records_search_ledger.sql", "scripts/lib/enrich/company-key.mjs", "scripts/lib/enrich/company-key-lists.mjs",
     "scripts/lib/enrich/company-records.mjs", "scripts/lib/enrich/search-ledger.mjs", "scripts/lib/enrich/headroom.mjs", "scripts/recompile-pipeline-tables.mjs",
     "scripts/mark-duplicate-companies.mjs", "scripts/seed-search-ledger.mjs", "src/lib/enrich/search-ledger.ts", "scripts/test-company-records.mjs"];
   check("the file map lists the C6 and C7 files, each in the repository", files.length >= wanted.length && absent.length === 0 && wanted.every((f) => files.includes(f)),
@@ -1176,7 +1176,7 @@ function partDocs() {
       scripts[2].includes("GENERAL_SEARCH_CAPABILITY") && !scripts[2].includes("COMPANY_RECORDS_CAPABILITY"));
 
   const D = SETTINGS_DEFAULTS.company_pipeline;
-  const mig = docBullet(parts.deploy, "Migration 162");
+  const mig = docBullet(parts.deploy, "Migration 164");
   check("the settings as the docs give them: duplicates off for no client, 90 days, 118 GiB",
     D.duplicates.enabled === false && D.duplicates.tags.length === 0 && D.general_search_days === 90 && D.bulk_write_limit_gib === 118 &&
       mig.includes("`{enabled: false, tags: []}`") && mig.includes("`general_search_days` 90") && mig.includes("`bulk_write_limit_gib` 118"));
@@ -1255,7 +1255,7 @@ async function partDocsSql() {
     const committed = await cp();
     const before = await fresh(cp);
     const st = await fresh(async () => (await c.query(sql.state)).rows);
-    check("the state: one row, with the duplicate check and 162's other two settings", st.length === 1 && "duplicates" in st[0] && "general_search_days" in st[0] && "bulk_write_limit_gib" in st[0],
+    check("the state: one row, with the duplicate check and 164's other two settings", st.length === 1 && "duplicates" in st[0] && "general_search_days" in st[0] && "bulk_write_limit_gib" in st[0],
       JSON.stringify(st));
 
     const on = await fresh(async () => {
@@ -1340,7 +1340,7 @@ async function partDocsSql() {
       Array.isArray(reads.audit) && reads.stamp.length <= 1 && Array.isArray(reads.workers));
     check("what the bulk write limit compares: the database and its WAL, in GiB", reads.size.length === 1 && Number(reads.size[0].db_gib) > 0 && Number(reads.size[0].wal_gib) >= 0,
       JSON.stringify(reads.size));
-    check("162's objects: all there here", reads.objects.length === 1 && Object.values(reads.objects[0]).every((v) => v === true), JSON.stringify(reads.objects));
+    check("164's objects: all there here", reads.objects.length === 1 && Object.values(reads.objects[0]).every((v) => v === true), JSON.stringify(reads.objects));
 
     const sp = await fresh(async () => {
       const t = (await c.query(`INSERT INTO enrich_tables (client_tag, kind, name, template) VALUES ($1, 'companies', 'Docs test', 'companies_v2') RETURNING id`, [TAG])).rows[0].id;
@@ -1442,7 +1442,7 @@ try {
   partSearchRules();
   partDocs();
   const ready = await one(`SELECT ${NEW_TABLES.map((t) => `to_regclass('public.${t}') IS NOT NULL`).join(" AND ")} AS ok`);
-  if (!ready.ok) throw new Error("migration 162 is not in this database: apply supabase/migrations/162_company_records_search_ledger.sql first");
+  if (!ready.ok) throw new Error("migration 164 is not in this database: apply supabase/migrations/164_company_records_search_ledger.sql first");
   await cleanup(); // anything an interrupted run left behind
   saved = await globalState();
   await partHeadroom();

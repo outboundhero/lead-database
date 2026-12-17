@@ -1,6 +1,6 @@
 // Is the enrichment worker that is running now one that knows a step? The
 // bulk scripts of C6 and C7 (scripts/recompile-pipeline-tables.mjs and
-// scripts/mark-duplicate-companies.mjs, migration 162) refuse their --apply
+// scripts/mark-duplicate-companies.mjs, migration 164) refuse their --apply
 // until it does: a recompile adds the "Duplicate of" column, which a worker
 // without company_records would never run, and the backfill's marks rely on
 // that worker's gate and sweep.

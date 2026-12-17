@@ -47,7 +47,7 @@ const NOT_LISTED: { outcome: string; label: string; status?: "waiting" | "error"
   { outcome: "No inclusion keyword matched", label: "No inclusion keyword" },
   { outcome: "Stopped by the client's filters", label: "Stopped by the filters" },
   { outcome: "On the never-contact list", label: "Never contact" },
-  // C6 (migration 162): a later row of the same company (the "Duplicate of" column); its company's own row is worked.
+  // C6 (migration 164): a later row of the same company (the "Duplicate of" column); its company's own row is worked.
   {
     outcome: "Duplicate of another row",
     label: "Duplicate (same name and town)",
@@ -57,7 +57,7 @@ const NOT_LISTED: { outcome: string; label: string; status?: "waiting" | "error"
   { outcome: "People already in the database", label: "People already in the database" },
   { outcome: "General emails sent to checks", label: "Emails being checked" },
   { outcome: "No working website", label: "No working website" },
-  // C7 (migration 162): the company's general email was searched recently with nothing found, so not again.
+  // C7 (migration 164): the company's general email was searched recently with nothing found, so not again.
   {
     outcome: "Searched before, nothing found",
     label: "Searched before, nothing found",

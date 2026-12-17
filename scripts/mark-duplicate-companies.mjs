@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// mark-duplicate-companies.mjs: today's duplicates (C6, migration 162, build
+// mark-duplicate-companies.mjs: today's duplicates (C6, migration 164, build
 // stage 7). Rows of a client's Companies (pipeline) table worked before the
 // "Duplicate of" step was on, grouped by the company key (the same name, city
 // and state; the no-name and no-place forms) and marked as the step marks
@@ -144,7 +144,7 @@ try {
         AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_contacts'::regclass AND attname = 'moved_from' AND NOT attisdropped) AS ok`
   );
   if (!ready.ok) {
-    console.log("Stopped: migration 162 is not applied (enrich_company_records, enrich_company_duplicates, enrich_companies.duplicate_of, " +
+    console.log("Stopped: migration 164 is not applied (enrich_company_records, enrich_company_duplicates, enrich_companies.duplicate_of, " +
       "enrich_contacts.moved_from). Nothing written.");
     code = 2;
   } else if (opts.undo) {

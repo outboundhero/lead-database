@@ -5229,7 +5229,7 @@ async function partP9() {
     c2.release();
   }
 
-  section("P9g. Run 1: a person whose company's domain two rows hold goes under the company's own row, not its duplicate (C6, migration 162)");
+  section("P9g. Run 1: a person whose company's domain two rows hold goes under the company's own row, not its duplicate (C6, migration 164)");
   // After P9b to P9d's reads of this table: these rows are seen by nothing after them.
   const dupDom = "cltest-atdup.example";
   const loneDom = "cltest-atdup3.example";

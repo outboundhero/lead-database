@@ -590,8 +590,8 @@ scripts/lib/city-aliases.mjs               - The same aliases for the JavaScript
 scripts/fixtures/migration-162.mjs         - apply / back-out / status of 162 on the shared local database, until 162 is on main
 scripts/test-lead-places.mjs               - Local checks for a lead's edit (country text, ZIP edits) and the company inference (never 'resolved' with no id)
 
-── Duplicate rows and the 3-month general email rule (C6 and C7, 162, 2026-12-17; see the sections of those names) ──
-supabase/migrations/162_company_records_search_ledger.sql - Five server-only tables, enrich_companies.duplicate_of, enrich_contacts.moved_from, three settings (placeholder number: renumber at push)
+── Duplicate rows and the 3-month general email rule (C6 and C7, 164, 2026-12-17; see the sections of those names) ──
+supabase/migrations/164_company_records_search_ledger.sql - Five server-only tables, enrich_companies.duplicate_of, enrich_contacts.moved_from, three settings
 scripts/lib/enrich/company-key.mjs         - The company key (cleaned name, city and state; the no-name and no-place forms; splits) and the listing key; pure, the web imports it
 scripts/lib/enrich/company-key-lists.mjs   - The lists a website is checked against and the splits (keyLists), the shared websites' count and refresh
 scripts/lib/enrich/domain.mjs              - Also the host lists the key reads (directories, website builders, link pages) and hostProblem
@@ -612,7 +612,7 @@ scripts/recompile-pipeline-tables.mjs      - Every client's three pipeline table
 scripts/mark-duplicate-companies.mjs       - Today's duplicates (dry run and review file, --verdicts, --apply, --undo)
 scripts/seed-search-ledger.mjs             - Past general email searches into the search record (dry run, then --apply)
 src/lib/enrich/search-ledger.ts            - The screens' reads of the record (the cell panel's line, the Companies tab's dates)
-scripts/test-company-records.mjs           - Local checks: the key, its lists, the settings, 162, the bulk write limit, C7's rules, the SQL in these sections
+scripts/test-company-records.mjs           - Local checks: the key, its lists, the settings, 164, the bulk write limit, C7's rules, the SQL in these sections
 ```
 
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
@@ -4609,7 +4609,7 @@ Two manager-only tabs, applied to production 2026-10-31. Only "Add to the databa
   claimed for the moment a row finishes (a claim that took rows with slots still free
   asks again at once; `ENRICH_POLL_MS` only when nothing was claimable; it was a fixed
   250 ms). The 60-second block (stale sweep, Maps release, uploads' move, pulls' copy,
-  People release, hand-back, and since 162 the duplicates' sweep at most every 5 minutes, in
+  People release, hand-back, and since 164 the duplicates' sweep at most every 5 minutes, in
   that order) and the 10-second heartbeat run beside the rows, not awaited, each with a busy
   flag, on a pool of their own (3 connections); a stopping worker waits for both, and a draining one (`ENRICH_ONCE`) exits only after a
   claim that followed the last block. A rate limit is waited out in place
@@ -4840,7 +4840,7 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   emails to be added by itself); the Clay tab and the Uploads page warn while the
   worker running lacks them. Since 2026-11-21 it also lists `pull_no_email` (it copies
   AI Ark pulls' people with no email into People tables and hands found addresses
-  back); the heartbeat has no new info field for it. Since 162 it also lists
+  back); the heartbeat has no new info field for it. Since 164 it also lists
   `company_records` (the "Duplicate of" step, its gate and its sweep) and `general_search`
   (the 3-month general email rule); the recompile, the seed and the backfill of those
   sections refuse their writes until it does.
@@ -5292,11 +5292,11 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
   (`spend_caps.vendor_calls_per_day`, see "Inbound URLs (migration 129)").
 - **Listing** (`enrich_contacts`, `relist()` in `project-contacts.mjs`): one summary
   per inbox and People row; a company is listed when it passes the client's rules, is
-  not never-contact, in error or a duplicate of another row (since 162: see "Duplicate
+  not never-contact, in error or a duplicate of another row (since 164: see "Duplicate
   rows"), and has a usable general or person email (approved, or already held), once per
   company and office. A listed company shows "General and
   people emails", "Has a general email", "Has people emails" or "Already in the
-  database". The worker projects each row by its table's template. Since 162 (build stage
+  database". The worker projects each row by its table's template. Since 164 (build stage
   10), a contact found under a row marked "Duplicate of row N" is listed under row N, the
   company's own row (`enrich_contacts.moved_from` keeps the row it was found under).
 - **People runs** (`scripts/lib/aiark/people-runs.mjs`, `people-requests.mjs`; tables
@@ -5321,7 +5321,7 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
   4. **Settle:** a track settles on a usable email (or one waiting for Enrichley), its
      tries used, or no candidate left, with none of its People rows still being worked;
      a settled company's row is queued again (the second pass of its row).
-  A duplicate of another row (since 162) is never one of a run's companies: its company's
+  A duplicate of another row (since 164) is never one of a run's companies: its company's
   own row is (`eligibleCompanies`, `eligibilityCounts`). A person counts for the row it
   was found under (`moved_from` when set, stage 10), so a company marked a duplicate
   while its run is open still sees the people bought there and buys no more than before.
@@ -5562,7 +5562,7 @@ score; `promotion.min_fit_score` is kept as stored and not read).
   reads for a score: its own, its contacts' email domains, the name key promotion writes,
   a campaign lead's other key, each with `blocked` kept in step by triggers);
   `company_fit_queue` (priority 1: pushes waiting and the push-time check; 2: pipeline
-  companies that pass, never a duplicate of another row since 162; 3: companies in
+  companies that pass, never a duplicate of another row since 164; 3: companies in
   campaigns); `fit_backfill_runs`,
   `fit_review_items`, `fit_review_leads`, `fit_removal_dry_runs`. `enrich_contacts` gains
   `promote_state`, `lead_id`, `batch_id`, `promoted_at`; `enrich_companies` gains
@@ -6933,7 +6933,7 @@ good lead yet" is run 2, in the next part.
     as `written_city` and `written_state` and `person_city`, `person_state`,
     `person_country` (the last part of `location.name`, an inference), `company_website`
     (`https://<the job's domain>`), `person_clay_id`, `clay_run`, the source, and
-    `company_row`: the client's Companies row with that domain from any source (since 162 a
+    `company_row`: the client's Companies row with that domain from any source (since 164 a
     company's own row before a duplicate of it, `PERSON_COMPANY_ROW_SQL`), else the
     company row the page builds from the job (free, `personCompanyInputs`: key
     `clay-co:<domain>`, or `clay-co:name:<name>` with no domain; queued; company,
@@ -7041,7 +7041,7 @@ probe differed, the probe won.
   `atCompaniesCounts`, both from one read, so the counts always match the list: one read-only
   statement through `enrich_cells`' primary key and `enrich_cells_filter_idx`, never a scan,
   under a 5 s timeout of its own). A Companies row passes when its summary passes the client's rules (the Master
-  Filter), it is not never-contact nor a duplicate of another row (since 162: its company's own
+  Filter), it is not never-contact nor a duplicate of another row (since 164: its company's own
   row is asked about instead), its outcome is neither Error nor Waiting for a key, and its
   office is inside the area (`in_area`). A passing row is then left out under the first of these
   that applies, and asked about only when none does:
@@ -8407,7 +8407,7 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
   the worker's wiring and every SQL statement above.
   `scripts/test-companies.mjs` checks that a draining worker never sweeps.
 
-### Duplicate rows (C6, migration 162, 2026-12-17)
+### Duplicate rows (C6, migration 164, 2026-12-17)
 
 The owner's rule (2026-12-16, decisions 1 to 4): inside each client's Companies (pipeline)
 table a company is its cleaned name plus its city and state, whatever the street. A later
@@ -8442,7 +8442,7 @@ order" below.
     `ns1|<name>|<site>` (rule 4: a name and its own site, but no city or no state; never the
     name alone). Anything else has no key and is never matched. A part longer than its cap
     (name 200, city 100, state 20, site 253 characters) is cut and ends in `~` and a hash, so
-    every key fits 162's length checks. A reviewer's split keys a row `<key>|r<row id>`.
+    every key fits 164's length checks. A reviewer's split keys a row `<key>|r<row id>`.
   - It **fails closed**: without the lists, or before the shared sites' first refresh (the
     `enrich_settings` row `shared_sites`), no website makes a key; rule 1 still does.
   - The listing key is unchanged: `listingKeyOf()` gives `enrich_companies.company_key`
@@ -8561,7 +8561,7 @@ order" below.
   design's question 1 on 2026-12-17: move them). A contact (an inbox or People row's summary
   in `enrich_contacts`) found under a row marked "Duplicate of row N" is listed under row N,
   the company's own row: `company_row_id` is row N and `moved_from` the row it was found
-  under (null for every contact under the row it was found under; migration 162). So the
+  under (null for every contact under the row it was found under; migration 164). So the
   duplicate's counts drop to 0, the own row is listed with them (it takes the listing key a
   listed duplicate gave up), and promotion, which takes the listed rows' contacts, sees them
   there. By the design's count of 2026-12-16 about 1,100 such emails are usable and new (162
@@ -8673,7 +8673,7 @@ order" below.
   switch with an audit row; these don't:
 
   ```sql
-  -- The duplicate check (on for a client: enabled, and its tag listed), with 162's other two settings:
+  -- The duplicate check (on for a client: enabled, and its tag listed), with 164's other two settings:
   SELECT value->'duplicates' AS duplicates, value->'general_search_days' AS general_search_days, value->'bulk_write_limit_gib' AS bulk_write_limit_gib FROM enrich_settings WHERE key = 'company_pipeline';
   -- On for one more client (the others kept), e.g. a client whose Companies table was made after the backfill:
   UPDATE enrich_settings SET value = jsonb_set(value, '{duplicates}', jsonb_build_object('enabled', true, 'tags', (SELECT jsonb_agg(DISTINCT t ORDER BY t) FROM jsonb_array_elements_text(coalesce(value #> '{duplicates,tags}', '[]') || '["TAG"]') t))) WHERE key = 'company_pipeline';
@@ -8712,9 +8712,9 @@ order" below.
     merge), names that differ by a word stay apart ("Acme Dental" and "Acme Dental LLC"), and
     so do towns spelled apart ("St. Louis" and "Saint Louis"). A domain that passes 3 names
     between the daily refreshes can still key a nameless or no-place row for up to a day.
-- **Tests** (local database only, 162 applied, under the shared lock): `scripts/test-company-records.mjs`
+- **Tests** (local database only, 164 applied, under the shared lock): `scripts/test-company-records.mjs`
   (made-up `KRTEST_` clients; the key, its lists and their cache, the settings and the
-  sheet's sentences, the bulk write limit, 162 run twice and its checks, C7's rules and
+  sheet's sentences, the bulk write limit, 164 run twice and its checks, C7's rules and
   statements, and the statements and file map in this file's C6 and C7 sections, each
   statement in a rolled-back transaction); `test-pipeline-v2.mjs` C12 (switched off and on,
   two rows at once, the gate with no paid call of any kind, saved answers kept with stale
@@ -8741,7 +8741,7 @@ order" below.
   rounds at a marked company and at its own row both settle found); `test-linkedin.mjs`
   (a contact listed under another row still takes room at the company it was found at).
 
-### The 3-month general email rule (C7, migration 162, 2026-12-17)
+### The 3-month general email rule (C7, migration 164, 2026-12-17)
 
 The client's rule: a company's general email is not searched again for 90 days after a
 search, even when nothing came back. Every general email search of a Companies (pipeline)
@@ -8815,7 +8815,7 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   search record could not be read: ..."), unless a saved answer stands (it is kept). A failed
   write leaves the answer standing, its note ending "(not recorded for the 3-month rule:
   ...)". A 42P01 naming `enrich_search_ledger` turns the rule off with one log line ("the
-  3-month general email rule is off for now: enrich_search_ledger is missing (migration 162);
+  3-month general email rule is off for now: enrich_search_ledger is missing (migration 164);
   trying again in 5 minutes"); it is tried again every 5 minutes and comes back with no
   restart. Any other missing relation is a cell error.
 - **The Outcome** gains "Searched before, nothing found", after "No working website" (it
@@ -8880,10 +8880,10 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   (the date, a missing table, the chip); `test-client-runs.mjs` (the outcome's group);
   `test-held-caps.mjs` deletes its record rows.
 
-### C6 and C7: what writes what, the bulk write limit and the deploy order (migration 162)
+### C6 and C7: what writes what, the bulk write limit and the deploy order (migration 164)
 
-- **Migration 162** (`supabase/migrations/162_company_records_search_ledger.sql`; the number
-  is a placeholder until the push): five small server-only tables, all empty
+- **Migration 164** (`supabase/migrations/164_company_records_search_ledger.sql`; the number
+  is final, since 162 and 163 went to other work): five small server-only tables, all empty
   (`enrich_company_records`, `enrich_company_duplicates`, `enrich_company_splits`,
   `enrich_search_ledger`, `enrich_shared_sites`; RLS on, no policies, nothing granted to
   anon or authenticated), the nullable `enrich_companies.duplicate_of` and
@@ -8960,11 +8960,8 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
 - **Deploy order** (each step with a go; nothing in it pays for anything by itself):
   1. **Before the push:** the quick gate (every suite under the shared lock, `npx tsc
      --noEmit`, eslint on the changed files, `next build`, and a scan of the added lines for
-     client tags, names and anything key-shaped). Then check the next free migration number on
-     main and with the parallel session's placeholders, and renumber 162: the file, its header
-     and every "162" that means it (`git grep -n '\b162\b'`: the code's comments and messages,
-     the tests, `test-company-records.mjs`' path to the file, this file).
-  2. **Go 1: migration 162** in the SQL editor, before the worker upload and the push: the new
+     client tags, names and anything key-shaped).
+  2. **Go 1: migration 164** in the SQL editor, before the worker upload and the push: the new
      web and the new worker both read `enrich_companies.duplicate_of` (the people panel's counts,
      Clay run 2's companies, fit's pickers) and write `enrich_contacts.moved_from` (the worker's
      projections, the Clay section's row delete). If a 3 s lock wait on `enrich_companies` or
@@ -8980,11 +8977,11 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
      at go 6, set `general_search_days` to 0
      before this upload (recording continues) and back to 90 at go 6. An older worker that
      meets the new column treats its unknown switch as off and skips it, so the order of this
-     go and the push is safe either way once 162 is in; uploading first lets the scripts follow
+     go and the push is safe either way once 164 is in; uploading first lets the scripts follow
      the push at once.
   4. **Go 3: the push to main.** The web deploys by itself: the chips, the date, the cell
      panel's line, the settings sentences and the run pages' words.
-  5. **The bulk write limit,** a check: 162 seeds 118 GiB (the line agreed for the 135 GB
+  5. **The bulk write limit,** a check: 164 seeds 118 GiB (the line agreed for the 135 GB
      disk, see above). Read the size (the statement below) before gos 4 to 6, which refuse at
      or over the limit; another line is a settings write with its own go.
   6. **Go 4: the recompile.** The dry run must report no paid step changing (it refuses
@@ -9018,7 +9015,7 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   SELECT round(pg_database_size(current_database()) / 1024.0 ^ 3, 2) AS db_gib, (SELECT round(coalesce(sum(size), 0) / 1024.0 ^ 3, 2) FROM pg_ls_waldir()) AS wal_gib;
   -- The bulk write limit, in GiB (118 as seeded, the line agreed for the 135 GB disk; another line only with its own go):
   UPDATE enrich_settings SET value = jsonb_set(value, '{bulk_write_limit_gib}', '118') WHERE key = 'company_pipeline';
-  -- 162's objects (all true once it is applied):
+  -- 164's objects (all true once it is applied):
   SELECT to_regclass('public.enrich_company_records') IS NOT NULL AS records, to_regclass('public.enrich_company_duplicates') IS NOT NULL AS duplicates, to_regclass('public.enrich_company_splits') IS NOT NULL AS splits, to_regclass('public.enrich_search_ledger') IS NOT NULL AS ledger, to_regclass('public.enrich_shared_sites') IS NOT NULL AS shared_sites, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_companies'::regclass AND attname = 'duplicate_of' AND NOT attisdropped) AS duplicate_of, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_contacts'::regclass AND attname = 'moved_from' AND NOT attisdropped) AS moved_from;
   ```
 

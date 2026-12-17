@@ -1,5 +1,5 @@
 // The lists the company key (company-key.mjs) checks a website against, and
-// a reviewer's splits, read from the database (C6 and C7, migration 162):
+// a reviewer's splits, read from the database (C6 and C7, migration 164):
 //   freemail   freemail_domains       (both read by fit-keys.mjs
 //   excluded   fit_domain_exclusions   loadFitExclusions, as the fit gate reads them)
 //   shared     enrich_shared_sites: the domains more than 3 different cleaned
@@ -71,7 +71,7 @@ function isoOrNull(v) {
 }
 
 /**
- * Which of 162's tables exist, the shared sites' stamp, and the splits' count
+ * Which of 164's tables exist, the shared sites' stamp, and the splits' count
  * and newest time: what tells keyLists the lists changed.
  *
  * @param {Db} db
@@ -264,7 +264,7 @@ export async function refreshSharedSites(db, { pageRows = PAGE_ROWS } = {}) {
   const c = pooled ? await /** @type {any} */ (db).connect() : db;
   try {
     const { rows: [t] } = await c.query(`SELECT to_regclass('public.enrich_shared_sites') IS NOT NULL AS ok`);
-    if (!t.ok) throw new Error("enrich_shared_sites is missing: migration 162 is not applied");
+    if (!t.ok) throw new Error("enrich_shared_sites is missing: migration 164 is not applied");
     const { domains, counts, rowsRead } = await countSharedSites(c, { pageRows });
     const refreshedAt = new Date().toISOString();
     const stamp = { refreshed_at: refreshedAt, domains: domains.length, rows_read: rowsRead, names_over: SHARED_SITE_NAMES };

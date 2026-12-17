@@ -144,14 +144,14 @@ export interface PipelineSettings {
     /** How long paid answers are reused, in days. Not edited on the sheet. */
     memory_days: { website: number; email: number; nothing_found: number };
     /**
-     * The duplicate check (C6, migration 162): a later row with the same name, city and state as an earlier row of
+     * The duplicate check (C6, migration 164): a later row with the same name, city and state as an earlier row of
      * the same client makes no paid step; C7 shares a recorded search between rows of a company only for these
      * clients. Ships off, no client. Shown read-only on the sheet; its saves keep it as stored.
      */
     duplicates: { enabled: boolean; tags: string[] };
-    /** Days a company's general email is not searched again (C7, 162); 0: never skipped, still recorded. Read-only on the sheet. */
+    /** Days a company's general email is not searched again (C7, 164); 0: never skipped, still recorded. Read-only on the sheet. */
     general_search_days: number;
-    /** The bulk scripts' writes refuse to start while the database and its WAL take this many GiB or more (162). Read-only on the sheet. */
+    /** The bulk scripts' writes refuse to start while the database and its WAL take this many GiB or more (164). Read-only on the sheet. */
     bulk_write_limit_gib: number;
   };
   people_pipeline: {
@@ -680,7 +680,7 @@ export interface CompanyRow {
   home_office: boolean | null;
   fit_reason: string | null;
   /**
-   * C7 (migration 162): when this company's general email was last searched (its search record), or null: never
+   * C7 (migration 164): when this company's general email was last searched (its search record), or null: never
    * recorded, or the record's table is not there yet.
    */
   general_searched_at: string | null;

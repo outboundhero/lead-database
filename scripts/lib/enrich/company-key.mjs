@@ -1,4 +1,4 @@
-// The company key (C6 and C7, migration 162): one function for every reader.
+// The company key (C6 and C7, migration 164): one function for every reader.
 // Inside each client's Companies table, a company is its cleaned name plus
 // its city and state, whatever the street. The "Duplicate of" step and its
 // backfill (C6), the 3-month general email rule and its seed (C7), the Clay
@@ -16,7 +16,7 @@
 // so a row searched with no company key is still recorded; a moved office or
 // a new website gives a new key.
 //
-// A reviewer's "not the same company" (enrich_company_splits, 162) splits a
+// A reviewer's "not the same company" (enrich_company_splits, 164) splits a
 // group: the whole key (every row its own company), or one row taken out of
 // it. A split row keys as "<key>|r<row id>", which no other row shares; the
 // claim, the backfill and C7 all read it through companyKeyOf, so none of them
@@ -27,7 +27,7 @@
 //          ("Q. Fizzlewick Company" = "QFizzlewick Company"; "Café" is not "Cafe").
 //          A name that cleans to nothing, or to a placeholder ("N/A", "None",
 //          "Unknown"), counts as no name. Over 200 characters, it is cut and a
-//          hash of the whole name ends it, so keys fit 162's length checks.
+//          hash of the whole name ends it, so keys fit 164's length checks.
 //   city   cityKey (../aiark/geo.mjs): accents folded, a-z only, as the listing
 //          and the geo resolver read it ("St. Louis" -> "stlouis"; "Saint
 //          Louis" stays another city). Pinned to cityKey, not cityKeyIn.
@@ -56,7 +56,7 @@ import { bareDomain, hostProblem, onList } from "./domain.mjs";
 /** The most characters a key keeps of each part; longer, a part is cut and a hash of it ends it. */
 export const KEY_PART_MAX = Object.freeze({ name: 200, city: 100, state: 20, site: 253, rowKey: 200 });
 
-/** The longest keys 162's checks take: a company record, and the search record (r1 keys too). */
+/** The longest keys 164's checks take: a company record, and the search record (r1 keys too). */
 export const KEY_MAX = Object.freeze({ record: 600, ledger: 800 });
 
 /** What each form means, in words (the "Duplicate of" notes and the review file say these). */

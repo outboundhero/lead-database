@@ -769,7 +769,7 @@ try {
   await addContact(tablesA, TAG_A, acmeRow, { kind: "general", email: `office@${dom("acme-services")}`, cells: {}, question: true });
   await addContact(tablesA, TAG_A, acmeRow, { kind: "person", email: `pat@${dom("acme-people")}`, cells: {}, question: true });
   const keyless = await addCompany(tablesA, TAG_A, { slug: null, name: "Keyless Fttest", state: null, city: null });
-  // C6 (migration 162): a later row of Acme's company at its own website, marked its duplicate: never keyed, queued or counted.
+  // C6 (migration 164): a later row of Acme's company at its own website, marked its duplicate: never keyed, queued or counted.
   const acmeDup = await addCompany(tablesA, TAG_A, { slug: "acme-dup", name: "Acme Fttest", listed: false, duplicateOf: acmeRow });
   net.plan.set(dom("acme"), { score: 3, home: false, reason: "Made-up: a fit" });
   await fitLoopOnce({ pool, env: FAKE_OPENAI, settings: S1 });

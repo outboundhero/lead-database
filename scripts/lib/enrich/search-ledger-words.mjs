@@ -1,4 +1,4 @@
-// What C7 (the 3-month general email rule, migration 162) says on the
+// What C7 (the 3-month general email rule, migration 164) says on the
 // screens: the notes the engine puts on the two email searches (C#31, C#32),
 // the Clay cell panel's line, the Companies tab's date and the worker's log.
 // The rule itself is in search-ledger.mjs.
@@ -142,7 +142,7 @@ export const notRecordedNote = (/** @type {string} */ why) => `(not recorded for
 
 /** The worker's log line when enrich_search_ledger is missing, and when it is back. */
 export const LEDGER_MISSING_LOG =
-  "the 3-month general email rule is off for now: enrich_search_ledger is missing (migration 162); trying again in 5 minutes";
+  "the 3-month general email rule is off for now: enrich_search_ledger is missing (migration 164); trying again in 5 minutes";
 export const LEDGER_BACK_LOG = "the 3-month general email rule is on again: enrich_search_ledger is there";
 
 /**

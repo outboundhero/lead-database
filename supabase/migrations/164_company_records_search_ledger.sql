@@ -1,15 +1,13 @@
--- 162 (PLACEHOLDER NUMBER: renumber at push): one company key for C6 and C7.
+-- 164: one company key for C6 and C7.
 -- C6 marks a later Companies row of the same company "Duplicate of row N",
 -- and it makes no paid step; C7 records every paid general-email search
 -- against the company, so a company is not searched again for 90 days.
 -- Inside each client a company is its cleaned name plus its city and state
 -- (scripts/lib/enrich/company-key.mjs); nothing is matched across clients.
 --
--- Before the push: check the next free number on main and in production
--- (to_regclass of the five tables below), renumber this file and every
--- mention of 162, and tell the parallel session. Apply it in the SQL editor
--- BEFORE the enrich-worker upload and the push: the new worker writes these
--- tables. Needs 122, 124 and 125 (enrich_rows, enrich_settings,
+-- 164 is its final number (162 and 163 went to other work). Apply it in the
+-- SQL editor BEFORE the enrich-worker upload and the push: the new worker
+-- writes these tables. Needs 122, 124 and 125 (enrich_rows, enrich_settings,
 -- enrich_companies, enrich_contacts).
 --
 -- What it adds (five small server-only tables, all empty, and two columns):
@@ -139,7 +137,7 @@ DO $$
 BEGIN
   IF to_regclass('public.enrich_rows') IS NULL OR to_regclass('public.enrich_settings') IS NULL
      OR to_regclass('public.enrich_companies') IS NULL OR to_regclass('public.enrich_contacts') IS NULL THEN
-    RAISE EXCEPTION '162 needs 122, 124 and 125 (enrich_rows, enrich_settings, enrich_companies, enrich_contacts) applied first';
+    RAISE EXCEPTION '164 needs 122, 124 and 125 (enrich_rows, enrich_settings, enrich_companies, enrich_contacts) applied first';
   END IF;
 END $$;
 
@@ -245,15 +243,15 @@ BEGIN
 END $$;
 
 COMMENT ON TABLE enrich_company_records IS
-  'C6: each company''s own row, one per company key (cleaned name, city and state) inside a client; later rows of the key are its duplicates (162).';
+  'C6: each company''s own row, one per company key (cleaned name, city and state) inside a client; later rows of the key are its duplicates (164).';
 COMMENT ON TABLE enrich_company_duplicates IS
-  'C6: the rows marked as duplicates, with the key and own row they are under, so a change of the own row queues them again (162).';
+  'C6: the rows marked as duplicates, with the key and own row they are under, so a change of the own row queues them again (164).';
 COMMENT ON TABLE enrich_company_splits IS
-  'C6 and C7: a reviewer''s "not the same company": a key split for every row (row_id 0) or one row taken out of it (162).';
+  'C6 and C7: a reviewer''s "not the same company": a key split for every row (row_id 0) or one row taken out of it (164).';
 COMMENT ON TABLE enrich_search_ledger IS
-  'C7: when each company''s general email was last searched, inside a client, and what each search answered (162).';
+  'C7: when each company''s general email was last searched, inside a client, and what each search answered (164).';
 COMMENT ON TABLE enrich_shared_sites IS
-  'The domains more than 3 different company names use, over every client: never a key of the company key (162).';
+  'The domains more than 3 different company names use, over every client: never a key of the company key (164).';
 
 -- ── enrich_companies.duplicate_of, last: its lock is held only to the COMMIT ─
 
@@ -264,7 +262,7 @@ BEGIN
     PERFORM set_config('lock_timeout', '3s', true);
     ALTER TABLE enrich_companies ADD COLUMN duplicate_of bigint;
     COMMENT ON COLUMN enrich_companies.duplicate_of IS
-      'C6: the company''s own row this row is a duplicate of (enrich_rows.id; no foreign key), or null (162).';
+      'C6: the company''s own row this row is a duplicate of (enrich_rows.id; no foreign key), or null (164).';
   END IF;
 END $$;
 
@@ -277,7 +275,7 @@ BEGIN
     PERFORM set_config('lock_timeout', '3s', true);
     ALTER TABLE enrich_contacts ADD COLUMN moved_from bigint;
     COMMENT ON COLUMN enrich_contacts.moved_from IS
-      'C6 (stage 10): the row this contact was found under, a duplicate, when it is listed under that company''s own row (company_row_id); null otherwise (162).';
+      'C6 (stage 10): the row this contact was found under, a duplicate, when it is listed under that company''s own row (company_row_id); null otherwise (164).';
   END IF;
   -- The moved contacts only (a few thousand), for the projections and --undo. Built under the column's lock when it is
   -- new: one read of the table.
@@ -298,7 +296,7 @@ DECLARE
 BEGIN
   SELECT string_agg(t, ', ') INTO bad FROM unnest(tables) t WHERE to_regclass('public.' || t) IS NULL;
   IF bad IS NOT NULL THEN
-    RAISE EXCEPTION '162: missing tables: %', bad;
+    RAISE EXCEPTION '164: missing tables: %', bad;
   END IF;
   SELECT string_agg(c.relname, ', ') INTO bad FROM pg_class c
    WHERE c.oid IN (SELECT ('public.' || t)::regclass FROM unnest(tables) t)
@@ -309,14 +307,14 @@ BEGIN
           OR has_any_column_privilege('anon', c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
           OR has_any_column_privilege('authenticated', c.oid, 'SELECT,INSERT,UPDATE,REFERENCES'));
   IF bad IS NOT NULL THEN
-    RAISE EXCEPTION '162: not server-only: %', bad;
+    RAISE EXCEPTION '164: not server-only: %', bad;
   END IF;
   SELECT string_agg(c.oid::regclass::text, ', ') INTO bad
     FROM pg_class c JOIN pg_depend d ON d.objid = c.oid AND d.classid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
    WHERE c.relkind = 'S' AND d.refobjid IN (SELECT ('public.' || t)::regclass FROM unnest(tables) t)
      AND (has_sequence_privilege('anon', c.oid, 'USAGE,SELECT,UPDATE') OR has_sequence_privilege('authenticated', c.oid, 'USAGE,SELECT,UPDATE'));
   IF bad IS NOT NULL THEN
-    RAISE EXCEPTION '162: sequences open to anon or authenticated: %', bad;
+    RAISE EXCEPTION '164: sequences open to anon or authenticated: %', bad;
   END IF;
   SELECT string_agg(i, ', ') INTO bad
     FROM unnest(ARRAY['enrich_company_records_pkey', 'enrich_company_records_row_idx', 'enrich_company_duplicates_pkey',
@@ -324,7 +322,7 @@ BEGIN
                       'enrich_search_ledger_searched_idx', 'enrich_shared_sites_pkey', 'enrich_contacts_moved_from_idx']) i
    WHERE to_regclass('public.' || i) IS NULL;
   IF bad IS NOT NULL THEN
-    RAISE EXCEPTION '162: missing indexes: %', bad;
+    RAISE EXCEPTION '164: missing indexes: %', bad;
   END IF;
   -- The keys sort in the C collation (the no-city lookup's range scan depends on it).
   SELECT string_agg(a.attrelid::regclass::text, ', ') INTO bad FROM pg_attribute a
@@ -333,21 +331,21 @@ BEGIN
      AND a.attname = 'key' AND NOT a.attisdropped
      AND a.attcollation IS DISTINCT FROM (SELECT oid FROM pg_collation WHERE collname = 'C' AND collnamespace = 'pg_catalog'::regnamespace);
   IF bad IS NOT NULL THEN
-    RAISE EXCEPTION '162: key is not COLLATE "C" in %', bad;
+    RAISE EXCEPTION '164: key is not COLLATE "C" in %', bad;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_companies'::regclass AND attname = 'duplicate_of'
                     AND NOT attisdropped AND NOT attnotnull AND atttypid = 'bigint'::regtype AND NOT atthasdef) THEN
-    RAISE EXCEPTION '162: enrich_companies.duplicate_of is missing, or not a nullable bigint with no default';
+    RAISE EXCEPTION '164: enrich_companies.duplicate_of is missing, or not a nullable bigint with no default';
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_contacts'::regclass AND attname = 'moved_from'
                     AND NOT attisdropped AND NOT attnotnull AND atttypid = 'bigint'::regtype AND NOT atthasdef) THEN
-    RAISE EXCEPTION '162: enrich_contacts.moved_from is missing, or not a nullable bigint with no default';
+    RAISE EXCEPTION '164: enrich_contacts.moved_from is missing, or not a nullable bigint with no default';
   END IF;
   -- The settings: present on the company_pipeline row (when there is one; a missing row reads as the defaults).
   SELECT value INTO cp FROM enrich_settings WHERE key = 'company_pipeline';
   IF cp IS NOT NULL AND jsonb_typeof(cp) = 'object'
      AND NOT (cp ? 'duplicates' AND cp ? 'general_search_days' AND cp ? 'bulk_write_limit_gib') THEN
-    RAISE EXCEPTION '162: company_pipeline lacks duplicates, general_search_days or bulk_write_limit_gib';
+    RAISE EXCEPTION '164: company_pipeline lacks duplicates, general_search_days or bulk_write_limit_gib';
   END IF;
 END $$;
 

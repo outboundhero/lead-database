@@ -420,7 +420,7 @@ const PEOPLE_PER_COMPANY_MAX = 100;
 /**
  * Checks the settings sheet's edits (SettingsInput) and merges them into what
  * is stored: keys the sheet doesn't edit (memory_days, openai_prices,
- * fit_score, 162's duplicates, general_search_days and bulk_write_limit_gib,
+ * fit_score, 164's duplicates, general_search_days and bulk_write_limit_gib,
  * anything a later phase adds) are kept as stored. Returns the rows
  * to save, or the errors; `changes` says what changed, for the audit log.
  * Validation as phase 1: anything out of range is refused with its reason,
@@ -1229,7 +1229,7 @@ type PageRow = Omit<CompanyRow, "row_id" | "linkedin" | "run" | "found_at" | "co
 
 /**
  * When the page's companies' general email was last searched (C7, migration
- * 162): a separate read after the page, behind a cached to_regclass check
+ * 164): a separate read after the page, behind a cached to_regclass check
  * (src/lib/enrich/search-ledger.ts), under a savepoint, so a missing table or
  * a failed read leaves the dates out and the page loads.
  */

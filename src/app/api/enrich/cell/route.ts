@@ -11,7 +11,7 @@ import type { CellDetail, EnrichColumn, GeneralSearch } from "@/lib/enrich/types
 // template, so a held row's note can say what it waits for (a Maps place in a
 // Companies table, an upload's no-email row in a People table, migration 130).
 // For the two email searches and the Outcome of a Companies (pipeline) row it
-// adds the company's search record (C7, migration 162, general_search), read
+// adds the company's search record (C7, migration 164, general_search), read
 // at display time: when its general email was last searched, by which row and
 // with what, for every row, unlisted ones and past searches included. A
 // record that can't be read leaves it out; the rest of the panel still loads.

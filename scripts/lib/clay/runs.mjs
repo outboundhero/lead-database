@@ -689,7 +689,7 @@ const PEOPLE_AT_SQL = `
 
 /**
  * Run 1: the company row a person goes under, by the domain of their current job: for each domain, the client's
- * Companies row with that domain input (any source). A row that is not a duplicate of another row (C6, migration 162:
+ * Companies row with that domain input (any source). A row that is not a duplicate of another row (C6, migration 164:
  * enrich_companies.duplicate_of) comes first, then the lowest row id, so a person lands under the company's own row,
  * not under a row the duplicate check stops. A row with no summary yet counts as not a duplicate. A person whose domain
  * only a duplicate holds still goes under that duplicate (its People row's company_row, so its fields stay the row

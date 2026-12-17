@@ -192,7 +192,7 @@ const LOOKED_AT = `EXISTS (SELECT 1 FROM aiark_people_run_companies rc JOIN aiar
 /**
  * The companies of a client a people run may look at (2A.6): in its pipeline
  * Companies table, passing the client's rules, not on the never-contact list,
- * not in error, not a duplicate of another row (C6, migration 162:
+ * not in error, not a duplicate of another row (C6, migration 164:
  * enrich_companies.duplicate_of; its company's own row is looked at instead),
  * with an AI Ark id, nobody usable already held there (held_people
  * counted 0; skipHeld false takes them too), and not settled for this source

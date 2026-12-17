@@ -232,7 +232,7 @@ const OUTCOME_GROUP: Record<string, keyof StepLines> = {
   "No inclusion keyword matched": "notUsed",
   "Stopped by the client's filters": "notUsed",
   "On the never-contact list": "notUsed",
-  // C6 (migration 162): another row of the client is the company's own row, and this one makes no paid step.
+  // C6 (migration 164): another row of the client is the company's own row, and this one makes no paid step.
   "Duplicate of another row": "alreadyHad",
   "General inbox already in the database": "alreadyHad",
   "People already in the database": "alreadyHad",
@@ -242,7 +242,7 @@ const OUTCOME_GROUP: Record<string, keyof StepLines> = {
   "Has a general email": "found",
   "Has people emails": "found",
   "No working website": "found",
-  // C7 (migration 162): the company's general email was searched within the days, with nothing found, so not again.
+  // C7 (migration 164): the company's general email was searched within the days, with nothing found, so not again.
   "Searched before, nothing found": "alreadyHad",
   "No general email found": "found",
   "Not worked yet": "waiting",

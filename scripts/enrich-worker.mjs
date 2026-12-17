@@ -146,13 +146,13 @@
 // client_runs; Run now makes no run without it. Nothing happens while no run
 // is open, and none can be made while lead runs are off (156 ships them off).
 //
-// Duplicate rows (C6, migration 162, scripts/lib/enrich/company-records.mjs): a Companies (pipeline) row's "Duplicate
+// Duplicate rows (C6, migration 164, scripts/lib/enrich/company-records.mjs): a Companies (pipeline) row's "Duplicate
 // of" step claims its company; a later row of the company makes no paid step (engine.mjs). In the 60-second block,
 // every 5 minutes, the sweep queues the marked rows whose company's own row changed (stopped passing, gave the company
 // up, was deleted or parked in error, or a reviewer split it) and drops the marks of deleted rows, for the clients on
 // the duplicate check. The heartbeat lists company_records; the recompile and the backfill wait for it.
 //
-// The 3-month general email rule (C7, migration 162, scripts/lib/enrich/search-ledger.mjs): the engine records every
+// The 3-month general email rule (C7, migration 164, scripts/lib/enrich/search-ledger.mjs): the engine records every
 // paid general email search of a Companies (pipeline) row against the company (enrich_search_ledger), and within
 // company_pipeline.general_search_days a row takes the recorded answer instead of searching again. The heartbeat lists
 // general_search; the recompile, the backfill and the seed wait for it. A missing enrich_search_ledger turns the rule
@@ -284,10 +284,10 @@ const SEARCH_KEYS = [
 // would end the pull after its first part.
 const CAPABILITIES = ["company_runs", "pipeline_v2", "people_runs", "linkedin_sources", "held_release", UPLOAD_CAPABILITY];
 CAPABILITIES.push("company_parts");
-// company_records (C6, migration 162): this worker runs the "Duplicate of" step (company_record) and its gate, and
+// company_records (C6, migration 164): this worker runs the "Duplicate of" step (company_record) and its gate, and
 // sweeps the marks; the recompile and the backfill refuse while the worker running lacks it.
 CAPABILITIES.push(COMPANY_RECORDS_CAPABILITY);
-// general_search (C7, migration 162): this worker records every general email search against the company and applies
+// general_search (C7, migration 164): this worker records every general email search against the company and applies
 // the 3-month rule; the recompile, the backfill and the seed refuse while the worker running lacks it.
 CAPABILITIES.push(GENERAL_SEARCH_CAPABILITY);
 // Waiting template rows are looked at again every 5 minutes (it was hourly), so a row waiting on a key or a day's cap
@@ -528,9 +528,9 @@ async function sweepDuplicates() {
     }
     if (r.gone) log(`duplicate rows: ${r.gone} mark(s) of deleted rows dropped`);
   } catch (e) {
-    // 42P01: enrich_company_duplicates is missing, so migration 162 is not applied yet.
+    // 42P01: enrich_company_duplicates is missing, so migration 164 is not applied yet.
     if (e?.code === "42P01") {
-      if (!duplicatesUnreadyLogged) log("duplicate rows are not swept: migration 162 is not applied");
+      if (!duplicatesUnreadyLogged) log("duplicate rows are not swept: migration 164 is not applied");
       duplicatesUnreadyLogged = true;
       return;
     }
@@ -1169,7 +1169,7 @@ async function newClientsStep() {
   }
 }
 
-// ── The daily upkeep of the company key and the search record (C6 and C7, migration 162) ──
+// ── The daily upkeep of the company key and the search record (C6 and C7, migration 164) ──
 // Every 10 minutes it looks at the shared websites' stamp (enrich_settings 'shared_sites'). Once that is a day old,
 // or missing, the domains more than 3 names use are counted again over every client's Companies rows
 // (refreshSharedSites: one transaction replaces enrich_shared_sites; this worker reads its lists again at once, other

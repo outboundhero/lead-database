@@ -191,7 +191,7 @@ export interface CellDetail {
   runs: CellRun[];
   columnNames: Record<string, string>;
   /**
-   * C7 (migration 162): the company's general email search record, for the two email searches and the Outcome of a
+   * C7 (migration 164): the company's general email search record, for the two email searches and the Outcome of a
    * Companies (pipeline) row; null when it can't be read (no record table yet, or a row with no key at all).
    */
   general_search?: GeneralSearch | null;

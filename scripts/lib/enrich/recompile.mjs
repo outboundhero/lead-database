@@ -1,5 +1,5 @@
 // The recompile of every client's three pipeline tables (C6 and C7, migration
-// 162, build stage 6; scripts/recompile-pipeline-tables.mjs is its command).
+// 164, build stage 6; scripts/recompile-pipeline-tables.mjs is its command).
 // A Companies table is compiled once, when it is made, and again only when a
 // pull or a delivery brings it up to date, so most tables stay on an older
 // compile: they lack the "Duplicate of" column and the Outcome's new lines.

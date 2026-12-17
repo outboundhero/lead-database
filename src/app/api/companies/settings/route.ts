@@ -28,7 +28,7 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     medium, high, xhigh or max (or not sent; a Luna model refuses minimal),
 //     and a web step's most searches is 1 to 5: anything else is refused
 //     (400), never quietly replaced. Keys the sheet doesn't edit are kept
-//     (memory_days, openai_prices, fit_score, 162's duplicates,
+//     (memory_days, openai_prices, fit_score, 164's duplicates,
 //     general_search_days and bulk_write_limit_gib, anything a later phase
 //     adds). A
 //     version other than the stored one answers 409 with `changed`. The worker

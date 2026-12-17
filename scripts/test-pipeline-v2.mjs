@@ -36,14 +36,14 @@
 //   F. personalisation, switched off and on
 //   G. text Postgres refuses inside jsonb (a NUL, a lone half of a surrogate pair) made safe
 //      before a row's cells (a formula's objects too), run records and shared answers are saved
-//   C12. duplicate rows (C6, migration 162): the "Duplicate of" step switched off and on, the claim (two rows at
+//   C12. duplicate rows (C6, migration 164): the "Duplicate of" step switched off and on, the claim (two rows at
 //      once, the no-name and no-place forms), the engine's gate (no paid call, saved answers kept, forcing never
 //      passes, it fails closed, the column first, no column no gate), the takeovers and re-queues whatever the
 //      order (own row stops passing, moves, is deleted, is parked in error; a new own row that fails too, with
 //      neither row queued again; a running or held duplicate), a reviewer's split, and the listing (a duplicate
 //      is never listed; its own row is); contacts follow the company's own row (build stage 10: a duplicate's
 //      contacts listed and promoted under its own row, back once it is no longer one, never deleted with an own
-//      row deleted in the Clay section). Needs 162 applied; the
+//      row deleted in the Clay section). Needs 164 applied; the
 //      shared sites' stamp is written for the run when there is none, and put back
 //   H. the C6 scripts (build stages 6 and 7), run as commands on a made-up client (PVTEST_H): H1 the recompile
 //      (scripts/recompile-pipeline-tables.mjs: the dry run on an older compile, its refusals, the worker's capability
@@ -58,7 +58,7 @@
 //      test heartbeat, the audit rows) is put back; H4 the search record's seed (scripts/seed-search-ledger.mjs: the
 //      dry run writing nothing, its refusals, --apply writing the newest answer per column across a company's rows as
 //      the live path recorded them, a second run writing nothing, a newer live entry kept)
-//   C13. the 3-month general email rule (C7, migration 162) on made-up clients PVTEST_S (the duplicate check off) and
+//   C13. the 3-month general email rule (C7, migration 164) on made-up clients PVTEST_S (the duplicate check off) and
 //      PVTEST_R (on): what is recorded (provider answers, memory hits dated at the payer's search; not errors or cap
 //      waits), the record key (C6's; r1 for a row with none), a row's own saved answer kept after the days (should-fix
 //      b), another row's answer taken only with the duplicate check on (should-fix c), taking and stepping aside (a
@@ -1396,7 +1396,7 @@ async function partG() {
     ferr?.message ?? JSON.stringify({ status: fw?.status, cut: fcells.cut, parsed: fcells.parsed }));
 }
 
-// ── C12. Duplicate rows (C6, migration 162) ─────────────────────────────────
+// ── C12. Duplicate rows (C6, migration 164) ─────────────────────────────────
 
 const OAK = { ...SPRINGFIELD, street: "200 Oak Avenue", postal_code: "62702" };
 const NO_CITY = { street: "400 Elm Street", state: "Illinois", country: "United States", postal_code: "62703" };
@@ -1835,7 +1835,7 @@ async function partC12() {
     JSON.stringify({ del: del.body, placed: await placedOf([fpat]) }));
 }
 
-// ── C13. The 3-month general email rule (C7, migration 162) ─────────────────
+// ── C13. The 3-month general email rule (C7, migration 164) ─────────────────
 
 const C31 = "email_extraction_claygent";
 const C32 = "email_extraction_claygent_2";
@@ -2917,7 +2917,7 @@ async function cleanup() {
   await pool.query(`DELETE FROM client_targeting WHERE starts_with(client_tag, $1)`, [PREFIX]);
   await pool.query(`DELETE FROM client_tags WHERE starts_with(tag, $1)`, [PREFIX]);
   // C12's company records, marks and splits, and every client's search record (C7 records every client's searches)
-  // (162: no foreign key, so by client tag), and the shared sites' stamp it wrote.
+  // (164: no foreign key, so by client tag), and the shared sites' stamp it wrote.
   for (const t of ["enrich_company_records", "enrich_company_duplicates", "enrich_company_splits", "enrich_search_ledger"]) {
     if ((await one(`SELECT to_regclass($1) IS NOT NULL AS ok`, [`public.${t}`])).ok) await pool.query(`DELETE FROM ${t} WHERE starts_with(client_tag, $1)`, [PREFIX]);
   }
@@ -2938,8 +2938,8 @@ const t0 = Date.now();
 try {
   const ready = await one(`SELECT to_regclass('public.enrich_contacts') IS NOT NULL AS ok`);
   if (!ready.ok) throw new Error("migration 125 is not in this database");
-  const ready162 = await one(`SELECT to_regclass('public.enrich_company_duplicates') IS NOT NULL AS ok`);
-  if (!ready162.ok) throw new Error("migration 162 is not in this database: apply supabase/migrations/162_company_records_search_ledger.sql first");
+  const ready164 = await one(`SELECT to_regclass('public.enrich_company_duplicates') IS NOT NULL AS ok`);
+  if (!ready164.ok) throw new Error("migration 164 is not in this database: apply supabase/migrations/164_company_records_search_ledger.sql first");
   await cleanup();
   spendBefore = await all(`SELECT day::text AS day, kind, used::text AS used FROM enrich_spend_daily ORDER BY day, kind`);
   Object.assign(baseline, { leads: (await one(`SELECT count(*)::int AS n FROM leads`)).n, push: (await one(`SELECT count(*)::int AS n FROM push_items`)).n });

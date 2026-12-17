@@ -1,4 +1,4 @@
-// The transactions the bulk scripts of C6 and C7 run in (migration 162:
+// The transactions the bulk scripts of C6 and C7 run in (migration 164:
 // scripts/recompile-pipeline-tables.mjs and scripts/mark-duplicate-companies.mjs,
 // their rules in recompile.mjs and duplicate-backfill.mjs). Each opens a
 // transaction of its own on a pool's client and sets its timeouts with SET

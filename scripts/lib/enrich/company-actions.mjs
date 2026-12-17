@@ -12,7 +12,7 @@
 //   held_general_email  free   a general inbox for this company the database
 //                              already holds: role addresses at its domain, then
 //                              general-inbox leads at the same company and office
-//   company_record      free   the "Duplicate of" step (C6, migration 162,
+//   company_record      free   the "Duplicate of" step (C6, migration 164,
 //                              company-records.mjs): the company's own row, or
 //                              the row this one is a duplicate of
 //

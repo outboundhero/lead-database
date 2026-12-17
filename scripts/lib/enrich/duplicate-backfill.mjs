@@ -1,4 +1,4 @@
-// Today's duplicates (C6, migration 162, build stage 7): the rows of every
+// Today's duplicates (C6, migration 164, build stage 7): the rows of every
 // client's Companies (pipeline) table already worked before the "Duplicate of"
 // step was switched on, grouped by the company key and marked as the step
 // would mark them. scripts/mark-duplicate-companies.mjs is its command; this

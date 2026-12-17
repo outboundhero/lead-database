@@ -87,7 +87,7 @@ import { companyRecordSentences } from "../../../scripts/lib/enrich/company-reco
 // offers, the split of the one size over its four stages, and the most hours
 // run 2 waits for the first pass. The lead runs' own settings in that row are
 // not on this sheet (an admin changes them in the SQL editor).
-// And, read-only after the memory days (migration 162): the duplicate check
+// And, read-only after the memory days (migration 164): the duplicate check
 // and its clients (C6), the days a company's general email is not searched
 // again (C7), and the bulk scripts' write limit
 // (scripts/lib/enrich/company-records-words.mjs). The sheet never edits them,
@@ -462,7 +462,7 @@ export function SettingsSheet({
   };
 
   const memory = state?.value.company_pipeline.memory_days;
-  // The duplicate check, the days before a general email is searched again and the bulk write limit (162): read-only.
+  // The duplicate check, the days before a general email is searched again and the bulk write limit (164): read-only.
   const recordWords = state ? companyRecordSentences(state.value.company_pipeline) : [];
   const cp = form?.company_pipeline;
   const pp = form?.people_pipeline;

@@ -24,7 +24,7 @@
 //      people sources, the demo transport by company id, a People row's input
 //      cells, the brake
 //   B. against the database: eligible companies (never a duplicate of another
-//      row: C6, migration 162), starting a run, the Look and
+//      row: C6, migration 164), starting a run, the Look and
 //      its free screen, registry copies, a size refusal, empty pages, the page
 //      cap, the lowest balance, the pick, the pause and the Buy (with and
 //      without an email, reserves, a pick bought elsewhere since the Look),
@@ -611,7 +611,7 @@ async function partB1() {
     oldlook: await addCompanyRow(A, tA.companies, { record: co.oldlook.record }),
     newlook: await addCompanyRow(A, tA.companies, { record: co.newlook.record }),
   };
-  // C6 (migration 162): a later row of ok1's company, marked its duplicate: everything else about it qualifies.
+  // C6 (migration 164): a later row of ok1's company, marked its duplicate: everything else about it qualifies.
   rows.dup = await addCompanyRow(A, tA.companies, { record: co.dup.record, outcome: "Duplicate of another row", duplicateOf: rows.ok1 });
   await pool.query(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, 'aiark:pptest-error-row', 'error')`, [tA.companies]);
   // An earlier run settled one company 100 days ago and another 5 days ago.

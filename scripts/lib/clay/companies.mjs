@@ -9,7 +9,7 @@
 // A company row is counted (passing) when its summary (enrich_companies, in
 // the client's companies_v2 table) passes the client's rules (passes: the
 // Master Filter, C#17), is not on the never-contact list, is not a duplicate
-// of another row (C6, migration 162: enrich_companies.duplicate_of; Clay is
+// of another row (C6, migration 164: enrich_companies.duplicate_of; Clay is
 // asked about its company's own row instead), its outcome is
 // neither "Error" nor "Waiting for a key" (nor its row in error), and its
 // office is inside the area (its in_area cell). A passing row is then left
@@ -148,7 +148,7 @@ export const AT_COMPANIES_SQL = `
            (SELECT t.id FROM enrich_tables t WHERE t.client_tag = $1 AND t.kind = 'people' AND t.template = 'people_v1' ORDER BY t.created_at LIMIT 1) AS pe,
            (SELECT coalesce(array_agg(t.id), '{}'::uuid[]) FROM enrich_tables t WHERE t.client_tag = $1 AND t.kind = 'ai_ark') AS ak
   ),
-  -- The passing rows: the summary's rules, never a duplicate of another row (C6, migration 162: its company's own row is
+  -- The passing rows: the summary's rules, never a duplicate of another row (C6, migration 164: its company's own row is
   -- asked about instead), and the office inside the area (the in_area cell). Materialized here and below, so each row's
   -- cells are read once (an inlined CTE repeats a cell's lookup at every use).
   base AS MATERIALIZED (

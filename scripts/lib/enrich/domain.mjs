@@ -5,7 +5,7 @@
 // can't be searched by the by-name email finders (companyDomainProblem).
 //
 // The lists of hosts that are never a business's own website live here too
-// (C6/C7, migration 162): the directories (DIRECTORY_BLOCKLIST, still
+// (C6/C7, migration 164): the directories (DIRECTORY_BLOCKLIST, still
 // exported by company-template.mjs), the website builders and the host check
 // run 2 sends Clay (WEBSITE_BUILDERS and hostProblem, still exported by
 // ../clay/companies.mjs) and the link pages. The company key

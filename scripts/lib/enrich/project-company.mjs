@@ -15,7 +15,7 @@
 // A row of phase 1's companies_v1 is never worked again (D24), so it is never
 // projected either.
 //
-// C6 (migration 162): duplicate_of is the company's own row a duplicate is
+// C6 (migration 164): duplicate_of is the company's own row a duplicate is
 // marked under (its "Duplicate of" cell), null for every other row. A
 // duplicate is never listed (relist), and one that was listed gives its
 // listing key up: a row of the same company and office that waited "Listed

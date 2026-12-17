@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // recompile-pipeline-tables.mjs: brings every client's three pipeline tables
 // (Companies, General, People) up to date with this code's templates (C6 and
-// C7, migration 162, build stage 6). Most Companies tables are on an older
+// C7, migration 164, build stage 6). Most Companies tables are on an older
 // compile and would never get the "Duplicate of" column or the Outcome's new
 // lines otherwise: a table is recompiled only when a pull brings it up to
 // date. The rules are in scripts/lib/enrich/recompile.mjs.

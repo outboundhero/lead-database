@@ -6,14 +6,14 @@ import { generalSearchLine, generalSearchSummary } from "../../../scripts/lib/en
 import type { GeneralSearch } from "@/lib/enrich/types";
 
 // What the screens read of C7's search record (enrich_search_ledger, migration
-// 162): when a company's general email was last searched, for the Clay cell
+// 164): when a company's general email was last searched, for the Clay cell
 // panel (the two email searches and the Outcome of a Companies (pipeline)
 // row) and the Companies tab (each listed company). A row is keyed as the
 // worker keys it (scripts/lib/enrich/search-ledger.mjs ledgerKeyForRow): its
 // company key from its own cells (company, use_city, use_state, the input
 // domain) with the worker's lists (the shared websites, a reviewer's splits),
 // else its own r1 key. Every read here is a plain SELECT, fine in a read-only
-// transaction. Before 162 is applied the table is missing: a cached
+// transaction. Before 164 is applied the table is missing: a cached
 // to_regclass check (kept once true; looked at again a minute after a no)
 // makes the screens show no date, never an error.
 

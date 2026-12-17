@@ -11,7 +11,7 @@
 //      check found unscored (fit-push.mjs);
 //   2  pipeline companies that pass the client's rules (enrich_companies.passes),
 //      queued here from enrich_companies when their row has finished; never a
-//      duplicate of another row (C6, migration 162: enrich_companies.duplicate_of),
+//      duplicate of another row (C6, migration 164: enrich_companies.duplicate_of),
 //      whose company's own row is scored instead;
 //   3  companies in existing campaigns (fit-backfill.mjs).
 //

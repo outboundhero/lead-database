@@ -1,4 +1,4 @@
-// C7 (migration 162): the 3-month general email rule. Every paid general
+// C7 (migration 164): the 3-month general email rule. Every paid general
 // email search of a Companies (pipeline) row (C#31 email_extraction_claygent,
 // C#32 email_extraction_claygent_2) is recorded against the company
 // (enrich_search_ledger, kind 'general_email'), keyed by the shared company
@@ -518,7 +518,7 @@ export function generalSearchPass({ db, row, table, values, settings, now = Date
   try {
     crossRow = flagOn(settings, "company_duplicates", tag);
   } catch {
-    crossRow = false; // settings made before 162: off
+    crossRow = false; // settings made before 164: off
   }
   /** @type {Promise<{ key: string, rule: string, splitOut: (rowId: unknown) => boolean } | null> | null} */
   let keyP = null;

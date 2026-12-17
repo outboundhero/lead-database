@@ -13,13 +13,13 @@
 // client's rules (phase 1), the brand check C#16, the inclusion keyword
 // filter C#69 (an extension column, compiled only when the originals hold it)
 // and the Master Filter C#17, the duplicate check (ours, "Duplicate of", C6,
-// migration 162: behind the company_duplicates switch; a duplicate makes no
+// migration 164: behind the company_duplicates switch; a duplicate makes no
 // paid step, engine.mjs), the database check (held inbox, never contact, named
 // people held: C#13 SAFE
 // TO RUN), the website chain C#24 to C#29, the first general email (C#30's
 // place: a held inbox, else AI Ark's email once Reoon approves it by G#40's
 // rule), C#31 then C#32 (under the 3-month general email rule, C7, migration
-// 162: the engine records each search against the company and, within the
+// 164: the engine records each search against the company and, within the
 // days, a row takes the recorded answer instead of searching again;
 // search-ledger.mjs), C#34 and C#36 (each address its own row of the General
 // table), then the people side (people_at_company; with the AI searches on, C#41,
@@ -175,7 +175,7 @@ export const COMPANY_COLUMNS_V2 = Object.freeze([
     // Right after the client's rules, so it runs before every paid step (the engine's gate fails closed otherwise).
     key: DUPLICATE_COLUMN, from: null, kind: "action", action: "company_record", flag: [DUPLICATE_FLAG], run_if: null,
     inputs: { company: "{{company}}", city: "{{use_city}}", state: "{{use_state}}", domain: "{{domain}}", passes: "{{passes_filters}}" },
-    note: "C6 (migration 162), behind the company_duplicates switch. Free and never cached: it looks the company up on every pass.",
+    note: "C6 (migration 164), behind the company_duplicates switch. Free and never cached: it looks the company up on every pass.",
   },
   { key: "held_email", from: "T#24", kind: "action", action: "held_general_email" },
   { key: "held_usable", from: "T#25", kind: "formula" },
@@ -268,14 +268,14 @@ export const COMPANY_RUN_IF_CHANGES = Object.freeze({
 });
 
 /**
- * A duplicate's outcome (C6, migration 162): another row of the client is the company's own row. It comes after the
+ * A duplicate's outcome (C6, migration 164): another row of the client is the company's own row. It comes after the
  * client's rules, so a duplicate that doesn't pass them keeps its own reason (the review's nit 5); the engine's gate
  * reads the "Duplicate of" cell itself, not this line.
  */
 export const DUPLICATE_ROW_OUTCOME = "Duplicate of another row";
 
 /**
- * C7 (migration 162, search-ledger.mjs): the company's general email was searched within the days
+ * C7 (migration 164, search-ledger.mjs): the company's general email was searched within the days
  * (company_pipeline.general_search_days) with nothing found, so it was not searched again. The line reads the last
  * email search: C#32's taken answer (reused_search) when C#32 has a value, else C#31's. It comes after "No working
  * website", so a row with no working website keeps that outcome; a taken answer that found an address still reaches
