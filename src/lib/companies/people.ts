@@ -112,7 +112,10 @@ export async function peoplePlan(c: PoolClient, tag: string, settings?: Settings
   };
 }
 
-/** The steps that wait for a key we may not hold, and whether the worker says it holds it. */
+/**
+ * The steps that wait for a key we may not hold, and whether the worker says it holds it. Only the keys of the
+ * People and General steps (KEYED_STEPS): AnyAPI's (the Facebook steps of the company row, C8) is not a People step.
+ */
 export function keysView(worker: WorkerState | null): PeopleSetup["keys"] {
   const holds: Record<string, string> = {};
   for (const step of Object.values(KEYED_STEPS) as { key: string; originals: string[] }[]) {
@@ -122,7 +125,7 @@ export function keysView(worker: WorkerState | null): PeopleSetup["keys"] {
     FINDYMAIL_API_KEY: "Findymail", PROSPEO_API_KEY: "Prospeo", ANYMAIL_FINDER_API_KEY: "Anymail Finder", ENRICHLEY_API_KEY: "Enrichley",
   };
   const keys = worker?.info?.keys ?? {};
-  const out: PeopleSetup["keys"] = (OPTIONAL_KEYS as readonly string[]).map((k) => ({
+  const out: PeopleSetup["keys"] = (OPTIONAL_KEYS as readonly string[]).filter((k) => k in holds).map((k) => ({
     key: k,
     vendor: vendor[k] ?? k,
     holds: holds[k] ?? "",

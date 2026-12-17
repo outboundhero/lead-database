@@ -19,9 +19,10 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     emails go into leads; no fit score is needed): the rest of its row is
 //     kept as stored, and the row is written only when they change. So is
 //     spend_caps.vendor_calls_per_day (migration 129: { findymail, prospeo,
-//     anymail_finder, enrichley }, the paid calls a day of each, 0 to 100,000;
-//     0 is not set, and those steps wait): left out, the stored caps are kept;
-//     sent, all four are checked.
+//     anymail_finder, enrichley, anyapi }, the paid calls a day of each, 0 to
+//     100,000; 0 is not set, and those steps wait): left out, the stored caps
+//     are kept; sent, each is checked, but anyapi (C8, the Facebook steps' AnyAPI
+//     calls) may be left out by a sheet opened before it, and is then kept.
 //     Every switch keeps its client list (tags, upper case; an empty list
 //     covers no client). Numbers must be whole and in range, model ids match
 //     ^[a-z0-9][a-z0-9.\-]{1,60}$, a reasoning effort is none, minimal, low,
@@ -61,6 +62,13 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     makes the row), the switch "Clay lists in AI Ark searches" and its client
 //     list: a listed client's AI Ark searches use its own Clay lists while
 //     nothing is saved on the AI Ark tab. Written only when it changes.
+//     Also optional, left out = kept as stored: facebook_emails (C8, no
+//     migration: a missing row reads as off; the first save that changes it
+//     makes the row), the switch "Facebook emails" and its client list: a
+//     listed client whose company pulls are on has a company the email chain
+//     found no address for looked up on its own location's Facebook page,
+//     through AnyAPI. Written only when it changes. Never on the new-client
+//     sweep's lists. The AnyAPI key is never read or sent here.
 //     Also optional, left out = kept as stored: clay_search (migration 158,
 //     seeded off; checked by scripts/lib/enrich/settings.mjs cleanClaySearch):
 //     the Clay searches' switch ("Find Companies / Find People from LinkedIn

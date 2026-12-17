@@ -238,6 +238,11 @@ const OUTCOME_GROUP: Record<string, keyof StepLines> = {
   "People already in the database": "alreadyHad",
   "Already in the database": "alreadyHad",
   "General emails sent to checks": "found",
+  // C8: the Facebook steps' outcomes (for the clients on the Facebook emails switch).
+  "Facebook email sent to checks": "found",
+  "Facebook page not this location's": "found",
+  "No email on its Facebook page": "found",
+  "No Facebook page found": "found",
   "General and people emails": "found",
   "Has a general email": "found",
   "Has people emails": "found",

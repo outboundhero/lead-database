@@ -31,9 +31,11 @@ const FOUND_LABEL: Record<FoundBy, string> = {
   claygent_2: "Second email search",
   search_1: "First search",
   search_2: "Second search",
+  // C8: the company's own Facebook page ("Found by Facebook page").
+  facebook: "Facebook page",
 };
 /** The found-by values the filter offers (phase 1's two searches are only shown on old rows). */
-const FOUND_FILTER: FoundBy[] = ["database", "aiark", "claygent_1", "claygent_2"];
+const FOUND_FILTER: FoundBy[] = ["database", "aiark", "claygent_1", "claygent_2", "facebook"];
 
 // Outcomes (enrich_companies.outcome) not listed on the tab, in the order the
 // strip shows them: the company row's own (company_outcome), then the
@@ -56,6 +58,27 @@ const NOT_LISTED: { outcome: string; label: string; status?: "waiting" | "error"
   { outcome: "General inbox already in the database", label: "Inbox already in the database" },
   { outcome: "People already in the database", label: "People already in the database" },
   { outcome: "General emails sent to checks", label: "Emails being checked" },
+  // C8: the Facebook steps, for the clients on the Facebook emails switch (a chip with no rows is not shown).
+  {
+    outcome: "Facebook email sent to checks",
+    label: "Facebook email being checked",
+    title: "Its own Facebook page's email went to the same checks as every general email. Opens these rows in the Clay section.",
+  },
+  {
+    outcome: "Facebook page not this location's",
+    label: "Facebook page not this location's",
+    title: "A page was found but is a brand page, another city's page, another business, or has an address a company in another city already has. The reason is in the row's Facebook email cell. Opens these rows in the Clay section.",
+  },
+  {
+    outcome: "No email on its Facebook page",
+    label: "No email on its Facebook page",
+    title: "Its location's page shows no email. Opens these rows in the Clay section.",
+  },
+  {
+    outcome: "No Facebook page found",
+    label: "No Facebook page found",
+    title: "No link on its listing or site, and no search result named the company with its city and state. Opens these rows in the Clay section.",
+  },
   { outcome: "No working website", label: "No working website" },
   // C7 (migration 164): the company's general email was searched recently with nothing found, so not again.
   {

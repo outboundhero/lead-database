@@ -187,7 +187,8 @@ export function companyPlanView(...args: Parameters<typeof companyPlan>): Compan
 /**
  * The settings rows this tab reads and its sheet edits (linkedin_sources:
  * migration 128; aiark_clay_lists: P3, no migration, a missing row reads as
- * off; promotion: 126, its switch and client list only;
+ * off; facebook_emails: C8, no migration, a missing row reads as off;
+ * promotion: 126, its switch and client list only;
  * overlap_sharing, weekly_topup, never_contact_inboxes: migrations 134 to 136;
  * database_backfill: 138, read by scripts/lib/backfill/settings.mjs, since the
  * worker's settingsFrom does not know it; question_variables: 139, read by
@@ -204,7 +205,7 @@ export function companyPlanView(...args: Parameters<typeof companyPlan>): Compan
 const SETTING_KEYS = [
   "company_pipeline", "people_pipeline", "personalisation", "spend_caps", "models", "linkedin_sources", "promotion",
   "overlap_sharing", "weekly_topup", "never_contact_inboxes", "database_backfill", "question_variables", "new_lead_batches",
-  "aiark_clay_lists", "clay_search", "client_runs",
+  "aiark_clay_lists", "clay_search", "client_runs", "facebook_emails",
 ];
 /** The largest pull in the settings, the size of one part of a pull: aiark_company_runs.size_requested takes at most 10,000. */
 export const PULL_SIZE_LIMIT = 10_000;
@@ -247,6 +248,8 @@ export function normalizeSettings(rows: { key: string; value: unknown }[]): Pipe
     linkedin_sources: { enabled: s.linkedin_sources.enabled, tags: [...s.linkedin_sources.tags], people_per_company: s.linkedin_sources.people_per_company },
     // A missing row (before its first save) reads as switched off.
     aiark_clay_lists: { enabled: s.aiark_clay_lists.enabled, tags: [...s.aiark_clay_lists.tags] },
+    // C8: the same, no client.
+    facebook_emails: { enabled: s.facebook_emails.enabled, tags: [...s.facebook_emails.tags] },
     // The Clay searches (158): a missing row (before 158) reads as off with no client; run 2's numbers (161) and the
     // count's (166) as their defaults.
     clay_search: {
@@ -403,6 +406,8 @@ type SettingsRows = {
   linkedin_sources?: Record<string, unknown>;
   /** Only when the sheet sent it and it changes (P3: the row is made by its first save). */
   aiark_clay_lists?: Record<string, unknown>;
+  /** Only when the sheet sent it and it changes (C8: the row is made by its first save). */
+  facebook_emails?: Record<string, unknown>;
   /** Only when the sheet sent it and it changes (158 seeds the row off). */
   clay_search?: Record<string, unknown>;
   /** The four below: only when the sheet sent them and they change. */
@@ -430,12 +435,15 @@ const PEOPLE_PER_COMPANY_MAX = 100;
  * out, the stored row is kept and not written. So is spend_caps'
  * vendor_calls_per_day (migration 129: the daily calls of the email finders
  * and Enrichley, checked with cleanVendorCaps): left out, the stored caps are
- * kept. So is promotion (126): only its switch, its client list and the
+ * kept, and AnyAPI's cap (C8) alone may be left out too (a sheet opened
+ * before it): the stored one is kept. So is promotion (126): only its switch, its client list and the
  * push into campaigns (140, auto_push) are taken, merged over the stored row
  * (batch_max, require_question, source_label and min_fit_score stay as
  * stored), and the row is written only when they change. So is
  * aiark_clay_lists (P3, "Clay lists in AI Ark searches": the switch and its
  * client list), written only when it changes; its first save makes its row.
+ * So is facebook_emails (C8, "Facebook emails": the switch and its client
+ * list), the same way.
  * So is clay_search (158, the Clay searches: the switch, its client list and
  * its numbers, run 2's (161) and the Clay count's (166, count: since C10 step
  * 4 with its own switch and client list too), checked by
@@ -509,8 +517,9 @@ export function cleanSettingsInput(
       fit: amount(usd.fit, 0, 10_000, "OpenAI dollars a day for fit scoring"),
     },
   };
-  // Left out (an older sheet, or a save that doesn't touch them): the stored caps are kept.
-  let vendor: VendorCalls | null = null;
+  // Left out (an older sheet, or a save that doesn't touch them): the stored caps are kept. AnyAPI's alone may be left
+  // out (a sheet opened before C8): cleanVendorCaps leaves it out, and the stored one is kept.
+  let vendor: Partial<VendorCalls> | null = null;
   if (sc.vendor_calls_per_day !== undefined) {
     const v = cleanVendorCaps(sc.vendor_calls_per_day);
     if (v.value) vendor = v.value;
@@ -542,6 +551,18 @@ export function cleanSettingsInput(
     } else {
       const cl = raw as Record<string, unknown>;
       clayLists = { enabled: bool(cl.enabled, "Clay lists in AI Ark searches"), tags: cleanTags(cl.tags, "Clay lists in AI Ark searches", errors) };
+    }
+  }
+  // Facebook emails (C8): the switch and its client list. Left out (an older sheet): kept as stored, not written. No
+  // migration: the row is made by the first save that changes it.
+  let facebookEmails: { enabled: boolean; tags: string[] } | null = null;
+  if (body.facebook_emails !== undefined) {
+    const raw = body.facebook_emails;
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      errors.push("Facebook emails: must be the switch and its client list.");
+    } else {
+      const fe = raw as Record<string, unknown>;
+      facebookEmails = { enabled: bool(fe.enabled, "Facebook emails"), tags: cleanTags(fe.tags, "Facebook emails", errors) };
     }
   }
   // The Clay searches (158): the switch, its client list and its numbers, checked by settings.mjs against the row as
@@ -697,7 +718,7 @@ export function cleanSettingsInput(
   diff("OpenAI dollars a day (pipeline)", k0.openai_usd_per_day.pipeline, caps.openai_usd_per_day.pipeline);
   diff("OpenAI dollars a day (fit)", k0.openai_usd_per_day.fit, caps.openai_usd_per_day.fit);
   if (vendor) {
-    for (const { key, label } of VENDOR_CAPS) diff(`${label} calls a day`, k0.vendor_calls_per_day[key], vendor[key], fmt);
+    for (const { key, label } of VENDOR_CAPS) if (vendor[key] !== undefined) diff(`${label} calls a day`, k0.vendor_calls_per_day[key], vendor[key], fmt);
   }
   if (linkedin) {
     const l0 = current.linkedin_sources;
@@ -712,6 +733,14 @@ export function cleanSettingsInput(
     diff("Clay lists in AI Ark searches", a0.enabled, clayLists.enabled, said);
     diff("Clay lists in AI Ark searches' clients", a0.tags, clayLists.tags, listText);
     clayListsChanged = changes.length > beforeClayLists;
+  }
+  const beforeFacebook = changes.length;
+  let facebookChanged = false;
+  if (facebookEmails) {
+    const f0 = current.facebook_emails;
+    diff("Facebook emails", f0.enabled, facebookEmails.enabled, said);
+    diff("Facebook emails' clients", f0.tags, facebookEmails.tags, listText);
+    facebookChanged = changes.length > beforeFacebook;
   }
   const beforeClaySearch = changes.length;
   let claySearchChanged = false;
@@ -900,6 +929,7 @@ export function cleanSettingsInput(
       models,
       ...(linkedin ? { linkedin_sources: { ...obj(stored.linkedin_sources), ...linkedin } } : {}),
       ...(clayLists && clayListsChanged ? { aiark_clay_lists: { ...obj(stored.aiark_clay_lists), ...clayLists } } : {}),
+      ...(facebookEmails && facebookChanged ? { facebook_emails: { ...obj(stored.facebook_emails), ...facebookEmails } } : {}),
       // Keys a later step adds to the row (anything the sheet doesn't edit) stay as stored.
       ...(claySearch && claySearchChanged ? { clay_search: { ...obj(stored.clay_search), ...claySearch } } : {}),
       // The rest of the row (batch_max, require_question, source_label, min_fit_score) stays as stored.
@@ -963,6 +993,7 @@ export function settingsInputOf(v: PipelineSettings): SettingsInput {
     models,
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
     aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] },
+    facebook_emails: { enabled: v.facebook_emails.enabled, tags: [...v.facebook_emails.tags] },
     clay_search: {
       ...v.clay_search,
       tags: [...v.clay_search.tags],

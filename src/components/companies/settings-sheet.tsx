@@ -73,6 +73,10 @@ import { companyRecordSentences } from "../../../scripts/lib/enrich/company-reco
 // and its clients. A listed client's AI Ark searches use its own Clay lists
 // while nothing is saved on the AI Ark tab (the one list order); a client is
 // added after its counts are checked.
+// And Facebook emails (C8, no migration, shipped off): the switch and its
+// clients, with the per-call price caps and the memory days in a note, and a
+// warning while a client is listed and AnyAPI's calls a day (in the spend
+// caps, beside the email finders') are 0: their rows wait.
 // And the Clay searches (migration 158, shipped off): the switch for Find
 // Companies and Find People from LinkedIn (Clay), its clients, results a page,
 // people a company, the share of Clay's period results kept back, the lead
@@ -126,6 +130,7 @@ function toInput(v: PipelineSettings): SettingsInput {
     models,
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
     ...(v.aiark_clay_lists ? { aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] } } : {}),
+    ...(v.facebook_emails ? { facebook_emails: { enabled: v.facebook_emails.enabled, tags: [...v.facebook_emails.tags] } } : {}),
     ...(v.clay_search
       ? {
           clay_search: {
@@ -416,6 +421,9 @@ export function SettingsSheet({
   type ClayListsInput = NonNullable<SettingsInput["aiark_clay_lists"]>;
   const setClayLists = <K extends keyof ClayListsInput>(k: K, v: ClayListsInput[K]) =>
     setForm((f) => (f?.aiark_clay_lists ? { ...f, aiark_clay_lists: { ...f.aiark_clay_lists, [k]: v } } : f));
+  type FacebookInput = NonNullable<SettingsInput["facebook_emails"]>;
+  const setFacebook = <K extends keyof FacebookInput>(k: K, v: FacebookInput[K]) =>
+    setForm((f) => (f?.facebook_emails ? { ...f, facebook_emails: { ...f.facebook_emails, [k]: v } } : f));
   const setClaySearch = <K extends keyof ClaySearchSettings>(k: K, v: ClaySearchSettings[K]) =>
     setForm((f) => (f?.clay_search ? { ...f, clay_search: { ...f.clay_search, [k]: v } } : f));
   const setClaySize = (k: keyof ClaySearchSettings["run_sizes"], n: number) =>
@@ -486,6 +494,8 @@ export function SettingsSheet({
   const ps = form?.personalisation;
   const ls = form?.linkedin_sources;
   const cl = form?.aiark_clay_lists;
+  const fe = form?.facebook_emails;
+  const anyapiCap = form?.spend_caps.vendor_calls_per_day?.anyapi ?? 0;
   const cs = form?.clay_search;
   const pu = form?.pulls;
   const puSum = pu ? Object.values(pu.split).reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0) : 0;
@@ -556,6 +566,34 @@ export function SettingsSheet({
                   </p>
                 )}
               </Section>
+
+              {fe && (
+                <Section>
+                  <Switch
+                    label="Facebook emails"
+                    hint={
+                      fe.enabled
+                        ? "On, for the clients listed below (they need company pulls on too): a company that passed the client's rules and for which the email searches wrote no address has its own location's Facebook page found and read through AnyAPI. The email the page shows goes to the same checks as every general email."
+                        : "Off: no Facebook page is searched or read for any client. A listed client needs company pulls on too."
+                    }
+                    checked={fe.enabled}
+                    onChange={(v) => setFacebook("enabled", v)}
+                  />
+                  <Clients label="Facebook emails" tags={fe.tags} onChange={(t) => setFacebook("tags", t)} />
+                  <p className="text-[12px] leading-relaxed text-muted-foreground">
+                    A page search costs at most $0.0009 and a page read at most $0.0012 (AnyAPI&apos;s dearer sources are never used); both count
+                    against AnyAPI&apos;s paid calls a day in the spend caps below. A search is remembered {memory?.email ?? 90} days and a page read{" "}
+                    {memory?.website ?? 365} days, for every client. A link already on the company&apos;s listing or site is used first, free. Add a
+                    client only with the owner&apos;s written yes on the Facebook terms question.
+                  </p>
+                  {fe.tags.length > 0 && anyapiCap === 0 && (
+                    <p className="flex gap-2 rounded-xl bg-[var(--warning)]/12 px-3 py-2 text-[12px] leading-relaxed">
+                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--warning)]" />
+                      AnyAPI&apos;s paid calls a day are 0: the listed clients&apos; rows will wait until a number is set below.
+                    </p>
+                  )}
+                </Section>
+              )}
 
               <Section>
                 <Switch
@@ -1272,7 +1310,7 @@ export function SettingsSheet({
                 </div>
                 {form.spend_caps.vendor_calls_per_day && (
                   <>
-                    <p className="text-[12.5px] font-medium">Email finders and Enrichley: paid calls a day</p>
+                    <p className="text-[12.5px] font-medium">Email finders, Enrichley and AnyAPI: paid calls a day</p>
                     <div className="flex flex-wrap gap-3">
                       {VENDOR_CAPS.map((v) => (
                         <NumberField

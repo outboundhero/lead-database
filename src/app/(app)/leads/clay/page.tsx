@@ -122,14 +122,15 @@ const STATUS_PILLS: { value: RowStatus | ""; label: string }[] = [
 // Keys whose steps make a row wait until the key is on the worker. Only these get a "No <name> key" pill:
 // a key a worker started from older code still reports, and no step needs any more, gets none.
 const KEY_LABELS: Record<string, string> = { OPENAI_API_KEY: "OpenAI", ENRICH_REOON_API_KEY: "Reoon" };
-// Keys of the pipeline's keyed steps (the email finders and Enrichley): without one its steps are
-// skipped ("Needs <KEY> (not held)") and read as empty, and no row waits for them. With one, each
+// Keys of the pipeline's keyed steps (the email finders, Enrichley and AnyAPI, C8's Facebook steps): without one its
+// steps are skipped ("Needs <KEY> (not held)") and read as empty, and no row waits for them. With one, each
 // call takes one of the vendor's calls for the day (Companies settings); with no cap set, they wait.
 const SKIPPED_KEY_LABELS: Record<string, string> = {
   FINDYMAIL_API_KEY: "Findymail",
   PROSPEO_API_KEY: "Prospeo",
   ANYMAIL_FINDER_API_KEY: "Anymail Finder",
   ENRICHLEY_API_KEY: "Enrichley",
+  ANYAPI_API_KEY: "AnyAPI",
 };
 
 // A client's pipeline table (enrich_tables.template), by kind: where its rows come from.

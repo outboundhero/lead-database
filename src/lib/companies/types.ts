@@ -100,18 +100,20 @@ export const MODEL_STEPS: { key: ModelStep; label: string; hint: string; tool: "
 ];
 
 /**
- * The email finders and Enrichley, each with a daily cap of paid calls
- * (spend_caps.vendor_calls_per_day, migration 129), in the order and with the
- * names of scripts/lib/enrich/settings.mjs (VENDOR_CAP_KEYS, VENDOR_CAP_LABELS).
- * 0, the default, means not set: no call is made and those steps wait.
+ * The email finders, Enrichley and AnyAPI (C8: the Facebook steps), each with
+ * a daily cap of paid calls (spend_caps.vendor_calls_per_day, migration 129),
+ * in the order and with the names of scripts/lib/enrich/settings.mjs
+ * (VENDOR_CAP_KEYS, VENDOR_CAP_LABELS). 0, the default, means not set: no
+ * call is made and those steps wait.
  */
-export type VendorCapKey = "findymail" | "prospeo" | "anymail_finder" | "enrichley";
+export type VendorCapKey = "findymail" | "prospeo" | "anymail_finder" | "enrichley" | "anyapi";
 export type VendorCalls = Record<VendorCapKey, number>;
 export const VENDOR_CAPS: { key: VendorCapKey; label: string; hint: string }[] = [
   { key: "findymail", label: "Findymail", hint: "Finds a person's email by name or LinkedIn." },
   { key: "prospeo", label: "Prospeo", hint: "Finds a person's email by name or LinkedIn." },
   { key: "anymail_finder", label: "Anymail Finder", hint: "Finds and checks a person's email." },
   { key: "enrichley", label: "Enrichley", hint: "Checks a general inbox or a person's email." },
+  { key: "anyapi", label: "AnyAPI", hint: "Facebook page searches and page reads (Facebook emails switch). At most $0.0012 a call." },
 ];
 
 /** The reasoning efforts the settings sheet takes. Left out, none is sent. A Luna model refuses "minimal". */
@@ -189,6 +191,12 @@ export interface PipelineSettings {
    * people and company searches use their own Clay lists while nothing is saved on the AI Ark tab. Ships off.
    */
   aiark_clay_lists: { enabled: boolean; tags: string[] };
+  /**
+   * Facebook emails (C8, no migration: a missing row reads as off): for the listed clients whose company pulls are on,
+   * a company the email chain found no address for has its own location's Facebook page found and read through
+   * AnyAPI, within the day's AnyAPI calls (vendor_calls_per_day.anyapi). Ships off, no client.
+   */
+  facebook_emails: { enabled: boolean; tags: string[] };
   /** The Clay searches (migration 158), as settingsFrom reads them. Ships off, no client. */
   clay_search: ClaySearchSettings;
   /** Promotion into leads (migration 126), as settingsFrom reads it. Ships off. Needs no fit score. */
@@ -485,7 +493,7 @@ export interface SettingsInput {
   spend_caps: {
     reoon_checks_per_day: number;
     openai_usd_per_day: { pipeline: number; fit: number };
-    /** Optional: left out, what is stored is kept. */
+    /** Optional: left out, what is stored is kept. (The route also takes them without AnyAPI's, C8, from a sheet opened before it.) */
     vendor_calls_per_day?: VendorCalls;
   };
   models: Record<ModelStep, { model: string; reasoning_effort: Effort | null; max_searches: number | null }>;
@@ -493,6 +501,8 @@ export interface SettingsInput {
   linkedin_sources?: PipelineSettings["linkedin_sources"];
   /** Optional: left out, what is stored is kept; written only when it changes. */
   aiark_clay_lists?: PipelineSettings["aiark_clay_lists"];
+  /** Optional (C8): left out, what is stored is kept; written only when it changes. */
+  facebook_emails?: PipelineSettings["facebook_emails"];
   /** Optional: left out (or a field of it left out), what is stored is kept; written only when it changes. */
   clay_search?: ClaySearchSettings;
   /** Optional: left out, what is stored is kept; the rest of the promotion row is always kept as stored. */
@@ -666,9 +676,12 @@ export interface CompanyCountResult {
 // ── The list (GET /api/companies/list) ──────────────────────────────────────
 
 export type ListSort = "newest" | "name";
-/** Where the first general email was found: the database, AI Ark, the first or second email search (search_1/2 are phase 1's). */
-export type FoundBy = "database" | "aiark" | "claygent_1" | "claygent_2" | "search_1" | "search_2";
-export const FOUND_BY: FoundBy[] = ["database", "aiark", "claygent_1", "claygent_2", "search_1", "search_2"];
+/**
+ * Where the first general email was found: the database, AI Ark, the first or second email search (search_1/2 are
+ * phase 1's), or the company's own Facebook page (C8; migration 167 lets enrich_companies hold it).
+ */
+export type FoundBy = "database" | "aiark" | "claygent_1" | "claygent_2" | "search_1" | "search_2" | "facebook";
+export const FOUND_BY: FoundBy[] = ["database", "aiark", "claygent_1", "claygent_2", "search_1", "search_2", "facebook"];
 export const PAGE_SIZES = [50, 100, 200] as const;
 /** The list's "has" filter: companies with a usable person email, or with a usable general email. */
 export type ListHas = "people" | "general";
