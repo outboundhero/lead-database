@@ -6317,10 +6317,16 @@ async function partK() {
   const listed9 = (await one(`SELECT count(*)::int AS n FROM clay_client_records WHERE client_tag = $1 AND outcome = 'counted' AND row_id IS NULL`, [K_TAGS.cancel])).n;
   check("cancelled while Clay answered: the page is written, the count stays cancelled, the 50 it counted stay in the list",
     c9.status === "cancelled" && c9.fetched === 50 && c9.progress.counted === 50 && c9.claim_token === null && listed9 === 50 && !c9.progress.inflight, JSON.stringify(kBrief(c9)));
+  await pool.query(`UPDATE clay_runs SET claim_token = gen_random_uuid(), claimed_at = now() WHERE id = $1`, [C9.id]);
+  const finishing = await kContinue(C9.id);
+  await pool.query(`UPDATE clay_runs SET claimed_at = now() - make_interval(mins => $2 + 1) WHERE id = $1`, [C9.id, CLAY_LEASE_MIN]);
   r = await kContinue(C9.id);
+  check("Continue while a worker still holds it (cancelled mid-page): refused (finishing); once its claim is older than the lease (that worker died): back in the queue, the claim let go",
+    finishing.code === "finishing" && /still finishing the page it was on/.test(finishing.error) && r.run?.status === "queued" && r.run.claim_token === null,
+    JSON.stringify({ finishing, r: kBrief(r.run) }));
   const c9End = await kDrive(C9.id, cr.clientFor);
   check("Continue after a cancel: it reads on from its cursor (past its check-in, to the end of the search it is on): every match counted",
-    r.run?.status === "queued" && c9End.status === "done" && c9End.fetched === 60 && c9End.stop_reason === "All 60 matches counted: Clay had no more companies for this search.",
+    c9End.status === "done" && c9End.fetched === 60 && c9End.stop_reason === "All 60 matches counted: Clay had no more companies for this search.",
     JSON.stringify(kBrief(c9End)));
 
   section("K13. A pull whose last page fills its size and ends its search: Clay had no more, in words (the size was checked first, so it ended with none)");

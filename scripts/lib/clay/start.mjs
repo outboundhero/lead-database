@@ -128,6 +128,11 @@ export const CLAY_PURPOSES = Object.freeze(["pull", "count", "add"]);
 export const CLAY_COUNT_SIZE_MAX = 1_000_000;
 /** The sizes the Clay tab offers beside its own number. */
 export const CLAY_SIZE_PRESETS = Object.freeze([25, 100, 500, 1000]);
+/**
+ * A worker's slice holds its pull or count this long (its claim); one claimed longer ago is taken again. The engine's
+ * (runs.mjs re-exports it), kept here so Continue can tell a row still being worked from one whose worker died.
+ */
+export const CLAY_LEASE_MIN = 10;
 /** The 10 newest pulls a client's panel shows. */
 export const CLAY_RUNS_SHOWN = 10;
 
@@ -1163,7 +1168,8 @@ export async function startClayCount(db, opts) {
 
 /**
  * Reads a Clay pull or count under its client's Clay lock, the row locked (FOR UPDATE), with what it is for (purpose,
- * read through to_jsonb: a row before 166 is a pull). Null when there is none.
+ * read through to_jsonb: a row before 166 is a pull) and whether a worker's slice still holds it (worked_now: its claim
+ * within the lease, by the database's clock). Null when there is none.
  *
  * @param {Db} db
  * @param {string} id
@@ -1173,7 +1179,12 @@ async function lockedClayRun(db, id) {
   const { rows: [head] } = await db.query(`SELECT client_tag, kind FROM clay_runs WHERE id = $1`, [id]);
   if (!head) return null;
   await lockClayRuns(db, head.client_tag, head.kind);
-  const { rows: [r] } = await db.query(`SELECT r.*, coalesce(to_jsonb(r) ->> 'purpose', 'pull') AS purpose_of FROM clay_runs r WHERE r.id = $1 FOR UPDATE`, [id]);
+  const { rows: [r] } = await db.query(
+    `SELECT r.*, coalesce(to_jsonb(r) ->> 'purpose', 'pull') AS purpose_of,
+            (r.claim_token IS NOT NULL AND r.claimed_at > now() - make_interval(mins => $2)) AS worked_now
+       FROM clay_runs r WHERE r.id = $1 FOR UPDATE`,
+    [id, CLAY_LEASE_MIN]
+  );
   return r ?? null;
 }
 
@@ -1209,6 +1220,11 @@ export async function continueClayRun(db, { id, worker = clayWorkerNow, keep = f
   if (purpose === "add") return { status: 409, error: "An add is not continued here.", code: "not_continued" };
   const label = r.kind === "people" && r.filters?.phase === "at_companies" ? CLAY_LABELS.peopleAtCompanies : CLAY_LABELS[/** @type {"companies" | "people"} */ (r.kind)];
   if (r.status === "queued" || r.status === "running") return { status: 409, error: `This ${label} ${noun} is still going.`, code: "going" };
+  // Cancelled while a worker was mid-page: its slice writes that page and lets go first (a claim older than the lease is
+  // a worker that died; Continue lets it go, and the next slice counts its page in flight).
+  if (r.worked_now === true) {
+    return { status: 409, error: `This ${label} ${noun} is still finishing the page it was on. Try again in a minute.`, code: "finishing" };
+  }
   if (!count && r.filters?.phase === "at_companies") {
     return { status: 409, error: `A ${CLAY_LABELS.peopleAtCompanies} pull is not continued: a new one carries each company on where this one left off.`, code: "run2" };
   }

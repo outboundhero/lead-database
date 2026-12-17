@@ -171,12 +171,12 @@ import {
 } from "./query.mjs";
 import { lostPageStreak, pageAsk, pauseAfter402, pauseText, readClayQuota, recordPeriodQuota } from "./quota.mjs";
 import { claySwitchRefusal } from "./refusals.mjs";
-import { atCompaniesHeld, clayTableOf, companiesTableOf, heldDomains, heldPeople, heldPeopleAt } from "./start.mjs";
+import { atCompaniesHeld, CLAY_LEASE_MIN, clayTableOf, companiesTableOf, heldDomains, heldPeople, heldPeopleAt } from "./start.mjs";
 import { COUNT_ATTEMPTS, countAhead, countMost, countNumbersOf, countStopWords, isClayCount } from "./count.mjs";
 import { bareDomain } from "../enrich/domain.mjs";
 
-/** A slice holds its pull this long; a pull claimed longer ago is taken again. */
-export const CLAY_LEASE_MIN = 10;
+/** A slice holds its pull this long; a pull claimed longer ago is taken again (start.mjs keeps it, for Continue too). */
+export { CLAY_LEASE_MIN };
 /** Tries of a failing slice (no answer, a 5xx, a rate limit given up) before a pull ends in error (a count's: COUNT_ATTEMPTS, 12). */
 export const PULL_ATTEMPTS = 6;
 /** The tries a row's failing slices get: a count's 12, a pull's 6. */
