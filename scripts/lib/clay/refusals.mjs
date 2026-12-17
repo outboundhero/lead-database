@@ -21,6 +21,12 @@
 //     (atCompaniesNoneRefusal, whose reasons the Find People sheet also lists
 //     beside the companies that qualify: atCompaniesLeftOut). The switches,
 //     the pause and the reserve are run 1's, above.
+//   A Clay count (C10 step 3, start.mjs startClayCount; Keep counting and
+//     Continue too): a worker whose heartbeat doesn't list clay_count
+//     (countWorkerRefusal), and the disk line (countDiskRefusal: the database
+//     and its WAL at or over clay_search.count.disk_line_gib). The switches,
+//     the pause and the reserve are a pull's, in a count's words (the
+//     reserve checked at the count's check-in).
 //
 // Plain JavaScript: the routes, the worker and the tests share it.
 
@@ -37,6 +43,14 @@ export const CLAY_SEARCH_CAPABILITY = "clay_search";
  */
 export const CLAY_AT_COMPANIES_CAPABILITY = "clay_at_companies";
 
+/**
+ * The enrich-worker's capability for Clay counts (C10 step 3, 166's clay_runs purpose 'count'): its heartbeat lists it
+ * once its Clay loop counts (every match read into our own list, no row written), stops at a count's check-in, and
+ * works a count or a pull put back in the queue (Continue, Keep counting). A count's Start, Keep counting and Continue
+ * are refused until then (start.mjs), so no older worker ever reads a count.
+ */
+export const CLAY_COUNT_CAPABILITY = "clay_count";
+
 const fmt = (/** @type {number} */ n) => Number(n).toLocaleString("en-US");
 
 /**
@@ -46,7 +60,7 @@ const fmt = (/** @type {number} */ n) => Number(n).toLocaleString("en-US");
  *           flagOn: (name: string, tag: string) => boolean }} s  settingsFrom()'s value
  * @param {string} tag
  * @param {"companies" | "people"} kind
- * @param {"started" | "counted"} [what]
+ * @param {"started" | "counted" | "continued"} [what]  the words' "nothing was ..." (a count's Start: counted; Continue: continued)
  * @returns {{ code: "pulls_off" | "not_listed" | "people_off" | "people_not_listed" | "clay_off" | "clay_not_listed", error: string } | null}
  */
 export function claySwitchRefusal(s, tag, kind, what = "started") {
@@ -78,26 +92,76 @@ export function claySwitchRefusal(s, tag, kind, what = "started") {
 /**
  * Why Clay itself keeps a search from starting, or null: checked in this
  * order, each from what the caller read (the worker's heartbeat, clay_quota).
+ * A count (C10 step 3, `noun` "count") is checked at its check-in (`size`), and
+ * its words say nothing was counted.
  *
  * @param {{ workerKey: boolean, workerCapable: boolean, pause?: { paused: boolean } | null,
- *           quota?: { limit: number, remaining: number, resetsAt?: string | null } | null, size: number, pct?: number }} p
- *   workerKey: the worker's heartbeat says CLAY_API_KEY is set (info.clay.key); workerCapable: it lists clay_search
+ *           quota?: { limit: number, remaining: number, resetsAt?: string | null } | null, size: number, pct?: number,
+ *           noun?: "pull" | "count", what?: string | null }} p
+ *   workerKey: the worker's heartbeat says CLAY_API_KEY is set (info.clay.key); workerCapable: it lists clay_search;
+ *   what: the words' "nothing was ..." (null: started, or counted for a count)
  * @returns {{ code: "worker_clay" | "clay_key" | "clay_paused" | "clay_quota", error: string, largest?: number | null } | null}
  */
-export function clayStateRefusal({ workerKey, workerCapable, pause = null, quota = null, size, pct = RESERVE_PCT }) {
+export function clayStateRefusal({ workerKey, workerCapable, pause = null, quota = null, size, pct = RESERVE_PCT, noun = "pull", what: said = null }) {
+  const what = said ?? (noun === "count" ? "counted" : "started");
   if (!workerCapable) {
-    return { code: "worker_clay", error: "The worker that is running can't do Clay searches yet, so nothing was started. Deploy the latest worker first." };
+    return { code: "worker_clay", error: `The worker that is running can't do Clay searches yet, so nothing was ${what}. Deploy the latest worker first.` };
   }
   if (!workerKey) {
     return {
       code: "clay_key",
-      error: "The Clay key is not set on the worker (CLAY_API_KEY on the enrich-worker), so nothing was started. The owner sets it in Railway.",
+      error: `The Clay key is not set on the worker (CLAY_API_KEY on the enrich-worker), so nothing was ${what}. The owner sets it in Railway.`,
     };
   }
-  if (pause?.paused) return { code: "clay_paused", error: `${pauseText(pause)} Nothing was started.` };
-  const room = startRoom({ size, quota, pct });
-  if (!room.ok) return { code: "clay_quota", error: `${room.reason} Nothing was started.`, largest: room.largest };
+  if (pause?.paused) return { code: "clay_paused", error: `${pauseText(pause)} Nothing was ${what}.` };
+  const room = startRoom({ size, quota, pct, noun });
+  if (!room.ok) return { code: "clay_quota", error: `${room.reason} Nothing was ${what}.`, largest: room.largest };
   return null;
+}
+
+/**
+ * Why the worker can't run a Clay count (C10 step 3), or Keep counting or Continue a count or a pull, or null: its
+ * heartbeat must list clay_count. Checked after the worker's other checks (start.mjs modeRefusal), so a worker that is
+ * off, or can't do Clay searches at all, is named as such first.
+ *
+ * @param {boolean} capable  the heartbeat lists CLAY_COUNT_CAPABILITY (start.mjs clayWorkerView's count)
+ * @param {"counted" | "continued"} [what]
+ * @returns {{ code: "worker_count", error: string } | null}
+ */
+export function countWorkerRefusal(capable, what = "counted") {
+  if (capable === true) return null;
+  return {
+    code: "worker_count",
+    error: `The worker that is running can't ${what === "continued" ? "go on with a Clay count or pull it stopped" : "count Clay matches"} yet, so nothing was ${what}. Deploy the latest worker first.`,
+  };
+}
+
+/** A GiB, in bytes. */
+const GIB = 1024 ** 3;
+
+/**
+ * Why a Clay count can't start (or go on) for the disk, or null (C10 step 3): the database's size and its WAL, as the
+ * disk watcher reads them, at or over clay_search.count.disk_line_gib. A count keeps about 1.5 KB of each match in our
+ * own list (clay_records and clay_client_records), so a big one needs room. When the size could not be read the count
+ * is refused too (never counted blind); when only the WAL could not be read, the database's own size is checked.
+ *
+ * @param {{ bytes: number | null, walBytes?: number | null } | null} size  start.mjs databaseSize's
+ * @param {number} lineGib  clay_search.count.disk_line_gib
+ * @param {"counted" | "continued"} [what]
+ * @returns {{ code: "disk_line" | "disk_unknown", error: string } | null}
+ */
+export function countDiskRefusal(size, lineGib, what = "counted") {
+  const bytes = typeof size?.bytes === "number" && Number.isFinite(size.bytes) && size.bytes >= 0 ? size.bytes : null;
+  if (bytes === null) {
+    return { code: "disk_unknown", error: `The database's size could not be read, so nothing was ${what}: a count is never started blind to the disk. Try again in a minute.` };
+  }
+  const wal = typeof size?.walBytes === "number" && Number.isFinite(size.walBytes) && size.walBytes >= 0 ? size.walBytes : 0;
+  const total = (bytes + wal) / GIB;
+  if (total < lineGib) return null;
+  return {
+    code: "disk_line",
+    error: `Not ${what}: the database is nearly full (${total.toFixed(1)} GiB with its WAL, at or over the ${fmt(lineGib)} GiB line). A count keeps about 1.5 KB for each match (about 0.3 GB for 200,000), so counting waits until room is made.`,
+  };
 }
 
 /**

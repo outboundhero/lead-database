@@ -22,7 +22,11 @@
 // period". A Start is refused for more than the room, with the largest size
 // allowed. While nothing has been read (or the last read is over an hour old,
 // as others share the allowance) a pull's next page asks for 25 at most, to
-// learn it. No other cap is added.
+// learn it. No other cap is added. A Clay count (C10 step 3, clay_runs
+// purpose 'count') keeps the same reserve page by page, in a count's words
+// ("counting more would leave under 15% ..."); its Start is refused when its
+// check-in (the results it reads before it stops to ask) is larger than the
+// room.
 //
 // A 402: Clay's message is stored and shown as Clay wrote it (at most 500
 // characters, never a key). Only a 402 that names the period's limit pauses
@@ -210,30 +214,43 @@ export function pageAsk({ want, pageSize, quota = null, readAt = null, pct = RES
   return { ask: Math.min(ask, room), probe: false, stop: null };
 }
 
-/** Why a pull stopped (or was refused) at the reserve, in plain words. */
-export function reserveStopText(quota, pct = RESERVE_PCT) {
+/**
+ * Why a pull stopped (or was refused) at the reserve, in plain words. A count's (C10 step 3, `noun` "count") says
+ * counting.
+ *
+ * @param {{ resetsAt?: string | null } | null | undefined} quota
+ * @param {number} [pct]
+ * @param {"pull" | "count"} [noun]
+ */
+export function reserveStopText(quota, pct = RESERVE_PCT, noun = "pull") {
   const reset = quota?.resetsAt ? ` (it resets on ${dayText(quota.resetsAt)})` : "";
-  return `Stopped: pulling more would leave under ${pct}% of Clay's search results for this period${reset}.`;
+  return `Stopped: ${noun === "count" ? "counting" : "pulling"} more would leave under ${pct}% of Clay's search results for this period${reset}.`;
 }
 
 /**
  * Whether a pull of `size` may start against the last allowance read: refused
  * when it would take the workspace under the reserve, with the largest size
  * that fits. An allowance not read yet allows it (the first page probes).
+ * A count (C10 step 3, `noun` "count") is checked at its check-in, the
+ * results it reads before it stops to ask, in a count's words.
  *
- * @param {{ size: number, quota?: { limit: number, remaining: number, resetsAt?: string | null } | null, pct?: number }} p
+ * @param {{ size: number, quota?: { limit: number, remaining: number, resetsAt?: string | null } | null, pct?: number,
+ *           noun?: "pull" | "count" }} p
  * @returns {{ ok: boolean, known: boolean, largest: number | null, reason: string | null }}
  */
-export function startRoom({ size, quota = null, pct = RESERVE_PCT }) {
+export function startRoom({ size, quota = null, pct = RESERVE_PCT, noun = "pull" }) {
   const room = roomOf(quota, pct);
   if (room === null) return { ok: true, known: false, largest: null, reason: null };
   const n = Math.max(0, Math.floor(Number(size) || 0));
   if (n <= room) return { ok: true, known: true, largest: room, reason: null };
   const left = fmt(quota?.remaining ?? 0);
   const reset = quota?.resetsAt ? `, resetting on ${dayText(quota.resetsAt)}` : "";
+  const count = noun === "count";
   const reason = room > 0
-    ? `A pull of ${fmt(n)} would leave under ${pct}% of Clay's search results for this period (${left} left${reset}). The largest pull now is ${fmt(room)}.`
-    : `No Clay pull can start: ${left} search results are left this period${reset}, and ${pct}% of the period's ${fmt(quota?.limit ?? 0)} is kept back.`;
+    ? count
+      ? `A count that reads ${fmt(n)} before it stops to ask would leave under ${pct}% of Clay's search results for this period (${left} left${reset}). The most a count can read now is ${fmt(room)}.`
+      : `A pull of ${fmt(n)} would leave under ${pct}% of Clay's search results for this period (${left} left${reset}). The largest pull now is ${fmt(room)}.`
+    : `No Clay ${count ? "count" : "pull"} can start: ${left} search results are left this period${reset}, and ${pct}% of the period's ${fmt(quota?.limit ?? 0)} is kept back.`;
   return { ok: false, known: true, largest: room, reason };
 }
 
