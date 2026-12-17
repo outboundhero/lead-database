@@ -459,6 +459,10 @@ async function run({ dryRun }) {
 
   // Candidates: bounced leads never checked, re-bounced since last check, or
   // re-imports that re-flipped is_bounced on an already-'sender' lead.
+  // This WHERE is idx_leads_bounce_candidates' predicate (less "email IS NOT
+  // NULL": the column is NOT NULL) and the ORDER BY its order (migration 165):
+  // keep them identical, or the pick falls back to reading every bounced lead
+  // (2026-12-17: over 2 minutes, the run failed).
   const { rows: leads } = await client.query(
     `SELECT id, email, instance_url, bounces
      FROM leads
