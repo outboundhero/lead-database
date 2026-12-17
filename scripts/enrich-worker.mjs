@@ -171,9 +171,16 @@
 // held rows to work waits for an admin (max_held_rows). Never in a draining run (ENRICH_ONCE). The heartbeat lists
 // new_client_lists.
 //
+// Facebook emails (C8, scripts/lib/enrich/facebook-actions.mjs and anyapi.mjs): for a client on the facebook_emails
+// switch, a company row the email chain wrote no address for has its own location's Facebook page found and read
+// through AnyAPI, within the day's AnyAPI calls (spend_caps.vendor_calls_per_day.anyapi, 0 by default: no call). The
+// heartbeat lists facebook_emails (the recompile's --apply waits for it), AnyAPI's pause when one is in force
+// (info.anyapi.paused: { apis, until, why }) and spend_today's anyapi_calls and anyapi_usd.
+//
 // Env: DATABASE_URL (required). OPENAI_API_KEY: optional; without it, the
 // columns that need it show "Needs key" and the row waits.
-// FINDYMAIL_API_KEY, PROSPEO_API_KEY, ANYMAIL_FINDER_API_KEY, ENRICHLEY_API_KEY:
+// FINDYMAIL_API_KEY, PROSPEO_API_KEY, ANYMAIL_FINDER_API_KEY, ENRICHLEY_API_KEY,
+// ANYAPI_API_KEY (the Facebook steps' AnyAPI key, C8):
 // optional; without one, its steps show "Needs <KEY> (not held)" and the row
 // never waits for them. With one, each call first takes one of the vendor's
 // calls for the day (enrich_settings.spend_caps.vendor_calls_per_day, 129); no
@@ -218,6 +225,8 @@ import { originalsSummary } from "./lib/enrich/compile-original.mjs";
 import { spentToday } from "./lib/enrich/spend.mjs";
 import { openAiRateLimits } from "./lib/enrich/actions.mjs";
 import { rateLimitWaits } from "./lib/enrich/http.mjs";
+import { anyApiInfo } from "./lib/enrich/anyapi.mjs";
+import { FACEBOOK_CAPABILITY } from "./lib/enrich/facebook.mjs";
 import { PIPELINE_TEMPLATES, RETIRED_TEMPLATES, variantOfNote } from "./lib/enrich/templates.mjs";
 import { advanceOneRun, runDue } from "./lib/aiark/runs.mjs";
 import { advanceOneCompanyRun, companyRunDue } from "./lib/aiark/company-runs.mjs";
@@ -290,6 +299,9 @@ CAPABILITIES.push(COMPANY_RECORDS_CAPABILITY);
 // general_search (C7, migration 164): this worker records every general email search against the company and applies
 // the 3-month rule; the recompile, the backfill and the seed refuse while the worker running lacks it.
 CAPABILITIES.push(GENERAL_SEARCH_CAPABILITY);
+// facebook_emails (C8): this worker knows the Facebook steps' actions (facebook-actions.mjs) and its waiting sweep
+// AnyAPI's pauses; the recompile's --apply refuses while the worker running lacks it.
+CAPABILITIES.push(FACEBOOK_CAPABILITY);
 // Waiting template rows are looked at again every 5 minutes (it was hourly), so a row waiting on a key or a day's cap
 // runs within minutes of it clearing.
 const SWEEP_WAITING_MS = 5 * 60_000;
@@ -710,9 +722,12 @@ async function heartbeat({ starting = false, stopping = false } = {}) {
     capabilities: CAPABILITIES,
     // The Clay originals loaded (default variant), for the tab's "originals loaded" pill.
     originals,
-    // What the pipeline spent today (UTC): Reoon checks, OpenAI dollars, and the calls to the email finders and
-    // Enrichley (spend.mjs SPEND_KINDS), against enrich_settings.spend_caps.
+    // What the pipeline spent today (UTC): Reoon checks, OpenAI dollars, and the calls to the email finders,
+    // Enrichley and AnyAPI (spend.mjs SPEND_KINDS), against enrich_settings.spend_caps, and AnyAPI's dollars (no cap).
     spend_today: spend,
+    // AnyAPI (C8): a pause in force in this worker ({ apis, until, why }: a refused key, the balance, no source within
+    // a call's cap, a charge above it), or null. No call is made while it holds.
+    anyapi: anyApiInfo(),
     // The pipeline's Reoon account as last read (daily credits, instant credits, when): the Companies tab shows the checks left today.
     reoon: reoonBalanceInfo(),
     // OpenAI's rate-limit headers as the AI columns' calls last read them, per model ({ limit_tokens, remaining_tokens,

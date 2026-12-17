@@ -30,6 +30,7 @@ import { companyAsHeld, FREE_MAIL, geoFor, heldAddresses, judgePlace, targetingF
 import { COMPANY_RECORD_ACTIONS } from "./company-records.mjs";
 import { bareDomain } from "./domain.mjs";
 import { CAP_NOT_SET, CAP_REACHED, spendAllowed, VENDOR_SPEND_KINDS } from "./spend.mjs";
+import { anyApiPauseNow, isAnyApiPauseNote, pauseNote } from "./anyapi.mjs";
 
 const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 const plural = (n, one, many) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
@@ -360,8 +361,10 @@ const VENDOR_WAITS = new Map(
  * cleared. "Waiting for <column>" follows from another cell and is not a
  * reason of its own. A step waiting on its vendor's daily calls clears once
  * the day's calls have room again: the next UTC day, or a higher cap; a cap
- * of 0 never clears. A reason this sweep doesn't know keeps the old rule:
- * both paid keys set and Reoon may be spent.
+ * of 0 never clears. A step waiting on an AnyAPI pause (C8, "AnyAPI calls are
+ * paused ...", anyapi.mjs) clears once no pause is in force in this worker.
+ * A reason this sweep doesn't know keeps the old rule: both paid keys set and
+ * Reoon may be spent.
  */
 function clearance(env, db, settings) {
   const memo = new Map();
@@ -392,6 +395,11 @@ function clearance(env, db, settings) {
       if (kind) {
         const a = await vendor(kind);
         if (!a.ok) return a.why;
+        continue;
+      }
+      if (isAnyApiPauseNote(n)) {
+        const p = anyApiPauseNow();
+        if (p) return pauseNote(p);
         continue;
       }
       if (n === CAP_REACHED.reoon_checks) {

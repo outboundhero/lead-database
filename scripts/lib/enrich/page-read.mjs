@@ -16,9 +16,17 @@
 // searches). The engine keys their shared memory with PAGE_READ_MEMORY, so an
 // answer remembered before pages were read is never reused, and keeps an
 // "N/A" for the nothing-found days only (engine.mjs).
+//
+// Facebook emails (C8): asked to (readSite's facebook option, only for a
+// client on the facebook_emails switch), the reading also lists the Facebook
+// page links on the pages it read, at most 5 (facebook.mjs facebookLinksIn),
+// and aiWeb keeps them in its run record (request.pages.facebook), where the
+// Facebook link step of the same row reads them. Nothing else changes: the
+// same pages are read, and what the model is sent is the same.
 
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { facebookLinksIn, normFb, pageKey } from "./facebook.mjs";
 
 /**
  * The columns whose AI reads the company's pages first (by key, so every client's tables have it at once). Both
@@ -29,6 +37,8 @@ export const PAGE_READ_COLUMNS = Object.freeze({ email_extraction_claygent: true
 export const PAGE_READ_MEMORY = "pages1";
 /** Pages read at most per company: the start page and three it links to. */
 export const PAGE_LIMIT = 4;
+/** Facebook page links kept at most from one site's pages (C8). */
+export const FACEBOOK_LINKS_MAX = 5;
 export const PAGE_TIMEOUT_MS = 8_000;
 export const PAGE_BUDGET_MS = 20_000;
 export const PAGE_MAX_BYTES = 1_500_000;
@@ -408,14 +418,21 @@ export function excerpt(html, max = EXCERPT_PER_PAGE) {
  * Reads up to PAGE_LIMIT pages of the site that starts at `start`: that page,
  * then the best same-site links it (or the next page) gives; when none of
  * them is a contact page, /contact-us and /contact are tried. Never throws.
+ * With facebook (C8, a client on the facebook_emails switch), the answer also
+ * lists the Facebook page links on the pages read (FACEBOOK_LINKS_MAX at most,
+ * each page once); without it the answer is exactly what it always was.
  *
  * @param {string} start  an address startUrl() gave
- * @returns {Promise<{ start: string, pages: Array<{ url: string, kind: string, status?: number, error?: string, title?: string, emails?: string[], excerpt?: string }>, emails: string[] }>}
+ * @param {{ limit?: number, budgetMs?: number, facebook?: boolean }} [opts]
+ * @returns {Promise<{ start: string, pages: Array<{ url: string, kind: string, status?: number, error?: string, title?: string, emails?: string[], excerpt?: string }>, emails: string[], facebook?: string[] }>}
  */
-export async function readSite(start, { limit = PAGE_LIMIT, budgetMs = PAGE_BUDGET_MS } = {}) {
+export async function readSite(start, { limit = PAGE_LIMIT, budgetMs = PAGE_BUDGET_MS, facebook = false } = {}) {
   const deadline = Date.now() + budgetMs;
   const pages = [];
   const emails = [];
+  /** @type {string[]} */
+  const fbLinks = [];
+  const fbKeys = new Set();
   const queue = [{ url: start, kind: "start" }];
   const done = new Set();
   let contactSeen = false;
@@ -440,6 +457,14 @@ export async function readSite(start, { limit = PAGE_LIMIT, budgetMs = PAGE_BUDG
     done.add(page.url.replace(/\/$/, ""));
     const found = emailsIn(page.html);
     for (const e of found) if (!emails.includes(e)) emails.push(e);
+    if (facebook) {
+      for (const l of facebookLinksIn(page.html, { max: FACEBOOK_LINKS_MAX })) {
+        const k = pageKey(normFb(l));
+        if (fbLinks.length >= FACEBOOK_LINKS_MAX || !k || fbKeys.has(k)) continue;
+        fbKeys.add(k);
+        fbLinks.push(l);
+      }
+    }
     if (next.kind.startsWith("contact")) contactSeen = true;
     pages.push({ url: page.url, kind: next.kind, status: page.status, title: pageTitle(page.html), emails: found, excerpt: excerpt(page.html), html: page.html });
     for (const l of pageLinks(page.html, page.url)) {
@@ -451,7 +476,12 @@ export async function readSite(start, { limit = PAGE_LIMIT, budgetMs = PAGE_BUDG
     if (next.kind.startsWith("contact") && found.length) break;
   }
   // The HTML stays here: only what each page gave goes back.
-  return { start, pages: pages.map((p) => Object.fromEntries(Object.entries(p).filter(([k]) => k !== "html"))), emails: emails.slice(0, MAX_EMAILS) };
+  return {
+    start,
+    pages: pages.map((p) => Object.fromEntries(Object.entries(p).filter(([k]) => k !== "html"))),
+    emails: emails.slice(0, MAX_EMAILS),
+    ...(facebook ? { facebook: fbLinks } : {}),
+  };
 }
 
 const kindRank = (k) => ({ contact: 0, location: 1, about: 2, team: 3 })[k] ?? 4;

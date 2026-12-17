@@ -19,8 +19,11 @@ import { COMPANY_ACTIONS } from "./company-actions.mjs";
 import { bareDomain } from "./domain.mjs";
 import { answerWith, capped, lostSendGuard, paidHttpJson, retryableStatus } from "./http.mjs";
 import { FIT_ACTIONS } from "./fit-keys.mjs";
+import { FACEBOOK_FLAG } from "./facebook.mjs";
+import { FACEBOOK_ACTIONS } from "./facebook-actions.mjs";
 import { pageStart, pagesForPrompt, readSite, readsPages, siteInPrompt } from "./page-read.mjs";
 import { PIPELINE_ACTIONS } from "./pipeline-actions.mjs";
+import { flagOn } from "./settings.mjs";
 import { addOpenAiSpend, spendAllowed } from "./spend.mjs";
 
 export { bareDomain, capped };
@@ -189,7 +192,11 @@ async function lookupKey({ inputs, config, table, db }) {
 // or the site the prompt names on a table compiled before those inputs), then
 // its contact, location and about pages. The pages, the addresses found on
 // them and an excerpt of each go after the prompt; both keep their web search,
-// as Clay's Claygent does. The run record keeps which pages were read.
+// as Clay's Claygent does. The run record keeps which pages were read and,
+// for a client on the facebook_emails switch (C8), the Facebook page links
+// those pages hold (request.pages.facebook), which the row's Facebook link
+// step reads (facebook-actions.mjs). For any other client the record is what
+// it always was.
 
 /** OpenAI's approximate user location, from the inputs, or null. country is a 2-letter code. */
 function userLocation(inputs) {
@@ -313,7 +320,16 @@ export function answerSchema(config) {
 export const searchesIn = (out) =>
   (out?.output ?? []).filter((o) => o?.type === "web_search_call" && (o.action?.type ?? "search") === "search").length;
 
-async function aiWeb({ inputs, config, env, settings, db, row, column }) {
+/** Is the client on the facebook_emails switch (C8)? False for no settings or no client, and for an older settings object. */
+function facebookOn(settings, table) {
+  try {
+    return Boolean(settings && table?.client_tag) && flagOn(settings, FACEBOOK_FLAG, table.client_tag);
+  } catch {
+    return false;
+  }
+}
+
+async function aiWeb({ inputs, config, env, settings, db, row, column, table }) {
   // Table examples held but not laid out (unreadable, or a table compiled before they were): never sent without them.
   if (config.table_examples != null && config.examples_count !== 0 && typeof config.examples_text !== "string") {
     return {
@@ -353,7 +369,7 @@ async function aiWeb({ inputs, config, env, settings, db, row, column }) {
   let read = null;
   if (readsPages(column)) {
     const start = pageStart(inputs.page_url, text(inputs.site) || siteInPrompt(prompt));
-    if (start) read = await readSite(start);
+    if (start) read = await readSite(start, facebookOn(settings, table) ? { facebook: true } : undefined);
   }
   const noTool = toolType === "none";
   const tool = noTool ? null : { type: toolType, ...(location ? { user_location: location } : {}) };
@@ -391,6 +407,7 @@ async function aiWeb({ inputs, config, env, settings, db, row, column }) {
             start: read.start,
             emails: read.emails,
             read: read.pages.map((p) => ({ url: p.url, kind: p.kind, ...(p.status ? { status: p.status } : {}), ...(p.error ? { error: p.error } : { emails: p.emails?.length ?? 0 }) })),
+            ...(Array.isArray(read.facebook) ? { facebook: read.facebook } : {}),
           },
           pages_text: pagesText.slice(0, 9_000),
         }
@@ -470,4 +487,5 @@ export const ACTIONS = {
   ...COMPANY_ACTIONS, // the Companies template's phase 1 checks: client_office, held_general_email; company_record (C6)
   ...PIPELINE_ACTIONS, // the pipeline templates (pipeline-actions.mjs): write-tos, Reoon, the finders, Enrichley, people
   ...FIT_ACTIONS, // fit_lookup (fit-keys.mjs): the shared fit score on a Companies (pipeline) row, free
+  ...FACEBOOK_ACTIONS, // C8 (facebook-actions.mjs): a company's email from its own location's Facebook page, through AnyAPI
 };
