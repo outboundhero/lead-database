@@ -561,7 +561,7 @@ src/lib/pull/href.ts                       - pullHref: /leads/clay?client=TAG&cl
 src/components/pull/                       - The section (a sheet on the Clay tab): the Pull card, the Maps pull button, the history
 scripts/test-maps-pull.mjs                 - Local checks for the Maps pull (a scraper app stand-in on 127.0.0.1, a made-up key)
 
-── LinkedIn pulls on Clay's search (158 and 159, 2026-12-14; run 2 with 161, 2026-12-15; see the section of that name) ──
+── LinkedIn pulls on Clay's search (158 and 159, 2026-12-14; run 2 with 161, 2026-12-15; C10's count with 166, 2026-12-18; see the section of that name) ──
 scripts/lib/clay/client.mjs                - Clay's client: the key in its header only, one call at a time, every answer sorted (429, 402, 404, 5xx)
 scripts/lib/clay/quota.mjs                 - The allowance, the 15% reserve, a 402's pause, and clay_quota
 scripts/lib/clay/fields.mjs                - Clay's own values, pinned: industries, sizes, company types, countries, seniority
@@ -583,6 +583,8 @@ scripts/test-clay.mjs                      - Local checks for all of it (the sta
 supabase/migrations/158_clay_search.sql    - The Clay tables, the two widened checks, the setting seeded off
 supabase/migrations/159_linkedin_sources_off.sql - LinkedIn (AI Ark data) switched off, run after the pilot
 supabase/migrations/161_pull_trigger_clay_company_asks.sql - Run 2's clay_company_asks; the 'pull' trigger and maps_runs (the one pull and the Maps pull use them since 2026-12-17)
+supabase/migrations/166_clay_count_add.sql - C10 step 2 (a placeholder number): clay_runs.purpose (pull, count, add), the size by it, the one-open rules, the counted records' index; inert
+scripts/fixtures/migration-166.mjs         - apply / back-out / status of 166 on the shared local database, until 166 is on main
 
 ── New York, the Bronx and accents (162, 2026-12-16; see the section of that name) ──
 supabase/migrations/162_city_aliases_accents.sql - fn_city_key, geo_city_aliases ("New York" and "Bronx" in NY), fn_city_ids, the send gate through it
@@ -6251,11 +6253,13 @@ below come from its docs and OpenAPI spec until the pilot confirms them. (The pr
 the company-matched Find People pull: what it saw of Clay's people answers is in run 2's
 part.)
 
-This part is the map. The five parts after it say how each piece works: "The Clay
+This part is the map. The six parts after it say how each piece works: "The Clay
 client, the allowance and the setting", "Find Companies from LinkedIn (Clay)", "Find
 People from LinkedIn (Clay)" (run 1), "Find People from LinkedIn (Clay): at its
-companies" (run 2, the company-matched run, 2026-12-15, migration 161), and "LinkedIn (AI
-Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay".
+companies" (run 2, the company-matched run, 2026-12-15, migration 161), "LinkedIn (AI
+Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay", and "Count
+first, then add" (C10: a count that reads every match into our own list before any row is
+written; its step 2, migration 166 and the count settings, is built and inert).
 
 - **What runs where.**
   - *The web app* (`lead-database`) holds no Clay key and never asks Clay. It draws the
@@ -6324,7 +6328,9 @@ Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay".
     than the room, and at the reserve the pull stops ("Stopped: pulling more would leave
     under 15% …"). While the allowance is unknown, or was read over an hour ago (others
     share it), a page asks for 25 at most, to read it again.
-  - *Sizes:* a pull is 1 to 50,000 results; the panel offers 25, 100, 500, 1,000 or its
+  - *Sizes:* a pull is 1 to 50,000 results (since 166 the database holds a pull there too,
+    `clay_runs_pull_size_check`; only a count or an add may go up to 1,000,000, see "Count
+    first, then add"); the panel offers 25, 100, 500, 1,000 or its
     own number. A lead run's Clay step takes `clay_search.run_sizes` (people 200,
     companies 500: small until the pilot, and editable), cut to the room above the
     reserve.
@@ -6363,7 +6369,9 @@ Ark data) off the screens, and the lead runs' two LinkedIn steps on Clay".
     what it may use. Instead of a count, the panel shows the results left and the last
     pull's numbers. Clay can't count before reading: a pull reads every match until Clay
     has no more, at most its size, and each pull's row says how far it read and whether
-    Clay has more (2026-12-16, "The pull rows' words" under the panel below).
+    Clay has more (2026-12-16, "The pull rows' words" under the panel below). C10 builds
+    a count that reads every match into our own list and writes no row until a person
+    presses Add ("Count first, then add"; steps 3 to 5 not built yet).
   - *No emails or phones.* Every Clay person goes to the email finders.
   - *No filter on a company's name or on an industry's wording.* The pull's whole
     excluded-keyword list is checked after the pull, as whole words in the name, industry
@@ -7399,6 +7407,129 @@ lead runs and the Clay searches are off, and 159 is run only after the Clay pilo
   the parts the budget split and the lanes changed; `scripts/test-tab-split.mjs` G (the run
   words read `CLAY_LABELS`) and H (off the screens, the editor on the Clay tab, 159);
   `scripts/test-clay.mjs` M4 (159, rolled back).
+
+#### Count first, then add (C10; step 2, migration 166 and the count settings, 2026-12-18)
+
+C10's plan (2026-12-16): Clay can't count a search without reading it, and every result it
+returns counts against the workspace's search results for the year, so a count costs what a
+pull costs. So a **count** reads every match into our own list (`clay_records` and
+`clay_client_records`, outcome `counted`) and writes no row, so no enrichment, finder call or
+disk growth starts; the card says "N match · M new"; and **Add** then writes the counted
+records as rows, asking Clay nothing more. "Pull up to N" stays as it is for small pulls and
+the lead runs (at most 50,000): the live ceiling is not lifted. The build, each step with its
+own go:
+1. honest words on today's pulls (web only, live since 2026-12-16: "The pull rows' words"
+   above);
+2. **migration 166 and the count settings, inert** (this part);
+3. the count engine (the worker: the page statement for counts, the check-in, Continue, 12
+   tries, `remake_max`, the disk line at Start);
+4. the count route and the count card (web), refused until the worker's heartbeat lists counts;
+5. Add from the count (worker and web), refused until the heartbeat lists adds;
+
+then, each when its trigger comes: 6, repeat pulls take from the list first; 7, the count in
+the one pull's section ("The one pull on the Clay tab", below; AI Ark's Count matches and
+`POST /api/companies/count` stay); 8, parts for very big searches; 9, run 2 over every
+qualifying company.
+
+**Step 2 ships inert.** Nothing makes a count or an add, no code reads `clay_runs.purpose`,
+and the count settings read as their defaults with nothing reading them but the settings
+route.
+
+- **Migration 166** (`supabase/migrations/166_clay_count_add.sql`). 166 is a placeholder
+  number (164 and 165 are held by other work): at the push, renumber the file, its messages,
+  `scripts/fixtures/migration-166.mjs` (its name too), test-clay M6 and every "166" here to
+  the next free number on main. Apply after 158. One transaction (`lock_timeout` 5 s: the
+  worker writes both tables), safe to run twice, ending with a check of the end state that
+  rolls everything back unless it holds:
+  - `clay_runs.purpose`: text, not null, default `pull`. `pull` is today's Find Companies or
+    Find People (reads Clay, writes rows; every row before 166 is one); `count` reads every
+    match into our own list and writes no row; `add` writes counted records as rows and asks
+    Clay nothing. A constant default, so the table is not rewritten.
+  - **The size by what a row is for.** `clay_runs_size_requested_check` is rebuilt from its
+    live definition (158's 1 to 50,000) to 1 to 1,000,000: a count's ceiling, an add's size.
+    The new `clay_runs_pull_size_check` keeps a pull at 50,000 in the database, as
+    `CLAY_SIZE_MAX` keeps it in the code (`CLAY_COUNT_SIZE_MAX` is the 1,000,000).
+  - **One open.** `clay_runs_one_open` is rebuilt from its live definition to one open pull
+    **or count** a client and kind: they share the slot (both read Clay for the same table,
+    and Clay's one loop makes one call at a time), so a long count holds the client's next
+    pull of that kind, as a long pull does. The new `clay_runs_one_open_add` allows one open
+    add beside them, so a long paced add never holds up the next count or pull.
+  - **`clay_client_records_counted_idx`** (new): `(client_tag, kind, demo, last_seen_at)`
+    where `outcome = 'counted' AND row_id IS NULL`, the records a count kept that no add has
+    written yet: what an add reads, and what a later pull takes first within `keep_days`.
+    158's outcome check already takes `counted`. A record keeps its first sighting's outcome
+    (the page statement never updates it), so a counted record an add writes keeps `counted`
+    with its `row_id`: read "counted and not added" as `row_id IS NULL`, never by outcome
+    alone.
+  - A size check or one-open index of any other shape (a hotfix made since 158, or missing)
+    stops the file with nothing changed. No table is added, so the access rules stay 158's
+    (server-only).
+  - Until step 3, `startClayPull` still refuses a Start while any row of the client and kind
+    is open (it never reads `purpose`), which is the same rule while every row is a pull: so
+    this push changes nothing with or without 166. Step 5 narrows that check to pulls and
+    counts, so a pull can start beside an open add.
+  - **Back-out** (the lines in the file's comment, in one transaction): refused while any row
+    is a count or an add; otherwise it drops the two new indexes and the column and puts
+    158's size check and one-open index back. Only while no code makes or reads counts or
+    adds, that is before step 3's worker.
+- **The count settings** (`clay_search.count`, not seeded: a missing key, or a block that
+  isn't an object, reads as the defaults; each field read on its own, a value of the wrong
+  type or out of range as its default; `clayCountFrom` in `scripts/lib/enrich/settings.mjs`,
+  which `claySearchFrom` uses):
+
+  | Field | Default | Range | What it is for (from step 3) |
+  |---|---|---|---|
+  | `check_in` | 25,000 | 1 to 50,000 | results a count reads before it stops, at the end of the search it is on, to ask "Keep counting" or "Stop here"; inside one search it reads at most what one pull reads (`CLAY_SIZE_MAX`) before it asks |
+  | `ceiling` | 200,000 | 1 to 1,000,000, and at least the check-in | the most one count reads in all ("Keep counting" raises its size to this); a stored check-in over it reads as the ceiling |
+  | `page_size` | 500 | 1 to 500 | results a call asks Clay for in a count; pulls keep `clay_search.page_size` (100) |
+  | `keep_days` | 90 | 0 to 365 | days a counted record no add has written stays for a later pull to take first (step 6; 0: none) |
+  | `remake_max` | 20,000 | 0 to 1,000,000 | a search Clay dropped (404) after reading more than this is not read again from the top (each result read again counts again): the count stops and says so, and Continue lets a person choose |
+  | `disk_line_gib` | 118 | 1 to 100,000, whole GiB | the database plus its WAL (`pg_database_size` and `pg_ls_waldir()`, as the disk watcher reads them) at or over which a count is refused at its Start and an add waits; 118 is the line agreed with the database session on 2026-12-17 for the 135 GB disk |
+
+  The settings route (`PUT /api/companies/settings`, admins; field `clay_search.count`,
+  checked by `cleanClaySearch`) reads them, saves them and puts each change in the
+  `enrich_settings` audit line (six lines). A field left out keeps what is stored, a bad one
+  is refused in words (`CLAY_COUNT_LABELS`), and a check-in over the ceiling is refused,
+  whether both are sent or the ceiling alone is lowered under the stored check-in. The
+  sheet's fields for the check-in, the ceiling and the page size come with step 4. Once step
+  3 is in, a change here changes what a count may spend: each with its own go.
+- **Deploy order** (each step with a go):
+  1. **Migration 166** (renumbered first) in the SQL editor, before the push. If it times out
+     on the 5 s lock wait, run it again at a quiet moment: it is idempotent. Then check:
+
+     ```sql
+     -- 'pull'::text, and only pull rows:
+     SELECT column_default FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'clay_runs' AND column_name = 'purpose';
+     SELECT purpose, count(*) FROM clay_runs GROUP BY 1;
+     -- Both named:
+     SELECT to_regclass('public.clay_runs_one_open_add') AS add_index, to_regclass('public.clay_client_records_counted_idx') AS counted_index;
+     -- A pull still stops at 50,000: CHECK (((purpose <> 'pull'::text) OR (size_requested <= 50000)))
+     SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'clay_runs_pull_size_check';
+     ```
+  2. **The push** to main. The web deploys by itself: the settings route reads, saves and
+     audits `clay_search.count` (its defaults until saved). Nothing else changes, and there
+     is no worker upload: the worker's copies of `settings.mjs` and `start.mjs` change only
+     what it doesn't read, so its upload waits for step 3.
+  3. **Later steps**, each with its own go: step 3's push and the enrich-worker upload, only
+     when no Clay pull is mid-page (`SELECT count(*) FROM clay_runs WHERE claim_token IS NOT
+     NULL AND claimed_at > now() - interval '10 minutes';` reads 0); step 4's push; step 5's
+     push and upload, with the same check. Before any Add, the disk line is confirmed with
+     the database session; and any live count names its spend (each match is one of the
+     year's Clay search results, whether or not it is added).
+- **Files:** `supabase/migrations/166_clay_count_add.sql`; `scripts/fixtures/migration-166.mjs`
+  (apply, back-out and status of 166 on the shared local test database, until 166 is on
+  main); `scripts/lib/enrich/settings.mjs` (`CLAY_SEARCH_RANGES.count`, the defaults,
+  `clayCountFrom`, `cleanClaySearch`, `CLAY_COUNT_LABELS`); `scripts/lib/clay/start.mjs`
+  (`CLAY_PURPOSES` and `CLAY_COUNT_SIZE_MAX` beside `CLAY_SIZE_MAX`); `src/lib/companies/types.ts`
+  (`ClayCountSettings`), `src/lib/companies/server.ts` (the copies and the audit lines) and
+  `src/app/api/companies/settings/route.ts` (its comment).
+- **Tests** (local database only, under the shared lock; this branch applies 166 for each
+  suite's run and backs it out after with the fixture, comparing the two tables' state
+  before and after): `scripts/test-clay.mjs` A1 and A3 (the count settings read and checked),
+  S (the route: read, saved, audited, refused), and M6 (166 in a transaction rolled back:
+  applied twice, every earlier row a pull, the purposes, the sizes, the one-open rules, the
+  counted index serving an add's read, a shape it refuses, its end-state check and its
+  back-out).
 
 ### The one pull on the Clay tab, and the Maps pull (C2 and C5, 2026-12-17; no migration)
 
