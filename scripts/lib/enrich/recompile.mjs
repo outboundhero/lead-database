@@ -4,7 +4,7 @@
 // pull or a delivery brings it up to date, so most tables stay on an older
 // compile: they lack the "Duplicate of" column and the Outcome's new lines.
 // The recompile brings each one up to date with ensurePipelineTables(), the
-// same call the pulls make.
+// same call the pulls make (ensurePipelineKinds() for some of the three).
 //
 // What must never happen: a saved paid answer paid for again. The engine
 // reuses an answer while its hash ([action, config, inputs], engine.mjs) is
@@ -26,21 +26,34 @@
 //             hash reads them
 // One refusal anywhere stops the whole run before anything is written.
 //
+// Kinds (the command's --kinds, 2026-12-18): a run may be limited to some of
+// the three tables (companies, inboxes: the General table, people; all three
+// unless it says otherwise). Only the chosen kinds are planned for writing,
+// refused and written; a refusal in a kind left out never stops the run. Each
+// plan still sorts the other kinds' differences (ClientPlan.unchosen), so the
+// dry run prints one line for each of them (unchosenLines): what it would have
+// refused there, or that it would refuse nothing. Their tables are left
+// exactly as they are. C6/C7 needs only the Companies tables, and on
+// 2026-12-18 the People tables lagged the templates in ten paid steps' run
+// conditions, so a run of all three refused every client.
+//
 // --apply then works one client at a time, each in its own transaction under
 // its pipeline-tables lock (lockPipelineTables, the one the pulls take):
-// planned again under the lock, then ensurePipelineTables(). A client whose
-// plan changed to a refusal in between is left as it was and named. Rows are
-// not worked again: saved cells stay as they are, so the next pass of each row
-// reads its answers from the cell cache. The command refuses until the worker
-// running lists company_records (worker-check.mjs) and while the database is
-// over its bulk write limit (headroom.mjs); its dry run always works.
+// planned again under the lock for the same kinds, then the chosen tables
+// written as ensurePipelineTables() writes them (ensurePipelineKinds, which
+// ensurePipelineTables() is with all three). A client whose plan changed to a
+// refusal in between is left as it was and named. Rows are not worked again:
+// saved cells stay as they are, so the next pass of each row reads its answers
+// from the cell cache. The command refuses until the worker running lists
+// company_records (worker-check.mjs) and while the database is over its bulk
+// write limit (headroom.mjs), whatever the kinds; its dry run always works.
 //
 // SET LOCAL only, never a session SET: every transaction here sets its own
 // timeouts. The dry run reads inside read-only transactions.
 
 import { ACTIONS } from "./actions.mjs";
 import {
-  compilePipelineTables, compileTemplates, diffTemplateColumns, ensurePipelineTables, lockPipelineTables, PIPELINE_TEMPLATES, RetiredV1Table,
+  compilePipelineTables, compileTemplates, diffTemplateColumns, ensurePipelineKinds, lockPipelineTables, PIPELINE_TEMPLATES, RetiredV1Table,
 } from "./templates.mjs";
 import { OriginalsMissing } from "./compile-original.mjs";
 import { normTag } from "./settings.mjs";
@@ -48,6 +61,9 @@ import { readOnly, transient } from "./bulk-write.mjs";
 
 /** The template kinds, in the order they are compiled and shown. */
 export const KINDS = Object.freeze(/** @type {const} */ (["companies", "inboxes", "people"]));
+
+/** Each kind's table as the Clay tab names it. */
+export const TABLE_WORDS = Object.freeze({ companies: "Companies", inboxes: "General", people: "People" });
 
 /** Formula or waterfall columns whose definition may change in a recompile: the Outcome's new lines (C6 and C7). */
 export const RECOMPILE_ALLOWED = Object.freeze({ companies: Object.freeze(["company_outcome"]), inboxes: Object.freeze([]), people: Object.freeze([]) });
@@ -65,15 +81,41 @@ export const isFreeAction = (/** @type {string | null | undefined} */ action) =>
  * @typedef {"companies" | "inboxes" | "people"} Kind
  * @typedef {{ kind: Kind, key: string, why: "paid_change" | "new_paid" | "pruned" | "kind_change" | "formula_change", fields?: string[],
  *             cells?: number, action?: string | null }} Refusal
- * @typedef {{ tag: string, skipped: string | null, variant: string | null, fallback: string | null,
+ * @typedef {{ tag: string, skipped: string | null, variant: string | null, fallback: string | null, kinds: Kind[],
  *   tables: Record<Kind, string | null>, refusals: Refusal[],
  *   added: Array<{ kind: Kind, key: string, column: string, action: string | null }>,   column: the new column's kind
  *   free: Array<{ kind: Kind, key: string, fields: string[] }>, allowed: Array<{ kind: Kind, key: string, fields: string[] }>,
  *   cosmetic: Array<{ kind: Kind, key: string, fields: string[] }>, pruned: Array<{ kind: Kind, key: string, cells: number }>,
- *   changes: number }} ClientPlan
- *   skipped: why the client is left out (a retired companies_v1 table), else null; tables: the ids (null: made by the
- *   recompile); changes: how many columns would be written, added or pruned (0: the client's tables are current)
+ *   changes: number, unchosen: Partial<Record<Kind, { refusals: Refusal[], changes: number }>> }} ClientPlan
+ *   skipped: why the client is left out (a retired companies_v1 table), else null; kinds: the kinds the run is limited to
+ *   (chosenKinds; all three by default); tables: the ids of all three (null: made by the recompile); refusals, added,
+ *   free, allowed, cosmetic, pruned and changes: the chosen kinds' only, changes being how many columns would be
+ *   written, added or pruned (0: the chosen tables are current); unchosen: each other kind's refusals and changes,
+ *   shown and never written
  */
+
+/**
+ * The kinds a run is limited to (the command's --kinds): one or more of
+ * KINDS, each once, in KINDS order. Throws on a kind it doesn't know, or on
+ * none.
+ *
+ * @param {Iterable<string> | string} [list]  the kinds, or their names joined with commas
+ * @returns {Kind[]}
+ */
+export function chosenKinds(list = KINDS) {
+  const items = typeof list === "string" ? /** @type {string} */ (list).split(",") : [...list];
+  const want = [...new Set(items.map((k) => String(k).trim().toLowerCase()).filter(Boolean))];
+  const unknown = want.filter((k) => !(/** @type {readonly string[]} */ (KINDS)).includes(k));
+  if (unknown.length) throw new Error(`unknown kind ${unknown.join(", ")} (known: ${KINDS.join(", ")}; inboxes is the General table)`);
+  if (!want.length) throw new Error(`no kind chosen (known: ${KINDS.join(", ")})`);
+  return KINDS.filter((k) => want.includes(k));
+}
+
+/** The chosen kinds' tables in words: "Companies tables and their General and People tables" for all three, "Companies tables" for one. */
+export function kindTables(/** @type {ReadonlyArray<Kind>} */ kinds) {
+  const words = KINDS.filter((k) => kinds.includes(k)).map((k) => TABLE_WORDS[k]);
+  return `${words[0]} tables${words.length > 1 ? ` and their ${words.slice(1).join(" and ")} tables` : ""}`;
+}
 
 /**
  * The clients with pipeline tables (any of the three), in tag order, or the
@@ -96,20 +138,72 @@ export async function pipelineClients(db, { tags = null, except = null } = {}) {
 }
 
 /**
- * One client's plan: what a recompile would change in its three tables, and
- * whether any of it is refused (see the top of this file). Reads only.
+ * One table's differences (diffTemplateColumns), sorted as the top of this
+ * file says: the refusals, the columns added, the free steps' changes, the
+ * Outcome's, the cosmetic ones and the columns pruned, and how many columns
+ * would be written, added or pruned (one more for a table not made yet).
+ *
+ * @param {Kind} kind
+ * @param {Awaited<ReturnType<typeof diffTemplateColumns>>} d
+ * @param {string | null} id  the table's id (null: not made yet)
+ * @returns {Pick<ClientPlan, "refusals" | "added" | "free" | "allowed" | "cosmetic" | "pruned" | "changes">}
+ */
+function sortDiff(kind, d, id) {
+  /** @type {Pick<ClientPlan, "refusals" | "added" | "free" | "allowed" | "cosmetic" | "pruned" | "changes">} */
+  const s = { refusals: [], added: [], free: [], allowed: [], cosmetic: [], pruned: [], changes: 0 };
+  for (const a of d.added) {
+    if (a.kind === "action" && !isFreeAction(a.action)) s.refusals.push({ kind, key: a.key, why: "new_paid", action: a.action });
+    else s.added.push({ kind, key: a.key, column: a.kind, action: a.action });
+  }
+  for (const p of d.pruned) s.refusals.push({ kind, key: p.key, why: "pruned", cells: p.cells, action: p.action });
+  for (const c of d.changed) {
+    const paid = (c.old_kind === "action" && !isFreeAction(c.old_action)) || (c.kind === "action" && !isFreeAction(c.action));
+    if (paid) {
+      const hits = c.fields.filter((f) => PAID_FIELDS.includes(f));
+      if (hits.length) {
+        s.refusals.push({ kind, key: c.key, why: "paid_change", fields: hits, action: c.action ?? c.old_action });
+        continue;
+      }
+      s.cosmetic.push({ kind, key: c.key, fields: c.fields });
+      continue;
+    }
+    if (c.fields.includes("kind")) {
+      s.refusals.push({ kind, key: c.key, why: "kind_change", fields: c.fields });
+      continue;
+    }
+    const logic = c.fields.filter((f) => f === "formula" || f === "waterfall");
+    if (logic.length) {
+      if (RECOMPILE_ALLOWED[kind].includes(c.key)) s.allowed.push({ kind, key: c.key, fields: c.fields });
+      else s.refusals.push({ kind, key: c.key, why: "formula_change", fields: logic });
+      continue;
+    }
+    if (c.fields.some((f) => FREE_FIELDS.includes(f))) s.free.push({ kind, key: c.key, fields: c.fields });
+    else s.cosmetic.push({ kind, key: c.key, fields: c.fields });
+  }
+  s.pruned = d.pruned.map((p) => ({ kind, key: p.key, cells: p.cells }));
+  s.changes = d.added.length + d.changed.length + d.pruned.length + (id ? 0 : 1);
+  return s;
+}
+
+/**
+ * One client's plan: what a recompile of the chosen kinds' tables would
+ * change, and whether any of it is refused (see the top of this file); the
+ * other kinds' refusals and changes beside it (unchosen), never refusing the
+ * plan. Reads only.
  *
  * @param {Db} db
  * @param {string} tag
- * @param {{ settings?: import("./settings.mjs").PipelineSettings | null }} [opts]
+ * @param {{ settings?: import("./settings.mjs").PipelineSettings | null, kinds?: Iterable<string> }} [opts]
+ *   kinds: the kinds the run is limited to (chosenKinds; all three by default)
  * @returns {Promise<ClientPlan>}
  */
-export async function planClient(db, tag, { settings = null } = {}) {
+export async function planClient(db, tag, { settings = null, kinds = KINDS } = {}) {
+  const chosen = chosenKinds(kinds);
   const t = normTag(tag);
   /** @type {ClientPlan} */
   const plan = {
-    tag: t, skipped: null, variant: null, fallback: null, tables: { companies: null, inboxes: null, people: null }, refusals: [], added: [],
-    free: [], allowed: [], cosmetic: [], pruned: [], changes: 0,
+    tag: t, skipped: null, variant: null, fallback: null, kinds: chosen, tables: { companies: null, inboxes: null, people: null }, refusals: [],
+    added: [], free: [], allowed: [], cosmetic: [], pruned: [], changes: 0, unchosen: {},
   };
   let compiled;
   try {
@@ -130,38 +224,18 @@ export async function planClient(db, tag, { settings = null } = {}) {
   for (const kind of KINDS) {
     const id = tables.find((x) => x.kind === PIPELINE_TEMPLATES[kind].kind && x.template === PIPELINE_TEMPLATES[kind].template)?.id ?? null;
     plan.tables[kind] = id;
-    const d = await diffTemplateColumns(db, id, cols[kind]);
-    for (const a of d.added) {
-      if (a.kind === "action" && !isFreeAction(a.action)) plan.refusals.push({ kind, key: a.key, why: "new_paid", action: a.action });
-      else plan.added.push({ kind, key: a.key, column: a.kind, action: a.action });
+    const s = sortDiff(kind, await diffTemplateColumns(db, id, cols[kind]), id);
+    if (!chosen.includes(kind)) {
+      plan.unchosen[kind] = { refusals: s.refusals, changes: s.changes };
+      continue;
     }
-    for (const p of d.pruned) plan.refusals.push({ kind, key: p.key, why: "pruned", cells: p.cells, action: p.action });
-    for (const c of d.changed) {
-      const paid = (c.old_kind === "action" && !isFreeAction(c.old_action)) || (c.kind === "action" && !isFreeAction(c.action));
-      if (paid) {
-        const hits = c.fields.filter((f) => PAID_FIELDS.includes(f));
-        if (hits.length) {
-          plan.refusals.push({ kind, key: c.key, why: "paid_change", fields: hits, action: c.action ?? c.old_action });
-          continue;
-        }
-        plan.cosmetic.push({ kind, key: c.key, fields: c.fields });
-        continue;
-      }
-      if (c.fields.includes("kind")) {
-        plan.refusals.push({ kind, key: c.key, why: "kind_change", fields: c.fields });
-        continue;
-      }
-      const logic = c.fields.filter((f) => f === "formula" || f === "waterfall");
-      if (logic.length) {
-        if (RECOMPILE_ALLOWED[kind].includes(c.key)) plan.allowed.push({ kind, key: c.key, fields: c.fields });
-        else plan.refusals.push({ kind, key: c.key, why: "formula_change", fields: logic });
-        continue;
-      }
-      if (c.fields.some((f) => FREE_FIELDS.includes(f))) plan.free.push({ kind, key: c.key, fields: c.fields });
-      else plan.cosmetic.push({ kind, key: c.key, fields: c.fields });
-    }
-    plan.pruned.push(...d.pruned.map((p) => ({ kind, key: p.key, cells: p.cells })));
-    plan.changes += d.added.length + d.changed.length + d.pruned.length + (id ? 0 : 1);
+    plan.refusals.push(...s.refusals);
+    plan.added.push(...s.added);
+    plan.free.push(...s.free);
+    plan.allowed.push(...s.allowed);
+    plan.cosmetic.push(...s.cosmetic);
+    plan.pruned.push(...s.pruned);
+    plan.changes += s.changes;
   }
   return plan;
 }
@@ -172,15 +246,17 @@ export async function planClient(db, tag, { settings = null } = {}) {
  *
  * @param {Db & { connect?: () => Promise<any> }} pool
  * @param {{ tags?: string[] | null, except?: string[] | null, settings?: import("./settings.mjs").PipelineSettings | null,
- *           onClient?: (p: ClientPlan) => void }} [opts]
+ *           kinds?: Iterable<string>, onClient?: (p: ClientPlan) => void }} [opts]
+ *   kinds: the kinds the run is limited to (chosenKinds; all three by default)
  * @returns {Promise<ClientPlan[]>}
  */
-export async function planRecompile(pool, { tags = null, except = null, settings = null, onClient } = {}) {
+export async function planRecompile(pool, { tags = null, except = null, settings = null, kinds = KINDS, onClient } = {}) {
+  const chosen = chosenKinds(kinds);
   const clients = await pipelineClients(pool, { tags, except });
   /** @type {ClientPlan[]} */
   const plans = [];
   for (const tag of clients) {
-    plans.push(await readOnly(/** @type {any} */ (pool), (c) => planClient(c, tag, { settings })));
+    plans.push(await readOnly(/** @type {any} */ (pool), (c) => planClient(c, tag, { settings, kinds: chosen })));
     onClient?.(plans[plans.length - 1]);
   }
   return plans;
@@ -190,19 +266,18 @@ export async function planRecompile(pool, { tags = null, except = null, settings
 export function refusalLines(/** @type {ClientPlan[]} */ plans) {
   /** @type {Map<string, { text: string, tables: Set<string> }>} */
   const by = new Map();
-  const tableWord = { companies: "Companies", inboxes: "General", people: "People" };
   for (const p of plans) {
     for (const r of p.refusals) {
       const what =
         r.why === "paid_change"
-          ? `the paid step ${r.key} (${tableWord[r.kind]}) would change its ${/** @type {string[]} */ (r.fields).join(", ")}, so saved answers would be paid for again`
+          ? `the paid step ${r.key} (${TABLE_WORDS[r.kind]}) would change its ${/** @type {string[]} */ (r.fields).join(", ")}, so saved answers would be paid for again`
           : r.why === "new_paid"
-            ? `a new paid step ${r.key} (${tableWord[r.kind]}, ${r.action}) would be added`
+            ? `a new paid step ${r.key} (${TABLE_WORDS[r.kind]}, ${r.action}) would be added`
             : r.why === "pruned"
-              ? `the column ${r.key} (${tableWord[r.kind]}) would be removed with its cells`
+              ? `the column ${r.key} (${TABLE_WORDS[r.kind]}) would be removed with its cells`
               : r.why === "kind_change"
-                ? `the column ${r.key} (${tableWord[r.kind]}) would change kind`
-                : `the ${/** @type {string[]} */ (r.fields).join(" and ")} of ${r.key} (${tableWord[r.kind]}) would change, and only the Outcome's may`;
+                ? `the column ${r.key} (${TABLE_WORDS[r.kind]}) would change kind`
+                : `the ${/** @type {string[]} */ (r.fields).join(" and ")} of ${r.key} (${TABLE_WORDS[r.kind]}) would change, and only the Outcome's may`;
       const k = `${r.why}|${r.kind}|${r.key}|${(r.fields ?? []).join(",")}`;
       const e = by.get(k) ?? { text: what, tables: new Set() };
       e.tables.add(`${p.tag}:${r.kind}`);
@@ -214,13 +289,76 @@ export function refusalLines(/** @type {ClientPlan[]} */ plans) {
 }
 
 /**
- * The plan in words (the dry run's report): what would change, the
- * refusals, and the clients left out.
+ * One line for each kind a run leaves out (--kinds), so what it leaves stays
+ * in sight: how many of that kind's tables the recompile would have refused,
+ * and why (each reason with its columns, and in how many tables), or that it
+ * would refuse none of them (and how many would change). Either way the run
+ * leaves those tables as they are. No line for a run of all three.
+ *
+ * @param {ClientPlan[]} plans
+ * @returns {string[]}
+ */
+export function unchosenLines(plans) {
+  const live = plans.filter((p) => !p.skipped);
+  if (!live.length) return [];
+  const chosen = live[0].kinds ?? KINDS;
+  const count = (/** @type {number} */ n) => n.toLocaleString("en-US");
+  const tables = (/** @type {number} */ n) => `${count(n)} ${n === 1 ? "table" : "tables"}`;
+  /** @type {string[]} */
+  const lines = [];
+  for (const kind of KINDS.filter((k) => !chosen.includes(k))) {
+    const head = `  ${TABLE_WORDS[kind]} tables, not in --kinds (left as they are): `;
+    const of = live.map((p) => ({ tag: p.tag, refusals: p.unchosen?.[kind]?.refusals ?? [], changes: p.unchosen?.[kind]?.changes ?? 0 }));
+    const refused = of.filter((x) => x.refusals.length);
+    if (!refused.length) {
+      lines.push(`${head}none would be refused; ${count(of.filter((x) => x.changes > 0).length)} of ${tables(live.length)} would change.`);
+      continue;
+    }
+    /** @type {Map<string, { why: Refusal["why"], fields: string[], cols: Map<string, Set<string>> }>} */
+    const groups = new Map();
+    for (const x of refused) {
+      for (const r of x.refusals) {
+        const fields = r.why === "paid_change" || r.why === "formula_change" ? r.fields ?? [] : [];
+        const k = `${r.why}|${fields.join(",")}`;
+        const g = groups.get(k) ?? { why: r.why, fields, cols: new Map() };
+        const col = r.why === "new_paid" ? `${r.key} (${r.action})` : r.key;
+        g.cols.set(col, (g.cols.get(col) ?? new Set()).add(x.tag));
+        groups.set(k, g);
+      }
+    }
+    const what = [...groups.values()].map((g) => {
+      const sizes = [...g.cols.values()].map((s) => s.size);
+      const same = sizes.every((n) => n === sizes[0]);
+      const many = g.cols.size > 1;
+      const list = [...g.cols.keys()].map((c, i) => (same ? c : `${c} (${tables(sizes[i])})`)).join(", ");
+      const text =
+        g.why === "paid_change"
+          ? `the paid step${many ? "s" : ""} ${list} would change ${many ? "their" : "its"} ${g.fields.join(", ")} (saved answers would be paid for again)`
+          : g.why === "new_paid"
+            ? `${many ? "new paid steps" : "a new paid step"} ${list} would be added`
+            : g.why === "pruned"
+              ? `the column${many ? "s" : ""} ${list} would be removed with ${many ? "their" : "its"} cells`
+              : g.why === "kind_change"
+                ? `the column${many ? "s" : ""} ${list} would change kind`
+                : `the ${g.fields.join(" and ")} of ${list} would change`;
+      return same ? `${text}, in ${tables(sizes[0])}` : text;
+    });
+    lines.push(`${head}${count(refused.length)} of ${tables(live.length)} would be refused: ${what.join("; ")}.`);
+  }
+  return lines;
+}
+
+/**
+ * The plan in words (the dry run's report): what would change in the chosen
+ * kinds' tables, the refusals, a line for each kind left out (unchosenLines)
+ * and the clients left out.
  *
  * @param {ClientPlan[]} plans
  * @returns {{ ok: boolean, lines: string[], counts: Record<string, number> }}
  */
 export function describePlan(plans) {
+  const kinds = plans[0]?.kinds ?? [...KINDS];
+  const some = kinds.length < KINDS.length;
   const live = plans.filter((p) => !p.skipped);
   const refused = live.filter((p) => p.refusals.length);
   const changing = live.filter((p) => p.changes > 0);
@@ -245,8 +383,8 @@ export function describePlan(plans) {
     lines.push(`Stopped: ${refusalLines(refused).join("; ")}. Nothing written.`);
   } else {
     lines.push(
-      `Dry run: ${changing.length.toLocaleString("en-US")} ${changing.length === 1 ? "client's" : "clients'"} Companies tables and their General and People tables would be recompiled ` +
-        `(${counts.current.toLocaleString("en-US")} already current); no paid step changes, so no saved answer is paid for again. Nothing written.`
+      `Dry run: ${changing.length.toLocaleString("en-US")} ${changing.length === 1 ? "client's" : "clients'"} ${kindTables(kinds)} would be recompiled ` +
+        `(${counts.current.toLocaleString("en-US")} already current); no paid step changes${some ? " in them" : ""}, so no saved answer is paid for again. Nothing written.`
     );
   }
   const added = tally((p) => p.added.map((a) => ({ kind: a.kind, key: a.key })));
@@ -257,24 +395,30 @@ export function describePlan(plans) {
   if (free.length) lines.push("  Free steps whose definition changes (they run on every pass anyway):", ...free);
   const cosmetic = live.reduce((n, p) => n + p.cosmetic.length, 0);
   if (cosmetic) lines.push(`  Names, positions and descriptions only: ${cosmetic.toLocaleString("en-US")} columns`);
+  lines.push(...unchosenLines(plans));
   for (const p of plans.filter((x) => x.skipped)) lines.push(`  Left out: ${p.tag}: ${p.skipped}`);
   for (const p of live.filter((x) => x.fallback)) lines.push(`  ${p.tag} compiles from the default originals: its own did not compile (${p.fallback})`);
   return { ok: refused.length === 0, lines, counts };
 }
 
 /**
- * Recompiles each client's tables, one transaction a client under its
- * pipeline-tables lock: planned again under the lock (a refusal leaves the
- * client as it was), then ensurePipelineTables(). A client already current
- * is not written. Each client is tried up to 3 times on a transient failure.
+ * Recompiles each client's tables of the chosen kinds, one transaction a
+ * client under its pipeline-tables lock: planned again under the lock for
+ * those kinds (a refusal in one of them leaves the client as it was), then
+ * those tables written as ensurePipelineTables() writes them
+ * (ensurePipelineKinds; the other kinds' tables are not touched). A client
+ * whose chosen tables are current is not written. Each client is tried up to
+ * 3 times on a transient failure.
  *
  * @param {Db & { connect: () => Promise<any> }} pool
- * @param {{ tags: string[], settings?: import("./settings.mjs").PipelineSettings | null, log?: (line: string) => void,
- *           retryMs?: number }} opts
+ * @param {{ tags: string[], settings?: import("./settings.mjs").PipelineSettings | null, kinds?: Iterable<string>,
+ *           log?: (line: string) => void, retryMs?: number }} opts
+ *   kinds: the kinds the run is limited to (chosenKinds; all three by default)
  * @returns {Promise<{ recompiled: string[], current: string[], refused: Array<{ tag: string, lines: string[] }>,
  *   failed: Array<{ tag: string, error: string }>, skipped: string[] }>}
  */
-export async function applyRecompile(pool, { tags, settings = null, log = () => {}, retryMs = 5_000 }) {
+export async function applyRecompile(pool, { tags, settings = null, kinds = KINDS, log = () => {}, retryMs = 5_000 }) {
+  const chosen = chosenKinds(kinds);
   const out = { recompiled: /** @type {string[]} */ ([]), current: /** @type {string[]} */ ([]), refused: /** @type {Array<{ tag: string, lines: string[] }>} */ ([]),
     failed: /** @type {Array<{ tag: string, error: string }>} */ ([]), skipped: /** @type {string[]} */ ([]) };
   for (const tag of tags) {
@@ -285,7 +429,7 @@ export async function applyRecompile(pool, { tags, settings = null, log = () => 
         await c.query("SET LOCAL lock_timeout = '5s'");
         await c.query("SET LOCAL statement_timeout = '120s'");
         await lockPipelineTables(c, tag);
-        const plan = await planClient(c, tag, { settings });
+        const plan = await planClient(c, tag, { settings, kinds: chosen });
         if (plan.skipped) {
           await c.query("ROLLBACK");
           out.skipped.push(tag);
@@ -299,7 +443,7 @@ export async function applyRecompile(pool, { tags, settings = null, log = () => 
           await c.query("ROLLBACK");
           out.current.push(tag);
         } else {
-          await ensurePipelineTables(c, tag, { settings });
+          await ensurePipelineKinds(c, tag, chosen, { settings });
           await c.query("COMMIT");
           out.recompiled.push(tag);
           log(`${tag}: recompiled (${plan.added.length} added, ${plan.allowed.length + plan.free.length + plan.cosmetic.length} changed)`);

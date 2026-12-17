@@ -605,10 +605,10 @@ scripts/lib/enrich/engine.mjs              - Also: the gate on duplicates and th
 scripts/lib/enrich/headroom.mjs            - The bulk write limit: database + WAL against company_pipeline.bulk_write_limit_gib
 scripts/lib/enrich/worker-check.mjs        - Does every worker seen in the last 2 minutes list a capability
 scripts/lib/enrich/bulk-write.mjs          - The bulk scripts' read-only and retried transactions (SET LOCAL only)
-scripts/lib/enrich/recompile.mjs           - The recompile's plan and refusals (no change that would pay again)
+scripts/lib/enrich/recompile.mjs           - The recompile's plan and refusals (no change that would pay again), for the kinds a run chooses
 scripts/lib/enrich/duplicate-backfill.mjs  - Today's duplicates: the scan, the plan, the review file, verdicts, --apply, --undo
 scripts/lib/enrich/ledger-seed.mjs         - The search record's seed from past searches
-scripts/recompile-pipeline-tables.mjs      - Every client's three pipeline tables brought up to date (dry run, then --apply)
+scripts/recompile-pipeline-tables.mjs      - Every client's three pipeline tables brought up to date (dry run, then --apply; --kinds=companies for the Companies tables only)
 scripts/mark-duplicate-companies.mjs       - Today's duplicates (dry run and review file, --verdicts, --apply, --undo)
 scripts/seed-search-ledger.mjs             - Past general email searches into the search record (dry run, then --apply)
 src/lib/enrich/search-ledger.ts            - The screens' reads of the record (the cell panel's line, the Companies tab's dates)
@@ -8914,8 +8914,9 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
     minutes on a pool of its own, never in a draining run; tried again an hour after a
     failure) replaces `enrich_shared_sites` and its `shared_sites` stamp once a day, then
     prunes old answers of `enrich_search_ledger`.
-  - *The scripts*, only with `--apply` or `--undo`: the recompile (the tables' columns,
-    through `ensurePipelineTables`; no cell), the seed (`enrich_shared_sites`,
+  - *The scripts*, only with `--apply` or `--undo`: the recompile (the chosen tables' columns,
+    all three unless `--kinds` says otherwise, through `ensurePipelineKinds`, which
+    `ensurePipelineTables` is with all three; no cell), the seed (`enrich_shared_sites`,
     `enrich_search_ledger`), the backfill (`enrich_shared_sites`, `enrich_company_splits`,
     `enrich_search_ledger` (a row its verdicts take out of a company leaves the company's
     record), `enrich_company_records`, the switch with an audit row, two cells of each
@@ -8945,18 +8946,46 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   is recompiled only when a pull brings it up to date (a Maps delivery never recompiles a
   table that is ready), so most Companies tables (235 of 239 on 2026-12-16) would never get
   the "Duplicate of" column or the Outcome's two lines without it. `node
-  --env-file=.env.local scripts/recompile-pipeline-tables.mjs [--client=ABC,XYZ]
-  [--except=ABC] [--verbose]` is the dry run: each client's three pipeline tables compiled in
-  memory (`compilePipelineTables`, `ensurePipelineTables`' read-only half) and every column
-  compared as the upsert compares them (`diffTemplateColumns`), in read-only transactions. It
-  stops, writing nothing, when a column that is not free would change its action, config,
-  inputs, kind, run condition or phase (its hash: saved answers would be paid for again), when
-  a new paid column would be added, when a column would be removed with its cells, or when a
-  formula other than the Outcome's would change; free steps' changes and cosmetic ones are
-  listed. `--apply` plans the same, then one transaction a client under its pipeline-tables
-  lock, planned again under the lock, then `ensurePipelineTables()`. Rows are not worked
-  again and no cell is touched: each row's next pass reuses its saved answers. A client
-  already current is not written.
+  --env-file=.env.local scripts/recompile-pipeline-tables.mjs [--kinds=companies]
+  [--client=ABC,XYZ] [--except=ABC] [--verbose]` is the dry run: each client's three pipeline
+  tables compiled in memory (`compilePipelineTables`, `ensurePipelineTables`' read-only half)
+  and every column compared as the upsert compares them (`diffTemplateColumns`), in read-only
+  transactions. It stops, writing nothing, when a column that is not free would change its
+  action, config, inputs, kind, run condition or phase (its hash: saved answers would be paid
+  for again), when a new paid column would be added, when a column would be removed with its
+  cells, or when a formula other than the Outcome's would change; free steps' changes and
+  cosmetic ones are listed. `--apply` plans the same, then one transaction a client under its
+  pipeline-tables lock, planned again under the lock, then `ensurePipelineTables()`. Rows are
+  not worked again and no cell is touched: each row's next pass reuses its saved answers. A
+  client already current is not written. `--kinds=companies[,inboxes,people]` (`inboxes` is the
+  General table; all three when it is not given, the command as it was) limits all of it to
+  those tables: only their columns are planned, refused and written (`ensurePipelineKinds` in
+  `templates.mjs`, which `ensurePipelineTables` is with all three), under the same lock with
+  the plan made again under it, and behind the same worker check and bulk write limit. A
+  refusal in a kind left out never stops the run: the dry run (and `--apply`'s plan) prints
+  one line for each such kind, what it would have refused in its tables or that it would
+  refuse none, and `--apply` leaves those tables exactly as they are (their note, columns and
+  cells). A client whose chosen tables are current is not written. `test-pipeline-v2.mjs` H5
+  runs it as a command on a made-up client (`PVTEST_KINDS`) whose People table lags two paid
+  steps' run conditions: a run of all three refused, `--kinds=companies` planning and writing
+  the Companies table alone with the People and General tables byte for byte as they were
+  (table rows, columns, rows, cells, input hashes, counters), the guards kept, and a second
+  run writing nothing.
+- **The People tables' lag** (production's dry run, read only, 2026-12-18): the recompile of
+  all three tables stopped (exit 2) for every client. In 233 People (pipeline) tables ten paid
+  steps would change their run condition (`reoon_validation`, `enrichly_validation`,
+  `find_work_email_findymail`, `find_work_email_prospeo`, `find_work_email_anymail_finder`,
+  `validate_email_anymail_finder_find_work_email`, `find_work_email_from_linkedin_url_findymail`,
+  `find_work_email_and_enrich_person_from_linkedin_url`,
+  `find_work_email_from_linkedin_url_anymail_finder`,
+  `validate_email_anymail_finder_from_linkedin`): those tables lag template changes made since
+  they were compiled (Clay phase 2's, the uploads' gates and the client term rule's among
+  them). The refusal is right: recompiling them would pay again for saved answers. C6/C7
+  needs only the Companies tables (the "Duplicate of" column, the Outcome's two lines and
+  the Companies tables' free changes), so go 4 runs `--kinds=companies`. The People tables
+  keep their old definitions until a pull recompiles them (a pull's `ensurePipelineTables()`
+  compiles all three) or a later decision; the recompile's dry run keeps the lag in sight
+  (its People line).
 - **Deploy order** (each step with a go; nothing in it pays for anything by itself):
   1. **Before the push:** the quick gate (every suite under the shared lock, `npx tsc
      --noEmit`, eslint on the changed files, `next build`, and a scan of the added lines for
@@ -8984,9 +9013,12 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   5. **The bulk write limit,** a check: 164 seeds 118 GiB (the line agreed for the 135 GB
      disk, see above). Read the size (the statement below) before gos 4 to 6, which refuse at
      or over the limit; another line is a settings write with its own go.
-  6. **Go 4: the recompile.** The dry run must report no paid step changing (it refuses
-     otherwise), then `--apply`: about 240 clients, minutes. It adds the "Duplicate of" column
-     (switched off) and the Outcome's two lines.
+  6. **Go 4: the recompile.** With `--kinds=companies` (the People tables' lag, above): the dry
+     run must report no paid step changing in the Companies tables (it refuses otherwise); its
+     People line shows the lag, which this go leaves as it is. Then `--apply --kinds=companies`:
+     about 240 clients, minutes. It adds the "Duplicate of" column (switched off), the Outcome's
+     two lines and the Companies tables' free changes (the `clay_id` and `clay_run` columns, the
+     `office` and `rule_match` definitions); the General and People tables are not written.
   7. **Go 5: the seed,** the dry run, then `--apply` off-peak.
   8. **The backfill's dry run** with `--review-out=<a path outside the repo>`: the counts (the
      contacts that will move to their own rows among them) and the 50 groups. The owner

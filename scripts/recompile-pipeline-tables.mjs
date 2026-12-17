@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 // recompile-pipeline-tables.mjs: brings every client's three pipeline tables
-// (Companies, General, People) up to date with this code's templates (C6 and
-// C7, migration 164, build stage 6). Most Companies tables are on an older
-// compile and would never get the "Duplicate of" column or the Outcome's new
-// lines otherwise: a table is recompiled only when a pull brings it up to
-// date. The rules are in scripts/lib/enrich/recompile.mjs.
+// (Companies, General, People), or only some of the three (--kinds), up to
+// date with this code's templates (C6 and C7, migration 164, build stage 6).
+// Most Companies tables are on an older compile and would never get the
+// "Duplicate of" column or the Outcome's new lines otherwise: a table is
+// recompiled only when a pull brings it up to date. The rules are in
+// scripts/lib/enrich/recompile.mjs.
 //
-//   node --env-file=.env.local scripts/recompile-pipeline-tables.mjs [--client=ABC,XYZ] [--except=ABC] [--verbose]
-//   node --env-file=.env.local scripts/recompile-pipeline-tables.mjs --apply [--client=ABC,XYZ] [--except=ABC]
+//   node --env-file=.env.local scripts/recompile-pipeline-tables.mjs [--kinds=companies[,inboxes,people]] [--client=ABC,XYZ] [--except=ABC] [--verbose]
+//   node --env-file=.env.local scripts/recompile-pipeline-tables.mjs --apply [--kinds=companies[,inboxes,people]] [--client=ABC,XYZ] [--except=ABC]
 //
 // The dry run (the default) compiles each client's tables in memory and
 // compares every column with the stored one, inside read-only transactions.
@@ -17,17 +18,34 @@
 // removed with its cells, or when a formula other than the Outcome's would
 // change. Nothing is written either way.
 //
-// --apply   the same plan first (any refusal stops it, nothing written), then
-//           one transaction a client under its pipeline-tables lock: planned
-//           again, then ensurePipelineTables(). It refuses (exit 2) until the
+// --kinds   only these of each client's three tables, joined with commas:
+//           companies, inboxes (the General table), people; all three when it
+//           is not given (the command as it was). Only their columns are
+//           planned, refused and written. A kind left out never stops the run:
+//           the dry run, and --apply's plan, print one line for each such kind
+//           (what the recompile would have refused in its tables, or that it
+//           would refuse none of them), and --apply leaves its tables exactly
+//           as they are (their note, columns and cells). C6/C7's go 4 runs
+//           --kinds=companies: on 2026-12-18 the People tables lagged the
+//           templates in ten paid steps' run conditions (template changes made
+//           since they were compiled, e.g. Clay phase 2, the uploads' gates and
+//           the client term rule), so a run of all three refused every client.
+//           They keep their definitions until a pull recompiles them, or a
+//           later decision.
+// --apply   the same plan first (any refusal in the chosen kinds stops it,
+//           nothing written), then one transaction a client under its
+//           pipeline-tables lock: planned again for the same kinds, then those
+//           tables written as ensurePipelineTables() writes them
+//           (ensurePipelineKinds(), which ensurePipelineTables() is with all
+//           three). It refuses (exit 2), whatever the kinds, until the
 //           enrichment worker running lists company_records and
 //           general_search (the new worker is uploaded first: it runs the
 //           "Duplicate of" step and reads the Outcome's "Searched before,
 //           nothing found"), and while the database and its WAL take
 //           company_pipeline.bulk_write_limit_gib (118 GiB) or more. Rows are
 //           not worked again and no cell is touched: the next pass of each
-//           row reuses its saved answers. Safe to run again: a client already
-//           current is not written.
+//           row reuses its saved answers. Safe to run again: a client whose
+//           chosen tables are current is not written.
 // --client  only these clients (a careful first run; the tests).
 // --except  every client but these (a client whose plan is refused).
 // --verbose each client's plan.
@@ -38,7 +56,7 @@
 import pg from "pg";
 import { checkHeadroom } from "./lib/enrich/headroom.mjs";
 import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
-import { applyRecompile, describePlan, planRecompile, refusalLines } from "./lib/enrich/recompile.mjs";
+import { applyRecompile, chosenKinds, describePlan, KINDS, kindTables, planRecompile, refusalLines, TABLE_WORDS } from "./lib/enrich/recompile.mjs";
 import { GENERAL_SEARCH_CAPABILITY } from "./lib/enrich/search-ledger.mjs";
 import { readSettings } from "./lib/enrich/settings.mjs";
 import { workerHasCapability } from "./lib/enrich/worker-check.mjs";
@@ -53,10 +71,11 @@ const REQUIRED = Object.freeze([
 ]);
 
 const argv = process.argv.slice(2);
-const KNOWN = new Set(["apply", "client", "except", "verbose"]);
+const KNOWN = new Set(["apply", "client", "except", "kinds", "verbose"]);
 const BOOL = new Set(["apply", "verbose"]);
-/** @type {{ apply?: boolean, verbose?: boolean, client: string[], except: string[] }} */
-const opts = { client: [], except: [] };
+/** @type {{ apply?: boolean, verbose?: boolean, client: string[], except: string[], kinds: string[] }} */
+const opts = { client: [], except: [], kinds: [] };
+const given = new Set();
 function die(message, code = 1) {
   console.error(message);
   process.exit(code);
@@ -64,6 +83,7 @@ function die(message, code = 1) {
 for (let i = 0; i < argv.length; i++) {
   const m = /^--([a-z-]+)(?:=(.*))?$/.exec(argv[i]);
   if (!m || !KNOWN.has(m[1])) die(`unknown option ${argv[i]} (known: ${[...KNOWN].map((k) => `--${k}`).join(", ")})`);
+  given.add(m[1]);
   if (BOOL.has(m[1])) {
     if (m[2] !== undefined) die(`--${m[1]} takes no value`);
     opts[m[1]] = true;
@@ -73,6 +93,17 @@ for (let i = 0; i < argv.length; i++) {
   if (v === undefined || v.startsWith("--")) die(`--${m[1]} needs a value`);
   opts[m[1]].push(...v.split(",").map((t) => t.trim()).filter(Boolean));
 }
+/** The kinds this run plans, refuses and writes (all three unless --kinds says otherwise). */
+let kinds = [...KINDS];
+if (given.has("kinds")) {
+  try {
+    kinds = chosenKinds(opts.kinds);
+  } catch (e) {
+    die(`--kinds: ${/** @type {any} */ (e)?.message ?? e}`);
+  }
+}
+/** Some of the three: the words name the chosen tables, and the others are left as they are. */
+const some = kinds.length < KINDS.length;
 if (!process.env.DATABASE_URL) die("DATABASE_URL is not set");
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 2, keepAlive: true });
@@ -83,14 +114,19 @@ try {
   const settings = await readSettings(pool, { maxAgeMs: 0 });
   let done = 0;
   const plans = await planRecompile(pool, {
-    tags: opts.client.length ? opts.client : null, except: opts.except, settings,
+    tags: opts.client.length ? opts.client : null, except: opts.except, settings, kinds,
     onClient: (p) => {
       done++;
       if (opts.verbose) {
+        const others = KINDS.filter((k) => p.unchosen[k]?.changes).map((k) => {
+          const u = /** @type {{ refusals: unknown[], changes: number }} */ (p.unchosen[k]);
+          return `${TABLE_WORDS[k]} ${u.changes} change(s)${u.refusals.length ? `, ${u.refusals.length} refused` : ""}`;
+        });
         const what = p.skipped
           ? `left out: ${p.skipped}`
           : `${p.changes} change(s): ${p.added.length} added, ${p.allowed.length} Outcome, ${p.free.length} free, ${p.cosmetic.length} cosmetic` +
-            (p.refusals.length ? `; REFUSED: ${refusalLines([p]).join("; ")}` : "");
+            (p.refusals.length ? `; REFUSED: ${refusalLines([p]).join("; ")}` : "") +
+            (others.length ? `; not in --kinds (left as they are): ${others.join(", ")}` : "");
         console.log(`  ${p.tag} (${p.variant ?? "-"}): ${what}`);
       } else if (done % 25 === 0) console.log(`  planned ${done} clients...`);
     },
@@ -107,8 +143,8 @@ try {
       code = 2;
     } else {
       console.log(
-        `Plan: ${d.counts.changing.toLocaleString("en-US")} ${d.counts.changing === 1 ? "client's" : "clients'"} tables to recompile ` +
-          `(${d.counts.current.toLocaleString("en-US")} already current); no paid step changes.`
+        `Plan: ${d.counts.changing.toLocaleString("en-US")} ${d.counts.changing === 1 ? "client's" : "clients'"} ${some ? kindTables(kinds) : "tables"} to recompile ` +
+          `(${d.counts.current.toLocaleString("en-US")} already current); no paid step changes${some ? " in them" : ""}.`
       );
       for (const line of d.lines.slice(1)) console.log(line);
       for (const r of REQUIRED) {
@@ -127,10 +163,12 @@ try {
       }
       if (code === 0) {
         const tags = plans.filter((p) => !p.skipped && p.changes > 0).map((p) => p.tag);
-        const r = await applyRecompile(pool, { tags, settings, log: (l) => console.log(`  ${l}`) });
+        const r = await applyRecompile(pool, { tags, settings, kinds, log: (l) => console.log(`  ${l}`) });
+        const left = KINDS.filter((k) => !kinds.includes(k)).map((k) => TABLE_WORDS[k]);
         console.log(
-          `Recompiled ${r.recompiled.length.toLocaleString("en-US")} ${r.recompiled.length === 1 ? "client's" : "clients'"} tables` +
-            `${r.current.length ? ` (${r.current.length} already current by then)` : ""}; no saved answer was touched.` +
+          `Recompiled ${r.recompiled.length.toLocaleString("en-US")} ${r.recompiled.length === 1 ? "client's" : "clients'"} ${some ? kindTables(kinds) : "tables"}` +
+            `${r.current.length ? ` (${r.current.length} already current by then)` : ""}` +
+            `${some ? `; their ${left.join(" and ")} tables left as they are` : ""}; no saved answer was touched.` +
             (r.refused.length ? ` Left as they were (their plan changed to a refusal): ${r.refused.map((x) => x.tag).join(", ")}.` : "") +
             (r.failed.length ? ` Failed: ${r.failed.map((x) => `${x.tag} (${x.error})`).join("; ")}.` : "")
         );

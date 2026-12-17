@@ -57,7 +57,11 @@
 //      global state they touch (company_pipeline, the shared sites and their stamp, a
 //      test heartbeat, the audit rows) is put back; H4 the search record's seed (scripts/seed-search-ledger.mjs: the
 //      dry run writing nothing, its refusals, --apply writing the newest answer per column across a company's rows as
-//      the live path recorded them, a second run writing nothing, a newer live entry kept)
+//      the live path recorded them, a second run writing nothing, a newer live entry kept); H5 the recompile's --kinds
+//      on a made-up client of its own (PVTEST_KINDS) whose People table lags two paid steps' run conditions: a run of
+//      all three refused, --kinds=companies planning and writing the Companies table alone (the People and General
+//      tables byte for byte as they were, each kind left out shown in a line), the guards kept, a second run writing
+//      nothing
 //   C13. the 3-month general email rule (C7, migration 164) on made-up clients PVTEST_S (the duplicate check off) and
 //      PVTEST_R (on): what is recorded (provider answers, memory hits dated at the payer's search; not errors or cap
 //      waits), the record key (C6's; r1 for a row with none), a row's own saved answer kept after the days (should-fix
@@ -95,6 +99,7 @@ import {
 import { companySummaryV2, DUPLICATE_ROW_OUTCOME } from "./lib/enrich/project-company.mjs";
 import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
 import { copiedAnswerRows, parseCsv, parseVerdicts, REVIEW_COLUMNS, reviewSample, STRATA } from "./lib/enrich/duplicate-backfill.mjs";
+import { describePlan, unchosenLines } from "./lib/enrich/recompile.mjs";
 import { promotable } from "./lib/enrich/promote.mjs";
 import { keyLists } from "./lib/enrich/company-key-lists.mjs";
 import {
@@ -134,6 +139,7 @@ const Q = tag("Q"); // people on, AI searches off
 const D = tag("D"); // C12: duplicate rows, Springfield and Peoria, "pvexcludeme" excluded
 const E = tag("E"); // C12: duplicate rows, the whole of Illinois (a row with no city can pass)
 const H = tag("H"); // H: the C6 scripts, Springfield and Peoria, "pvhexclude" excluded
+const KINDS_CLIENT = tag("KINDS"); // H5: the recompile's --kinds, Springfield
 const S = tag("S"); // C13: the 3-month general email rule with the duplicate check off, Springfield and Peoria
 const R = tag("R"); // C13: the 3-month general email rule with the duplicate check on, Springfield and Peoria
 const KEYS = { OPENAI_API_KEY: "made-up-openai-key", ENRICH_REOON_API_KEY: "made-up-reoon-key" };
@@ -2878,6 +2884,164 @@ async function partH4() {
       sameJson(after?.answers, newer?.answers) && after?.searched_at?.getTime() === newer?.searched_at?.getTime(), again.out);
 }
 
+/**
+ * One table as stored: its enrich_tables row, columns, rows, cells (their input hashes apart too) and counters, each
+ * row with its xmin, so a write of the very same values shows as a change.
+ */
+async function tableState(id) {
+  return one(
+    `SELECT (SELECT t::text || ' ' || t.xmin::text FROM enrich_tables t WHERE t.id = $1) AS tbl,
+            (SELECT count(*)::int FROM enrich_columns c WHERE c.table_id = $1) AS columns,
+            (SELECT md5(string_agg(c::text || ' ' || c.xmin::text, chr(10) ORDER BY c.key)) FROM enrich_columns c WHERE c.table_id = $1) AS column_bytes,
+            (SELECT count(*)::int FROM enrich_cells x WHERE x.table_id = $1) AS cells,
+            (SELECT md5(string_agg(x.row_id || ':' || x.column_key || '=' || coalesce(x.input_hash, '-'), chr(10) ORDER BY x.row_id, x.column_key))
+               FROM enrich_cells x WHERE x.table_id = $1) AS hashes,
+            (SELECT md5(string_agg(x::text || ' ' || x.xmin::text, chr(10) ORDER BY x.row_id, x.column_key)) FROM enrich_cells x WHERE x.table_id = $1) AS cell_bytes,
+            (SELECT md5(string_agg(r::text || ' ' || r.xmin::text, chr(10) ORDER BY r.id)) FROM enrich_rows r WHERE r.table_id = $1) AS row_bytes,
+            (SELECT md5(string_agg(k::text, chr(10) ORDER BY k.column_key, k.status, k.bucket)) FROM enrich_counters k WHERE k.table_id = $1) AS counters`,
+    [id]
+  );
+}
+/** A table's saved answers alone: its rows, cells, input hashes and counters. */
+const savedAnswers = (/** @type {Record<string, unknown>} */ st) => JSON.stringify([st.cells, st.hashes, st.cell_bytes, st.row_bytes, st.counters]);
+
+async function partH5() {
+  section("H5. The recompile's --kinds: a People table lagging paid steps' run conditions stops a run of all three; --kinds=companies plans and writes the Companies table alone");
+  // The lines for the kinds left out, on made-up plans (no database): each reason once, with its columns and tables.
+  const madeUp = (t, people, general = { refusals: [], changes: 0 }) => ({
+    tag: t, skipped: null, variant: "default", fallback: null, kinds: ["companies"], tables: { companies: "c", inboxes: "i", people: "p" }, refusals: [], added: [],
+    free: [], allowed: [], cosmetic: [], pruned: [], changes: 1, unchosen: { inboxes: general, people },
+  });
+  const paidRunIf = (key) => ({ kind: "people", key, why: "paid_change", fields: ["run_if"], action: "made_up" });
+  const plans = [
+    madeUp("PVTEST_KINDS_1", { refusals: [paidRunIf("reoon_validation"), paidRunIf("find_work_email_findymail")], changes: 2 }),
+    madeUp("PVTEST_KINDS_2", { refusals: [paidRunIf("reoon_validation"), { kind: "people", key: "pvtest_new", why: "new_paid", action: "made_up" },
+      { kind: "people", key: "pvtest_gone", why: "pruned", cells: 3, action: null }], changes: 3 }, { refusals: [], changes: 4 }),
+    madeUp("PVTEST_KINDS_3", { refusals: [], changes: 0 }),
+    { ...madeUp("PVTEST_KINDS_4", { refusals: [], changes: 0 }), skipped: "a made-up reason" },
+  ];
+  const left = unchosenLines(plans);
+  check("the lines for the kinds left out: none refused in the General tables (how many would change); in the People tables each reason with its columns and how many tables",
+    JSON.stringify(left) === JSON.stringify([
+      "  General tables, not in --kinds (left as they are): none would be refused; 1 of 3 tables would change.",
+      "  People tables, not in --kinds (left as they are): 2 of 3 tables would be refused: the paid steps reoon_validation (2 tables), " +
+        "find_work_email_findymail (1 table) would change their run_if (saved answers would be paid for again); a new paid step pvtest_new (made_up) " +
+        "would be added, in 1 table; the column pvtest_gone would be removed with its cells, in 1 table.",
+    ]) && unchosenLines(plans.map((p) => ({ ...p, kinds: ["companies", "inboxes", "people"] }))).length === 0, JSON.stringify(left));
+  const two = describePlan(plans.map((p) => ({ ...p, kinds: ["companies", "people"], unchosen: { inboxes: { refusals: [], changes: 0 } } })));
+  check("... and the dry run's first line names the chosen tables (no paid step changes in them), its kinds left out in a line each",
+    two.ok && two.lines[0] === "Dry run: 3 clients' Companies tables and their People tables would be recompiled (0 already current); no paid step changes in them, " +
+      "so no saved answer is paid for again. Nothing written." && two.lines.includes("  General tables, not in --kinds (left as they are): none would be refused; 0 of 3 tables would change."),
+    JSON.stringify(two.lines));
+  await addClient(KINDS_CLIENT, { places: [IL("Springfield")] });
+  resetClientChecks();
+  const { companies: kc, inboxes: ki, people: kp } = tables[KINDS_CLIENT];
+  const run = (...args) => cli("recompile-pipeline-tables.mjs", [`--client=${KINDS_CLIENT}`, ...args]);
+  const column = (tableId, key) => one(`SELECT key, formula, inputs, run_if, description FROM enrich_columns WHERE table_id = $1 AND key = $2`, [tableId, key]);
+  await heartbeat(BOTH_CAPS);
+  const setup = run("--apply"); // the tables as the command compiles them (its settings read from the database)
+  const fresh = run();
+  const lagging = ["reoon_validation", "find_work_email_findymail"];
+  check("(setup) a new client's three tables, current as the command compiles them, with the People steps this part changes",
+    setup.code === 0 && fresh.code === 0 && /would be recompiled \(1 already current\)/.test(fresh.out) &&
+      (await Promise.all(lagging.map((k) => column(kp, k)))).every(Boolean) && Boolean(await column(kc, "duplicate_of")), `${setup.out}\n${fresh.out}`);
+
+  // The Companies table on the older compile production's are on: no "Duplicate of" column and no Clay inputs, the
+  // Outcome without its line, a free step's inputs as they were.
+  const dupLine = `\n: {{duplicate_of}}?.row_id ? "${DUPLICATE_ROW_OUTCOME}"`;
+  const ruleMatch = await column(kc, "rule_match");
+  await pool.query(`DELETE FROM enrich_columns WHERE table_id = $1 AND key = ANY($2::text[])`, [kc, ["duplicate_of", "clay_id", "clay_run"]]);
+  await pool.query(`UPDATE enrich_columns SET formula = replace(formula, $2, '') WHERE table_id = $1 AND key = 'company_outcome'`, [kc, dupLine]);
+  await pool.query(`UPDATE enrich_columns SET inputs = inputs || '{"pvtest_older": "{{company}}"}'::jsonb WHERE table_id = $1 AND key = 'rule_match'`, [kc]);
+  // The People table lags two paid steps' run conditions (production's lagged ten on 2026-12-18), the General table a
+  // description.
+  await pool.query(`UPDATE enrich_columns SET run_if = coalesce(run_if, 'true') || ' ' WHERE table_id = $1 AND key = ANY($2::text[])`, [kp, lagging]);
+  const generalKey = (await one(`SELECT key FROM enrich_columns WHERE table_id = $1 ORDER BY position, key LIMIT 1`, [ki])).key;
+  const OLDER = "Made-up older description";
+  await pool.query(`UPDATE enrich_columns SET description = $3 WHERE table_id = $1 AND key = $2`, [ki, generalKey, OLDER]);
+  // A saved row in each table, with its cells as a pass leaves them (made up: no row is worked in this part).
+  const savedRow = async (tableId, rowKey, cells) => {
+    const r = await one(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, $2, 'done') RETURNING id`, [tableId, rowKey]);
+    for (const [key, value] of Object.entries(cells)) {
+      await pool.query(
+        `INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display, input_hash, runs) VALUES ($1, $2, $3, 'done', $4::jsonb, $5, $6, 1)`,
+        [r.id, key, tableId, JSON.stringify(value), JSON.stringify(value).slice(0, 40), `pvtest-kinds-${key}`]
+      );
+    }
+  };
+  await savedRow(kc, `pvtest-kinds-company-${RUN}`, { email_extraction_claygent: { found: false }, company_outcome: "Made-up outcome" });
+  await savedRow(ki, `pvtest-kinds-general-${RUN}`, { [generalKey]: "made up" });
+  await savedRow(kp, `pvtest-kinds-person-${RUN}`, { reoon_validation: { status: "safe" }, find_work_email_findymail: { found: false } });
+  const before = { companies: await tableState(kc), general: JSON.stringify(await tableState(ki)), people: JSON.stringify(await tableState(kp)) };
+  const untouched = async () => JSON.stringify(await tableState(ki)) === before.general && JSON.stringify(await tableState(kp)) === before.people;
+
+  const all3 = run();
+  const all3Apply = run("--apply");
+  const refusedLine = (out) => lagging.every((k) => new RegExp(`the paid step ${k} \\(People\\) would change its run_if, so saved answers would be paid for again: in 1 table`).test(out));
+  check("a run of all three stops on the People table, naming each paid step whose saved answers would be paid for again: the dry run and --apply alike, nothing written",
+    all3.code === 2 && /^Stopped: the paid step /m.test(all3.out) && refusedLine(all3.out) && all3Apply.code === 2 && refusedLine(all3Apply.out) &&
+      !(await column(kc, "duplicate_of")) && (await untouched()), `${all3.out}\n${all3Apply.out}`);
+
+  const dry = run("--kinds=companies");
+  const verbose = run("--kinds=companies", "--verbose");
+  check("--kinds=companies: the dry run plans the Companies table alone (the column, the Clay inputs, the Outcome's line, the free step) and refuses nothing",
+    dry.code === 0 && /^Dry run: 1 client's Companies tables would be recompiled \(0 already current\); no paid step changes in them, so no saved answer is paid for again\. Nothing written\.$/m.test(dry.out) &&
+      ["duplicate_of", "clay_id", "clay_run"].every((k) => new RegExp(`^ {4}companies\\.${k}: 1 table$`, "m").test(dry.out)) &&
+      /^ {4}companies\.company_outcome \(formula\): 1 table$/m.test(dry.out) && /^ {4}companies\.rule_match \(inputs\): 1 table$/m.test(dry.out) &&
+      !/^ {4}(?:inboxes|people)\./m.test(dry.out) && !(await column(kc, "duplicate_of")) && (await untouched()), dry.out);
+  check("... with a line for each kind left out: the People table's refusals in sight (the paid steps, their field, how many tables), the General table's change refusing nothing",
+    /^ {2}People tables, not in --kinds \(left as they are\): 1 of 1 table would be refused: the paid steps (?:reoon_validation, find_work_email_findymail|find_work_email_findymail, reoon_validation) would change their run_if \(saved answers would be paid for again\), in 1 table\.$/m.test(dry.out) &&
+      /^ {2}General tables, not in --kinds \(left as they are\): none would be refused; 1 of 1 table would change\.$/m.test(dry.out) &&
+      /; not in --kinds \(left as they are\): General 1 change\(s\), People 2 change\(s\), 2 refused$/m.test(verbose.out), `${dry.out}\n${verbose.out}`);
+  const people = run("--kinds=people");
+  const bad = run("--kinds=companies,general");
+  const none = run("--kinds=");
+  check("a refusal in a chosen kind still stops the run (--kinds=people), and an unknown kind or none is refused (exit 1)",
+    people.code === 2 && refusedLine(people.out) && /^ {2}Companies tables, not in --kinds \(left as they are\): none would be refused; 1 of 1 table would change\.$/m.test(people.out) &&
+      bad.code === 1 && /^--kinds: unknown kind general \(known: companies, inboxes, people; inboxes is the General table\)$/m.test(bad.out) &&
+      none.code === 1 && /^--kinds: no kind chosen/m.test(none.out) && (await untouched()), `${people.out}\n${bad.out}\n${none.out}`);
+
+  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  const noRule = run("--kinds=companies", "--apply");
+  await heartbeat(BOTH_CAPS);
+  const cpBefore = await storedCompanyPipeline();
+  await storeCompanyPipeline({ bulk_write_limit_gib: 1 });
+  const tight = run("--kinds=companies", "--apply");
+  await pool.query(`UPDATE enrich_settings SET value = $1::jsonb WHERE key = 'company_pipeline'`, [JSON.stringify(cpBefore)]);
+  check("--kinds=companies --apply keeps the guards: it refuses while the worker running doesn't list general_search, and at or over the bulk write limit, writing nothing",
+    noRule.code === 2 && /does not list general_search/.test(noRule.out) && tight.code === 2 && /at or over the limit of 1 GiB/.test(tight.out) &&
+      !(await column(kc, "duplicate_of")) && (await untouched()), `${noRule.out}\n${tight.out}`);
+
+  await heartbeat(BOTH_CAPS);
+  const applied = run("--kinds=companies", "--apply");
+  const after = await tableState(kc);
+  check("--kinds=companies --apply: the Companies table gets the 'Duplicate of' column, the Clay inputs, the Outcome's line and the free step's inputs",
+    applied.code === 0 && /^Plan: 1 client's Companies tables to recompile \(0 already current\); no paid step changes in them\.$/m.test(applied.out) &&
+      /^ {2}People tables, not in --kinds \(left as they are\): 1 of 1 table would be refused: /m.test(applied.out) &&
+      /^Recompiled 1 client's Companies tables; their General and People tables left as they are; no saved answer was touched\.$/m.test(applied.out) &&
+      (await Promise.all(["duplicate_of", "clay_id", "clay_run"].map((k) => column(kc, k)))).every(Boolean) &&
+      (await column(kc, "company_outcome")).formula.includes(dupLine) && sameJson((await column(kc, "rule_match")).inputs, ruleMatch.inputs), applied.out);
+  check("... the People and General tables byte for byte as they were: their table rows and notes, columns, rows, cells, input hashes and counters (the lag left in place)",
+    (await untouched()) && (await column(kp, "reoon_validation")).run_if.endsWith(" ") && (await column(ki, generalKey)).description === OLDER,
+    JSON.stringify({ general: [before.general, await tableState(ki)], people: [before.people, await tableState(kp)] }));
+  check("... and every saved answer of the Companies table as it was", savedAnswers(after) === savedAnswers(before.companies), JSON.stringify([before.companies, after]));
+
+  const again = run("--kinds=companies", "--apply");
+  const dryAgain = run("--kinds=companies");
+  check("a second run changes nothing: --apply recompiles nothing, the dry run finds the Companies table current, all three tables as the first run left them",
+    again.code === 0 && /^Recompiled 0 clients' Companies tables; their General and People tables left as they are; no saved answer was touched\.$/m.test(again.out) &&
+      dryAgain.code === 0 && /^Dry run: 0 clients' Companies tables would be recompiled \(1 already current\)/m.test(dryAgain.out) &&
+      JSON.stringify(await tableState(kc)) === JSON.stringify(after) && (await untouched()), `${again.out}\n${dryAgain.out}`);
+  const stillAll = run();
+  check("... and a run of all three still stops on the People table: the lag stays in sight", stillAll.code === 2 && refusedLine(stillAll.out), stillAll.out);
+
+  const general = run("--kinds=inboxes", "--apply");
+  check("--kinds=inboxes --apply writes the General table alone: its column's description as compiled, the People and Companies tables untouched",
+    general.code === 0 && /^Recompiled 1 client's General tables; their Companies and People tables left as they are; no saved answer was touched\.$/m.test(general.out) &&
+      (await column(ki, generalKey)).description !== OLDER && JSON.stringify(await tableState(kp)) === before.people && JSON.stringify(await tableState(kc)) === JSON.stringify(after),
+    general.out);
+}
+
 async function partH() {
   const saved = await hGlobal();
   const tmp = mkdtempSync(join(tmpdir(), "pvtest-h-"));
@@ -2888,6 +3052,7 @@ async function partH() {
     await partH1();
     await partH3(await partH2(tmp));
     await partH4();
+    await partH5();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
     await hPutBack(saved);

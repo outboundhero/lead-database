@@ -10,7 +10,9 @@
 // makes or updates the three tables. compilePipelineTables() and
 // diffTemplateColumns() are its dry run, read-only: what it would compile, and
 // what that would change in each table (scripts/recompile-pipeline-tables.mjs,
-// C6/C7). A client whose own Clay tables were
+// C6/C7). ensurePipelineKinds() is its write for some of the three tables only
+// (the recompile's --kinds): the same compile, and the tables of the other
+// kinds left exactly as they are. A client whose own Clay tables were
 // exported has its own variant of the originals (its tag in lower case);
 // every other client compiles from "default" (D15). When a client's own
 // variant does not compile (a template changed since it was loaded, say), its
@@ -49,6 +51,9 @@ export const PIPELINE_TEMPLATES = Object.freeze({
   inboxes: Object.freeze({ kind: "inboxes", template: INBOX_TEMPLATE, name: INBOX_TABLE_NAME }),
   people: Object.freeze({ kind: "people", template: PEOPLE_TEMPLATE, name: PEOPLE_TABLE_NAME }),
 });
+
+/** The three template kinds, in the order their tables are made and their columns written. */
+export const TEMPLATE_KINDS = Object.freeze(/** @type {const} */ (["companies", "inboxes", "people"]));
 
 /** Templates no longer worked or made (D24). */
 export const RETIRED_TEMPLATES = Object.freeze(["companies_v1"]);
@@ -338,10 +343,11 @@ export async function diffTemplateColumns(db, tableId, cols) {
  * ensureTemplateTable did in phase 1), with clay_field_id on every compiled
  * column, and prunes the columns a template no longer has, with their cells.
  * A column whose definition is unchanged is not written. Rows already worked
- * are not re-run.
+ * are not re-run. Only the kinds ids names are written (ensurePipelineTables
+ * names all three): a kind left out of ids is not touched.
  *
  * @param {Db} db
- * @param {{ companies: string, inboxes: string, people: string }} ids  the three table ids
+ * @param {Partial<Record<TemplateKind, string>>} ids  the table ids of the kinds to write
  * @param {import("./compile-original.mjs").Originals} originals
  * @param {{ settings?: import("./settings.mjs").PipelineSettings | null, variant: string }} opts
  * @returns {Promise<{ written: Record<string, number>, pruned: Record<string, string[]> }>}
@@ -352,7 +358,8 @@ export async function syncTemplateColumns(db, ids, originals, { settings = null,
   const written = {};
   /** @type {Record<string, string[]>} */
   const pruned = {};
-  for (const kind of /** @type {TemplateKind[]} */ (["companies", "inboxes", "people"])) {
+  for (const kind of TEMPLATE_KINDS) {
+    if (!Object.hasOwn(ids, kind)) continue;
     const tableId = ids[kind];
     const cols = compiled[kind];
     const r = await db.query(`${UPSERT_COLUMNS} RETURNING e.key`, [tableId, JSON.stringify(cols)]);
@@ -463,18 +470,59 @@ export async function compilePipelineTables(db, tag, { settings = null, base = "
  *   and which tables were made now
  */
 export async function ensurePipelineTables(db, tag, { settings = null, base = "default" } = {}) {
-  const { tag: t, own, variant, fallback, edits, originals, notes } = await compilePipelineTables(db, tag, { settings, base });
-  const c = await ensureTable(db, t, "companies", { variant, note: notes.companies });
-  const i = await ensureTable(db, t, "inboxes", { variant, note: notes.inboxes });
-  const p = await ensureTable(db, t, "people", { variant, note: notes.people });
-  const ids = { companies: c.id, inboxes: i.id, people: p.id };
-  await syncTemplateColumns(db, ids, originals, { settings, variant });
+  const { own, variant, fallback, edits, ids, created } = await ensurePipelineKinds(db, tag, TEMPLATE_KINDS, { settings, base });
+  const all = /** @type {Record<TemplateKind, string>} */ (ids);
+  const made = /** @type {Record<TemplateKind, boolean>} */ (created);
   return {
-    ...ids,
+    companies: all.companies,
+    inboxes: all.inboxes,
+    people: all.people,
     variant,
     own_variant: own === "default" ? null : own,
     fallback,
     prompts: { applied: edits.applied.map(overrideLabel), skipped: edits.skipped },
-    created: { companies: c.created, inboxes: i.created, people: p.created },
+    created: { companies: made.companies, inboxes: made.inboxes, people: made.people },
   };
+}
+
+/**
+ * Some of the client's pipeline tables (kinds: one or more of TEMPLATE_KINDS),
+ * made or brought up to date exactly as ensurePipelineTables() makes them,
+ * which is this with all three: the same compile (compilePipelineTables: the
+ * variant, its fallback, the prompt edits), then each chosen table's row and
+ * note (ensureTable) and its columns (syncTemplateColumns), in the same order.
+ * A kind not chosen is not written at all: its enrich_tables row (note,
+ * updated_at), columns and cells stay byte for byte as they were, and each
+ * table's note still names the compile its own columns came from (the worker
+ * reads the variant table by table). Runs inside the caller's transaction;
+ * throws as ensurePipelineTables() does. The recompile's --kinds
+ * (scripts/recompile-pipeline-tables.mjs) writes through it, under the
+ * client's pipeline-tables lock, its plan made again under that lock.
+ *
+ * @param {Db} db  a client inside the caller's transaction
+ * @param {string} tag
+ * @param {ReadonlyArray<TemplateKind>} kinds
+ * @param {{ settings?: import("./settings.mjs").PipelineSettings | null, base?: string }} [opts]
+ * @returns {Promise<Awaited<ReturnType<typeof compilePipelineTables>> & { kinds: TemplateKind[],
+ *   ids: Partial<Record<TemplateKind, string>>, created: Partial<Record<TemplateKind, boolean>> }>}
+ *   compilePipelineTables()'s answer, the kinds written (in TEMPLATE_KINDS order), their table ids and which were made now
+ */
+export async function ensurePipelineKinds(db, tag, kinds, { settings = null, base = "default" } = {}) {
+  const unknown = (kinds ?? []).filter((k) => !TEMPLATE_KINDS.includes(k));
+  const chosen = TEMPLATE_KINDS.filter((k) => (kinds ?? []).includes(k));
+  if (unknown.length || !chosen.length) {
+    throw new Error(`ensurePipelineKinds takes one or more of ${TEMPLATE_KINDS.join(", ")}, not ${JSON.stringify(kinds ?? [])}`);
+  }
+  const compiled = await compilePipelineTables(db, tag, { settings, base });
+  /** @type {Partial<Record<TemplateKind, string>>} */
+  const ids = {};
+  /** @type {Partial<Record<TemplateKind, boolean>>} */
+  const created = {};
+  for (const kind of chosen) {
+    const r = await ensureTable(db, compiled.tag, kind, { variant: compiled.variant, note: compiled.notes[kind] });
+    ids[kind] = r.id;
+    created[kind] = r.created;
+  }
+  await syncTemplateColumns(db, ids, compiled.originals, { settings, variant: compiled.variant });
+  return { ...compiled, kinds: chosen, ids, created };
 }
