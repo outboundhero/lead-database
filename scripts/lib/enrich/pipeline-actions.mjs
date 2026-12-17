@@ -55,8 +55,11 @@ const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 
 // ── Keys the pipeline may not hold ──────────────────────────────────────────
 
-/** The provider keys a keyed step runs with. The owner sets them on the enrich-worker; nothing here reads their values beyond "is it set". */
-export const OPTIONAL_KEYS = Object.freeze(["FINDYMAIL_API_KEY", "PROSPEO_API_KEY", "ANYMAIL_FINDER_API_KEY", "ENRICHLEY_API_KEY"]);
+/**
+ * The provider keys a keyed step runs with. The owner sets them on the enrich-worker; nothing here reads their values
+ * beyond "is it set". ANYAPI_API_KEY is the Facebook steps' (C8, facebook-actions.mjs): the same rule, its own steps.
+ */
+export const OPTIONAL_KEYS = Object.freeze(["FINDYMAIL_API_KEY", "PROSPEO_API_KEY", "ANYMAIL_FINDER_API_KEY", "ENRICHLEY_API_KEY", "ANYAPI_API_KEY"]);
 
 /** The note on a keyed step's cell while its key is not held. */
 export const absentKeyNote = (key) => `Needs ${key} (not held)`;

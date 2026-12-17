@@ -18,6 +18,12 @@
 //                        spend_caps.vendor_calls_per_day.anymail_finder.
 //   enrichley_calls      Enrichley checks (G#41, P#13, P#49, P#54), at most
 //                        spend_caps.vendor_calls_per_day.enrichley.
+//   anyapi_calls         calls to AnyAPI (C8, the Facebook steps' google.search
+//                        and facebook.page_contact, one cap for both), at most
+//                        spend_caps.vendor_calls_per_day.anyapi.
+//   anyapi_usd           the dollars AnyAPI said it charged for them (costUsd;
+//                        $0 when an answer is replayed). No cap: the price caps
+//                        of each call (anyapi.mjs) and the day's calls bound it.
 //
 // A paid step asks before its call (spendAllowed, or takeReoonCheck and
 // takeVendorCall, which count the call in the same statement) and, for OpenAI,
@@ -33,6 +39,8 @@ import { SETTINGS_DEFAULTS, VENDOR_CAP_KEYS } from "./settings.mjs";
 /** The kinds counted per call for the email finders and Enrichley: "<vendor key>_calls" (settings.mjs VENDOR_CAP_KEYS). */
 export const VENDOR_SPEND_KINDS = Object.freeze(VENDOR_CAP_KEYS.map((k) => `${k}_calls`));
 export const SPEND_KINDS = ["reoon_checks", "openai_usd_pipeline", "openai_usd_fit", ...VENDOR_SPEND_KINDS];
+/** Kinds counted with no cap of their own (C8: what AnyAPI charged, in dollars): spentToday reads them too. */
+export const UNCAPPED_KINDS = Object.freeze(["anyapi_usd"]);
 /** The OpenAI loops a cap is kept for: the pipeline's AI columns, and fit scoring. */
 export const OPENAI_LOOPS = ["pipeline", "fit"];
 
@@ -47,6 +55,7 @@ export const CAP_REACHED = Object.freeze({
   prospeo_calls: "Today's Prospeo calls are used up",
   anymail_finder_calls: "Today's Anymail Finder calls are used up",
   enrichley_calls: "Today's Enrichley checks are used up",
+  anyapi_calls: "Today's AnyAPI calls are used up",
 });
 
 /** Why a cell waits when its vendor has no daily cap yet (0, the default): no call is allowed. */
@@ -55,12 +64,13 @@ export const CAP_NOT_SET = Object.freeze({
   prospeo_calls: "No daily cap is set for Prospeo yet (Companies settings)",
   anymail_finder_calls: "No daily cap is set for Anymail Finder yet (Companies settings)",
   enrichley_calls: "No daily cap is set for Enrichley yet (Companies settings)",
+  anyapi_calls: "No daily cap is set for AnyAPI yet (Companies settings)",
 });
 
 /**
  * The ledger kind of a vendor's daily calls.
  *
- * @param {string} vendor  one of VENDOR_CAP_KEYS (findymail, prospeo, anymail_finder, enrichley)
+ * @param {string} vendor  one of VENDOR_CAP_KEYS (findymail, prospeo, anymail_finder, enrichley, anyapi)
  * @returns {string}
  */
 export function vendorKind(vendor) {
@@ -92,7 +102,8 @@ export function capFor(kind, settings) {
     case "findymail_calls":
     case "prospeo_calls":
     case "anymail_finder_calls":
-    case "enrichley_calls": {
+    case "enrichley_calls":
+    case "anyapi_calls": {
       // settingsFrom() gives every vendor a whole number; anything else reads as 0, no call.
       const n = /** @type {Record<string, unknown> | undefined} */ (caps.vendor_calls_per_day)?.[kind.slice(0, -"_calls".length)];
       return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 0;
@@ -103,20 +114,22 @@ export function capFor(kind, settings) {
 }
 
 /**
- * What the pipeline has spent today, per kind (0 when nothing yet).
+ * What the pipeline has spent today, per kind (0 when nothing yet), the kinds
+ * with no cap (UNCAPPED_KINDS: AnyAPI's dollars) too.
  *
  * @param {Db} db
  * @returns {Promise<{ reoon_checks: number, openai_usd_pipeline: number, openai_usd_fit: number,
- *   findymail_calls: number, prospeo_calls: number, anymail_finder_calls: number, enrichley_calls: number }>}
+ *   findymail_calls: number, prospeo_calls: number, anymail_finder_calls: number, enrichley_calls: number,
+ *   anyapi_calls: number, anyapi_usd: number }>}
  */
 export async function spentToday(db) {
   const { rows } = await db.query(
     `SELECT kind, used FROM enrich_spend_daily WHERE day = ${TODAY} AND kind = ANY($1::text[])`,
-    [SPEND_KINDS]
+    [[...SPEND_KINDS, ...UNCAPPED_KINDS]]
   );
   const out = {
     reoon_checks: 0, openai_usd_pipeline: 0, openai_usd_fit: 0,
-    findymail_calls: 0, prospeo_calls: 0, anymail_finder_calls: 0, enrichley_calls: 0,
+    findymail_calls: 0, prospeo_calls: 0, anymail_finder_calls: 0, enrichley_calls: 0, anyapi_calls: 0, anyapi_usd: 0,
   };
   for (const r of rows) out[/** @type {keyof typeof out} */ (r.kind)] = Number(r.used);
   return out;
@@ -177,7 +190,7 @@ export async function takeReoonCheck(db, settings) {
  * last one. A call that is never made is never taken.
  *
  * @param {Db} db
- * @param {string} vendor  one of VENDOR_CAP_KEYS (findymail, prospeo, anymail_finder, enrichley)
+ * @param {string} vendor  one of VENDOR_CAP_KEYS (findymail, prospeo, anymail_finder, enrichley, anyapi)
  * @param {Pick<PipelineSettings, "spend_caps"> | null | undefined} settings
  * @returns {Promise<"ok" | "not_set" | "used_up">}
  */
@@ -207,6 +220,29 @@ export async function takeVendorCall(db, vendor, settings) {
 export function vendorWaitNote(vendor, taken) {
   const kind = /** @type {keyof typeof CAP_NOT_SET} */ (vendorKind(vendor));
   return taken === "not_set" ? CAP_NOT_SET[kind] : CAP_REACHED[kind];
+}
+
+/**
+ * Adds dollars a vendor said it charged to today's total of an uncapped kind
+ * (UNCAPPED_KINDS: AnyAPI's costUsd, C8). Nothing is added for 0 or less.
+ *
+ * @param {Db} db
+ * @param {string} kind  one of UNCAPPED_KINDS
+ * @param {number} usd
+ * @returns {Promise<number | null>}  today's total after it, or null when nothing was added
+ */
+export async function addVendorUsd(db, kind, usd) {
+  if (!UNCAPPED_KINDS.includes(kind)) throw new Error(`Unknown uncapped kind "${kind}"`);
+  const n = Math.round(Number(usd) * 1e6) / 1e6;
+  if (!(n > 0)) return null;
+  const { rows } = await db.query(
+    `INSERT INTO enrich_spend_daily AS s (day, kind, used, updated_at)
+     VALUES (${TODAY}, $1, $2::numeric, now())
+     ON CONFLICT (day, kind) DO UPDATE SET used = s.used + EXCLUDED.used, updated_at = now()
+     RETURNING used`,
+    [kind, String(n)]
+  );
+  return Number(rows[0]?.used ?? n);
 }
 
 /**

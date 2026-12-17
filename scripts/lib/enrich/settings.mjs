@@ -37,6 +37,14 @@
 // listed client, the AI Ark searches use its own Clay lists when nothing is
 // saved on the AI Ark tab (the one list order, standard-filters.mjs).
 //
+// facebook_emails (C8, 2026-12-18, no migration: a missing row reads as off)
+// is the switch "Facebook emails" with its client list: for a listed client
+// whose company pulls are on, a company that passed its rules and for which
+// the whole email chain wrote no address has its own location's Facebook page
+// found and read through AnyAPI (facebook-actions.mjs), within the day's
+// AnyAPI calls (spend_caps.vendor_calls_per_day.anyapi, 0 until an admin sets
+// a number: no call at all). Never added by the new-client sweep.
+//
 // clay_search (migration 158, seeded off; a missing row reads as off) is the
 // switch for the two Clay searches, "Find Companies from LinkedIn (Clay)" and
 // "Find People from LinkedIn (Clay)", with its client list and how they ask
@@ -119,9 +127,9 @@ export const MODEL_SETTINGS = [
 export const TRACKS = ["operations", "facility_office", "ceo"];
 
 /**
- * Every switch flagOn() knows. The first four, and company_duplicates (the
- * "Duplicate of" column, 164), are the ones a template column can carry in
- * config.flag.
+ * Every switch flagOn() knows. The first four, company_duplicates (the
+ * "Duplicate of" column, 164) and facebook_emails (the Facebook steps, C8) are
+ * the ones a template column can carry in config.flag.
  */
 export const FLAGS = [
   "people_pipeline", "ai_searches", "linkedin_profile_reads", "personalisation",
@@ -129,7 +137,7 @@ export const FLAGS = [
   "linkedin_sources", "linkedin_companies", "linkedin_people",
   "overlap_sharing", "share_push", "share_tag_writes", "weekly_topup", "topup_pull", "never_contact_inboxes",
   "aiark_clay_lists", "clay_search", "clay_companies", "clay_people", "clay_count",
-  "company_duplicates",
+  "company_duplicates", "facebook_emails",
 ];
 
 /**
@@ -227,20 +235,28 @@ export const CLAY_SEARCH_RANGES = Object.freeze({
 });
 
 /**
- * The paid email steps with a daily cap of calls (spend_caps.vendor_calls_per_day,
- * migration 129): the three email finders and Enrichley. Each paid call counts
- * one in enrich_spend_daily under the kind "<vendor>_calls" (spend.mjs). A cap
- * of 0, the default, allows no call: the step waits, as when Reoon's share is
- * used up, until an admin sets a number on the Companies tab's settings.
+ * The paid steps with a daily cap of calls (spend_caps.vendor_calls_per_day,
+ * migration 129): the three email finders and Enrichley, and AnyAPI (C8: the
+ * Facebook steps' page searches and page reads, one cap for both). Each paid
+ * call counts one in enrich_spend_daily under the kind "<vendor>_calls"
+ * (spend.mjs). A cap of 0, the default, allows no call: the step waits, as
+ * when Reoon's share is used up, until an admin sets a number on the
+ * Companies tab's settings.
  */
-export const VENDOR_CAP_KEYS = Object.freeze(["findymail", "prospeo", "anymail_finder", "enrichley"]);
+export const VENDOR_CAP_KEYS = Object.freeze(["findymail", "prospeo", "anymail_finder", "enrichley", "anyapi"]);
 /** Their names, as the settings sheet and the audit log say them. */
 export const VENDOR_CAP_LABELS = Object.freeze({
   findymail: "Findymail",
   prospeo: "Prospeo",
   anymail_finder: "Anymail Finder",
   enrichley: "Enrichley",
+  anyapi: "AnyAPI",
 });
+/**
+ * The vendor caps added after the settings sheet first shipped (AnyAPI, C8): a save from a sheet opened before them
+ * leaves them out, and what is stored is kept (cleanVendorCaps), never refused.
+ */
+export const VENDOR_CAPS_ADDED = Object.freeze(["anyapi"]);
 /** The most calls a day a vendor cap takes (as reoon_checks_per_day). */
 export const VENDOR_CALLS_MAX = 100_000;
 /** The starter list's limits (enrich_settings.linkedin_starter_keywords, written by scripts/linkedin-seed.mjs). */
@@ -299,7 +315,7 @@ export const SETTINGS_DEFAULTS = frozen({
     reoon_checks_per_day: 1500,
     openai_usd_per_day: { pipeline: 20, fit: 25 },
     /** Not set until an admin sets them: 0 allows no call (VENDOR_CAP_KEYS). */
-    vendor_calls_per_day: { findymail: 0, prospeo: 0, anymail_finder: 0, enrichley: 0 },
+    vendor_calls_per_day: { findymail: 0, prospeo: 0, anymail_finder: 0, enrichley: 0, anyapi: 0 },
     openai_prices: {
       "gpt-4o-mini": { in: 0.15, out: 0.6, search_tokens: 8000 },
       [LUNA]: { in: 0.1, out: 0.5 },
@@ -352,6 +368,12 @@ export const SETTINGS_DEFAULTS = frozen({
    * while nothing is saved on the AI Ark tab. No migration: a missing row reads as this.
    */
   aiark_clay_lists: { enabled: false, tags: [] },
+  /**
+   * Facebook emails (C8): off, no client. For a listed client whose company pulls are on, a company the email chain
+   * found no address for has its own location's Facebook page found and read (facebook-actions.mjs), within the day's
+   * AnyAPI calls (vendor_calls_per_day.anyapi, 0: none). No migration: a missing row reads as this.
+   */
+  facebook_emails: { enabled: false, tags: [] },
   /**
    * The Clay searches (158): off, no client. Small sizes for lead runs (200 people, 500 companies), 100
    * results a page, 15% of the period's results kept back, queries of at most 8,000 characters holding at
@@ -506,12 +528,12 @@ function pricesOf(v) {
 }
 
 /**
- * The daily caps of the email finders and Enrichley as stored: each a whole
- * number of calls from 0 to VENDOR_CALLS_MAX. A missing or invalid one reads as
- * 0, so a vendor with no number set makes no call.
+ * The daily caps of the email finders, Enrichley and AnyAPI as stored: each a
+ * whole number of calls from 0 to VENDOR_CALLS_MAX. A missing or invalid one
+ * reads as 0, so a vendor with no number set makes no call.
  *
  * @param {unknown} v  spend_caps.vendor_calls_per_day as stored
- * @returns {{ findymail: number, prospeo: number, anymail_finder: number, enrichley: number }}
+ * @returns {{ findymail: number, prospeo: number, anymail_finder: number, enrichley: number, anyapi: number }}
  */
 function vendorCapsOf(v) {
   const stored = objectOr(v);
@@ -524,20 +546,23 @@ function vendorCapsOf(v) {
  * PUT /api/companies/settings): an object with every key of VENDOR_CAP_KEYS,
  * each a whole number from 0 to VENDOR_CALLS_MAX. Anything else is refused
  * with its reason, never quietly replaced, as the route refuses every other
- * setting. 0 means no call is allowed.
+ * setting. 0 means no call is allowed. A key of VENDOR_CAPS_ADDED (AnyAPI)
+ * may be left out, by a sheet opened before it existed: it is then left out
+ * of the value, and the caller keeps what is stored.
  *
  * @param {unknown} input
- * @returns {{ value: { findymail: number, prospeo: number, anymail_finder: number, enrichley: number } | null, errors: string[] }}
+ * @returns {{ value: { findymail: number, prospeo: number, anymail_finder: number, enrichley: number, anyapi?: number } | null, errors: string[] }}
  */
 export function cleanVendorCaps(input) {
   if (!isObject(input)) {
-    return { value: null, errors: ["Daily calls of the email finders and Enrichley: must be a number for each of them."] };
+    return { value: null, errors: ["Daily calls of the email finders, Enrichley and AnyAPI: must be a number for each of them."] };
   }
   const v = /** @type {Record<string, unknown>} */ (input);
   const errors = [];
   /** @type {Record<string, number>} */
   const out = {};
   for (const k of VENDOR_CAP_KEYS) {
+    if (v[k] === undefined && VENDOR_CAPS_ADDED.includes(k)) continue;
     if (wholeIn(v[k], 0, VENDOR_CALLS_MAX)) out[k] = /** @type {number} */ (v[k]);
     else errors.push(`${VENDOR_CAP_LABELS[k]} calls a day must be a whole number from 0 to ${VENDOR_CALLS_MAX.toLocaleString("en-US")}.`);
   }
@@ -1145,7 +1170,7 @@ function tracksOf(v) {
  *                      skip_company_when_held: boolean, min_balance: number },
  *   personalisation: { enabled: boolean, tags: string[], shared_text_ok: boolean },
  *   spend_caps: { reoon_checks_per_day: number, openai_usd_per_day: { pipeline: number, fit: number },
- *                 vendor_calls_per_day: { findymail: number, prospeo: number, anymail_finder: number, enrichley: number },
+ *                 vendor_calls_per_day: { findymail: number, prospeo: number, anymail_finder: number, enrichley: number, anyapi: number },
  *                 openai_prices: Record<string, any> },
  *   models: Record<string, ModelSetting | null>,
  *   people_tracks: PeopleTracks | null,
@@ -1157,6 +1182,7 @@ function tracksOf(v) {
  *   fit_gate_refresh: { pending: boolean, since: string | null },
  *   linkedin_sources: { enabled: boolean, tags: string[], people_per_company: number },
  *   aiark_clay_lists: { enabled: boolean, tags: string[] },
+ *   facebook_emails: { enabled: boolean, tags: string[] },
  *   clay_search: ClaySearch,
  *   linkedin_starter_keywords: { items: string[], version: number | null, source: string | null, sha256: string | null, seeded_at: string | null },
  *   overlap_sharing: OverlapSharing,
@@ -1300,6 +1326,10 @@ export function settingsFrom(rows) {
   const cl = objectOr(byKey.get("aiark_clay_lists"));
   const aiark_clay_lists = { enabled: bool(cl.enabled, D.aiark_clay_lists.enabled), tags: tagsOf(cl.tags) };
 
+  // C8: a missing row reads as off, with no client.
+  const fe = objectOr(byKey.get("facebook_emails"));
+  const facebook_emails = { enabled: bool(fe.enabled, D.facebook_emails.enabled), tags: tagsOf(fe.tags) };
+
   const os = objectOr(byKey.get("overlap_sharing"));
   const dos = D.overlap_sharing;
   /** @type {OverlapSharing} */
@@ -1364,6 +1394,7 @@ export function settingsFrom(rows) {
     fit_gate_refresh,
     linkedin_sources,
     aiark_clay_lists,
+    facebook_emails,
     clay_search: claySearchFrom(byKey.get("clay_search")),
     linkedin_starter_keywords: starterFrom(byKey.get("linkedin_starter_keywords")),
     overlap_sharing,
@@ -1418,6 +1449,9 @@ export function settingsFrom(rows) {
  *                           engine's gate on duplicates, and C7 sharing a recorded answer between rows of a company.
  *                           Not tied to company pulls (it never starts a paid step). SQL twin:
  *                           fn_enrich_switch_value_on(value -> 'duplicates', tag) on the company_pipeline row (129)
+ *   facebook_emails         company_pipeline on for the client, facebook_emails enabled and the tag on its tags (C8):
+ *                           the six Facebook steps of a Companies (pipeline) row, and the email searches' page read
+ *                           recording the Facebook links it finds
  * An unknown name throws, so a typo can't read as "off" silently.
  *
  * @param {Omit<PipelineSettings, "flagOn"> | PipelineSettings} settings  settingsFrom()'s value
@@ -1506,6 +1540,9 @@ export function flagOn(settings, name, tag, ctx = {}) {
     case "company_duplicates":
       // Fails closed on a settings object made before 164 (no duplicates key).
       return Boolean(t) && s.company_pipeline?.duplicates?.enabled === true && listed(s.company_pipeline?.duplicates?.tags);
+    case "facebook_emails":
+      // Fails closed on a settings object made before C8 (no facebook_emails key).
+      return Boolean(t) && flagOn(s, "company_pipeline", t) && s.facebook_emails?.enabled === true && listed(s.facebook_emails?.tags);
     default:
       throw new Error(`Unknown switch "${name}"`);
   }
