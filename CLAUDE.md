@@ -7651,7 +7651,8 @@ words its audit line for a count.
   - `GET /api/clay/search/setup` carries `count` (in a savepoint of its own, so a failure
     there leaves the panel; `countError`): the count settings now, why a count can't start
     before a click (the switches and the counts' own, each mode's worker with `clay_count`,
-    the disk line read then), and the newest count of the kind with a few of its counted
+    the disk line, its size read only for a client the switches allow a count for), and the
+    newest count of the kind with a few of its counted
     records (`clayCountExamples`, 5, newest first, by 166's counted index) and, for people,
     the companies they work at and those the client has no row for yet
     (`clayCountCompanies`: by web address in the Companies table, any source, or a company
@@ -7746,7 +7747,8 @@ words its audit line for a count.
      worker's copies of `settings.mjs`, `start.mjs`, `count.mjs`, `refusals.mjs` and
      `companies.mjs` change only what it doesn't read). The web deploys by itself: the count
      card appears on the Find sheets, refused in words ("Clay counts are off. An admin can
-     switch them on in the settings."), so nothing is counted; the Pulls list and the one
+     switch them on in the settings."), so nothing is counted, and while counts are off it
+     reads only the count table (no disk size, no record); the Pulls list and the one
      pull's history hold pulls only (there is no count yet), and the settings sheet shows the
      counts' switch, clients, check-in, ceiling and page size. Then check the switch reads
      off with no client:

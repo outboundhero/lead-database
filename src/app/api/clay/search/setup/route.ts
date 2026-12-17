@@ -27,7 +27,8 @@ import { claySetup, isClayKind } from "@/lib/clay/server";
 // its own too): the count settings now, why a count can't start before a
 // click (the switches and the counts' own switch and client list, each mode's
 // worker and its clay_count, the disk line: pg_database_size and the WAL
-// where the role may read it), and the newest count of the kind with a few of
+// where the role may read it, read only for a client the switches allow a
+// count for), and the newest count of the kind with a few of
 // the records it counted and, for people, the companies they work at, read
 // free from its own list once it has stopped (no Clay call).
 // Read-only; nothing is asked of Clay (the worker holds the only key). Manager

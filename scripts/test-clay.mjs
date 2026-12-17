@@ -6551,8 +6551,9 @@ async function partK() {
   const rsDisk = await rcall(setupRoute.GET, { query: { tag: RTAG, kind: "companies" } });
   const rcDisk = await rcall(countRoute.POST, { body: { tag: RTAG, kind: "companies", mode: "live", version } });
   await kSwitches();
-  check("the counts' switch off: the card says so before a click, and a count is refused (409 count_off); the disk at its line (1 GiB here): the same (409 disk_line)",
+  check("the counts' switch off: the card says so before a click (the database's size not read for it), and a count is refused (409 count_off); the disk at its line (1 GiB here): the same (409 disk_line)",
     same(rs.body.count.blocked, { code: "count_off", error: "Clay counts are off. An admin can switch them on in the settings." }) && rc.status === 409 && rc.body.code === "count_off" &&
+      rs.body.count.disk.gib === null && rs.body.count.disk.why === null &&
       /^The database is nearly full \(/.test(rsDisk.body.count.disk.why ?? "") && rcDisk.status === 409 && rcDisk.body.code === "disk_line" && /^Not counted: /.test(rcDisk.body.error),
     JSON.stringify([rs.body.count.blocked, rc.body, rsDisk.body.count.disk, rcDisk.body]));
   RT.audits = [];

@@ -359,7 +359,7 @@ export interface ClayCountSetup {
   blocked: { code: string; error: string } | null;
   /** Why a count of each mode can't start (the worker, its key or demo, and its heartbeat listing clay_count), or ready. */
   modes: { live: ClayModeView; demo: ClayModeView };
-  /** The database and its WAL against the disk line (GiB): `why` refuses a count, in words. */
+  /** The database and its WAL against the disk line (GiB): `why` refuses a count, in words. Read only when the switches allow a count (else gib null). */
   disk: { gib: number | null; line: number; why: string | null };
   /** The newest count of this kind, with its examples (and a people count's companies) once it has stopped. */
   latest: ClayCountView | null;

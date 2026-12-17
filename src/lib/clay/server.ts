@@ -134,7 +134,9 @@ export async function latestCount(c: PoolClient, tag: string, kind: ClayKind): P
 /**
  * The count card's setup (C10 step 4): the count settings now, why a count can't start before a click (the switches
  * and the counts' own, each mode's worker with clay_count, the disk line; the rest, from the plan, the pause, a pull or
- * count going and the reserve, the card works out as the pull's), and the newest count with its examples.
+ * count going and the reserve, the card works out as the pull's), and the newest count with its examples. The
+ * database's size is read only for a client the switches allow a count for, so while counts are off (as they ship)
+ * opening a Find sheet reads nothing new but the count table.
  */
 async function countSetup(
   c: PoolClient,
@@ -147,15 +149,15 @@ async function countSetup(
     const r = modeRefusal(mode, view, "count") ?? countWorkerRefusal(view.count);
     return { ready: !r, why: r ? beforeCount(r.error) : null };
   };
-  const size = await databaseSize(c);
-  const full = countDiskRefusal(size, n.disk_line_gib);
+  const size = sw ? null : await databaseSize(c);
+  const full = size ? countDiskRefusal(size, n.disk_line_gib) : null;
   const [row] = migrated ? await clayCountsFor(c, { tag, kind, limit: 1 }) : [];
   return {
     migrated,
     numbers: { check_in: n.check_in, ceiling: n.ceiling, page_size: n.page_size, search_max: COUNT_SEARCH_MAX },
     blocked: sw ? { code: sw.code, error: beforeCount(sw.error) } : null,
     modes: { live: modeOf("live"), demo: modeOf("demo") },
-    disk: { gib: size.bytes === null ? null : (size.bytes + (size.walBytes ?? 0)) / GIB, line: n.disk_line_gib, why: full ? beforeCount(full.error) : null },
+    disk: { gib: size && size.bytes !== null ? (size.bytes + (size.walBytes ?? 0)) / GIB : null, line: n.disk_line_gib, why: full ? beforeCount(full.error) : null },
     latest: row ? await countViewFull(c, row) : null,
   };
 }
