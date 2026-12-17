@@ -21,18 +21,23 @@ import { mapsPreview, mapsStart, mapsState } from "@/lib/pull/maps";
 //      id. The panel polls it every 60 s while a run is open; the open run is
 //      read again from the scraper app first, at most every 30 s, and a start
 //      still waiting for its answer is sent again (the same request: it can
-//      never make a second run) for 15 minutes after the click.
+//      never make a second run) for 15 minutes after the click; after that it
+//      is never sent again, but settled from the scraper app's list of the
+//      client's runs (its run followed, or the row closed: nothing was made).
 // POST /api/pull/maps {tag, dry_run: true}: what the confirm shows: the dry
 //      run's searches, whether its towns come from onboarding, the card's
 //      active URLs, and the client's newest run from the scraper app's list.
 //      Nothing is made.
-// POST /api/pull/maps {tag}: the start, after this database's checks (not
+// POST /api/pull/maps {tag}: the start, always a new request (a click never
+//      sends a waiting start again), after this database's checks (not
 //      churned or churning, not on the scraper cards job's Held clients, its
 //      scraper card ok or changed) and the dry run's active_urls = 1. 201:
 //      the scraper app made the run; 200: it had it already (the same
 //      request); 202: no answer yet (sent again by the next poll); 409 with
-//      the run when the client has one open (it is followed); every refusal
-//      in plain words with the scraper app's code, nothing made. Audit line.
+//      the run when the client has one open (it is followed), a start still
+//      waiting inside its 15 minutes included; 503 when one past them can't
+//      be settled yet; every refusal in plain words with the scraper app's
+//      code, nothing made. Audit line.
 // Manager and up: a run spends money.
 
 export const dynamic = "force-dynamic";

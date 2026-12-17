@@ -212,6 +212,7 @@ import {
   atCompaniesLeftOut, atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_AT_COMPANIES_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal,
 } from "./lib/clay/refusals.mjs";
 import { CLAY_READ_EVERY_MS, createClayHealth } from "./lib/clay/health.mjs";
+import { clientRunsFrom, triggerRefusal } from "./lib/client-runs/settings.mjs";
 import { CLAY_SEARCH_RANGES, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
 import { CLAY_COMPANY_SIZES, CLAY_COMPANY_TYPES, CLAY_INDUSTRIES, clayIndustriesFor, clayIndustry, claySeniority, isClayCountry, sizeParts } from "./lib/clay/fields.mjs";
 import {
@@ -1381,7 +1382,7 @@ async function partM() {
 const ROUTE_KEYS = [
   "company_pipeline", "people_pipeline", "personalisation", "spend_caps", "models", "linkedin_sources", "promotion",
   "overlap_sharing", "weekly_topup", "never_contact_inboxes", "database_backfill", "question_variables", "new_lead_batches",
-  "aiark_clay_lists", "clay_search",
+  "aiark_clay_lists", "clay_search", "client_runs",
 ];
 let savedRows = null;
 
@@ -1470,6 +1471,57 @@ async function partS() {
   });
   check("run 2's numbers out of range, or not on or off: refused (400) with every reason, nothing written",
     atBad.status === 400 && (atBad.body.errors ?? []).length === 5 && same(await row(), r3), JSON.stringify(atBad.body?.errors));
+
+  // A manager's pull (client_runs, 161; C2 stage 9a): its switch and its numbers on the same sheet, read as client_runs
+  // holds them, saved through cleanClientRuns with only triggers.pull and the pull block written, refused in words.
+  const crRow = async () => (await one(`SELECT value FROM enrich_settings WHERE key = 'client_runs'`))?.value ?? null;
+  // The lead runs' own fields as an admin keeps them (the SQL editor), and a key the sheet doesn't know: a save keeps them.
+  await pool.query(
+    `UPDATE enrich_settings SET value = value || jsonb_build_object('note', 'kept by the save', 'enabled', true,
+            'triggers', coalesce(value -> 'triggers', '{}'::jsonb) || '{"run_now": true}'::jsonb) WHERE key = 'client_runs'`
+  );
+  now = await call(settings.GET);
+  const cr0 = await crRow();
+  const r0p = clientRunsFrom(cr0);
+  const p0 = now.body.value.pulls;
+  check("a manager's pull read as client_runs holds it (on unless stored false; the pull block's defaults while the row lacks it), and the sheet's body carries it",
+    same(p0, { enabled: r0p.triggers.pull, size: r0p.pull.size, presets: r0p.pull.presets, split: r0p.pull.split, first_pass_hours: r0p.pull.first_pass_hours }) &&
+      same(settingsInputOf(now.body.value).pulls, p0), JSON.stringify(p0));
+  const pullWant = { enabled: false, size: 250, presets: [100, 250, 1000], split: { aiark_companies: 10, clay_companies: 30, run1: 30, run2: 30 }, first_pass_hours: 12 };
+  T.audits = [];
+  const pullSave = await call(settings.PUT, { body: edit((x) => { x.pulls = structuredClone(pullWant); }) });
+  const cr1 = await crRow();
+  check("saved: only the pull trigger and the pull block written; the lead runs' switch, triggers, steps and a key the sheet doesn't know kept as stored; read back as saved",
+    pullSave.status === 200 && cr1.triggers.pull === false && cr1.pull.size === 250 && same(cr1.pull.presets, [100, 250, 1000]) && same(cr1.pull.split, pullWant.split) &&
+      cr1.pull.first_pass_hours === 12 && cr1.enabled === true && cr1.triggers.run_now === true && same(cr1.steps, cr0.steps) && cr1.note === "kept by the save" &&
+      same(pullSave.body.value.pulls, pullWant) && triggerRefusal(clientRunsFrom(cr1), "pull")?.code === "trigger_off" && triggerRefusal(clientRunsFrom(cr1), "run_now") === null,
+    JSON.stringify({ status: pullSave.status, cr1, errors: pullSave.body?.errors }));
+  const splitWords = (v) => `${v.aiark_companies}% AI Ark companies, ${v.clay_companies}% Clay companies, ${v.run1}% run 1, ${v.run2}% run 2`;
+  check("... each change in the audit line",
+    [`pulls (the one pull on the Clay tab) ${onOff(p0.enabled)} to off`, `a pull's default size ${fmt(p0.size)} to 250`,
+      `the sizes a pull offers ${p0.presets.map(fmt).join(", ")} to 100, 250, 1,000`, `a pull's split ${splitWords(p0.split)} to ${splitWords(pullWant.split)}`,
+      `the most hours run 2 waits for the first pass ${fmt(p0.first_pass_hours)} to 12`].every((w) => (pullSave.body.changes ?? []).includes(w)) &&
+      T.audits.some((a) => a.action === "enrich_settings" && a.details.includes("a pull's default size")), JSON.stringify(pullSave.body?.changes));
+  now = await call(settings.GET);
+  const pullBad = await call(settings.PUT, {
+    body: edit((x) => { x.pulls = { enabled: "yes", size: 0, presets: [500, 100], split: { aiark_companies: 50, clay_companies: 50, run1: 50, run2: 0 }, first_pass_hours: 72 }; }),
+  });
+  check("bad values: refused (400) with every reason in words, nothing written",
+    pullBad.status === 400 && [
+      "Pulls must be on or off.",
+      "Pulls: the default size must be a whole number from 1 to 50,000.",
+      "Pulls: the sizes offered must be 1 to 8 whole numbers from 1 to 50,000, each larger than the one before.",
+      "Pulls: the split must be whole per cents for AI Ark companies, Clay companies, run 1 and run 2, adding up to 100.",
+      "Pulls: the most hours run 2 waits for the companies' first pass must be a whole number from 1 to 48.",
+    ].every((w) => (pullBad.body.errors ?? []).includes(w)) && same(await crRow(), cr1), JSON.stringify(pullBad.body?.errors));
+  const pullLeft = await call(settings.PUT, { body: edit((x) => { delete x.pulls; }) });
+  check("a save that leaves pulls out keeps client_runs as stored", pullLeft.status === 200 && same(await crRow(), cr1), JSON.stringify(pullLeft.body?.errors));
+  now = await call(settings.GET);
+  const pullPart = await call(settings.PUT, { body: edit((x) => { x.pulls = { enabled: true }; }) });
+  const cr2 = await crRow();
+  check("a field left out of pulls keeps its stored value; switched back on, a pull is refused no more",
+    pullPart.status === 200 && cr2.triggers.pull === true && cr2.pull.size === 250 && same(cr2.pull.presets, [100, 250, 1000]) && cr2.pull.first_pass_hours === 12 &&
+      triggerRefusal(clientRunsFrom(cr2), "pull") === null, JSON.stringify({ cr2, errors: pullPart.body?.errors }));
   T.role = null;
 }
 

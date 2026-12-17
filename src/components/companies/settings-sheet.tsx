@@ -21,6 +21,7 @@ import {
   type OverlapSharingSettings,
   type PipelineSettings,
   type PromotionInput,
+  type PullsSettings,
   type QuestionVariablesInput,
   type SettingsInput,
   type SettingsState,
@@ -76,7 +77,15 @@ import { newLeadBudget, nextBatchDay } from "../../../scripts/lib/new-leads/sett
 // people a company, the share of Clay's period results kept back, the lead
 // runs' Clay sizes, the longest query, the held records left out in a query,
 // and whether each person's company is fetched from Clay. The Clay key is
-// never here: it is set on the enrich-worker only.
+// never here: it is set on the enrich-worker only. With them run 2's own
+// numbers (at_companies, 161): the days before a company is asked about again,
+// the companies in one query, its longest query and the state guard (its size
+// in a lead run waits for lead runs to make a run 2).
+// And a manager's one pull on the Clay tab (client_runs, 161: on unless
+// switched off): its switch, the size the Pull card starts at and the sizes it
+// offers, the split of the one size over its four stages, and the most hours
+// run 2 waits for the first pass. The lead runs' own settings in that row are
+// not on this sheet (an admin changes them in the SQL editor).
 
 const NOT_SENT = "__not_sent"; // a Select item can't have an empty value
 
@@ -106,7 +115,10 @@ function toInput(v: PipelineSettings): SettingsInput {
     models,
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
     ...(v.aiark_clay_lists ? { aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] } } : {}),
-    ...(v.clay_search ? { clay_search: { ...v.clay_search, tags: [...v.clay_search.tags], run_sizes: { ...v.clay_search.run_sizes } } } : {}),
+    ...(v.clay_search
+      ? { clay_search: { ...v.clay_search, tags: [...v.clay_search.tags], run_sizes: { ...v.clay_search.run_sizes }, at_companies: { ...v.clay_search.at_companies } } }
+      : {}),
+    ...(v.pulls ? { pulls: { ...v.pulls, presets: [...v.pulls.presets], split: { ...v.pulls.split } } } : {}),
     promotion: { promote_to_leads: v.promotion.promote_to_leads, tags: [...v.promotion.tags], auto_push: v.promotion.auto_push },
     overlap_sharing: {
       ...v.overlap_sharing,
@@ -147,6 +159,17 @@ function toInput(v: PipelineSettings): SettingsInput {
       : {}),
   };
 }
+
+/** A pull's sizes offered as typed ("1,000" or "1000"): numbers in order, once each; anything else stays as NaN so the save says what is wrong. */
+const sizesIn = (values: string[]) =>
+  [...new Set(values.map((v) => Number(v.trim().replace(/,/g, ""))))].sort((a, b) => (Number.isNaN(a) ? 1 : Number.isNaN(b) ? -1 : a - b));
+/** The four stages of a pull's split, as the sheet labels them (scripts/lib/client-runs/settings.mjs PULL_STAGES). */
+const PULL_SPLIT_FIELDS: Array<{ key: keyof PullsSettings["split"]; label: string }> = [
+  { key: "aiark_companies", label: "AI Ark companies (%)" },
+  { key: "clay_companies", label: "Clay companies (%)" },
+  { key: "run1", label: "Run 1: people in its places (%)" },
+  { key: "run2", label: "Run 2: people at its companies (%)" },
+];
 
 /** Batch days as typed: whole numbers in order, once each; anything else stays as NaN so the save says what is wrong. */
 const daysIn = (values: string[]) => [...new Set(values.map((v) => Number(v.trim())))].sort((a, b) => (Number.isNaN(a) ? 1 : Number.isNaN(b) ? -1 : a - b));
@@ -378,6 +401,11 @@ export function SettingsSheet({
     setForm((f) => (f?.clay_search ? { ...f, clay_search: { ...f.clay_search, [k]: v } } : f));
   const setClaySize = (k: keyof ClaySearchSettings["run_sizes"], n: number) =>
     setForm((f) => (f?.clay_search ? { ...f, clay_search: { ...f.clay_search, run_sizes: { ...f.clay_search.run_sizes, [k]: n } } } : f));
+  const setAtCompanies = <K extends keyof ClaySearchSettings["at_companies"]>(k: K, v: ClaySearchSettings["at_companies"][K]) =>
+    setForm((f) => (f?.clay_search ? { ...f, clay_search: { ...f.clay_search, at_companies: { ...f.clay_search.at_companies, [k]: v } } } : f));
+  const setPulls = <K extends keyof PullsSettings>(k: K, v: PullsSettings[K]) => setForm((f) => (f?.pulls ? { ...f, pulls: { ...f.pulls, [k]: v } } : f));
+  const setPullShare = (k: keyof PullsSettings["split"], n: number) =>
+    setForm((f) => (f?.pulls ? { ...f, pulls: { ...f.pulls, split: { ...f.pulls.split, [k]: n } } } : f));
   const setPromotion = <K extends keyof PromotionInput>(k: K, v: PromotionInput[K]) =>
     setForm((f) => (f?.promotion ? { ...f, promotion: { ...f.promotion, [k]: v } } : f));
   const setSharing = <K extends keyof OverlapSharingSettings>(k: K, v: OverlapSharingSettings[K]) =>
@@ -434,6 +462,8 @@ export function SettingsSheet({
   const ls = form?.linkedin_sources;
   const cl = form?.aiark_clay_lists;
   const cs = form?.clay_search;
+  const pu = form?.pulls;
+  const puSum = pu ? Object.values(pu.split).reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0) : 0;
   const pr = form?.promotion;
   const prView = state?.value.promotion;
   const os = form?.overlap_sharing;
@@ -672,9 +702,98 @@ export function SettingsSheet({
                     checked={cs.people_company_lookup}
                     onChange={(v) => setClaySearch("people_company_lookup", v)}
                   />
+                  <p className="pt-1 text-[12.5px] font-medium">Run 2: people at a client&apos;s companies with no good lead yet</p>
+                  <div className="flex flex-wrap gap-3">
+                    <NumberField
+                      label="Days before a company is asked again"
+                      hint="After a company's round of roles ends, run 2 leaves it out this many days, 0 to 365."
+                      value={cs.at_companies.recheck_days}
+                      min={0}
+                      max={365}
+                      onChange={(n) => setAtCompanies("recheck_days", n)}
+                    />
+                    <NumberField
+                      label="Companies in one query"
+                      hint="Company web addresses one run-2 query asks about, 1 to 500. Clay takes 1,000 in a query, shared with the held records it leaves out."
+                      value={cs.at_companies.batch_ids}
+                      min={1}
+                      max={500}
+                      onChange={(n) => setAtCompanies("batch_ids", n)}
+                    />
+                    <NumberField
+                      label="Longest run-2 query"
+                      hint="Characters one run-2 query may hold, 1,000 to 30,000 (run 1 keeps the longest query above)."
+                      value={cs.at_companies.query_chars}
+                      min={1000}
+                      max={30000}
+                      onChange={(n) => setAtCompanies("query_chars", n)}
+                    />
+                  </div>
+                  <Switch
+                    label="Run 2 keeps to the client's own states"
+                    hint={
+                      cs.at_companies.state_guard
+                        ? "On: run 2 asks for people who live in the client's own states (a country its places hold whole counts whole)."
+                        : "Off: run 2 asks for people anywhere in the client's countries, every state counted; the area check after the pull still applies."
+                    }
+                    checked={cs.at_companies.state_guard}
+                    onChange={(v) => setAtCompanies("state_guard", v)}
+                  />
                   <p className="text-[12px] leading-relaxed text-muted-foreground">
                     Find Companies also needs company pulls on for the client; Find People needs people runs and company pulls on. Clay
                     returns no emails, so every person goes to the email finders. The Clay key is set on the enrich-worker only, never here.
+                  </p>
+                </Section>
+              )}
+
+              {pu && (
+                <Section>
+                  <Switch
+                    label="Pulls (the one pull on the Clay tab)"
+                    hint={
+                      pu.enabled
+                        ? "On: managers can start a client's one pull on the Clay tab: AI Ark's and Clay's company searches, then Clay's people in the client's places (run 1), then people at its companies with no good lead yet (run 2). Each stage still needs the client's own switches above. It never reads the lead runs' switch."
+                        : "Off: no pull starts from the Clay tab, and a pull going starts no further stage (a search going finishes)."
+                    }
+                    checked={pu.enabled}
+                    onChange={(v) => setPulls("enabled", v)}
+                  />
+                  <div className="flex flex-wrap gap-3">
+                    <NumberField
+                      label="Default size"
+                      hint="The size the Pull card starts at, 1 to 50,000: Clay search results plus AI Ark companies, the most a pull uses."
+                      value={pu.size}
+                      min={1}
+                      max={50000}
+                      onChange={(n) => setPulls("size", n)}
+                    />
+                    <NumberField
+                      label="Hours run 2 waits for the first pass"
+                      hint="After run 1 ends, run 2 waits for the new companies' first pass at most this long, 1 to 48."
+                      value={pu.first_pass_hours}
+                      min={1}
+                      max={48}
+                      onChange={(n) => setPulls("first_pass_hours", n)}
+                    />
+                  </div>
+                  <Field label="Sizes offered" hint="1 to 8 sizes from 1 to 50,000, each larger than the one before. A manager can still type any size.">
+                    {/* Split on spaces and semicolons, never on commas: "1,000" is one size. */}
+                    <TagInput
+                      values={pu.presets.map((n) => (Number.isFinite(n) ? String(n) : "?"))}
+                      onChange={(v) => setPulls("presets", sizesIn(v))}
+                      placeholder="Add a size"
+                      maxTags={8}
+                      splitOn={/[\s;]+/}
+                    />
+                  </Field>
+                  <div className="flex flex-wrap gap-3">
+                    {PULL_SPLIT_FIELDS.map((f) => (
+                      <NumberField key={f.key} label={f.label} value={pu.split[f.key]} min={0} max={100} onChange={(n) => setPullShare(f.key, n)} />
+                    ))}
+                  </div>
+                  <p className={puSum === 100 ? "text-[12px] leading-relaxed text-muted-foreground" : "text-[12px] leading-relaxed text-destructive"}>
+                    The split of one size over the four stages, in whole per cents adding to 100 (now {puSum}). A share of 0 skips its stage; what
+                    rounding leaves goes to the Clay stage with the largest share, and Clay results a stage leaves unused pass on to the next.
                   </p>
                 </Section>
               )}

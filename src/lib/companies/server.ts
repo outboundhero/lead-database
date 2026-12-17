@@ -17,6 +17,7 @@ import {
 } from "../../../scripts/lib/enrich/settings.mjs";
 import { backfillFrom, cleanDatabaseBackfill } from "../../../scripts/lib/backfill/settings.mjs";
 import { cleanNewLeadBatches, newLeadBatchesFrom } from "../../../scripts/lib/new-leads/settings.mjs";
+import { cleanClientRuns, clientRunsFrom } from "../../../scripts/lib/client-runs/settings.mjs";
 import { questionSettingsFrom } from "../../../scripts/lib/questions/settings.mjs";
 import { competitorsFor, geo, modes } from "@/lib/aiark/server";
 import type { RowStatus, WorkerState } from "@/lib/enrich/types";
@@ -50,6 +51,7 @@ import {
   type PipelineSettings,
   type PipelineView,
   type PromotionInput,
+  type PullsSettings,
   type QuestionVariablesInput,
   type QuestionVariablesSettings,
   type SettingsInput,
@@ -190,7 +192,9 @@ export function companyPlanView(...args: Parameters<typeof companyPlan>): Compan
  * worker's settingsFrom does not know it; question_variables: 139, read by
  * scripts/lib/questions/settings.mjs, for the same reason; new_lead_batches:
  * 153, read by scripts/lib/new-leads/settings.mjs, for the same reason;
- * clay_search: 158, the Clay searches' switch, seeded off).
+ * clay_search: 158, the Clay searches' switch, seeded off; client_runs: 156,
+ * of which the sheet reads and edits only a manager's pull, 161's
+ * triggers.pull and pull block, read by scripts/lib/client-runs/settings.mjs).
  * new_client_lists (2026-12-16, scripts/lib/enrich/new-client-lists.mjs: the
  * worker's sweep that puts new Active clients on five of these rows' client
  * lists) is deliberately not one of them: the sheet never reads or writes it,
@@ -199,7 +203,7 @@ export function companyPlanView(...args: Parameters<typeof companyPlan>): Compan
 const SETTING_KEYS = [
   "company_pipeline", "people_pipeline", "personalisation", "spend_caps", "models", "linkedin_sources", "promotion",
   "overlap_sharing", "weekly_topup", "never_contact_inboxes", "database_backfill", "question_variables", "new_lead_batches",
-  "aiark_clay_lists", "clay_search",
+  "aiark_clay_lists", "clay_search", "client_runs",
 ];
 /** The largest pull in the settings, the size of one part of a pull: aiark_company_runs.size_requested takes at most 10,000. */
 export const PULL_SIZE_LIMIT = 10_000;
@@ -284,7 +288,15 @@ export function normalizeSettings(rows: { key: string; value: unknown }[]): Pipe
     question_variables: questionVariablesOf(rows),
     // And new_lead_batches before 153.
     new_lead_batches: newLeadBatchesOf(rows),
+    // A manager's pull (161): on, and the pull block's defaults, while the row lacks them.
+    pulls: pullsOf(rows),
   };
+}
+
+/** A manager's pull as clientRunsFrom reads it from client_runs (its switch and the pull block), its lists copied. */
+function pullsOf(rows: { key: string; value: unknown }[]): PullsSettings {
+  const r = clientRunsFrom(rows);
+  return { enabled: r.triggers.pull, size: r.pull.size, presets: [...r.pull.presets], split: { ...r.pull.split }, first_pass_hours: r.pull.first_pass_hours };
 }
 
 /** new_lead_batches as newLeadBatchesFrom reads it, its lists copied. */
@@ -398,6 +410,8 @@ type SettingsRows = {
   database_backfill?: Record<string, unknown>;
   question_variables?: Record<string, unknown>;
   new_lead_batches?: Record<string, unknown>;
+  /** Only when the sheet sent a manager's pull and it changes: the lead runs' own fields in the row kept as stored. */
+  client_runs?: Record<string, unknown>;
 };
 /** LinkedIn people runs: the most people bought at one company (D-P4-6), as settingsFrom reads it. */
 const PEOPLE_PER_COMPANY_MAX = 100;
@@ -420,7 +434,12 @@ const PEOPLE_PER_COMPANY_MAX = 100;
  * client list), written only when it changes; its first save makes its row.
  * So is clay_search (158, the Clay searches: the switch, its client list and
  * its numbers, checked by settings.mjs cleanClaySearch): a field left out
- * keeps what is stored, and the row is written only when it changes.
+ * keeps what is stored, and the row is written only when it changes. So is
+ * pulls (161, a manager's one pull on the Clay tab: client_runs.triggers.pull
+ * and the pull block, checked by scripts/lib/client-runs/settings.mjs
+ * cleanClientRuns): a field left out keeps what is stored, only those keys are
+ * written (the lead runs' switch, triggers, steps and the rest of the row stay
+ * as stored), and only when they change.
  */
 export function cleanSettingsInput(
   input: unknown,
@@ -610,6 +629,32 @@ export function cleanSettingsInput(
     if (v.value) newLeads = v.value as NewLeadBatchesSettings;
     else errors.push(...v.errors);
   }
+  // A manager's pull (client_runs, 161): its switch and its numbers, checked by scripts/lib/client-runs/settings.mjs
+  // cleanClientRuns over the row as stored; only triggers.pull and the pull block are taken from the sheet.
+  let pulls: PullsSettings | null = null;
+  if (body.pulls !== undefined) {
+    const raw = body.pulls;
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      errors.push("Pulls: must be the switch, the default size, the sizes offered, the split and the hours run 2 waits.");
+    } else {
+      // A field left out keeps what is stored (cleanClientRuns merges over the row); one sent must be valid.
+      const pl = raw as Record<string, unknown>;
+      const switchOk = pl.enabled === undefined || typeof pl.enabled === "boolean";
+      if (!switchOk) errors.push("Pulls must be on or off.");
+      const v = cleanClientRuns(
+        {
+          ...(typeof pl.enabled === "boolean" ? { triggers: { pull: pl.enabled } } : {}),
+          pull: { size: pl.size, presets: pl.presets, split: pl.split, first_pass_hours: pl.first_pass_hours },
+        },
+        { previous: stored.client_runs ?? null }
+      );
+      if (!v.value) errors.push(...v.errors);
+      else if (switchOk) {
+        const p = v.value.pull;
+        pulls = { enabled: v.value.triggers.pull === true, size: p.size, presets: [...p.presets], split: { ...p.split }, first_pass_hours: p.first_pass_hours };
+      }
+    }
+  }
   if (errors.length) return { value: null, errors, changes: [] };
 
   const changes: string[] = [];
@@ -792,6 +837,20 @@ export function cleanSettingsInput(
     newLeadsChanged = changes.length > beforeNewLeads;
   }
 
+  const beforePulls = changes.length;
+  let pullsChanged = false;
+  if (pulls) {
+    const u0 = current.pulls;
+    const splitText = (v: PullsSettings["split"]) =>
+      `${v.aiark_companies}% AI Ark companies, ${v.clay_companies}% Clay companies, ${v.run1}% run 1, ${v.run2}% run 2`;
+    diff("pulls (the one pull on the Clay tab)", u0.enabled, pulls.enabled, said);
+    diff("a pull's default size", u0.size, pulls.size, fmt);
+    diff("the sizes a pull offers", u0.presets, pulls.presets, (v: number[]) => v.map(fmt).join(", "));
+    diff("a pull's split", u0.split, pulls.split, splitText);
+    diff("the most hours run 2 waits for the first pass", u0.first_pass_hours, pulls.first_pass_hours, fmt);
+    pullsChanged = changes.length > beforePulls;
+  }
+
   const storedModels = obj(stored.models);
   const models: Record<string, unknown> = { ...storedModels };
   for (const { step, m } of steps) {
@@ -835,6 +894,16 @@ export function cleanSettingsInput(
       ...(backfill && backfillChanged ? { database_backfill: { ...obj(stored.database_backfill), ...backfill } } : {}),
       ...(question && questionChanged ? { question_variables: { ...obj(stored.question_variables), ...question } } : {}),
       ...(newLeads && newLeadsChanged ? { new_lead_batches: { ...obj(stored.new_lead_batches), ...newLeads } } : {}),
+      // Only the pull trigger and the pull block: the lead runs' switch, triggers, steps and the rest stay as stored.
+      ...(pulls && pullsChanged
+        ? {
+            client_runs: {
+              ...obj(stored.client_runs),
+              triggers: { ...obj(obj(stored.client_runs).triggers), pull: pulls.enabled },
+              pull: { ...obj(obj(stored.client_runs).pull), size: pulls.size, presets: pulls.presets, split: pulls.split, first_pass_hours: pulls.first_pass_hours },
+            },
+          }
+        : {}),
     },
     errors,
     changes,
@@ -905,6 +974,7 @@ export function settingsInputOf(v: PipelineSettings): SettingsInput {
       exclude_tags: [...v.new_lead_batches.exclude_tags],
       days: [...v.new_lead_batches.days],
     },
+    pulls: { ...v.pulls, presets: [...v.pulls.presets], split: { ...v.pulls.split } },
   };
 }
 

@@ -5,7 +5,7 @@ import Link from "next/link";
 import { ChevronDown, ChevronRight, ExternalLink, Loader2, Search, ShoppingCart, Square, Table2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import type { ClayKind } from "@/lib/clay/types";
+import type { ClayKind, ClayWho } from "@/lib/clay/types";
 import type { ClientRunStepStatus } from "@/lib/client-runs/types";
 import { STEP_STATUS_LABEL } from "@/lib/client-runs/words";
 import type { MapsButtonState, MapsRunView, PullHistoryEntry, PullPlanAnswer, PullProgressView, PullStageView } from "@/lib/pull/types";
@@ -13,6 +13,7 @@ import {
   actionAllowed,
   askLines,
   bareReason,
+  clayLinkOf,
   type CostBox,
   entryTone,
   entryUsed,
@@ -70,8 +71,9 @@ export function Section({ title, sub, right, children, className }: { title: str
 /**
  * The Pull card's three rows (the company searches side by side, run 1, run 2): each stage with its chip (Will run,
  * Waits, Skipped), what it would use and why it waits or is skipped, and a fold with what it asks. The Clay stages'
- * folds open the Clay tab's Find sheets (what Clay is asked in full, and the client's places and keywords for it);
- * AI Ark's points to its filters and its Count matches on the AI Ark tab.
+ * folds open the Clay tab's Find sheets at the stage's own view (clayLinkOf: Find Companies; Find People in the
+ * client's places for run 1, at its companies for run 2); AI Ark's points to its filters and its Count matches on
+ * the AI Ark tab.
  */
 export function StageList({
   answer,
@@ -81,7 +83,7 @@ export function StageList({
   answer: Pick<PullPlanAnswer, "tag" | "plan" | "settings">;
   /** The AI Ark tab's Pull companies section for the client (its company filters and Count matches). */
   aiArkLink: string;
-  onOpenClay?: (kind: ClayKind) => void;
+  onOpenClay?: (kind: ClayKind, who: ClayWho) => void;
 }) {
   const rows = stageRows(answer);
   if (!rows.length) return null;
@@ -102,13 +104,13 @@ export function StageList({
   );
 }
 
-function StageLine({ stage, tag, aiArkLink, onOpenClay }: { stage: PullStageView; tag: string; aiArkLink: string; onOpenClay?: (kind: ClayKind) => void }) {
+function StageLine({ stage, tag, aiArkLink, onOpenClay }: { stage: PullStageView; tag: string; aiArkLink: string; onOpenClay?: (kind: ClayKind, who: ClayWho) => void }) {
   const [open, setOpen] = useState(false);
   const chip = stageChip(stage);
   const asks = askLines(stage, tag);
   // Run 2 with no company ready now still runs (the pull's own companies join after their first pass): its reason is a note.
   const note = stage.will === "run" ? stage.reason : null;
-  const clayKind: ClayKind | null = stage.stage === "clay_companies" ? "companies" : stage.stage === "aiark_companies" ? null : "people";
+  const clay = clayLinkOf(stage.stage);
   return (
     <div className="text-[12.5px]" data-stage={stage.stage}>
       <div className="flex flex-wrap items-center gap-2">
@@ -118,7 +120,7 @@ function StageLine({ stage, tag, aiArkLink, onOpenClay }: { stage: PullStageView
       </div>
       {stage.will !== "run" && stage.reason && <p className={cn("mt-0.5", stage.will === "wait" ? "text-[var(--warning)]" : "text-muted-foreground")}>{bareReason(stage.reason)}</p>}
       {note && <p className="mt-0.5 text-muted-foreground">{note}</p>}
-      {(asks.length > 0 || clayKind || stage.stage === "aiark_companies") && (
+      {(asks.length > 0 || clay || stage.stage === "aiark_companies") && (
         <button type="button" className="mt-1 flex items-center gap-1 text-[12px] font-medium text-primary" onClick={() => setOpen(!open)} aria-expanded={open}>
           {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           What it asks
@@ -136,13 +138,11 @@ function StageLine({ stage, tag, aiArkLink, onOpenClay }: { stage: PullStageView
               <ExternalLink className="size-3" /> Its company filters, and Count matches, on the AI Ark tab
             </Link>
           ) : (
-            clayKind &&
+            clay &&
             onOpenClay && (
-              <button type="button" className="inline-flex items-center gap-1 font-medium text-primary hover:underline" onClick={() => onOpenClay(clayKind)}>
+              <button type="button" className="inline-flex items-center gap-1 font-medium text-primary hover:underline" onClick={() => onOpenClay(clay.kind, clay.who)}>
                 <Search className="size-3" />
-                {clayKind === "companies"
-                  ? "What Clay is asked in full, and the places and keywords: Find Companies (Clay)"
-                  : "What Clay is asked in full, and the places and keywords: Find People (Clay)"}
+                {clay.words}
               </button>
             )
           )}

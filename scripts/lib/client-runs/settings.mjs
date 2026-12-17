@@ -160,7 +160,7 @@ const TRIGGER_OFF = {
   run_now: "Run now is off, so nothing was started. An admin can switch it on in the settings.",
   scheduled: "The 1st and 15th runs are off, so nothing was started. An admin can switch them on in the settings.",
   onboarding: "Onboarding runs are off, so nothing was started. An admin can switch them on in the settings.",
-  pull: "Pulls are off, so nothing was started. An admin can switch them on in the settings.",
+  pull: "Pulls are off, so nothing was started. An admin can switch them on in the pipeline settings (Settings on the Companies tab, under Pulls).",
 };
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);

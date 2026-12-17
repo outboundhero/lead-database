@@ -534,7 +534,9 @@ function partPull() {
     [undefined, null, "x", [], {}, { pull: true }, { pull: "false" }, { pull: 0 }, { pull: null }].every((t) => pullOf(t) === true) && pullOf({ pull: false }) === false);
   const off = clientRunsFrom({ enabled: true, triggers: { run_now: true, pull: false } });
   check("triggers.pull false refuses a pull in words, with the master switch on or off; Run now is untouched by it",
-    same(triggerRefusal(off, "pull"), { code: "trigger_off", reason: "Pulls are off, so nothing was started. An admin can switch them on in the settings." }) &&
+    same(triggerRefusal(off, "pull"), {
+      code: "trigger_off", reason: "Pulls are off, so nothing was started. An admin can switch them on in the pipeline settings (Settings on the Companies tab, under Pulls).",
+    }) &&
       triggerRefusal(clientRunsFrom({ enabled: false, triggers: { pull: false } }), "pull")?.code === "trigger_off" && triggerRefusal(off, "run_now") === null);
   check("the master switch on with Run now off refuses Run now and no pull",
     triggerRefusal(clientRunsFrom({ enabled: true }), "pull") === null && triggerRefusal(clientRunsFrom({ enabled: true }), "run_now")?.code === "trigger_off");
@@ -2230,10 +2232,11 @@ const UC = tag("UC"); // run 1's share 0: run 2 alone, after the first pass's mo
 const UD = tag("UD"); // how run 1 ended: no run 2 after the reserve or a switch; run 2 after an error
 const UE = tag("UE"); // cancel while the company searches, run 1 and run 2's wait go
 const UG = tag("UG"); // a demo pull while the live workspace is paused
+const UF = tag("UF"); // run 2's start refused by something that clears by itself (its companies not counted in time): its wait, its line, its deadline
 const UX = tag("UX"); // churned
 const UY = tag("UY"); // its churn date near
 const UZ = tag("UZ"); // on no list: nothing would run
-const U_TAGS = [UA, UB, UC, UD, UE, UG, UX, UY, UZ];
+const U_TAGS = [UA, UB, UC, UD, UE, UF, UG, UX, UY, UZ];
 /** A made-up live Clay workspace (its clay_quota row removed at the end). */
 const U_LIVE_WS = "crtest-live-workspace";
 const PULL_CAPS = Object.freeze([...WORKER_CAPS, "clay_at_companies", PULL_CAPABILITY]);
@@ -2302,7 +2305,7 @@ const uPeoplePulls = (t) => all(`SELECT * FROM clay_runs WHERE client_tag = $1 A
 async function partU() {
   const tx = createDemoTransport({ companiesPerPlace: 40 });
   const cf = demoClient(tx);
-  for (const [t, city] of [[UA, "Quincy"], [UB, "Moline"], [UC, "Ottawa"], [UD, "Dixon"], [UE, "Mendota"], [UG, "Canton"], [UX, "Paris"], [UY, "Olney"], [UZ, "Salem"]]) {
+  for (const [t, city] of [[UA, "Quincy"], [UB, "Moline"], [UC, "Ottawa"], [UD, "Dixon"], [UE, "Mendota"], [UF, "Galena"], [UG, "Canton"], [UX, "Paris"], [UY, "Olney"], [UZ, "Salem"]]) {
     await addReceiver(t, [IL(city)]);
     await addClayLists(t, city);
   }
@@ -2354,7 +2357,7 @@ async function partU() {
         nothing: "409:nothing_to_run", changed: "409:changed",
       }), JSON.stringify(codes));
     check("... in plain words",
-      r.size0.error === "size must be a whole number from 1 to 50,000" && r.off.error === "Pulls are off, so nothing was started. An admin can switch them on in the settings." &&
+      r.size0.error === "size must be a whole number from 1 to 50,000" && r.off.error === "Pulls are off, so nothing was started. An admin can switch them on in the pipeline settings (Settings on the Companies tab, under Pulls)." &&
         r.churned.error.startsWith(`${UX} has churned (its status is Churned), so nothing was started: a pull would spend Clay's results and AI Ark's credits`) &&
         /^CRTEST_UY's churn date \d{4}-\d\d-\d\d is past or within 15 days, so nothing was started/.test(r.churning.error) &&
         r.offline.error === "Pulls can't start yet: the service that runs them is off, so nothing was started." &&
@@ -2656,6 +2659,102 @@ async function partU() {
         !(await issuesOf(ug.id)).some((i) => i.code === "clay_paused" && i.state === "open"), JSON.stringify([sg.companies_linkedin.status, sg.companies_linkedin.reason]));
     await inTx((c) => cancelClientRun(c, { runId: ug.id, byName }));
 
+    section("U10. Run 2's start refused by something that clears by itself (its companies not counted in time): it waits, tried again every 5 minutes, with a line for our team; cleared, it starts; never past its deadline");
+    await setSplit(split4u(0, 0, 50, 50));
+    await uReady(UF, 3);
+    const pullServerU = await LOADER.srcModule("lib/pull/server.ts");
+    /** A look while another session holds the asks table: run 2's companies read meets its own limit (300 ms here), not counted. */
+    const notCountedLook = async (id) => {
+      const locker = await pool.connect();
+      try {
+        await locker.query("BEGIN");
+        await locker.query("LOCK TABLE clay_company_asks IN ACCESS EXCLUSIVE MODE");
+        // Let go within 5 s whatever the look does: only the companies read, with its own limit, should meet the lock.
+        const letGo = setTimeout(() => void locker.query("ROLLBACK").catch(() => {}), 5_000);
+        try {
+          return await look(id, { atCompaniesTimeoutMs: 300 });
+        } finally {
+          clearTimeout(letGo);
+        }
+      } finally {
+        await locker.query("ROLLBACK").catch(() => {});
+        locker.release();
+      }
+    };
+    /** A pull of UF's brought to run 2's start: run 1 done, the people step in run 2's wait with nothing in work. */
+    const toRun2 = async () => {
+      const { run } = await pullNow(UF, 100);
+      await look(run.id);
+      const p1 = (await uPeoplePulls(UF)).find((y) => y.filters?.client_run?.id === run.id);
+      await uEndPull(p1.id, { status: "done", code: "done", why: "All matches pulled: Clay had no more people for these searches." });
+      await look(run.id);
+      return run;
+    };
+    const atPulls = async (id) => (await uPeoplePulls(UF)).filter((y) => y.filters?.client_run?.id === id && y.filters?.phase === "at_companies");
+    const notCounted = async (id) => (await issuesOf(id)).find((i) => i.code === "not_counted");
+    const uf1 = await toRun2();
+    let sf = await stepsOf(uf1.id);
+    check("run 1 done: run 2's wait (no company search in this pull: nothing to wait for)", pullLinks(sf.people_linkedin).phase === "gate", sf.people_linkedin.reason);
+    await notCountedLook(uf1.id);
+    sf = await stepsOf(uf1.id);
+    let Lf = pullLinks(sf.people_linkedin);
+    const line1 = await notCounted(uf1.id);
+    const pf = await inTx((c) => pullServerU.pullProgress(c, uf1.id));
+    check("its companies not counted in time at run 2's start: run 2 waits (the step running, in its wait), no pull made, the next try in 5 minutes and its deadline said; a line for our team; the button row says it waits",
+      sf.people_linkedin.status === "running" && Lf.phase === "gate" && sf.people_linkedin.reason_code === "not_counted" &&
+        new RegExp(`^Run 2 waits: ${UF}'s companies could not be counted in time\\. It is tried again every 5 minutes until \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC; if it has not cleared by then, run 2 is not started\\.$`).test(sf.people_linkedin.reason) &&
+        Lf.gate?.retry?.code === "not_counted" && Lf.gate.retry.tries === 1 && Date.parse(Lf.gate.retry.next_at) - Date.now() > 4 * 60_000 && (await atPulls(uf1.id)).length === 0 &&
+        line1?.owner === "our_team" && line1.state === "open" && line1.severity === "blocking" && line1.auto_retry === true &&
+        line1.message === `Run 2 waits: ${UF}'s companies could not be counted in time.` && pf?.stages[3]?.state === "waiting" && pf.stages[3].text === sf.people_linkedin.reason,
+      JSON.stringify({ step: [sf.people_linkedin.status, sf.people_linkedin.reason_code, sf.people_linkedin.reason], retry: Lf.gate?.retry, line: line1, stage: pf?.stages[3] }));
+    await look(uf1.id);
+    sf = await stepsOf(uf1.id);
+    check("a look before its next try asks nothing: still waiting on the same try, no pull",
+      pullLinks(sf.people_linkedin).gate?.retry?.tries === 1 && sf.people_linkedin.reason_code === "not_counted" && (await atPulls(uf1.id)).length === 0,
+      JSON.stringify(pullLinks(sf.people_linkedin).gate));
+    await pool.query(`UPDATE client_run_steps SET links = jsonb_set(links, '{pull,gate,retry,next_at}', to_jsonb($2::text)) WHERE id = $1`, [
+      sf.people_linkedin.id,
+      new Date(Date.now() - 1_000).toISOString(),
+    ]);
+    await notCountedLook(uf1.id);
+    sf = await stepsOf(uf1.id);
+    check("its next try due and still not counted: the same wait and deadline, the second try, one line",
+      pullLinks(sf.people_linkedin).gate?.retry?.tries === 2 && pullLinks(sf.people_linkedin).gate.retry.until === Lf.gate.retry.until &&
+        (await issuesOf(uf1.id)).filter((i) => i.code === "not_counted").length === 1 && (await atPulls(uf1.id)).length === 0, JSON.stringify(pullLinks(sf.people_linkedin).gate));
+    await pool.query(`UPDATE client_run_steps SET links = jsonb_set(links, '{pull,gate,retry,next_at}', to_jsonb($2::text)) WHERE id = $1`, [
+      sf.people_linkedin.id,
+      new Date(Date.now() - 1_000).toISOString(),
+    ]);
+    await look(uf1.id);
+    sf = await stepsOf(uf1.id);
+    const started2 = await atPulls(uf1.id);
+    check("its next try due, the companies counted now: run 2 starts (the client's 3 ready companies), the line marked fixed",
+      started2.length === 1 && started2[0].filters?.companies?.asked === 3 && pullLinks(sf.people_linkedin).phase === "run2" && (await notCounted(uf1.id))?.state === "fixed",
+      JSON.stringify({ phase: pullLinks(sf.people_linkedin).phase, reason: sf.people_linkedin.reason, line: await notCounted(uf1.id) }));
+    await inTx((c) => cancelClientRun(c, { runId: uf1.id, byName }));
+    const uf2 = await toRun2();
+    await notCountedLook(uf2.id);
+    sf = await stepsOf(uf2.id);
+    check("a second pull of the client's: refused the same way at run 2's start, waiting", pullLinks(sf.people_linkedin).gate?.retry?.tries === 1, sf.people_linkedin.reason);
+    // The first-pass wait ended 2 hours ago (its 6 hours from 8 hours ago), the first refusal 2 hours ago: its hour is over.
+    const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString();
+    await pool.query(
+      `UPDATE client_run_steps SET links = jsonb_set(jsonb_set(jsonb_set(links, '{pull,gate,since}', to_jsonb($2::text)), '{pull,gate,retry,since}', to_jsonb($3::text)),
+                                     '{pull,gate,retry,next_at}', to_jsonb($4::text)) WHERE id = $1`,
+      [sf.people_linkedin.id, hoursAgo(8), hoursAgo(2), hoursAgo(0.01)]
+    );
+    const closedF = await notCountedLook(uf2.id);
+    sf = await stepsOf(uf2.id);
+    const line3 = await notCounted(uf2.id);
+    const openF = (await one(`SELECT count(*)::int AS n FROM client_runs WHERE client_tag = $1 AND status = ANY($2::text[])`, [UF, [...OPEN_STATUSES]])).n;
+    check("past its deadline and still not counted: the step ends with run 1's end and why run 2 was not started, the line kept for our team, and the pull closes (the client's one open run with it)",
+      sf.people_linkedin.status === "done" && sf.people_linkedin.reason_code === "not_counted" &&
+        new RegExp(`^Run 1: Done: All matches pulled: .* Run 2 was not started: ${UF}'s companies could not be counted in time\\. It was tried again from \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC to \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC, and it did not clear\\.$`).test(sf.people_linkedin.reason) &&
+        line3?.state === "open" && line3.owner === "our_team" && line3.severity === "partial" && (await atPulls(uf2.id)).length === 0 &&
+        closedF?.status === "done" && /1 thing with our team/.test(closedF.note ?? "") && openF === 0,
+      JSON.stringify({ step: [sf.people_linkedin.status, sf.people_linkedin.reason], line: line3, run: closedF && [closedF.status, closedF.note], openF }));
+    await setSplit(split4u(20, 20, 30, 30));
+
     section("U9. The worker's part");
     const ws = source("scripts/enrich-worker.mjs");
     check("the worker lists client_runs_pull beside client_runs, so the click is refused on an older worker",
@@ -2799,7 +2898,8 @@ async function partV() {
     check("why the button can't start, in words: a worker without pulls, no worker, pulls switched off",
       old.blockers.includes("The worker running now doesn't do pulls yet. Deploy the latest worker.") && none.worker === null &&
         none.blockers.includes("No enrichment worker has run yet, so no pull can start.") && offB.settings.on === false &&
-        offB.blockers.includes("Pulls are off. An admin can switch them on in the settings."), JSON.stringify([old.blockers, none.blockers, offB.blockers]));
+        offB.blockers.includes("Pulls are off. An admin can switch them on in the pipeline settings (Settings on the Companies tab, under Pulls)."),
+      JSON.stringify([old.blockers, none.blockers, offB.blockers]));
 
     section("V3. POST /api/pull: the click's refusals through the route, each in words with its code, nothing written");
     const r = {};
@@ -2860,6 +2960,12 @@ async function partV() {
     check("a second click: 409 already_open with the pull going, saying so, nothing made",
       again.status === 409 && again.body.code === "already_open" && again.body.run?.id === va.id && again.body.error === `A pull of ${VA}'s is already going, so nothing new was started: one at a time.` &&
         (await runsOf(VA)) === 1 && T.audits.length === 1, JSON.stringify(again.body));
+    const runNowRoute = (await LOADER.route("client-runs")).POST;
+    const runNowOpen = [await LOADER.call(runNowRoute, { body: { tag: VA, mode: "preview" } }), await LOADER.call(runNowRoute, { body: { tag: VA, mode: "live" } })];
+    check("Run now while the pull holds the client's one open run: 409 already_open with the pull, named a pull from the Clay tab (never a lead run), nothing made, no audit line",
+      runNowOpen.every((x) => x.status === 409 && x.body.code === "already_open" && x.body.run?.id === va.id && x.body.run.trigger === "pull" &&
+        x.body.error === `${VA} has a pull going (from the Clay tab), so nothing new was started: one run per client at a time.`) && (await runsOf(VA)) === 1 && T.audits.length === 1,
+      JSON.stringify(runNowOpen.map((x) => x.body)));
     const open0 = (await plan({ tag: VA, mode: "demo" })).body;
     check("the plan while it is open: the run, its stages not started yet, the button saying one at a time, the links",
       open0.open?.id === va.id && open0.progress?.run.id === va.id && same(open0.progress.stages.map((s) => [s.stage, s.state]), [

@@ -154,6 +154,25 @@ export const TRIGGER_LABEL: Record<ClientRunTrigger, string> = {
 
 export const MODE_LABEL: Record<ClientRunMode, string> = { preview: "Preview", live: "Live" };
 
+/**
+ * What Run now says when the client has a run open already (one open run per client, of any trigger: a pull from
+ * the Clay tab holds it as a lead run does), so nothing new was started. `going`: the dialog's line above the run.
+ */
+export function alreadyOpenWords(run: { tag: string; trigger: ClientRunTrigger; mode: ClientRunMode }): { error: string; going: string } {
+  if (run.trigger === "pull") {
+    return {
+      error: `${run.tag} has a pull going (from the Clay tab), so nothing new was started: one run per client at a time.`,
+      going: `${run.tag} has a pull going (from the Clay tab).`,
+    };
+  }
+  return run.mode === "preview"
+    ? {
+        error: `A preview of ${run.tag}'s lead run is being planned, so nothing new was started. It is ready within about a minute.`,
+        going: `A preview of ${run.tag}'s lead run is being planned.`,
+      }
+    : { error: `${run.tag} already has a lead run going, so nothing new was started: one run per client at a time.`, going: `${run.tag} already has a lead run going.` };
+}
+
 export const OWNER_LABEL: Record<IssueOwner, string> = { you: "For you", our_team: "With our team", vendor: "Waiting on a vendor" };
 
 /** An engine run's status (AI Ark tab pulls, company pulls, people runs, push batches), in a few words. */

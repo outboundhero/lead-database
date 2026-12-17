@@ -195,6 +195,24 @@ export interface PipelineSettings {
   question_variables: QuestionVariablesSettings;
   /** New-lead batches (migration 153), as scripts/lib/new-leads/settings.mjs newLeadBatchesFrom reads them. Ships off. */
   new_lead_batches: NewLeadBatchesSettings;
+  /** A manager's one pull on the Clay tab (client_runs, 161), as scripts/lib/client-runs/settings.mjs clientRunsFrom reads it. */
+  pulls: PullsSettings;
+}
+
+/**
+ * A manager's pull (the one pull on the Clay tab; client_runs.triggers.pull and client_runs.pull, 161, not seeded: a
+ * missing key reads as its default), as the settings sheet shows and saves it: on unless switched off; the size the
+ * Pull card starts at and the sizes it offers (1 to 50,000 each, Clay search results plus AI Ark companies; 1 to 8
+ * sizes, each larger than the one before); the split of the one size over its four stages (whole per cents adding to
+ * 100: a share of 0 skips its stage); and the most hours run 2 waits for the new companies' first pass (1 to 48).
+ * The lead runs' own fields in that row are never edited here.
+ */
+export interface PullsSettings {
+  enabled: boolean;
+  size: number;
+  presets: number[];
+  split: { aiark_companies: number; clay_companies: number; run1: number; run2: number };
+  first_pass_hours: number;
 }
 
 /**
@@ -452,6 +470,8 @@ export interface SettingsInput {
   question_variables?: QuestionVariablesInput;
   /** Optional: left out, what is stored is kept; first_batch is always set by the save, never taken from here. */
   new_lead_batches?: NewLeadBatchesSettings;
+  /** Optional: left out, what is stored is kept; written only when it changes, the rest of client_runs kept as stored. */
+  pulls?: PullsSettings;
 }
 
 // ── Runs, worker and counts ─────────────────────────────────────────────────

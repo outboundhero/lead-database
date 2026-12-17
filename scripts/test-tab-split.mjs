@@ -53,6 +53,13 @@
 //      the stages and what each asks, run 2's left-out words (refusals.mjs's), the
 //      cost box, the confirms, the click's body and answers, the Maps button in every
 //      state with its pace and its confirm, the history's pace, buttons and confirms
+//   L. the settings sheet's part for the pull and run 2 (C2 stage 9a): Pulls (the
+//      switch, the default size, the sizes offered, the split, run 2's wait) and run
+//      2's own numbers under the Clay searches (the days before a company is asked
+//      again, the companies in one query, its longest query, the state guard; its
+//      lead-run size stays out with 7b), each wired to what the save sends; and Run
+//      now's words while a pull holds the client's one open run (a pull, not a lead
+//      run: src/lib/client-runs/words.ts alreadyOpenWords, run for real)
 //
 // Placeholder tags and made-up numbers only: the repo is public.
 //
@@ -528,7 +535,7 @@ check("src/lib/clay/sheet.ts imports nothing but types and the Clay labels (cons
 // The sheet itself draws the choice and uses these words.
 check("the sheet: the choice only for Find People (radios, today's pull the default each time it opens), the Pull card keyed by it",
   claySheet.includes("{setup.kind === \"people\" && <WhoPicker tag={tag} who={who} onPick={setWho} />}") &&
-    claySheet.includes("const [who, setWho] = useState<ClayWho>(WHO_DEFAULT);") && claySheet.includes('role="radiogroup" aria-label="Who to look for"') &&
+    claySheet.includes("const [who, setWho] = useState<ClayWho>(initialWho ?? WHO_DEFAULT);") && claySheet.includes('role="radiogroup" aria-label="Who to look for"') &&
     claySheet.includes('role="radio"') && claySheet.includes("aria-checked={who === c.who}") && claySheet.includes("{WHO_CHOICES.map((c) => (") &&
     /<PullCard\s+key=\{who\}\s+setup=\{setup\}\s+who=\{who\}/.test(claySheet));
 check("... a Start sends startBody's body to its route, asks startConfirm's question, and is held by startRefusal's first reason",
@@ -728,7 +735,7 @@ check("the Pull button at the top (the table's client, else the bare one) and in
 check("the section mounted beside the two Find sheets, which stay: closing takes ?clay= out of the address; another client picked opens it for that one; a Clay stage's What it asks opens the client's Find sheet in its place; the finders with no key on the worker named",
   clay.includes('import { PullSectionSheet } from "@/components/pull/pull-section";') && clay.includes("<PullSectionSheet") && clay.includes("open={onePull.open}") &&
     clay.includes("tag={onePull.tag}") && clay.includes("onTag={(tag) => setOnePull({ open: true, tag })}") &&
-    clay.includes("if (onePull.tag) setClaySheet({ open: true, tag: onePull.tag, kind });") && clay.includes("missingFinders={worker?.online ? skippedKeys.map((k) => k.label) : []}") &&
+    clay.includes("if (onePull.tag) setClaySheet({ open: true, tag: onePull.tag, kind, who });") && clay.includes("missingFinders={worker?.online ? skippedKeys.map((k) => k.label) : []}") &&
     countOf(clay, 'sp.delete("clay");') === 2 && clay.includes("<ClaySearchSheet") && countOf(clay, "<Search /> Find companies (Clay)") === 2 &&
     countOf(clay, "<Search /> Find people (Clay)") === 2);
 
@@ -758,8 +765,17 @@ check("before a click: the stages (What it asks opens the Find sheets; AI Ark's 
   pcard.includes('<StageList answer={answer} aiArkLink={aiArkHref(tag, "pull-companies")} onOpenClay={onOpenClay} />') && pcard.includes("{answer.modes.demo.ready && (") &&
     pcard.includes("answer.settings.presets.map((n) =>") && pcard.includes("setSize(parseSize(e.target.value) ?? -1);") && pcard.includes("splitLine(shares, answer.settings.split)") &&
     pcard.includes("<CostBoxView box={box} />") && pcard.includes('const canClear = useHasPermission("admin");') &&
-    pcard.includes('postJson<{ cleared?: boolean }>("/api/clay/search/pause/clear", { mode })') && pparts.includes("onOpenClay(clayKind)") &&
-    pparts.includes("Its company filters, and Count matches, on the AI Ark tab"));
+    pcard.includes('postJson<{ cleared?: boolean }>("/api/clay/search/pause/clear", { mode })') && pparts.includes("onClick={() => onOpenClay(clay.kind, clay.who)}") &&
+    pparts.includes("const clay = clayLinkOf(stage.stage);") && pparts.includes("Its company filters, and Count matches, on the AI Ark tab"));
+check("each Clay stage's What it asks opens the client's Find sheet at the stage's own view: Find Companies; Find People in its places for run 1, at its companies for run 2 (never run 1's view); none for AI Ark's",
+  same(P.clayLinkOf("clay_companies"), { kind: "companies", who: "places", words: "What Clay is asked in full, and the places and keywords: Find Companies (Clay)" }) &&
+    same(P.clayLinkOf("run1"), { kind: "people", who: "places", words: "What Clay is asked in full, and the places and keywords: Find People (Clay)" }) &&
+    same(P.clayLinkOf("run2"), { kind: "people", who: "companies", words: "What Clay is asked in full, at its companies: Find People (Clay)" }) && P.clayLinkOf("aiark_companies") === null &&
+    clay.includes("const [claySheet, setClaySheet] = useState<{ open: boolean; tag: string | null; kind: ClayKind; who?: ClayWho }>(() => {") &&
+    clay.includes("initialWho={claySheet.who}") && claySheet.includes("initialWho?: ClayWho;") &&
+    claySheet.includes("{open && <Body key={`${kind}|${tag}|${initialWho ?? WHO_DEFAULT}`} kind={kind} tag={tag} onChanged={onChanged} initialWho={initialWho} />}") &&
+    countOf(clay, "setClaySheet({ open: true, tag: bareTag, kind: \"companies\" })") === 1 &&
+    source(SECTION).includes("onOpenClay: (kind: ClayKind, who: ClayWho) => void;") && pcard.includes("onOpenClay?: (kind: ClayKind, who: ClayWho) => void;"));
 check("the Maps pull beside the button: its state from GET /api/pull and GET /api/pull/maps (read at mapsPollMs), a click reads the dry run and asks with its words before the start; cancel through /api/pull/maps/cancel, offered only while connected",
   pcard.includes("setMaps(a.maps);") && pcard.includes("const mapsPull = useMapsPull(tag, maps, setMaps);") &&
     pcard.includes("<MapsPullButton state={maps} busy={mapsPull.busy} onClick={mapsPull.click} />") && pcard.includes("<MapsDetails state={maps}") &&
@@ -995,8 +1011,9 @@ check("not connected (GMAPS_UI_URL or MAPS_RUN_KEY missing on the web service): 
     same(P.mapsButtonView(mapsOf()), { disabled: false, label: "Maps pull", action: "preview", why: null }) &&
     [notConnected, blocked, mapsOf()].every((m) => P.mapsPollMs(m) === null) && P.mapsPollMs(null) === null);
 const openOf = (status) => mapsOf({ state: "open", label: `Maps pull: ${status}`, why: `Made-up words for ${status}.`, open: mapsRunOf(status) });
-check("open: a start still waiting for its answer may be sent again (the same request: never a second run) and is read every 30 s; preparing, scraping and delivering are disabled (one run a client), labelled with the status and read every 60 s, never more often than every 30 s",
-  same(P.mapsButtonView(openOf("starting")), { disabled: false, label: "Maps pull: starting", action: "again", why: "Made-up words for starting." }) && P.mapsPollMs(openOf("starting")) === 30000 &&
+check("open: a start still waiting for its answer is off (the poll sends it again, the same request, for 15 minutes, then settles it; a click never sends it: a new click is a new request) and is read every 30 s; preparing, scraping and delivering are off (one run a client), labelled with the status and read every 60 s, never more often than every 30 s",
+  same(P.mapsButtonView(openOf("starting")), { disabled: true, label: "Maps pull: starting", action: null, why: "Made-up words for starting." }) && P.mapsPollMs(openOf("starting")) === 30000 &&
+    !mapsButton.includes('"again"') && /if \(view\.disabled \|\| !view\.action\) return;\s*setBusy\("preview"\);/.test(mapsButton) &&
     ["preparing", "scraping", "delivering"].every((st) => same(P.mapsButtonView(openOf(st)), { disabled: true, label: `Maps pull: ${st}`, action: null, why: `Made-up words for ${st}.` }) &&
       P.mapsPollMs(openOf(st)) === 60000) && P.mapsPollMs({ ...openOf("scraping"), pollSeconds: 5 }) === 30000 &&
     P.mapsPollMs({ ...openOf("scraping"), connected: false, state: "not_connected" }) === 60000);
@@ -1053,6 +1070,43 @@ check("what an entry used, in one line; its chip's tone",
     P.entryUsed(entryOf({ used: { credits: 0, clayResults: 1 } })) === "Used 1 Clay search result." && P.entryTone(entryOf()) === "primary" &&
     P.entryTone(entryOf({ open: false, status: "done" })) === "success" && P.entryTone(entryOf({ open: false, status: "error" })) === "destructive" &&
     P.entryTone(entryOf({ open: false, status: "refused" })) === "warning" && P.entryTone(entryOf({ open: false, status: "cancelled" })) === "muted");
+
+// ── L. The settings sheet's part for the pull and run 2; Run now's words while a pull is open ──
+
+section("L. The settings sheet's Pulls and run 2's own numbers (C2 stage 9a); Run now's words while a pull holds the client's one open run");
+const companiesServer = source("src/lib/companies/server.ts");
+check("Pulls on the sheet: the switch, the default size (1 to 50,000), the sizes offered, the four shares with their sum, run 2's most hours (1 to 48), each set into what the save sends",
+  sheet.includes('label="Pulls (the one pull on the Clay tab)"') && sheet.includes("checked={pu.enabled}") && sheet.includes('onChange={(v) => setPulls("enabled", v)}') &&
+    sheet.includes('label="Default size"') && sheet.includes('onChange={(n) => setPulls("size", n)}') && sheet.includes("max={50000}") &&
+    sheet.includes('onChange={(v) => setPulls("presets", sizesIn(v))}') && sheet.includes("splitOn={/[\\s;]+/}") && sheet.includes('label="Hours run 2 waits for the first pass"') &&
+    sheet.includes('onChange={(n) => setPulls("first_pass_hours", n)}') && sheet.includes("max={48}") &&
+    sheet.includes("{PULL_SPLIT_FIELDS.map((f) => (") && sheet.includes("onChange={(n) => setPullShare(f.key, n)}") &&
+    ["aiark_companies", "clay_companies", "run1", "run2"].every((k) => sheet.includes(`{ key: "${k}", label: `)) && sheet.includes("(now {puSum})") &&
+    sheet.includes("...(v.pulls ? { pulls: { ...v.pulls, presets: [...v.pulls.presets], split: { ...v.pulls.split } } } : {}),"));
+check("run 2's own numbers under the Clay searches: the days before a company is asked again (0 to 365), the companies in one query (1 to 500), its longest query (1,000 to 30,000), the state guard; its lead-run size not on the sheet (7b)",
+  sheet.includes('onChange={(n) => setAtCompanies("recheck_days", n)}') && sheet.includes('onChange={(n) => setAtCompanies("batch_ids", n)}') &&
+    sheet.includes('onChange={(n) => setAtCompanies("query_chars", n)}') && sheet.includes('onChange={(v) => setAtCompanies("state_guard", v)}') &&
+    sheet.includes("value={cs.at_companies.recheck_days}") && sheet.includes("max={365}") && sheet.includes("max={500}") && sheet.includes("max={30000}") &&
+    !sheet.includes('setAtCompanies("run_size"') && sheet.includes("at_companies: { ...v.clay_search.at_companies }"));
+check("the save reads and writes a manager's pull through client_runs, checked by cleanClientRuns, only triggers.pull and the pull block written",
+  companiesServer.includes('"aiark_clay_lists", "clay_search", "client_runs",') && companiesServer.includes("pulls: pullsOf(rows),") &&
+    companiesServer.includes("const v = cleanClientRuns(") && companiesServer.includes("triggers: { ...obj(obj(stored.client_runs).triggers), pull: pulls.enabled },") &&
+    companiesServer.includes("pulls: { ...v.pulls, presets: [...v.pulls.presets], split: { ...v.pulls.split } },"));
+const RW = await loadTsWithMjs(RUN_WORDS);
+const RN = "src/components/client-runs/run-now.tsx";
+const runNow = source(RN);
+const runsRoute = source("src/app/api/client-runs/route.ts");
+check("Run now while a pull holds the client's one open run: named a pull (from the Clay tab), never a lead run; a lead run and its preview as before; the route, the toast and the dialog say the same",
+  same(RW.alreadyOpenWords({ tag: TG, trigger: "pull", mode: "live" }), {
+    error: `${TG} has a pull going (from the Clay tab), so nothing new was started: one run per client at a time.`,
+    going: `${TG} has a pull going (from the Clay tab).`,
+  }) &&
+    same(RW.alreadyOpenWords({ tag: TG, trigger: "run_now", mode: "live" }), {
+      error: `${TG} already has a lead run going, so nothing new was started: one run per client at a time.`, going: `${TG} already has a lead run going.`,
+    }) &&
+    RW.alreadyOpenWords({ tag: TG, trigger: "scheduled", mode: "preview" }).error === `A preview of ${TG}'s lead run is being planned, so nothing new was started. It is ready within about a minute.` &&
+    runsRoute.includes("return alreadyOpenWords(run).error;") && runNow.includes("toast.info(body.error ?? alreadyOpenWords(body.run).going);") &&
+    runNow.includes("<span className=\"font-medium\">{alreadyOpenWords(phase.run).going}</span>") && !runNow.includes("already has a lead run going"));
 
 console.log(`\n${count.passed} passed, ${count.failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
 process.exit(count.failed ? 1 : 0);

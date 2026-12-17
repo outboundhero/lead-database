@@ -74,6 +74,15 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     30,000 characters) and the state guard. A field left out keeps its
 //     stored value; written only when it changes. No Clay key is read or sent
 //     here.
+//     Also optional, left out = kept as stored: pulls (161, a manager's one
+//     pull on the Clay tab; client_runs, checked by
+//     scripts/lib/client-runs/settings.mjs cleanClientRuns): the switch
+//     (client_runs.triggers.pull, on unless stored false), the default size
+//     and the sizes offered (1 to 50,000; 1 to 8, each larger than the one
+//     before), the split over its four stages (whole per cents adding to 100)
+//     and the most hours run 2 waits for the first pass (1 to 48). Only those
+//     keys are written, and only when they change: the lead runs' own switch,
+//     triggers, steps and the rest of client_runs stay as stored.
 
 export const dynamic = "force-dynamic";
 

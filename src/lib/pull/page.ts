@@ -14,7 +14,7 @@
 // Pure, and no imports but types: the components, scripts/test-tab-split.mjs (run for real) and the route tests
 // (run on the routes' own answers) read the same words.
 
-import type { ClayQuotaView } from "@/lib/clay/types";
+import type { ClayKind, ClayQuotaView, ClayWho } from "@/lib/clay/types";
 import type {
   MapsButtonState,
   MapsCounts,
@@ -231,6 +231,24 @@ export function askLines(s: PullStageView, tag: string): string[] {
   if (roles.length) lines.push(`Its roles, in order: ${roles.join(", ")}.`);
   if (s.will !== "skip") lines.push(`A company asked about is asked again after ${plural(recheck, "day")}.`);
   return [...lines, ...notes];
+}
+
+/**
+ * The link under a Clay stage's "What it asks": the client's Find sheet that shows what Clay is asked in full, opened
+ * at the stage's own view: Find Companies for Clay's companies, Find People in the client's places for run 1, and Find
+ * People at its companies for run 2 (who "companies"). None for AI Ark's stage (its link goes to the AI Ark tab).
+ */
+export function clayLinkOf(stage: PullStage): { kind: ClayKind; who: ClayWho; words: string } | null {
+  switch (stage) {
+    case "clay_companies":
+      return { kind: "companies", who: "places", words: "What Clay is asked in full, and the places and keywords: Find Companies (Clay)" };
+    case "run1":
+      return { kind: "people", who: "places", words: "What Clay is asked in full, and the places and keywords: Find People (Clay)" };
+    case "run2":
+      return { kind: "people", who: "companies", words: "What Clay is asked in full, at its companies: Find People (Clay)" };
+    default:
+      return null;
+  }
 }
 
 // ── The cost box ────────────────────────────────────────────────────────────
@@ -477,33 +495,30 @@ export const MAPS_TONE: Record<MapsRunStatus, Tone> = {
 export interface MapsButtonView {
   disabled: boolean;
   label: string;
-  /** preview: the dry run, then the confirm and the start; again: the same start sent again (a run still starting). */
-  action: "preview" | "again" | null;
+  /** preview: the dry run, then the confirm and the start (always a new request). */
+  action: "preview" | null;
   why: string | null;
 }
 
 /**
  * The button in each state of GET /api/pull/maps (and GET /api/pull's `maps`): Not connected yet (GMAPS_UI_URL or
  * MAPS_RUN_KEY missing on the web service: disabled, nothing is called), blocked (disabled with the first check that
- * fails), ready (a click shows the dry run's preview first), and open: a start still waiting for its answer may be
- * sent again (the same request: never a second run); preparing, scraping and delivering can't start another (one open
- * run per client).
+ * fails), ready (a click shows the dry run's preview first, then the confirm: a new request each time), and open:
+ * disabled, one open run per client. A start still waiting for its answer is sent again by the poll only (the same
+ * request, for 15 minutes after the click), never by a click (contract section 12: "A new click gets a new
+ * request_id"); past that the poll settles it from the scraper app's list, and the button is free again.
  */
 export function mapsButtonView(m: MapsButtonState): MapsButtonView {
   if (m.state === "not_connected" || !m.connected) return { disabled: true, label: "Not connected yet", action: null, why: m.why };
-  if (m.state === "open" && m.open) {
-    return m.open.status === "starting"
-      ? { disabled: false, label: m.label, action: "again", why: m.open.words }
-      : { disabled: true, label: m.label, action: null, why: m.open.words };
-  }
+  if (m.state === "open" && m.open) return { disabled: true, label: m.label, action: null, why: m.open.words };
   if (m.state === "blocked") return { disabled: true, label: m.label || "Maps pull", action: null, why: m.why };
   return { disabled: false, label: m.label || "Maps pull", action: "preview", why: null };
 }
 
 /**
  * How often the panel reads GET /api/pull/maps (the contract's section 12): every 30 s while a start waits for its
- * answer (each read may send it again), every pollSeconds (60) while a run is open, never more often than every 30 s,
- * and not at all once none is open.
+ * answer (each read may send it again inside its 15 minutes, or settle it from the scraper app's list after them),
+ * every pollSeconds (60) while a run is open, never more often than every 30 s, and not at all once none is open.
  */
 export function mapsPollMs(m: MapsButtonState | null): number | null {
   if (!m?.open?.open) return null;

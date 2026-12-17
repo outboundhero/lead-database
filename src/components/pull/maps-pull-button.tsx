@@ -14,11 +14,13 @@ import { getJson, postJson, usePoll } from "./use-poll";
 // browser never sees its address or its key. Without GMAPS_UI_URL and MAPS_RUN_KEY on the web service the button says
 // "Not connected yet" and nothing is called; its own refusals still show (src/components/pull/pull-parts.tsx
 // MapsDetails). A click reads the scraper app's dry run first and asks with what it says (its searches, whether its
-// towns come from onboarding, the client's newest run there); the start follows only on yes. While a run is open the
-// panel reads it every 60 s (every 30 s while its start waits for an answer: each read may send it again, the same
-// request, which can never make a second run), never more often, and stops once none is open. Managers and up.
+// towns come from onboarding, the client's newest run there); the start follows only on yes, always a new request
+// (contract section 12). While a run is open the button is off and the panel reads it every 60 s (every 30 s while its
+// start waits for an answer: the read sends it again, the same request, which can never make a second run, for 15
+// minutes after the click; after that it settles it from the scraper app's list), never more often, and stops once
+// none is open. Managers and up.
 
-/** What the panel does: a click (the preview and the start, or the same start again), a cancel, and how busy it is. */
+/** What the panel does: a click (the preview, then the start on yes), a cancel, and how busy it is. */
 export function useMapsPull(tag: string, state: MapsButtonState | null, onState: (s: MapsButtonState) => void) {
   const [busy, setBusy] = useState<"preview" | "start" | "cancel" | null>(null);
 
@@ -45,10 +47,6 @@ export function useMapsPull(tag: string, state: MapsButtonState | null, onState:
     if (!state || busy) return;
     const view = mapsButtonView(state);
     if (view.disabled || !view.action) return;
-    if (view.action === "again") {
-      await start();
-      return;
-    }
     setBusy("preview");
     let ask: string | null = null;
     try {

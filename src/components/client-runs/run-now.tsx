@@ -8,7 +8,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { ClientRunMode, ClientRunSummary, ClientRunView, RunNowAnswer } from "@/lib/client-runs/types";
-import { credits, usd } from "@/lib/client-runs/words";
+import { alreadyOpenWords, credits, usd } from "@/lib/client-runs/words";
 import { MoneyLine, PreviewPlan, RunStatusBadge } from "./run-parts";
 
 // Run now (POST /api/client-runs), on the client's row of the Clients page and
@@ -17,7 +17,8 @@ import { MoneyLine, PreviewPlan, RunStatusBadge } from "./run-parts";
 // next look, about once a minute). Once the preview is planned it shows what
 // each step would do, and a manager can start the live run, which opens its
 // page. A client with a run going gets that run instead: one run per client
-// at a time. The route checks the role and every rule; this only shows them.
+// at a time, a pull from the Clay tab included (it is named as a pull). The
+// route checks the role and every rule; this only shows them.
 
 /** Asks the route for a run of the client: { status, body }. Never throws for an answer the route gave. */
 export async function askRunNow(tag: string, mode: ClientRunMode): Promise<{ status: number; body: RunNowAnswer }> {
@@ -51,7 +52,7 @@ export async function startLiveRun(tag: string, router: ReturnType<typeof useRou
       return null;
     }
     if (status === 409 && body.code === "already_open" && body.run?.mode === "live") {
-      toast.info(body.error ?? `${tag} already has a lead run going.`);
+      toast.info(body.error ?? alreadyOpenWords(body.run).going);
       router.push(`/leads/runs/${body.run.id}`);
       return null;
     }
@@ -189,7 +190,7 @@ function RunNowBody({ tag, onClose }: { tag: string; onClose: () => void }) {
         {phase.kind === "going" && (
           <div className="space-y-2 rounded-xl bg-muted/50 p-3">
             <p className="flex flex-wrap items-center gap-2">
-              <span className="font-medium">{tag} already has a lead run going.</span> <RunStatusBadge status={phase.run.status} />
+              <span className="font-medium">{alreadyOpenWords(phase.run).going}</span> <RunStatusBadge status={phase.run.status} />
             </p>
             {phase.run.note && <p className="text-muted-foreground">{phase.run.note}</p>}
             <p className="text-muted-foreground">One run per client at a time: open it to see where it is, or cancel it there.</p>

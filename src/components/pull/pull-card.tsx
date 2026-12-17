@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import { IosSegmentedControl } from "@/components/ui/ios/ios-segmented-control";
 import { useHasPermission } from "@/lib/context/role-context";
 import { aiArkHref } from "@/lib/aiark/sections";
-import type { ClayKind } from "@/lib/clay/types";
+import type { ClayKind, ClayWho } from "@/lib/clay/types";
 import type { MapsButtonState, PullEngineMode, PullPlanAnswer, PullStartAnswer } from "@/lib/pull/types";
 import {
   cancelRunConfirm,
@@ -61,8 +61,8 @@ export function OnePullCard({
   reloadKey: number;
   /** A pull started or was cancelled here: the history and the Clay tab's tables are read again. */
   onChanged: () => void;
-  /** Opens the Clay tab's Find Companies (Clay) or Find People (Clay) sheet for this client. */
-  onOpenClay?: (kind: ClayKind) => void;
+  /** Opens the Clay tab's Find Companies (Clay) or Find People (Clay) sheet for this client, at the stage's own view (who). */
+  onOpenClay?: (kind: ClayKind, who: ClayWho) => void;
   /** The email finders the worker holds no key for (their steps are skipped), named in the cost box. */
   missingFinders?: string[];
   /** A link followed (a table, a run page): the section closes. */

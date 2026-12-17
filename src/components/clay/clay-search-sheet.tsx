@@ -119,6 +119,7 @@ export function ClaySearchSheet({
   open,
   onOpenChange,
   onChanged,
+  initialWho,
 }: {
   kind: ClayKind;
   tag: string;
@@ -126,6 +127,8 @@ export function ClaySearchSheet({
   onOpenChange: (open: boolean) => void;
   /** A pull started or ended: the Clay tab reads its tables again. */
   onChanged: () => void;
+  /** Find People only: who the sheet opens at (the one pull's run 2 opens it at its companies); left out, WHO_DEFAULT. */
+  initialWho?: ClayWho;
 }) {
   const title = kind === "companies" ? "Find Companies from LinkedIn (Clay)" : "Find People from LinkedIn (Clay)";
   return (
@@ -138,19 +141,20 @@ export function ClaySearchSheet({
           <SheetDescription>{ABOUT[kind]}</SheetDescription>
         </SheetHeader>
         {/* keyed: what is shown belongs to one client and one kind, and is read afresh each time the sheet opens */}
-        {open && <Body key={`${kind}|${tag}`} kind={kind} tag={tag} onChanged={onChanged} />}
+        {open && <Body key={`${kind}|${tag}|${initialWho ?? WHO_DEFAULT}`} kind={kind} tag={tag} onChanged={onChanged} initialWho={initialWho} />}
       </SheetContent>
     </Sheet>
   );
 }
 
-function Body({ kind, tag, onChanged }: { kind: ClayKind; tag: string; onChanged: () => void }) {
+function Body({ kind, tag, onChanged, initialWho }: { kind: ClayKind; tag: string; onChanged: () => void; initialWho?: ClayWho }) {
   const [setup, setSetup] = useState<ClaySearchSetup | null>(null);
   const [runs, setRuns] = useState<ClayRunView[]>([]);
   const [quota, setQuota] = useState<ClaySearchSetup["quota"] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Find People only: who a pull looks for, today's pull unless a manager picks run 2 (each time the sheet opens).
-  const [who, setWho] = useState<ClayWho>(WHO_DEFAULT);
+  // Find People only: who a pull looks for, today's pull unless a manager picks run 2 (each time the sheet opens), or
+  // the view it was opened at (the one pull's run 2: at its companies).
+  const [who, setWho] = useState<ClayWho>(initialWho ?? WHO_DEFAULT);
   const q = `tag=${encodeURIComponent(tag)}&kind=${kind}`;
 
   const load = useCallback(async () => {

@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { ClientSelector } from "@/components/filters/client-selector";
-import type { ClayKind } from "@/lib/clay/types";
+import type { ClayKind, ClayWho } from "@/lib/clay/types";
 import { OnePullCard } from "./pull-card";
 import { PullHistory } from "./pull-history";
 
@@ -33,8 +33,8 @@ export function PullSectionSheet({
   onOpenChange: (open: boolean) => void;
   /** Another client picked in the section. */
   onTag: (tag: string | null) => void;
-  /** Opens the client's Find Companies (Clay) or Find People (Clay) sheet on the Clay tab. */
-  onOpenClay: (kind: ClayKind) => void;
+  /** Opens the client's Find Companies (Clay) or Find People (Clay) sheet on the Clay tab, at the stage's own view (who). */
+  onOpenClay: (kind: ClayKind, who: ClayWho) => void;
   /** A pull started or was cancelled: the Clay tab reads its tables again. */
   onChanged: () => void;
   /** A link in the section followed (a table opens on the Clay tab, under it): the section closes. */
@@ -75,7 +75,7 @@ function PullSection({
   missingFinders,
 }: {
   tag: string;
-  onOpenClay: (kind: ClayKind) => void;
+  onOpenClay: (kind: ClayKind, who: ClayWho) => void;
   onChanged: () => void;
   onFollow: () => void;
   missingFinders: string[];

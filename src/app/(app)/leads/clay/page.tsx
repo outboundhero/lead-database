@@ -50,7 +50,7 @@ import { promptFocusOf, type PromptFocus } from "@/components/clay/prompts-tab";
 import { UploadRowsStrip } from "@/components/clay/upload-rows";
 import { ClaySearchSheet } from "@/components/clay/clay-search-sheet";
 import { PullSectionSheet } from "@/components/pull/pull-section";
-import type { ClayKind } from "@/lib/clay/types";
+import type { ClayKind, ClayWho } from "@/lib/clay/types";
 import { ROW_STATUSES, type EnrichColumn, type EnrichTableSummary, type RowsPage, type RowStatus, type WorkerState } from "@/lib/enrich/types";
 import type { TableDetailView } from "@/app/api/enrich/table/route";
 import type { AddState } from "@/lib/aiark/types";
@@ -226,9 +226,10 @@ function ClayTab() {
   const [setupTick, setSetupTick] = useState(0);
   const linkClient = params.get("client")?.trim().toUpperCase() || null;
   const linkKind = params.get("kind") === "people" ? "people" : "companies";
-  // The Clay searches sheet (158): opened from a client's Companies or People table, its "no tables yet" view, or the
-  // address (?client=TAG&clay=companies|people).
-  const [claySheet, setClaySheet] = useState<{ open: boolean; tag: string | null; kind: ClayKind }>(() => {
+  // The Clay searches sheet (158): opened from a client's Companies or People table, its "no tables yet" view, the
+  // address (?client=TAG&clay=companies|people), or a Clay stage of the one pull's section (who: Find People at the
+  // stage's own view, run 1 in the client's places or run 2 at its companies; else the sheet's default).
+  const [claySheet, setClaySheet] = useState<{ open: boolean; tag: string | null; kind: ClayKind; who?: ClayWho }>(() => {
     const kind = params.get("clay");
     return { open: Boolean(linkClient) && (kind === "companies" || kind === "people"), tag: linkClient, kind: kind === "people" ? "people" : "companies" };
   });
@@ -558,6 +559,7 @@ function ClayTab() {
         <ClaySearchSheet
           kind={claySheet.kind}
           tag={claySheet.tag}
+          initialWho={claySheet.who}
           open={claySheet.open}
           onOpenChange={(o) => {
             setClaySheet((s) => ({ ...s, open: o }));
@@ -586,10 +588,10 @@ function ClayTab() {
           }
         }}
         onTag={(tag) => setOnePull({ open: true, tag })}
-        onOpenClay={(kind) => {
-          // "What it asks" of a Clay stage: the client's Find sheet, in place of the section.
+        onOpenClay={(kind, who) => {
+          // "What it asks" of a Clay stage: the client's Find sheet at the stage's own view, in place of the section.
           setOnePull((s) => ({ ...s, open: false }));
-          if (onePull.tag) setClaySheet({ open: true, tag: onePull.tag, kind });
+          if (onePull.tag) setClaySheet({ open: true, tag: onePull.tag, kind, who });
         }}
         onChanged={loadTables}
         onFollow={() => setOnePull((s) => ({ ...s, open: false }))}

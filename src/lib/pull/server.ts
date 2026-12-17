@@ -385,7 +385,10 @@ function peopleStageNow(stage: "run1" | "run2", s: ClientRunStepView | undefined
     };
   }
   if (L.phase === "gate") {
-    return { stage, label, state: s.reason_code === "clay_paused" ? "waiting" : "first_pass", text: stepWords(s.reason ?? "Waits for the new companies' first pass."), pullId: null };
+    // Waiting for the first pass, or for something that clears by itself (Clay's pause, another pull going, the
+    // companies not counted in time: advance.mjs run2Waits, each until its deadline).
+    const firstPass = !s.reason_code || s.reason_code === "first_pass";
+    return { stage, label, state: firstPass ? "first_pass" : "waiting", text: stepWords(s.reason ?? "Waits for the new companies' first pass."), pullId: null };
   }
   return { stage, label, state: "going", text: stepWords(s.reason ?? "Going."), pullId: mine?.id ?? null };
 }

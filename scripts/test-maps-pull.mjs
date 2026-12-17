@@ -47,9 +47,19 @@
 //       (nothing written for a dry run's)
 //   M8. no answer: a 500, a 503, a redirect, a deploy's page, a 2xx that is
 //       not a run, a dropped connection, request_in_progress: the row stays
-//       starting, the same request_id is sent again by the poll (and by a
-//       click), never a second run, even when the first start was made and
-//       its answer lost; 15 minutes on, only a click sends it again
+//       starting, the same request_id is sent again by the poll only (a click
+//       inside the 15 minutes sends nothing: 409), never while the first send
+//       may still wait for its own answer, never a second run, even when the
+//       first start was made and its answer lost. 15 minutes on it is never
+//       sent again: in the last send's minute nothing is read, then the
+//       scraper app's list of the client's runs settles it (its run followed;
+//       none: the row closed as refused, not_made; the list unreadable: still
+//       starting, and a click starts nothing, 503), and a click is a new
+//       request after the checks and the dry run (the review's case: three
+//       days on, the client now held: settled, then refused by the checks,
+//       nothing sent). A refusal of a send after a lost answer keeps the row
+//       starting (only the first answer's refusal is refused); a refused row
+//       whose run turns up with its own request_id is followed, and cancelled
 //   M9. a run the scraper app holds open that this database did not start:
 //       followed under its own request_id
 //   M10. the run id on deliveries: the intake keeps extra.run_id in the
@@ -62,7 +72,8 @@
 //       answers: the button in every state (not connected, blocked, ready, a
 //       start still waiting, preparing, scraping, delivering, and the newest
 //       that ended: done, failed, cancelled, refused) with its words and its
-//       pace, drawn; Cancel drawn only while it can be; the confirm from the
+//       pace, drawn (a start still waiting: the button off); Cancel drawn
+//       only while it can be; the confirm from the
 //       dry run; each start's answer as its toast says it; never the key or
 //       the address in anything it shows
 
@@ -115,7 +126,8 @@ const E = tag("E"); // the scraper app's refusals of a start
 const F = tag("F"); // no answer: the same request sent again
 const G = tag("G"); // a run the scraper app holds open that this database did not start
 const H = tag("H"); // held by the scraper cards job
-const TAGS = [A, B, C, D, E, F, G, H];
+const I = tag("I"); // a start with no answer for 15 minutes, settled from the scraper app's list; refusals of a later send
+const TAGS = [A, B, C, D, E, F, G, H, I];
 /** The key for this run only: made up, 64 characters, never a real one. */
 const KEY = randomBytes(32).toString("hex");
 const COUNTS = Object.freeze({ categories: 2, keywords: 10, keywords_excluded: 1, locations: 5, locations_skipped: 1, locations_merged: 0, searches: 50 });
@@ -282,6 +294,9 @@ async function age(requestId, s, createdMin = null) {
   ]);
   if (createdMin !== null) await pool.query(`UPDATE maps_runs SET created_at = now() - make_interval(mins => $2) WHERE request_id = $1`, [requestId, createdMin]);
 }
+
+/** The row made `s` seconds ago (its created_at only). */
+const createdAgo = (requestId, s) => pool.query(`UPDATE maps_runs SET created_at = now() - make_interval(secs => $2) WHERE request_id = $1`, [requestId, s]);
 
 async function addClient(t, { status = "Active", churnDays = null, card = "ok" } = {}) {
   await pool.query(
@@ -641,31 +656,173 @@ async function main() {
   check("... in words: a 503 says the scraper app is not set up, a redirect or a deploy's page that it is not answering, a dropped connection that it could not be reached",
     got8[1].words.startsWith("The scraper app is not set up for Maps pulls yet") && got8[2].words.startsWith("The scraper app is not answering right now") &&
       got8[6].words.startsWith("The scraper app could not be reached.") && got8[7].words.startsWith("The scraper app is still taking this start."), JSON.stringify(got8.map((x) => x.words)));
-  // The start made in the scraper app, its answer lost: the same request again gets that run (200), never a second.
+  // Each start of a request, each dry run, each read of a client's list (20 runs: a settle), as the stand-in heard them.
+  const sentOf = (rid) => sentTo("/api/database/runs", "POST").filter((q) => q.body?.request_id === rid && q.body?.dry_run === false).length;
+  const dryRuns = () => sentTo("/api/database/runs", "POST").filter((q) => q.body?.dry_run === true).length;
+  const allStarts = () => sentTo("/api/database/runs", "POST").filter((q) => q.body?.dry_run === false).length;
+  const listReads = (t) => sentTo("/api/database/runs", "GET").filter((q) => q.query.client_tag === t && q.query.limit === "20").length;
+  const endRun = async (rid, t = F) => {
+    const r = gmRun(t).find((x) => x.request_id === rid);
+    if (r) r.status = "done";
+    await age(rid, 31);
+    await state(t);
+  };
+  const pageM = await LOADER.srcModule("lib/pull/page.ts");
+
+  // The start made in the scraper app, its answer lost: a click inside the 15 minutes sends nothing (a new click is a
+  // new request, and this one is the poll's to send again); the poll's send gets that run (200), never a second.
   gm.plan.push({ match: (q) => q.method === "POST" && q.body?.dry_run === false, make: true, destroy: true });
   const lost = await start(F);
   const lostRow = (await rowsOf(F)).at(-1);
   const madeLost = gmRun(F).filter((x) => x.request_id === lostRow.request_id);
+  const rowsF = (await rowsOf(F)).length;
+  const [l0, d0] = [sentOf(lostRow.request_id), dryRuns()];
+  const sYoung = (await state(F)).body;
   const clickAgain = await start(F);
-  check("the run made, its answer lost: 202 retrying; a click sends the same request again at once and gets that run (200, not made again)",
-    lost.status === 202 && madeLost.length === 1 && clickAgain.status === 200 && clickAgain.body.created === false && clickAgain.body.run.runId === madeLost[0].run_id &&
-      gmRun(F).filter((x) => x.request_id === lostRow.request_id).length === 1 && (await rowOf(lostRow.request_id)).status === "preparing", JSON.stringify(clickAgain.body));
-  madeLost[0].status = "done";
+  check("the run made, its answer lost: 202 retrying; a click inside the 15 minutes sends nothing (409 run_open: the poll sends the same request), no dry run, no new row",
+    lost.status === 202 && madeLost.length === 1 && sYoung.open?.status === "starting" && clickAgain.status === 409 && clickAgain.body.code === "run_open" &&
+      clickAgain.body.error === `${F}'s Maps pull is still waiting for the scraper app's answer, so nothing new was sent: the same request is sent again by itself for 15 minutes after the click (it can never start a second run).` &&
+      sentOf(lostRow.request_id) === l0 && dryRuns() === d0 && (await rowsOf(F)).length === rowsF, JSON.stringify(clickAgain.body));
   await age(lostRow.request_id, 31);
+  const sFound = (await state(F)).body;
+  check("... the poll sends the same request again and gets that run (200, not made again): followed on its row",
+    sentOf(lostRow.request_id) === l0 + 1 && (await rowOf(lostRow.request_id)).status === "preparing" && (await rowOf(lostRow.request_id)).run_id === madeLost[0].run_id &&
+      gmRun(F).filter((x) => x.request_id === lostRow.request_id).length === 1 && sFound.open?.requestId === lostRow.request_id, JSON.stringify(sFound.open));
+  await endRun(lostRow.request_id);
+
+  // A start with no answer yet is never sent again while its first send may still be waiting for its own (a minute).
+  const fresh = await one(`INSERT INTO maps_runs (client_tag, status, source, requested_by) VALUES ($1, 'starting', 'aiark_tab', $2) RETURNING request_id::text AS id`, [F, T.userId]);
   await state(F);
-  // 15 minutes on with no answer: the poll stops sending it again; a click still does.
+  const f0 = sentOf(fresh.id);
+  await createdAgo(fresh.id, 61);
+  await state(F);
+  check("a start with no answer yet: not sent again while its first send may still wait for its answer (60 s); then the poll sends the same request",
+    f0 === 0 && sentOf(fresh.id) === 1 && (await rowOf(fresh.id)).status === "preparing", JSON.stringify({ f0, f1: sentOf(fresh.id) }));
+  await endRun(fresh.id);
+
+  // 15 minutes on with no answer: never sent again. In the last send's own minute nothing is read; after it, the scraper
+  // app's list of the client's runs settles the start.
   gm.plan.push({ match: (q) => q.method === "POST" && q.body?.dry_run === false, status: 500, body: { code: "internal", message: "Failed." } });
-  await start(F);
-  const late = (await rowsOf(F)).at(-1);
-  await age(late.request_id, 31, 16);
-  const sentLate = () => sentTo("/api/database/runs", "POST").filter((q) => q.body?.request_id === late.request_id).length;
-  const k0 = sentLate();
-  const sLate = (await state(F)).body;
-  const k1 = sentLate();
-  const clickLate = await start(F);
-  check("15 minutes on: the poll sends it no more and says so; a click still sends the same request (and the run is followed)",
-    k1 === k0 && sLate.open?.status === "starting" && sLate.open.words.includes("No answer for 15 minutes: click Maps pull to send the same request again.") &&
-      sentLate() === k0 + 1 && clickLate.status === 201 && clickLate.body.run.requestId === late.request_id, JSON.stringify({ k0, k1, k2: sentLate(), words: sLate.open?.words }));
+  await start(I);
+  const late = (await rowsOf(I)).at(-1);
+  const k0 = sentOf(late.request_id);
+  const g0 = listReads(I);
+  await createdAgo(late.request_id, 15.5 * 60);
+  await age(late.request_id, 31);
+  const sGap = (await state(I)).body;
+  check("15 minutes on, in its last send's minute: the poll neither sends it again nor reads the list, and says so; the button stays off",
+    k0 === 1 && sentOf(late.request_id) === 1 && listReads(I) === g0 && sGap.open?.status === "starting" &&
+      sGap.open.words.startsWith("No answer came back within 15 minutes, so this start is not sent again") && pageM.mapsButtonView(sGap).disabled === true,
+    JSON.stringify({ sent: sentOf(late.request_id), reads: listReads(I) - g0, words: sGap.open?.words }));
+  await createdAgo(late.request_id, 17 * 60);
+  await age(late.request_id, 31);
+  const listDown = { match: (q) => q.method === "GET" && q.path === "/api/database/runs" && q.query.limit === "20", status: 502, raw: "<html>Bad gateway</html>" };
+  gm.plan.push({ ...listDown });
+  const sUnread = (await state(I)).body;
+  check("16 minutes on, the scraper app's list unreadable (a deploy's page): still starting, never sent again, its words saying the list is read again at the next poll",
+    sentOf(late.request_id) === 1 && listReads(I) === g0 + 1 && sUnread.open?.status === "starting" && (await rowOf(late.request_id)).last_answer?.call === "list" &&
+      sUnread.open.words.startsWith(`No answer came back within 15 minutes, so this start is never sent again. Whether it made a run is read from the scraper app's list of ${I}'s runs, which could not be read yet (not_live): at the next poll, every 30 seconds while this panel is open.`) &&
+      pageM.mapsButtonView(sUnread).disabled === true && pageM.mapsPollMs(sUnread) === 30000, JSON.stringify(sUnread.open));
+  gm.plan.push({ ...listDown });
+  const [dryU, startsU, rowsU] = [dryRuns(), allStarts(), (await rowsOf(I)).length];
+  const clickUnread = await start(I);
+  check("... a click then starts nothing: the list read again (still down), 503, no dry run, no start, no new row (a new request now might be a second run)",
+    clickUnread.status === 503 && clickUnread.body.code === "not_live" && clickUnread.body.error.includes("could not be read to see whether it made one") &&
+      listReads(I) === g0 + 2 && dryRuns() === dryU && allStarts() === startsU && (await rowsOf(I)).length === rowsU, JSON.stringify(clickUnread.body));
+  await age(late.request_id, 31);
+  const sSettled = (await state(I)).body;
+  const lateRow = await rowOf(late.request_id);
+  check("the list read: no run there has its request_id, so nothing was made: the row closed as refused (not_made) with what it last heard, never sent again; the button free",
+    lateRow.status === "refused" && lateRow.last_answer?.code === "not_made" && lateRow.last_answer?.heard?.code === "not_live" && sentOf(late.request_id) === 1 &&
+      sSettled.state === "ready" && sSettled.open === null && sSettled.last?.requestId === late.request_id && sSettled.last.status === "refused" &&
+      sSettled.last.words.startsWith("No run was made: the scraper app did not answer this start within 15 minutes"), JSON.stringify({ row: lateRow, last: sSettled.last }));
+  const [dryL, startsL] = [dryRuns(), allStarts()];
+  const clickLate = await start(I);
+  check("a click then: a new request (the checks and the dry run first, then a new request_id, never the old one): 201 with a new run",
+    clickLate.status === 201 && clickLate.body.run.requestId !== late.request_id && dryRuns() === dryL + 1 && allStarts() === startsL + 1 && sentOf(late.request_id) === 1 &&
+      gmRun(I).some((x) => x.request_id === clickLate.body.run.requestId), JSON.stringify(clickLate.body));
+  await endRun(clickLate.body.run.requestId, I);
+
+  // Made, its answer lost, and nobody polled for its 15 minutes: the list has its run, which is followed on its own row.
+  gm.plan.push({ match: (q) => q.method === "POST" && q.body?.dry_run === false, make: true, destroy: true });
+  await start(I);
+  const lost2 = (await rowsOf(I)).at(-1);
+  await createdAgo(lost2.request_id, 20 * 60);
+  await age(lost2.request_id, 31);
+  const s2 = sentOf(lost2.request_id);
+  const sListed = (await state(I)).body;
+  const lost2Run = gmRun(I).find((x) => x.request_id === lost2.request_id);
+  check("made with its answer lost, settled after its 15 minutes from the scraper app's list: that run followed on the row (preparing), never sent again",
+    (await rowOf(lost2.request_id)).status === "preparing" && (await rowOf(lost2.request_id)).run_id === lost2Run?.run_id && sentOf(lost2.request_id) === s2 &&
+      sListed.open?.requestId === lost2.request_id, JSON.stringify(sListed.open));
+  await endRun(lost2.request_id, I);
+
+  // The review's case: the scraper app down at the click (nothing made), the tab closed, nobody polled; three days on
+  // the client is held by the scraper cards job. A click settles the old start (nothing made), then this database's
+  // checks refuse: nothing is started, no dry run, the old request never sent again.
+  gm.plan.push({ match: (q) => q.method === "POST" && q.body?.dry_run === false, status: 503, body: { code: "not_set_up", message: "Not set up." } });
+  await start(I);
+  const old = (await rowsOf(I)).at(-1);
+  await createdAgo(old.request_id, 3 * 86_400);
+  await age(old.request_id, 3 * 86_400);
+  await pool.query(`UPDATE enrich_settings SET value = jsonb_set(value, '{hold_tags}', (value -> 'hold_tags') || $1::jsonb) WHERE key = 'scraper_cards'`, [JSON.stringify([I])]);
+  const [dryO, startsO] = [dryRuns(), allStarts()];
+  const clickOld = await start(I);
+  const oldRow = await rowOf(old.request_id);
+  check("three days on, the client now held: a click settles the old start from the list (nothing made: closed), then the checks refuse it (held); nothing sent, no dry run",
+    clickOld.status === 409 && clickOld.body.code === "held" && oldRow.status === "refused" && oldRow.last_answer?.code === "not_made" && sentOf(old.request_id) === 1 &&
+      dryRuns() === dryO && allStarts() === startsO, JSON.stringify({ body: clickOld.body, row: oldRow.status }));
+  await pool.query(`UPDATE enrich_settings SET value = jsonb_set(value, '{hold_tags}', (value -> 'hold_tags') - $1) WHERE key = 'scraper_cards'`, [I]);
+
+  // A send after a lost answer refused (401: a key changed on one side first): no proof nothing was made, so the row
+  // stays starting; the next send gets the run the first one made.
+  gm.plan.push({ match: (q) => q.method === "POST" && q.body?.dry_run === false, make: true, destroy: true });
+  await start(I);
+  const keyed = (await rowsOf(I)).at(-1);
+  gm.plan.push({ match: (q) => q.method === "POST" && q.body?.request_id === keyed.request_id, status: 401, body: { code: "unauthorized", message: "Unauthorized." } });
+  await age(keyed.request_id, 31);
+  const sKey = (await state(I)).body;
+  const keyedRow = await rowOf(keyed.request_id);
+  check("a send after a lost answer refused (401: a key changed on one side first): the row stays starting (that first send made the run), the refusal kept and said",
+    sentOf(keyed.request_id) === 2 && keyedRow.status === "starting" && keyedRow.last_answer?.code === "unauthorized" && sKey.open?.status === "starting" &&
+      sKey.open.words.startsWith("The scraper app refused this start when it was sent again (unauthorized): MAPS_RUN_KEY must be the same on the scraper app and on this web service."),
+    JSON.stringify({ row: keyedRow.status, words: sKey.open?.words }));
+  await age(keyed.request_id, 31);
+  await state(I);
+  check("... the next send gets that run (200, not made again), and it is followed",
+    sentOf(keyed.request_id) === 3 && (await rowOf(keyed.request_id)).status === "preparing" && gmRun(I).filter((x) => x.request_id === keyed.request_id).length === 1);
+  await endRun(keyed.request_id, I);
+  const firstRefused = await one(`INSERT INTO maps_runs (client_tag, status, source, requested_by) VALUES ($1, 'starting', 'aiark_tab', $2) RETURNING request_id::text AS id`, [I, T.userId]);
+  await createdAgo(firstRefused.id, 61);
+  gm.plan.push({ match: (q) => q.method === "POST" && q.body?.request_id === firstRefused.id, status: 409, body: { code: "sync_running", message: "Syncing." } });
+  await state(I);
+  check("... the first answer to a start, refused: refused (nothing was made)", (await rowOf(firstRefused.id)).status === "refused" && (await rowOf(firstRefused.id)).last_answer?.code === "sync_running");
+
+  // 'refused' is this database's inference: a row refused while the scraper app holds a run with its own request_id is
+  // moved to that run's status when an answer carries it (a click's dry run meets it: run_open), so it is followed and
+  // can be cancelled from here.
+  const wrong = await one(
+    `INSERT INTO maps_runs (client_tag, status, source, requested_by, last_answer)
+     VALUES ($1, 'refused', 'aiark_tab', $2, jsonb_build_object('at', now()::text, 'call', 'start', 'kind', 'refused', 'http', 401, 'code', 'unauthorized')) RETURNING request_id::text AS id`,
+    [I, T.userId]
+  );
+  const theirRun = {
+    run_id: randomUUID(), request_id: wrong.id, client_tag: I, source: "aiark_tab", requested_by: T.userId, status: "scraping", error: null, counts: { ...COUNTS }, towns_from_onboarding: true,
+    terms_version: "a1b2c3d4e5f60718", searches: { total: 50, waiting: 30, sent: 20, failed: 0 }, delivery: { chunks_buffered: 2, active_urls: 1, sending_paused: false },
+    created_at: new Date().toISOString(), queued_at: new Date().toISOString(), scraped_at: null, finished_at: null, cancelled_by: null, checked_at: new Date().toISOString(),
+  };
+  gm.runs.set(theirRun.run_id, theirRun);
+  gm.byRequest.set(wrong.id, theirRun.run_id);
+  const sWrong = (await state(I)).body;
+  const clickWrong = await start(I);
+  const wrongRow = await rowOf(wrong.id);
+  const sWrongAfter = (await state(I)).body;
+  check("a refused row whose run turns up in the scraper app (its own request_id): a click's dry run meets it (409 run_open), and the row follows it (scraping), open here again",
+    sWrong.state === "ready" && clickWrong.status === 409 && clickWrong.body.code === "run_open" && clickWrong.body.run?.requestId === wrong.id && wrongRow.status === "scraping" &&
+      wrongRow.run_id === theirRun.run_id && sWrongAfter.open?.requestId === wrong.id && sWrongAfter.open.canCancel === true, JSON.stringify({ body: clickWrong.body, row: wrongRow.status }));
+  const cWrong = await cancelReq(wrong.id);
+  check("... and cancelled from here", cWrong.status === 200 && cWrong.body.cancelled === true && (await rowOf(wrong.id)).status === "cancelled" && theirRun.status === "cancelled",
+    JSON.stringify(cWrong.body));
 
   section("M9. A run the scraper app holds open that this database did not start: followed under its own request_id");
   const otherRequest = randomUUID();
@@ -796,9 +953,11 @@ async function main() {
         h.includes(`data-maps-status="${status}"`) && h.includes("Cancel the Maps pull") === (status !== "preparing");
     }) && html(pparts.MapsDetails, { state: sOpen, onCancel: noop }).includes(esc(sOpen.open.cancelNote)),
     JSON.stringify(openStates.map(([st]) => [st.state, st.label, st.open?.status])));
-  check("a start still waiting for its answer (15 minutes on): a click sends the same request again (never a second run); read every 30 s while it waits",
-    sLate.open.status === "starting" && same(view(sLate), { disabled: false, label: "Maps pull: starting", action: "again", why: sLate.open.words }) && page.mapsPollMs(sLate) === 30000,
-    JSON.stringify(sLate.open));
+  const waiting = [sYoung, sGap, sUnread, sKey];
+  check("a start still waiting for its answer (inside its 15 minutes, in its last send's minute, past it with the list unreadable, a later send refused): the button off, its words drawn (the poll sends it again or settles it; a click never sends it), read every 30 s",
+    waiting.every((st) => st.open?.status === "starting" && same(view(st), { disabled: true, label: "Maps pull: starting", action: null, why: st.open.words }) &&
+      page.mapsPollMs(st) === 30000 && html(pparts.MapsDetails, { state: st, onCancel: noop }).includes(esc(st.open.words))),
+    JSON.stringify(waiting.map((st) => [st.state, st.open?.status, st.open?.words])));
   const endA = (await state(A)).body;
   const endE = (await state(E)).body;
   const ended = [...endA.runs, ...endE.runs].filter((r) => !r.open);
@@ -816,13 +975,16 @@ async function main() {
     ask.includes("50 searches: 10 keywords in 5 towns") && ask.includes(`2 categories; 10 keywords (1 more left out by ${A}'s exclusion list); 5 towns (1 with no Google location, skipped).`) &&
       ask.includes(`Its towns come from ${A}'s onboarding places.`) && ask.includes("It has no run in the scraper app yet.") && page.mapsConfirmText(A, pv0) === null &&
       pv0.why === `${A}'s scraper card has no active URL, so its places would wait in the scraper app.`, ask);
-  check("a start's answer as its toast says it: made (201), followed (409 run_open), each refusal and each no answer in the route's own words, the same request answered again (200)",
+  check("a start's answer as its toast says it: made (201), followed (409 run_open, a start still in its window included), each refusal and each no answer in the route's own words, a start not settled yet (503), the same request answered again (200)",
     same(keep(page.mapsStartOutcome(s1.status, s1.body)), { tone: "success", message: "Maps pull started: the scraper app is preparing its searches (50 searches: 10 keywords in 5 towns)." }) &&
       same(keep(page.mapsStartOutcome(again.status, again.body)), { tone: "info", message: again.body.error }) &&
       got7.every((x) => same(keep(page.mapsStartOutcome(x.status, { error: x.error, code: x.code })), { tone: "error", message: x.error })) &&
       got8.every((x) => same(keep(page.mapsStartOutcome(x.status, { retrying: x.retrying, error: x.words })), { tone: "warning", message: x.words })) &&
-      same(keep(page.mapsStartOutcome(clickAgain.status, clickAgain.body)), { tone: "info", message: "The scraper app had this start already: its run is followed here." }),
-    JSON.stringify([s1.status, again.status, clickAgain.status]));
+      same(keep(page.mapsStartOutcome(clickAgain.status, clickAgain.body)), { tone: "info", message: clickAgain.body.error }) &&
+      same(keep(page.mapsStartOutcome(clickUnread.status, clickUnread.body)), { tone: "error", message: clickUnread.body.error }) &&
+      same(keep(page.mapsStartOutcome(clickWrong.status, clickWrong.body)), { tone: "info", message: clickWrong.body.error }) &&
+      same(keep(page.mapsStartOutcome(200, { run: s1.body.run, created: false })), { tone: "info", message: "The scraper app had this start already: its run is followed here." }),
+    JSON.stringify([s1.status, again.status, clickAgain.status, clickUnread.status, clickWrong.status]));
   const allShown = shown.join("\n");
   check("the key and the scraper app's address appear in nothing the section would show", shown.length > 30 && !allShown.includes(KEY) && !allShown.includes(BASE) && !allShown.includes("127.0.0.1"),
     `${shown.length} texts`);

@@ -34,13 +34,23 @@ import { fmt } from "@/lib/client-runs/words";
 // made here: written 'starting' BEFORE the start is sent, so a start whose
 // answer is lost is sent again with the same request_id, which the scraper
 // app answers with the run it already made (never a second one). A refusal
-// (4xx) is 'refused': nothing was made. Then the scraper app's own statuses,
-// moved forward only (a slow read never takes a run back): preparing,
-// scraping, delivering (open), done, failed, cancelled (closed). One open row
-// per client: a click while one is open follows it (a start still waiting
-// for its answer is sent again). The status is read again, at most every 30
-// s, when the panel polls (every 60 s while a run is open); a start still
-// waiting is sent again by the poll for 15 minutes, then by the next click.
+// (4xx) of the first send is 'refused': nothing was made. A refusal of a send
+// after one whose answer was lost proves nothing (that first send may have
+// made the run: a key changed on one side first, say), so the row stays
+// starting; and 'refused' is only this database's inference: an answer that
+// carries a run with the row's own request_id moves it to that run's status.
+// Then the scraper app's own statuses, moved forward only (a slow read never
+// takes a run back): preparing, scraping, delivering (open), done, failed,
+// cancelled (closed). One open row per client: a click while one is open
+// follows it. The status is read again, at most every 30 s, when the panel
+// polls (every 60 s while a run is open). A start still waiting for its
+// answer is sent again (the same request) by the poll only, for 15 minutes
+// after the click (MAPS_RETRY_WINDOW_MS); never after: past that window and
+// the last send's own minute (MAPS_SETTLE_AFTER_MS) the scraper app's list of
+// the client's runs says what became of it (its run followed, or the row
+// closed as refused, not_made), and a click is a new request with this
+// database's checks, the dry run and the confirm first (contract section 12:
+// "A new click gets a new request_id").
 //
 // Before a start this database checks what the scraper app can't see
 // (contract section 12): the client is not churned (nor its churn date near),
@@ -57,8 +67,15 @@ export const MAPS_MIN_READ_MS = 30_000;
 /** How long a start may take to answer (a dry run too), and a read or a cancel. */
 export const MAPS_START_TIMEOUT_MS = 60_000;
 export const MAPS_READ_TIMEOUT_MS = 30_000;
-/** A start still waiting for its answer is sent again by the poll this long after the click; then by the next click only. */
+/** A start still waiting for its answer is sent again (the same request) by the poll, and only by the poll, this long after the click. */
 export const MAPS_RETRY_WINDOW_MS = 15 * 60_000;
+/**
+ * Past the window and the last send's own minute to answer, a start still waiting is never sent again: the scraper
+ * app's list of the client's runs settles it (its run followed, or the row closed: nothing was made).
+ */
+export const MAPS_SETTLE_AFTER_MS = MAPS_RETRY_WINDOW_MS + MAPS_START_TIMEOUT_MS;
+/** The runs of the client's list read to settle a start (the contract's most a list). */
+const MAPS_LIST_MAX = 20;
 /** The shortest key the scraper app accepts (it answers 503 not_set_up below it). */
 export const MAPS_KEY_MIN = 32;
 
@@ -69,6 +86,8 @@ const CLOSED = new Set<MapsRunStatus>(["refused", "done", "failed", "cancelled"]
 const RUN_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** Two request ids the same (a uuid, in any case). */
+const sameRequest = (a: unknown, b: unknown) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const iso = (v: unknown): string | null => {
@@ -296,9 +315,13 @@ async function openRowOf(c: PoolClient, tag: string): Promise<MapsRow | null> {
 /**
  * Writes an answer into a row, in the caller's transaction, the row locked first: its last answer, and when it
  * carried a run the run's id (kept once set), its status (forward only: a closed status never changes, a slow read
- * never takes a run back) and its counts. A refusal ends a row still starting as refused. Null: no such row.
+ * never takes a run back) and its counts. A refusal of the FIRST answer to a start ends a row still starting as
+ * refused (nothing was made); a refusal of a send after one whose answer was lost keeps it starting (that send may
+ * have made the run: the scraper app checks the key before it looks the request up). 'refused' is this database's
+ * inference, so a run that carries the row's own request_id moves a refused row to the run's status: the scraper
+ * app's run is the truth. Null: no such row.
  */
-async function recordAnswer(c: PoolClient, requestId: string, call: MapsCall, what: "start" | "dry_run" | "read" | "cancel"): Promise<MapsRow | null> {
+async function recordAnswer(c: PoolClient, requestId: string, call: MapsCall, what: "start" | "dry_run" | "read" | "cancel" | "list"): Promise<MapsRow | null> {
   const { rows: [cur] } = await c.query<{ status: MapsRunStatus; run_id: string | null; last_answer: Record<string, unknown> | null }>(
     `SELECT status, run_id, last_answer FROM maps_runs WHERE request_id = $1 FOR UPDATE`,
     [requestId]
@@ -311,15 +334,15 @@ async function recordAnswer(c: PoolClient, requestId: string, call: MapsCall, wh
   let status: MapsRunStatus = cur.status;
   let runId = cur.run_id;
   let counts: MapsCounts | null = null;
-  if (run && call.kind === "ok") {
+  if (run && call.kind === "ok" && (cur.status !== "refused" || sameRequest(run.request_id, requestId))) {
     const theirs = String(run.run_id);
     if (!runId) runId = theirs;
     if (runId === theirs) {
       const next = run.status as MapsRunStatus;
-      if (!CLOSED.has(cur.status) && RANK[next] >= RANK[cur.status]) status = next;
+      if (cur.status === "refused" || (!CLOSED.has(cur.status) && RANK[next] >= RANK[cur.status])) status = next;
       counts = countsOf(run.counts);
     }
-  } else if (call.kind === "refused" && cur.status === "starting" && what === "start") {
+  } else if (call.kind === "refused" && cur.status === "starting" && what === "start" && !cur.last_answer) {
     status = "refused";
   }
   await c.query("SAVEPOINT maps_answer");
@@ -378,6 +401,30 @@ async function placesByRun(c: PoolClient, tag: string, rows: MapsRow[]): Promise
   return out;
 }
 
+/**
+ * A start still waiting for its answer, in words: inside the window, its last answer's (none yet; a code that means it
+ * is sent again; or a refusal of a later send, which proves nothing); past it, that it is never sent again, and that the
+ * scraper app's list of the client's runs settles it (or could not be read yet).
+ */
+function startingWords(r: MapsRow, ans: Record<string, unknown>, code: string | null, fields: Record<string, unknown>): string {
+  const age = Date.now() - new Date(r.created_at).getTime();
+  if (age > MAPS_SETTLE_AFTER_MS) {
+    return `No answer came back within 15 minutes, so this start is never sent again. Whether it made a run is read from the scraper app's list of ${r.client_tag}'s runs${
+      ans.call === "list" && code ? `, which could not be read yet (${code})` : ""
+    }: at the next poll, every 30 seconds while this panel is open.`;
+  }
+  if (age > MAPS_RETRY_WINDOW_MS) {
+    return `No answer came back within 15 minutes, so this start is not sent again: once its last send's minute is over, the scraper app's list of ${r.client_tag}'s runs says whether it made a run.`;
+  }
+  if (ans.kind === "refused" && code) {
+    return `The scraper app refused this start when it was sent again (${code})${
+      code === "unauthorized" ? ": MAPS_RUN_KEY must be the same on the scraper app and on this web service" : ""
+    }. An earlier send got no answer and may have made the run, so it is not taken as refused: it is sent again by itself for 15 minutes after the click (it can never start a second run), and after that the scraper app's list says whether it made one.`;
+  }
+  if (ans.kind === "retry" && code) return mapsCodeWords(code, r.client_tag, fields);
+  return MAPS_STATUS_WORDS.starting;
+}
+
 /** One row as the button and the history show it. */
 export function mapsRunView(r: MapsRow, places = { deliveries: 0, places: 0, newRows: 0 }): MapsRunView {
   const status = r.status;
@@ -398,7 +445,7 @@ export function mapsRunView(r: MapsRow, places = { deliveries: 0, places: 0, new
   else if (status === "refused" && code) error = { code, words: mapsCodeWords(code, r.client_tag, fields) };
 
   const parts: string[] = [];
-  if (status === "starting") parts.push(ans.kind === "retry" && code ? mapsCodeWords(code, r.client_tag, fields) : MAPS_STATUS_WORDS.starting);
+  if (status === "starting") parts.push(startingWords(r, ans, code, fields));
   else if (status === "refused") parts.push(error?.words ?? MAPS_STATUS_WORDS.refused);
   else if (status === "failed") parts.push(error?.words ?? MAPS_STATUS_WORDS.failed);
   else parts.push(MAPS_STATUS_WORDS[status]);
@@ -414,9 +461,6 @@ export function mapsRunView(r: MapsRow, places = { deliveries: 0, places: 0, new
   if (places.deliveries) parts.push(`${fmt(places.places)} places received here in ${fmt(places.deliveries)} deliveries, ${fmt(places.newRows)} new.`);
   if (status !== "starting" && isMapsOpen(status) && ans.kind === "retry") {
     parts.push(`The last read of the scraper app did not get through (${code ?? "not_live"}): these numbers are from the read before. It is read again at the next poll.`);
-  }
-  if (status === "starting" && ans.kind === "retry" && Date.now() - new Date(r.created_at).getTime() > MAPS_RETRY_WINDOW_MS) {
-    parts.push("No answer for 15 minutes: click Maps pull to send the same request again.");
   }
   const cancelledBy = typeof run.cancelled_by === "string" ? r.cancelled_by_name ?? "someone else" : null;
   if (status === "cancelled" && cancelledBy) parts.push(`Cancelled by ${cancelledBy}.`);
@@ -556,9 +600,12 @@ async function follow(conn: Conn, tag: string, body: Record<string, unknown> | n
 }
 
 /**
- * The open run read again from the scraper app, when it is due (MAPS_MIN_READ_MS since its last answer): a run's
- * status read; a start still waiting for its answer sent again with its own request_id (for MAPS_RETRY_WINDOW_MS
- * after the click, or always when `click`). Nothing when the client has no open run.
+ * The open run read again from the scraper app, when it is due (MAPS_MIN_READ_MS since its last answer) or on a
+ * click: a run's status read. A start still waiting for its answer: sent again with its own request_id by the poll
+ * only (never on a click: "a new click gets a new request_id"), when due, for MAPS_RETRY_WINDOW_MS after the click,
+ * and never while the first send may still be waiting for its own answer; past MAPS_SETTLE_AFTER_MS never sent
+ * again, but settled from the scraper app's list (settleStarting). Nothing when the client has no open run. Answers
+ * the row after (open or not).
  */
 export async function refreshOpen(conn: Conn, tag: string, { click = false }: { click?: boolean } = {}): Promise<MapsRow | null> {
   const open = await withTx((c) => openRowOf(c, tag), { readOnly: true, timeoutMs: 8_000 });
@@ -566,14 +613,47 @@ export async function refreshOpen(conn: Conn, tag: string, { click = false }: { 
   const last = Date.parse(String(obj(open.last_answer).at ?? "")) || 0;
   const due = Date.now() - last >= MAPS_MIN_READ_MS;
   if (open.status === "starting") {
-    const young = Date.now() - new Date(open.created_at).getTime() <= MAPS_RETRY_WINDOW_MS;
-    if (!click && (!due || !young)) return open;
-    if (!open.requested_by) return open;
+    const age = Date.now() - new Date(open.created_at).getTime();
+    if (age > MAPS_SETTLE_AFTER_MS) return due || click ? settleStarting(conn, open) : open;
+    if (click || !due || age > MAPS_RETRY_WINDOW_MS || !open.requested_by || (!open.last_answer && age < MAPS_START_TIMEOUT_MS)) return open;
     return (await applyStart(conn, open, await api.start(conn, { tag, requestId: open.request_id, requestedBy: open.requested_by, dryRun: false }))).after;
   }
   if ((!due && !click) || !open.run_id) return open;
   const read = await api.run(conn, open.run_id);
   return withTx((c) => recordAnswer(c, open.request_id, read, "read"), { timeoutMs: 8_000 });
+}
+
+/**
+ * A start with no answer past MAPS_SETTLE_AFTER_MS, settled from the scraper app's list of the client's runs (a read:
+ * the start is never sent again). The list holds a run with the row's request_id: that run is followed on the row,
+ * whatever its status. It holds none: nothing was made, and the row is closed as refused with the code not_made (what
+ * it last heard kept beside it). The list not read: the row stays starting, its answer kept (read again when due).
+ */
+async function settleStarting(conn: Conn, row: MapsRow): Promise<MapsRow | null> {
+  const list = await api.list(conn, row.client_tag, MAPS_LIST_MAX);
+  const runs = list.kind === "ok" && Array.isArray(list.body?.runs) ? (list.body.runs as unknown[]) : null;
+  if (!runs) {
+    const call: MapsCall = list.kind === "ok" ? { kind: "retry", http: list.http, code: "not_a_list", message: null, body: null } : list;
+    return withTx((c) => recordAnswer(c, row.request_id, call, "list"), { timeoutMs: 8_000 });
+  }
+  const mine = runs.map((x) => runOf(obj(x))).find((x) => x && sameRequest(x.request_id, row.request_id)) ?? null;
+  if (mine) {
+    return withTx((c) => recordAnswer(c, row.request_id, { kind: "ok", http: list.http, code: null, message: null, body: mine }, "read"), { timeoutMs: 8_000 });
+  }
+  return withTx(async (c) => {
+    const { rows: [cur] } = await c.query<{ status: MapsRunStatus; last_answer: Record<string, unknown> | null }>(
+      `SELECT status, last_answer FROM maps_runs WHERE request_id = $1 FOR UPDATE`,
+      [row.request_id]
+    );
+    if (cur?.status !== "starting") return rowById(c, row.request_id);
+    const heard = obj(cur.last_answer);
+    const record = {
+      at: new Date().toISOString(), call: "list", kind: "ok", http: list.http, code: "not_made", message: null,
+      heard: { call: heard.call ?? null, kind: heard.kind ?? null, http: heard.http ?? null, code: heard.code ?? null, at: heard.at ?? null },
+    };
+    await c.query(`UPDATE maps_runs SET status = 'refused', last_answer = $2 WHERE request_id = $1`, [row.request_id, JSON.stringify(record)]);
+    return rowById(c, row.request_id);
+  }, { timeoutMs: 8_000 });
 }
 
 /** GET /api/pull/maps: the button's state, the open run read again from the scraper app first when it is due. */
@@ -642,11 +722,9 @@ function urlsRefusal(tag: string, p: MapsPreviewAnswer["preview"]): { code: stri
 export async function mapsPreview(tag: string, userId: string, env: Record<string, string | undefined> = process.env): Promise<MapsOutcome<MapsPreviewAnswer | Record<string, unknown>>> {
   const conn = mapsConnection(env);
   if (!conn.ok) return { status: 409, body: { error: conn.why, code: "not_connected" } };
-  const open = await refreshOpen(conn.conn, tag);
-  if (open && isMapsOpen(open.status)) {
-    const run = await withTx((c) => viewOne(c, open), { readOnly: true, timeoutMs: 8_000 });
-    return { status: 409, body: { error: `${tag} already has a Maps pull going, so there is nothing to preview: follow it.`, code: "run_open", run } };
-  }
+  // A click: the open run read again first, and a start with no answer past its window settled (never sent again).
+  const open = await refreshOpen(conn.conn, tag, { click: true });
+  if (open && isMapsOpen(open.status)) return answerOpen(tag, open, "preview");
   const checked = await checkThenPreview(conn.conn, tag, userId);
   if (!checked.ok) return checked.outcome;
   const list = await api.list(conn.conn, tag, 1);
@@ -665,17 +743,20 @@ export async function mapsPreview(tag: string, userId: string, env: Record<strin
 }
 
 /**
- * POST /api/pull/maps {tag}: a Maps pull. A start still waiting for its answer is sent again (the same request);
- * another open run is followed (409 run_open); then this database's checks, the dry run (exactly one active URL on
- * the card), the row written 'starting' (one open row per client, under a lock), and the start. 201: made; 200: the
+ * POST /api/pull/maps {tag}: a Maps pull, always a new request (contract section 12: "A new click gets a new
+ * request_id"). The client's open run read again first (refreshOpen with click): a start with no answer past its
+ * window is settled from the scraper app's list, never sent again (its run followed, or its row closed: nothing was
+ * made); one still inside its window is left to the poll's own retries, and nothing is sent (409). Another open run is
+ * followed (409 run_open). Then this database's checks, the dry run (exactly one active URL on the card), the row
+ * written 'starting' with a new request_id (one open row per client, under a lock), and the start. 201: made; 200: the
  * scraper app had it already (the same request); 202: no answer yet, sent again by the next poll; a refusal: nothing
  * made, the row kept as refused.
  */
 export async function mapsStart(tag: string, userId: string, env: Record<string, string | undefined> = process.env): Promise<MapsOutcome<MapsStartAnswer | Record<string, unknown>>> {
   const conn = mapsConnection(env);
   if (!conn.ok) return { status: 409, body: { error: conn.why, code: "not_connected" } };
-  const open = await withTx((c) => openRowOf(c, tag), { readOnly: true, timeoutMs: 8_000 });
-  if (open) return answerOpen(conn.conn, tag, open, true);
+  const open = await refreshOpen(conn.conn, tag, { click: true });
+  if (open && isMapsOpen(open.status)) return answerOpen(tag, open, "start");
 
   const checked = await checkThenPreview(conn.conn, tag, userId);
   if (!checked.ok) return checked.outcome;
@@ -693,29 +774,51 @@ export async function mapsStart(tag: string, userId: string, env: Record<string,
     );
     return { row: await rowById(c, r.request_id) };
   }, { timeoutMs: 8_000 });
-  if ("other" in made && made.other) return answerOpen(conn.conn, tag, made.other, true);
+  if ("other" in made && made.other) return answerOpen(tag, made.other, "start");
   const row = (made as { row: MapsRow | null }).row;
   if (!row) throw new Error("the Maps pull just written could not be read back");
   const sent = await applyStart(conn.conn, row, await api.start(conn.conn, { tag, requestId: row.request_id, requestedBy: userId, dryRun: false }));
   return startAnswer(tag, row, sent.after, sent.call);
 }
 
-/** A click while the client has a Maps pull open: a start still waiting is sent again; any other run is read and followed. */
-async function answerOpen(conn: Conn, tag: string, open: MapsRow, click: boolean): Promise<MapsOutcome<MapsStartAnswer | Record<string, unknown>>> {
+/**
+ * A click (a start, or its preview) while the client has a Maps pull open, already read again: nothing is sent. A start
+ * still inside its window is left to the poll's own retries (the same request); one past it whose list could not be
+ * read can't be settled yet (503: a new request now might be a second run); any other run is followed.
+ */
+async function answerOpen(tag: string, open: MapsRow, what: "start" | "preview"): Promise<MapsOutcome<Record<string, unknown>>> {
+  const run = await withTx((c) => viewOne(c, open), { readOnly: true, timeoutMs: 8_000 });
+  const nothing = what === "preview" ? "so there is nothing to preview" : "so nothing new was sent";
   if (open.status === "starting") {
-    // The same request again (a start written by a click always names who clicked): it can never make a second run.
-    if (!open.requested_by) {
-      const run = await withTx((c) => viewOne(c, open), { readOnly: true, timeoutMs: 8_000 });
-      return { status: 409, body: { error: `${tag} has a Maps pull starting with no one named on it, so it is left as it is.`, code: "run_open", run } };
+    if (Date.now() - new Date(open.created_at).getTime() > MAPS_SETTLE_AFTER_MS) {
+      const code = typeof obj(open.last_answer).code === "string" ? String(obj(open.last_answer).code) : "not_live";
+      return {
+        status: 503,
+        body: {
+          error: `${tag}'s last Maps pull got no answer, and the scraper app's list of ${tag}'s runs could not be read to see whether it made one (${code}), ${nothing}: a new request now might start a second run. Try again in a few minutes.`,
+          code,
+          run,
+        },
+      };
     }
-    const sent = await applyStart(conn, open, await api.start(conn, { tag, requestId: open.request_id, requestedBy: open.requested_by, dryRun: false }));
-    return startAnswer(tag, open, sent.after, sent.call);
+    return {
+      status: 409,
+      body: {
+        error: `${tag}'s Maps pull is still waiting for the scraper app's answer, ${nothing}: the same request is sent again by itself for 15 minutes after the click (it can never start a second run).`,
+        code: "run_open",
+        run,
+      },
+    };
   }
-  const fresh = await refreshOpen(conn, tag, { click });
-  const run = await withTx((c) => viewOne(c, fresh ?? open), { readOnly: true, timeoutMs: 8_000 });
   return {
     status: 409,
-    body: { error: `${tag} already has a Maps pull ${run?.statusLabel.toLowerCase() ?? "going"}, so no new one was started: one at a time.`, code: "run_open", run },
+    body: {
+      error: what === "preview"
+        ? `${tag} already has a Maps pull ${run?.statusLabel.toLowerCase() ?? "going"}, so there is nothing to preview: follow it.`
+        : `${tag} already has a Maps pull ${run?.statusLabel.toLowerCase() ?? "going"}, so no new one was started: one at a time.`,
+      code: "run_open",
+      run,
+    },
   };
 }
 
@@ -753,7 +856,12 @@ export async function mapsCancel(requestId: string, userId: string, env: Record<
   const tag = row.client_tag;
   const view = () => withTx((c) => viewOne(c, row), { readOnly: true, timeoutMs: 8_000 });
   if (row.status === "cancelled") return { status: 200, body: { cancelled: true, run: await view() } };
-  if (row.status === "refused") return { status: 409, body: { error: "The scraper app refused this Maps pull, so nothing was made and there is nothing to cancel.", code: "run_closed", run: await view() } };
+  if (row.status === "refused") {
+    const words = obj(row.last_answer).code === "not_made"
+      ? "The scraper app never answered this Maps pull and its list has no run for it, so nothing was made and there is nothing to cancel."
+      : "The scraper app refused this Maps pull, so nothing was made and there is nothing to cancel.";
+    return { status: 409, body: { error: words, code: "run_closed", run: await view() } };
+  }
   if (row.status === "done" || row.status === "failed") return { status: 409, body: { error: mapsCodeWords("run_closed", tag), code: "run_closed", run: await view() } };
   if (row.status === "starting" || !row.run_id) {
     return { status: 409, body: { error: "The scraper app has not answered this Maps pull's start yet, so there is nothing to cancel yet.", code: "starting", run: await view() } };

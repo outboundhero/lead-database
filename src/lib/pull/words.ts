@@ -43,7 +43,8 @@ export const MAPS_STATUS_LABEL: Record<MapsRunStatus, string> = {
 
 /** What each status means, in a sentence (contract section 7). */
 export const MAPS_STATUS_WORDS: Record<MapsRunStatus, string> = {
-  starting: "Asked of the scraper app; its answer has not come back yet. The same request is sent again until it does, and it can never start a second run.",
+  starting:
+    "Asked of the scraper app; its answer has not come back yet. The same request is sent again by itself for 15 minutes after the click (it can never start a second run); after that, the scraper app's list of the client's runs says whether it made one.",
   refused: "The scraper app refused it, so nothing was made.",
   preparing: "The scraper app is saving the searches: roughly 5 to 15 minutes per 100,000.",
   scraping: "Every search is saved. They are being sent to the scraper, or wait their turn (at most 2 batches at a time across all clients).",
@@ -122,6 +123,10 @@ export function mapsCodeWords(code: string, tag: string, extra: Record<string, u
       return "The scraper app could not be reached. The same request is sent again; it can never start a second run.";
     case "not_a_run":
       return "The scraper app's answer was not a run this database can read. The same request is sent again.";
+    case "not_a_list":
+      return `The scraper app's list of ${tag}'s runs was not a list this database can read.`;
+    case "not_made":
+      return `No run was made: the scraper app did not answer this start within 15 minutes, and its list of ${tag}'s runs has no run for it. A click of Maps pull asks again, as a new request (the checks, the dry run and the confirm first).`;
     default:
       return `The scraper app answered ${code}.`;
   }

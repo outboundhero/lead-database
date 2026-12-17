@@ -6,6 +6,7 @@ import { logAudit } from "@/lib/api/log-audit";
 import { cleanTag, TAG_RE } from "@/lib/aiark/server";
 import { HISTORY_MAX, leadRunsState, notReady, runSummary, runsList } from "@/lib/client-runs/server";
 import { CLIENT_RUN_TRIGGER_KEYS, type ClientRunSummary } from "@/lib/client-runs/types";
+import { alreadyOpenWords } from "@/lib/client-runs/words";
 import { createClientRun } from "../../../../scripts/lib/client-runs/advance.mjs";
 
 // GET  /api/client-runs?client=TAG&limit=30&before=ISO&trigger=: the lead runs going
@@ -21,7 +22,8 @@ import { createClientRun } from "../../../../scripts/lib/client-runs/advance.mjs
 //      and starts nothing (the worker plans it at its next look, about once a
 //      minute); "live" starts the client's steps in its order. One open run per
 //      client: a click while one is open answers 409 with code already_open
-//      and that run, so the page opens it. Refused with a 409 and the reason in
+//      and that run, so the page opens it (a pull from the Clay tab holds it
+//      too, and is named as a pull). Refused with a 409 and the reason in
 //      plain words, writing nothing (createClientRun,
 //      scripts/lib/client-runs/advance.mjs): lead runs or Run now switched off,
 //      no step on, the client left out of the new-lead batches or unable to
@@ -34,10 +36,9 @@ import { createClientRun } from "../../../../scripts/lib/client-runs/advance.mjs
 
 export const dynamic = "force-dynamic";
 
+/** The run the client has open already (a lead run, its preview, or a pull from the Clay tab), in words. */
 function alreadyOpen(run: ClientRunSummary): string {
-  return run.mode === "preview"
-    ? `A preview of ${run.tag}'s lead run is being planned, so nothing new was started. It is ready within about a minute.`
-    : `${run.tag} already has a lead run going, so nothing new was started: one run per client at a time.`;
+  return alreadyOpenWords(run).error;
 }
 
 export async function GET(req: NextRequest) {

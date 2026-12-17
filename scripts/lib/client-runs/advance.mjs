@@ -713,6 +713,8 @@ export async function lookContext(pool, opts) {
     clayInfo: opts.clayInfo ?? (async () => (await clayWorkerNow(pool))?.clay ?? null),
     geo: opts.geo ?? (async () => (await geoFor(pool)).geo),
     recheckS: Math.max(60, Number(opts.recheckS ?? 0) || 0) || null,
+    // Tests only: run 2's companies read's own time limit (left out: atCompaniesRead's 5 s).
+    atCompaniesTimeoutMs: Number.isInteger(opts.atCompaniesTimeoutMs) && opts.atCompaniesTimeoutMs >= 1 ? opts.atCompaniesTimeoutMs : null,
     log: opts.log ?? (() => {}),
     shouldStop: opts.shouldStop ?? (() => false),
   };
@@ -729,10 +731,11 @@ export async function lookContext(pool, opts) {
  *           capabilities?: string[], engineMode?: "live" | "demo", clientFor?: (mode: string) => Promise<{ client: any, why?: string }>,
  *           clayInfo?: () => Promise<{ key?: boolean, demo?: boolean, workspace?: { id?: string, name?: string | null } | null } | null>,
  *           web?: { campaigns: (tag: string) => Promise<any>, push: (runId: string) => Promise<any> } | null, geo?: () => Promise<any>,
- *           maxRuns?: number, recheckS?: number }} opts
+ *           maxRuns?: number, recheckS?: number, atCompaniesTimeoutMs?: number }} opts
  *   engineMode: the engines' mode (live; demo in the tests); clientFor: how AI Ark is reached (tests); clayInfo: the worker's
  *   Clay part of its heartbeat (left out: the latest heartbeat's); web: the web app's asks (left out: from
- *   AIARK_AUTO_ADD_URL and AIARK_AUTO_ADD_KEY); recheckS: tests only, the wait before a check is made again
+ *   AIARK_AUTO_ADD_URL and AIARK_AUTO_ADD_KEY); recheckS: tests only, the wait before a check is made again;
+ *   atCompaniesTimeoutMs: tests only, run 2's companies read's own time limit (left out: 5 s)
  * @returns {Promise<{ leased: boolean | null, due: number, moved: number, failed: number }>}
  */
 export async function advanceClientRuns(pool, opts) {
@@ -1318,7 +1321,8 @@ const utcAt = (/** @type {number} */ ms) => `${new Date(ms).toISOString().slice(
  * Run 2's wait (check issue 4: atCompaniesFor's own rule): while any row the pull's company searches wrote is still
  * in its first pass, or has someone under it still being worked, run 2 waits, at most first_pass_hours after run 1
  * ended (or, when run 1 did not run, after the company searches ended); then it starts (startRun2), the rows still in
- * work left for a later pull.
+ * work left for a later pull. A start refused by something that clears by itself is tried again only when its next
+ * try is due (run2Waits), and never past its deadline.
  */
 async function gateStep(pool, run, step, ctx, { off = null, checks = null } = {}) {
   const L = pullLinks(step);
@@ -1328,6 +1332,8 @@ async function gateStep(pool, run, step, ctx, { off = null, checks = null } = {}
   const hours = Number(run.settings?.pull?.first_pass_hours) || ctx.runs.pull.first_pass_hours;
   const since = Date.parse(L.gate?.since ?? "") || Date.now();
   const until = since + hours * 3_600_000;
+  // Run 2's start was refused by something that clears by itself: nothing is read or asked until its next try.
+  if (Date.parse(L.gate?.retry?.next_at ?? "") > Date.now()) return null;
   const counts = await firstPassCounts(pool, run);
   const left = counts.inWork + counts.peopleInWork;
   if (left > 0 && Date.now() < until) {
@@ -1342,11 +1348,36 @@ async function gateStep(pool, run, step, ctx, { off = null, checks = null } = {}
     }
     return null;
   }
-  return startRun2(pool, run, step, ctx, checks, { head, statusNo2, counts, late: left > 0, hours });
+  return startRun2(pool, run, step, ctx, checks, { head, statusNo2, counts, late: left > 0, hours, until });
 }
 
-/** Refusals of run 2's start that clear by themselves: run 2 stays in its wait and is tried again at the next look. */
-const RUN2_RETRY = new Set(["pull_active", "worker_offline", "not_counted", "companies_changed", "clay_paused"]);
+/**
+ * Refusals of run 2's start that clear by themselves: run 2 stays in its wait and is tried again (run2Waits), each
+ * with its needs-attention line (who can clear it, and what to do); Clay's pause has its own line (pullClayGate).
+ */
+const RUN2_RETRY = Object.freeze({
+  pull_active: {
+    owner: "you",
+    severity: "blocking",
+    fix: "Run 2 starts by itself once the client's other Find People pull ends: cancel that pull on the Clay tab to let it start sooner.",
+  },
+  worker_offline: { owner: "our_team", severity: "blocking", fix: "Check that the enrich-worker is running: run 2 starts by itself once it is back." },
+  not_counted: {
+    owner: "our_team",
+    severity: "blocking",
+    fix: "The client's companies took longer to count than the 5 s the read is given (atCompaniesRead). Run 2 is tried again by itself; if it lasts, that read needs a look.",
+  },
+  companies_changed: { owner: "our_team", severity: "info", fix: "Nothing to do: the companies changed while run 2 was starting, and it is tried again by itself." },
+  clay_paused: null,
+});
+const RUN2_RETRY_CODES = Object.freeze(Object.keys(RUN2_RETRY));
+/** How long a refused run-2 start waits for its next try (a not_counted try is one more 5 s read of the companies). */
+const RUN2_RETRY_EVERY_S = SHORT_WAIT_S;
+/**
+ * How long such refusals may last, from the later of the first-pass wait's end and the first refusal: then the step ends
+ * without run 2 (the pull closes, and the client's one open run with it).
+ */
+const RUN2_RETRY_GRACE_MS = 60 * 60_000;
 /** ... and those that need our team (a worker or the pipeline): the step ends with a line saying what to do. */
 const RUN2_TEAM = new Set(["worker_at_companies", "worker_old", "worker_clay", "clay_key", "demo_off", "retired_v1", "originals_missing", "not_client"]);
 
@@ -1355,18 +1386,13 @@ const RUN2_TEAM = new Set(["worker_at_companies", "worker_old", "worker_clay", "
  * locked (as cancel takes them) and still running in run 2's wait, Clay's room read again, startClayPull's every check
  * (the switches, one Find People pull a client at a time, the worker and clay_at_companies, the companies, Clay's
  * pause and reserve). Its size: run 2's share and what the earlier Clay stages left unused, cut to the room. Refused:
- * paused, another pull going, the companies not counted in time or moved: it waits (tried again); anything else ends
- * the step with run 1's end and why run 2 was not started (a line for our team for a worker or the pipeline).
+ * paused, another pull going, the companies not counted in time or moved: it waits (run2Waits: tried again, with a
+ * line, until its deadline); anything else ends the step with run 1's end and why run 2 was not started (a line for
+ * our team for a worker or the pipeline). Started: the waiting lines are marked fixed.
  */
-async function startRun2(pool, run, step, ctx, checks, { head, statusNo2, counts, late, hours }) {
+async function startRun2(pool, run, step, ctx, checks, { head, statusNo2, counts, late, hours, until }) {
   const why = await pullClayGate(pool, run, checks);
-  if (why?.code === "clay_paused") {
-    await withPeopleStep(pool, step.id, async (c, s, L) => {
-      if (s.status !== "running" || L.phase !== "gate" || s.reason_code === "clay_paused") return;
-      await c.query(PEOPLE_SET_SQL(`, reason_code = 'clay_paused', reason = $3, log = $4::jsonb`), [s.id, JSON.stringify(L), `Run 2 waits: ${why.reason}`, logWith(s.log, `Waiting: ${why.reason}`)]);
-    });
-    return null;
-  }
+  if (why?.code === "clay_paused") return run2Waits(pool, run, step, { code: why.code, reason: why.reason, head, statusNo2, until });
   if (why) return endPullPeople(pool, run, step, { status: statusNo2, code: why.code, reason: `${head} Run 2 was not started: ${sentence(why.reason)}` });
   const link = { id: String(run.id), step: step.step };
   let out;
@@ -1391,6 +1417,7 @@ async function startRun2(pool, run, step, ctx, checks, { head, statusNo2, counts
       const res = await startClayPull(c, {
         tag: run.client_tag, kind: "people", who: "companies", mode: ctx.engineMode, size, version: null, createdBy: run.requested_by ?? null, clientRun: link,
         geo: await ctx.geo(), worker: async () => ({ online: true, capabilities: ctx.capabilities, clay: await ctx.clayInfo() }),
+        ...(ctx.atCompaniesTimeoutMs ? { atCompaniesTimeoutMs: ctx.atCompaniesTimeoutMs } : {}),
       });
       if (!("run" in res)) {
         await c.query("ROLLBACK TO SAVEPOINT client_run_engine");
@@ -1426,23 +1453,49 @@ async function startRun2(pool, run, step, ctx, checks, { head, statusNo2, counts
     });
     return null;
   }
+  if (out.started) await clearIssues(pool, run, step.step, RUN2_RETRY_CODES);
   if (out.gone || out.started) return null;
   const { code, reason } = out.refusal;
-  if (RUN2_RETRY.has(code)) {
-    await withPeopleStep(pool, step.id, async (c, s, L) => {
-      if (s.status !== "running" || L.phase !== "gate") return;
-      const text = `Run 2 waits: ${reason}`;
-      if (s.reason === text) return;
-      await c.query(PEOPLE_SET_SQL(`, reason_code = $3, reason = $4, log = $5::jsonb`), [s.id, JSON.stringify(L), code, text, logWith(s.log, text)]);
-    });
-    return null;
-  }
+  if (Object.hasOwn(RUN2_RETRY, code)) return run2Waits(pool, run, step, { code, reason, head, statusNo2, until });
   // The start's own refusal words, less their "so nothing was started" (the step says run 2 was not started).
   const text = `${head} Run 2 was not started: ${sentence(String(reason).replace(/,? so nothing was started(?=[.:])/, ""))}`;
   await endPullPeople(pool, run, step, { status: statusNo2, code, reason: text });
   if (RUN2_TEAM.has(code)) {
     await raiseIssue(pool, run, { step: step.step, code, owner: "our_team", severity: "blocking", message: text, fix: REFUSALS[code]?.fix ?? "Deploy the latest enrichment worker." });
   }
+  return null;
+}
+
+/**
+ * Run 2's start refused by something that clears by itself (RUN2_RETRY): run 2 stays in its wait, tried again in
+ * RUN2_RETRY_EVERY_S (gateStep reads and asks nothing before then), with a needs-attention line saying who can clear
+ * it (Clay's pause has its own), until RUN2_RETRY_GRACE_MS after the later of the first-pass wait's end (`until`) and
+ * the first such refusal. Then the step ends with run 1's end and why run 2 was not started, the line kept: run 2
+ * never waits without an end, so the pull closes, and the client's one open run with it.
+ */
+async function run2Waits(pool, run, step, { code, reason, head, statusNo2, until }) {
+  const L = pullLinks(step);
+  const now = Date.now();
+  const first = Date.parse(L.gate?.retry?.since ?? "") || now;
+  const deadline = Math.max(Number(until) || now, first) + RUN2_RETRY_GRACE_MS;
+  // The start's own refusal words, less "so nothing was started" and a "Try again" meant for a click (the step says when).
+  const words = sentence(String(reason).replace(/,? so nothing was started(?=[.:])/, "").replace(/\s*Try again[^.]*\.\s*$/, ""));
+  const line = RUN2_RETRY[code] ?? null;
+  if (now >= deadline) {
+    const text = `${head} Run 2 was not started: ${words} It was tried again from ${utcAt(first)} to ${utcAt(now)}, and it did not clear.`;
+    await endPullPeople(pool, run, step, { status: statusNo2, code, reason: text });
+    if (line) await raiseIssue(pool, run, { step: step.step, code, owner: line.owner, severity: "partial", message: text, fix: line.fix });
+    return null;
+  }
+  const text = `Run 2 waits: ${words} It is tried again every ${fmt(RUN2_RETRY_EVERY_S / 60)} minutes until ${utcAt(deadline)}; if it has not cleared by then, run 2 is not started.`;
+  await withPeopleStep(pool, step.id, async (c, s, L2) => {
+    if (s.status !== "running" || L2.phase !== "gate") return;
+    const tries = Math.max(0, Math.floor(Number(L2.gate?.retry?.tries) || 0)) + 1;
+    const retry = { code, since: new Date(first).toISOString(), tries, next_at: new Date(now + RUN2_RETRY_EVERY_S * 1000).toISOString(), until: new Date(deadline).toISOString() };
+    const links = { ...L2, gate: { ...(L2.gate ?? {}), retry } };
+    await c.query(PEOPLE_SET_SQL(`, reason_code = $3, reason = $4, log = $5::jsonb`), [s.id, JSON.stringify(links), code, text, logWith(s.log, text)]);
+  });
+  if (line) await raiseIssue(pool, run, { step: step.step, code, owner: line.owner, severity: line.severity, message: `Run 2 waits: ${words}`, fix: line.fix, autoRetry: true });
   return null;
 }
 

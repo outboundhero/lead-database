@@ -7397,13 +7397,18 @@ pulled until a manager clicks. The click is refused until the enrich-worker's he
     stage with the largest share (run 2 on a tie), never to AI Ark or to a share of 0. So 500
     gives 100/100/150/150. A share of 0 skips its stage.
   - `first_pass_hours` is 6 (1 to 48). `client_runs.triggers.pull` is on unless stored false.
-  - The settings sheet has no fields for these yet: an admin changes one in the SQL editor,
-    with a go, for example
-    ```sql
-    UPDATE enrich_settings
-       SET value = jsonb_set(value, '{pull}', coalesce(value->'pull', '{}'::jsonb) || '{"size": 250}'::jsonb)
-     WHERE key = 'client_runs';
-    ```
+  - Admins change them on the pipeline settings sheet (Settings on the Companies tab, the
+    Pulls part; C2 stage 9a): the switch, the default size, the sizes offered, the four shares
+    (their sum shown) and run 2's most hours. The save (`PUT /api/companies/settings`, field
+    `pulls`, checked by `cleanClientRuns`) writes only `triggers.pull` and the `pull` block,
+    and only when they change; the lead runs' own switch, triggers, steps and the rest of the
+    row stay as stored (they are still changed in the SQL editor). A field left out keeps its
+    stored value; a bad one is refused in words. Each change is in the `enrich_settings` audit
+    line.
+  - Run 2's own numbers (`clay_search.at_companies`) are on the same sheet, under the Clay
+    searches: the days before a company is asked again, the companies in one query, its
+    longest query and the state guard. Its size in a lead run stays off the sheet until lead
+    runs make a run 2 (stage 7b).
   - Clay results a Clay stage leaves unused pass on: Find Companies to run 1 (else run 2), and
     run 1 to run 2. A cancelled stage passes none, and AI Ark's share never turns into Clay
     results.
@@ -7425,10 +7430,19 @@ pulled until a manager clicks. The click is refused until the enrich-worker's he
   - Run 2's start (`startRun2`) is one transaction: the step, then the run, locked as cancel
     takes them, then every check of the sheet's Start (`startClayPull` with who `companies`).
   - Its size is its share plus what the earlier Clay stages left unused, cut to the room.
-  - Clay paused, another Find People pull going, or the companies not counted in time or moved:
-    it waits and is tried again at the next look. Any other refusal ends the step with run 1's
-    end and why run 2 did not start, with a line for our team when a worker or the pipeline is
-    at fault.
+  - Clay paused, another Find People pull going, the worker offline, or the companies not
+    counted in time or moved (`RUN2_RETRY`, `run2Waits`): it stays in its wait and is tried
+    again every 5 minutes (a look before then reads and asks nothing, so a slow companies read
+    is not repeated every minute), with a needs-attention line saying who can clear it: our
+    team for the companies not counted (`not_counted`) or the worker, you for another pull
+    going, an info line for companies that moved; Clay's pause keeps its own line. Never past
+    a deadline: an hour after the later of the first-pass wait's end and the first such
+    refusal. Then the step ends with run 1's end and "Run 2 was not started: <why> It was
+    tried again from ... to ...", the line kept, and the pull closes (the client's one open
+    run with it). Started, the lines are marked fixed. The button row shows such a wait as
+    Waits (not as the first pass).
+  - Any other refusal ends the step with run 1's end and why run 2 did not start, with a line
+    for our team when a worker or the pipeline is at fault.
 - **None of A4's money rules.** A pull never reads the client list, the receive rule (churn
   aside), the price per credit, the campaigns, AI Ark's 10,000-credit floor, the batch day's
   credits or the lead runs' master switch. It has no push and no preview. It still obeys:
@@ -7564,8 +7578,16 @@ pulled until a manager clicks. The click is refused until the enrich-worker's he
     an entry other than a Maps pull is going, else every 20 s; a Maps pull runs for hours, and
     its own panel reads it. An entry's Cancel, or Buy, comes after a confirm, and the page
     calls only the routes listed in `ACTION_ROUTES`.
-  - The settings sheet has no part for pulls yet. "Pulls are off. An admin can switch them on
-    in the settings." points at a switch that is SQL only (`client_runs.triggers.pull`).
+  - Pulls switched off: "Pulls are off. An admin can switch them on in the pipeline settings
+    (Settings on the Companies tab, under Pulls)." (`TRIGGER_OFF.pull`), the switch the sheet
+    now holds.
+  - A Clay stage's "What it asks" opens the client's Find sheet at the stage's own view
+    (`clayLinkOf`): Find Companies; Find People in the client's places for run 1, and at its
+    companies for run 2 (the sheet's optional `initialWho`), never run 1's view for run 2.
+  - *Run now* while a pull holds the client's one open run answers 409 `already_open` with
+    that run, named a pull: "TAG has a pull going (from the Clay tab), so nothing new was
+    started: one run per client at a time." (`alreadyOpenWords`, the route, its toast and the
+    dialog alike), never "a lead run going".
 - **What stays where** (the user's decisions of 2026-12-17):
   - *The AI Ark tab* keeps:
     - its client rules and People filters (the editor; the one pull's AI Ark stage reads the
@@ -7618,13 +7640,23 @@ pulled until a manager clicks. The click is refused until the enrich-worker's he
     - `POST {tag, dry_run: true}` is the confirm's preview: the searches, whether the towns come
       from onboarding, the active URLs, and the client's newest run from the scraper app's
       list. Nothing is made, nothing spent.
-    - `POST {tag}` makes the checks and the dry run. It then writes a `maps_runs` row
-      'starting' under a per-client lock (one open row per client), before START goes out
-      with that row's `request_id`. So a lost answer is sent again with the same request_id,
-      and can never make a second run.
+    - `POST {tag}` is always a new request (the contract's section 12: "A new click gets a new
+      request_id"). It reads the open run again first; a start still inside its 15 minutes is
+      left to the poll (409, nothing sent), and one past them is settled from the scraper
+      app's list first (below). It then makes the checks and the dry run, writes a
+      `maps_runs` row 'starting' under a per-client lock (one open row per client), and sends
+      START with that row's new `request_id`. So a lost answer is sent again (by the poll)
+      with the same request_id, and can never make a second run.
     - The answers: 201 made; 200 the same request answered again; 202 no answer yet;
-      409 `run_open` (that run is followed, kept under its own request_id); every refusal
-      code of the contract's section 11 kept on the row as 'refused', in plain words.
+      409 `run_open` (that run is followed, kept under its own request_id); 503 when a start
+      past its 15 minutes can't be settled yet (its list unreadable: a new request might be a
+      second run); every refusal code of the contract's section 11, in plain words.
+    - Only the first answer to a start can say nothing was made: a refusal of the first send
+      is kept as 'refused'. A refusal of a later send (after one whose answer was lost: a key
+      changed on one side first, say) keeps the row 'starting', since the scraper app checks
+      the key before it looks the request up; and 'refused' is this database's inference, so
+      an answer that carries a run with the row's own request_id (a dry run's `run_open`,
+      followed) moves the row to that run's status, where it can be cancelled.
     - It sends `source` `aiark_tab` (the contract's only value for the button; renaming it
       needs the scraper app's side) and `requested_by`, the manager's user id. Audit
       `maps_pull`.
@@ -7635,8 +7667,17 @@ pulled until a manager clicks. The click is refused until the enrich-worker's he
       for its answer.
     - The open run is read again from the scraper app at most every 30 s. Statuses only move
       forward, and a read that fails keeps the last numbers and says so.
-    - A start still 'starting' is sent again by the poll for 15 minutes; after that, only by a
-      click.
+    - A start still 'starting' is sent again (the same request) by the poll only, for 15
+      minutes after the click (`MAPS_RETRY_WINDOW_MS`), never while its first send may still
+      be waiting for its own answer (its first minute). A click never sends it; the button is
+      off while a start waits.
+    - Past the 15 minutes and the last send's minute (`MAPS_SETTLE_AFTER_MS`) it is never
+      sent again: the poll (or a click) reads the scraper app's list of the client's runs
+      (`settleStarting`, 20 runs). A run with its request_id is followed on the row, whatever
+      its status; none: nothing was made, and the row is closed as 'refused' with the code
+      `not_made` (what it last heard kept beside it). The list unreadable: still 'starting',
+      read again at the next poll. Settled, a click is a new request with the checks, the dry
+      run and the confirm first; so a start left days ago is never sent again unchecked.
   - *Cancel* (`POST /api/pull/maps/cancel {request_id}`, audit `maps_pull_cancel`):
     - scraping or delivering: cancelled, `cancelled_by` the user id. No further search is
       sent; searches already sent were paid for, and their places still come;
@@ -7724,8 +7765,7 @@ pulled until a manager clicks. The click is refused until the enrich-worker's he
      - Then the first real run: the smallest client by searches, with the owner's go,
        watched with Cancel ready.
 - **Not built, or open:**
-  - lead runs doing run 2 (stage 7b);
-  - the settings sheet's fields for the pull and run 2;
+  - lead runs doing run 2 (stage 7b), with run 2's lead-run size on the settings sheet;
   - the Clay counts (S7);
   - a lead run's Maps step;
   - removing the Find sheets (a later user decision);
@@ -7744,12 +7784,26 @@ pulled until a manager clicks. The click is refused until the enrich-worker's he
     history, and the card's parts rendered from the routes' own answers.
   - `scripts/test-maps-pull.mjs` M1 to M13: not connected; each check; the preview; the start
     and its request; every status, and the 30 s limit; cancel in each state; every refusal
-    code; every kind of no answer, with the same request_id sent again; a lost answer; the 15
-    minute window; a run followed; the intake's run id and the places per run; the roles; the
-    key and the address never printed, answered, stored or audited; the button in every state.
+    code; every kind of no answer, with the same request_id sent again by the poll only (a
+    click inside the window sends nothing); a lost answer; the 15 minute window, then the
+    settle from the scraper app's list (followed, closed as not_made, or unreadable: a click
+    starts nothing); a start left three days with the client now held (settled, then refused
+    by the checks, nothing sent); a later send's refusal keeping the row starting; a refused
+    row whose run turns up followed and cancelled; a run followed; the intake's run id and the
+    places per run; the roles; the key and the address never printed, answered, stored or
+    audited; the button in every state.
+  - `test-client-runs.mjs` U10: run 2's start refused with its companies not counted in time
+    (the asks table held by another session, the read's own limit): it waits with a line for
+    our team, no read before its next try, starts once counted (the line fixed), and past its
+    deadline ends the step without run 2 and closes the pull. V4: Run now while a pull is open
+    names the pull.
+  - `scripts/test-clay.mjs` part S: the settings route's `pulls` (read, saved with only the
+    pull trigger and the pull block written and the lead runs' fields kept, each change
+    audited, refused in words, left out kept).
   - `scripts/test-tab-split.mjs` part K (no database): the Clay tab's wiring, the section's
-    routes, polls and confirms, page.ts run for real, and the AI Ark tab's pulls and Count
-    matches kept.
+    routes, polls and confirms, page.ts run for real (each Clay stage's Find sheet view
+    included), and the AI Ark tab's pulls and Count matches kept; part L: the settings
+    sheet's Pulls and run 2's numbers, and Run now's words while a pull is open.
   - `scripts/test-clay.mjs` P11h (the queue again), P9f (its plan uses indexes), P10d and E9
     (the stop codes), and H (the heartbeat's count).
   - `scripts/test-pipeline-v2.mjs` C8b: `people_at_company`'s combinations, and C#41 and C#56
