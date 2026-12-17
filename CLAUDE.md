@@ -7523,8 +7523,9 @@ pulls is listed under its deploy step below.
   - *Its dedupe* is a pull's plus its own records, since it writes no row: the same Clay record
     again (under a second job type, or read again after Clay dropped a search) is already held
     and counted once (`progress.dupes.record`); another record with a web address it counted
-    (one live pull's 260 "already in the table" were all these), or a person with a LinkedIn address or a name at the same company it
-    counted, is a `duplicate` (`dupes.web`, `dupes.person`: the same company or person, never
+    (one live pull's 260 "already in the table" were all these), or a person with a LinkedIn
+    address or a name at the same company it counted, is a `duplicate` (`dupes.web`,
+    `dupes.person`: the same company or person, never
     held by the client); a record from an earlier pull that has its row is `seen_before`; a
     domain or a person in the client's tables (any source) is `already_held`; and the room at a
     company counts the People table's people there and the people this count counted there (by

@@ -12,7 +12,8 @@
 // and 161 (each idempotent) and leaves them applied; it checks 166 (C10 step 2,
 // a placeholder number) only inside transactions it rolls back, so it leaves
 // 166 as it found it (this branch's gate applies 166 for the whole run and
-// backs it out after: scripts/fixtures/migration-166.mjs); it writes made-up
+// backs it out after: scripts/fixtures/migration-166.mjs; part K, C10 step 3's
+// counts, needs 166 applied and fails its first check without it); it writes made-up
 // clay_quota rows (workspace ids starting cltest-) and removes them; it saves
 // every enrich_settings row the settings route reads and puts them back as
 // they were.
@@ -206,6 +207,22 @@
 //      (409 companies_changed); a company marked a duplicate after its round
 //      found someone (the person listed under its own row since C6 build
 //      stage 10) settles found, and so does its own row's round
+//   K. Clay counts (C10 step 3; made-up clients CLTEST_K..., the count's
+//      settings small, each search's pages scripted, or the demo stand-in
+//      itself): K0 a count's numbers and words with no database; K1 a Start's
+//      refusals in words with nothing written, and the count (no table,
+//      delivery or row); K2 and K3 the dedupe across pages (the same record
+//      again, a web address it counted: a duplicate), the client's table, an
+//      earlier pull's record, records a count only listed weighed again by a
+//      later pull and count and never left out of a query; K4 and K5 the
+//      check-in, Keep counting, the ceiling, Stop here and Continue; K6 a
+//      people count (duplicates by LinkedIn address and name across job types,
+//      the room with the table's people and its own, no row) and a later
+//      people pull; K7 to K12 lost answers (exact: nothing missing), Continue
+//      for counts and pulls and its refusals, remake_max, a third expiry, a
+//      402, a 429 to a count's twelfth try (a pull's sixth), a cancel and a
+//      row still held; K13 a pull's end words; K14 a demo count; K15 the claim
+//      never taking an add (rolled back)
 //   Z. nothing reached a network, the key in no log line, the settings back,
 //      nothing made left
 
