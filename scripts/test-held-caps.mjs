@@ -507,6 +507,19 @@ async function partV5() {
   const higher = await requeueWaitingTemplateRows(pool, KEYS, { settings: room });
   check("today's calls used up: still waiting; a higher cap: queued", usedUp.queued === 0 && usedUp.why === CAP_REACHED.anyapi_calls && higher.queued === 1 && (await statusOf(r.id)) === "queued",
     JSON.stringify({ usedUp, higher }));
+  await wait(CAP_REACHED.anyapi_calls);
+  // The next UTC day: today's AnyAPI calls become yesterday's.
+  await pool.query(
+    `WITH t AS (DELETE FROM enrich_spend_daily WHERE day = ${TODAY} AND kind = 'anyapi_calls' RETURNING used)
+     INSERT INTO enrich_spend_daily AS s (day, kind, used, updated_at)
+     SELECT ${TODAY} - 1, 'anyapi_calls', used, now() FROM t
+     ON CONFLICT (day, kind) DO UPDATE SET used = s.used + EXCLUDED.used, updated_at = now()`
+  );
+  const nextDayZero = await requeueWaitingTemplateRows(pool, KEYS, { settings: S0 });
+  const nextDay = await requeueWaitingTemplateRows(pool, KEYS, { settings: full });
+  check("the next day: the same cap queues it again; a cap of 0 still never clears",
+    nextDayZero.queued === 0 && nextDayZero.why === CAP_NOT_SET.anyapi_calls && nextDay.queued === 1 && (await statusOf(r.id)) === "queued",
+    JSON.stringify({ nextDayZero, nextDay }));
   resetAnyApi();
   const realNow = Date.now();
   setAnyApiDeps({ now: () => realNow });
