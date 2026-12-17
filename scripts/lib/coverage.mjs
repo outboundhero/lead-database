@@ -170,7 +170,7 @@ export async function computeCoverage(pool, { tag, entries, threshold, pattern =
   }
 
   // Resolve all city entries to geoname ids in one round trip, with
-  // fn_location_entry_condition's own lookup (fn_city_ids, migration 163).
+  // fn_location_entry_condition's own lookup (fn_city_ids, migration 162).
   const cityEntries = entries.filter((e) => e.city && e.state);
   const idsByIdx = new Map();
   if (cityEntries.length > 0) {

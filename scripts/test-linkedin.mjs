@@ -9,8 +9,8 @@
 //
 //   LITEST_TMP=<a folder outside the repo> node --env-file=.env.local scripts/test-linkedin.mjs
 //
-// Stop the enrichment worker first. Migrations 125 to 128 and 163 (city
-// aliases, accents; scripts/fixtures/migration-163.mjs applies it) must be in the
+// Stop the enrichment worker first. Migrations 125 to 128 and 162 (city
+// aliases, accents; scripts/fixtures/migration-162.mjs applies it) must be in the
 // local database. Nothing here reaches a network: AI Ark answers only through the
 // demo transport, and fetch is replaced for the whole run and refuses every
 // address (the worker spawned once in C9 gets the same rule). The routes run
@@ -531,7 +531,7 @@ async function partB(geo) {
     const verify = await checkPlaces(c, [place("quuxville", st.state)], geo, { verify: true });
     check("the seed's check keeps its own spelling", verify.entries[0].city === "quuxville" && verify.errors.length === 0);
     const ny = await checkPlaces(c, [place("New York", "NY"), place("bronx", "New York"), place("New York", "TX"), place("Bronx", "TX")], geo);
-    check(`"New York" and "Bronx" in NY stored as New York City and The Bronx, Texas' New York as itself, a "Bronx" in Texas refused (migration 163)`,
+    check(`"New York" and "Bronx" in NY stored as New York City and The Bronx, Texas' New York as itself, a "Bronx" in Texas refused (migration 162)`,
       JSON.stringify(ny.entries) === JSON.stringify([place("New York City", "NY"), place("The Bronx", "NY"), place("New York", "TX")]) &&
         ny.errors.length === 1 && /Bronx is not a known place in TX, US/.test(ny.errors[0]), JSON.stringify(ny));
   });

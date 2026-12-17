@@ -1,17 +1,17 @@
 #!/usr/bin/env node
-// A lead's place outside the location job's passes, with migration 163's rules:
+// A lead's place outside the location job's passes, with migration 162's rules:
 // a lead's edit (PATCH /api/leads/edit) and the company inference
 // (scripts/infer-company-locations.mjs). LOCAL DATABASE ONLY: made-up leads
-// under lpt163.example and made-up company_locations rows (company keys
-// "lpt163 ..."), removed at the end and before the start (a cut-off run's).
+// under lpt162.example and made-up company_locations rows (company keys
+// "lpt162 ..."), removed at the end and before the start (a cut-off run's).
 // The inference runs once (--skip-ai, no OpenAI key) over every lead of the
 // local database with no place at all, as its cron would.
 //
 //   node --env-file=.env.local scripts/test-lead-places.mjs
 //
-// Run it under the shared local-database lock. Migration 163 must be in the
-// local database (scripts/fixtures/migration-163.mjs apply; back it out after,
-// until 163 is on main). Nothing reaches a network: fetch is replaced and
+// Run it under the shared local-database lock. Migration 162 must be in the
+// local database (scripts/fixtures/migration-162.mjs apply; back it out after,
+// until 162 is on main). Nothing reaches a network: fetch is replaced and
 // refuses every address, and the inference gets --skip-ai and no key. The route
 // runs for real through the TypeScript loader (scripts/fixtures/test-support.mjs)
 // with stand-ins for the session, the service client (a pg-backed one for the
@@ -41,8 +41,8 @@ const url = localDatabaseUrl();
 dropPaidKeys();
 const count = checker();
 const { check, section } = count;
-const DOMAIN = "lpt163.example";
-const KEYS = "lpt163 %";
+const DOMAIN = "lpt162.example";
+const KEYS = "lpt162 %";
 const NYC = CITY_ALIASES.find((a) => a.alias === "newyork").id;
 const BRONX = CITY_ALIASES.find((a) => a.alias === "bronx").id;
 
@@ -105,7 +105,7 @@ T.admin = {
 
 let n = 0;
 async function lead(fields) {
-  const row = { email: `lead${++n}@${DOMAIN}`, company: "lpt163 edit", ...fields };
+  const row = { email: `lead${++n}@${DOMAIN}`, company: "lpt162 edit", ...fields };
   const cols = Object.keys(row);
   return (await one(`INSERT INTO leads (${cols.join(", ")}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(", ")}) RETURNING id::text AS id`,
     cols.map((c) => row[c]))).id;
@@ -214,20 +214,20 @@ async function partI(ids) {
   const cache = async (key, city, id, source) =>
     pool.query(`INSERT INTO company_locations (company_key, geoname_id, city, state_code, country_code, granularity, source)
                 VALUES ($1, $2, $3, 'NY', 'US', 'city', $4)`, [key, id, city, source]);
-  await cache("lpt163 cache ny", "New york", null, "propagation");
-  await cache("lpt163 cache bronx", "Bronx", null, "propagation");
-  await cache("lpt163 cache nowhere", "Xqnowhere", null, "propagation");
-  await cache("lpt163 cache placed", "Albany", ids.albany, "ai");
+  await cache("lpt162 cache ny", "New york", null, "propagation");
+  await cache("lpt162 cache bronx", "Bronx", null, "propagation");
+  await cache("lpt162 cache nowhere", "Xqnowhere", null, "propagation");
+  await cache("lpt162 cache placed", "Albany", ids.albany, "ai");
   const none = { city: null, state: null, country: null, state_code: null, country_code: null, location_status: null };
-  const cny = await lead({ ...none, company: "LPT163 Cache NY" });
-  const cbx = await lead({ ...none, company: "LPT163  cache bronx " });
-  const cnw = await lead({ ...none, company: "LPT163 Cache Nowhere" });
-  const cpl = await lead({ ...none, company: "LPT163 Cache Placed" });
-  // Three placed-in-state leads of one company with no id (as "New York", NY leads were before 163), and one with no place.
+  const cny = await lead({ ...none, company: "LPT162 Cache NY" });
+  const cbx = await lead({ ...none, company: "LPT162  cache bronx " });
+  const cnw = await lead({ ...none, company: "LPT162 Cache Nowhere" });
+  const cpl = await lead({ ...none, company: "LPT162 Cache Placed" });
+  // Three placed-in-state leads of one company with no id (as "New York", NY leads were before 162), and one with no place.
   for (let i = 0; i < 3; i++) {
-    await lead({ company: "LPT163 Prop", city: "New York", state: "New York", country: "USA", state_code: "NY", country_code: "US", location_status: "partial", location_source: "source" });
+    await lead({ company: "LPT162 Prop", city: "New York", state: "New York", country: "USA", state_code: "NY", country_code: "US", location_status: "partial", location_source: "source" });
   }
-  const prop = await lead({ ...none, company: "LPT163 Prop" });
+  const prop = await lead({ ...none, company: "LPT162 Prop" });
 
   const run = spawnSync(process.execPath, [fileURLToPath(new URL("./infer-company-locations.mjs", import.meta.url)), "--skip-ai"], {
     env: { ...process.env, DATABASE_URL: url, OPENAI_API_KEY: "" },
@@ -256,7 +256,7 @@ async function partI(ids) {
   const rows = (await pool.query(`SELECT company_key, geoname_id::int AS id FROM company_locations WHERE company_key LIKE $1 ORDER BY 1`, [KEYS])).rows;
   const byKey = Object.fromEntries(rows.map((r) => [r.company_key, r.id]));
   check("... its new cache row holds the id; cache rows already stored keep what they held (the prepared SQL sets those)",
-    byKey["lpt163 prop"] === NYC && byKey["lpt163 cache ny"] === null && byKey["lpt163 cache bronx"] === null && byKey["lpt163 cache placed"] === ids.albany,
+    byKey["lpt162 prop"] === NYC && byKey["lpt162 cache ny"] === null && byKey["lpt162 cache bronx"] === null && byKey["lpt162 cache placed"] === ids.albany,
     JSON.stringify(byKey));
   const bad = await one(`SELECT count(*)::int AS n FROM leads WHERE email LIKE $1 AND location_status = 'resolved' AND location_id IS NULL`, [`%@${DOMAIN}`]);
   check("no made-up lead is 'resolved' with no id", bad.n === 0, JSON.stringify(bad));
@@ -267,7 +267,7 @@ async function partI(ids) {
 let failedHard = false;
 try {
   if (!(await one(`SELECT to_regprocedure('public.fn_city_ids(text,text,text)') IS NOT NULL AS ok`)).ok) {
-    console.error("Refusing to run: migration 163 (fn_city_ids) is not in this database: node scripts/fixtures/migration-163.mjs apply (and back-out after, until 163 is on main).");
+    console.error("Refusing to run: migration 162 (fn_city_ids) is not in this database: node scripts/fixtures/migration-162.mjs apply (and back-out after, until 162 is on main).");
     process.exit(1);
   }
   await cleanup();

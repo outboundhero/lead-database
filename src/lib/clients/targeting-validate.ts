@@ -136,7 +136,7 @@ async function checkEntry(db: Db, e: Partial<LocationEntry>): Promise<{ entry: L
     if (!out.state) return { error: `city "${rawCity}" needs a state` };
     let found: string | null = null;
     for (const candidate of [rawCity, ...cityVariants(rawCity)]) {
-      // The send gate's own lookup (fn_city_ids, migration 163): accents folded,
+      // The send gate's own lookup (fn_city_ids, migration 162): accents folded,
       // then the state's aliases ("New York" in NY is stored as "New York City").
       const g = await db.query(
         `SELECT g.city FROM geo_locations g

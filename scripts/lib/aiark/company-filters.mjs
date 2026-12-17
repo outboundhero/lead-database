@@ -15,7 +15,7 @@
 //
 // Place keys: 'US', 'US|IL' and 'US|IL|springfield' (a city reduced to letters
 // in its state, cityKeyIn in geo.mjs: AI Ark's "New York, New York" office is
-// 'US|NY|newyorkcity', as a client's "New York City" entry, migration 163). The
+// 'US|NY|newyorkcity', as a client's "New York City" entry, migration 162). The
 // registry (aiark_companies.place_keys) holds the keys of a company's head
 // office and every other office; a client's entry has one key. A company is in
 // a client's places when an office key equals an entry key.

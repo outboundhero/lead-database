@@ -1,19 +1,19 @@
 // Place names the geo reference does not hold the way leads and clients write
 // them, read the same way by every path that turns a city in a state into a
-// GeoNames place (migration 163, 2026-12-16):
+// GeoNames place (migration 162, 2026-12-16):
 //
 //   aliases   "New York" in NY is New York City (5128581), "Bronx" in NY is
 //             The Bronx (5110266). GeoNames calls them "New York City" and
 //             "The Bronx"; its own "New York" and "Bronx" are small places in
 //             other states, which keep their names: an alias holds in its own
 //             state only. In that state it comes before the reference's key
-//             (163 checks that no city there has the alias's key).
+//             (162 checks that no city there has the alias's key).
 //   ZIP rule  a lead whose city is "New York" in NY and whose ZIP is one of
 //             Manhattan's is in Manhattan (5125771), not just New York City.
 //             Leads only: a client's place has no ZIP, so the send gate never
 //             needs it, and the pipeline's leads come with no ZIP.
 //
-// The aliases are in the database too (geo_city_aliases, seeded by 163): the
+// The aliases are in the database too (geo_city_aliases, seeded by 162): the
 // send gate and every SQL lookup read them through fn_city_ids. This list is
 // the same rows for the JavaScript that matches places without a read (the
 // location job, judgePlace, AI Ark's office keys); test-client-location

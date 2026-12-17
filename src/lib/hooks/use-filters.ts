@@ -55,7 +55,7 @@ export interface TargetingPatch {
 // Bare city names. DISPLAY value for the City chip only — never the sole
 // location filter, since a bare name matches that city in EVERY state.
 //
-// With each name come the texts a lead on that place may hold (migration 163,
+// With each name come the texts a lead on that place may hold (migration 162,
 // keptSpellings in scripts/lib/city-aliases.mjs): the location job keeps a
 // lead's city as written when an alias or the ZIP rule places it, so a
 // "New York" lead is on New York City or (by its ZIP) Manhattan and a "Bronx"
@@ -240,7 +240,7 @@ export function filterReducer(state: FilterState, action: FilterAction): FilterS
             // resolved location (23 rows for BBS, e.g. text "Austin" on a lead
             // that resolves to Las Vegas, NV). A text an alias or the ZIP rule
             // kept ("New York" on Manhattan) is no contradiction: entryCities
-            // adds it (163). They must never be the ONLY
+            // adds it (162). They must never be the ONLY
             // location filter — that was the 2026-08-19 wrong-state bug.
             include: mergeStrings(state.location.city.include, entryCities(action.patch.locations.include)),
             ...(entryCities(action.patch.locations.include).length && state.location.city.include.length === 0

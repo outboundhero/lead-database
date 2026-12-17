@@ -87,7 +87,7 @@ export function cityKey(s) {
 
 /**
  * A city's key in its state (codes, upper case) as the location resolver and
- * the send gate match it (migration 163): cityKey, or the key of the place the
+ * the send gate match it (migration 162): cityKey, or the key of the place the
  * state's alias names ("New York" in NY is "newyorkcity", "Bronx" in NY
  * "thebronx"; scripts/lib/city-aliases.mjs). Two names match in a state when
  * their keys there are equal.
@@ -101,7 +101,7 @@ export function cityKeyIn(country, state, s) {
  * A name reduced to a-z with no accent folding, as SQL's
  * regexp_replace(lower(x), '[^a-z]', '', 'g') reduces it: the Unresolved
  * queue's key (UNRESOLVED_KEY_SQL in scripts/lib/topup/free-first.mjs). Not a
- * place's key: the send gate folds accents since 163 (cityKey, cityKeyIn).
+ * place's key: the send gate folds accents since 162 (cityKey, cityKeyIn).
  */
 export function entryKey(s) {
   return clean(s).toLowerCase().replace(/[^a-z]/g, "");

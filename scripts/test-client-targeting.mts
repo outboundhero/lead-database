@@ -12,10 +12,10 @@
  * result through the REAL fn_lead_filter_conditions in Postgres and counts, so
  * it exercises the whole path rather than a reimplementation of it.
  *
- * Its last part (migration 163) writes made-up leads that an alias or the ZIP
+ * Its last part (migration 162) writes made-up leads that an alias or the ZIP
  * rule placed and checks the City chip takes them: on the local database only
- * (removed at the end; skipped anywhere else). 163 must be applied there
- * (scripts/fixtures/migration-163.mjs apply).
+ * (removed at the end; skipped anywhere else). 162 must be applied there
+ * (scripts/fixtures/migration-162.mjs apply).
  *
  *   npx tsx scripts/test-client-targeting.mts            # all clients
  *   npx tsx scripts/test-client-targeting.mts BBS ABM    # named clients
@@ -189,7 +189,7 @@ async function main() {
     // geo row — NOT the free-text l.city column, which can disagree with it
     // (BBS has 6 such rows, e.g. city text "Austin" resolving to Las Vegas, NV).
     // Assert against the resolved place, and against the state the client covers.
-    // A pair's city as the gate keys it (migration 163): accents folded, then the state's aliases (cityKeyIn).
+    // A pair's city as the gate keys it (migration 162): accents folded, then the state's aliases (cityKeyIn).
     const coveredStates = [...new Set((t.include_locations ?? []).filter((e) => e.state).map((e) => e.state))];
     const pairs = (t.include_locations ?? []).filter((e) => e.city).map((e) => {
       const state = String(e.state ?? "").toUpperCase();
@@ -217,7 +217,7 @@ async function main() {
     ok(`${t.client_tag}: every matched lead resolves to a targeted city+state`, off === 0, `${off.toLocaleString()} off-target`);
   }
 
-  // ---- Leads an alias or the ZIP rule placed (migration 163) ----------------
+  // ---- Leads an alias or the ZIP rule placed (migration 162) ----------------
   // Through an alias or the ZIP rule the location job keeps a lead's city as
   // written: "New York" on Manhattan by its ZIP, "New york" on New York City,
   // "Bronx" on The Bronx. The City chip (an exact, case-blind match on that
@@ -226,7 +226,7 @@ async function main() {
   // leads under a made-up domain and made-up rules (no client of the database);
   // the leads are removed at the end. It writes, so the local database only:
   // anywhere else the part is skipped and the rest of this file stays read-only.
-  console.log(`\n── leads an alias or the ZIP rule placed (163) ──`);
+  console.log(`\n── leads an alias or the ZIP rule placed (162) ──`);
   if (!["127.0.0.1", "localhost"].includes(new URL(String(DB)).hostname)) {
     console.log("  (skipped: it writes made-up leads, so it runs on the local database only)");
   } else {
@@ -236,7 +236,7 @@ async function main() {
         keptSpellings("US", "TX", "newyork"), keptSpellings("US", "NY", "brooklyn"), keptSpellings("US", "TX", "manhattan"),
       ]) === JSON.stringify([["New York City", "New York"], ["New York"], ["The Bronx", "Bronx"], [], [], []]));
 
-    const DOMAIN = "ctt163.example";
+    const DOMAIN = "ctt162.example";
     const NYC = CITY_ALIASES.find((a) => a.alias === "newyork")!.id;
     const BRONX = CITY_ALIASES.find((a) => a.alias === "bronx")!.id;
     const { rows: [ref] } = await tq<{ tx: string | null; austin: string | null }>(
@@ -262,11 +262,11 @@ async function main() {
       for (const [n, city, st, zip, loc] of leads) {
         await tq(
           `insert into leads (email, company, city, state, country, state_code, country_code, postal_code, location_id, location_status, location_source)
-           values ($1, 'ctt163 test', $2, $3, 'USA', $3, 'US', $4, $5::bigint, 'resolved', 'source')`,
+           values ($1, 'ctt162 test', $2, $3, 'USA', $3, 'US', $4, $5::bigint, 'resolved', 'source')`,
           [`${n}@${DOMAIN}`, city, st, zip, loc]);
       }
       const rowFor = (include: LocationTargetEntry[]): TargetingRow =>
-        ({ client_tag: "CTT163", include_locations: include, exclude_locations: [], include_terms: [], exclude_terms: [] });
+        ({ client_tag: "CTT162", include_locations: include, exclude_locations: [], include_terms: [], exclude_terms: [] });
       /** The made-up leads the Leads page's filters take: the reducer's state through buildRpcFilters and fn_lead_filter_conditions. */
       const takes = async (s: ReturnType<typeof applied>) => {
         const rpc = buildRpcFilters(normalizeFilterState({
@@ -293,7 +293,7 @@ async function main() {
         const got = await takes(s);
         ok(`${label}: the City chip [${s.location.city.include.join(", ")}] and the pairs take ${want.join(", ")}`,
           JSON.stringify(got) === JSON.stringify(want), `took ${got.join(", ") || "none"}`);
-        // What the chip took before 163's texts were added: the entries' own names only.
+        // What the chip took before 162's texts were added: the entries' own names only.
         const before = await takes({ ...s, location: { ...s.location, city: { ...s.location.city, include: include.map((e) => e.city as string) } } });
         ok(`... with the entries' names alone the chip would take only ${namesOnly.join(", ")} (the check sees the drop)`,
           JSON.stringify(before) === JSON.stringify(namesOnly), `took ${before.join(", ") || "none"}`);

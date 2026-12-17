@@ -13,7 +13,7 @@
 //            reference doesn't hold there). A code no country has: unresolved,
 //            and the state text is cleared. The city in its state is read as
 //            every path reads it (scripts/lib/city-aliases.mjs, migration
-//            163): a "New York" in NY with a Manhattan ZIP is Manhattan, then
+//            162): a "New York" in NY with a Manhattan ZIP is Manhattan, then
 //            the state's aliases ("New York" in NY is New York City, "Bronx"
 //            The Bronx), then the reference's own name. Through a ZIP or an
 //            alias the lead keeps its city text as written.
@@ -254,7 +254,7 @@ export const cityTriple = (country, state, city) => `${country}|${state}|${city}
 
 /**
  * The geoname id of each city in its state (codes), read as the send gate reads
- * an entry (fn_city_ids, migration 163: accents folded, then the state's
+ * an entry (fn_city_ids, migration 162: accents folded, then the state's
  * aliases, so "New York" in NY is New York City), the most populous match then
  * the lowest id; one read per 5,000 cities. A city the reference doesn't hold
  * there is left out. For text that names a city with no id yet (the company

@@ -301,7 +301,7 @@ function cityVariants(city) {
  * Checks place entries against the geo reference, all at once: the country
  * supported and enabled, the state a code (or name) of that country, a city
  * of that state (the name as written, then its variants), found with the send
- * gate's own lookup (fn_city_ids, migration 163: accents folded, then the
+ * gate's own lookup (fn_city_ids, migration 162: accents folded, then the
  * state's aliases, so "New York" in NY is New York City). Returns the entries
  * in their stored form (codes; the city in the geo reference's spelling of its
  * most populous match, accents folded) and the reason for each one refused.

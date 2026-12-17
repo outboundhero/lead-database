@@ -5,9 +5,9 @@
 // run as {{Service Area}}) and the sync's write. LOCAL DATABASE ONLY: it makes
 // made-up clients XQ2A to XQ2G with made-up rules (real US and Canadian place
 // names from the geo reference), a made-up originals variant (the fixtures),
-// and removes all of it at the end. It applies migration 163 (idempotent) and
-// leaves it applied. Until 163 is on main, back it out after the run, under
-// the same lock (scripts/fixtures/migration-163.mjs back-out): the local
+// and removes all of it at the end. It applies migration 162 (idempotent) and
+// leaves it applied. Until 162 is on main, back it out after the run, under
+// the same lock (scripts/fixtures/migration-162.mjs back-out): the local
 // database is shared, and main's test-aiark C4 checks 066's send gate.
 //
 //   node --env-file=.env.local scripts/test-client-location.mjs
@@ -19,7 +19,7 @@
 // stand-ins for the session, the audit log and the Supabase clients the
 // targeting route's GET uses (its GET is not run here).
 //
-//   G. migration 163 applied twice: fn_city_key is the JavaScript city key,
+//   G. migration 162 applied twice: fn_city_key is the JavaScript city key,
 //      geo_city_aliases is CITY_ALIASES (scripts/lib/city-aliases.mjs),
 //      fn_city_ids and the send gate read the aliases in their own state only
 //      and fold accents, everything server-only, the back-out rolled back
@@ -51,7 +51,7 @@ import pg from "pg";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
-import { backOutStatements, ENTRY_066_MD5 } from "./fixtures/migration-163.mjs";
+import { backOutStatements, ENTRY_066_MD5 } from "./fixtures/migration-162.mjs";
 import { CITY_ALIASES, MANHATTAN_ID } from "./lib/city-aliases.mjs";
 import { cityKey } from "./lib/aiark/geo.mjs";
 import { ck } from "./lib/lead-places.mjs";
@@ -178,9 +178,9 @@ async function setup() {
   await seedFixtureVariant(pool, A); // the made-up Clay originals, for the compiled templates (C)
 }
 
-// ── G. Migration 163 ───────────────────────────────────────────────────────
+// ── G. Migration 162 ───────────────────────────────────────────────────────
 
-const M163 = "supabase/migrations/163_city_aliases_accents.sql";
+const M162 = "supabase/migrations/162_city_aliases_accents.sql";
 const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const idsOf = (v) => (Array.isArray(v) ? v.map(Number) : v);
 /** The reference's ids of a city key in a state, as 066 read an entry (no alias). */
@@ -195,8 +195,8 @@ const entryCondition = async (entry, negate = false) => (await one(`SELECT fn_lo
 const anyOf = (ids) => `l.location_id = ANY('{${(ids ?? []).join(",")}}'::bigint[])`;
 
 async function partG() {
-  section("G. Migration 163 applied twice: the city key, the aliases, the lookup and the send gate");
-  const file = source(M163);
+  section("G. Migration 162 applied twice: the city key, the aliases, the lookup and the send gate");
+  const file = source(M162);
   const snap = () =>
     one(`SELECT md5(pg_get_functiondef('public.fn_location_entry_condition(jsonb,boolean)'::regprocedure)) AS gate,
                 md5(pg_get_functiondef('public.fn_city_ids(text,text,text)'::regprocedure)) AS ids,
@@ -272,7 +272,7 @@ async function partG() {
     open.rls === true && open.policies === 0 && open.readable === false && open.callable === false && open.service === true, JSON.stringify(open));
 
   // The back-out exactly as the file's comment gives it (066's entry function, then the drops), in a
-  // transaction that is rolled back: the statements scripts/fixtures/migration-163.mjs back-out runs.
+  // transaction that is rolled back: the statements scripts/fixtures/migration-162.mjs back-out runs.
   const [def066, ...drops] = backOutStatements();
   const c = await pool.connect();
   let inside = null;
@@ -291,7 +291,7 @@ async function partG() {
   }
   check("the back-out in the file's comment puts 066's send gate back and removes the rest (rolled back here)",
     Boolean(def066) && drops.length === 3 && inside?.gate === ENTRY_066_MD5 && inside.gone === true, JSON.stringify({ inside, drops }));
-  check("... and 163 is whole again after the roll back", same(await snap(), s2));
+  check("... and 162 is whole again after the roll back", same(await snap(), s2));
 }
 
 // ── P. serviceAreaFor ───────────────────────────────────────────────────────

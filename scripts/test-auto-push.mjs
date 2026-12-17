@@ -854,7 +854,7 @@ const UNPLACEABLE = new Set(["junk", "none"]);
 // Leads put in by hand, as other imports leave them: the passes on odd text, and pass 3 (a review flag).
 const WIDE_SPACE = String.fromCharCode(0x3000); // spaces JavaScript's trim() takes and btrim() doesn't
 const NO_BREAK = String.fromCharCode(0xa0);
-// New York City and the Bronx (migration 163), with a ZIP where it matters: the ZIP rule, the aliases, Texas' own New York.
+// New York City and the Bronx (migration 162), with a ZIP where it matters: the ZIP rule, the aliases, Texas' own New York.
 const NEW_YORK = [
   ["New York", "NY", null, null, "10013"], ["New York", "New York", null, null, null], ["Bronx", "NY", null, null, null],
   ["New York", "TX", null, null, "10013"], ["New York City", "NY", null, null, "10013"],
@@ -1000,7 +1000,7 @@ async function partL(ctx) {
   const txNewYork = (await one(`SELECT min(geoname_id)::text AS id FROM geo_locations WHERE country_code = 'US' AND admin1_code = 'TX' AND city_key = 'newyork'`)).id;
   const ny = cronAfter.slice(ODD.length - NEW_YORK.length).map((x) => x && { city: x.city, state_code: x.state_code, location_id: x.location_id, location_status: x.location_status });
   check('"New York, NY 10013" is Manhattan, "New York, New York" New York City and "Bronx, NY" The Bronx, each city text kept; ' +
-    "Texas' New York and \"New York City\" written out are themselves, whatever the ZIP (163)",
+    "Texas' New York and \"New York City\" written out are themselves, whatever the ZIP (162)",
     same(ny, [
       { city: "New York", state_code: "NY", location_id: "5125771", location_status: "resolved" },
       { city: "New York", state_code: "NY", location_id: "5128581", location_status: "resolved" },

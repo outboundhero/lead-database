@@ -56,7 +56,7 @@ Respond JSON: {"kind":"city|state|foreign|junk|unknown","country":string|null,"s
     // so the UI never offers a place that would be rejected on save.
     let valid = true;
     if (out.kind === "city" && out.city && out.state_code && out.country) {
-      // The send gate's own lookup (fn_city_ids, migration 163), as the save checks it.
+      // The send gate's own lookup (fn_city_ids, migration 162), as the save checks it.
       const { rows } = await pool.query(`
         SELECT g.city FROM geo_locations g
         WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))

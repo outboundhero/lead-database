@@ -1,6 +1,6 @@
--- 163: "New York" and "Bronx" in New York state, and accented names, matched
+-- 162: "New York" and "Bronx" in New York state, and accented names, matched
 -- the same way by every path that turns a city in a state into a GeoNames
--- place (2026-12-16). 163 is a placeholder number: renumber it at the push.
+-- place (2026-12-16). 162 is its final number, the next free one on main.
 --
 -- What it adds:
 --
@@ -36,9 +36,9 @@
 --   holds, so the entry matched nobody), and an entry "New York", NY matched
 --   nobody. Nothing else in it changes.
 --
--- Applied alone, 163 changes the gate for an accented entry (one place of one
+-- Applied alone, 162 changes the gate for an accented entry (one place of one
 -- client on 2026-12-16) and for an entry spelled as an alias (none stored).
--- The code of the same deploy calls fn_city_ids: apply 163 first. No lead is
+-- The code of the same deploy calls fn_city_ids: apply 162 first. No lead is
 -- changed here. Needs 064 and 066, and the geo reference loaded
 -- (scripts/load-geo-reference.mjs): the aliases name places in it.
 --
@@ -55,13 +55,13 @@ DO $$
 BEGIN
   IF to_regclass('public.geo_locations') IS NULL OR to_regclass('public.geo_admin1') IS NULL
      OR to_regprocedure('public.fn_location_entry_condition(jsonb, boolean)') IS NULL THEN
-    RAISE EXCEPTION '163 needs 064 and 066 (the geo reference and fn_location_entry_condition) applied first';
+    RAISE EXCEPTION '162 needs 064 and 066 (the geo reference and fn_location_entry_condition) applied first';
   END IF;
   IF current_setting('server_encoding') <> 'UTF8' THEN
-    RAISE EXCEPTION '163 folds accents with normalize(), which needs a UTF8 database, not %', current_setting('server_encoding');
+    RAISE EXCEPTION '162 folds accents with normalize(), which needs a UTF8 database, not %', current_setting('server_encoding');
   END IF;
   IF (SELECT count(*) FROM geo_locations WHERE geoname_id IN (5128581, 5110266)) <> 2 THEN
-    RAISE EXCEPTION '163 needs the geo reference loaded (scripts/load-geo-reference.mjs): New York City and The Bronx are not in geo_locations';
+    RAISE EXCEPTION '162 needs the geo reference loaded (scripts/load-geo-reference.mjs): New York City and The Bronx are not in geo_locations';
   END IF;
 END $$;
 
@@ -128,7 +128,7 @@ BEGIN
 
   IF v_city IS NOT NULL AND v_state IS NOT NULL THEN
     -- city-level: resolve the entry to geoname ids (exact normalized entity:
-    -- accents folded, then the state's aliases; 163)
+    -- accents folded, then the state's aliases; 162)
     v_ids := fn_city_ids(v_country, UPPER(v_state), v_city);
     IF v_ids IS NULL THEN
       -- unknown place: include-entry matches nothing, exclude-entry excludes nothing
@@ -156,11 +156,11 @@ REVOKE ALL ON FUNCTION public.fn_city_key(text), public.fn_city_ids(text, text, 
 GRANT EXECUTE ON FUNCTION public.fn_city_key(text), public.fn_city_ids(text, text, text) TO service_role;
 
 COMMENT ON TABLE geo_city_aliases IS
-  'City spellings the geo reference does not hold, each a place in one state ("newyork" in US NY is New York City), read through fn_city_ids; the same rows as CITY_ALIASES in scripts/lib/city-aliases.mjs (163).';
+  'City spellings the geo reference does not hold, each a place in one state ("newyork" in US NY is New York City), read through fn_city_ids; the same rows as CITY_ALIASES in scripts/lib/city-aliases.mjs (162).';
 COMMENT ON FUNCTION public.fn_city_key(text) IS
-  'A city name as geo_locations.city_key holds it: accents folded (NFD), lower case, a-z only (163).';
+  'A city name as geo_locations.city_key holds it: accents folded (NFD), lower case, a-z only (162).';
 COMMENT ON FUNCTION public.fn_city_ids(text, text, text) IS
-  'The geoname ids of a city in a state: the state''s alias for its key, else every reference city with that key there; NULL for none (163).';
+  'The geoname ids of a city in a state: the state''s alias for its key, else every reference city with that key there; NULL for none (162).';
 
 -- ── The end state, or nothing ───────────────────────────────────────────────
 
@@ -170,7 +170,7 @@ DECLARE
 BEGIN
   IF fn_city_key('Île-des-Chênes') IS DISTINCT FROM 'iledeschenes' OR fn_city_key(' St. Paul ') IS DISTINCT FROM 'stpaul'
      OR fn_city_key('MONTRÉAL') IS DISTINCT FROM 'montreal' THEN
-    RAISE EXCEPTION '163: fn_city_key does not fold as city_key: %', fn_city_key('Île-des-Chênes');
+    RAISE EXCEPTION '162: fn_city_key does not fold as city_key: %', fn_city_key('Île-des-Chênes');
   END IF;
   -- Every alias names a place in its own state that the location job gives its
   -- own key there (the most populous of that key), and no city there has the
@@ -186,18 +186,18 @@ BEGIN
                   WHERE o.country_code = g.country_code AND o.admin1_code = g.admin1_code AND o.city_key = g.city_key
                     AND (o.population > g.population OR (o.population = g.population AND o.geoname_id < g.geoname_id)));
   IF bad IS NOT NULL THEN
-    RAISE EXCEPTION '163: aliases that do not name the place their state gives that name: %', bad;
+    RAISE EXCEPTION '162: aliases that do not name the place their state gives that name: %', bad;
   END IF;
   IF fn_city_ids('US', 'ny', ' New York ') IS DISTINCT FROM ARRAY[5128581::bigint]
      OR fn_city_ids('US', 'NY', 'BRONX') IS DISTINCT FROM ARRAY[5110266::bigint]
      OR fn_city_ids('US', 'NY', 'New York City') IS DISTINCT FROM ARRAY[5128581::bigint]
      OR fn_city_ids('US', 'NY', 'No Such Place Xq') IS NOT NULL THEN
-    RAISE EXCEPTION '163: fn_city_ids does not read the aliases: %', fn_city_ids('US', 'NY', 'New York');
+    RAISE EXCEPTION '162: fn_city_ids does not read the aliases: %', fn_city_ids('US', 'NY', 'New York');
   END IF;
   IF fn_location_entry_condition('{"country": "US", "state": "NY", "city": "New York"}'::jsonb, false)
        IS DISTINCT FROM 'l.location_id = ANY(''{5128581}''::bigint[])'
      OR fn_location_entry_condition('{"country": "US", "state": "NY", "city": "No Such Place Xq"}'::jsonb, true) IS DISTINCT FROM 'true' THEN
-    RAISE EXCEPTION '163: fn_location_entry_condition does not use fn_city_ids';
+    RAISE EXCEPTION '162: fn_location_entry_condition does not use fn_city_ids';
   END IF;
   IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.geo_city_aliases'::regclass)
      OR EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = 'public.geo_city_aliases'::regclass)
@@ -207,7 +207,7 @@ BEGIN
      OR has_function_privilege('authenticated', 'public.fn_city_ids(text, text, text)', 'EXECUTE')
      OR has_function_privilege('anon', 'public.fn_city_key(text)', 'EXECUTE')
      OR has_function_privilege('authenticated', 'public.fn_city_key(text)', 'EXECUTE') THEN
-    RAISE EXCEPTION '163: geo_city_aliases, fn_city_ids or fn_city_key is open to anon or authenticated';
+    RAISE EXCEPTION '162: geo_city_aliases, fn_city_ids or fn_city_key is open to anon or authenticated';
   END IF;
 END $$;
 

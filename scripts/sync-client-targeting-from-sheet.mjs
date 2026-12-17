@@ -526,7 +526,7 @@ async function validateLocations(pool, tag, entries) {
       if (!out.state) { dropped.push({ tag, entry: e, reason: `city "${city}" without state` }); continue; }
       let found = null;
       for (const candidate of [city, ...cityVariants(city)]) {
-        // The send gate's own lookup (fn_city_ids, migration 163): accents
+        // The send gate's own lookup (fn_city_ids, migration 162): accents
         // folded, then the state's aliases, so "New York" in NY is stored as
         // "New York City" and "Bronx" as "The Bronx".
         const g = await pool.query(`

@@ -398,7 +398,7 @@ async function soleState(db, cities, key) {
  * area? Decided the way the location resolver and then the send gate would
  * place a lead there: a city and an entry's city match in their state as
  * cityKeyIn reads them, accents folded and the state's aliases applied
- * (migration 163: "New York" in NY is New York City). No ZIP is read: the
+ * (migration 162: "New York" in NY is New York City). No ZIP is read: the
  * pipeline's leads come with none, so the ZIP rule never places them. The
  * answer is the cell client_area writes
  * ({status: "done", value: true | false, display, note}), plus `place`: the

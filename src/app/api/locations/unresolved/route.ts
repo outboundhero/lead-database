@@ -80,7 +80,7 @@ export async function POST(request: NextRequest) {
     }
     if (city) {
       if (!state) return NextResponse.json({ error: "city requires a state" }, { status: 400 });
-      // The send gate's own lookup (fn_city_ids, migration 163): accents folded, then the state's aliases.
+      // The send gate's own lookup (fn_city_ids, migration 162): accents folded, then the state's aliases.
       const g = await pool.query(`
         SELECT g.geoname_id, g.city FROM geo_locations g
         WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))

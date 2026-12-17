@@ -97,7 +97,7 @@ async function stateCount(city) {
   return n;
 }
 
-// The send gate's own lookup (fn_city_ids, migration 163): accents folded, then the state's aliases.
+// The send gate's own lookup (fn_city_ids, migration 162): accents folded, then the state's aliases.
 async function lookupCity(city, stateCode, country) {
   const r = await q(`
     SELECT g.geoname_id, g.city FROM geo_locations g

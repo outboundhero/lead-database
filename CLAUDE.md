@@ -563,10 +563,10 @@ supabase/migrations/158_clay_search.sql    - The Clay tables, the two widened ch
 supabase/migrations/159_linkedin_sources_off.sql - LinkedIn (AI Ark data) switched off, run after the pilot
 supabase/migrations/161_pull_trigger_clay_company_asks.sql - Run 2's clay_company_asks; the 'pull' trigger and maps_runs for the one-button build
 
-── New York, the Bronx and accents (163, a placeholder number, 2026-12-16; see the section of that name) ──
-supabase/migrations/163_city_aliases_accents.sql - fn_city_key, geo_city_aliases ("New York" and "Bronx" in NY), fn_city_ids, the send gate through it
+── New York, the Bronx and accents (162, 2026-12-16; see the section of that name) ──
+supabase/migrations/162_city_aliases_accents.sql - fn_city_key, geo_city_aliases ("New York" and "Bronx" in NY), fn_city_ids, the send gate through it
 scripts/lib/city-aliases.mjs               - The same aliases for the JavaScript, the Manhattan ZIP rule, keptSpellings (the texts a lead on those places keeps)
-scripts/fixtures/migration-163.mjs         - apply / back-out / status of 163 on the shared local database, until 163 is on main
+scripts/fixtures/migration-162.mjs         - apply / back-out / status of 162 on the shared local database, until 162 is on main
 scripts/test-lead-places.mjs               - Local checks for a lead's edit (country text, ZIP edits) and the company inference (never 'resolved' with no id)
 ```
 
@@ -2842,11 +2842,11 @@ before.
   what prompts get and from where, and "Use the sheet's text". Save sends the
   version back; a 409 loads again.
 - **Tests:** `node --env-file=.env.local scripts/test-client-location.mjs` (local
-  database only, 139 applied, 163 applied by it and left applied: until 163 is on main, back it
-  out after the run, `node scripts/fixtures/migration-163.mjs back-out` under the same lock, since
+  database only, 139 applied, 162 applied by it and left applied: until 162 is on main, back it
+  out after the run, `node scripts/fixtures/migration-162.mjs back-out` under the same lock, since
   main's test-aiark C4 checks 066's gate; made-up `XQ2A` to `XQ2G` clients and a fixture
   variant, removed at the end; OpenAI's chat answers stubbed for the sync's passes,
-  every other address refused; 91 checks, under 2 seconds): 163 (G), serviceAreaFor, the
+  every other address refused; 91 checks, under 2 seconds): 162 (G), serviceAreaFor, the
   compiled columns, the action through `runRow`, both routes through `routeLoader`
   (roles, 409, every validation reason, the lock and its log), and the sync's write
   with a locked client, a client locked while it runs, the dry run, Follow the
@@ -2889,7 +2889,7 @@ The route is `src/app/api/targeting/places/route.ts`; the work is in
   ignores it too).
 - **ref_id** is our own geo id (`geo_locations.geoname_id`, from GeoNames), NOT a
   Google Ads geo id. The city is matched in its state by the send gate's own
-  lookup (`fn_city_ids`, migration 163) on the resolver's name key: `cityKey` in
+  lookup (`fn_city_ids`, migration 162) on the resolver's name key: `cityKey` in
   scripts/lib/aiark/geo.mjs, accents folded and only a-z kept, so "St. Paul" and
   "Saint Paul" stay different names, the state's aliases first ("New York" in NY
   is New York City). When several reference cities there share the
@@ -2933,14 +2933,14 @@ The route is `src/app/api/targeting/places/route.ts`; the work is in
 - **Size:** production on 2026-12-14 had 240 client rows, 227 with places, and
   12,836 places (12,654 US, 182 CA), at most 363 for one client, none state-only.
   On the local database (228 rows, 11,596 places) every place got a ref_id, and
-  the whole read took about 60 ms; since 163 each city goes through
+  the whole read took about 60 ms; since 162 each city goes through
   `fn_city_ids` (about 40 µs a call), about 0.3 s more for the local table's 6,692
   distinct cities. The local copy's terms on 2026-12-15: 224 of
   228 rows with exclusion terms, 20,839 in all and at most 224 for one client,
   none with inclusion terms; they add about 0.35 MB to the answer.
 - **Test:** `DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres
   node scripts/test-places-feed.mjs`, under the shared local-database lock (local
-  database only, geo reference and 163 loaded; made-up `PFTEST_` clients and terms,
+  database only, geo reference and 162 loaded; made-up `PFTEST_` clients and terms,
   removed at the end; no network; 79 checks, about a second). It covers the key
   (503, 401, 200), the shape, ref_id (US, Canada, accents, St./Saint, shared
   names, unknown, state, country, New York and the Bronx, and every city's ref_id
@@ -2951,7 +2951,7 @@ The route is `src/app/api/targeting/places/route.ts`; the work is in
   read only (exactly two SELECTs, the terms in the first), a failed read, and the
   middleware exclusion.
 
-## New York, the Bronx and accents (migration 163, 2026-12-16)
+## New York, the Bronx and accents (migration 162, 2026-12-16)
 
 GeoNames names New York City "New York City" (5128581) and the Bronx "The
 Bronx" (5110266); its own "New York" and "Bronx" are small places in other
@@ -2959,14 +2959,14 @@ states. So a NY lead written "New York" or "Bronx" stayed `partial` with no
 `location_id`, the sheet sync dropped "New York" as unknown, and an entry
 spelled so matched nothing. And the send gate (066) dropped non-letters with no
 accent folding ("Ile des Chênes" became "iledeschnes"), so an accented entry
-matched nobody. Since 163 every path reads a city in its state the same way:
+matched nobody. Since 162 every path reads a city in its state the same way:
 
-- **Accents folded:** `fn_city_key` (163) is `cityKey` (geo.mjs) and the
+- **Accents folded:** `fn_city_key` (162) is `cityKey` (geo.mjs) and the
   location job's `ck`: NFD, lower case, a-z only.
 - **Aliases, in their own state only:** `geo_city_aliases`, seeded `US|NY|newyork`
   -> 5128581 and `US|NY|bronx` -> 5110266. The same rows are `CITY_ALIASES` in
   `scripts/lib/city-aliases.mjs`; test-client-location pins the two equal. An
-  alias comes before the reference's own key, and 163 checks that no city in its
+  alias comes before the reference's own key, and 162 checks that no city in its
   state has the alias's key and that it names what the job gives its target's
   key. Texas' New York and Idaho's Bronx keep their names. Not
   `location_aliases`: its keys are nationwide, and only country rows are read.
@@ -3069,14 +3069,14 @@ matched nobody. Since 163 every path reads a city in its state the same way:
   York" and "Bronx" counted at first), the company cache (part B) and AI Ark's
   registry keys (part C), each with an undo; outside the repo. A client whose
   sheet names New York gets it on a `--client` re-sync.
-- **Deploy:** 163 first (alone it changes only accented entries), then the code,
+- **Deploy:** 162 first (alone it changes only accented entries), then the code,
   then the backfill. Tests: test-client-location G and N, test-aiark C4 (needs
-  163), test-auto-push L4, test-places-feed R (every ref_id is one of the gate's
+  162), test-auto-push L4, test-places-feed R (every ref_id is one of the gate's
   ids for its entry), test-linkedin B2, test-companies A6, test-client-targeting
   (its last part writes made-up leads an alias or the ZIP rule placed: local
-  only), test-lead-places (the edit route and the inference). Until 163 is on
-  main, run them as `node scripts/fixtures/migration-163.mjs apply && ...; node
-  scripts/fixtures/migration-163.mjs back-out` under one lock: the local
+  only), test-lead-places (the edit route and the inference). Until 162 is on
+  main, run them as `node scripts/fixtures/migration-162.mjs apply && ...; node
+  scripts/fixtures/migration-162.mjs back-out` under one lock: the local
   database is shared with sessions running main's tests.
 
 ## Client locations apply as city+state PAIRS (2026-08-19)

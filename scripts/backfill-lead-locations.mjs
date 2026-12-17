@@ -10,7 +10,7 @@ import "dotenv/config";
  * location_status: resolved (city verified in reference), partial (state-level
  * only — city missing or unverified), unresolved (location text present but
  * unrecognized -> review queue). Leads with no location data keep NULL. A city
- * is read with the ZIP rule and the state's aliases first (migration 163,
+ * is read with the ZIP rule and the state's aliases first (migration 162,
  * scripts/lib/city-aliases.mjs), hence the postal code in the reads.
  *
  * Re-runnable: processes leads whose state_code is still NULL (or --all).

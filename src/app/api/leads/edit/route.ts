@@ -39,7 +39,7 @@ type EditableField = (typeof EDITABLE_FIELDS)[number];
 const CATEGORY_FIELDS = new Set(["category", "subcategory", "additional_category"]);
 // Only these change WHERE a lead is. A postal_code fix alone must not disturb a
 // good resolution: it is read only for a "New York", NY lead, whose ZIP decides
-// between New York City and Manhattan (the ZIP rule, migration 163).
+// between New York City and Manhattan (the ZIP rule, migration 162).
 const LOCATION_FIELDS = new Set(["city", "state", "country"]);
 const COUNTRY_PRIORITY = ["US", "CA", "AU", "NZ", "GB", "IE"];
 
@@ -48,7 +48,7 @@ const COUNTRY_PRIORITY = ["US", "CA", "AU", "NZ", "GB", "IE"];
 // imports write what the source said ("United States", "U.S.A."). Read as the
 // AI Ark tab reads a country (scripts/lib/aiark/geo.mjs loadGeo): a code, a
 // name or a display name of supported_countries, else a country alias
-// (location_aliases), compared by their city keys (fn_city_key, 163). Null for
+// (location_aliases), compared by their city keys (fn_city_key, 162). Null for
 // none.
 async function countryCodeOf(text: string | null): Promise<string | null> {
   const key = cityKey(text);
@@ -68,7 +68,7 @@ async function countryCodeOf(text: string | null): Promise<string | null> {
 
 // A city in a known state (codes), as the location job reads it
 // (scripts/lib/lead-places.mjs): a Manhattan ZIP first, then the gate's own
-// lookup (fn_city_ids, migration 163: accents folded, then the state's
+// lookup (fn_city_ids, migration 162: accents folded, then the state's
 // aliases), the most populous match then the lowest id. The reference's
 // spelling comes back only when the name itself matched: through a ZIP or an
 // alias the city text is kept. Null when the reference holds no such city there.
@@ -213,7 +213,7 @@ export async function PATCH(request: NextRequest) {
   const storedState = (b.state_code as string | null) || null;
   const placeEdited = Object.keys(changed).some((k) => LOCATION_FIELDS.has(k));
   // A ZIP edit alone moves only a "New York", NY lead, whose ZIP decides between
-  // New York City and Manhattan (the ZIP rule, 163), and only within its own
+  // New York City and Manhattan (the ZIP rule, 162), and only within its own
   // state: its codes stay, and so does the source of its place, so a
   // company-inferred lead stays one for the clients that refuse those
   // (client_targeting.allow_inferred_location).

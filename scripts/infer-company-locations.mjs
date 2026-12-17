@@ -18,7 +18,7 @@ import "dotenv/config";
  * can opt out of inferred locations (client_targeting.allow_inferred_location).
  * A lead is written 'resolved' only with a geoname id: a city found with none
  * (propagated from partial leads, or cached so) is looked up as the send gate
- * reads it (fn_city_ids, migration 163), and stays 'partial' when the
+ * reads it (fn_city_ids, migration 162), and stays 'partial' when the
  * reference doesn't hold it.
  *
  * Usage: node --env-file=.env.local scripts/infer-company-locations.mjs
@@ -111,7 +111,7 @@ const countryDisp = new Map();
 for (const r of (await q(`SELECT code, display_name FROM supported_countries`)).rows) countryDisp.set(r.code, r.display_name);
 
 // geo validation for AI answers: the send gate's own lookup (fn_city_ids,
-// migration 163: accents folded, then the state's aliases)
+// migration 162: accents folded, then the state's aliases)
 async function validateCity(city, stateCode, country) {
   const r = await q(`
     SELECT g.geoname_id, g.city FROM geo_locations g
@@ -288,7 +288,7 @@ Respond JSON: {"results":[{"i":<index>,"city":string|null,"state_code":string|nu
 
 // ── a city with no geoname id ──
 // A propagated city whose leads hold no id (they were partial, as "New York"
-// and "Bronx" in NY were before migration 163), or a cached one written so, is
+// and "Bronx" in NY were before migration 162), or a cached one written so, is
 // looked up as the send gate reads a city (cityIdOf: fn_city_ids, so "New York"
 // in NY is New York City). A city the reference doesn't hold there keeps no id,
 // and its leads are written 'partial' below: never 'resolved' with no id. The

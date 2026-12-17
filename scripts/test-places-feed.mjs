@@ -7,8 +7,8 @@
 //
 //   DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres node scripts/test-places-feed.mjs
 //
-// The geo reference (scripts/load-geo-reference.mjs) and migration 163 (city
-// aliases, accents; scripts/fixtures/migration-163.mjs applies it) must be in the
+// The geo reference (scripts/load-geo-reference.mjs) and migration 162 (city
+// aliases, accents; scripts/fixtures/migration-162.mjs applies it) must be in the
 // local database. Nothing here reaches a network: fetch is replaced and
 // refuses every address. The route runs for real through the TypeScript loader
 // (scripts/fixtures/test-support.mjs), with the real Bearer key check and a
@@ -26,7 +26,7 @@
 //      name, the lowest id on a tie; an unknown city, a state and a country
 //      give null; "St. Paul" and "Saint Paul" stay different names; "New
 //      York" and "Bronx" in NY are New York City and The Bronx, Texas' New
-//      York is its own (migration 163); every city's ref_id is one of the ids
+//      York is its own (migration 162); every city's ref_id is one of the ids
 //      the send gate gives its entry; entries trimmed and sorted, one with no
 //      country left out; lat and lng null
 //   L. the locked flag
@@ -155,7 +155,7 @@ async function cleanup() {
   await pool.query(`DELETE FROM client_targeting WHERE starts_with(client_tag, $1)`, [PREFIX]);
 }
 
-/** The reference city the place checks pick (targeting-validate.ts: fn_city_ids, 163), with the lowest id on a tie: what ref_id must be. */
+/** The reference city the place checks pick (targeting-validate.ts: fn_city_ids, 162), with the lowest id on a tie: what ref_id must be. */
 async function placeCheckPick(country, state, name) {
   const r = await one(
     `SELECT g.geoname_id::text AS id FROM geo_locations g
@@ -354,7 +354,7 @@ async function main() {
       (placeIn(a.places, "St. Paul")?.ref_id ?? null) === expect.stPaul && expect.stPaul !== expect.saintPaul,
     JSON.stringify([placeIn(a.places, "Saint Paul"), placeIn(a.places, "St. Paul"), expect.stPaul]));
   check("an unknown city: ref_id null", placeIn(a.places, "Pftestville")?.ref_id === null, JSON.stringify(placeIn(a.places, "Pftestville")));
-  check('"New York" and "Bronx" in NY are New York City and The Bronx (163), the city sent as stored; Texas\' New York is its own',
+  check('"New York" and "Bronx" in NY are New York City and The Bronx (162), the city sent as stored; Texas\' New York is its own',
     placeIn(a.places, "New York", "NY")?.ref_id === 5128581 && placeIn(a.places, "Bronx", "NY")?.ref_id === 5110266 &&
       Number.isSafeInteger(expect.texasNewYork) && expect.texasNewYork !== 5128581 && placeIn(a.places, "New York", "TX")?.ref_id === expect.texasNewYork,
     JSON.stringify([placeIn(a.places, "New York", "NY"), placeIn(a.places, "Bronx", "NY"), placeIn(a.places, "New York", "TX"), expect.texasNewYork]));

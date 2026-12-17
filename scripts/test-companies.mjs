@@ -567,7 +567,7 @@ async function partA(geo) {
   check("an office's keys and a client entry's key agree, for a city, a state and a country", entries.every((e) => keys.includes(placeKeyOf(e))), JSON.stringify({ keys, entries: entries.map(placeKeyOf) }));
   const nyc = { city: "New York City", state: "NY", country: "US" };
   const officeIn = (city, state) => companyPlaceKeys({ location: { headquarter: { city, state, country: "United States" } } }, geo);
-  check(`AI Ark's "New York, New York" office is a client's New York City, as an entry spelled New York is; Texas' New York is not (migration 163)`,
+  check(`AI Ark's "New York, New York" office is a client's New York City, as an entry spelled New York is; Texas' New York is not (migration 162)`,
     officeIn("New York", "New York").includes(placeKeyOf(nyc)) && placeKeyOf({ ...nyc, city: "New York" }) === placeKeyOf(nyc) &&
       officeIn("Bronx", "NY").includes("US|NY|thebronx") && !officeIn("New York", "Texas").includes(placeKeyOf(nyc)) && officeIn("New York", "Texas").includes("US|TX|newyork"),
     JSON.stringify({ ny: officeIn("New York", "New York"), tx: officeIn("New York", "Texas"), nyc: placeKeyOf(nyc) }));

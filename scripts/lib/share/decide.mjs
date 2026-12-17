@@ -184,7 +184,7 @@ export async function receiversByTag(pool, tags, originTag = null) {
 /**
  * The geoname ids of each city entry of these clients' include lists, keyed
  * "<tag>|<1-based entry index>", resolved exactly as
- * fn_location_entry_condition resolves them (its lookup, fn_city_ids: 163).
+ * fn_location_entry_condition resolves them (its lookup, fn_city_ids: 162).
  */
 async function cityIds(pool, tags) {
   if (!tags.length) return new Map();

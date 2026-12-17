@@ -11,8 +11,8 @@
 // has a city, state and country.
 //
 // Stop the enrichment worker first — it would race this script for the runs.
-// Migration 163 (city aliases, accents) must be in the local database:
-// scripts/fixtures/migration-163.mjs apply (back-out after, until 163 is on main).
+// Migration 162 (city aliases, accents) must be in the local database:
+// scripts/fixtures/migration-162.mjs apply (back-out after, until 162 is on main).
 //
 // What it checks:
 //   A. the filter mapper, the AI Ark client's error mapping (every documented
@@ -3356,7 +3356,7 @@ async function areaAgainstGate(geo) {
     "a state excluded": await rule("EXSTATE", { countries: ["CA"], include: [{ country: "CA" }], exclude: [{ country: "CA", state: "QC" }] }),
     "a city excluded": await rule("EXCITY", { include: [{ country: "US" }], exclude: [{ country: "US", state: "WA", city: "Seattle" }] }),
     "an accented city excluded": await rule("EXACCENT", { countries: ["CA"], include: [{ country: "CA" }], exclude: [{ country: "CA", state: "QC", city: "Montréal" }] }),
-    // New York City and the Bronx (migration 163): stored as the reference spells them, or as an alias, or excluded.
+    // New York City and the Bronx (migration 162): stored as the reference spells them, or as an alias, or excluded.
     "New York City": await rule("NYC", { include: [{ country: "US", state: "NY", city: "New York City" }] }),
     "an entry spelled New York": await rule("NYALIAS", { include: [{ country: "US", state: "NY", city: "New York" }] }),
     "Manhattan": await rule("MANHATTAN", { include: [{ country: "US", state: "NY", city: "Manhattan" }] }),
@@ -3414,7 +3414,7 @@ async function areaAgainstGate(geo) {
     { city: "Charlottetown", state: "PEI", country: "Canada" },
     { city: "Washington", state: "Washington, D.C.", country: US },
     { city: "Washington", state: "District of Columbia", country: US },
-    // Accents: folded for a person and for a client's entry (163).
+    // Accents: folded for a person and for a client's entry (162).
     { city: "Lavál", state: "Quebec", country: "Canada" },
     { city: "Ile des Chênes", state: "Manitoba", country: "Canada" },
     { city: "Ile des Chenes", state: "Manitoba", country: "Canada" },
@@ -3423,7 +3423,7 @@ async function areaAgainstGate(geo) {
     { city: "Montreal", state: "Quebec", country: "Canada" },
     // States nobody knows.
     { city: "San Juan", state: "Puerto Rico", country: US },
-    // "New York" in NY is New York City and "Bronx" The Bronx (163), in NY only.
+    // "New York" in NY is New York City and "Bronx" The Bronx (162), in NY only.
     { city: "New York", state: "New York", country: US },
     { city: "New York", state: "NY", country: "USA" },
     { city: "NEW-YORK", state: "ny", country: US },
@@ -3495,11 +3495,11 @@ async function areaAgainstGate(geo) {
   check('"St. Paul" is not the client\'s "Saint Paul"', (await shows(P.places, { city: "St. Paul", state: "Minnesota", country: US })) === "Outside");
   check('"Saint Petersburg" is not the client\'s "St. Petersburg"', (await shows(P.places, { city: "Saint Petersburg", state: "Florida", country: US })) === "Outside");
   const accented = await area(P.places, { city: "Ile des Chenes", state: "Manitoba", country: "Canada" });
-  check("an accented entry (Ile des Chênes) takes its plain spelling and its accented one (163: the gate folds accents)",
+  check("an accented entry (Ile des Chênes) takes its plain spelling and its accented one (162: the gate folds accents)",
     accented.value === true && (await shows(P.places, { city: "Île-des-Chênes", state: "Manitoba", country: "Canada" })) === "Inside", accented.note);
   check("an accented exclusion (Montréal) excludes its plain spelling", (await shows(P.exaccent, { city: "Montreal", state: "Quebec", country: "Canada" })) === "Outside");
 
-  // New York City and the Bronx (163), as the location job wrote them and the gate reads them.
+  // New York City and the Bronx (162), as the location job wrote them and the gate reads them.
   const placed = async (kind, i) => one(`SELECT city, location_id::int AS id, location_status AS status FROM leads WHERE email = $1`, [email(kind, i)]);
   const person = (city, state) => people.findIndex((p) => p.city === city && p.state === state);
   const txIds = (await one(
@@ -4442,7 +4442,7 @@ if (busy.n) {
   process.exit(1);
 }
 if (!(await one(`SELECT to_regprocedure('public.fn_city_ids(text,text,text)') IS NOT NULL AS ok`)).ok) {
-  console.error("Refusing to run: migration 163 (fn_city_ids) is not in this database: node scripts/fixtures/migration-163.mjs apply (and back-out after, until 163 is on main).");
+  console.error("Refusing to run: migration 162 (fn_city_ids) is not in this database: node scripts/fixtures/migration-162.mjs apply (and back-out after, until 162 is on main).");
   await pool.end();
   process.exit(1);
 }
