@@ -285,9 +285,17 @@ export async function liveGoodEmails(c: PoolClient, tag: string, runIds: string[
       GROUP BY 1`,
     [tag, due]
   );
+  // General inboxes by the row each was found under (C6 build stage 10: moved_from while it is listed under its company's
+  // own row), as the run's tally counts them (scripts/lib/client-runs/tally.mjs general_emails), so a row marked a
+  // duplicate later takes nothing from the pull that found it.
   const { rows: general } = await c.query<{ run_id: string; n: number }>(
     `SELECT r.client_run_id::text AS run_id, count(*) FILTER (WHERE k.usable)::int AS n
-       FROM enrich_rows r JOIN enrich_contacts k ON k.company_row_id = r.id AND k.kind = 'general'
+       FROM enrich_rows r
+       CROSS JOIN LATERAL (
+         SELECT g.usable FROM enrich_contacts g WHERE g.company_row_id = r.id AND g.kind = 'general' AND g.moved_from IS NULL
+         UNION ALL
+         SELECT g.usable FROM enrich_contacts g WHERE g.moved_from IS NOT NULL AND g.moved_from = r.id AND g.kind = 'general'
+       ) k
       WHERE r.client_run_id = ANY($1::uuid[])
       GROUP BY 1`,
     [due]

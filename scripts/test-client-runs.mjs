@@ -3059,6 +3059,17 @@ async function partV() {
       ent[0].brought.goodEmails === 2 && ent[0].lines.includes("2 good emails so far") && !((await runRow(va.id)).totals.good_emails > 0), JSON.stringify(ent[0]));
     const tallied = await rolledBack(async (c) => tallyRun(c, va.id));
     check("... the same as a tally of the run would count now", tallied.good_emails === 2, JSON.stringify(tallied));
+    // C6 build stage 10: an inbox found at a row later marked a duplicate is listed under its company's own row
+    // (moved_from = the row it was found under). The pull that found it keeps counting it.
+    const { rows: [own] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) VALUES ($1, 'crtest-va-own', '', 'done') RETURNING id`, [vaRows[0].table_id]);
+    await pool.query(`UPDATE enrich_contacts SET company_row_id = $1, moved_from = $2 WHERE row_id = $3`, [own.id, vaRows[0].id, inbox.id]);
+    pullServer.forgetLiveGoodEmails();
+    const moved = (await history({ tag: VA })).body.entries[0];
+    check("an inbox moved to its company's own row still counts for the pull that found it (by the row it was found under, as the tally counts)",
+      moved.brought.goodEmails === 2 && moved.lines.includes("2 good emails so far") && (await rolledBack(async (c) => tallyRun(c, va.id))).good_emails === 2, JSON.stringify(moved.brought));
+    await pool.query(`UPDATE enrich_contacts SET company_row_id = $1, moved_from = NULL WHERE row_id = $2`, [vaRows[0].id, inbox.id]);
+    await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [own.id]);
+    pullServer.forgetLiveGoodEmails();
 
     section("V7. The history merges every kind, newest first, with its own actions; a group per chip; 20 a page");
     const vh = await inTx((c) => ensurePipelineTables(c, VH));

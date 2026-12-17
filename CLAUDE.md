@@ -8737,7 +8737,7 @@ order" below.
   an own row deleted through the route) and H2/H3 (the dry run's counts, `--apply` moving
   the marked rows' contacts, `--undo` putting every one back); `test-client-runs.mjs` (a
   run's general emails counted by the row they were found under; P2, a company marked a
-  duplicate during its people run still buys one person); `test-clay.mjs` P11h (run 2's
+  duplicate during its people run still buys one person); `test-clay.mjs` P11i (run 2's
   rounds at a marked company and at its own row both settle found); `test-linkedin.mjs`
   (a contact listed under another row still takes room at the company it was found at).
 
