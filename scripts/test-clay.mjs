@@ -5223,7 +5223,7 @@ async function partP9() {
   const pick = async (domains) =>
     Object.fromEntries((await pool.query(PERSON_COMPANY_ROW_SQL, [t.co, domains])).rows.map((r) => [r.domain, Number(r.row_id)]));
   const picked = await pick([dupDom, loneDom, atDomain(1)]);
-  check("by domain: the company's own row before its duplicate (whatever their row ids), a lone duplicate still its domain's row (stage 10 is the owner's), a row with no mark as before",
+  check("by domain: the company's own row before its duplicate (whatever their row ids), a lone duplicate still its domain's row (its contact is then listed under its own row: stage 10), a row with no mark as before",
     picked[dupDom] === ownRow && firstRow < ownRow && picked[loneDom] === loneDup && picked[atDomain(1)] === ids[1], JSON.stringify(picked));
   await pool.query(`UPDATE enrich_companies SET duplicate_of = NULL WHERE row_id = $1`, [firstRow]);
   check("... without the mark the lowest row id is taken, as before C6", (await pick([dupDom]))[dupDom] === firstRow);

@@ -69,7 +69,7 @@
 //   general_search_days   90 (0 to 3650; 0: no column is ever skipped, every
 //                         search still recorded): the days a company's
 //                         general email is not searched again
-//   bulk_write_limit_gib  78 (1 to 100,000 GiB): the bulk scripts' writes
+//   bulk_write_limit_gib  118 (1 to 100,000 GiB): the bulk scripts' writes
 //                         (the backfill's, the seed's and the recompile's
 //                         --apply) refuse to start while the database and its
 //                         WAL take this much or more (headroom.mjs)
@@ -245,7 +245,7 @@ export const SETTINGS_DEFAULTS = frozen({
     /** C7 (162): a company's general email is not searched again for this many days (0: never skipped, still recorded). */
     general_search_days: 90,
     /** 162: the bulk scripts' writes refuse to start while the database and its WAL take this many GiB or more. */
-    bulk_write_limit_gib: 78,
+    bulk_write_limit_gib: 118,
   },
   people_pipeline: {
     enabled: false,

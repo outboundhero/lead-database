@@ -9,9 +9,10 @@
 -- (to_regclass of the five tables below), renumber this file and every
 -- mention of 162, and tell the parallel session. Apply it in the SQL editor
 -- BEFORE the enrich-worker upload and the push: the new worker writes these
--- tables. Needs 122 and 124 (enrich_rows, enrich_settings, enrich_companies).
+-- tables. Needs 122, 124 and 125 (enrich_rows, enrich_settings,
+-- enrich_companies, enrich_contacts).
 --
--- What it adds (five small server-only tables, all empty, and one column):
+-- What it adds (five small server-only tables, all empty, and two columns):
 --
 -- enrich_company_records (C6): each company's own row, one per company key
 --   inside a client. The "Duplicate of" step claims a key in one atomic
@@ -75,6 +76,18 @@
 --   again at a quiet moment. No index: enrich_company_duplicates is what is
 --   looked up.
 --
+-- enrich_contacts.moved_from (C6, build stage 10: contacts follow the
+--   company's own row): a General or People row's summary found under a row
+--   marked "Duplicate of row N" is listed under row N, the company's own row
+--   (company_row_id), and moved_from is the row it was found under; null for
+--   every contact under the row it was found under. The worker's projections
+--   and the backfill's --apply and --undo read it to move a contact back
+--   exactly. Nullable, no default (catalog only), no foreign key (like
+--   duplicate_of), with a partial index of the moved contacts (about 6,500
+--   after the backfill: building it reads the 230k-row table once). Both come
+--   last too, under the same 3 s lock wait, held only to the COMMIT; a second
+--   run skips them and takes no lock on enrich_contacts.
+--
 -- Settings, each written only when missing (a value already there is kept):
 --   company_pipeline.duplicates           {"enabled": false, "tags": []}: the
 --     duplicate check, off, for no client. On for a client (enabled, and the
@@ -85,24 +98,30 @@
 --   company_pipeline.general_search_days  90: the days a company's general
 --     email is not searched again (0 to 3650; 0: never skipped, still
 --     recorded).
---   company_pipeline.bulk_write_limit_gib 78: the bulk scripts' writes (the
---     backfill's --apply, the seed's --apply, the recompile's --apply) refuse
---     to start while pg_database_size + pg_wal is at or over this many GiB;
---     their dry runs always work.
+--   company_pipeline.bulk_write_limit_gib 118: the bulk scripts' writes (the
+--     backfill's --apply and --undo, the seed's --apply, the recompile's
+--     --apply) refuse to start while pg_database_size + pg_wal is at or over
+--     this many GiB (118: the line agreed with the database session once the
+--     disk grew to 135 GB, 2026-12-17); their dry runs always work.
 --
 -- Server-only, like every new table since 148: RLS on, no policies, nothing
 -- granted to anon or authenticated (tables, and any sequence they own:
 -- none). Safe to run twice: a second run changes nothing and takes no lock
--- on enrich_companies. It ends with a check that rolls everything back
--- unless the end state holds.
+-- on enrich_companies or enrich_contacts. It ends with a check that rolls
+-- everything back unless the end state holds.
 --
 -- Size (estimates): enrich_company_records about 500k rows (about 100 MB
 -- with its indexes) once every worked row is claimed; enrich_search_ledger
 -- about 130k rows (about 50 MB) after the seed; enrich_company_duplicates
 -- about 20k rows; enrich_shared_sites about 8k; enrich_company_splits a
--- handful.
+-- handful; enrich_contacts.moved_from set on about 6,500 contacts.
 --
--- Back-out (writes; only while no code reads these):
+-- Back-out (writes; only while no code reads these). First every moved
+-- contact goes back under the row it was found under (the backfill's --undo
+-- does it; the first statement does it for any left), then the rest:
+--   UPDATE enrich_contacts SET company_row_id = moved_from, moved_from = NULL
+--    WHERE moved_from IS NOT NULL AND EXISTS (SELECT 1 FROM enrich_rows r WHERE r.id = moved_from);
+--   ALTER TABLE enrich_contacts DROP COLUMN IF EXISTS moved_from;   -- its index goes with it
 --   DROP TABLE IF EXISTS enrich_company_records, enrich_company_duplicates, enrich_company_splits,
 --                        enrich_search_ledger, enrich_shared_sites;
 --   ALTER TABLE enrich_companies DROP COLUMN IF EXISTS duplicate_of;
@@ -119,8 +138,8 @@ SET LOCAL statement_timeout = '60s';
 DO $$
 BEGIN
   IF to_regclass('public.enrich_rows') IS NULL OR to_regclass('public.enrich_settings') IS NULL
-     OR to_regclass('public.enrich_companies') IS NULL THEN
-    RAISE EXCEPTION '162 needs 122 and 124 (enrich_rows, enrich_settings, enrich_companies) applied first';
+     OR to_regclass('public.enrich_companies') IS NULL OR to_regclass('public.enrich_contacts') IS NULL THEN
+    RAISE EXCEPTION '162 needs 122, 124 and 125 (enrich_rows, enrich_settings, enrich_companies, enrich_contacts) applied first';
   END IF;
 END $$;
 
@@ -190,7 +209,7 @@ UPDATE enrich_settings SET value = value || '{"duplicates": {"enabled": false, "
  WHERE key = 'company_pipeline' AND jsonb_typeof(value) = 'object' AND NOT (value ? 'duplicates');
 UPDATE enrich_settings SET value = value || '{"general_search_days": 90}'::jsonb
  WHERE key = 'company_pipeline' AND jsonb_typeof(value) = 'object' AND NOT (value ? 'general_search_days');
-UPDATE enrich_settings SET value = value || '{"bulk_write_limit_gib": 78}'::jsonb
+UPDATE enrich_settings SET value = value || '{"bulk_write_limit_gib": 118}'::jsonb
  WHERE key = 'company_pipeline' AND jsonb_typeof(value) = 'object' AND NOT (value ? 'bulk_write_limit_gib');
 
 -- ── Access: server-only ─────────────────────────────────────────────────────
@@ -249,6 +268,25 @@ BEGIN
   END IF;
 END $$;
 
+-- ── enrich_contacts.moved_from and its index, last too (C6, build stage 10) ─
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_contacts'::regclass AND attname = 'moved_from' AND NOT attisdropped) THEN
+    -- Nullable with no default: a catalog-only change. Wait at most 3 s for the lock; past it, nothing is changed.
+    PERFORM set_config('lock_timeout', '3s', true);
+    ALTER TABLE enrich_contacts ADD COLUMN moved_from bigint;
+    COMMENT ON COLUMN enrich_contacts.moved_from IS
+      'C6 (stage 10): the row this contact was found under, a duplicate, when it is listed under that company''s own row (company_row_id); null otherwise (162).';
+  END IF;
+  -- The moved contacts only (a few thousand), for the projections and --undo. Built under the column's lock when it is
+  -- new: one read of the table.
+  IF to_regclass('public.enrich_contacts_moved_from_idx') IS NULL THEN
+    PERFORM set_config('lock_timeout', '3s', true);
+    CREATE INDEX enrich_contacts_moved_from_idx ON enrich_contacts (moved_from) WHERE moved_from IS NOT NULL;
+  END IF;
+END $$;
+
 -- ── The end state, or nothing ───────────────────────────────────────────────
 
 DO $$
@@ -283,7 +321,7 @@ BEGIN
   SELECT string_agg(i, ', ') INTO bad
     FROM unnest(ARRAY['enrich_company_records_pkey', 'enrich_company_records_row_idx', 'enrich_company_duplicates_pkey',
                       'enrich_company_duplicates_key_idx', 'enrich_company_splits_pkey', 'enrich_search_ledger_pkey',
-                      'enrich_search_ledger_searched_idx', 'enrich_shared_sites_pkey']) i
+                      'enrich_search_ledger_searched_idx', 'enrich_shared_sites_pkey', 'enrich_contacts_moved_from_idx']) i
    WHERE to_regclass('public.' || i) IS NULL;
   IF bad IS NOT NULL THEN
     RAISE EXCEPTION '162: missing indexes: %', bad;
@@ -300,6 +338,10 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_companies'::regclass AND attname = 'duplicate_of'
                     AND NOT attisdropped AND NOT attnotnull AND atttypid = 'bigint'::regtype AND NOT atthasdef) THEN
     RAISE EXCEPTION '162: enrich_companies.duplicate_of is missing, or not a nullable bigint with no default';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_contacts'::regclass AND attname = 'moved_from'
+                    AND NOT attisdropped AND NOT attnotnull AND atttypid = 'bigint'::regtype AND NOT atthasdef) THEN
+    RAISE EXCEPTION '162: enrich_contacts.moved_from is missing, or not a nullable bigint with no default';
   END IF;
   -- The settings: present on the company_pipeline row (when there is one; a missing row reads as the defaults).
   SELECT value INTO cp FROM enrich_settings WHERE key = 'company_pipeline';

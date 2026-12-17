@@ -13,6 +13,17 @@
 // that waited "Listed under another row" once the row listed on its key gives
 // the key up (a duplicate does).
 //
+// Contacts follow the company's own row (C6, build stage 10): a contact found
+// under a row marked "Duplicate of row N" (its company_row input) is listed
+// under row N, the company's own row: company_row_id is row N, and
+// enrich_contacts.moved_from the row it was found under (null for a contact
+// under the row it was found under). So the duplicate's counts drop to 0, and
+// the own row is listed, and promoted, with them. projectContact() puts a
+// contact there when its row finishes; followOwnRows() moves the contacts of
+// rows whose mark changed (the projection of a company row, the backfill's
+// --apply and --undo), back under the row they were found under once it is no
+// longer a duplicate. Nothing is deleted.
+//
 // Nothing here reads or writes leads.
 
 import { UPLOAD_FOUND_BY } from "./upload-people.mjs";
@@ -117,6 +128,14 @@ export function contactSummary(kind, values, { waiting = false, failed = false }
   };
 }
 
+// The own row a contact found under row d is listed under (C6, build stage 10): row d's duplicate_of, when that row has
+// a summary and is not a duplicate itself (a mark not yet settled, as after a takeover: the contact then waits under
+// row d, never listed, until the rows' next passes move it). Null: under row d itself.
+const OWN_ROW_JOIN = (/** @type {string} */ d) => `LEFT JOIN enrich_companies o ON o.row_id = ${d}.duplicate_of AND o.duplicate_of IS NULL`;
+
+// The contact's row, fenced on its claim token. f: where it is listed (above); the summary of the row it was found
+// under is locked FOR SHARE, so a projection of that row changing its mark waits for this write (and then moves it
+// with the rest, followOwnRows), or this write reads the mark it wrote. old: where it was listed before, to relist.
 const UPSERT = `
   WITH ok AS (SELECT 1 FROM enrich_rows WHERE id = $1 AND claim_token = $2),
   x AS (
@@ -124,22 +143,31 @@ const UPSERT = `
       company_row_id bigint, table_id uuid, client_tag text, kind text, email text, verdict text, usable boolean,
       held boolean, held_lead_id uuid, has_question boolean, full_name text, title text, linkedin text, track text,
       found_by text, stage text, rank smallint, city text, state text, outcome text)
-  )
+  ),
+  f AS (
+    SELECT o.row_id AS own
+      FROM x JOIN enrich_companies d ON d.row_id = x.company_row_id
+      ${OWN_ROW_JOIN("d")}
+       FOR SHARE OF d
+  ),
+  t AS (SELECT x.*, (SELECT own FROM f) AS own FROM x),
+  old AS (SELECT company_row_id FROM enrich_contacts WHERE row_id = $1)
   INSERT INTO enrich_contacts AS c (
-    row_id, company_row_id, table_id, client_tag, kind, email, verdict, usable, held, held_lead_id, has_question,
+    row_id, company_row_id, moved_from, table_id, client_tag, kind, email, verdict, usable, held, held_lead_id, has_question,
     full_name, title, linkedin, track, found_by, stage, rank, city, state, outcome, updated_at)
-  SELECT $1, x.company_row_id, x.table_id, x.client_tag, x.kind, x.email, x.verdict, coalesce(x.usable, false),
-         coalesce(x.held, false), x.held_lead_id, coalesce(x.has_question, false), x.full_name, x.title, x.linkedin,
-         x.track, x.found_by, x.stage, x.rank, x.city, x.state, x.outcome, now()
-    FROM x WHERE EXISTS (SELECT 1 FROM ok)
+  SELECT $1, coalesce(t.own, t.company_row_id), CASE WHEN t.own IS NOT NULL THEN t.company_row_id END, t.table_id, t.client_tag,
+         t.kind, t.email, t.verdict, coalesce(t.usable, false), coalesce(t.held, false), t.held_lead_id,
+         coalesce(t.has_question, false), t.full_name, t.title, t.linkedin, t.track, t.found_by, t.stage, t.rank, t.city,
+         t.state, t.outcome, now()
+    FROM t WHERE EXISTS (SELECT 1 FROM ok)
   ON CONFLICT (row_id) DO UPDATE
-    SET company_row_id = EXCLUDED.company_row_id, table_id = EXCLUDED.table_id, client_tag = EXCLUDED.client_tag,
-        kind = EXCLUDED.kind, email = EXCLUDED.email, verdict = EXCLUDED.verdict, usable = EXCLUDED.usable,
-        held = EXCLUDED.held, held_lead_id = EXCLUDED.held_lead_id, has_question = EXCLUDED.has_question,
-        full_name = EXCLUDED.full_name, title = EXCLUDED.title, linkedin = EXCLUDED.linkedin, track = EXCLUDED.track,
-        found_by = EXCLUDED.found_by, stage = EXCLUDED.stage, rank = EXCLUDED.rank, city = EXCLUDED.city,
-        state = EXCLUDED.state, outcome = EXCLUDED.outcome, updated_at = now()
-  RETURNING company_row_id`;
+    SET company_row_id = EXCLUDED.company_row_id, moved_from = EXCLUDED.moved_from, table_id = EXCLUDED.table_id,
+        client_tag = EXCLUDED.client_tag, kind = EXCLUDED.kind, email = EXCLUDED.email, verdict = EXCLUDED.verdict,
+        usable = EXCLUDED.usable, held = EXCLUDED.held, held_lead_id = EXCLUDED.held_lead_id,
+        has_question = EXCLUDED.has_question, full_name = EXCLUDED.full_name, title = EXCLUDED.title,
+        linkedin = EXCLUDED.linkedin, track = EXCLUDED.track, found_by = EXCLUDED.found_by, stage = EXCLUDED.stage,
+        rank = EXCLUDED.rank, city = EXCLUDED.city, state = EXCLUDED.state, outcome = EXCLUDED.outcome, updated_at = now()
+  RETURNING company_row_id, moved_from, (SELECT company_row_id FROM old) AS was_under`;
 
 /**
  * @typedef {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} Db
@@ -152,22 +180,113 @@ const UPSERT = `
  * 130), whatever its inputs: its found email goes to leads through the
  * upload's own import, so promotion and the Companies tab never take it.
  *
+ * C6 (build stage 10): a contact found under a row marked "Duplicate of row
+ * N" is written under row N, the company's own row (moved_from: the row it
+ * was found under), and both rows are relisted: the one it left (or was found
+ * under) first, then the one it is under.
+ *
  * @param {Db} db
  * @param {{ rowId: number | string, claimToken: string, tableId: string, clientTag: string, kind: "general" | "person",
  *           values: Record<string, any>, waiting?: boolean, failed?: boolean }} opts
- * @returns {Promise<{ written: boolean, listed: boolean | null, why?: string }>}  listed: the company's listing after this write
+ * @returns {Promise<{ written: boolean, listed: boolean | null, why?: string, companyRowId?: string, movedFrom?: string | null }>}
+ *   listed: the listing of the company it is under after this write; companyRowId: that row; movedFrom: the row it was
+ *   found under, when that is another (a duplicate's)
  */
 export async function projectContact(db, { rowId, claimToken, tableId, clientTag, kind, values, waiting = false, failed = false }) {
   if (str(values?.found_by) === UPLOAD_FOUND_BY) return { written: false, listed: null, why: "An upload's row" };
   const s = contactSummary(kind, values, { waiting, failed });
   if (!s.company_row_id) return { written: false, listed: null, why: "The row has no company_row input" };
-  // C6: a duplicate's contact stays under the duplicate, which relist never lists. Putting it under the company's own
-  // row instead (company_row_id from the duplicate's enrich_companies.duplicate_of, then relisting both) is build
-  // stage 10, waiting for the owner's answer; this is the one place it would change.
   const { rows } = await db.query(UPSERT, [rowId, claimToken, JSON.stringify({ ...s, table_id: tableId, client_tag: clientTag, kind })]);
   if (!rows[0]) return { written: false, listed: null, why: "The row is no longer held by this worker" };
-  const { listed } = await relist(db, s.company_row_id);
-  return { written: true, listed };
+  const under = String(rows[0].company_row_id);
+  const movedFrom = rows[0].moved_from == null ? null : String(rows[0].moved_from);
+  const was = rows[0].was_under == null ? null : String(rows[0].was_under);
+  // The rows it left or was found under first (they only lose it), so a listing key one gives up is free for the row it
+  // is under now.
+  const freed = await relistLeft(db, [...new Set([was, movedFrom].filter((id) => id !== null && id !== under))]);
+  const { listed } = await relist(db, under);
+  for (const f of freed) await relistFreedKey(db, f);
+  return { written: true, listed, companyRowId: under, movedFrom };
+}
+
+// The contacts found under these rows or listed under them, each put under the row it belongs under now: its own row
+// when the row it was found under is marked "Duplicate of row N" (OWN_ROW_JOIN), else the row it was found under; one
+// whose found row has no summary (deleted) stays where it is. Only the contacts that change are written (updated_at is
+// left: a move is not a re-work, so promotion takes a held-back contact again only once its row is worked again).
+const FOLLOW = `
+  WITH k AS (
+    SELECT c.row_id, c.kind, c.usable, c.held, c.company_row_id AS under, coalesce(c.moved_from, c.company_row_id) AS found
+      FROM enrich_contacts c WHERE c.company_row_id = ANY($1::bigint[])
+    UNION
+    SELECT c.row_id, c.kind, c.usable, c.held, c.company_row_id, c.moved_from
+      FROM enrich_contacts c WHERE c.moved_from IS NOT NULL AND c.moved_from = ANY($1::bigint[])
+  ),
+  t AS (
+    SELECT k.*, CASE WHEN d.row_id IS NULL THEN k.under WHEN o.row_id IS NULL THEN k.found ELSE o.row_id END AS own
+      FROM k
+      LEFT JOIN enrich_companies d ON d.row_id = k.found
+      ${OWN_ROW_JOIN("d")}
+  ),
+  m AS (
+    UPDATE enrich_contacts c SET company_row_id = t.own, moved_from = nullif(t.found, t.own)
+      FROM t
+     WHERE c.row_id = t.row_id AND (c.company_row_id IS DISTINCT FROM t.own OR c.moved_from IS DISTINCT FROM nullif(t.found, t.own))
+    RETURNING t.under, t.own, t.kind, t.usable, t.held
+  )
+  SELECT count(*)::int AS moved,
+         count(*) FILTER (WHERE kind = 'general')::int AS general,
+         count(*) FILTER (WHERE kind = 'person')::int AS people,
+         count(*) FILTER (WHERE usable AND NOT held)::int AS usable_new,
+         coalesce(array_agg(DISTINCT under::text) FILTER (WHERE under <> own), '{}') AS left_rows,
+         coalesce(array_agg(DISTINCT own::text) FILTER (WHERE under <> own), '{}') AS reached
+    FROM m`;
+
+/**
+ * C6 (build stage 10): the contacts of these company rows follow each row's
+ * company. A contact found under a row marked "Duplicate of row N" is put
+ * under row N, the company's own row (moved_from: the row it was found
+ * under); one found under a row that is no longer a duplicate goes back under
+ * it. A row's contacts are the ones found under it and the ones listed under
+ * it. The own row must have a summary and not be a duplicate itself (a mark
+ * not yet settled: the contact then waits under the row it was found under,
+ * never listed, until the rows' next passes). One statement, writing only the
+ * contacts that change, so a second call changes nothing. The rows are not
+ * relisted here: the caller relists the rows contacts left first (relistLeft,
+ * so a listing key one gives up is free), then the rows they reached, then
+ * offers the freed keys (relistFreedKey).
+ *
+ * @param {Db} db  a pool, or a client inside the caller's transaction
+ * @param {Iterable<number | string>} companyRowIds
+ * @returns {Promise<{ moved: number, general: number, people: number, usableNew: number, left: string[], reached: string[] }>}
+ *   usableNew: the moved ones usable and not already a lead; left, reached: the rows contacts left and the rows they went to
+ */
+export async function followOwnRows(db, companyRowIds) {
+  const ids = [...new Set([...companyRowIds].map((x) => String(x ?? "").trim()).filter((x) => /^[1-9][0-9]{0,18}$/.test(x)))];
+  if (!ids.length) return { moved: 0, general: 0, people: 0, usableNew: 0, left: [], reached: [] };
+  const { rows: [r] } = await db.query(FOLLOW, [ids]);
+  return {
+    moved: r?.moved ?? 0, general: r?.general ?? 0, people: r?.people ?? 0, usableNew: r?.usable_new ?? 0,
+    left: (r?.left_rows ?? []).map(String), reached: (r?.reached ?? []).map(String),
+  };
+}
+
+/**
+ * Relists company rows that lost contacts (a move, C6 build stage 10), and
+ * returns the listing keys those that were listed and no longer are gave up,
+ * for relistFreedKey once the rows that gained them are relisted.
+ *
+ * @param {Db} db
+ * @param {Iterable<number | string>} ids
+ * @returns {Promise<Array<{ clientTag: string, key: string, except: string }>>}
+ */
+export async function relistLeft(db, ids) {
+  /** @type {Array<{ clientTag: string, key: string, except: string }>} */
+  const freed = [];
+  for (const id of new Set([...ids].map(String))) {
+    const r = await relist(db, id);
+    if (r.wasListed && r.listed === false && r.key && r.clientTag) freed.push({ clientTag: r.clientTag, key: r.key, except: id });
+  }
+  return freed;
 }
 
 /** What a listed company shows, by what it has (LISTED_OUTCOMES_V2), and a wanted company another row already lists. */
@@ -212,7 +331,7 @@ const RELIST = `
       FROM e
   ),
   w AS (
-    SELECT b.row_id, b.client_tag, b.company_key, b.base, n.*,
+    SELECT b.row_id, b.client_tag, b.company_key, b.base, b.listed AS was_listed, n.*,
            coalesce(b.passes, false) AND NOT b.never_contact AND b.base <> 'Error' AND b.duplicate_of IS NULL
              AND n.general_emails + n.people_emails + n.people_held > 0 AS wanted
       FROM b, n
@@ -240,7 +359,7 @@ const RELIST = `
          updated_at = now()
     FROM w
    WHERE x.row_id = w.row_id
-  RETURNING x.listed, x.outcome`;
+  RETURNING x.listed, x.outcome, w.was_listed, x.company_key, x.client_tag`;
 
 /**
  * Recomputes a company's counts, listing and shown outcome from its contacts,
@@ -255,14 +374,18 @@ const RELIST = `
  * @param {Db} db
  * @param {number | string} companyRowId
  * @param {{ base?: string | null }} [opts]  base: the company row's own outcome, as projectCompanyV2 just wrote it
- * @returns {Promise<{ listed: boolean | null, outcome: string | null }>}
+ * @returns {Promise<{ listed: boolean | null, outcome: string | null, wasListed: boolean | null, key: string | null,
+ *   clientTag: string | null }>}  wasListed: before this relist; key: its listing key (company_key)
  */
 export async function relist(db, companyRowId, { base = null } = {}) {
   const words = [LISTED_WORDS.both, LISTED_WORDS.general, LISTED_WORDS.people, LISTED_WORDS.held, LISTED_WORDS.taken];
   for (let tries = 0; ; tries++) {
     try {
       const { rows } = await db.query(RELIST, [companyRowId, base, DERIVED, ...words]);
-      return rows[0] ? { listed: rows[0].listed === true, outcome: rows[0].outcome } : { listed: null, outcome: null };
+      return rows[0]
+        ? { listed: rows[0].listed === true, outcome: rows[0].outcome, wasListed: rows[0].was_listed === true, key: rows[0].company_key ?? null,
+            clientTag: rows[0].client_tag ?? null }
+        : { listed: null, outcome: null, wasListed: null, key: null, clientTag: null };
     } catch (e) {
       if (e?.code === "23505" && tries < 2) continue;
       throw e;

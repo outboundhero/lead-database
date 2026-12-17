@@ -66,10 +66,12 @@
 // error makes the cell an error that is retried, and the gate then keeps every
 // paid step from running (it fails closed).
 //
-// Contacts under a duplicate stay where they are (stage 10, contacts following
-// the company's own row, waits for the owner's answer): relist() never lists a
-// duplicate, and a duplicate that was listed hands its listing key to a row of
-// the same company and office (project-company.mjs).
+// Contacts follow the company's own row (build stage 10, project-contacts.mjs):
+// a duplicate's General and People emails are listed under the row it is
+// marked under (enrich_contacts.moved_from keeps the row they were found
+// under), and go back once it is no longer a duplicate. relist() never lists
+// a duplicate, and a duplicate that was listed hands its listing key to a row
+// of the same company and office (project-company.mjs).
 
 import { companyKeyOf, isSplit, noKeyReason, noPlaceRange, parseCompanyKey } from "./company-key.mjs";
 import { keyLists, resetKeyListsCache } from "./company-key-lists.mjs";

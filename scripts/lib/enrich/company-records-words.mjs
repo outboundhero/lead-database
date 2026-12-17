@@ -9,7 +9,7 @@
 
 /** "1 day", "90 days". */
 const days = (/** @type {number} */ n) => `${n.toLocaleString("en-US")} ${n === 1 ? "day" : "days"}`;
-/** "78", or "78.5" for a limit that is not whole. */
+/** "118", or "118.50" for a limit that is not whole. */
 const gibText = (/** @type {number} */ n) => (Number.isInteger(n) ? n.toLocaleString("en-US") : n.toFixed(2));
 
 /**

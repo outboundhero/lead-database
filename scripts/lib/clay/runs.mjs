@@ -691,10 +691,10 @@ const PEOPLE_AT_SQL = `
  * Run 1: the company row a person goes under, by the domain of their current job: for each domain, the client's
  * Companies row with that domain input (any source). A row that is not a duplicate of another row (C6, migration 162:
  * enrich_companies.duplicate_of) comes first, then the lowest row id, so a person lands under the company's own row,
- * not under a row the duplicate check stops. A row with no summary yet counts as not a duplicate. Whether a person whose
- * domain only a duplicate holds goes under that duplicate's own row instead is build stage 10 (contacts follow the
- * company's own row), waiting for the owner's answer. $1 the Companies table, $2 the domains (bare, as written).
- * Exported for the checks (test-clay).
+ * not under a row the duplicate check stops. A row with no summary yet counts as not a duplicate. A person whose domain
+ * only a duplicate holds still goes under that duplicate (its People row's company_row, so its fields stay the row
+ * matched by its domain), and its contact is listed under the duplicate's own row (build stage 10: projectContact,
+ * project-contacts.mjs). $1 the Companies table, $2 the domains (bare, as written). Exported for the checks (test-clay).
  */
 export const PERSON_COMPANY_ROW_SQL = `
   SELECT DISTINCT ON (c.value #>> '{}') c.value #>> '{}' AS domain, c.row_id

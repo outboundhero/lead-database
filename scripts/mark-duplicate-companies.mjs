@@ -15,10 +15,14 @@
 // prints what --apply would do: the groups, the rows it would mark (how many
 // pass the client's rules, how many are listed today and would be unlisted),
 // the rows with no city or state matched by name and website, the rows left
-// to the live step (queued, running or held), and the riskiest merges (two or
+// to the live step (queued, running or held), the riskiest merges (two or
 // more websites of their own at two or more streets; listed rows folding into
 // an own row with another website, or none; rows of another company listed on
-// a listing key a duplicate gives up). Nothing is written to the database.
+// a listing key a duplicate gives up), and the contacts that would move to
+// their company's own row (build stage 10: General and People emails under
+// the rows it would mark, how many are usable and new, so promotable once the
+// own row is listed, and how many are at the duplicate's own website where
+// the own row has another). Nothing is written to the database.
 //
 // --review-out  writes the 50-group review file there (a CSV, one line per
 //               row, a blank your_verdict). It must be outside this public
@@ -35,24 +39,27 @@
 //               its recorded email search), while a Companies table in scope
 //               lacks the "Duplicate of" column (run the recompile first), and
 //               while the database and
-//               its WAL take company_pipeline.bulk_write_limit_gib (78 GiB) or
+//               its WAL take company_pipeline.bulk_write_limit_gib (118 GiB) or
 //               more; it looks again between pages and stops there. Then:
 //               refreshes the shared websites, writes the verdicts, claims each
 //               company's own row (live claims win), switches the check on for
 //               the clients and waits 35 s (--settle-seconds) for the worker to
 //               read it, marks the duplicates (done, waiting or error rows; a
-//               row being worked is left to the live step), relists, and makes
-//               one catch-up pass. Nothing is deleted. Run it again about an
-//               hour later: it changes only rows finished in between.
+//               row being worked is left to the live step), moves each marked
+//               row's contacts under its own row, relists, and makes one
+//               catch-up pass. Nothing is deleted. Run it again about an hour
+//               later: it changes only rows finished in between.
 // --undo        switches the check off (for --client, those clients only),
 //               puts each untouched mark of this script back (its outcome and
 //               listing, no row queued, nothing paid), clears the rest and
 //               queues those rows (they then work as before the switch and
-//               may pay), queues each company's own row whose general email
-//               search holds another row's answer (with the check off a row
-//               keeps only its own: it searches for itself and may pay), and
-//               drops the clients' company records. The bulk write limit
-//               applies. --undo --dry-run counts what it would do.
+//               may pay), moves every contact a mark moved back under the row
+//               it was found under, queues each company's own row whose
+//               general email search holds another row's answer (with the
+//               check off a row keeps only its own: it searches for itself
+//               and may pay), and drops the clients' company records. The
+//               bulk write limit applies. --undo --dry-run counts what it
+//               would do.
 // --client      only these clients (a careful first run; the tests).
 //
 // Env: DATABASE_URL. Exit 0 done, 2 refused or stopped, 1 failed.
@@ -63,8 +70,8 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { COMPANY_RECORDS_CAPABILITY, DUPLICATE_COLUMN } from "./lib/enrich/company-records.mjs";
 import {
-  applyBackfill, BACKFILL_NOTE, copiedAnswerRows, dryRunLists, insideRepo, parseVerdicts, planClient, readRecords, REVIEW_SEED, reviewCsv,
-  reviewDetails, reviewSample, scanRows, totals, undoBackfill, withSplits,
+  applyBackfill, BACKFILL_NOTE, contactsToMove, copiedAnswerRows, dryRunLists, insideRepo, movedContacts, parseVerdicts, planClient, readRecords,
+  REVIEW_SEED, reviewCsv, reviewDetails, reviewSample, scanRows, totals, undoBackfill, withSplits,
 } from "./lib/enrich/duplicate-backfill.mjs";
 import { checkHeadroom } from "./lib/enrich/headroom.mjs";
 import { GENERAL_SEARCH_CAPABILITY } from "./lib/enrich/search-ledger.mjs";
@@ -133,10 +140,12 @@ try {
   const ready = await one(
     `SELECT to_regclass('public.enrich_company_records') IS NOT NULL AND to_regclass('public.enrich_company_duplicates') IS NOT NULL
         AND to_regclass('public.enrich_company_splits') IS NOT NULL AND to_regclass('public.enrich_shared_sites') IS NOT NULL
-        AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_companies'::regclass AND attname = 'duplicate_of' AND NOT attisdropped) AS ok`
+        AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_companies'::regclass AND attname = 'duplicate_of' AND NOT attisdropped)
+        AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_contacts'::regclass AND attname = 'moved_from' AND NOT attisdropped) AS ok`
   );
   if (!ready.ok) {
-    console.log("Stopped: migration 162 is not applied (enrich_company_records, enrich_company_duplicates, enrich_companies.duplicate_of). Nothing written.");
+    console.log("Stopped: migration 162 is not applied (enrich_company_records, enrich_company_duplicates, enrich_companies.duplicate_of, " +
+      "enrich_contacts.moved_from). Nothing written.");
     code = 2;
   } else if (opts.undo) {
     code = await undo();
@@ -205,6 +214,14 @@ async function dryRunOrApply() {
         `of its own and ${fmt(t.unlistedOwnNoSite)} into one with none. On the listing keys they give up, ${fmt(t.relistOwn)} rows of the same company and ` +
         `${fmt(t.relistOther)} of another company would be listed.`
     );
+    const moving = await contactsToMove(pool, plans);
+    const [g, p] = [moving.general, moving.person];
+    console.log(
+      `  Contacts that move to their company's own row (nothing deleted): ${fmt(g.all)} general and ${fmt(p.all)} people under the rows it would mark; ` +
+        `${fmt(g.usableNew)} general and ${fmt(p.usableNew)} people emails usable and new (not already leads), promotable once the own row is listed; ` +
+        `${fmt(g.promoted)} and ${fmt(p.promoted)} promoted before. Of the usable new ones, ${fmt(g.otherSite)} general and ${fmt(p.otherSite)} people ` +
+        "are at the duplicate's own website where its own row has another."
+    );
     if (unready.length) {
       console.log(`  ${fmt(unready.length)} Companies table(s) lack the "Duplicate of" column: --apply refuses until the recompile (scripts/recompile-pipeline-tables.mjs).`);
     }
@@ -256,16 +273,21 @@ async function dryRunOrApply() {
     tags, switchTags, verdicts: verdicts.splits, settleMs: settleS * 1000, checkRoom, log: (l) => console.log(l),
   });
   const after = await counts();
-  const sum = r.passes.reduce((m, p) => ({ marked: m.marked + p.marks.marked, unlisted: m.unlisted + p.marks.unlisted, relisted: m.relisted + p.marks.relisted + p.marks.freedListed }),
-    { marked: 0, unlisted: 0, relisted: 0 });
+  const sum = r.passes.reduce((m, p) => ({
+    marked: m.marked + p.marks.marked, unlisted: m.unlisted + p.marks.unlisted, relisted: m.relisted + p.marks.relisted + p.marks.freedListed,
+    contacts: m.contacts + p.marks.contacts, general: m.general + p.marks.general, people: m.people + p.marks.people, usableNew: m.usableNew + p.marks.usableNew,
+  }), { marked: 0, unlisted: 0, relisted: 0, contacts: 0, general: 0, people: 0, usableNew: 0 });
   const groups = r.passes[0]?.totals?.groups ?? 0;
+  const moved = `${fmt(sum.contacts)} contacts moved to their company's own row (${fmt(sum.general)} general, ${fmt(sum.people)} people; ` +
+    `${fmt(sum.usableNew)} usable and new).`;
   console.log(`After: ${fmt(after.marked)} rows marked as duplicates, ${fmt(after.records)} company records.`);
   if (r.stopped) {
-    console.log(`Stopped part way: ${roomText} Marked ${fmt(sum.marked)} rows so far; run it again once there is room.`);
+    console.log(`Stopped part way: ${roomText} Marked ${fmt(sum.marked)} rows so far; ${moved} Run it again once there is room.`);
     return 2;
   }
   console.log(`Marked ${fmt(sum.marked)} rows as duplicates in ${fmt(groups)} groups; ${fmt(sum.unlisted)} unlisted, ${fmt(sum.relisted)} relisted. ` +
     `The duplicate check is on${tags ? ` for ${tags.join(", ")}` : ""}.`);
+  console.log(moved);
   return 0;
 }
 
@@ -283,8 +305,10 @@ async function undo() {
     );
     const c = await counts();
     const copied = (await copiedAnswerRows(pool, { tags })).filter((x) => x.run_status === "done" || x.run_status === "waiting").length;
+    const back = await movedContacts(pool, { tags });
     console.log(`Dry run: --undo would switch the duplicate check off${tags ? ` for ${tags.join(", ")}` : ""}, put ${fmt(r.untouched)} marks of this script back ` +
       `(no row queued), clear ${fmt(r.marked - r.untouched)} marks of the worker's and queue those rows, and drop ${fmt(c.records)} company records. Nothing written.`);
+    console.log(`It would move ${fmt(back.general + back.person)} contacts (${fmt(back.general)} general, ${fmt(back.person)} people) back under the rows they were found under.`);
     if (copied) console.log(`It would also queue ${fmt(copied)} company own rows whose general email search holds another row's answer (they search for themselves and may pay).`);
     return 0;
   }
@@ -295,6 +319,7 @@ async function undo() {
   const r = await undoBackfill(pool, { tags, settleMs: settleS * 1000, log: (l) => console.log(l) });
   console.log(`Duplicate check off${tags ? ` for ${tags.join(", ")}` : ""}; ${fmt(r.restored + r.cleared)} marks cleared and their outcomes put back ` +
     `(${fmt(r.restored)} of this script's, no row queued); ${fmt(r.queued)} rows marked by the worker queued again; ${fmt(r.records)} company records dropped.`);
+  console.log(`${fmt(r.contacts)} contacts (${fmt(r.general)} general, ${fmt(r.people)} people) moved back under the rows they were found under.`);
   if (r.copied) console.log(`${fmt(r.copied)} company own rows whose general email search held another row's answer queued again (they search for themselves and may pay).`);
   if (r.busy) {
     console.log(`${fmt(r.busy)} rows were being worked and were left as they are: run --undo again in a few minutes.`);

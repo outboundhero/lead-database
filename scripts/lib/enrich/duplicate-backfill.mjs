@@ -54,22 +54,30 @@
 //     passes the client's rules and is not on the never-contact list (the line
 //     comes after the client's rules, so any other duplicate keeps its reason);
 //   - its mark (enrich_company_duplicates) and enrich_companies.duplicate_of;
+//   - its contacts (build stage 10): each General and People row's summary
+//     found under it is put under the own row (enrich_contacts.company_row_id,
+//     moved_from the duplicate: followOwnRows), so the own row is listed and
+//     promoted with them and the duplicate's counts drop to 0;
 //   - relist(row), on a row that passes: a done row with that outcome as its
 //     base, a waiting or error row showing its status until it is worked again
-//     (never listed: a duplicate is never wanted).
-// After each page the own rows that waited "Listed under another row" are
-// relisted, then each listing key a listed duplicate gave up (relistFreedKey).
-// Nothing is deleted: rows, cells, contacts, General and People rows and leads
-// all stay.
+//     (never listed: a duplicate is never wanted); on any other row whose
+//     contacts moved, so its counts are right.
+// After each page the rows other than the marked ones that lost contacts are
+// relisted, then the own rows that gained contacts or waited "Listed under
+// another row", then each listing key a listed duplicate gave up
+// (relistFreedKey). Nothing is deleted: rows, cells, contacts, General and
+// People rows and leads all stay.
 //
 // --undo switches the check off, puts each untouched mark of the backfill's
 // back (the Outcome cell's answer and the relist base: no row is queued, so
-// nothing is paid), clears the marks and records of the clients, and queues
-// the rows the live step marked (done or waiting), which then work as before
-// the switch and may pay. It also queues each company's own row whose general
-// email search holds another row's answer (C7 copies one only while the check
-// is on): with the check off a row keeps only its own answers, so it then
-// searches for itself and may pay.
+// nothing is paid), moves every contact the marks moved back under the row it
+// was found under (enrich_contacts.moved_from: exactly where it was), clears
+// the marks and records of the clients, and queues the rows the live step
+// marked (done or waiting), which then work as before the switch and may pay.
+// It also queues each company's own row whose general email search holds
+// another row's answer (C7 copies one only while the check is on): with the
+// check off a row keeps only its own answers, so it then searches for itself
+// and may pay.
 //
 // The review file (reviewSample, reviewCsv): 50 groups on a fixed seed,
 // over-sampling the riskiest merges (should-fix d): two or more different
@@ -91,7 +99,7 @@ import { addCompanySplit, DUPLICATE_COLUMN, savedRowId } from "./company-records
 import { DUPLICATE_ROW_OUTCOME } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
 import { inTransaction, readOnly } from "./bulk-write.mjs";
-import { LISTED_WORDS, relist, relistFreedKey } from "./project-contacts.mjs";
+import { followOwnRows, LISTED_WORDS, relist, relistFreedKey, relistLeft } from "./project-contacts.mjs";
 import { FIRST_SEARCH, SECOND_SEARCH } from "./search-ledger.mjs";
 import { normTag } from "./settings.mjs";
 
@@ -509,6 +517,75 @@ export function totals(/** @type {Array<ReturnType<typeof planClient>>} */ plans
     }
   }
   return t;
+}
+
+// ── The contacts that follow the own row (build stage 10) ───────────────────
+
+/**
+ * @typedef {{ all: number, usable: number, usableNew: number, promoted: number, otherSite: number }} ContactCounts
+ *   usableNew: usable and not already a lead (promotable under the company's own row once it is listed); promoted:
+ *   promoted before (their leads exist); otherSite: of the usable new ones, those at the duplicate's own website when
+ *   its own row has another website of its own (the review's count: they go under a company whose website differs)
+ */
+
+/**
+ * The contacts --apply would move (dry run, read only): the General and People
+ * rows' summaries under the rows the plans mark, by kind.
+ *
+ * @param {Db & { connect: () => Promise<any> }} pool
+ * @param {Array<ReturnType<typeof planClient>>} plans
+ * @param {{ pageRows?: number }} [opts]
+ * @returns {Promise<{ general: ContactCounts, person: ContactCounts }>}
+ */
+export async function contactsToMove(pool, plans, { pageRows = SCAN_PAGE } = {}) {
+  const zero = () => ({ all: 0, usable: 0, usableNew: 0, promoted: 0, otherSite: 0 });
+  const out = { general: zero(), person: zero() };
+  /** @type {Map<string, { site: string | null, ownSite: string | null }>} each row to mark: its own website, its own row's */
+  const sites = new Map();
+  for (const p of plans) {
+    const ownSite = new Map(p.groups.map((g) => [g.own.id, g.own.ownSite]));
+    for (const m of p.marks) sites.set(m.row.id, { site: m.row.ownSite, ownSite: ownSite.get(m.holder) ?? null });
+  }
+  const ids = [...sites.keys()];
+  for (let i = 0; i < ids.length; i += pageRows) {
+    const rows = await readOnly(pool, (c) =>
+      c.query(
+        `SELECT company_row_id::text AS row_id, kind, usable, held, promoted_at IS NOT NULL AS promoted, lower(split_part(email, '@', 2)) AS domain
+           FROM enrich_contacts WHERE company_row_id = ANY($1::bigint[])`,
+        [ids.slice(i, i + pageRows)]
+      ).then((r) => r.rows)
+    );
+    for (const r of rows) {
+      const k = r.kind === "person" ? out.person : out.general;
+      k.all++;
+      if (r.promoted) k.promoted++;
+      if (!r.usable) continue;
+      k.usable++;
+      if (r.held) continue;
+      k.usableNew++;
+      const s = sites.get(r.row_id);
+      if (s?.site && s.ownSite && s.site !== s.ownSite && r.domain && (r.domain === s.site || r.domain.endsWith(`.${s.site}`))) k.otherSite++;
+    }
+  }
+  return out;
+}
+
+/**
+ * The contacts --undo would move back (its dry run): those listed under
+ * another row than the one they were found under, of the clients (all when
+ * tags is null).
+ *
+ * @param {Db} pool
+ * @param {{ tags?: string[] | null }} [opts]
+ * @returns {Promise<{ general: number, person: number }>}
+ */
+export async function movedContacts(pool, { tags = null } = {}) {
+  const { rows: [r] } = await pool.query(
+    `SELECT count(*) FILTER (WHERE kind = 'general')::int AS general, count(*) FILTER (WHERE kind = 'person')::int AS person
+       FROM enrich_contacts WHERE moved_from IS NOT NULL AND ($1::text[] IS NULL OR client_tag = ANY($1::text[]))`,
+    [tags?.length ? tags : null]
+  );
+  return { general: r?.general ?? 0, person: r?.person ?? 0 };
 }
 
 // ── The review file ─────────────────────────────────────────────────────────
@@ -958,20 +1035,25 @@ const CELLS_SQL = `
 
 /**
  * The marks of one client, written a page at a time (see the top of this
- * file). The own rows that waited on a listing key a duplicate gave up are
- * relisted first, then each freed key (relistFreedKey). checkRoom, when given,
- * is asked between pages and stops the writes while it answers false (the
- * database grew past its bulk write limit).
+ * file), each marked row's contacts moved under its own row in the same
+ * transaction (build stage 10). Then the rows other than the marked ones that
+ * lost contacts are relisted, then the own rows that gained contacts or waited
+ * on a listing key a duplicate gave up, then each freed key (relistFreedKey).
+ * checkRoom, when given, is asked between pages and stops the writes while it
+ * answers false (the database grew past its bulk write limit).
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {ReturnType<typeof planClient>} plan
  * @param {{ lists: KeyLists, day: string, pageRows?: number, retryMs?: number, checkRoom?: () => Promise<boolean>,
  *           log?: (line: string) => void }} opts
  * @returns {Promise<{ marked: number, outcomes: number, unlisted: number, changed: number, busy: number, relisted: number,
- *   freedListed: number, stopped: boolean }>}
+ *   freedListed: number, contacts: number, general: number, people: number, usableNew: number, stopped: boolean }>}
+ *   relisted: own rows listed that were not; contacts: moved (general, people; usableNew: usable and not already a lead)
  */
 export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE, retryMs, checkRoom, log = () => {} }) {
-  const out = { marked: 0, outcomes: 0, unlisted: 0, changed: 0, busy: 0, relisted: 0, freedListed: 0, stopped: false };
+  const out = {
+    marked: 0, outcomes: 0, unlisted: 0, changed: 0, busy: 0, relisted: 0, freedListed: 0, contacts: 0, general: 0, people: 0, usableNew: 0, stopped: false,
+  };
   /** @type {Map<string, Row>} each own row, by its id */
   const ownById = new Map(plan.groups.map((g) => [g.own.id, g.own]));
   for (let i = 0; i < plan.marks.length; i += pageRows) {
@@ -981,7 +1063,10 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
     }
     const page = plan.marks.slice(i, i + pageRows);
     const r = await inTransaction(pool, async (c) => {
-      const res = { marked: 0, outcomes: 0, unlisted: 0, changed: 0, busy: 0, freed: /** @type {Array<{ key: string, except: string }>} */ ([]), owns: /** @type {Set<string>} */ (new Set()) };
+      const res = {
+        marked: 0, outcomes: 0, unlisted: 0, changed: 0, busy: 0, freed: /** @type {Array<{ key: string, except: string }>} */ ([]),
+        owns: /** @type {Set<string>} */ (new Set()), moved: { moved: 0, general: 0, people: 0, usableNew: 0, left: /** @type {string[]} */ ([]), reached: /** @type {string[]} */ ([]) },
+      };
       const ids = page.map((m) => m.row.id);
       const { rows: locked } = await c.query(
         `SELECT id::text AS id FROM enrich_rows WHERE id = ANY($1::bigint[]) AND run_status IN ('done', 'waiting', 'error') ORDER BY id FOR UPDATE SKIP LOCKED`,
@@ -1048,8 +1133,18 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
            FROM jsonb_to_recordset($1::jsonb) AS x(row_id bigint, holder bigint) WHERE e.row_id = x.row_id`,
         [JSON.stringify(dups.map((d) => ({ row_id: d.row_id, holder: d.holder })))]
       );
-      // A duplicate is never wanted, so these only ever unlist (no listing key is taken here).
-      for (const x of relists) await relist(c, x.id, { base: x.base });
+      // Their contacts follow the company's own row (build stage 10), in this transaction.
+      res.moved = await followOwnRows(c, dups.map((d) => d.row_id));
+      // A duplicate is never wanted, so these only ever unlist (no listing key is taken here): the passing ones with
+      // their outcome as base, then any other marked row whose contacts moved, so its counts drop to 0.
+      const marked = new Set(dups.map((d) => String(d.row_id)));
+      const relisted = new Set();
+      for (const x of relists) {
+        await relist(c, x.id, { base: x.base });
+        relisted.add(String(x.id));
+      }
+      for (const id of res.moved.left) if (marked.has(id) && !relisted.has(id)) await relist(c, id);
+      res.moved.left = res.moved.left.filter((id) => !marked.has(id));
       return res;
     }, { retryMs });
     out.marked += r.marked;
@@ -1057,11 +1152,20 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
     out.unlisted += r.unlisted;
     out.changed += r.changed;
     out.busy += r.busy;
-    // The company's own row first, then anyone else waiting on a freed listing key.
-    for (const id of r.owns) {
-      if (ownById.get(id)?.outcome === LISTED_WORDS.taken && (await relist(pool, id)).listed) out.relisted++;
+    out.contacts += r.moved.moved;
+    out.general += r.moved.general;
+    out.people += r.moved.people;
+    out.usableNew += r.moved.usableNew;
+    // Any other row that lost contacts first (a listing key it gives up is free), then the company's own rows that gained
+    // contacts or waited on a freed listing key, then anyone else waiting on a freed key.
+    const freedLeft = await relistLeft(pool, r.moved.left);
+    for (const id of new Set([...r.owns, ...r.moved.reached])) {
+      if (!r.moved.reached.includes(id) && ownById.get(id)?.outcome !== LISTED_WORDS.taken) continue;
+      const x = await relist(pool, id);
+      if (x.listed && !x.wasListed) out.relisted++;
     }
     for (const f of r.freed) out.freedListed += await relistFreedKey(pool, { clientTag: plan.tag, key: f.key, except: f.except });
+    for (const f of freedLeft) out.freedListed += await relistFreedKey(pool, f);
     if (i + pageRows < plan.marks.length) log(`  ${plan.tag}: ${Math.min(i + pageRows, plan.marks.length)} of ${plan.marks.length} marks looked at`);
   }
   return out;
@@ -1086,9 +1190,10 @@ export async function requeueStale(pool, rows) {
 
 /**
  * The --apply steps after the checks: refresh the shared sites, write the
- * reviewer's splits, scan and plan, claim, switch on and wait, mark, and one
- * catch-up pass over what changed meanwhile (the same steps again: rows
- * already marked are not written twice). Returns each step's counts.
+ * reviewer's splits, scan and plan, claim, switch on and wait, mark (each
+ * marked row's contacts moved under its own row), and one catch-up pass over
+ * what changed meanwhile (the same steps again: rows already marked are not
+ * written twice). Returns each step's counts.
  * switchTags: the clients the check is switched on for (every client with a
  * Companies table in scope); left out, the clients scanned.
  *
@@ -1124,7 +1229,7 @@ export async function applyBackfill(pool, { tags, switchTags = null, verdicts = 
         await new Promise((r) => setTimeout(r, settleMs));
       }
     }
-    const marks = { marked: 0, outcomes: 0, unlisted: 0, changed: 0, busy: 0, relisted: 0, freedListed: 0 };
+    const marks = { marked: 0, outcomes: 0, unlisted: 0, changed: 0, busy: 0, relisted: 0, freedListed: 0, contacts: 0, general: 0, people: 0, usableNew: 0 };
     let stale = 0;
     for (const p of plans) {
       const w = await writeMarks(pool, p, { lists, day, retryMs, checkRoom, log });
@@ -1137,7 +1242,8 @@ export async function applyBackfill(pool, { tags, switchTags = null, verdicts = 
     }
     result.passes.push({ pass, totals: totals(plans), claims, marks, stale });
     log(`${pass === "first" ? "Marked" : "Catch-up: marked"} ${marks.marked.toLocaleString("en-US")} row(s); ${marks.unlisted} unlisted, ` +
-      `${marks.relisted + marks.freedListed} relisted; ${marks.busy} busy and ${marks.changed} changed since the scan, left to the live step.`);
+      `${marks.relisted + marks.freedListed} relisted; ${marks.contacts} contact(s) moved to their company's own row; ` +
+      `${marks.busy} busy and ${marks.changed} changed since the scan, left to the live step.`);
     if (result.stopped) break;
   }
   return result;
@@ -1178,10 +1284,15 @@ export async function copiedAnswerRows(pool, { tags = null } = {}) {
  * Undoes the marks of the clients (all when tags is null): switches the check
  * off (see setDuplicateSwitch) and waits for the worker to read it, then a page
  * at a time puts each untouched backfill mark back (the Outcome cell's answer
- * as it was, the relist base) and clears the rest, queues the done or waiting
- * rows the live step marked and the done or waiting own rows whose email
- * search holds another row's answer (copied: they search for themselves), and
- * drops the clients' records. Rows being worked are left (run it again).
+ * as it was, the relist base) and clears the rest, moves each marked row's
+ * contacts back under it (build stage 10: the rows they leave are relisted
+ * first, then the rows put back), queues the done or waiting rows the live
+ * step marked and the done or waiting own rows whose email search holds
+ * another row's answer (copied: they search for themselves), and drops the
+ * clients' records. Last, any contact of the clients still under another row
+ * than the one it was found under, whose row is no longer marked, goes back
+ * too, so every moved contact is where it was found. Rows being worked are
+ * left, their contacts under their own row (run it again).
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {{ tags: string[] | null, settleMs?: number, retryMs?: number, log?: (line: string) => void }} opts
@@ -1193,7 +1304,23 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
     await new Promise((r) => setTimeout(r, settleMs));
   }
   const scope = tags?.length ? tags : null;
-  const out = { switched, restored: 0, cleared: 0, queued: 0, copied: 0, busy: 0, records: 0, marksDropped: 0 };
+  const out = { switched, restored: 0, cleared: 0, queued: 0, copied: 0, busy: 0, records: 0, marksDropped: 0, contacts: 0, general: 0, people: 0 };
+  /**
+   * The contacts a move put back: counted; the rows they left relisted first (a listing key one gives up is free), then
+   * `between` (the restored rows), then the rows they reached, then the freed keys offered to rows waiting on them.
+   */
+  const afterMove = async (
+    /** @type {Awaited<ReturnType<typeof followOwnRows>>} */ m,
+    /** @type {{ between?: () => Promise<void>, reached: (id: string) => Promise<void> }} */ { between = async () => {}, reached }
+  ) => {
+    out.contacts += m.moved;
+    out.general += m.general;
+    out.people += m.people;
+    const freed = await relistLeft(pool, m.left.filter((id) => !m.reached.includes(id)));
+    await between();
+    for (const id of m.reached) await reached(id);
+    for (const f of freed) await relistFreedKey(pool, f);
+  };
   let after = "0";
   for (;;) {
     const { rows: ids } = await pool.query(
@@ -1206,7 +1333,10 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
     if (!ids.length) break;
     after = ids[ids.length - 1].id;
     const r = await inTransaction(pool, async (c) => {
-      const res = { restored: 0, cleared: 0, busy: 0, queue: /** @type {string[]} */ ([]), relists: /** @type {Array<{ id: string, base: string | null }>} */ ([]) };
+      const res = {
+        restored: 0, cleared: 0, busy: 0, queue: /** @type {string[]} */ ([]), relists: /** @type {Array<{ id: string, base: string | null }>} */ ([]),
+        moved: { moved: 0, general: 0, people: 0, usableNew: 0, left: /** @type {string[]} */ ([]), reached: /** @type {string[]} */ ([]) },
+      };
       const { rows: locked } = await c.query(
         `SELECT r.id::text AS id, r.run_status, r.table_id::text AS table_id, coalesce(e.passes, false) AS passes,
                 (SELECT jsonb_build_object('status', x.status, 'value', x.value, 'note', x.note) FROM enrich_cells x
@@ -1240,6 +1370,8 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
       await c.query(CELLS_SQL, [JSON.stringify(cells)]);
       await c.query(`UPDATE enrich_companies SET duplicate_of = NULL, updated_at = now() WHERE row_id = ANY($1::bigint[]) AND duplicate_of IS NOT NULL`, [locked.map((l) => l.id)]);
       await c.query(`DELETE FROM enrich_company_duplicates WHERE row_id = ANY($1::bigint[])`, [locked.map((l) => l.id)]);
+      // Their contacts back under them (build stage 10), in this transaction.
+      res.moved = await followOwnRows(c, locked.map((l) => l.id));
       if (res.queue.length) {
         await c.query(
           `UPDATE enrich_rows SET run_status = 'queued', next_run_at = now(), attempts = 0, last_error = NULL, updated_at = now()
@@ -1253,9 +1385,39 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
     out.cleared += r.cleared;
     out.busy += r.busy;
     out.queued += r.queue.length;
-    // Each restored row relisted once its mark is gone (on the pool: a relist that lists may meet another row's
-    // listing of the same key at that moment, and tries again, which a transaction could not).
-    for (const x of r.relists) await relist(pool, x.id, { base: x.base });
+    // The rows the contacts left first (a listing key one gives up is free for the row put back), then each restored row
+    // relisted once its mark is gone (on the pool: a relist that lists may meet another row's listing of the same key at
+    // that moment, and tries again, which a transaction could not), then a row the contacts reached that is neither
+    // restored nor queued (its next pass relists a queued one).
+    const restored = new Set(r.relists.map((x) => String(x.id)));
+    const queued = new Set(r.queue.map(String));
+    await afterMove(r.moved, {
+      between: async () => {
+        for (const x of r.relists) await relist(pool, x.id, { base: x.base });
+      },
+      reached: async (id) => {
+        if (!restored.has(id) && !queued.has(id)) await relist(pool, id);
+      },
+    });
+  }
+  // Any contact still under another row than the one it was found under, whose row is no longer marked (a mark cleared
+  // some other way): moved back too, so --undo leaves no moved contact behind. A row still marked (being worked, left
+  // above) keeps its contacts under its own row until --undo runs again.
+  for (let from = "0"; ;) {
+    const { rows: found } = await pool.query(
+      `SELECT DISTINCT moved_from AS id FROM enrich_contacts
+        WHERE moved_from IS NOT NULL AND moved_from > $1::bigint AND ($2::text[] IS NULL OR client_tag = ANY($2::text[]))
+        ORDER BY moved_from LIMIT $3`,
+      [from, scope, MARK_PAGE]
+    );
+    if (!found.length) break;
+    from = String(found[found.length - 1].id);
+    const m = await inTransaction(pool, (c) => followOwnRows(c, found.map((x) => String(x.id))), { retryMs });
+    await afterMove(m, {
+      reached: async (id) => {
+        await relist(pool, id);
+      },
+    });
   }
   // The own rows whose general email search holds another row's answer, read while the records still name them: queued,
   // so each searches for itself with the check off (a running one keeps the copy until its next pass drops it).

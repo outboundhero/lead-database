@@ -41,7 +41,9 @@
 //      passes, it fails closed, the column first, no column no gate), the takeovers and re-queues whatever the
 //      order (own row stops passing, moves, is deleted, is parked in error; a new own row that fails too, with
 //      neither row queued again; a running or held duplicate), a reviewer's split, and the listing (a duplicate
-//      is never listed; its own row is). Needs 162 applied; the
+//      is never listed; its own row is); contacts follow the company's own row (build stage 10: a duplicate's
+//      contacts listed and promoted under its own row, back once it is no longer one, never deleted with an own
+//      row deleted in the Clay section). Needs 162 applied; the
 //      shared sites' stamp is written for the run when there is none, and put back
 //   H. the C6 scripts (build stages 6 and 7), run as commands on a made-up client (PVTEST_H): H1 the recompile
 //      (scripts/recompile-pipeline-tables.mjs: the dry run on an older compile, its refusals, the worker's capability
@@ -51,7 +53,8 @@
 //      the sample's strata on made-up groups, a reviewer's verdicts); H3 its --apply and --undo (claims with live
 //      claims winning, marks, outcomes, listings, a split row left its own company, nothing deleted, a second run
 //      writing nothing, a running row caught by the next run, --undo putting outcomes and listings back and queueing
-//      what the worker marked). The global state they touch (company_pipeline, the shared sites and their stamp, a
+//      what the worker marked; the contacts of the marked rows moved under their own rows, and back exactly). The
+//      global state they touch (company_pipeline, the shared sites and their stamp, a
 //      test heartbeat, the audit rows) is put back; H4 the search record's seed (scripts/seed-search-ledger.mjs: the
 //      dry run writing nothing, its refusals, --apply writing the newest answer per column across a company's rows as
 //      the live path recorded them, a second run writing nothing, a newer live entry kept)
@@ -92,6 +95,7 @@ import {
 import { companySummaryV2, DUPLICATE_ROW_OUTCOME } from "./lib/enrich/project-company.mjs";
 import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
 import { copiedAnswerRows, parseCsv, parseVerdicts, REVIEW_COLUMNS, reviewSample, STRATA } from "./lib/enrich/duplicate-backfill.mjs";
+import { promotable } from "./lib/enrich/promote.mjs";
 import { keyLists } from "./lib/enrich/company-key-lists.mjs";
 import {
   asideOf, GENERAL_SEARCH_CAPABILITY, markerOf, resetSearchLedgerState, retryLedgerNow, searchLedgerState, setLedgerLog,
@@ -276,6 +280,13 @@ async function lead(email, extra = {}) {
   created.leads++;
 }
 const openaiFor = (marker, record) => net.asked.filter((x) => x.marker === marker && x.who === nameOf(record)).length;
+/** One route loader for the suite (its module hooks are registered once): C12j's row delete, C13r's cell panel. */
+let ROUTES = null;
+const routes = () => (ROUTES ??= routeLoader(randomUUID()));
+/** Where a contact is listed, and the row it was found under when that is another (C6 stage 10): "<company_row_id>/<moved_from or ->". */
+const placedOf = async (ids) =>
+  Object.fromEntries((await all(`SELECT row_id::text AS id, company_row_id::text AS under, moved_from::text AS moved FROM enrich_contacts WHERE row_id = ANY($1::bigint[])`, [ids]))
+    .map((r) => [r.id, `${r.under}/${r.moved ?? "-"}`]));
 
 // ── C. Company rows end to end ──────────────────────────────────────────────
 
@@ -1748,16 +1759,20 @@ async function partC12() {
   check("one company, two rows: the first listed while the check was off; the second, worked with it on, is the company's own row and waits 'Listed under another row'",
     (await summaryOf(L1.rowId)).listed === true && own(L2.cells.duplicate_of) && (await summaryOf(L2.rowId)).outcome === "Listed under another row",
     JSON.stringify({ l1: (await summaryOf(L1.rowId))?.outcome, l2: (await summaryOf(L2.rowId))?.outcome }));
-  const contactsBefore = await one(`SELECT count(*)::int AS n FROM enrich_contacts WHERE company_row_id = $1`, [L1.rowId]);
+  const l1Contacts = (await all(`SELECT row_id::text AS id FROM enrich_contacts WHERE company_row_id = $1`, [L1.rowId])).map((r) => r.id);
+  const contactsBefore = await one(`SELECT count(*)::int AS n FROM enrich_contacts WHERE client_tag = $1`, [D]);
   await requeueIds([L1.rowId]);
   const L1b = await work(L1.rowId, { settings: SDUP });
   const s1 = await summaryOf(L1.rowId);
-  check("the first row, worked again, is the duplicate: unlisted though it has a usable email, its contacts kept, nothing paid",
-    L1b.values.duplicate_of?.row_id === L2.rowId && s1.listed === false && s1.outcome === DUPLICATE_ROW_OUTCOME && s1.general_emails === 1 &&
-      (await one(`SELECT count(*)::int AS n FROM enrich_contacts WHERE company_row_id = $1`, [L1.rowId])).n === contactsBefore.n && paidCalls(L1b) === 0,
-    JSON.stringify(s1));
-  check("... and the listing key it gave up goes to the company's own row", (await summaryOf(L2.rowId)).listed === true && (await summaryOf(L2.rowId)).outcome === "Has a general email",
-    (await summaryOf(L2.rowId))?.outcome);
+  check("the first row, worked again, is the duplicate: unlisted, nothing paid, and its contacts listed under the company's own row (stage 10: none left under it, none deleted)",
+    L1b.values.duplicate_of?.row_id === L2.rowId && s1.listed === false && s1.outcome === DUPLICATE_ROW_OUTCOME && s1.general_emails === 0 && paidCalls(L1b) === 0 &&
+      l1Contacts.length === 1 && L1b.projected?.moved === 1 &&
+      Object.values(await placedOf(l1Contacts)).every((x) => x === `${L2.rowId}/${L1.rowId}`) &&
+      (await one(`SELECT count(*)::int AS n FROM enrich_contacts WHERE client_tag = $1`, [D])).n === contactsBefore.n,
+    JSON.stringify({ s1, placed: await placedOf(l1Contacts) }));
+  check("... and the listing key it gave up goes to the company's own row, listed with both rows' general emails",
+    (await summaryOf(L2.rowId)).listed === true && (await summaryOf(L2.rowId)).outcome === "Has a general email" && (await summaryOf(L2.rowId)).general_emails === 2,
+    JSON.stringify(await summaryOf(L2.rowId)));
 
   section("C12i. The outcome, the summary, the gate's verdicts");
   const outcomeOf = (values) => evaluate(makeContext(), companyOutcomeFormula({ inclusion: false }), values);
@@ -1774,6 +1789,50 @@ async function partC12() {
       "unfinished" in /** @type {any} */ (duplicateGate({ status: "needs_key" })) && duplicateGate({ status: "empty" }) === null && duplicateGate({ status: "skipped" }) === null &&
       /** @type {any} */ (duplicateGate({ status: "done", value: { row_id: 42 } }))?.note === "Not run: this row is a duplicate of row 42" &&
       "unfinished" in /** @type {any} */ (duplicateGate({ status: "done", value: {} })));
+
+  section("C12j. Contacts follow the company's own row (build stage 10): listed and promoted under it, back when the row is no longer a duplicate, never deleted with the own row");
+  const fo = company("dpfol1", "Acme Follow Dental");
+  plan("C31", fo, { company_emails_found: "N/A" });
+  const F1 = await runCompany(D, fo, { settings: SDUP }); // the company's own row: passes, no general email
+  const F2 = await runCompany(D, company("dpfol2", "Acme Follow Dental", { hq: OAK }), { settings: SDUP }); // its duplicate
+  reoon({ [at("dpfol2", "pat")]: "safe" });
+  // A People row found under the duplicate later (as a people run or Clay's run 1 writes one: its company_row the duplicate).
+  const fpat = await addPersonRow(D, { companyRowId: F2.rowId, key: `pvtest-fol-${RUN}`, person: madeUpPerson("Pat", "Follow", fo), email: at("dpfol2", "pat"), website: `https://www.${dom("dpfol2")}` });
+  const fpatW = await work(fpat, { settings: SDUP });
+  const f1s = await summaryOf(F1.rowId);
+  const f2s = await summaryOf(F2.rowId);
+  check("(setup) the first row is the company's own row, passing with no email, so not listed; the other row is its duplicate",
+    own(F1.cells.duplicate_of) && F1.s.passes === true && F1.s.listed === false && F2.cells.duplicate_of?.value?.row_id === F1.rowId && F2.s.listed === false,
+    JSON.stringify({ f1: F1.s.outcome, f2: F2.cells.duplicate_of }));
+  check("a person found under the duplicate is written under its own row (moved_from the duplicate); the own row is listed with it, the duplicate shows none",
+    fpatW.values.person_outcome === "Approved email" && fpatW.projected?.companyRowId === String(F1.rowId) && fpatW.projected.movedFrom === String(F2.rowId) &&
+      sameJson(await placedOf([fpat]), { [fpat]: `${F1.rowId}/${F2.rowId}` }) && f1s.listed === true && f1s.outcome === "Has people emails" && f1s.people_emails === 1 &&
+      f2s.listed === false && f2s.people_total === 0 && f2s.people_emails === 0,
+    JSON.stringify({ projected: fpatW.projected, f1: [f1s.outcome, f1s.people_emails], f2: [f2s.outcome, f2s.people_total] }));
+  const promo = await promotable(pool, { tag: D, kind: "person", limit: 1000, settings: settingsWith({ promotion: { require_question: false } }) });
+  check("promotion sees it under the listed own row", promo.some((x) => x.row_id === fpat && x.company_row_id === F1.rowId), JSON.stringify(promo.map((x) => [x.row_id, x.company_row_id])));
+  // A reviewer takes the duplicate out of the company: worked again, it is its own company, and its contact goes back under it.
+  const fkey = keyOf(fo);
+  await addCompanySplit(pool, { clientTag: D, key: fkey, rowId: F2.rowId, note: "made up: not the same company" });
+  const F2b = await work(F2.rowId, { settings: SDUP });
+  check("no longer a duplicate (split): its contact back under it (moved_from cleared); it is listed with it, the own row no longer",
+    F2b.values.duplicate_of === undefined && F2b.projected?.moved === 1 && sameJson(await placedOf([fpat]), { [fpat]: `${F2.rowId}/-` }) &&
+      (await summaryOf(F2.rowId)).listed === true && (await summaryOf(F2.rowId)).outcome === "Has people emails" && (await summaryOf(F1.rowId)).listed === false,
+    JSON.stringify({ placed: await placedOf([fpat]), f2: (await summaryOf(F2.rowId))?.outcome, f1: (await summaryOf(F1.rowId))?.outcome }));
+  await removeCompanySplit(pool, { clientTag: D, key: fkey, rowId: F2.rowId });
+  const F2c = await work(F2.rowId, { settings: SDUP });
+  check("the split taken back: a duplicate again, its contact under the own row again",
+    F2c.values.duplicate_of?.row_id === F1.rowId && sameJson(await placedOf([fpat]), { [fpat]: `${F1.rowId}/${F2.rowId}` }) && (await summaryOf(F1.rowId)).listed === true,
+    JSON.stringify(await placedOf([fpat])));
+  // An admin deletes the own row in the Clay section: the contact it listed for the duplicate is not deleted with it.
+  const { T: RT, route, call } = routes();
+  const rowsRoute = await route("enrich/rows");
+  RT.role = "admin";
+  const del = await call(rowsRoute.DELETE, { body: { table: tables[D].companies, ids: [F1.rowId] } });
+  RT.role = "manager";
+  check("the own row deleted: the duplicate's contact goes back under the row it was found under, not deleted",
+    del.status === 200 && del.body?.deleted === 1 && !(await summaryOf(F1.rowId)) && sameJson(await placedOf([fpat]), { [fpat]: `${F2.rowId}/-` }),
+    JSON.stringify({ del: del.body, placed: await placedOf([fpat]) }));
 }
 
 // ── C13. The 3-month general email rule (C7, migration 162) ─────────────────
@@ -2280,7 +2339,7 @@ async function partC13() {
     sa4.paid.openai >= 1 && Boolean((await searchCell(saRow.rowId, C31))?.note?.startsWith(SEARCHED_ON_REQUEST)), JSON.stringify(sa4.paid));
 
   section("C13r. The Clay cell panel's line, through the cell route (read at display time)");
-  const loader = routeLoader(randomUUID());
+  const loader = routes();
   const cellRoute = await loader.route("enrich/cell");
   const panel = await loader.call(cellRoute.GET, { query: { row: String(rb.rowId), col: C31 } });
   const want = generalSearchLine(generalSearchSummary(await ledgerOf(S, ka), { days: SA.company_pipeline.general_search_days }));
@@ -2531,6 +2590,7 @@ async function partH2(tmp) {
       cells: await one(`SELECT count(*)::int AS n, max(updated_at)::text AS at FROM enrich_cells WHERE table_id = ANY($1::uuid[])`, [ids]),
       companies: await one(`SELECT count(*)::int AS n, max(updated_at)::text AS at, count(*) FILTER (WHERE listed)::int AS listed FROM enrich_companies WHERE client_tag = $1`, [H]),
       rows: await one(`SELECT count(*)::int AS n, max(updated_at)::text AS at FROM enrich_rows WHERE table_id = ANY($1::uuid[])`, [ids]),
+      contacts: await all(`SELECT row_id::text AS id, company_row_id::text AS under, moved_from::text AS moved, updated_at::text AS at FROM enrich_contacts WHERE client_tag = $1 ORDER BY row_id`, [H]),
       cp: await storedCompanyPipeline(),
       stamp: (await one(`SELECT value FROM enrich_settings WHERE key = $1`, [SHARED_SITES_STAMP_KEY]))?.value ?? null,
       sites: (await one(`SELECT count(*)::int AS n FROM enrich_shared_sites`)).n,
@@ -2545,6 +2605,9 @@ async function partH2(tmp) {
     dry.out);
   check("... the riskiest merges counted: 2 groups with two websites at two streets (1 with two listed rows); a listed row folding into an own row with another website; the own row listed on the key it gives up",
     /Riskiest merges: 2 groups have two or more websites of their own at two or more streets \(1 with two or more listed rows\)\. Of the 2 listed rows that would be unlisted, 1 fold into an own row with another website of its own and 0 into one with none\. On the listing keys they give up, 1 rows of the same company and 0 of another company would be listed\./.test(dry.out),
+    dry.out);
+  check("... the contacts that would move to their company's own row (stage 10): the two listed rows' general emails, both usable and new, one at the duplicate's own website where its own row has another",
+    /Contacts that move to their company's own row \(nothing deleted\): 2 general and 0 people under the rows it would mark; 2 general and 0 people emails usable and new \(not already leads\), promotable once the own row is listed; 0 and 0 promoted before\. Of the usable new ones, 1 general and 0 people are at the duplicate's own website where its own row has another\./.test(dry.out),
     dry.out);
   const file = join(tmp, "review.csv");
   const withFile = backfill(`--review-out=${file}`);
@@ -2627,12 +2690,22 @@ async function partH3(h) {
   });
   const keysBefore = await cellKeys();
   const countsBefore = await countsOf();
+  const hContacts = (await all(`SELECT row_id::text AS id FROM enrich_contacts WHERE client_tag = $1 ORDER BY row_id`, [H])).map((r) => r.id);
+  const placedBefore = await placedOf(hContacts);
+  const a2Contacts = (await all(`SELECT row_id::text AS id FROM enrich_contacts WHERE company_row_id = $1`, [a2.rowId])).map((r) => r.id);
+  const xContacts = (await all(`SELECT row_id::text AS id FROM enrich_contacts WHERE company_row_id = $1`, [x.rowId])).map((r) => r.id);
+  const listingOf = async (rowId) => {
+    const r = await summaryOf(rowId);
+    return { listed: r.listed, outcome: r.outcome, general_emails: r.general_emails, people_emails: r.people_emails, people_total: r.people_total };
+  };
+  const listingsBefore = { a1: await listingOf(a1.rowId), a2: await listingOf(a2.rowId), x: await listingOf(x.rowId), y: await listingOf(y.rowId) };
   const yRecord = await one(`SELECT claimed_at::text AS at FROM enrich_company_records WHERE client_tag = $1 AND key = $2`, [H, k2]);
   await heartbeat(BOTH_CAPS);
   const applied = backfill("--apply", `--verdicts=${h.verdicts}`);
   check("--apply: the verdict written, the shared sites refreshed, the check switched on, 5 rows marked in 2 groups, 2 unlisted, the own row relisted",
     applied.code === 0 && /The review's verdicts: 1 split\(s\) written/.test(applied.out) && /^Shared websites refreshed: /m.test(applied.out) &&
-      /^Marked 5 rows as duplicates in 2 groups; 2 unlisted, 1 relisted\. The duplicate check is on for PVTEST_H\./m.test(applied.out), applied.out);
+      /^Marked 5 rows as duplicates in 2 groups; 2 unlisted, 1 relisted\. The duplicate check is on for PVTEST_H\./m.test(applied.out) &&
+      /^2 contacts moved to their company's own row \(2 general, 0 people; 2 usable and new\)\./m.test(applied.out), applied.out);
   const rec = async (key) => (await one(`SELECT row_id::text AS row_id FROM enrich_company_records WHERE client_tag = $1 AND key = $2`, [H, key]))?.row_id ?? null;
   check("claims: each group's own row (the listed one, lowest id first), singletons too, and the split row its own; the live record kept as it was",
     (await rec(k1)) === String(a1.rowId) && (await rec(k3)) === String(v1.rowId) && (await rec(`${k3}|r${v2.rowId}`)) === String(v2.rowId) &&
@@ -2673,6 +2746,20 @@ async function partH3(h) {
   const keysAfter = await cellKeys();
   check("nothing deleted: every cell is still there (the marks add their own), and the rows, summaries, contacts and leads are as many",
     [...keysBefore].every((k) => keysAfter.has(k)) && (await countsOf()) === countsBefore);
+  const placedApplied = await placedOf(hContacts);
+  check("the marked rows' contacts are listed under their own rows (stage 10), each keeping the row it was found under; every other contact where it was",
+    a2Contacts.length === 1 && xContacts.length === 1 && a2Contacts.every((id) => placedApplied[id] === `${a1.rowId}/${a2.rowId}`) &&
+      xContacts.every((id) => placedApplied[id] === `${y.rowId}/${x.rowId}`) &&
+      hContacts.filter((id) => !a2Contacts.includes(id) && !xContacts.includes(id)).every((id) => placedApplied[id] === placedBefore[id]),
+    JSON.stringify({ placedBefore, placedApplied }));
+  const [a1l, a2l] = [await listingOf(a1.rowId), await listingOf(a2.rowId)];
+  check("... the duplicates' counts drop to 0; the own row counts both rows' general emails",
+    a2l.general_emails === 0 && (await listingOf(x.rowId)).general_emails === 0 && a1l.general_emails === listingsBefore.a1.general_emails + 1 && a1l.listed &&
+      (await listingOf(y.rowId)).general_emails === listingsBefore.y.general_emails + 1, JSON.stringify({ a1l, a2l, before: listingsBefore }));
+  const hPromo = await promotable(pool, { tag: H, kind: "general", limit: 1000, settings: settingsWith({ promotion: { require_question: false } }) });
+  check("... and promotion sees each under its listed own row",
+    [...a2Contacts.map((id) => [id, a1.rowId]), ...xContacts.map((id) => [id, y.rowId])].every(([id, own]) => hPromo.some((p) => String(p.row_id) === id && p.company_row_id === own)),
+    JSON.stringify(hPromo.map((p) => [p.row_id, p.company_row_id])));
 
   // The live step agrees: a marked row worked again with the check on keeps its mark (and the outcome it had) and pays nothing.
   await requeueIds([a3.rowId]);
@@ -2698,14 +2785,21 @@ async function partH3(h) {
 
   const undoDry = backfill("--undo", "--dry-run");
   check("--undo's dry run counts: this script's untouched marks put back, the worker's queued, the records dropped",
-    undoDry.code === 0 && /would switch the duplicate check off for PVTEST_H, put 5 marks of this script back \(no row queued\), clear 2 marks of the worker's and queue those rows, and drop 6 company records\. Nothing written\./.test(undoDry.out),
+    undoDry.code === 0 && /would switch the duplicate check off for PVTEST_H, put 5 marks of this script back \(no row queued\), clear 2 marks of the worker's and queue those rows, and drop 6 company records\. Nothing written\./.test(undoDry.out) &&
+      /^It would move 2 contacts \(2 general, 0 people\) back under the rows they were found under\./m.test(undoDry.out),
     undoDry.out);
   const undone = backfill("--undo");
   check("--undo: the check off for the client, 7 marks cleared (5 of this script's put back), the worker's 2 rows queued, the client's records dropped",
     undone.code === 0 && /^Duplicate check off for PVTEST_H; 7 marks cleared and their outcomes put back \(5 of this script's, no row queued\); 2 rows marked by the worker queued again; 6 company records dropped\./m.test(undone.out) &&
       !(await storedCompanyPipeline())?.duplicates?.tags?.includes(H) &&
-      !(await one(`SELECT 1 AS x FROM enrich_company_duplicates WHERE client_tag = $1`, [H])) && !(await one(`SELECT 1 AS x FROM enrich_company_records WHERE client_tag = $1`, [H])),
+      !(await one(`SELECT 1 AS x FROM enrich_company_duplicates WHERE client_tag = $1`, [H])) && !(await one(`SELECT 1 AS x FROM enrich_company_records WHERE client_tag = $1`, [H])) &&
+      /^2 contacts \(2 general, 0 people\) moved back under the rows they were found under\./m.test(undone.out),
     undone.out);
+  check("... every contact back exactly where it was before --apply (moved_from cleared); the rows' counts as they were, and the listings (the one key two rows share stays with the company's own row, above)",
+    sameJson(await placedOf(hContacts), placedBefore) && sameJson((await listingOf(a1.rowId)), listingsBefore.a1) && sameJson((await listingOf(a2.rowId)), listingsBefore.a2) &&
+      (await listingOf(y.rowId)).general_emails === listingsBefore.y.general_emails && (await listingOf(x.rowId)).general_emails === listingsBefore.x.general_emails &&
+      !(await one(`SELECT 1 AS x FROM enrich_contacts WHERE client_tag = $1 AND moved_from IS NOT NULL`, [H])),
+    JSON.stringify({ placed: await placedOf(hContacts), placedBefore, a1: await listingOf(a1.rowId), before: listingsBefore }));
   const a2u = await cellsOfRow(a2.rowId);
   const a2us = await summaryOf(a2.rowId);
   const xus = await summaryOf(x.rowId);

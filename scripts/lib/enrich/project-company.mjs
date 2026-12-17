@@ -19,7 +19,10 @@
 // marked under (its "Duplicate of" cell), null for every other row. A
 // duplicate is never listed (relist), and one that was listed gives its
 // listing key up: a row of the same company and office that waited "Listed
-// under another row" is listed in its place.
+// under another row" is listed in its place. Its contacts follow the company's
+// own row (build stage 10, followOwnRows): each pass puts the contacts found
+// under the row where its mark says, under the own row while it is a
+// duplicate and back under itself once it is not.
 //
 // Nothing here reads or writes leads.
 
@@ -30,7 +33,7 @@ import { DUPLICATE_COLUMN } from "./company-records.mjs";
 import { COMPANY_TEMPLATE_V2, DUPLICATE_ROW_OUTCOME } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
 import { MAPS_SOURCE } from "./maps-place.mjs";
-import { ERROR_OUTCOME, relist, relistFreedKey, WAITING_OUTCOME } from "./project-contacts.mjs";
+import { ERROR_OUTCOME, followOwnRows, relist, relistFreedKey, relistLeft, WAITING_OUTCOME } from "./project-contacts.mjs";
 
 export { DUPLICATE_ROW_OUTCOME, ERROR_OUTCOME, WAITING_OUTCOME };
 /** A wanted company another row of the same company and office lists (relist's word); a duplicate is DUPLICATE_ROW_OUTCOME. */
@@ -129,20 +132,29 @@ const UPSERT = `
  * holds the row, then lists or unlists it from its contacts (relist). A
  * duplicate that was listed gives its listing key up to a row of the same
  * company and office that waited "Listed under another row" (relistFreedKey).
- * Returns { written, listed, outcome }: the outcome the tab shows.
+ * The contacts found under the row follow its company (C6 build stage 10,
+ * followOwnRows): the rows they left are relisted before this one, the rows
+ * they reached after it, so a listing key given up is free for them.
+ * Returns { written, listed, outcome }: the outcome the tab shows; moved: the
+ * contacts moved.
  *
  * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db
  * @param {{ rowId: number | string, claimToken: string, tableId: string, clientTag: string, values: object,
  *           waiting?: boolean, failed?: boolean }} opts
- * @returns {Promise<{ written: boolean, listed: boolean | null, outcome: string | null }>}
+ * @returns {Promise<{ written: boolean, listed: boolean | null, outcome: string | null, moved?: number }>}
  */
 export async function projectCompanyV2(db, { rowId, claimToken, tableId, clientTag, values, waiting = false, failed = false }) {
   const summary = { table_id: tableId, client_tag: clientTag, ...companySummaryV2(/** @type {any} */ (values), { waiting, failed }) };
   const { rows } = await db.query(UPSERT, [rowId, claimToken, JSON.stringify(summary)]);
   if (!rows[0]) return { written: false, listed: null, outcome: null };
+  const self = String(rowId);
+  const moved = await followOwnRows(db, [self]);
+  const freed = await relistLeft(db, moved.left.filter((id) => id !== self));
   const { listed, outcome } = await relist(db, rowId, { base: summary.outcome });
+  for (const id of moved.reached) if (id !== self) await relist(db, id);
   if (summary.duplicate_of && rows[0].was_listed === true && !listed && rows[0].was_key) {
     await relistFreedKey(db, { clientTag, key: rows[0].was_key, except: rowId });
   }
-  return { written: true, listed, outcome };
+  for (const f of freed) await relistFreedKey(db, f);
+  return { written: true, listed, outcome, moved: moved.moved };
 }

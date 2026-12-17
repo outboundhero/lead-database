@@ -42,8 +42,9 @@
 //                       the run started (enrich_sources kind maps: places,
 //                       new rows, already in the table)
 //   general_emails      the general inboxes found at the run's companies
-//                       (enrich_contacts kind general of the rows the run
-//                       wrote), and how many are usable
+//                       (enrich_contacts kind general found under the rows
+//                       the run wrote, wherever they are listed since C6's
+//                       stage 10), and how many are usable
 //   push                the push batches the run queued (links.push.batches:
 //                       leads, sent, failed, skipped at the cap or otherwise,
 //                       new or reused from A3's marks) and what it held or
@@ -281,9 +282,16 @@ export async function tallyStep(db, run, step) {
       return m;
     }
     case "general_emails": {
+      // Found at the run's companies: by the row each inbox was found under (C6 build stage 10: moved_from, while it is
+      // listed under its company's own row), so a row marked a duplicate later takes nothing from the run that found it.
       const { rows: [g] } = await db.query(
         `SELECT count(*)::int AS found, count(*) FILTER (WHERE k.usable)::int AS usable
-           FROM enrich_rows r JOIN enrich_contacts k ON k.company_row_id = r.id AND k.kind = 'general'
+           FROM enrich_rows r
+           CROSS JOIN LATERAL (
+             SELECT c.usable FROM enrich_contacts c WHERE c.company_row_id = r.id AND c.kind = 'general' AND c.moved_from IS NULL
+             UNION ALL
+             SELECT c.usable FROM enrich_contacts c WHERE c.moved_from IS NOT NULL AND c.moved_from = r.id AND c.kind = 'general'
+           ) k
           WHERE r.client_run_id = $1`,
         [String(run.id)]
       );

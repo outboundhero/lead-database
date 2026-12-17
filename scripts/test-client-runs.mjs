@@ -1602,6 +1602,20 @@ async function partH() {
   const ge = await tallyStep(pool, hRun, { step: "general_emails", engine_ids: [] });
   check("general emails: the inboxes found at the run's own companies and how many are usable; not one at a company the run didn't bring",
     same(ge, { found: 2, usable: 1 }), JSON.stringify(ge));
+  // C6 stage 10: inboxes found at the run's company, listed under another row (their company's own row), still count; one
+  // found at the other company, listed under the run's row, does not.
+  const [g4, g5, g6] = [await inboxRow(4), await inboxRow(5), await inboxRow(6)];
+  await pool.query(
+    `INSERT INTO enrich_contacts (row_id, company_row_id, moved_from, table_id, client_tag, kind, email, verdict, usable, outcome)
+     VALUES ($1, $5, $4, $6, $7, 'general', $8, 'approved', true, 'Approved email'),
+            ($2, $4, $5, $6, $7, 'general', $9, 'approved', true, 'Approved email'),
+            ($3, $5, $4, $6, $7, 'general', $10, 'rejected', false, 'Rejected by Reoon')`,
+    [g4, g5, g6, rows[0].id, other.id, inbox, H, `team@h1.${TEST_HOST}`, `desk@other.${TEST_HOST}`, `sales@h1.${TEST_HOST}`]
+  );
+  const geMoved = await tallyStep(pool, hRun, { step: "general_emails", engine_ids: [] });
+  check("... by the row each was found under: two found at the run's company and listed under its company's own row count; one listed under the run's row but found elsewhere does not",
+    same(geMoved, { found: 4, usable: 2 }), JSON.stringify(geMoved));
+  await pool.query(`DELETE FROM enrich_contacts WHERE row_id = ANY($1::bigint[])`, [[g4, g5, g6]]);
   check("... the run's totals add them up: Maps' new rows to its companies, usable inboxes to its good emails, rows already in the table to what we already had",
     same(runTotals([{ step: "companies_aiark", counts: { pulled: 10, copied_free: 2, credits: 3 } }, { step: "companies_maps", counts: maps }, { step: "general_emails", counts: ge }]),
       { credits: 3, clay_results: 0, people_pulled: 0, leads_added: 0, companies: 15, people_bought: 0, clay_people: 0, good_emails: 1, pushed: 0, held: 0, already_had: 4 }));

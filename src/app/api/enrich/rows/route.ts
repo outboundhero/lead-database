@@ -13,7 +13,10 @@ import { ROW_STATUSES, type GridRow, type RowStatus, type RowsPage } from "@/lib
 //                      commas and colons can't split it), for the Companies tab's count links
 //   POST   { table, label, rows: [{ inputs, reference }] }  — CSV import, at most 2,000 rows a call;
 //          never into an AI Ark run's table or a template table (409)
-//   DELETE { table, ids }                                    — admins only
+//   DELETE { table, ids }                                    — admins only. A contact listed under a
+//          deleted company's own row but found under another row (C6, build stage 10:
+//          enrich_contacts.moved_from) goes back under the row it was found under first, in the same
+//          transaction, so only the deleted rows' own contacts' summaries go with them.
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -202,9 +205,22 @@ export async function DELETE(req: NextRequest) {
   }
   try {
     const deleted = await withTx(
-      async (c) =>
-        (await c.query(`DELETE FROM enrich_rows WHERE table_id = $1 AND id = ANY ($2::bigint[]) AND run_status <> 'running'`, [body.table, ids]))
-          .rowCount ?? 0,
+      async (c) => {
+        // C6 (build stage 10): enrich_contacts.company_row_id cascades on delete, so a contact a duplicate's row found,
+        // listed under the own row being deleted, goes back under the row it was found under (that row's next pass
+        // relists it; the worker's sweep queues a passing one whose own row is gone).
+        await c.query(
+          `UPDATE enrich_contacts k SET company_row_id = k.moved_from, moved_from = NULL
+            WHERE k.company_row_id = ANY ($2::bigint[]) AND k.moved_from IS NOT NULL AND NOT (k.moved_from = ANY ($2::bigint[]))
+              AND EXISTS (SELECT 1 FROM enrich_rows r WHERE r.id = k.company_row_id AND r.table_id = $1 AND r.run_status <> 'running')
+              AND EXISTS (SELECT 1 FROM enrich_rows f WHERE f.id = k.moved_from)`,
+          [body.table, ids]
+        );
+        return (
+          (await c.query(`DELETE FROM enrich_rows WHERE table_id = $1 AND id = ANY ($2::bigint[]) AND run_status <> 'running'`, [body.table, ids]))
+            .rowCount ?? 0
+        );
+      },
       { timeoutMs: 30_000 }
     );
     await logAudit({ action: "enrich_rows_delete", performedBy: auth.user.id, details: `table ${body.table}: ${deleted} rows` });

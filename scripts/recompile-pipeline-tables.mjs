@@ -24,7 +24,7 @@
 //           general_search (the new worker is uploaded first: it runs the
 //           "Duplicate of" step and reads the Outcome's "Searched before,
 //           nothing found"), and while the database and its WAL take
-//           company_pipeline.bulk_write_limit_gib (78 GiB) or more. Rows are
+//           company_pipeline.bulk_write_limit_gib (118 GiB) or more. Rows are
 //           not worked again and no cell is touched: the next pass of each
 //           row reuses its saved answers. Safe to run again: a client already
 //           current is not written.

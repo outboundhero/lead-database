@@ -18,7 +18,7 @@
 // --apply   refuses (exit 2) until the enrichment worker running lists
 //           general_search (it records searches live with the same merge),
 //           and while the database and its WAL take
-//           company_pipeline.bulk_write_limit_gib (78 GiB) or more; it looks
+//           company_pipeline.bulk_write_limit_gib (118 GiB) or more; it looks
 //           again every minute between batches and stops there. Then it
 //           refreshes the shared websites, keys the searches with the fresh
 //           lists and writes the entries 500 a statement, each batch in its

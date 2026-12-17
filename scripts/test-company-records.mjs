@@ -26,6 +26,11 @@
 //         decisions (take, step aside, search; another row's answer only with the duplicate check on), the
 //         taken cell and its notes, the cell panel's and the Companies tab's words, the Outcome's line
 //   C13s  C7's statements: the merge in SQL (the same as the JS), the reuse count, pruning keeps the date
+//   C12s  contacts follow the company's own row (build stage 10), in SQL on made-up rows: followOwnRows moves a
+//         duplicate's General and People summaries under its own row and back exactly, a second call changes
+//         nothing, the duplicate's counts drop to 0, the rows' relists (a listing key given up), projectContact
+//         puts a new contact there, promotion sees them under the listed own row, a mark not settled (the own row
+//         itself a duplicate) and a found row deleted leave them where they are
 //   D1    (no database) CLAUDE.md's C6 and C7 sections (build stage 11): there once each, the deploy order's
 //         gos in order, the file map's files, every file and script flag they name, the capabilities,
 //         the settings and the engine's writes as the code has them
@@ -56,6 +61,8 @@ import {
   mergeAnswer, pruneAnswers, readLedger, recordAnswers, SECOND_SEARCH, takenCell,
 } from "./lib/enrich/search-ledger.mjs";
 import { addCompanySplit, COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
+import { followOwnRows, projectContact, relist, relistLeft } from "./lib/enrich/project-contacts.mjs";
+import { promotable } from "./lib/enrich/promote.mjs";
 import {
   FIRST_SEARCH as WORDS_FIRST, GENERAL_SEARCH_KIND as WORDS_KIND, generalSearchedText, generalSearchLine, generalSearchSummary, searchedAgainNote,
   searchedNote, SEARCHED_ON_REQUEST, SECOND_SEARCH as WORDS_SECOND,
@@ -262,10 +269,10 @@ function partKey() {
 function partSettings() {
   section("S1. Migration 162's settings: defaults, kept values, out of range");
   const d = settingsFrom([]).company_pipeline;
-  check("defaults: the duplicate check off for no client, 90 days, 78 GiB",
-    same(d.duplicates, { enabled: false, tags: [] }) && d.general_search_days === 90 && d.bulk_write_limit_gib === 78 &&
+  check("defaults: the duplicate check off for no client, 90 days, 118 GiB",
+    same(d.duplicates, { enabled: false, tags: [] }) && d.general_search_days === 90 && d.bulk_write_limit_gib === 118 &&
       same(SETTINGS_DEFAULTS.company_pipeline.duplicates, { enabled: false, tags: [] }) && SETTINGS_DEFAULTS.company_pipeline.general_search_days === 90 &&
-      SETTINGS_DEFAULTS.company_pipeline.bulk_write_limit_gib === 78 && Object.isFrozen(SETTINGS_DEFAULTS.company_pipeline.duplicates.tags));
+      SETTINGS_DEFAULTS.company_pipeline.bulk_write_limit_gib === 118 && Object.isFrozen(SETTINGS_DEFAULTS.company_pipeline.duplicates.tags));
   const cp = (v) => settingsFrom([{ key: "company_pipeline", value: v }]).company_pipeline;
   const kept = cp({ enabled: true, tags: ["X"], duplicates: { enabled: true, tags: [" krtest_a ", "KRTEST_A", "krtest_b", 7, ""] }, general_search_days: 30, bulk_write_limit_gib: 79.5 });
   check("kept values: tags trimmed, upper case, once each; days and the limit as stored; the rest of the row untouched",
@@ -274,8 +281,8 @@ function partSettings() {
   check("0 days is kept (the rule never makes a column skip)", cp({ general_search_days: 0 }).general_search_days === 0);
   check("days out of range, not whole or not a number read as 90",
     [-1, 3651, 12.5, "90", null, true, NaN].every((v) => cp({ general_search_days: v }).general_search_days === 90) && cp({ general_search_days: 3650 }).general_search_days === 3650);
-  check("a limit out of range or not a number reads as 78",
-    [0, -5, 100_001, "78", null, NaN, Infinity].every((v) => cp({ bulk_write_limit_gib: v }).bulk_write_limit_gib === 78) && cp({ bulk_write_limit_gib: 1 }).bulk_write_limit_gib === 1);
+  check("a limit out of range or not a number reads as 118",
+    [0, -5, 100_001, "118", null, NaN, Infinity].every((v) => cp({ bulk_write_limit_gib: v }).bulk_write_limit_gib === 118) && cp({ bulk_write_limit_gib: 1 }).bulk_write_limit_gib === 1);
   check("a duplicates value that is not the switch object ({enabled, tags}) reads as off",
     [true, "on", [A], null, { enabled: "true", tags: [A] }].every((v) => cp({ duplicates: v }).duplicates.enabled === false));
   check("the ranges are the documented ones", same(COMPANY_RECORD_RANGES, { general_search_days: { min: 0, max: 3650 }, bulk_write_limit_gib: { min: 1, max: 100_000 } }));
@@ -306,8 +313,8 @@ function partSettings() {
       (duplicatesSentence({ duplicates: { enabled: true, tags: [A, B] } }) ?? "").endsWith(`Now: on for 2 clients: ${A}, ${B}.`) &&
       (duplicatesSentence({ duplicates: { enabled: true, tags: [A] } }) ?? "").endsWith(`Now: on for 1 client: ${A}.`));
   check("the bulk write limit, whole or not",
-    /don't start while the database and its WAL take 78 GiB or more\. Their dry runs always work\.$/.test(s90[2]) &&
-      /take 78\.50 GiB or more/.test(bulkWriteSentence({ bulk_write_limit_gib: 78.5 }) ?? ""));
+    /don't start while the database and its WAL take 118 GiB or more\. Their dry runs always work\.$/.test(s90[2]) &&
+      /take 118\.50 GiB or more/.test(bulkWriteSentence({ bulk_write_limit_gib: 118.5 }) ?? ""));
   check("a setting missing from what the page got is left out, never made up",
     companyRecordSentences({}).length === 0 && companyRecordSentences(null).length === 0 && duplicatesSentence({ duplicates: null }) === null &&
       generalSearchSentence({ general_search_days: -1 }) === null && bulkWriteSentence({ bulk_write_limit_gib: 0 }) === null);
@@ -318,16 +325,16 @@ function partSettings() {
 async function partHeadroom() {
   section("H1. The verdict (no database)");
   const v = (db, wal, limit) => headroomVerdict({ dbBytes: db * GIB, walBytes: wal * GIB }, limit);
-  const under = v(70, 2, 78);
-  const at = v(76, 2, 78);
-  const over = v(76.6, 2, 78);
+  const under = v(110, 2, 118);
+  const at = v(116, 2, 118);
+  const over = v(116.6, 2, 118);
   check("under the limit: room to write, with the numbers",
-    under.ok && under.totalBytes === 72 * GIB && Math.abs(/** @type {number} */ (under.headroomGib) - 6) < 1e-9 &&
-      under.text === "Room to write: the database 70.00 GiB + its WAL 2.00 GiB = 72.00 GiB, under the limit of 78 GiB by 6.00 GiB.", under.text);
+    under.ok && under.totalBytes === 112 * GIB && Math.abs(/** @type {number} */ (under.headroomGib) - 6) < 1e-9 &&
+      under.text === "Room to write: the database 110.00 GiB + its WAL 2.00 GiB = 112.00 GiB, under the limit of 118 GiB by 6.00 GiB.", under.text);
   check("at the limit or over it: stopped, with the numbers, nothing written",
-    !at.ok && !over.ok && at.text === "Stopped: the database 76.00 GiB + its WAL 2.00 GiB = 78.00 GiB, at or over the limit of 78 GiB (company_pipeline.bulk_write_limit_gib). Nothing written." &&
-      /= 78\.60 GiB, at or over the limit of 78 GiB/.test(over.text), `${at.text} | ${over.text}`);
-  const unread = headroomVerdict({ dbBytes: 70 * GIB, walBytes: null, error: "pg_ls_waldir: permission denied" }, 78);
+    !at.ok && !over.ok && at.text === "Stopped: the database 116.00 GiB + its WAL 2.00 GiB = 118.00 GiB, at or over the limit of 118 GiB (company_pipeline.bulk_write_limit_gib). Nothing written." &&
+      /= 118\.60 GiB, at or over the limit of 118 GiB/.test(over.text), `${at.text} | ${over.text}`);
+  const unread = headroomVerdict({ dbBytes: 110 * GIB, walBytes: null, error: "pg_ls_waldir: permission denied" }, 118);
   check("a size that can't be read stops too (no write on a guess)", !unread.ok && /could not be read \(pg_ls_waldir: permission denied\)/.test(unread.text) && unread.totalBytes === null);
   let threw = false;
   try {
@@ -340,7 +347,7 @@ async function partHeadroom() {
   const stub = { query: async (sql) => { if (/pg_ls_waldir/.test(sql)) throw refused; return { rows: [{ bytes: String(5 * GIB) }] }; } };
   const s = await databaseSize(stub);
   check("databaseSize: a refused pg_ls_waldir() gives the reason, and checkHeadroom refuses",
-    s.dbBytes === 5 * GIB && s.walBytes === null && /^pg_ls_waldir: permission denied/.test(s.error ?? "") && (await checkHeadroom(stub, { limitGib: 78 })).ok === false);
+    s.dbBytes === 5 * GIB && s.walBytes === null && /^pg_ls_waldir: permission denied/.test(s.error ?? "") && (await checkHeadroom(stub, { limitGib: 118 })).ok === false);
 
   section("H2. The local database's size");
   const size = await databaseSize(pool);
@@ -369,7 +376,7 @@ async function snapshot() {
        UNION ALL
        SELECT 'rel:' || relname || ':' || relrowsecurity || ':' || coalesce(relacl::text, '') || ':' || coalesce(obj_description(oid, 'pg_class'), '')
          FROM pg_class WHERE oid = ANY($1::regclass[])) s`,
-    [["public.enrich_companies", ...NEW_TABLES.map((t) => `public.${t}`)]]
+    [["public.enrich_companies", "public.enrich_contacts", ...NEW_TABLES.map((t) => `public.${t}`)]]
   );
   return r.h;
 }
@@ -411,19 +418,28 @@ async function partMigration(cpBefore) {
               WHERE has_table_privilege('anon', x, 'SELECT,INSERT,UPDATE,DELETE') OR has_table_privilege('authenticated', x, 'SELECT,INSERT,UPDATE,DELETE')) AS open,
             (SELECT count(*)::int FROM pg_attribute WHERE attrelid = ANY($2::regclass[]) AND attname = 'key' AND attcollation = 950) AS c_keys,
             (SELECT row_to_json(a) FROM (SELECT format_type(atttypid, atttypmod) AS type, attnotnull, atthasdef FROM pg_attribute
-                WHERE attrelid = 'public.enrich_companies'::regclass AND attname = 'duplicate_of' AND NOT attisdropped) a) AS col`,
+                WHERE attrelid = 'public.enrich_companies'::regclass AND attname = 'duplicate_of' AND NOT attisdropped) a) AS col,
+            (SELECT row_to_json(a) FROM (SELECT format_type(atttypid, atttypmod) AS type, attnotnull, atthasdef FROM pg_attribute
+                WHERE attrelid = 'public.enrich_contacts'::regclass AND attname = 'moved_from' AND NOT attisdropped) a) AS moved,
+            (SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i WHERE i.indexrelid = to_regclass('public.enrich_contacts_moved_from_idx')) AS moved_idx,
+            (SELECT count(*)::int FROM pg_constraint WHERE conrelid = 'public.enrich_contacts'::regclass AND contype = 'f'
+                AND conkey @> ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid = 'public.enrich_contacts'::regclass AND attname = 'moved_from')]) AS moved_fk`,
     [NEW_TABLES, NEW_TABLES.map((x) => `public.${x}`)]
   );
   check("five tables, RLS on with no policy, nothing open to anon or authenticated", t.tables === 5 && t.rls === 5 && t.open === 0, JSON.stringify(t));
   check("every key sorts in the C collation (the no-city range scan)", t.c_keys === 4, JSON.stringify(t));
   check("enrich_companies.duplicate_of: a nullable bigint with no default (catalog only)", same(t.col, { type: "bigint", attnotnull: false, atthasdef: false }), JSON.stringify(t.col));
+  check("enrich_contacts.moved_from (stage 10): a nullable bigint with no default and no foreign key, its partial index of the moved contacts",
+    same(t.moved, { type: "bigint", attnotnull: false, atthasdef: false }) && t.moved_fk === 0 &&
+      /^CREATE INDEX enrich_contacts_moved_from_idx ON public\.enrich_contacts USING btree \(moved_from\) WHERE \(moved_from IS NOT NULL\)$/.test(t.moved_idx ?? ""),
+    JSON.stringify({ moved: t.moved, idx: t.moved_idx, fk: t.moved_fk }));
   check("company_pipeline holds the three settings (each written only when missing)",
     cpBefore && typeof cpBefore === "object" && "duplicates" in cpBefore && "general_search_days" in cpBefore && "bulk_write_limit_gib" in cpBefore, JSON.stringify(cpBefore));
 
   section("M2. A second run changes nothing; a value already there is kept; a missing one is written");
   const before = await snapshot();
   await runMigration();
-  check("a second run: the tables, columns, checks, indexes, grants and the setting (its updated_at too) are as they were", (await snapshot()) === before);
+  check("a second run: the tables, columns, checks, indexes, grants and the setting (its updated_at too) are as they were, enrich_companies' and enrich_contacts' too", (await snapshot()) === before);
   await pool.query(
     `UPDATE enrich_settings SET value = value || '{"general_search_days": 45, "bulk_write_limit_gib": 70, "duplicates": {"enabled": true, "tags": ["KRTEST_A"]}}'::jsonb
       WHERE key = 'company_pipeline'`
@@ -826,6 +842,122 @@ async function partLedgerSql() {
     s4.added && s4.answers === 0 && same(await readLedger(pool, { tag, key }), kept));
 }
 
+// ── C12s: contacts follow the company's own row (build stage 10), in SQL ────
+
+async function partFollow() {
+  section("C12s. Contacts follow the company's own row (build stage 10), in SQL: followOwnRows, the relists, projectContact, promotion");
+  const table = async (/** @type {string} */ kind, /** @type {string} */ template) =>
+    (await one(`INSERT INTO enrich_tables (client_tag, kind, name, template) VALUES ($1, $2, $3, $4) RETURNING id`, [B, kind, `Follow test ${kind}`, template])).id;
+  const tc = await table("companies", "companies_v2");
+  const ti = await table("inboxes", "inboxes_v1");
+  const tp = await table("people", "people_v1");
+  const row = async (/** @type {string} */ t, /** @type {string} */ k, status = "done") =>
+    String((await one(`INSERT INTO enrich_rows (table_id, row_key, run_status, claim_token) VALUES ($1, $2, $3, gen_random_uuid()) RETURNING id`, [t, `krtest:${RUN}:f:${k}`, status])).id);
+  /** A company row's summary: passes the client's rules, in Springfield, its own made-up website (its listing key's domain). */
+  const company = async (/** @type {string} */ id, /** @type {string} */ slug, /** @type {string | null} */ duplicateOf = null) =>
+    pool.query(
+      `INSERT INTO enrich_companies (row_id, table_id, client_tag, source, company, domain, city, state, passes, never_contact, outcome, listed, company_key, template, duplicate_of)
+       VALUES ($1, $2, $3, 'Google Maps', $4, $5, 'Springfield', 'IL', true, false, $6, false, $7, 'companies_v2', $8)`,
+      [id, tc, B, `KrTest Follow ${slug} ${RUN}`, dom(slug), duplicateOf ? "Duplicate of another row" : "No general email found",
+        listingKeyOf({ domain: dom(slug), state: "IL", city: "Springfield" }), duplicateOf]
+    );
+  /** A contact as projected before stage 10: under the row it was found under. */
+  const contact = (/** @type {string} */ id, /** @type {string} */ under, /** @type {"general" | "person"} */ kind, /** @type {string} */ email, usable = true) =>
+    pool.query(
+      `INSERT INTO enrich_contacts (row_id, company_row_id, table_id, client_tag, kind, email, verdict, usable, held, has_question, outcome)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, true, $9)`,
+      [id, under, kind === "general" ? ti : tp, B, kind, email, usable ? "approved" : "rejected", usable,
+        kind === "general" ? (usable ? "Approved" : "Rejected by Reoon") : usable ? "Approved email" : "Rejected by Reoon"]
+    );
+  const placed = async (/** @type {string[]} */ ids) =>
+    Object.fromEntries((await all(`SELECT row_id::text AS id, company_row_id::text AS under, moved_from::text AS moved FROM enrich_contacts WHERE row_id = ANY($1::bigint[])`, [ids]))
+      .map((r) => [r.id, `${r.under}/${r.moved ?? "-"}`]));
+  const summary = (/** @type {string} */ id) =>
+    one(`SELECT listed, outcome, general_emails, people_emails, people_total, company_key FROM enrich_companies WHERE row_id = $1`, [id]);
+
+  const O = await row(tc, "own");
+  const D = await row(tc, "dup");
+  const P = await row(tc, "other");
+  await company(O, "fown");
+  await company(D, "fdup", O); // marked "Duplicate of row O"
+  await company(P, "fother");
+  const gd = await row(ti, "gd");
+  const pd = await row(tp, "pd");
+  const pr = await row(tp, "pr");
+  await contact(gd, D, "general", `office@${dom("fdup")}`);
+  await contact(pd, D, "person", `pat@${dom("fdup")}`);
+  await contact(pr, D, "person", `ray@${dom("fdup")}`, false);
+  const found = await placed([gd, pd, pr]);
+
+  const m1 = await followOwnRows(pool, [D]);
+  const after1 = await placed([gd, pd, pr]);
+  check("a duplicate's General and People summaries go under its own row, each keeping the row it was found under (moved_from)",
+    m1.moved === 3 && m1.general === 1 && m1.people === 2 && m1.usableNew === 2 && same(m1.left, [D]) && same(m1.reached, [O]) &&
+      same(after1, { [gd]: `${O}/${D}`, [pd]: `${O}/${D}`, [pr]: `${O}/${D}` }), JSON.stringify({ m1, after1 }));
+  const m2 = await followOwnRows(pool, [D, O]);
+  check("... a second call changes nothing (by the duplicate or by its own row)", m2.moved === 0 && same(await placed([gd, pd, pr]), after1), JSON.stringify(m2));
+  const freed1 = await relistLeft(pool, [D]);
+  const o1 = await relist(pool, O);
+  const sd = await summary(D);
+  const so = await summary(O);
+  check("the duplicate's counts drop to 0; its own row is listed with them ('General and people emails': 1 general, 1 of 2 people usable)",
+    freed1.length === 0 && sd.general_emails === 0 && sd.people_emails === 0 && sd.people_total === 0 && !sd.listed &&
+      o1.listed === true && o1.wasListed === false && so.outcome === "General and people emails" && so.general_emails === 1 && so.people_emails === 1 && so.people_total === 2,
+    JSON.stringify({ sd, so }));
+  const settings = settingsFrom([]);
+  const promo = {
+    general: (await promotable(pool, { tag: B, kind: "general", limit: 50, settings })).map((x) => [String(x.row_id), String(x.company_row_id)]),
+    person: (await promotable(pool, { tag: B, kind: "person", limit: 50, settings })).map((x) => [String(x.row_id), String(x.company_row_id)]),
+  };
+  check("promotion sees them under the listed own row: the general email and the approved person (not the rejected one)",
+    same(promo, { general: [[gd, O]], person: [[pd, O]] }), JSON.stringify(promo));
+
+  // A People row found under the duplicate later, as the worker projects it.
+  const p2 = await row(tp, "p2", "running");
+  const token = (await one(`SELECT claim_token::text AS t FROM enrich_rows WHERE id = $1`, [p2])).t;
+  const pc = await projectContact(pool, {
+    rowId: p2, claimToken: token, tableId: tp, clientTag: B, kind: "person",
+    values: { person_outcome: "Approved email", use_work_email: `lee@${dom("fdup")}`, company_row: D, question: "made up?", found_by: "aiark", track: "operations" },
+  });
+  check("projectContact: a contact found later under the duplicate is written under its own row (moved_from the duplicate), which stays listed",
+    pc.written && pc.companyRowId === O && pc.movedFrom === D && pc.listed === true && same(await placed([p2]), { [p2]: `${O}/${D}` }) &&
+      (await summary(O)).people_emails === 2 && (await summary(D)).people_total === 0, JSON.stringify(pc));
+
+  // The duplicate is no longer one (a takeover, a split, the check off): everything found under it goes back, exactly.
+  await pool.query(`UPDATE enrich_companies SET duplicate_of = NULL WHERE row_id = $1`, [D]);
+  const m3 = await followOwnRows(pool, [D]);
+  const back = await placed([gd, pd, pr, p2]);
+  const freed3 = await relistLeft(pool, m3.left);
+  const d3 = await relist(pool, D);
+  check("unmarked: each goes back under the row it was found under, moved_from cleared (exactly as before the move)",
+    m3.moved === 4 && same(m3.left, [O]) && same(m3.reached, [D]) && same(back, { ...found, [p2]: `${D}/-` }), JSON.stringify({ m3, back, found }));
+  check("... its own row, listed only with them, is unlisted and gives its listing key up (relistLeft), and the row is listed again",
+    freed3.length === 1 && freed3[0].clientTag === B && freed3[0].except === O && freed3[0].key === listingKeyOf({ domain: dom("fown"), state: "IL", city: "Springfield" }) &&
+      (await summary(O)).listed === false && (await summary(O)).general_emails === 0 && d3.listed === true && (await summary(D)).outcome === "General and people emails",
+    JSON.stringify({ freed3, o: await summary(O), d: await summary(D) }));
+
+  // A mark not settled: the own row is itself a duplicate now (a takeover until the rows' next passes).
+  await pool.query(`UPDATE enrich_companies SET duplicate_of = $2 WHERE row_id = $1`, [D, O]);
+  await pool.query(`UPDATE enrich_companies SET duplicate_of = $2 WHERE row_id = $1`, [O, P]);
+  const m4 = await followOwnRows(pool, [D]);
+  const p3 = await row(tp, "p3", "running");
+  const token3 = (await one(`SELECT claim_token::text AS t FROM enrich_rows WHERE id = $1`, [p3])).t;
+  const pc3 = await projectContact(pool, {
+    rowId: p3, claimToken: token3, tableId: tp, clientTag: B, kind: "person",
+    values: { person_outcome: "Approved email", use_work_email: `kim@${dom("fdup")}`, company_row: D, question: "made up?", found_by: "aiark" },
+  });
+  check("its own row itself a duplicate: the contacts wait under the row they were found under (never listed), new ones too",
+    m4.moved === 0 && same(await placed([gd]), { [gd]: `${D}/-` }) && pc3.companyRowId === D && pc3.movedFrom === null, JSON.stringify({ m4, pc3 }));
+
+  // A row deleted after its contacts moved: they stay under the own row, and nothing fails.
+  await pool.query(`UPDATE enrich_companies SET duplicate_of = NULL WHERE row_id = $1`, [O]);
+  await followOwnRows(pool, [D]);
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [D]);
+  const m5 = await followOwnRows(pool, [O]);
+  check("a found row deleted (its summary gone): its contacts stay under the own row, moved_from kept, and nothing fails",
+    m5.moved === 0 && same(await placed([gd, pd]), { [gd]: `${O}/${D}`, [pd]: `${O}/${D}` }), JSON.stringify(m5));
+}
+
 // ── D: CLAUDE.md's C6 and C7 sections (build stage 11) ──────────────────────
 
 const repoPath = (/** @type {string} */ p) => fileURLToPath(new URL(`../${p}`, import.meta.url));
@@ -942,9 +1074,9 @@ function partDocs() {
 
   const D = SETTINGS_DEFAULTS.company_pipeline;
   const mig = docBullet(parts.deploy, "Migration 162");
-  check("the settings as the docs give them: duplicates off for no client, 90 days, 78 GiB",
-    D.duplicates.enabled === false && D.duplicates.tags.length === 0 && D.general_search_days === 90 && D.bulk_write_limit_gib === 78 &&
-      mig.includes("`{enabled: false, tags: []}`") && mig.includes("`general_search_days` 90") && mig.includes("`bulk_write_limit_gib` 78"));
+  check("the settings as the docs give them: duplicates off for no client, 90 days, 118 GiB",
+    D.duplicates.enabled === false && D.duplicates.tags.length === 0 && D.general_search_days === 90 && D.bulk_write_limit_gib === 118 &&
+      mig.includes("`{enabled: false, tags: []}`") && mig.includes("`general_search_days` 90") && mig.includes("`bulk_write_limit_gib` 118"));
   check("... and their ranges: days 0 to 3650, the limit 1 to 100,000",
     COMPANY_RECORD_RANGES.general_search_days.min === 0 && COMPANY_RECORD_RANGES.general_search_days.max === 3650 && parts.c7.includes("from 0 to 3650") &&
       COMPANY_RECORD_RANGES.bulk_write_limit_gib.min === 1 && COMPANY_RECORD_RANGES.bulk_write_limit_gib.max === 100_000 && parts.deploy.includes("1 to 100,000"));
@@ -976,6 +1108,7 @@ async function partDocsSql() {
     ownRows: find(c6, (x) => x.includes("FROM enrich_company_records GROUP BY")),
     marked: find(c6, (x) => x.includes("FROM enrich_company_duplicates GROUP BY")),
     oneClient: find(c6, (x) => x.includes("listed_duplicates")),
+    moved: find(c6, (x) => x.includes("FROM enrich_contacts WHERE moved_from IS NOT NULL")),
     split: find(c6, (x) => x.startsWith("INSERT INTO enrich_company_splits")),
     unsplit: find(c6, (x) => x.startsWith("DELETE FROM enrich_company_splits")),
     requeue: find(c6, (x) => x.startsWith("UPDATE enrich_rows")),
@@ -989,11 +1122,11 @@ async function partDocsSql() {
     limit: find(dep, (x) => x.includes("'{bulk_write_limit_gib}'")),
     objects: find(dep, (x) => x.includes("to_regclass('public.enrich_company_records')")),
   };
-  const all20 = Object.values(sql).every(Boolean);
-  check("the sections hold their statements, each once: 11 for C6, 5 for C7, 4 for the deploy",
-    c6.length === 11 && c7.length === 5 && dep.length === 4 && all20 && new Set(Object.values(sql)).size === 20,
+  const all21 = Object.values(sql).every(Boolean);
+  check("the sections hold their statements, each once: 12 for C6, 5 for C7, 4 for the deploy",
+    c6.length === 12 && c7.length === 5 && dep.length === 4 && all21 && new Set(Object.values(sql)).size === 21,
     JSON.stringify({ c6: c6.length, c7: c7.length, deploy: dep.length, missing: Object.entries(sql).filter(([, v]) => !v).map(([k]) => k) }));
-  if (!all20) return;
+  if (!all21) return;
 
   const TAG = `${PREFIX}DOC`;
   const OTHER = `${PREFIX}DOC2`;
@@ -1069,12 +1202,20 @@ async function partDocsSql() {
       await c.query(`INSERT INTO enrich_company_records (client_tag, key, row_id, passes) VALUES ($1, $2, $3, true)`, [TAG, KEY, own]);
       await c.query(`INSERT INTO enrich_company_duplicates (row_id, client_tag, key, holder_row_id, passes, recheck_at) VALUES ($1, $2, $3, $4, true, now())`, [dup, TAG, KEY, own]);
       await c.query(`INSERT INTO enrich_search_ledger (kind, client_tag, key, searched_at, answers, reuses) VALUES ('general_email', $1, $2, now(), '{}'::jsonb, 2)`, [TAG, KEY]);
+      // A person found under the duplicate, listed under its own row (stage 10).
+      const person = await row("person");
+      await c.query(
+        `INSERT INTO enrich_contacts (row_id, company_row_id, moved_from, table_id, client_tag, kind, email, verdict, usable, outcome)
+         VALUES ($1, $2, $3, $4, $5, 'person', $6, 'approved', true, 'Approved email')`,
+        [person, own, dup, t, TAG, `pat@krtest-doc-${RUN}.example`]
+      );
       const mine = (/** @type {any[]} */ rows) => rows.find((r) => r.client_tag === TAG) ?? null;
       return {
         audit: (await c.query(sql.audit)).rows,
         ownRows: mine((await c.query(sql.ownRows)).rows),
         marked: mine((await c.query(sql.marked)).rows),
         oneClient: (await c.query(ours(sql.oneClient))).rows,
+        moved: mine((await c.query(sql.moved)).rows),
         record: (await c.query(ours(sql.record))).rows,
         perClient: mine((await c.query(sql.perClient)).rows),
         stamp: (await c.query(sql.stamp)).rows,
@@ -1087,6 +1228,8 @@ async function partDocsSql() {
       Number(reads.ownRows?.own_rows) === 1 && Number(reads.marked?.marked) === 1 && Number(reads.marked?.to_recheck) === 1 &&
         reads.oneClient.length === 1 && Number(reads.oneClient[0].duplicates) === 1 && Number(reads.oneClient[0].listed_duplicates) === 0,
       JSON.stringify({ ownRows: reads.ownRows, marked: reads.marked, oneClient: reads.oneClient }));
+    check("the contacts listed under a company's own row that were found under its duplicate, per client (stage 10)",
+      Number(reads.moved?.general) === 0 && Number(reads.moved?.people) === 1, JSON.stringify(reads.moved));
     check("one company's record, and the record per client (its takings, searched in the last day)",
       reads.record.length === 1 && reads.record[0].reuses === 2 && Number(reads.perClient?.companies) === 1 && Number(reads.perClient?.reuses) === 2 &&
         Number(reads.perClient?.searched_last_day) === 1, JSON.stringify({ record: reads.record, perClient: reads.perClient }));
@@ -1135,13 +1278,13 @@ async function partDocsSql() {
     check("... and back at 90", read(days.back).company_pipeline.general_search_days === 90);
 
     const lim = await fresh(async () => {
-      await c.query(sql.limit.replace("'78'", "'115'"));
+      await c.query(sql.limit.replace("'118'", "'125'"));
       const raised = await cp();
       await c.query(sql.limit);
       return { raised, back: await cp() };
     });
-    check("the bulk write limit: the owner's number read as the scripts read it, then 78 again, every other key kept",
-      read(lim.raised).company_pipeline.bulk_write_limit_gib === 115 && read(lim.back).company_pipeline.bulk_write_limit_gib === 78 &&
+    check("the bulk write limit: the owner's number read as the scripts read it, then 118 again, every other key kept",
+      read(lim.raised).company_pipeline.bulk_write_limit_gib === 125 && read(lim.back).company_pipeline.bulk_write_limit_gib === 118 &&
         same({ ...lim.back, bulk_write_limit_gib: null }, { ...before, bulk_write_limit_gib: null }));
     check("nothing the statements did is left: company_pipeline as it was", same(await cp(), committed));
   } finally {
@@ -1203,6 +1346,7 @@ try {
   await partMigration(saved.cp);
   await partLists();
   await partLedgerSql();
+  await partFollow();
   await partDocsSql();
 } catch (e) {
   count.failed++;

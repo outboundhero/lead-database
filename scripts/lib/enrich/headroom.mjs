@@ -2,7 +2,7 @@
 // and C7 scripts offer (mark-duplicate-companies.mjs --apply,
 // seed-search-ledger.mjs --apply, recompile-pipeline-tables.mjs --apply)
 // refuses to start while the database and its WAL take
-// company_pipeline.bulk_write_limit_gib or more (78 GiB unless set), and
+// company_pipeline.bulk_write_limit_gib or more (118 GiB unless set), and
 // prints the numbers. Their dry runs never call checkHeadroom to refuse:
 // they always work.
 //
@@ -32,7 +32,7 @@ const limitText = (/** @type {number} */ n) => (Number.isInteger(n) ? String(n) 
  * The verdict for sizes already read: under the limit, or not.
  *
  * @param {{ dbBytes: number | null, walBytes: number | null, error?: string | null }} size
- * @param {number} limitGib  company_pipeline.bulk_write_limit_gib (settingsFrom reads it, 78 by default)
+ * @param {number} limitGib  company_pipeline.bulk_write_limit_gib (settingsFrom reads it, 118 by default)
  * @returns {Headroom}
  */
 export function headroomVerdict({ dbBytes, walBytes, error = null }, limitGib) {
