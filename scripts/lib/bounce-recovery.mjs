@@ -120,3 +120,83 @@ export function intArg(argv, name, def, lo, hi) {
   if (!Number.isInteger(n) || n < lo || n > hi) throw new Error(`--${name} must be a whole number from ${lo} to ${hi}`);
   return n;
 }
+
+// The re-check's read (scripts/bounce-recovery-recheck.mjs), one slice of addresses in email order: an index range
+// scan of bounce_recovery, then a lookup per address. Each slice is its own short statement, so the read finishes
+// however busy the database is (one read over all 1.1M addresses passed 5 minutes on 2026-12-18 and never finished).
+// The buckets are the ones that single read used. Returns one row per address that is not 'out' (the email and
+// order keys only for 'to queue'), each with the slice's size and last email; one row with a null bucket when the
+// slice has only 'out' addresses. $1 = TTL days, $2 = the previous slice's last email ('' at first), $3 = slice size.
+export const RECHECK_SLICE_SQL = `
+  WITH a AS (SELECT * FROM (${ADDRESSES_SQL}) aa WHERE aa.email > $2 ORDER BY aa.email LIMIT $3),
+  x AS (
+    SELECT a.*,
+           l.is_bounced AS lead_bounced,
+           v.status AS v_status, v.validated_at AS v_at,
+           EXISTS (SELECT 1 FROM validation_queue q WHERE q.email = a.email) AS queued,
+           EXISTS (SELECT 1 FROM suppressed_emails s WHERE s.email = a.email) AS never_contact
+      FROM a
+      LEFT JOIN leads l ON l.email = a.email
+      LEFT JOIN email_validations v ON v.email = a.email
+     WHERE NOT a.is_out
+  ),
+  y AS (
+    SELECT x.*,
+           CASE
+             WHEN never_contact THEN 'never-contact'
+             WHEN NOT (coalesce(lead_bounced, false) OR bounced_in_bison) THEN 'nothing to unlock'
+             WHEN v_at > now() - make_interval(days => $1) AND v_at > last_bounced_at THEN 'validated after the bounce'
+             WHEN v_at > now() - make_interval(days => $1) AND our_side_only THEN 'validated in the last ' || $1 || ' days'
+             WHEN v_at > now() - make_interval(days => $1) THEN 'waiting: last result predates the bounce'
+             WHEN queued THEN 'already queued'
+             ELSE 'to queue'
+           END AS bucket
+      FROM x
+  )
+  SELECT m.last_email, m.n, y.bucket,
+         CASE WHEN y.bucket = 'to queue' THEN y.email END AS email,
+         CASE WHEN y.bucket = 'to queue' THEN y.our_side_only END AS our_side_only,
+         CASE WHEN y.bucket = 'to queue' THEN (extract(epoch FROM y.last_bounced_at) * 1000000)::bigint::text END AS bounced_us
+    FROM (SELECT max(email) AS last_email, count(*)::int AS n FROM a) m
+    LEFT JOIN y ON true
+   ORDER BY y.email`;
+
+/**
+ * The re-check's breakdown and the addresses to queue (at most `max`), read `slice` addresses at a time, each slice
+ * in its own read-only transaction (5-minute limit, retried like every read here). Same buckets and same order as one
+ * read over all addresses: our side only first, newest bounce first, then email as the database orders it (the
+ * slices come in that order, so the running position is that order). `onSlice` hears { slices, read, toQueue }.
+ */
+export async function recheckPick(pool, { max, slice = 10_000, ttlDays = TTL_DAYS, onSlice = null } = {}) {
+  const summary = {};
+  const toQueue = [];
+  let after = "";
+  let slices = 0;
+  let read = 0;
+  for (;;) {
+    const rows = await tx(pool, (c) => c.query(RECHECK_SLICE_SQL, [ttlDays, after, slice]).then((r) => r.rows), {
+      readOnly: true,
+      timeout: "300s",
+    });
+    const n = rows[0]?.n ?? 0;
+    if (n === 0) break;
+    slices++;
+    read += n;
+    for (const r of rows) {
+      if (r.bucket === null) continue;
+      summary[r.bucket] = (summary[r.bucket] ?? 0) + 1;
+      if (r.bucket === "to queue") {
+        toQueue.push({ email: r.email, ours: r.our_side_only, us: r.bounced_us === null ? null : BigInt(r.bounced_us), at: toQueue.length });
+      }
+    }
+    if (onSlice) onSlice({ slices, read, toQueue: toQueue.length });
+    if (n < slice) break;
+    if (rows[0].last_email === after) throw new Error("re-check read: a slice did not move past where it started");
+    after = rows[0].last_email;
+  }
+  // DESC as Postgres sorts it: NULLs first, then larger first.
+  const desc = (p, q) => (p === q ? 0 : p === null ? -1 : q === null ? 1 : p > q ? -1 : 1);
+  toQueue.sort((p, q) => desc(p.ours, q.ours) || desc(p.us, q.us) || p.at - q.at);
+  const byName = Object.fromEntries(Object.entries(summary).sort(([p], [q]) => (p < q ? -1 : p > q ? 1 : 0)));
+  return { summary: byName, picked: toQueue.slice(0, max).map((x) => x.email), slices, read };
+}

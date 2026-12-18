@@ -723,7 +723,10 @@ everything else is re-checked and the valid ones come back.
 - **Re-check:** `scripts/bounce-recovery-recheck.mjs` queues the addresses
   with no usable result into `validation_queue` (Reoon daily credits, as
   every check). An address validated within `VALIDATION_REVALIDATE_DAYS` is
-  never queued, because the worker would drop it.
+  never queued, because the worker would drop it. It reads in slices of
+  `--slice` addresses (default 10,000; lib `recheckPick`), each its own short
+  read-only query, with the same breakdown and order as one read: one read over
+  all ~1.1M addresses never finished under load (2026-12-18).
 - **Apply:** `scripts/bounce-recovery-apply.mjs` has two actions, `flag_out`
   (marks an `out` address's lead bounced/hard) and `restore` (un-marks a lead
   our database holds as bounced once its check says valid). Every change is

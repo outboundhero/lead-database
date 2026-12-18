@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { checker, localDatabaseUrl } from "./fixtures/test-support.mjs";
+import { ADDRESSES_SQL, recheckPick } from "./lib/bounce-recovery.mjs";
 
 const url = localDatabaseUrl();
 const t = checker();
@@ -53,6 +54,7 @@ function run(script, args) {
   return { code: r.status, out, err: r.stderr ?? "", json };
 }
 const setSwitch = (v) => q("UPDATE enrich_settings SET value = $1 WHERE key = 'bounce_recovery'", [v]);
+const sortKeys = (o) => JSON.stringify(Object.fromEntries(Object.entries(o ?? {}).sort(([p], [r]) => (p < r ? -1 : p > r ? 1 : 0))));
 const lead = async (n) => (await q(`SELECT is_bounced, bounce_type, bounce_reason, bounced_at, bounce_checked_at, bounce_source, is_suppressed FROM leads WHERE email = $1`, [em(n)]))[0];
 
 const [{ max: firstRun }] = await q("SELECT coalesce(max(id), 0)::bigint AS max FROM bounce_recovery_runs");
@@ -124,6 +126,12 @@ try {
   check("dry run queued nothing", (await q(`SELECT 1 FROM validation_queue WHERE email LIKE '%${DOM}' AND source = 'bounce-recovery'`)).length === 0);
   const rm = run("bounce-recovery-recheck.mjs", ["--max", "1"]);
   check("--max 1 would queue just 1", rm.json?.wouldQueue === 1, rm.out.slice(0, 300));
+  check("the default slice (10,000) reads the 16 addresses in one go", rd.json?.slice === 10000 && rd.json?.slices === 1, JSON.stringify(rd.json));
+  const rs = run("bounce-recovery-recheck.mjs", ["--slice", "1"]);
+  check("--slice 1 reads one address at a time: 16 slices", rs.code === 0 && rs.json?.slices === 16, rs.err || rs.out.slice(0, 300));
+  check("--slice 1 gives the same breakdown and count", sortKeys(rs.json?.addresses) === sortKeys(B_) && rs.json?.wouldQueue === rd.json?.wouldQueue, JSON.stringify(rs.json?.addresses));
+  const r0 = run("bounce-recovery-recheck.mjs", ["--slice", "0"]);
+  check("--slice 0 is refused", r0.code === 1 && /--slice must be a whole number from 1 to 200000/.test(r0.err), r0.err.slice(0, 300));
 
   section("re-check: --commit");
   const rOff = run("bounce-recovery-recheck.mjs", ["--commit"]);
@@ -141,6 +149,66 @@ try {
   const r2 = run("bounce-recovery-recheck.mjs", []);
   check("a second look finds them already queued", r2.json?.addresses?.["already queued"] === 4 && r2.json?.wouldQueue === 0, JSON.stringify(r2.json?.addresses));
   await q(`DELETE FROM validation_queue WHERE email LIKE '%${DOM}' AND source = 'bounce-recovery'`);
+
+  section("re-check: slices give what one read gave");
+  // The one read over every address that the slices replaced (2026-12-18), kept here as the reference.
+  const ONE_READ = `
+    WITH a AS (${ADDRESSES_SQL}),
+    x AS (
+      SELECT a.*,
+             l.is_bounced AS lead_bounced,
+             v.status AS v_status, v.validated_at AS v_at,
+             EXISTS (SELECT 1 FROM validation_queue q WHERE q.email = a.email) AS queued,
+             EXISTS (SELECT 1 FROM suppressed_emails s WHERE s.email = a.email) AS never_contact
+        FROM a
+        LEFT JOIN leads l ON l.email = a.email
+        LEFT JOIN email_validations v ON v.email = a.email
+       WHERE NOT a.is_out
+    ),
+    y AS (
+      SELECT x.*,
+             CASE
+               WHEN never_contact THEN 'never-contact'
+               WHEN NOT (coalesce(lead_bounced, false) OR bounced_in_bison) THEN 'nothing to unlock'
+               WHEN v_at > now() - make_interval(days => $1) AND v_at > last_bounced_at THEN 'validated after the bounce'
+               WHEN v_at > now() - make_interval(days => $1) AND our_side_only THEN 'validated in the last ' || $1 || ' days'
+               WHEN v_at > now() - make_interval(days => $1) THEN 'waiting: last result predates the bounce'
+               WHEN queued THEN 'already queued'
+               ELSE 'to queue'
+             END AS bucket
+        FROM x
+    )`;
+  // Ties: e17-e20 bounced at the very same moment, e17/e18 on our side only, e19/e20 not, so the email decides.
+  const T0 = ago(25);
+  const ties = [["e17", [[A, "sender"]]], ["e18", [[A, "policy"]]], ["e19", [[A, "unknown"]]], ["e20", [[A, "sender"], [B, "unknown"]]]];
+  for (const [n, rows] of ties) {
+    for (const [inst, verdict] of rows) {
+      await q(
+        `INSERT INTO bounce_recovery (instance_url, email, last_reply_id, last_bounced_at, verdict, evidence, bison_status, address_class)
+         VALUES ($1, $2, $3, $4, $5, $6, 'bounced', 'recheck')`,
+        [inst, em(n), reply++, T0, verdict, `${verdict} evidence for ${n}`]
+      );
+    }
+  }
+  const oneSummary = Object.fromEntries((await q(`${ONE_READ} SELECT bucket, count(*)::int AS n FROM y GROUP BY 1 ORDER BY 1`, [90])).map((r) => [r.bucket, r.n]));
+  const onePick = async (max) =>
+    (await q(`${ONE_READ} SELECT email FROM y WHERE bucket = 'to queue' ORDER BY our_side_only DESC, last_bounced_at DESC, email LIMIT $2`, [90, max])).map((r) => r.email);
+  const all = await onePick(100);
+  check("the reference: 7 to queue, newest our-side first, ties by email", JSON.stringify(all) === JSON.stringify(["e17", "e18", "e13", "e10", "e6", "e19", "e20"].map(em)), JSON.stringify(all));
+  let same = 0;
+  const differ = [];
+  for (const max of [1, 2, 3, 5, 100]) {
+    const want = await onePick(max);
+    for (const slice of [1, 2, 3, 4, 10000]) {
+      const got = await recheckPick(pool, { max, slice, ttlDays: 90 });
+      if (sortKeys(got.summary) === sortKeys(oneSummary) && JSON.stringify(got.picked) === JSON.stringify(want)) same++;
+      else differ.push(`max ${max}, slice ${slice}: ${JSON.stringify(got.picked)} ${sortKeys(got.summary)}`);
+    }
+  }
+  check("25 slice and max pairs give the one read's breakdown and list, in its order", same === 25, differ.slice(0, 2).join(" | "));
+  const s3 = await recheckPick(pool, { max: 100, slice: 3, ttlDays: 90 });
+  check("slices of 3 over 20 addresses: 7 reads, 20 read", s3.slices === 7 && s3.read === 20, JSON.stringify({ slices: s3.slices, read: s3.read }));
+  await q("DELETE FROM bounce_recovery WHERE email = ANY($1)", [ties.map(([n]) => em(n))]);
 
   // ─── Apply ─────────────────────────────────────────────────────────────────
   section("apply: dry run");

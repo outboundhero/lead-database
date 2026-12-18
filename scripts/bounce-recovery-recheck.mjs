@@ -11,16 +11,22 @@
 // They go into validation_queue (source 'bounce-recovery'), which the
 // validation worker drains with daily credits only, as for every other address.
 //
+// The read goes in slices of --slice addresses (email order, default 10,000),
+// each its own short read-only query (lib recheckPick), so it finishes however
+// busy the database is; one read over all 1.1M addresses did not on 2026-12-18.
+// The slices add up to the same breakdown and the same order as one read.
+//
 // Usage:
-//   node --env-file=.env.local scripts/bounce-recovery-recheck.mjs [--commit] [--max N]
+//   node --env-file=.env.local scripts/bounce-recovery-recheck.mjs [--commit] [--max N] [--slice N]
 // Without --commit nothing is written. --commit needs the 'bounce_recovery'
 // switch on (enrich_settings, migration 151); --max defaults to the switch's
 // recheck_max_per_run (20,000).
-import { ADDRESSES_SQL, TTL_DAYS, argOf, finishRun, intArg, makePool, readSwitch, startRun, targetOf, tx } from "./lib/bounce-recovery.mjs";
+import { TTL_DAYS, argOf, finishRun, intArg, makePool, readSwitch, recheckPick, startRun, targetOf, tx } from "./lib/bounce-recovery.mjs";
 
 const argv = process.argv.slice(2);
 const COMMIT = argv.includes("--commit");
-for (const a of argv) if (a.startsWith("--") && !["--commit", "--max"].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of argv) if (a.startsWith("--") && !["--commit", "--max", "--slice"].includes(a)) throw new Error(`unknown option ${a}`);
+const SLICE = intArg(argv, "slice", 10_000, 1, 200_000);
 const pool = makePool();
 console.log(`bounce-recovery-recheck: ${targetOf()}${COMMIT ? "" : " (dry run)"}`);
 
@@ -32,51 +38,21 @@ try {
   const max = argOf(argv, "max") === null ? sw.recheckMaxPerRun : intArg(argv, "max", 0, 1, 1_000_000);
   if (COMMIT && !sw.enabled) throw new Error("the 'bounce_recovery' switch is off: nothing queued (dry runs work while it is off)");
 
-  // One read-only pass: the breakdown, and the addresses to queue now.
-  const { summary, picked } = await tx(
-    pool,
-    async (c) => {
-      const base = `
-        WITH a AS (${ADDRESSES_SQL}),
-        x AS (
-          SELECT a.*,
-                 l.is_bounced AS lead_bounced,
-                 v.status AS v_status, v.validated_at AS v_at,
-                 EXISTS (SELECT 1 FROM validation_queue q WHERE q.email = a.email) AS queued,
-                 EXISTS (SELECT 1 FROM suppressed_emails s WHERE s.email = a.email) AS never_contact
-            FROM a
-            LEFT JOIN leads l ON l.email = a.email
-            LEFT JOIN email_validations v ON v.email = a.email
-           WHERE NOT a.is_out
-        ),
-        y AS (
-          SELECT x.*,
-                 CASE
-                   WHEN never_contact THEN 'never-contact'
-                   WHEN NOT (coalesce(lead_bounced, false) OR bounced_in_bison) THEN 'nothing to unlock'
-                   WHEN v_at > now() - make_interval(days => $1) AND v_at > last_bounced_at THEN 'validated after the bounce'
-                   WHEN v_at > now() - make_interval(days => $1) AND our_side_only THEN 'validated in the last ' || $1 || ' days'
-                   WHEN v_at > now() - make_interval(days => $1) THEN 'waiting: last result predates the bounce'
-                   WHEN queued THEN 'already queued'
-                   ELSE 'to queue'
-                 END AS bucket
-            FROM x
-        )`;
-      const s = await c.query(`${base} SELECT bucket, count(*)::int AS n FROM y GROUP BY 1 ORDER BY 1`, [TTL_DAYS]);
-      const p = await c.query(
-        `${base} SELECT email FROM y WHERE bucket = 'to queue' ORDER BY our_side_only DESC, last_bounced_at DESC, email LIMIT $2`,
-        [TTL_DAYS, max]
-      );
-      return { summary: Object.fromEntries(s.rows.map((r) => [r.bucket, r.n])), picked: p.rows.map((r) => r.email) };
+  // Read-only, in slices: the breakdown, and the addresses to queue now.
+  const fmt = (x) => x.toLocaleString("en-US");
+  const { summary, picked, slices } = await recheckPick(pool, {
+    max,
+    slice: SLICE,
+    onSlice: (p) => {
+      if (p.slices % 10 === 0) console.log(`  read ${fmt(p.read)} addresses in ${fmt(p.slices)} slices: ${fmt(p.toQueue)} to queue so far`);
     },
-    { readOnly: true, timeout: "300s" }
-  );
-  Object.assign(counts, { ttlDays: TTL_DAYS, priority: sw.recheckPriority, max, addresses: summary, queuedNow: 0 });
+  });
+  Object.assign(counts, { ttlDays: TTL_DAYS, priority: sw.recheckPriority, max, slice: SLICE, slices, addresses: summary, queuedNow: 0 });
   console.log(JSON.stringify({ switchOn: sw.enabled, ...counts, wouldQueue: picked.length }, null, 1));
   if (!COMMIT) {
     console.log("dry run: nothing written (add --commit to queue them)");
   } else {
-    runId = await startRun(pool, "recheck", { ...sw, ttlDays: TTL_DAYS, max });
+    runId = await startRun(pool, "recheck", { ...sw, ttlDays: TTL_DAYS, max, slice: SLICE });
     for (let i = 0; i < picked.length; i += 5000) {
       const chunk = picked.slice(i, i + 5000);
       const n = await tx(pool, (c) =>
