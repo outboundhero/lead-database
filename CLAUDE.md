@@ -592,12 +592,16 @@ supabase/migrations/161_pull_trigger_clay_company_asks.sql - Run 2's clay_compan
 supabase/migrations/166_clay_count_add.sql - C10 step 2: clay_runs.purpose (pull, count, add), the size by it, the one-open rules, the counted records' index; inert
 scripts/fixtures/migration-166.mjs         - apply / back-out / status of 166 on the shared local database, until 166 is on main
 
-── New York, the Bronx and accents (162, 2026-12-16; see the section of that name) ──
+── New York, the Bronx and accents (162, 2026-12-16; the boroughs and the lead rule, 169, 2026-12-19; see the section of that name) ──
 supabase/migrations/162_city_aliases_accents.sql - fn_city_key, geo_city_aliases ("New York" and "Bronx" in NY), fn_city_ids, the send gate through it
-scripts/lib/city-aliases.mjs               - The same aliases for the JavaScript, the Manhattan ZIP rule, keptSpellings (the texts a lead on those places keeps)
-scripts/lib/aiark/geo.mjs                  - citySpellings: the names a city goes out under to AI Ark and Clay (New York City and The Bronx under both, 2026-12-19)
-scripts/fixtures/migration-162.mjs         - apply / back-out / status of 162 on the shared local database, until 162 is on main
-scripts/test-lead-places.mjs               - Local checks for a lead's edit (country text, ZIP edits) and the company inference (never 'resolved' with no id)
+supabase/migrations/169_city_parts.sql     - Placeholder number: geo_city_parts (New York City's five boroughs), fn_entry_city_ids, the send gate through it
+scripts/lib/city-aliases.mjs               - The same aliases and parts for the JavaScript (CITY_PARTS), the lead rule (zipPlace: no ZIP or a Manhattan ZIP is Manhattan), keptSpellings, entryNames
+scripts/lib/aiark/geo.mjs                  - citySpellings (the names a city goes out under to AI Ark and Clay, its parts' too), leadKeyIn (a person's or office's key, the lead rule with no ZIP), entryKeysIn
+scripts/backfill-nyc-manhattan.mjs         - The stored rows for the lead rule: leads, the company cache, AI Ark's registry keys; dry run, apply with an undo file, undo
+scripts/fixtures/migration-162.mjs         - apply / back-out / status of 162 on the shared local database (kept: 162 is on main)
+scripts/fixtures/migration-169.mjs         - apply / back-out / status of 169 on the shared local database, until 169 is on main (the nycb gate runs it around every suite)
+scripts/fixtures/openai-stub.mjs           - OpenAI's chat answers for a child process (node --import), for the inference's and the resolver's tests
+scripts/test-lead-places.mjs               - Local checks for a lead's edit, the company inference, the Unresolved queue's save, its AI resolver and the backfill's leads and cache parts
 
 ── Duplicate rows and the 3-month general email rule (C6 and C7, 164, 2026-12-17; the street rule, option B, 2026-12-18, and its website refinement, 2026-12-19; see the sections of those names) ──
 supabase/migrations/164_company_records_search_ledger.sql - Five server-only tables, enrich_companies.duplicate_of, enrich_contacts.moved_from, three settings
@@ -3232,7 +3236,11 @@ is in `src/lib/targeting/places-feed.ts`.
   "Saint Paul" stay different names, the state's aliases first ("New York" in NY
   is New York City). When several reference cities there share the
   key, the most populous wins, then the lowest id. ref_id is null when nothing
-  matches or the place is no city. **lat and lng are always null for now:**
+  matches or the place is no city. An entry that covers other places (New York
+  City's five boroughs, migration 169) also sends each of them as a place of its
+  own with its own ref_id, less those the client excludes or already lists; an
+  excluded New York City sends every borough as excluded (`feedWithParts`; see
+  "New York, the Bronx and accents"). **lat and lng are always null for now:**
   geo_locations has no coordinates (064 and scripts/load-geo-reference.mjs load
   none). They are in the shape so coordinates can come later with no change of
   contract.
@@ -3433,7 +3441,7 @@ guess. The contract was agreed with the Gmaps session on 2026-12-18.
   part G, `scripts/test-targeting-answers.mjs` (the pure helpers),
   `scripts/test-client-location.mjs` (the sync's earlier paths, unchanged).
 
-## New York, the Bronx and accents (migration 162, 2026-12-16)
+## New York, the Bronx and accents (migration 162, 2026-12-16; the boroughs and the lead rule, 169, 2026-12-19)
 
 GeoNames names New York City "New York City" (5128581) and the Bronx "The
 Bronx" (5110266); its own "New York" and "Bronx" are small places in other
@@ -3441,7 +3449,16 @@ states. So a NY lead written "New York" or "Bronx" stayed `partial` with no
 `location_id`, the sheet sync dropped "New York" as unknown, and an entry
 spelled so matched nothing. And the send gate (066) dropped non-letters with no
 accent folding ("Ile des Chênes" became "iledeschnes"), so an accented entry
-matched nobody. Since 162 every path reads a city in its state the same way:
+matched nobody. Since 162 every path reads a city in its state the same way,
+and since 169 (a placeholder number) with the owner's two answers of
+2026-12-19 (on Slack):
+
+1. "Boroughs: YES, include Brooklyn, Queens, the Bronx and Staten Island for
+   clients listing New York City, unless the client's onboarding form
+   explicitly excludes one (then exclude only that borough)."
+2. "'New York' with no ZIP: YES, count those leads for Manhattan."
+
+The rules:
 
 - **Accents folded:** `fn_city_key` (162) is `cityKey` (geo.mjs) and the
   location job's `ck`: NFD, lower case, a-z only.
@@ -3452,166 +3469,268 @@ matched nobody. Since 162 every path reads a city in its state the same way:
   state has the alias's key and that it names what the job gives its target's
   key. Texas' New York and Idaho's Bronx keep their names. Not
   `location_aliases`: its keys are nationwide, and only country rows are read.
-- **One lookup, `fn_city_ids(country, state, city)`:** the gate
-  (`fn_location_entry_condition`, rebuilt from its live definition, equal to
-  066's), coverage, sharing, the database backfill's `cityIdsOf`, the places
-  feed, the Rules dialog and Clay tab check (`targeting-validate.ts`), the sheet
-  sync, LinkedIn places, a lead's edit, the Unresolved queue and its suggestion,
-  `resolve-unresolved-locations.mjs` and `infer-company-locations.mjs`. What
-  matches without a read uses `cityKeyIn(country, state, name)` (geo.mjs) or
-  the list: `judgePlace` (client_area, client_office), AI Ark's office and
-  entry keys (`resolveOffice`, `placeKeyOf`), the location job.
-- **The ZIP rule, leads only:** a lead keyed "newyork" in NY whose
-  `left(btrim(postal_code), 5)` is one of `MANHATTAN_ZIPS` (146 codes: every NY
-  code whose county is New York in GeoNames' postal codes, all 100xx-102xx) is
-  Manhattan (5125771). The location job (cron and promotion, which now read
-  `postal_code`) and a lead's edit apply it; a ZIP edit re-resolves only such a
-  lead. `judgePlace` reads no ZIP: the pipeline's leads come with none. "New
-  York City" written out stays New York City whatever its ZIP.
-- **City text kept:** through a ZIP or an alias a lead keeps its city as written
-  (ReplyRouter's service-area check reads that text); only a name that matched
-  gets the reference's spelling. So a lead on New York City may say "New York"
-  or "New York City", one on Manhattan "New York" or "Manhattan", one on The
-  Bronx "Bronx" or "The Bronx" (`keptSpellings` in city-aliases.mjs lists them).
+  An entry "New York" in NY is still the whole city (the alias): the lead rule
+  below is for leads only.
+- **Parts: an entry covers New York City's five boroughs (answer 1, 169):**
+  `geo_city_parts` holds New York City (5128581) -> Manhattan (5125771),
+  Brooklyn (5110302), Queens (5133273), The Bronx (5110266), Staten Island
+  (5139568); `CITY_PARTS` in city-aliases.mjs is the same rows
+  (test-client-location H pins them equal). Manhattan is one of them though the
+  answer names four: answer 2 puts the "New York" leads with no ZIP on it, and an
+  NYC client must keep them. One level deep, in NY only (Brooklyn in IL, IN, MI
+  or OH and Manhattan in IL or KS are other places, untouched); neighbourhood
+  places inside the boroughs (Long Island City, Jamaica, Astoria: 137 places,
+  7,903 leads on 2026-12-18) are no parts, and adding them later is rows in the
+  table and the list. 169 checks each part is in its place's state, the most
+  populous of its key there (what the location job gives a lead written with
+  its name), one level deep, and that each place is what `fn_city_ids` gives its
+  own name. Include and exclude entries read the parts alike: an excluded
+  borough is an exclude entry, a hard AND as every exclusion, so only its leads
+  drop; an excluded New York City leaves out its boroughs too; a borough
+  included while New York City is excluded stays excluded (exclusions win).
+- **Two lookups:** `fn_city_ids(country, state, city)` (162) is "the place a
+  name names", unchanged: lead placement (the location job's SQL twins, a
+  lead's edit, the inference, the resolver, the Unresolved queue and its
+  suggestion), the Rules dialog and Clay tab check (`targeting-validate.ts`),
+  the sheet sync, LinkedIn's `checkPlaces`, the places feed's ref_id.
+  `fn_entry_city_ids` (169) is what an entry matches: `fn_city_ids` plus the
+  parts of each id (once each, id order; NULL when `fn_city_ids` is). The gate
+  (`fn_location_entry_condition`, rebuilt from 162's live definition, md5
+  `369112f47e5c59f8b90a4daafaf4b24c` checked first; 169's is
+  `a66143ebd2b30cbeb812be76634e52fe`), coverage (`computeCoverage`), sharing
+  (share/decide.mjs) and the database backfill (`cityIdsOf`) read it. Every
+  reader of the gate follows with no change of its own: the eligibility
+  conditions (163: availability, auto-push, the push gather, the refill,
+  `fn_share_fits`) and the Leads page's pairs (`fn_lead_filter_conditions`).
+  Sharing and the database backfill read each entry's own ids and its covered
+  ids in one statement (`ENTRY_IDS_SQL`), and `matchPlace` labels a lead with
+  the entry naming its own place first, then one whose parts hold it, so a
+  Brooklyn lead stays under a client's Brooklyn entry when it lists New York
+  City too (labels and quotas as before); the backfill's windows read the
+  covered ids, and a borough's lead read twice by overlapping places is dropped
+  by the already_shared check.
+- **The lead rule (answer 2), leads only:** a lead keyed "newyork" in NY is on
+  Manhattan (5125771) when its ZIP is blank (NULL or spaces only:
+  `left(btrim(postal_code), 5)` empty) or one of `MANHATTAN_ZIPS` (146 codes:
+  every NY code whose county is New York in GeoNames' postal codes, all
+  100xx-102xx), and on New York City only with another ZIP (a Brooklyn ZIP too:
+  a ZIP never names a borough). "New York City" written out stays New York City
+  whatever its ZIP. `zipPlace` (city-aliases.mjs) is the one rule: the location
+  job (cron and promotion), a lead's edit, the inference (`leadRuleId` in
+  lead-places.mjs, `cityIdOf`, `validateCity`), the resolver and the Unresolved
+  queue (`leadPlaceSql`, MANHATTAN_ZIPS as a parameter). No SQL function holds
+  it; only the backfill below embeds it. What the pipeline judges has no ZIP
+  (promotion writes a person's city and state only): `leadKeyIn` (geo.mjs)
+  reads "New York" in NY as "manhattan" for `judgePlace` (client_area,
+  client_office: AI Ark, Clay and Maps offices, LinkedIn people) and AI Ark's
+  office keys (`resolveOffice`), even when AI Ark gives an office's ZIP.
+- **City text kept:** through the lead rule or an alias a lead keeps its city
+  as written (ReplyRouter's service-area check reads that text); only a name
+  that matched gets the reference's spelling. So a lead on New York City may say
+  "New York" (another ZIP) or "New York City", one on Manhattan "New York" or
+  "Manhattan", one on The Bronx "Bronx" or "The Bronx" (`keptSpellings`).
+- **Matching without a read:** an entry's own key is `cityKeyIn` (the alias:
+  "New York" is "newyorkcity"); the keys it covers are `entryKeysIn` (its own,
+  then its parts'); a lead's, a person's or an office's key is `leadKeyIn`.
+  `judgePlace` takes a person when `leadKeyIn` is one of an entry's
+  `entryKeysIn`, exclusions first: an NYC client takes the boroughs' people, a
+  Manhattan client takes "New York" people, a person in an excluded borough is
+  outside. AI Ark's entry keys: `placeKeyOf` stays the entry's identity
+  (`subsetTargeting`, `samePlaces`, de-duplication); `placeKeysOf` (own plus
+  parts) builds `companyMatch`'s include and exclude keys (the registry copy,
+  the LinkedIn take-over, the exclusion lists) and the LinkedIn narrowing
+  (`holdsPlace`, `outsideRules`, `narrowPlaces`: an NYC rule covers an own
+  Brooklyn place, an excluded NYC leaves its boroughs out, an own NYC place
+  under rules listing only some boroughs is replaced by them as a state place
+  is).
 - **The Leads page's City chip:** next to a client's pairs it holds bare names,
   an exact (case-blind) match on that text, which every path built from the
   page's filters applies (the list, count, exports, send preview, push stats and
   forecast, push batches: their stored filters too). `entryCities`
-  (src/lib/hooks/use-filters.ts) adds `keptSpellings` to each entry's own name,
-  so a Manhattan entry's chip holds "Manhattan" and "New York". Without them the
-  page dropped every lead an alias or the ZIP rule placed, though the send gate
-  takes it. A push batch or saved view made before this keeps its old chip. A
+  (src/lib/hooks/use-filters.ts) holds every text a lead on the entry's places
+  can hold (`entryNames`): a Manhattan entry "Manhattan" and "New York"; an NYC
+  entry New York City, New York, Manhattan, Brooklyn, Queens, The Bronx, Bronx
+  and Staten Island, less the boroughs the client excludes (by place: "New
+  York" stays while New York City itself holds "New York" leads). The pairs
+  need no code change: they go through the gate. A push batch or saved view made
+  before this keeps its old chip (none named an NYC place on 2026-12-18). A
   rarer spelling ("New-York": 15 NY leads on 2026-12-16) is not listed.
 - **A lead's edit** (`PATCH /api/leads/edit`) reads the country text as a code
   (`countryCodeOf`: a code, name or display name of `supported_countries`, else a
   country alias): the location job writes the display name, "USA", which the
-  state lookup (codes) used to find nothing for, so a city, state or country edit
-  sent a placed lead to the Unresolved queue. A ZIP edit alone re-reads only a
-  "New York", NY lead, within its state: its codes, its texts and its
-  `location_source` stay (a company-inferred lead stays one).
+  state lookup (codes) used to find nothing for, so a city, state or country
+  edit sent a placed lead to the Unresolved queue. A ZIP edit alone re-reads
+  only a "New York", NY lead, within its state, by the lead rule: clearing its
+  ZIP puts it on Manhattan, a ZIP outside Manhattan on New York City; its codes,
+  its texts and its `location_source` stay (a company-inferred lead stays one).
 - **The company inference** (`infer-company-locations.mjs`) writes a lead
   'resolved' only with an id: a city it found with none (propagated from partial
-  leads, or cached so) is looked up as the gate reads it (`cityIdOf` in
-  lead-places.mjs, `fn_city_ids`), and stays 'partial' when the reference has
-  no such city there. Rows already in `company_locations` keep what they hold
-  (3,593 "New York" and 841 "Bronx" NY rows with no id on 2026-12-16): the
-  prepared backfill's part B sets them.
+  leads, or cached so) is looked up as a lead with no ZIP is placed (`cityIdOf`:
+  the lead rule, then `fn_city_ids`), and stays 'partial' when the reference has
+  no such city there. An AI answer "New York", NY is Manhattan with the AI's text
+  kept (`validateCity`); "New York City" and "Bronx" as `fn_city_ids` reads them,
+  in the reference's spelling. Propagation copies the company's dominant
+  location_id as it is. Rows already in `company_locations` keep what they hold:
+  the backfill's cache part moves the "New York" ones.
+- **The Unresolved queue** (`POST /api/locations/unresolved`) and the AI
+  resolver (`resolve-unresolved-locations.mjs`, both passes): a "New York"
+  variation (key "newyork") resolved to New York City in NY places each lead by
+  its own ZIP (the lead rule; `leadPlaceSql` in the queue and the resolver's
+  first pass, `zipPlace` in its per-lead pass) and keeps each lead's text (the
+  variation's when its own is blank); the queue's answer says `byZip: true`. The
+  suggestion route only names a place: unchanged. "New York City Metropolitan
+  Area" (15,429 leads), "NYC" and "New York" with no state are out of scope.
 - **AI Ark's registry keys** (`aiark_companies.place_keys`, `hq_keys`) are
-  written once, at registration: rows stored before this hold 'US|NY|newyork'
-  (346 on 2026-12-16) and 'US|NY|bronx' (5), which no New York City or The
-  Bronx entry's key equals, so the registry copy, the LinkedIn take-over and the
-  exclusion lists miss them. The prepared backfill's part C re-keys them (its
-  result equals `companyPlaceKeys` on each stored record, checked on all 351).
-- **New York City entries and the boroughs (a decision, open to the user):** an
-  entry "New York City" matches 5128581 only. A Manhattan-ZIP lead is on
-  Manhattan (5125771), so it counts for a "Manhattan" entry and not for a "New
-  York City" one, and the same holds for every lead placed in a borough
-  (Manhattan, Brooklyn, Queens, The Bronx, Staten Island; 2,718 already on
-  Manhattan before the backfill). If an NYC entry should take its boroughs:
-  `fn_city_ids` would return the borough ids with 5128581 for that entry, which
-  every caller then follows (the gate, coverage, sharing, the backfill, the
-  places feed's checks), and `cityKeyIn`/`placeKeyOf` would need the same for
-  judgePlace and AI Ark's keys.
-- **The Manhattan question (open, Spencer's call; not built):** whether a "New
-  York" lead with no ZIP counts for a client that lists "Manhattan". At stake on
-  2026-12-16: 96,863 NY leads keyed "newyork" with no ZIP (the backfill puts them
-  on New York City), and 80 more with a ZIP outside Manhattan. A yes cannot be a
-  list of ids: 5128581 also holds 10,964 leads placed there by name ("New York
-  City"), so a Manhattan entry matching 5128581 would take about 107,900 leads,
-  not 96,863. It needs the lead's own text and ZIP. Where the code would change:
-  `fn_location_entry_condition` (a Manhattan entry adding `l.location_id =
-  5128581 AND fn_city_key(l.city) = 'newyork' AND nullif(btrim(l.postal_code),
-  '') IS NULL`; it reads no text or ZIP today), so the gate and everything on
-  it: availability, auto-push, sharing's SQL, the Leads page's pairs; the
-  JavaScript that matches lead ids against `fn_city_ids`' ids
-  (`computeCoverage` in coverage.mjs, share/decide.mjs, backfill/places.mjs),
-  which would need the same text-and-ZIP test; `judgePlace`'s `cityKeyIn`
-  (client_area, client_office), where pipeline people have no ZIP, so every
-  "New York" person would count; AI Ark's keys (`placeKeyOf` 'US|NY|manhattan'
-  against `resolveOffice` 'US|NY|newyorkcity'). Unchanged by a yes:
-  `fn_city_ids` (ids only), the location job and the backfill, the places feed's
-  ref_id (it names the entry's own place), the City chip (a Manhattan entry
-  already carries "New York").
-- **AI Ark and Clay get both names (the owner's call, 2026-12-19: "New York City &
-  New York if it's a city, not a state, are both correct. Please include both."):**
-  a city entry whose key in its state is an alias's place (New York City, The
-  Bronx), written with either name, goes out under both, the reference's first:
-  AI Ark "New York City, New York" and "New York, New York" ("The Bronx, New
-  York" and "Bronx, New York"); Clay `city in ("New York City", "New York")` under
-  state New York (`location_city` alike for people; "The Bronx", "Bronx"). Places
-  left out the same way. Why: their own data often spell New York City "New York"
-  (in AI Ark's registry 346 companies held an office keyed 'US|NY|newyork' against
-  26 'US|NY|newyorkcity' on 2026-12-16; the Clay person record noted in
-  clay/map.mjs reads "New York, New York, United States"), which a search for "New
-  York City" alone can miss. A state entry (New York), Manhattan, Texas' New York
-  and every other place go out exactly as before. AI Ark documents no matching for
-  a city with its state, and how Clay's `in` reads a city waits for the pilot: not
-  checked with a live or paid call; every row is still re-checked after the pull.
-  - *One helper:* `citySpellings(country, state, city)` in geo.mjs (`CITY_ALIASES`
-    through `cityKeyIn`). `placeString` keeps `value` (the entry as written: what
-    the plans show and count) and adds `values` (every string sent). AI Ark reads
-    them through `placesFor` (filters.mjs): `buildRequests`, `buildCompanyRequests`
-    (so the tabs, top-up pulls and the LinkedIn searches built on them),
-    `placeLists`, and the LinkedIn requests' excluded-places check. Clay:
-    `placeUnits` keeps a unit's `cities` as written and adds `spellings` (only on
-    a unit with such a city), which `officePredicate` and `personPredicate` send;
-    every Clay pull, count and add is built from these plans, and run 2 sends
-    states only.
+  written once, at registration: since the code of 169 a "New York, New York"
+  office keys as 'US|NY|manhattan' (a "New York City, NY" one stays
+  'US|NY|newyorkcity'). Companies stored before (373 keyed 'US|NY|newyorkcity'
+  on 2026-12-18, no hq_keys among them) are re-keyed by the backfill's registry
+  part (about 345 gain 'US|NY|manhattan', about 26 keep 'US|NY|newyorkcity');
+  without it a Manhattan client's free copy misses them and later searches skip
+  them as bought.
+- **AI Ark and Clay get every name (the owner's calls, 2026-12-19: both names of
+  New York City, and its boroughs):** a city goes out under every name it goes
+  by and those of the places it covers (`citySpellings`, `cityNames` in geo.mjs;
+  `entryNames` in city-aliases.mjs), its own first: New York City "New York
+  City", "New York", "Manhattan", "Brooklyn", "Queens", "The Bronx", "Bronx",
+  "Staten Island"; Manhattan "Manhattan", "New York" (a "New York" person with no
+  ZIP is Manhattan's: without it answer 2 would not reach new pulls, AI Ark's
+  registry held about 345 "New York, New York" offices against 5 "Manhattan");
+  The Bronx "The Bronx", "Bronx"; any other city as written. AI Ark gets them as
+  "City, New York"; Clay `city in (...)` under state New York (`location_city`
+  alike for people). An included place goes out without any name a place the
+  client excludes goes out under (`placesFor`, `placeUnits(..., { leaveOut })`):
+  excluding Manhattan drops "Manhattan" and "New York" from an NYC entry. An
+  included place left with no name is not searched (AI Ark: a note naming it,
+  `emptiedPlaces`; Clay: `notSent`, "inside a place left out"), and with none
+  left at all the search is blocked (never a search with no place). Excluded
+  places still go out under all their names. Why: their own data often spell
+  New York City "New York" and its boroughs by name, which a search for "New
+  York City" alone can miss. AI Ark documents no matching for a city with its
+  state, and Clay's borough spellings are not verified (no Clay record held an
+  NYC place on 2026-12-18): every row is still re-checked after the pull.
   - *Limits, as sent:* AI Ark's place groups are packed from every name (950
-    bytes and 300 values each; a place's two names may fall in two groups, each
+    bytes and 300 values each; a place's names may fall in two groups, each
     its own search). The places left out are cut whole, in the rules' order, at
-    300 names (both names or neither), and `excludeLocations.sent` and the "Only
-    the first N of M excluded places are sent" note count places (the Companies
-    pull panel's "Places left out" row gives the limit as 300 names, a place sent
-    under two names counting twice). The LinkedIn excluded-places blocker
-    measures every name and says so ("(N names: a place AI Ark is sent under two
-    names counts twice)"). Clay's query length is measured on the text with both
-    names, and a city's names stay in one query when the places are split.
+    300 names (all of a place's names or none), and `excludeLocations.sent` and
+    the "Only the first N of M excluded places are sent" note count places (the
+    Companies pull panel's "Places left out" row gives the limit as 300 names,
+    a place sent under several names counting once for each). The LinkedIn
+    excluded-places blocker measures every name and says so. Clay's query
+    length is measured on the text with every name, and a city's names stay in
+    one query when the places are split.
   - *What people see:* places are counted and listed by entry (`report.locations`,
     `placeLists`, the Clay plan's places), and a note says it in plain words
-    (`bothNamesNote`): `"New York City, New York" also goes out as "New York, New
-    York", the way AI Ark often writes it: one place, searched or left out under
-    both names` (Clay's names the bare city). Report shapes are unchanged. A
-    client with no such place sends byte for byte the same requests as before
-    (test-companies A2's hashes); only the "Only the first N of M excluded places
-    are sent" note changed, and is more accurate: M counts distinct places
-    (before, the entries placed, repeats included), and the note shows only when a
-    place is really cut (before, whenever those entries passed 300).
-    `excludeLocations.total` still counts repeats.
-  - *Unchanged:* the matching. `cityKeyIn`, `placeKeyOf`, `resolveOffice`,
-    `judgePlace` (client_area, client_office) and the registry copy
-    (`companyMatch`) already read both names as one place. `companyMatch` still
-    keys the first 300 places left out, while a search cut at 300 names takes one
-    place fewer for each place among them that goes out under two names, so the
-    free copy may leave out one place more than the search did, or two with both
-    New York City and The Bronx among them.
+    (`namesNote`): `"New York City, New York" also goes out as "New York, New
+    York", the way AI Ark often writes it, and with the places it covers: ...`
+    (Clay's names the bare city). A client with no such place sends byte for
+    byte the same requests as before (test-companies A2's hashes).
+  - *Unchanged:* `companyMatch` still keys the first 300 places left out (each
+    with its parts), while a search cut at 300 names takes fewer places when
+    some go out under several names, so the free copy may leave out a few
+    places more than the search did.
   - *Spend:* a search may match more people or companies; a pull still buys at
     most its size under its brake (AI Ark: `brakeFor`, `companySpendCeiling`;
     Clay: the pull's size and the allowance), and a count costs one AI Ark credit
-    a search, where a second name can add a search by pushing a group past 950
-    bytes. A LinkedIn people run's Look reads paid Preview pages (1 credit a page)
-    up to `pages_per_search` a search, so more matches can buy more Look pages,
-    and the searches a second name can add are read the same way
-    (`peopleSpendCeiling` rises by `pages_per_search` for each; a client run's
-    step stays inside its budget by buying fewer people). A Clay count reads every
-    match up to its check-in and ceiling.
-  - *Tests:* test-aiark A1c, test-companies A1c and A6, test-linkedin A6,
-    test-clay Q5a (these checks read no database).
-- **Existing leads** are not re-read (the cron takes only leads with no state
-  code): a separate, prepared backfill sets their `location_id` (part A, 112,857
-  leads on 2026-12-16, every spelling with the key: more than the exact "New
-  York" and "Bronx" counted at first), the company cache (part B) and AI Ark's
-  registry keys (part C), each with an undo; outside the repo. A client whose
-  sheet names New York gets it on a `--client` re-sync.
-- **Deploy:** 162 first (alone it changes only accented entries), then the code,
-  then the backfill. Tests: test-client-location G and N, test-aiark C4 (needs
-  162), test-auto-push L4, test-places-feed R (every ref_id is one of the gate's
-  ids for its entry), test-linkedin B2, test-companies A6, test-client-targeting
-  (its last part writes made-up leads an alias or the ZIP rule placed: local
-  only), test-lead-places (the edit route and the inference). Until 162 is on
-  main, run them as `node scripts/fixtures/migration-162.mjs apply && ...; node
-  scripts/fixtures/migration-162.mjs back-out` under one lock: the local
-  database is shared with sessions running main's tests.
+    a search, where more names can add a search by pushing a group past 950
+    bytes. A LinkedIn people run's Look reads paid Preview pages up to
+    `pages_per_search` a search (`peopleSpendCeiling` rises by it for each added
+    search). A Clay count reads every match up to its check-in and ceiling.
+- **The places feed** (`readPlacesFeed`, `feedWithParts`): an entry with parts
+  also sends each part as a place of its own with its own ref_id, less a part
+  the client excludes or already lists; an excluded NYC sends every borough as
+  excluded. Each entry's own place and ref_id are unchanged, so only a client
+  with an NYC entry missing a borough gets a new version (one client on
+  2026-12-18, which gains Staten Island). Gmaps' town lists are gmaps-ui's own:
+  tell the gmaps session before the deploy.
+- **The Rules dialog and the Clay tab** show one line under an include place
+  with parts (`partsNote` in targeting-validate.ts): "New York City covers
+  Manhattan, Brooklyn, Queens, The Bronx and Staten Island; add one to Exclude
+  locations to leave it out." Validation is unchanged ("New York" and "New York
+  City" are both stored as New York City; "NYC" is refused as unknown).
+  `exclude_locations` is only ever written by hand: the sheet sync never writes
+  it, so an onboarding form that excludes a borough reaches the rules through a
+  person (the Rules dialog, which also locks the places from the sync). The
+  sync warns on the client's line, and on a dry run's listing, when its places
+  or exclusions cell has exclusion wording next to a borough or NYC
+  (`partExclusionWords` in targeting-answers.mjs: "except Staten Island", "no
+  Bronx", "Queens (excluded)"); no sheet text had any on 2026-12-18.
+- **Who it reaches (2026-12-18):** one active client lists New York City (with
+  Manhattan, Brooklyn, Queens and The Bronx, not Staten Island; no exclusion
+  wording in its sheet text): it gains Staten Island (3,223 contactable,
+  never-sent leads that pass its rules). One active client lists Manhattan and
+  three boroughs but not New York City: it gains the "New York" leads with no
+  ZIP on Manhattan (95,968 eligible, never sent; its Manhattan available from
+  3,174 to about 99,100), which its refill and top-up then see. No other active
+  client lists New York City or Manhattan, and none excludes an NYC place. Old
+  pipeline decisions are not re-run (18 office cells of that Manhattan client
+  judged Outside would be Inside now); re-running them is optional and unlocks
+  paid steps. If the owner reads the NYC client's missing Staten Island as an
+  exclusion, add "Staten Island, NY" to its Exclude locations in the Rules
+  dialog.
+- **The stored rows (answer 2): `scripts/backfill-nyc-manhattan.mjs`,** three
+  parts, each its own go, each a dry run (counts and shapes only, never a name;
+  it prints the `--expect` to give), an apply in batches (FOR UPDATE SKIP LOCKED
+  in key order; a batch writes exactly the rows it locked or rolls back; refused
+  unless `--expect` is the number it would write now; the ids or keys of each
+  batch written to a new undo file before it commits) and an undo (only what
+  the file lists and is still as the apply left it). Each part refuses unless
+  162 and 169 are applied.
+  - *leads:* on New York City in US NY, 'resolved', city keyed "newyork", ZIP
+    blank -> Manhattan; only location_id changes (updated_at moves by its
+    trigger): the text, codes, status and location_source stay. Read from
+    production 2026-12-18: 111,898 (97,937 from their own text, 13,961
+    company-inferred; 100,733 contactable); left on New York City 11,461 written
+    "New York City" and 80 "New York" with another ZIP (10 Brooklyn, 6 Queens, 1
+    Bronx, 63 other).
+  - *cache:* `company_locations` on New York City in US NY, city keyed
+    "newyork" -> Manhattan (3,593 rows, all propagation; the 1,423 "New York
+    City" rows stay).
+  - *registry:* `aiark_companies` keyed 'US|NY|newyorkcity' get the keys the code
+    gives each stored record (`companyPlaceKeys`, `companyHqKeys`; hq_keys left
+    NULL when NULL); only a company whose keys change by losing
+    'US|NY|newyorkcity' and gaining 'US|NY|manhattan' is written, guarded by its
+    old keys; any other difference is left alone and counted (373 keyed).
+  - The cohort is larger than the "~96.9k" the question quoted (that was the
+    12-16 count, before new leads and without the company-inferred ones): the
+    dry run gives the number at run time. Undo the leads part before the
+    2026-12-17 backfill's undo, which skips leads this one moved.
+- **Deploy (each step its own go):** 0. the push: nyc-spellings and
+  nyc-boroughs to main together (the web app deploys itself). 1. Migration 169
+  in the Supabase SQL editor: first its read-only md5 check (162's,
+  `369112f47e5c59f8b90a4daafaf4b24c`), then the file (its end check rolls back
+  on any mismatch); read-backs and the back-out are in its comment. 2. Tell the
+  gmaps session (the feed adds Staten Island to one client's places, its
+  version moves once). 3. Deploy Latest Commit for every worker that runs
+  changed code: location-worker, enrich-worker, client-sync, targeting-worker,
+  topup-worker, backfill-worker (coverage, sharing and the database backfill
+  call `fn_entry_city_ids`, so 169 comes first); check that the next
+  location-worker run puts new "New York", NY leads with no ZIP on 5125771. 4.
+  The leads part: `--dry-run`, then `--apply --expect=N --undo-file=F`
+  off-peak (about 56 batches of 2,000). 5. The cache part, the same way (one
+  batch). 6. The registry part, the same way. 7. Coverage: the next client-sync
+  run (6-hourly) or a refresh. 8. Optional: re-run the old Outside office cells.
+- **Tests:** test-client-location G (162) and H (169: applied twice, the table is
+  `CITY_PARTS`, `fn_entry_city_ids`, the gate's text for an NYC entry included,
+  excluded and with an excluded borough, eligibility conditions, server-only,
+  the back-out rolled back; the Rules dialog's line) and N (the sheet sync's
+  borough warning); test-targeting-answers (`partExclusionWords`); test-aiark A1c
+  (names, subtraction, emptied places, limits) and C4 (the location job, the
+  gate and `judgePlace` agree for every person: boroughs, an excluded Staten
+  Island, an excluded Manhattan; a Manhattan client takes "New York" people);
+  test-auto-push L4 (no ZIP and spaces only: Manhattan; 11201: New York City);
+  test-lead-places (the edit, the inference with its AI pass from a stub, the
+  queue's save, the resolver from a stub, the backfill's leads and cache parts);
+  test-client-targeting (the chip and the pairs for NYC, Manhattan and excluded
+  boroughs); test-places-feed R and P (the parts with their ref_ids);
+  test-companies A1c, A6 (office keys, `placeKeysOf`, `companyMatch`) and R1
+  (the backfill's registry part); test-linkedin A6 and A9 (names, narrowing);
+  test-clay Q5a; test-sharing I and test-backfill N (`matchPlace`, own and
+  covered ids, windows); test-topup C1b (coverage of an NYC entry). Until 169 is
+  on main, run them with 169 applied and backed out around each suite, under
+  one lock (`node scripts/fixtures/migration-169.mjs apply && ...; node
+  scripts/fixtures/migration-169.mjs back-out`): the local database is shared
+  with sessions running main's tests.
 
 ## Client locations apply as city+state PAIRS (2026-08-19)
 
@@ -4936,8 +5055,8 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   `enrich_tables.template` (`companies_v1`; one template table per client and kind)
   and the `registry` source kind are new too.
 - **The request** (`buildCompanyRequests`, `scripts/lib/aiark/company-filters.mjs`):
-  one search per group of places (950 bytes, 300 values each; New York City and The
-  Bronx under both their names: see "New York, the Bronx and accents"), with the excluded
+  one search per group of places (950 bytes, 300 values each; New York City under all its
+  names and its boroughs', The Bronx under both: see "New York, the Bronx and accents"), with the excluded
   places and the same company filters people searches send (`accountFilters()` in
   `filters.mjs`: saved size bands and industries, or a cleaning client's defaults;
   cleaning company types; the exclusion terms as company keywords, 1,900 bytes).
@@ -6184,8 +6303,8 @@ spends nothing.
     to find and to leave out, and splits the entries that can't be placed in two: places
     not searched, and places to leave out that are not sent as left out. The place lists
     come from `placeLists(targeting, geo)` (scripts/lib/aiark/filters.mjs; a place sent
-    under two names, New York City or The Bronx, is listed once and the plan's note
-    names both), which
+    under several names, New York City (with its boroughs) or The Bronx, is listed once and the plan's note
+    names them all), which
     `companyPlanView` (`placeList`, `excludePlaceList`) and the AI Ark tab's `planView`
     (`placeList`, its Locations row, with the entries that can't be placed listed in full
     there too) add for the page only: the builders' own answers don't
@@ -6946,8 +7065,8 @@ needs company pulls and the Clay searches switched on, and the client on both li
   `fields.mjs`, pinned from Clay's reference: 457 industries, the 9 size buckets, the
   8 company types, the countries). One `select from companies where ...`: the head office
   in the places (`locations.any(is_headquarters = true and (country_name ... and
-  state_or_province ... and city in (...)))`, cities grouped by state, New York City and
-  The Bronx under both their names (see "New York, the Bronx and accents"); the state's full
+  state_or_province ... and city in (...)))`, cities grouped by state, New York City under all
+  its names and its boroughs', The Bronx under both (see "New York, the Bronx and accents"); the state's full
   name from the geo reference); `not locations.any(...)` for the client's places left
   out; `industry in (...)` in Clay's spelling (an AI Ark value is Clay's name matched
   ignoring case and "&", with LinkedIn's other name of the same industry when Clay lists
@@ -7158,8 +7277,8 @@ good lead yet" is run 2, in the next part.
   (`titlesByRole`: facility and office, then operations, then owner or CEO, then the
   other titles; one query with every title when the tracks are missing), read in that
   order until the pull has its size. Each: `select from people where` the person's own
-  place (`location_country`, `location_state`, `location_city`, New York City and The
-  Bronx under both their names; the places left out
+  place (`location_country`, `location_state`, `location_city`, New York City under all its
+  names and its boroughs', The Bronx under both; the places left out
   under `not`), then one `experiences.any(is_current = true and ...)` holding every
   condition about the current job (so Clay returns the job it matched): the role's
   titles (SMART `is_similar_to`, WORD `contains` with Clay's " (General)" dropped and
