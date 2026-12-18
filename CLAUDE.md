@@ -303,7 +303,8 @@ CLIENTS_SHEET_ID              # client-groups workbook ("Sheet1" = the two group
 CLIENT_TRACKER_SHEET_ID       # the onboarding workbook: its "Onboarding Form Responses" tab IS the client list — needed by the WEB service too
 ONBOARDING_SHEET_ID           # optional; Groups-tab workbook for /api/clients/sync-groups
 CLIENT_SYNC_MAX_REMOVALS      # optional; how many clients one client sync may remove (default 25)
-TAXONOMY_SHEET_ID             # category taxonomy workbook
+TAXONOMY_SHEET_ID             # category taxonomy workbook; needed on client-sync once it runs client-sync-cron (G4: its taxonomy step)
+TAXONOMY_MAX_REMOVALS         # optional; how many marked families one taxonomy sync may unmark (default 5)
 PUSH_RATE / PUSH_CONCURRENCY / PUSH_CLAIM_BATCH / PUSH_BATCH_FOCUS / PUSH_REFRESH_MS
                               # push-worker throughput knobs (see Push throughput)
 SHARE_PUSH_KEY                # overlap sharing: Bearer key of POST /api/sharing/push/auto, on the web service AND
@@ -549,7 +550,17 @@ src/components/client-runs/                - Step 3: Run now and its confirm, th
 ── The places feed for the GMaps scraper (no migration, 2026-12-14; terms 2026-12-15) ──
 src/app/api/targeting/places/route.ts      - GET: every client's places and terms for gmaps-ui (Bearer PLACES_FEED_KEY, outside the session middleware, read only)
 src/lib/targeting/places-feed.ts           - The feed: one read of client_targeting, one geo lookup for every ref_id, each client's version, terms and terms_version
-scripts/test-places-feed.mjs               - Local checks for the feed (the key, the shape, ref_id, the version, the terms, read only, the middleware)
+scripts/test-places-feed.mjs               - Local checks for the feed (the key, the shape, ref_id, the version, the terms, the categories, read only, the middleware)
+
+── Onboarding categories in the places feed (G4, Gmaps' C12; migration 168, 2026-12-18; see the section of that name) ──
+supabase/migrations/168_target_categories.sql - client_targeting.target_categories, lead_categories' family marker (placeholder number)
+scripts/fixtures/migration-168.mjs         - apply, back-out and status of 168 on the shared local test database
+scripts/lib/target-categories.mjs          - The categories' pure rules: a reply's list, each client's plan, the stored value, a target-only edit, the families
+scripts/sync-taxonomy-from-sheet.mjs       - The "Category:" families into lead_categories, marked, in one transaction (nothing deleted by default)
+scripts/client-sync-cron.mjs               - client-sync's firing: the taxonomy sync, then the client and targeting syncs and the refreshes
+scripts/test-target-categories.mjs         - The sync's categories paths, the AI stubbed (needs 168)
+scripts/test-taxonomy-sync.mjs             - The taxonomy sync and the runner, Google stubbed, in a rolled-back transaction
+scripts/fixtures/chat-stub.mjs             - The OpenAI chat completions stand-in the targeting sync's suites share
 
 ── The one pull on the Clay tab, and the Maps pull (C2 and C5, 2026-12-17; no migration: 161 holds both; see the section of that name) ──
 scripts/lib/client-runs/pull.mjs           - The pull's steps, its plan (planPull: each stage's share, size, run/wait/skip and why), the first-pass counts, run 2 after run 1
@@ -2846,6 +2857,12 @@ side but uses it only to keep a category out of `exclude_industries`.
 Neither ever gated pushes. The only behaviour change: selecting a client on the
 Leads page no longer pre-fills the Category-search filter.
 
+Since G4 (migration 168) the include side has a home of its own for the places feed:
+`client_targeting.target_categories` ("Onboarding categories in the places feed"
+below). It is never written into `include_industries`, `include_keywords` or
+`include_terms`: the Rules dialog copies `include_industries` into `include_terms`
+when that is empty, and `include_terms` gates the pipeline (`client_inclusions`).
+
 ## Sheet non-answers never change a client's rules (2026-11-20)
 
 A blank or non-answer cell in the onboarding sheet ("N/A", "none", "Already
@@ -3180,12 +3197,16 @@ is in `src/lib/targeting/places-feed.ts`.
   read: 500 with no detail (the log has it). Every answer is `Cache-Control:
   no-store`.
 - **Read only:** one READ ONLY transaction with `SET LOCAL statement_timeout =
-  '15s'`, holding three SELECTs: the flip setting (`enrich_settings` row
-  `places_feed`), client_targeting (its places and terms in the one read), then one
-  geo lookup for every city at once. Nothing writes.
+  '15s'`, holding four SELECTs: the flip setting (`enrich_settings` row
+  `places_feed`), client_targeting (its places, terms and, since G4, its
+  `target_categories`, read through `to_jsonb` so a database without 168 reads every
+  client as not_parsed), lead_categories (each name and whether it is a family:
+  `on_category_tab`, 168), then one geo lookup for every city at once. Nothing writes.
 - **Payload:** `{generated_at, clients: [{tag, updated_at, sheet_synced_at, locked,
   version, countries, places, exclude_places, terms_version, terms_rule,
-  exclude_terms, include_terms}]}`. It lists every client_targeting row in tag order (byte
+  exclude_terms, include_terms, categories_version, categories_status, categories,
+  categories_text}]}` (the last four since G4: "Onboarding categories in the places
+  feed" below; nothing before them changed). It lists every client_targeting row in tag order (byte
   order), including a client with `places: []` or no terms. `locked` is
   `locations_locked` (places edited by hand, which the sheet sync leaves alone).
   `countries` are trimmed, upper case, once each, sorted. A place is `{country,
@@ -3267,7 +3288,8 @@ is in `src/lib/targeting/places-feed.ts`.
   node scripts/test-places-feed.mjs`, under the shared local-database lock (local
   database only, geo reference and 162 loaded; made-up `PFTEST_` clients and terms,
   removed at the end; the `places_feed` setting taken away for the run and put
-  back exactly; no network; 96 checks, a few seconds). It covers the key
+  back exactly; no network; 137 checks with 168 applied, 115 without it, a few
+  seconds). It covers the key
   (503, 401, 200), the shape, ref_id (US, Canada, accents, St./Saint, shared
   names, unknown, state, country, New York and the Bronx, and every city's ref_id
   one of the send gate's ids for its entry), the locked flag, the version, exclude_places,
@@ -3277,8 +3299,122 @@ is in `src/lib/targeting/places-feed.ts`.
   terms_rule and its flip setting (`"contains"` with no setting and no
   terms_version moved by the field, the flip moving every one and nothing else,
   unknown values, the undo, the rule's number against `WHOLE_WORD_MAX`), read only
-  (exactly three SELECTs, the terms in the client_targeting one), a failed read
-  (the setting's too), and the middleware exclusion.
+  (exactly four SELECTs, the terms and the categories in the client_targeting one,
+  lead_categories next), a failed read (the setting's and lead_categories' too), the
+  middleware exclusion, and since G4 its part G: the categories in each status, a
+  stored name in another case sent in the family's spelling, an unmarked or unknown
+  name left out and counted, a family respelled or unmarked, categories_version
+  against what is sent, and the 12 older keys byte-identical while categories move.
+
+## Onboarding categories in the places feed (G4, Gmaps' C12; migration 168, 2026-12-18)
+
+gmaps-ui plans each client's Maps searches from categories. Since G4 the places feed
+carries the categories each client asked for on the onboarding sheet ("Target
+industries", column L), as the taxonomy's families, so gmaps-ui no longer has to
+guess. The contract was agreed with the Gmaps session on 2026-12-18.
+
+- **The feed's four keys**, appended after `include_terms` (nothing before them
+  changed, and neither `version` nor `terms_version` reads them):
+  - `categories_version`: the first 16 hex of the sha256 of JSON `{categories,
+    categories_status}` as sent, keys in that order. Empty states: not_parsed
+    `722d712ef5dd681b`, no_answer `f9b88b95832648cd`, ok with [] `1095bca31c3cc766`.
+  - `categories_status`: `ok` (the last successful include pass's list; a later failed
+    pass keeps it, and so does a target cell that later gives no answer: "no answer,
+    no change"), `no_answer` (the target cell has never held a real answer since the
+    include pass first ran for the client), `not_parsed` (no pass has succeeded yet,
+    the sync's `pending`, no onboarding-sheet row, a value the sync never writes, or
+    no lead_categories row marked as a family yet: then every client).
+  - `categories`: the stored names, each matched case-insensitively to a family (a
+    lead_categories row marked `on_category_tab`) and sent in its current spelling;
+    a name that is no family now is left out and counted in a counts-only log line;
+    each once, code-unit order. [] unless `ok`.
+  - `categories_text`: the target answer the list was made from, when `ok`; null
+    otherwise. It can lag the sheet after a failed pass: it always shows the text the
+    list came from. In no version.
+  - `categories_unmatched` is not sent (it would change the AI prompt the exclusions
+    share). gmaps-ui reads it as [].
+- **Storage** (migration 168): `client_targeting.target_categories jsonb`, NULL until
+  a pass: `{status: ok | no_answer | pending, categories, text, exclusion, at, model}`
+  (`pending`: tried and failed with nothing stored before; retried every run; sent as
+  not_parsed). `text` and `exclusion` are the cells it was made from (said(L), said(M)),
+  the change key, kept apart from `sheet_raw` (which advances only when every pass
+  succeeds). A CHECK allows exactly those three statuses with a categories array.
+  `lead_categories.on_category_tab` (boolean, false by default) and
+  `category_tab_read_at` mark the families, with a unique index on `lower(name)` among
+  marked rows.
+- **The targeting sync** (`scripts/sync-client-targeting-from-sheet.mjs`, helpers in
+  `scripts/lib/target-categories.mjs`):
+  - Pass B now also runs for every client with a real target answer, whatever its
+    exclusion answer; a client that is only here for its categories uses the reply's
+    exclude side only to subtract (`categoriesFromReply`), never to write exclusions.
+  - A client's list is recomputed only when its target or exclusion text differs from
+    the stored copy (`categoriesPlan`): a locations-only edit never re-parses it.
+  - A target-only edit (sheet_raw's exclusion and locations unchanged) runs only the
+    categories pass: no places or exclusion call, so places and terms never churn;
+    `sheet_raw.target` advances only when its categories were written. `--force`,
+    `--client` and a Sync-rules job keep the full re-parse.
+  - Categories are written by their own compare-and-set UPDATE after the upsert,
+    never touching `updated_at`, `sheet_synced_at`, `source`, places, exclusions or
+    any `include_*`: `updated_at` is the AI Ark rules version, the top-up's and the
+    database backfill's trigger and the Location tab's version.
+  - A failed categories pass never holds `sheet_raw` back (that would re-run places
+    and exclusions next time).
+  - A list holds only families once any row is marked (`familyLookup`); Pass B's prompt
+    and the exclusions keep every name.
+  - An unchanged client with nothing stored is left to the backfill
+    (`--categories-only`), so the cron never backfills on its own.
+  - Flags: `--categories-only` (the include-only backfill: Pass B for every client
+    whose list is stale, nothing else written; works with `--dry-run` and `--client`),
+    `--recompute-categories` (every real target answer parsed again, e.g. after a
+    taxonomy change).
+  - The Sync-rules revert restores `target_categories` only from a snapshot row that
+    has it, as SQL NULL for a null.
+- **The taxonomy sync** (`scripts/sync-taxonomy-from-sheet.mjs`; its header has the
+  rules): only tabs whose raw title starts exactly "Category:" are families (near
+  misses warned), "(n)" overflow tabs fold into their family, the base tab's spelling
+  wins and a case-only rename keeps the row's id; one transaction under an advisory
+  lock marks the families and unmarks the rest; nothing is deleted or pruned unless
+  `--replace` (and `--prune`) is run by hand; guards: no family, or more than 5 marked
+  families unmarked in one run (`--max-removals` / `TAXONOMY_MAX_REMOVALS`). Before 168
+  it writes the families without the marker.
+- **Its schedule:** `scripts/client-sync-cron.mjs` (`npm run client-sync-cron`) runs
+  the taxonomy sync first (killed after 5 minutes; its failure never stops the rest),
+  then `sync-clients`, `sync-targeting`, `coverage-refresh` and `filter-cache-refresh`
+  chained as `&&` chains them, one summary line, exit 1 if any step failed. client-sync's
+  start command is switched to it as a deploy step (below), after comparing the live
+  command; until then the table above is what runs.
+- **Migration 168** (`supabase/migrations/168_target_categories.sql`, a placeholder
+  number: at the push, renumber the file, its messages, `scripts/fixtures/migration-168.mjs`
+  and every "168" here to the next free number on main). One transaction (lock_timeout
+  5 s), safe to run twice (a second run takes no table lock), additive only (no row
+  written or rewritten), an end check that rolls everything back unless it holds, the
+  back-out in its comment (only once no running code reads the columns).
+- **Deploy order** (each with a go):
+  1. Read-only pre-checks: lead_categories' names and any pair that differs only by
+     case; client_targeting's count; a fingerprint of every client's places, terms,
+     `updated_at` and `sheet_synced_at`.
+  2. Migration 168 in the SQL editor.
+  3. The push (web, client-sync and targeting-worker on the same commit). The feed sends
+     not_parsed for every client; the 12 older keys are unchanged.
+  4. `TAXONOMY_SHEET_ID` on client-sync (the status session copies gmaps-UI's
+     `GOOGLE_SHEET_KEYWORDS`, with the owner's OK); the taxonomy sync's `--dry-run`,
+     then one real run (marks the families).
+  5. client-sync's start command to `npm run client-sync-cron`, after comparing the live
+     command.
+  6. The include-only backfill: `node scripts/sync-client-targeting-from-sheet.mjs
+     --categories-only --dry-run`, then for real (about 16 Pass B calls, cents); the
+     fingerprint must be identical after; read the status counts. It lands before
+     gmaps-ui switches its CATEGORIES_SOURCE on.
+  7. Tell the Gmaps session.
+- **Tests** (local database only, under the shared lock; the AI and Google stubbed):
+  `scripts/test-target-categories.mjs` (82 checks, needs 168: the migration twice and
+  its back-out, every path of the sync: a real target with no exclusion answer,
+  non-answers, a failed pass, locations-only, target-only, exclusion-only, the backfill,
+  the dry run, nothing else reached), `scripts/test-taxonomy-sync.mjs` (125 checks:
+  the filter, overflow, casing, renames by id, the guards, the marker with and without
+  168, the runner; all inside one rolled-back transaction), `scripts/test-places-feed.mjs`
+  part G, `scripts/test-targeting-answers.mjs` (the pure helpers),
+  `scripts/test-client-location.mjs` (the sync's earlier paths, unchanged).
 
 ## New York, the Bronx and accents (migration 162, 2026-12-16)
 
