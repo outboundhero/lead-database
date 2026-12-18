@@ -15,8 +15,9 @@
 // aliases, accents; scripts/fixtures/migration-162.mjs applies it) must be in the
 // local database. Migration 168 (client_targeting.target_categories and
 // lead_categories.on_category_tab) is read when it is there, and G and J then
-// check the categories in full; until 168 is on main, apply it for the run and
-// back it out after, under the same lock (scripts/fixtures/migration-168.mjs).
+// check the categories in full; until the shared database keeps 168 applied,
+// apply it for the run and back it out after, under the same lock
+// (scripts/fixtures/migration-168.mjs).
 // Without it they check the read before 168: every client not_parsed, the log
 // line saying why, an old snapshot's revert. Nothing here reaches a network:
 // fetch is replaced and refuses every address. The routes run for real through

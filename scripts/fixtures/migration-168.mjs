@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Migration 168 (G4: client_targeting.target_categories, the onboarding
 // categories the places feed sends, and lead_categories' "Category:" tab
-// marker; a placeholder number) on the shared LOCAL test database (127.0.0.1
-// only), until 168 is on main. Other sessions share the database and run
-// main's tests, so 168 is applied only for this branch's runs and backed out
-// after, under the same lock (the g4 gate does it around every suite):
+// marker) on the shared LOCAL test database (127.0.0.1 only), until the
+// shared database keeps 168 applied. Other sessions share the database and
+// run main's tests, so 168 is applied only for this branch's runs and backed
+// out after, under the same lock (the g4 gate does it around every suite):
 //
 //   lockf -k <the local-db lock> sh -c 'node scripts/fixtures/migration-168.mjs apply &&
 //     node scripts/test-places-feed.mjs; node scripts/fixtures/migration-168.mjs back-out'

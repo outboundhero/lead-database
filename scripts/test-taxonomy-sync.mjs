@@ -14,11 +14,11 @@
 //   lockf -k -t 3600 <the lock file> node --env-file=.env.local scripts/test-taxonomy-sync.mjs
 //   node scripts/test-taxonomy-sync.mjs --no-database    (parts F and C only: no database, no network)
 //
-// With or without migration 168 (a placeholder number) in the local database: a part that needs the
-// marker and finds it missing applies 168 inside its transaction (the file found by its name, so a
-// renumber does not matter), and part W takes the marker columns out inside its transaction when they
-// are there. So the suite makes the same checks with 168 applied (the g4 gate applies it) and without
-// (the gate's NO168=1), and never changes the schema for good.
+// With or without migration 168 in the local database: a part that needs the marker and finds it
+// missing applies 168 inside its transaction (the file found by its name), and part W takes the marker
+// columns out inside its transaction when they are there. So the suite makes the same checks with 168
+// applied (the g4 gate applies it) and without (the gate's NO168=1), and never changes the schema for
+// good.
 //
 // Nothing here reaches a network: fetch answers a made-up Google token address and the Sheets API from
 // stubs and refuses every other address; the service account's key is made here. The runner's steps

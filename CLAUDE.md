@@ -639,7 +639,7 @@ scripts/test-facebook.mjs                  - Checks with no database: the helper
 
 ```
 ── Onboarding categories in the places feed (G4, Gmaps' C12; migration 168, 2026-12-18; see the section of that name) ──
-supabase/migrations/168_target_categories.sql - client_targeting.target_categories, lead_categories' family marker (placeholder number)
+supabase/migrations/168_target_categories.sql - client_targeting.target_categories, lead_categories' family marker
 scripts/fixtures/migration-168.mjs         - apply, back-out and status of 168 on the shared local test database
 scripts/lib/target-categories.mjs          - The categories' pure rules: a reply's list, each client's plan, the stored value, a target-only edit
 scripts/sync-taxonomy-from-sheet.mjs       - The "Category:" families into lead_categories, marked, in one transaction (nothing deleted by default)
@@ -3393,12 +3393,10 @@ guess. The contract was agreed with the Gmaps session on 2026-12-18.
   Performance batch 1 notes put `filter-cache-refresh` last. If the live command differs
   from the runner's steps, make `STEPS` (and its header) match it first, then set the table's
   row to `npm run client-sync-cron`.
-- **Migration 168** (`supabase/migrations/168_target_categories.sql`, a placeholder
-  number: at the push, renumber the file, its messages, `scripts/fixtures/migration-168.mjs`
-  and every "168" here to the next free number on main). One transaction (lock_timeout
-  5 s), safe to run twice (a second run takes no table lock), additive only (no row
-  written or rewritten), an end check that rolls everything back unless it holds, the
-  back-out in its comment (only once no running code reads the columns).
+- **Migration 168** (`supabase/migrations/168_target_categories.sql`). One transaction
+  (lock_timeout 5 s), safe to run twice (a second run takes no table lock), additive only
+  (no row written or rewritten), an end check that rolls everything back unless it holds,
+  the back-out in its comment (only once no running code reads the columns).
 - **Deploy order** (each with a go):
   1. Read-only pre-checks: lead_categories' names and any pair that differs only by
      case; client_targeting's count; a fingerprint of every client's places, terms,
