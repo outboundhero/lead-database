@@ -14,10 +14,11 @@
 //
 // Migration 139 must be in the local database. Nothing here reaches a network:
 // fetch is replaced, OpenAI's chat answers come from a stub (the sync's three
-// passes), every other address is refused and counted. The routes run for real
-// through the TypeScript loader (scripts/fixtures/test-support.mjs), with
-// stand-ins for the session, the audit log and the Supabase clients the
-// targeting route's GET uses (its GET is not run here).
+// passes; scripts/fixtures/chat-stub.mjs), every other address is refused and
+// counted. The routes run for real through the TypeScript loader
+// (scripts/fixtures/test-support.mjs), with stand-ins for the session, the
+// audit log and the Supabase clients the targeting route's GET uses (its GET
+// is not run here).
 //
 //   G. migration 162 applied twice: fn_city_key is the JavaScript city key,
 //      geo_city_aliases is CITY_ALIASES (scripts/lib/city-aliases.mjs),
@@ -55,6 +56,7 @@ import pg from "pg";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
+import { installChatStub } from "./fixtures/chat-stub.mjs";
 import { backOutStatements, ENTRY_066_MD5 } from "./fixtures/migration-162.mjs";
 import { CITY_ALIASES, MANHATTAN_ID } from "./lib/city-aliases.mjs";
 import { cityKey } from "./lib/aiark/geo.mjs";
@@ -98,36 +100,10 @@ const varLogsOf = (tag) => all(`SELECT name, action, before_value, after_value, 
 
 // ── The network: OpenAI's chat answers for the sheet sync, nothing else ─────
 
-// exclusionReply: the exclusion pass's answer when set; categoriesDrop: tags the categories answer leaves out (a failed pass).
-const ai = { calls: { location: 0, categories: 0, exclusion: 0 }, locationAsked: [], refused: 0, onLocation: null, locationReply: "illinois: decatur, peoria", exclusionReply: null, categoriesDrop: null };
-globalThis.fetch = async (input, init = {}) => {
-  const u = new URL(typeof input === "string" ? input : input.url);
-  if (u.hostname === "api.openai.com" && u.pathname === "/v1/chat/completions") {
-    const body = JSON.parse(String(init.body ?? "{}"));
-    const msgs = Array.isArray(body.messages) ? body.messages : [];
-    let content;
-    if (msgs[0]?.role === "system") {
-      ai.calls.categories++;
-      ai.categoriesBody = body;
-      const tags = [...String(msgs[1]?.content ?? "").matchAll(/^([A-Z0-9_&-]+):$/gm)].map((m) => m[1]);
-      content = JSON.stringify(Object.fromEntries(tags.filter((t) => !ai.categoriesDrop?.has(t)).map((t) => [t, { include: [], exclude: [] }])));
-    } else if (String(msgs[0]?.content ?? "").includes("inclusion-location list")) {
-      ai.calls.location++;
-      ai.locationAsked.push(String(msgs[0].content));
-      await ai.onLocation?.(String(msgs[0].content));
-      content = ai.locationReply;
-    } else {
-      ai.calls.exclusion++;
-      content = ai.exclusionReply ?? "restaurant, restaurants, xq2 diner";
-    }
-    return new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  }
-  ai.refused++;
-  throw Object.assign(new TypeError("fetch failed: this test allows no network"), { cause: { code: "ECONNREFUSED" } });
-};
+// The stub of scripts/fixtures/chat-stub.mjs (shared with scripts/test-target-categories.mjs): the categories pass
+// answers {include: [], exclude: []} for every tag. exclusionReply: the exclusion pass's answer when set;
+// categoriesDrop: tags the categories answer leaves out (a failed pass).
+const ai = installChatStub();
 
 /** What fn printed (console.log, warn and error), as one text. */
 async function captured(fn) {

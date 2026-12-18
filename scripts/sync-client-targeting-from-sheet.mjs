@@ -34,6 +34,19 @@
 // hand)". Its terms, sheet_raw and sheet_synced_at are written as for any
 // client. "Follow the sheet again" unlocks it and forgets the stored places
 // text, so the next run reads its places from the sheet.
+// The onboarding categories (migration 168, G4): col L is also matched to
+// lead_categories names and stored in client_targeting.target_categories, which
+// the places feed sends to gmaps-ui (never in the include lists above; the
+// value and its rules are in scripts/lib/target-categories.mjs). Pass B is asked
+// for every client whose categories are to be made, whatever its exclusion
+// says, and the same reply's exclude side is taken out of the list. The value is
+// written by a compare-and-set statement of its own after the row's write, so it
+// never moves updated_at or sheet_synced_at, and a failed category pass never
+// holds sheet_raw back. A change to the target cell alone parses no places or
+// exclusions: only the categories are made, and sheet_raw's target moves on
+// with them (--force, --client and a job's tags still parse in full). Answers
+// that did not change are never parsed again unless --recompute-categories.
+// Before 168 is applied the run is as it was, with one line saying so.
 //
 // Env: GOOGLE_SERVICE_ACCOUNT_B64, DATABASE_URL, OPENAI_API_KEY,
 //      ONBOARDING_SHEET_ID (defaults to the known onboarding sheet)
@@ -42,11 +55,17 @@
 //   npm run sync-targeting -- --dry-run    # read + report, no AI, no writes
 //   npm run sync-targeting -- --client JV  # one client (implies --force)
 //   npm run sync-targeting -- --force      # re-parse everyone
+//   npm run sync-targeting -- --categories-only       # the categories alone, of every client with
+//                                                     # rules whose answers moved or that has none yet
+//                                                     # (the backfill): no places or exclusion pass, no
+//                                                     # other column written; with --dry-run and --client too
+//   npm run sync-targeting -- --recompute-categories  # make every client's categories again
 
 import crypto from "node:crypto";
 import fs from "node:fs";
 import pg from "pg";
 import { cleanKeywords, echoesExample, exampleItems, EXCLUDE_KEYWORDS_MAX, isNonAnswer, said } from "./lib/targeting-answers.mjs";
+import { categoriesPlan, categoriesValue, familyLookup, targetOnlyChange } from "./lib/target-categories.mjs";
 
 // Load .env.local when present (local runs); Railway provides real env vars.
 try {
@@ -62,6 +81,10 @@ const ONLY_CLIENT = (() => {
   const i = process.argv.indexOf("--client");
   return i >= 0 ? String(process.argv[i + 1] ?? "").trim().toUpperCase() : null;
 })();
+// The categories (168): --categories-only makes them alone (the include-only
+// backfill), --recompute-categories parses every real target answer again.
+const CATEGORIES_ONLY = process.argv.includes("--categories-only");
+const RECOMPUTE_CATEGORIES = process.argv.includes("--recompute-categories");
 
 // --serve: stay up, claim queued targeting_sync_jobs rows and run them, so the
 // Clients page can start a sync that survives the browser tab closing. One job
@@ -71,7 +94,9 @@ const POLL_MS = Number(process.env.TARGETING_POLL_MS) || 5000;
 
 // Progress for the row the UI polls. All writes are best-effort — losing a
 // progress update must never abort a sync that is otherwise working.
-const JOB = { id: null, total: 0, processed: 0, synced: 0, failed: 0, pool: null };
+// Exported for scripts/test-target-categories.mjs, which runs a job's write path
+// (its snapshot) against a made-up job row; serve() is its only other writer.
+export const JOB = { id: null, total: 0, processed: 0, synced: 0, failed: 0, pool: null };
 async function jobSet(fields) {
   if (!JOB.id || !JOB.pool) return;
   const keys = Object.keys(fields);
@@ -713,12 +738,20 @@ async function main(job = null) {
  * main() calls it with the onboarding sheet; the tests call it with made-up
  * rows and a stubbed fetch. A client whose places are locked (edited by hand,
  * migration 139) gets no location pass, and the write keeps its places.
+ * Each client takes one path (168): full (places, exclusions and the row's
+ * write, as before), target-only (only its target cell moved: its categories,
+ * and sheet_raw's target with them), categories-only (its categories alone:
+ * a stale stored value, or --categories-only), or none.
  *
  * @param {import("pg").Pool} pool
  * @param {Map<string, { tag: string, target: string, exclusion: string, locations: string }>} sheetClients
- * @param {{ job?: { client_tags?: string[] } | null, dry?: boolean, force?: boolean, onlyClient?: string | null }} [opts]
+ * @param {{ job?: { client_tags?: string[] } | null, dry?: boolean, force?: boolean, onlyClient?: string | null,
+ *   categoriesOnly?: boolean, recomputeCategories?: boolean }} [opts]
  */
-export async function syncSheetClients(pool, sheetClients, { job = null, dry = DRY, force = FORCE, onlyClient = ONLY_CLIENT } = {}) {
+export async function syncSheetClients(pool, sheetClients, {
+  job = null, dry = DRY, force = FORCE, onlyClient = ONLY_CLIENT,
+  categoriesOnly = CATEGORIES_ONLY, recomputeCategories = RECOMPUTE_CATEGORIES,
+} = {}) {
   {
     const { rows: tagRows } = await pool.query(`SELECT tag, client_type FROM client_tags`);
     const knownTags = new Set(tagRows.map((r) => r.tag));
@@ -750,10 +783,12 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
     // Change detection vs stored sheet_raw. Full rows are fetched so a failed
     // AI pass can fall back to the client's existing values instead of [].
     // locations_locked (139) is read through to_jsonb, so a run before 139 reads every client as not locked.
+    // target_categories (168) the same way: a run before 168 reads every client as having none.
     const { rows: existing } = await pool.query(
       `SELECT client_tag, countries, include_locations, include_industries, include_keywords,
               exclude_industries, exclude_keywords, exclude_terms, sheet_raw,
-              coalesce((to_jsonb(t) ->> 'locations_locked')::boolean, false) AS locations_locked
+              coalesce((to_jsonb(t) ->> 'locations_locked')::boolean, false) AS locations_locked,
+              to_jsonb(t) -> 'target_categories' AS target_categories
          FROM client_targeting t`);
     const existingByTag = new Map(existing.map((r) => [r.client_tag, r]));
     // Places edited by hand (139): never re-parsed, never written by this run.
@@ -766,11 +801,71 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
       const want = new Set(job.client_tags.map((t) => String(t).toUpperCase()));
       changed = clients.filter((c) => want.has(c.tag));
     }
-    console.log(`${changed.length} changed, ${clients.length - changed.length} unchanged (skipped).`);
+
+    // ── The onboarding categories (migration 168) ──
+    // Read and written only when the column is there: before 168 the run is as it was, with one line saying so.
+    const categoriesAware = (await pool.query(
+      `SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'client_targeting' AND column_name = 'target_categories'`)).rowCount > 0;
+    // The clients this run may visit: a job's tags, else every matched client (--client has kept one).
+    const scope = job?.client_tags?.length ? changed : clients;
+    // --categories-only: no client takes the full path (no places or exclusion pass, no row's write).
+    if (categoriesOnly) changed = [];
+    // A target-only change (only the target cell moved since the last full parse) takes no places or exclusion pass:
+    // its categories are made on their own. --force, --client and a job's tags keep the full re-parse.
+    const forced = force || Boolean(onlyClient) || Boolean(job?.client_tags?.length);
+    const targetOnly = categoriesAware && !forced ? changed.filter((c) => targetOnlyChange(existingByTag.get(c.tag)?.sheet_raw, c)) : [];
+    const targetOnlyTags = new Set(targetOnly.map((c) => c.tag));
+    const full = changed.filter((c) => !targetOnlyTags.has(c.tag));
+    const fullTags = new Set(full.map((c) => c.tag));
+    // lead_categories' rows, read once: every name is Pass B's list (and the exclusions'); with no name, no categories
+    // are made (never "ok" with []). A row's family mark (168's on_category_tab, read through to_jsonb so a database
+    // without 168 reads none) decides which names a client's categories may hold (familyLookup).
+    let taxonomyRows = null;
+    const readTaxonomyRows = async () =>
+      (taxonomyRows ??= (await pool.query(
+        `SELECT name, coalesce((to_jsonb(lc) ->> 'on_category_tab')::boolean, false) AS family FROM lead_categories lc ORDER BY name`
+      )).rows);
+    const readTaxonomy = async () => (await readTaxonomyRows()).map((r) => r.name);
+    const noTaxonomy = categoriesAware && (await readTaxonomy()).length === 0;
+    const storedCats = (tag) => existingByTag.get(tag)?.target_categories ?? null;
+    // Each visited client's categories plan (categoriesPlan): every client of the full and target-only paths, and an
+    // unchanged client with a stored value (a failed pass is tried again, a no-answer looks again). An unchanged client
+    // with none yet is left to --categories-only (the backfill), which visits every client with a rules row.
+    const catsPlan = new Map();
+    const noRules = categoriesOnly ? scope.filter((c) => !existingByTag.has(c.tag)) : [];
+    if (categoriesAware) {
+      for (const c of scope) {
+        const visit = categoriesOnly ? existingByTag.has(c.tag)
+          : fullTags.has(c.tag) || targetOnlyTags.has(c.tag) || (existingByTag.has(c.tag) && (recomputeCategories || storedCats(c.tag) !== null));
+        if (visit) catsPlan.set(c.tag, categoriesPlan(storedCats(c.tag), c, { recompute: recomputeCategories }));
+      }
+    }
+    const catsTodo = noTaxonomy ? [] : scope.filter((c) => (catsPlan.get(c.tag)?.do ?? "none") !== "none");
+    const catsTodoTags = new Set(catsTodo.map((c) => c.tag));
+    // The clients written by a statement of their own, not the full write: target-only changes and categories-only.
+    const own = noTaxonomy ? [] : scope.filter((c) => !fullTags.has(c.tag) && (targetOnlyTags.has(c.tag) || catsTodoTags.has(c.tag)));
+
+    if (!categoriesOnly) console.log(`${changed.length} changed, ${clients.length - changed.length} unchanged (skipped).`);
+    if (!categoriesAware) console.log("categories: migration 168 not applied (none are read or written this run)");
+    else {
+      if (categoriesOnly) {
+        console.log(`--categories-only: ${scope.length - noRules.length} client(s) with rules` +
+          (noRules.length ? `, ${noRules.length} without (skipped): ${noRules.map((c) => c.tag).join(", ")}` : ""));
+      }
+      if (noTaxonomy) {
+        console.warn(`categories: lead_categories holds no name, so none are made this run` +
+          (targetOnly.length ? `; ${targetOnly.length} target-only change(s) wait for it` : ""));
+      } else {
+        const planned = (d) => catsTodo.filter((c) => catsPlan.get(c.tag).do === d).length;
+        console.log(`categories: ${planned("parse")} to parse, ${planned("no_answer")} with no target answer` +
+          (targetOnly.length ? `, ${targetOnly.length} target-only change(s) (no places or exclusion pass)` : ""));
+      }
+    }
     if (job) {
       // 2 slow AI passes per client (locations, exclusions) + 1 write step.
-      JOB.total = changed.length * 2 + 1;
-      await jobSet({ total: JOB.total, phase: `Parsing ${changed.length} client(s)` });
+      JOB.total = full.length * 2 + 1;
+      await jobSet({ total: JOB.total, phase: `Parsing ${full.length + own.length} client(s)` });
     }
 
     if (dry) {
@@ -784,14 +879,28 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
       const byHand = changed.filter((c) => lockedTags.has(c.tag)).map((c) => c.tag);
       if (byHand.length) console.log(`\n${byHand.length} changed client(s): places kept (edited by hand): ${byHand.join(", ")}`);
       if (changed.length > 15) console.log(`\n… and ${changed.length - 15} more changed clients.`);
+      if (categoriesAware) {
+        // Each client's path this run and its categories plan (168).
+        const pathOf = (c) => (fullTags.has(c.tag) ? "full" : targetOnlyTags.has(c.tag) ? "target-only" : catsTodoTags.has(c.tag) ? "categories-only" : "none");
+        const planOf = (c) => {
+          if (noTaxonomy) return "not made (lead_categories holds no name)";
+          const p = catsPlan.get(c.tag);
+          return p ? `${p.do} (${p.why})` : "none (none stored yet: --categories-only makes them)";
+        };
+        console.log("\neach client's path and categories plan:");
+        for (const c of scope) {
+          console.log(categoriesOnly && !existingByTag.has(c.tag) ? `  ${c.tag}: skipped (no client_targeting row)` : `  ${c.tag}: ${pathOf(c)}; categories: ${planOf(c)}`);
+        }
+      }
       console.log("\n--dry-run: no AI calls, no DB writes.");
       return;
     }
-    if (!changed.length) { console.log("Nothing to do."); return; }
+    if (!full.length && !own.length) { console.log("Nothing to do."); return; }
 
-    const { rows: catRows } = await pool.query(`SELECT name FROM lead_categories ORDER BY name`);
-    const categoryNames = catRows.map((r) => r.name);
+    const categoryNames = await readTaxonomy();
     const catByLower = new Map(categoryNames.map((n) => [n.toLowerCase(), n]));
+    // The names a client's categories may hold: the marked families once any row is marked, else every name.
+    const familyByLower = familyLookup(await readTaxonomyRows());
 
     // Pass A: locations (one call per client, 4-wide) + geo validation.
     // A parse failure — or a parse whose entries ALL fail geo validation —
@@ -802,7 +911,7 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
     const allDropped = [];
     const locByTag = new Map();
     const locFailed = new Set();
-    await mapConcurrent(changed.filter((c) => !isNonAnswer(c.locations) && !lockedTags.has(c.tag)), 4, async (c) => {
+    await mapConcurrent(full.filter((c) => !isNonAnswer(c.locations) && !lockedTags.has(c.tag)), 4, async (c) => {
       try {
         const raw = await parseLocations(c.locations);
         if (echoesExample(raw.map((e) => e.city).filter(Boolean), EXAMPLE_PLACES, c.locations, { unlessText: TEXAS_WORDS })) {
@@ -827,9 +936,16 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
     });
 
     // Pass B: taxonomy categories, include + exclude together (batches of 15).
-    // Only for a real exclusion answer: the include side is asked for only to keep
-    // a category out of the excludes, and a non-answer keeps the stored excludes.
-    const catInput = changed.filter((c) => !isNonAnswer(c.exclusion));
+    // For a client parsed in full, only for a real exclusion answer: the include
+    // side keeps a category out of the excludes, and a non-answer keeps the
+    // stored excludes. And (168) for every client whose categories are to be
+    // parsed, whatever its exclusion says ("EXCLUDE: (none)"): its list is the
+    // include side less the same reply's exclude side. Those come after, each
+    // client once; for a client not parsed in full the exclude side is used for
+    // that alone and never written.
+    const exclAsked = full.filter((c) => !isNonAnswer(c.exclusion));
+    const askedTags = new Set(exclAsked.map((c) => c.tag));
+    const catInput = [...exclAsked, ...catsTodo.filter((c) => catsPlan.get(c.tag).do === "parse" && !askedTags.has(c.tag))];
     const catRes = await batchedAi(catInput, 15, async (batch) => {
       const input = batch.map((c) => `${c.tag}:\nINCLUDE: ${said(c.target) || "(none)"}\nEXCLUDE: ${said(c.exclusion) || "(none)"}`).join("\n===\n");
       return aiJson(categoriesPrompt(categoryNames), input);
@@ -843,7 +959,7 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
     // does a reply over EXCLUDE_KEYWORDS_MAX keywords: it is never cut short
     // (until 2026-12-17 the first 200 were kept, silently, which could drop a
     // whole excluded type). why holds each failure's reason for the run's log.
-    const exclInput = changed.filter((c) => !isNonAnswer(c.exclusion));
+    const exclInput = full.filter((c) => !isNonAnswer(c.exclusion));
     const exclRes = { out: {}, failed: new Set(), why: new Map() };
     await mapConcurrent(exclInput, 4, async (c) => {
       try {
@@ -886,15 +1002,25 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
     // only pre-filled the Category search filter when a client was selected. This
     // also drops ~1 AI call per changed client per run.
 
+    // The categories each client gets (168): ok from its reply, no_answer with no
+    // AI call, pending when the pass failed and nothing was stored, or null (a
+    // failed pass over a stored value: it stays, and is tried again next run).
+    const catsAt = new Date().toISOString();
+    const catsValue = new Map(catsTodo.map((c) => [c.tag, categoriesValue(catsPlan.get(c.tag).do, {
+      stored: storedCats(c.tag), cell: c, reply: catRes.failed.has(c.tag) ? undefined : catRes.out[c.tag], catByLower: familyByLower, at: catsAt, model: MODEL,
+    })]));
+
     // Write — one transaction. Per client, a field is only overwritten when its
     // pass succeeded; sheet_raw advances ONLY when every relevant pass
     // succeeded, so partially-failed clients are re-parsed on the next run.
     // Snapshot what we are about to overwrite so the whole job can be reverted.
     // Re-parsing is not deterministic — the same sheet text can yield materially
     // different locations/exclusions — so an undo is not optional.
+    // Every row this run writes is in it: the full path's and, since 168, the
+    // target-only and categories-only rows (their target_categories and sheet_raw).
     if (JOB.id && JOB.pool) {
       try {
-        const tags = changed.map((c) => c.tag);
+        const tags = [...full, ...own].map((c) => c.tag);
         const { rows: snap } = await pool.query(
           `select * from client_targeting where client_tag = any($1::text[])`, [tags]);
         await JOB.pool.query(`update targeting_sync_jobs set snapshot = $2::jsonb where id = $1`,
@@ -913,13 +1039,67 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
     const placesSet = (column, value) =>
       lockAware ? `CASE WHEN client_targeting.locations_locked THEN client_targeting.${column} ELSE ${value} END` : value;
 
+    // One client's categories (168), written by a compare-and-set statement of their own inside the run's write
+    // transaction (after the row's own write on the full path): the value goes in only while the stored one is still
+    // the one this run read, so a list another run (the cron, a Sync-rules job) made meanwhile is never replaced.
+    // It never sets updated_at (the version the database backfill, the top-up, AI Ark and the Location editor go by),
+    // sheet_synced_at, source, places, terms or the include lists, and never inserts a row: a client with no rules
+    // row gets one only through the full write. A target-only change moves sheet_raw's target on in the same
+    // statement once its categories are settled (a value just made, ok or no_answer, or a stored one that is
+    // current); a failed pass leaves it, so the client stays a target-only change and is tried again.
+    // Returns the note that ends the client's line (null: none) and whether the row was written; catsCount adds the
+    // notes up for the run's line.
+    const catsCount = { parsed: 0, noAnswer: 0, kept: 0, failed: 0 };
+    const writeCategories = async (db, c) => {
+      if (noTaxonomy) return { note: "categories not made (lead_categories holds no name)", moved: false };
+      const plan = catsPlan.get(c.tag);
+      if (!plan) return { note: null, moved: false };
+      const value = catsValue.get(c.tag) ?? null;
+      const advance = targetOnlyTags.has(c.tag) && (plan.do === "none" || (value !== null && value.status !== "pending"));
+      const stored = storedCats(c.tag);
+      const params = [c.tag, stored === null ? null : JSON.stringify(stored)];
+      const sets = [];
+      if (value) {
+        params.push(JSON.stringify(value));
+        sets.push(`target_categories = $${params.length}::jsonb`);
+      }
+      if (advance) {
+        params.push(rawOf(c).target);
+        sets.push(`sheet_raw = CASE WHEN jsonb_typeof(sheet_raw) = 'object' THEN jsonb_set(sheet_raw, '{target}', to_jsonb($${params.length}::text)) ELSE sheet_raw END`);
+      }
+      const moved = sets.length > 0 && (await db.query(
+        `UPDATE client_targeting SET ${sets.join(", ")} WHERE client_tag = $1 AND target_categories IS NOT DISTINCT FROM $2::jsonb`,
+        params)).rowCount > 0;
+      const note = (n) => ({ note: n, moved });
+      if (sets.length && !moved) {
+        catsCount.kept++;
+        return note("categories not written (another run changed them meanwhile)");
+      }
+      if (plan.do === "none") {
+        catsCount.kept++;
+        return note(plan.why === "kept: no target answer in the sheet" ? "categories kept (no target answer in the sheet)"
+          : plan.why === "no target answer" ? "categories unchanged (no target answer)" : "categories unchanged");
+      }
+      if (!value || value.status === "pending") {
+        catsCount.failed++;
+        return note(`categories ${value ? "pending" : "kept"} (the category pass failed), will retry`);
+      }
+      if (value.status === "no_answer") {
+        catsCount.noAnswer++;
+        return note("no target answer");
+      }
+      catsCount.parsed++;
+      return note(`${value.categories.length} ${value.categories.length === 1 ? "category" : "categories"}`);
+    };
+
     const client = await pool.connect();
     let written = 0;
+    let ownWritten = 0;
     const partial = [];
     const keptByHand = [];
     try {
       await client.query("begin");
-      for (const c of changed) {
+      for (const c of full) {
         const ex = existingByTag.get(c.tag);
         // Places edited by hand (139) are kept as stored, as a non-answer keeps them.
         const handLocked = lockedTags.has(c.tag);
@@ -1003,12 +1183,24 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
         const exclNote = keepExcl ? "exclusions kept (no answer in the sheet)"
           : exclFailed ? `exclusions kept as stored (${exclRes.why.get(c.tag) ?? "the category pass failed"})`
           : `${exclInd.length} excl-cats, ${exclKw.length} excl-keywords`;
-        const line = `${c.tag}: ${placesNote}, ${exclNote}${allOk ? "" : "  [PARTIAL: will retry next run]"}`;
+        // The categories (168) after the row's own write; their note ends the line, so the line reads as before.
+        const catsOut = categoriesAware ? await writeCategories(client, c) : { note: null };
+        const line = `${c.tag}: ${placesNote}, ${exclNote}${allOk ? "" : "  [PARTIAL: will retry next run]"}${catsOut.note ? ` | ${catsOut.note}` : ""}`;
+        console.log(`  ${line}`);
+        await jobLog(line);
+      }
+      // The target-only and categories-only clients (168): their categories alone (and a target-only change's
+      // sheet_raw target), by the same statement.
+      for (const c of own) {
+        const catsOut = await writeCategories(client, c);
+        if (catsOut.moved) ownWritten++;
+        const path = targetOnlyTags.has(c.tag) ? "only the target answer changed (no places or exclusion pass)" : "categories only";
+        const line = `${c.tag}: ${path} | ${catsOut.note}`;
         console.log(`  ${line}`);
         await jobLog(line);
       }
       await client.query("commit");
-      await jobSet({ synced: written, failed: partial.length, phase: "Saved" });
+      await jobSet({ synced: written + ownWritten, failed: partial.length, phase: "Saved" });
       await jobStep();
     } catch (err) {
       await client.query("rollback").catch(() => {});
@@ -1028,7 +1220,12 @@ export async function syncSheetClients(pool, sheetClients, { job = null, dry = D
       for (const d of allDropped.slice(0, 40)) console.log(`  ${d.tag}: ${JSON.stringify(d.entry)} — ${d.reason}`);
       if (allDropped.length > 40) console.log(`  … and ${allDropped.length - 40} more`);
     }
-    console.log(`\nsynced ${written} clients | ${usage.calls} AI calls ≈ $${usage.cost.toFixed(2)} (${MODEL} + ${TEXT_MODEL})`);
+    if (categoriesAware && !noTaxonomy) {
+      console.log(`\ncategories: ${catsCount.parsed} parsed, ${catsCount.noAnswer} no answer, ${catsCount.kept} kept, ${catsCount.failed} failed`);
+    }
+    // Written: the full path's rows and (168) the rows a categories statement wrote, as the job's "saved" count.
+    if (categoriesOnly) console.log(`\ncategories only: ${ownWritten} client(s) written | ${usage.calls} AI calls ≈ $${usage.cost.toFixed(2)} (${MODEL})`);
+    else console.log(`\nsynced ${written + ownWritten} clients | ${usage.calls} AI calls ≈ $${usage.cost.toFixed(2)} (${MODEL} + ${TEXT_MODEL})`);
   }
 }
 

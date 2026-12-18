@@ -10,9 +10,16 @@
 // no bare generic word. And a reply's exclusion keywords are cleaned and
 // capped, never cut (cleanKeywords, EXCLUDE_KEYWORDS_MAX); test-client-location
 // runs the sync itself over a reply above the cap.
+// The onboarding categories (migration 168, scripts/lib/target-categories.mjs):
+// a reply's list (stored spelling, unknown names and names on both sides out,
+// code-unit order), each client's plan, the value stored, a target-only change,
+// and by source: the categories' own statement names no other column, and the
+// row's write still writes no include list. test-target-categories runs the
+// sync itself against the local database.
 import { readFileSync } from "node:fs";
 import { clientTermTest, WHOLE_WORD_MAX } from "./lib/enrich/client-checks.mjs";
 import { cleanKeywords, echoesExample, exampleItems, EXCLUDE_KEYWORDS_MAX, isNonAnswer, said } from "./lib/targeting-answers.mjs";
+import { categoriesFromReply, categoriesPlan, categoriesValue, familyLookup, targetOnlyChange } from "./lib/target-categories.mjs";
 
 let passed = 0, failed = 0;
 const check = (name, ok, detail = "") => {
@@ -143,6 +150,110 @@ check("the sync stores the cleaned reply, fails a reply over the cap instead of 
 check("... and a failed pass keeps a stored client's exclusions whole (exclude_terms too), with the reason on its line",
   source.includes("const exclFailed = Boolean(ex) && (bFail || cFail);") &&
     source.includes("const baseTerms = keepAllExcl ? (ex?.exclude_terms ?? []) : [...exclInd, ...exclKw];") && source.includes("exclusions kept as stored ("));
+
+// ── The onboarding categories (migration 168) ──────────────────────────────
+console.log("the onboarding categories: a reply's list");
+const SAME = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// Made-up lead_categories names, as the sync's catByLower maps them (lower case -> stored spelling).
+const CAT = new Map(["TCTEST Zeta", "TCTEST alpha", "TCTEST Beta", "TCTEST Gamma", "TCTEST Delta"].map((n) => [n.toLowerCase(), n]));
+const list = categoriesFromReply(
+  { include: ["tctest zeta", "  TCTEST alpha ", "TCTEST Beta", "TCTEST Gamma", "TCTEST Nowhere", "tctest BETA", "TCTEST Delta"], exclude: ["tctest gamma", "TCTEST Elsewhere"] }, CAT);
+check("include names in lead_categories' spelling (trimmed, case ignored), each once, unknown names dropped, a name on both sides left out, code-unit order (Zeta before alpha)",
+  SAME(list, ["TCTEST Beta", "TCTEST Delta", "TCTEST Zeta", "TCTEST alpha"]), JSON.stringify(list));
+check("... an empty include list is an empty list; a missing exclude list takes nothing out",
+  SAME(categoriesFromReply({ include: [], exclude: ["TCTEST Beta"] }, CAT), []) && SAME(categoriesFromReply({ include: ["TCTEST Beta"] }, CAT), ["TCTEST Beta"]));
+check("... items that are not names are dropped (null, a number, an object)",
+  SAME(categoriesFromReply({ include: [null, 5, {}, "TCTEST Beta"], exclude: "TCTEST Beta" }, CAT), ["TCTEST Beta"]));
+check("a reply that is not one (not an object, an array, no include list, include not a list) is null: a failed pass, never an empty list",
+  [undefined, null, "TCTEST Beta", ["TCTEST Beta"], {}, { exclude: [] }, { include: "TCTEST Beta" }].every((r) => categoriesFromReply(r, CAT) === null));
+
+const fam = familyLookup([{ name: "TCTEST Zeta", family: true }, { name: "TCTEST alpha", family: false }, { name: "TCTEST Beta", family: true }]);
+const famNone = familyLookup([{ name: "TCTEST Zeta", family: false }, { name: "TCTEST alpha" }]);
+check("the names a list may hold: the marked families once any row is marked (an unmarked name a reply gives is left out); before any mark, every name",
+  SAME([...fam.values()], ["TCTEST Zeta", "TCTEST Beta"]) && fam.get("tctest zeta") === "TCTEST Zeta" && !fam.has("tctest alpha") &&
+    SAME(categoriesFromReply({ include: ["TCTEST alpha", "tctest beta", "TCTEST Zeta"], exclude: [] }, fam), ["TCTEST Beta", "TCTEST Zeta"]) &&
+    SAME([...famNone.values()], ["TCTEST Zeta", "TCTEST alpha"]) && familyLookup(null).size === 0 && familyLookup([{ name: "" }, null, { family: true }]).size === 0,
+  JSON.stringify([...fam.entries()]));
+check("the sync maps a client's categories through familyLookup over lead_categories' marks (to_jsonb, so before 168 every name), and its exclusions through every name",
+  source.includes("const familyByLower = familyLookup(await readTaxonomyRows());") && source.includes("catByLower: familyByLower, at: catsAt") &&
+    source.includes("coalesce((to_jsonb(lc) ->> 'on_category_tab')::boolean, false) AS family FROM lead_categories lc"));
+
+console.log("the onboarding categories: each client's plan");
+const OK = { status: "ok", categories: ["TCTEST Beta"], text: "Gyms and pools", exclusion: "No bars", at: "2026-12-01T00:00:00.000Z", model: "gpt-6-luna" };
+const plan = (stored, target, exclusion = "No bars", opts) => categoriesPlan(stored, { target, exclusion, locations: "Peoria" }, opts);
+const PLANS = [
+  ["nothing stored, a real target: parse", plan(null, "Gyms"), "parse", "not parsed yet"],
+  ["pending (a pass failed before): parse again", plan({ ...OK, status: "pending", categories: [] }, "Gyms"), "parse", "the last pass failed"],
+  ["no_answer, now a real target: parse", plan({ ...OK, status: "no_answer", categories: [], text: null }, "Gyms"), "parse", "a target answer now"],
+  ["ok from this very text and exclusion: none", plan(OK, "Gyms and pools"), "none", "current"],
+  ["... the cell trimmed as said() trims it: still none", plan(OK, "  Gyms and pools \n"), "none", "current"],
+  ["ok from another target text: parse", plan(OK, "Gyms, pools and spas"), "parse", "the target answer changed"],
+  ["ok from another exclusion text: parse (the reply's exclude side is taken out of the list)", plan(OK, "Gyms and pools", "No bars or clubs"), "parse", "the exclusion answer changed"],
+  ["ok made with a non-answer exclusion, now another non-answer: none", plan({ ...OK, exclusion: "" }, "Gyms and pools", "N/A"), "none", "current"],
+  ["a non-answer target, nothing stored: no_answer (no AI call)", plan(null, "N/A"), "no_answer", "no target answer"],
+  ["... a blank one, pending stored: no_answer", plan({ ...OK, status: "pending" }, ""), "no_answer", "no target answer"],
+  ["a non-answer target over an ok list: none, the list is kept (no answer, no change)", plan(OK, "Already Provided"), "none", "kept: no target answer in the sheet"],
+  ["a non-answer target over no_answer: none", plan({ ...OK, status: "no_answer", categories: [], text: null }, "none"), "none", "no target answer"],
+  ["--recompute-categories: a current list is parsed again", plan(OK, "Gyms and pools", "No bars", { recompute: true }), "parse", "recompute"],
+  ["... but a non-answer target still keeps an ok list", plan(OK, "N/A", "No bars", { recompute: true }), "none", "kept: no target answer in the sheet"],
+  ["a stored value that is not an object reads as nothing stored", plan("ok", "Gyms"), "parse", "not parsed yet"],
+  ["... an array too, with a non-answer target: no_answer", plan(["TCTEST Beta"], "-"), "no_answer", "no target answer"],
+];
+for (const [name, got, want, why] of PLANS) check(`plan: ${name}`, got.do === want && got.why === why, JSON.stringify(got));
+
+console.log("the onboarding categories: the value stored");
+const AT = "2026-12-18T12:00:00.000Z";
+const cell = { target: " Dental offices and gyms ", exclusion: "No bars", locations: "Peoria" };
+const reply = { include: ["tctest zeta", "TCTEST Beta", "TCTEST Gamma"], exclude: ["TCTEST Gamma"] };
+const v = (planned, args) => categoriesValue(planned, { cell, catByLower: CAT, at: AT, model: "gpt-6-luna", ...args });
+check("parse with a reply: ok, the list, the target text it was made from (trimmed), the exclusion, when and the model",
+  SAME(v("parse", { reply }), { status: "ok", categories: ["TCTEST Beta", "TCTEST Zeta"], text: "Dental offices and gyms", exclusion: "No bars", at: AT, model: "gpt-6-luna" }),
+  JSON.stringify(v("parse", { reply })));
+check("no_answer: an empty list, no text and no model (no AI call), the exclusion as said() gives it",
+  SAME(v("no_answer", { cell: { ...cell, target: "N/A", exclusion: "n/a" } }), { status: "no_answer", categories: [], text: null, exclusion: "", at: AT, model: null }));
+check("a failed pass (no reply) with nothing stored: pending, an empty list, the text it tried",
+  SAME(v("parse", { reply: undefined, stored: null }), { status: "pending", categories: [], text: "Dental offices and gyms", exclusion: "No bars", at: AT, model: "gpt-6-luna" }));
+check("... a reply that is not one counts as a failed pass", v("parse", { reply: "TCTEST Beta", stored: null })?.status === "pending");
+check("... with an ok list or a pending value stored: nothing to write (the stored value stays, tried again next run)",
+  v("parse", { reply: undefined, stored: OK }) === null && v("parse", { reply: { exclude: [] }, stored: { ...OK, status: "pending" } }) === null);
+check("a plan of none writes nothing", v("none", { reply }) === null);
+const shapes = [v("parse", { reply }), v("no_answer", {}), v("parse", { reply: undefined })];
+check("every value has the shape migration 168's check takes: an object, status ok, no_answer or pending, a categories list",
+  shapes.every((x) => x && typeof x === "object" && ["ok", "no_answer", "pending"].includes(x.status) && Array.isArray(x.categories)));
+
+console.log("the onboarding categories: a target-only change");
+const RAW = { target: "Gyms", exclusion: "No bars", locations: "Peoria" };
+const cells = (over) => ({ ...RAW, ...over });
+check("only the target moved: a target-only change (keys in any order)",
+  targetOnlyChange(RAW, cells({ target: "Gyms and pools" })) && targetOnlyChange({ locations: "Peoria", target: "Gyms", exclusion: "No bars" }, cells({ target: "Pools" })));
+check("... a non-answer target is one too (its categories are kept, sheet_raw moves on)", targetOnlyChange(RAW, cells({ target: "N/A" })));
+check("nothing moved, or the exclusion or the places moved too: not one (the full path, as before)",
+  !targetOnlyChange(RAW, cells({})) && !targetOnlyChange(RAW, cells({ target: "Pools", exclusion: "No clubs" })) &&
+    !targetOnlyChange(RAW, cells({ target: "Pools", locations: "Decatur" })) && !targetOnlyChange(RAW, cells({ exclusion: "No clubs" })));
+check('after "Follow the sheet again" (sheet_raw without locations) or with another key: not one, so the places are read again',
+  !targetOnlyChange({ target: "Gyms", exclusion: "No bars" }, cells({ target: "Pools" })) && !targetOnlyChange({ ...RAW, notes: "x" }, cells({ target: "Pools" })));
+check("no sheet_raw, or one that is not an object: not one", [null, undefined, "Gyms", [RAW]].every((raw) => !targetOnlyChange(raw, cells({ target: "Pools" }))));
+
+console.log("the onboarding categories: the sync's statements");
+// The categories' own statement: from the helper's first line to its end.
+const writerAt = source.indexOf("const writeCategories = async (db, c) => {");
+const writer = writerAt < 0 ? "" : source.slice(writerAt, source.indexOf("\n    };\n", writerAt));
+check("the categories are written by a compare-and-set UPDATE of target_categories (and a target-only change's sheet_raw target) alone",
+  /UPDATE client_targeting SET \$\{sets\.join\(", "\)\} WHERE client_tag = \$1 AND target_categories IS NOT DISTINCT FROM \$2::jsonb/.test(writer) &&
+    writer.includes("target_categories = $${params.length}::jsonb") && writer.includes("jsonb_set(sheet_raw, '{target}', to_jsonb($${params.length}::text))"),
+  writer.slice(0, 300));
+check("... it never names updated_at, sheet_synced_at, source, places, the terms or the include lists, and never inserts",
+  writer.length > 0 && !/updated_at|sheet_synced_at|\bsource\b|countries|include_|exclude_|INSERT/i.test(writer));
+const upsertAt = source.indexOf("`INSERT INTO client_targeting (");
+const upsert = upsertAt < 0 ? "" : source.slice(upsertAt, source.indexOf("RETURNING", upsertAt));
+check("the row's write still sets the include lists empty and never names target_categories (its own statement does)",
+  upsert.includes("include_terms = '{}'") && upsert.includes("include_industries = $4::text[]") && upsert.includes("include_keywords = $5::text[]") &&
+    source.includes("[c.tag, countries, JSON.stringify(locs), [], [], exclInd, exclKw,") && !upsert.includes("target_categories"));
+check("the target cell is judged by categoriesPlan alone (scripts/lib/target-categories.mjs): the sync checks no isNonAnswer(c.target)",
+  !/isNonAnswer\(c\.target\)/.test(source) && source.includes("categoriesPlan(storedCats(c.tag), c, { recompute: recomputeCategories })"));
+check("before 168 (no target_categories column) the sync reads none and writes none, and says so once",
+  source.includes("to_jsonb(t) -> 'target_categories' AS target_categories") && source.includes("column_name = 'target_categories'") &&
+    source.includes('console.log("categories: migration 168 not applied'));
 
 // ── The sync script keeps the test guard's rule ────────────────────────────
 console.log("guards");

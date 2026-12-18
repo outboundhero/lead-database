@@ -31,6 +31,12 @@ const FIELDS = [
   "sheet_raw",
 ] as const;
 
+// The client's target categories (migration 168: the sync's include pass, what the places feed sends), restored
+// only from a snapshot row that holds the key. A snapshot taken before 168 has none, and the client's categories stay
+// as they are (writing them from a missing key would wipe every list). A null goes back as SQL NULL (no include pass
+// yet), never as JSON null, which 168's check refuses.
+const CATEGORIES_FIELD = "target_categories";
+
 interface Snapshot {
   client_tag: string;
   [k: string]: unknown;
@@ -87,12 +93,18 @@ export async function POST(request: NextRequest) {
     let restored = 0;
     for (const row of snapshot) {
       if (!row?.client_tag) continue;
-      const sets = FIELDS.map((f, i) => `${f} = $${i + 2}`).join(", ");
-      const values = FIELDS.map((f) => {
+      const fields: string[] = [...FIELDS];
+      const values: unknown[] = FIELDS.map((f) => {
         const v = row[f];
         // jsonb columns must go back as JSON text; text[] as JS arrays.
         return f === "include_locations" || f === "sheet_raw" ? JSON.stringify(v ?? null) : (v ?? []);
       });
+      if (Object.hasOwn(row, CATEGORIES_FIELD)) {
+        const v = row[CATEGORIES_FIELD];
+        fields.push(CATEGORIES_FIELD);
+        values.push(v === null || v === undefined ? null : JSON.stringify(v));
+      }
+      const sets = fields.map((f, i) => `${f} = $${i + 2}`).join(", ");
       const { rowCount } = await client.query(
         `update client_targeting set ${sets}, updated_at = now() where client_tag = $1`,
         [row.client_tag, ...values]
