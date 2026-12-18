@@ -595,6 +595,7 @@ scripts/fixtures/migration-166.mjs         - apply / back-out / status of 166 on
 ── New York, the Bronx and accents (162, 2026-12-16; see the section of that name) ──
 supabase/migrations/162_city_aliases_accents.sql - fn_city_key, geo_city_aliases ("New York" and "Bronx" in NY), fn_city_ids, the send gate through it
 scripts/lib/city-aliases.mjs               - The same aliases for the JavaScript, the Manhattan ZIP rule, keptSpellings (the texts a lead on those places keeps)
+scripts/lib/aiark/geo.mjs                  - citySpellings: the names a city goes out under to AI Ark and Clay (New York City and The Bronx under both, 2026-12-19)
 scripts/fixtures/migration-162.mjs         - apply / back-out / status of 162 on the shared local database, until 162 is on main
 scripts/test-lead-places.mjs               - Local checks for a lead's edit (country text, ZIP edits) and the company inference (never 'resolved' with no id)
 
@@ -3526,19 +3527,60 @@ matched nobody. Since 162 every path reads a city in its state the same way:
   `fn_city_ids` (ids only), the location job and the backfill, the places feed's
   ref_id (it names the entry's own place), the City chip (a Manhattan entry
   already carries "New York").
-- **AI Ark and Clay (open, the user's call):** they are sent the stored
-  spelling: AI Ark "New York City, New York" and "The Bronx, New York"
-  (`placeString` in geo.mjs, the LinkedIn requests too), Clay `city in ('New
-  York City')` and `location_city in (...)` (`placeUnits` in clay/query.mjs).
-  Their own data spell New York City "New York": in AI Ark's registry 346
-  companies hold an office keyed 'US|NY|newyork' against 26 'US|NY|newyorkcity'
-  (2026-12-16), and the Clay person record noted in clay/map.mjs reads "New York,
-  New York, United States". How Clay's `in` reads a city, and its spelling, wait
-  for the pilot ("Unconfirmed until the pilot"); AI Ark documents no matching for
-  a city with its state. Not checked with a live or paid call. If wanted: send the
-  alias spelling next to the reference's name for an alias target (those two
-  functions); before the sheet re-sync turns clients' "New York" and "Bronx"
-  into these entries.
+- **AI Ark and Clay get both names (the owner's call, 2026-12-19: "New York City &
+  New York if it's a city, not a state, are both correct. Please include both."):**
+  a city entry whose key in its state is an alias's place (New York City, The
+  Bronx), written with either name, goes out under both, the reference's first:
+  AI Ark "New York City, New York" and "New York, New York" ("The Bronx, New
+  York" and "Bronx, New York"); Clay `city in ("New York City", "New York")` under
+  state New York (`location_city` alike for people; "The Bronx", "Bronx"). Places
+  left out the same way. Why: their own data often spell New York City "New York"
+  (in AI Ark's registry 346 companies held an office keyed 'US|NY|newyork' against
+  26 'US|NY|newyorkcity' on 2026-12-16; the Clay person record noted in
+  clay/map.mjs reads "New York, New York, United States"), which a search for "New
+  York City" alone can miss. A state entry (New York), Manhattan, Texas' New York
+  and every other place go out exactly as before. AI Ark documents no matching for
+  a city with its state, and how Clay's `in` reads a city waits for the pilot: not
+  checked with a live or paid call; every row is still re-checked after the pull.
+  - *One helper:* `citySpellings(country, state, city)` in geo.mjs (`CITY_ALIASES`
+    through `cityKeyIn`). `placeString` keeps `value` (the entry as written: what
+    the plans show and count) and adds `values` (every string sent). AI Ark reads
+    them through `placesFor` (filters.mjs): `buildRequests`, `buildCompanyRequests`
+    (so the tabs, top-up pulls and the LinkedIn searches built on them),
+    `placeLists`, and the LinkedIn requests' excluded-places check. Clay:
+    `placeUnits` keeps a unit's `cities` as written and adds `spellings` (only on
+    a unit with such a city), which `officePredicate` and `personPredicate` send;
+    every Clay pull, count and add is built from these plans, and run 2 sends
+    states only.
+  - *Limits, as sent:* AI Ark's place groups are packed from every name (950
+    bytes and 300 values each; a place's two names may fall in two groups, each
+    its own search). The places left out are cut whole, in the rules' order, at
+    300 names (both names or neither), and `excludeLocations.sent` and the "Only
+    the first N of M excluded places are sent" note count places. The LinkedIn
+    excluded-places blocker measures every name and says so ("(N names: a place
+    AI Ark is sent under two names counts twice)"). Clay's query length is measured
+    on the text with both names, and a city's names stay in one query when the
+    places are split.
+  - *What people see:* places are counted and listed by entry (`report.locations`,
+    `placeLists`, the Clay plan's places), and a note says it in plain words
+    (`bothNamesNote`): `"New York City, New York" also goes out as "New York, New
+    York", the way AI Ark often writes it: one place, searched or left out under
+    both names` (Clay's names the bare city). Report shapes are unchanged, and a
+    client with no such place gets the same answer as before (test-companies A2's
+    hashes).
+  - *Unchanged:* the matching. `cityKeyIn`, `placeKeyOf`, `resolveOffice`,
+    `judgePlace` (client_area, client_office) and the registry copy
+    (`companyMatch`) already read both names as one place. `companyMatch` still
+    keys the first 300 places left out, so with more than 299 of them and New
+    York City among the first 300 the free copy may leave out one place more than
+    the search did.
+  - *Spend:* a search may match more people or companies; a pull still buys at
+    most its size under its brake (AI Ark: `brakeFor`, `companySpendCeiling`;
+    Clay: the pull's size and the allowance), and a count costs one AI Ark credit
+    a search, where a second name can add a search by pushing a group past 950
+    bytes. A Clay count reads every match up to its check-in and ceiling.
+  - *Tests:* test-aiark A1c, test-companies A1c and A6, test-linkedin A6,
+    test-clay Q5a (these checks read no database).
 - **Existing leads** are not re-read (the cron takes only leads with no state
   code): a separate, prepared backfill sets their `location_id` (part A, 112,857
   leads on 2026-12-16, every spelling with the key: more than the exact "New
@@ -4878,7 +4920,8 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   `enrich_tables.template` (`companies_v1`; one template table per client and kind)
   and the `registry` source kind are new too.
 - **The request** (`buildCompanyRequests`, `scripts/lib/aiark/company-filters.mjs`):
-  one search per group of places (950 bytes, 300 values each), with the excluded
+  one search per group of places (950 bytes, 300 values each; New York City and The
+  Bronx under both their names: see "New York, the Bronx and accents"), with the excluded
   places and the same company filters people searches send (`accountFilters()` in
   `filters.mjs`: saved size bands and industries, or a cleaning client's defaults;
   cleaning company types; the exclusion terms as company keywords, 1,900 bytes).
@@ -6095,7 +6138,9 @@ spends nothing.
     place searched and left out ("N of M sent" past the 300 a search takes), the industries
     to find and to leave out, and splits the entries that can't be placed in two: places
     not searched, and places to leave out that are not sent as left out. The place lists
-    come from `placeLists(targeting, geo)` (scripts/lib/aiark/filters.mjs), which
+    come from `placeLists(targeting, geo)` (scripts/lib/aiark/filters.mjs; a place sent
+    under two names, New York City or The Bronx, is listed once and the plan's note
+    names both), which
     `companyPlanView` (`placeList`, `excludePlaceList`) and the AI Ark tab's `planView`
     (`placeList`, its Locations row, with the entries that can't be placed listed in full
     there too) add for the page only: the builders' own answers don't
@@ -6856,7 +6901,8 @@ needs company pulls and the Clay searches switched on, and the client on both li
   `fields.mjs`, pinned from Clay's reference: 457 industries, the 9 size buckets, the
   8 company types, the countries). One `select from companies where ...`: the head office
   in the places (`locations.any(is_headquarters = true and (country_name ... and
-  state_or_province ... and city in (...)))`, cities grouped by state; the state's full
+  state_or_province ... and city in (...)))`, cities grouped by state, New York City and
+  The Bronx under both their names (see "New York, the Bronx and accents"); the state's full
   name from the geo reference); `not locations.any(...)` for the client's places left
   out; `industry in (...)` in Clay's spelling (an AI Ark value is Clay's name matched
   ignoring case and "&", with LinkedIn's other name of the same industry when Clay lists
@@ -7067,7 +7113,8 @@ good lead yet" is run 2, in the next part.
   (`titlesByRole`: facility and office, then operations, then owner or CEO, then the
   other titles; one query with every title when the tracks are missing), read in that
   order until the pull has its size. Each: `select from people where` the person's own
-  place (`location_country`, `location_state`, `location_city`; the places left out
+  place (`location_country`, `location_state`, `location_city`, New York City and The
+  Bronx under both their names; the places left out
   under `not`), then one `experiences.any(is_current = true and ...)` holding every
   condition about the current job (so Clay returns the job it matched): the role's
   titles (SMART `is_similar_to`, WORD `contains` with Clay's " (General)" dropped and
