@@ -595,7 +595,7 @@ scripts/fixtures/migration-166.mjs         - apply / back-out / status of 166 on
 ── New York, the Bronx and accents (162, 2026-12-16; the boroughs and the lead rule, 169, 2026-12-19; see the section of that name) ──
 supabase/migrations/162_city_aliases_accents.sql - fn_city_key, geo_city_aliases ("New York" and "Bronx" in NY), fn_city_ids, the send gate through it
 supabase/migrations/169_city_parts.sql     - Placeholder number: geo_city_parts (New York City's five boroughs), fn_entry_city_ids, the send gate through it
-scripts/lib/city-aliases.mjs               - The same aliases and parts for the JavaScript (CITY_PARTS), the lead rule (zipPlace: no ZIP or a Manhattan ZIP is Manhattan), keptSpellings, entryNames
+scripts/lib/city-aliases.mjs               - The same aliases and parts for the JavaScript (CITY_PARTS), the lead rule (zipPlace: no ZIP or a Manhattan ZIP is Manhattan), keptSpellings, entryNames, zipChangeSql (a write that changes a placed lead's ZIP)
 scripts/lib/aiark/geo.mjs                  - citySpellings (the names a city goes out under to AI Ark and Clay, its parts' too), leadKeyIn (a person's or office's key, the lead rule with no ZIP), entryKeysIn
 scripts/backfill-nyc-manhattan.mjs         - The stored rows for the lead rule: leads, the company cache, AI Ark's registry keys; dry run, apply with an undo file, undo
 scripts/fixtures/migration-162.mjs         - apply / back-out / status of 162 on the shared local database (kept: 162 is on main)
@@ -3575,8 +3575,13 @@ The rules:
   none left it on Manhattan, where a Manhattan-only client takes it. A lead
   the job has not placed yet is left to it. Still not re-placed (a gap older
   than the lead rule): a placed lead whose city or state text such a write
-  changes. The older `import-bison-csv.mjs` (PostgREST) moves no lead for a
-  ZIP either.
+  changes. The two PostgREST writers move no lead for a ZIP either: the
+  Uploads page's Bison-format upload (`processBisonLegacy`, which overwrites
+  city, state and ZIP; 2 batches ever by 2026-12-19) and the older
+  `import-bison-csv.mjs`. On 2026-12-19 production held no lead the rule
+  would move (none on Manhattan with a ZIP outside it, none on New York City
+  with a Manhattan ZIP), no upload had mapped a ZIP column and the leads API
+  had logged no call.
 - **The company inference** (`infer-company-locations.mjs`) writes a lead
   'resolved' only with an id: a city it found with none (propagated from partial
   leads, or cached so) is looked up as a lead with no ZIP is placed (`cityIdOf`:
@@ -3943,6 +3948,11 @@ still splits); otherwise states; with nothing comparable the row's place is
 kept as an extra rather than dropped. Unit cases (with the ESP labels, Cisco
 included, and the Cisco backfill's pure rules):
 `npx tsx scripts/test-merge-location.mts`.
+
+**A ZIP a merge or replace changes** moves a "New York", NY lead on Manhattan
+or New York City in the same UPDATE, by the lead rule (`zipChangeSql`; see
+"New York, the Bronx and accents"): the location job never reads a placed
+lead again. Any other place change of a placed lead is not re-placed here.
 
 Also at import: `category_source = 'upload'` when a category is present (105
 extends the leads CHECK, **107 the companies one** — `fn_sync_companies` copies
