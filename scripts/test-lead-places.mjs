@@ -606,9 +606,12 @@ async function partB2() {
   check("set up with 169 applied: the made-up leads and cache row moved to Manhattan, each part's undo file written",
     rl.left === 0 && rc.left === 0 && moved.every((m) => m.location_id === MANHATTAN_ID) && (await cacheId()) === MANHATTAN_ID && existsSync(undoLeads) && existsSync(undoCache),
     JSON.stringify({ rl, rc, moved }));
-  // 169's back-out through its fixture (committed, under the run's lock), applied again in the finally.
+  // 169's back-out through its fixture (committed, under the run's lock), applied again in the finally, but only when
+  // it was applied here (the gate's inner.sh applies it before the suite): a run outside the gate, with 169 absent,
+  // leaves the shared database's gate as it found it.
   const c = new pg.Client({ connectionString: url });
   await c.connect();
+  const was169 = await status169(c).catch((e) => ({ error: e.message }));
   try {
     await backOut169(c);
     check("169 backed out (its fixture's back-out: 162's gate, fn_entry_city_ids and geo_city_parts gone)", (await status169(c)).absent);
@@ -640,14 +643,16 @@ async function partB2() {
       `${again.stdout}\n${noFile.stderr}\n${wrong.stderr}`.slice(-800));
   } finally {
     let after = null;
-    try {
-      await apply169(c);
-      after = await status169(c);
-    } catch (e) {
-      after = { error: e.message };
+    if (was169?.applied === true) {
+      try {
+        await apply169(c);
+        after = await status169(c);
+      } catch (e) {
+        after = { error: e.message };
+      }
     }
     await c.end();
-    check("169 applied again (its fixture's apply)", after?.applied === true, JSON.stringify(after));
+    check("169 applied again (its fixture's apply)", was169?.applied === true && after?.applied === true, JSON.stringify({ was169, after }));
     for (const f of [undoLeads, undoCache, applyFile]) rmSync(f, { force: true });
   }
 }
