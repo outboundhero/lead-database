@@ -276,7 +276,11 @@ NOTIFY pgrst, 'reload schema';
 --   SELECT md5(pg_get_functiondef('public.fn_location_entry_condition(jsonb,boolean)'::regprocedure));
 --     -- a66143ebd2b30cbeb812be76634e52fe (169's)
 --
--- Back-out (writes; only once no deployed code calls fn_entry_city_ids): put back
+-- Back-out (writes; only once no deployed code calls fn_entry_city_ids). The order:
+-- first undo the parts of scripts/backfill-nyc-manhattan.mjs that were applied
+-- (registry, cache, leads: --undo with each part's undo file) while 169 is still
+-- applied, so an NYC client keeps the moved leads meanwhile (the undo needs 162
+-- only, so it still runs if 169 went first); then this: put back
 -- 162's fn_location_entry_condition (supabase/migrations/162_city_aliases_accents.sql,
 -- its CREATE OR REPLACE FUNCTION public.fn_location_entry_condition; md5
 -- 369112f47e5c59f8b90a4daafaf4b24c again), then:

@@ -3697,8 +3697,10 @@ The rules:
   in key order; a batch writes exactly the rows it locked or rolls back; refused
   unless `--expect` is the number it would write now; the ids or keys of each
   batch written to a new undo file before it commits) and an undo (only what
-  the file lists and is still as the apply left it). Each part refuses unless
-  162 and 169 are applied.
+  the file lists and is still as the apply left it). Each part's dry run and
+  apply refuse unless 162 and 169 are applied; its undo needs 162 only (it puts
+  rows back on New York City, which an NYC entry takes with or without 169),
+  so it still runs if 169 was backed out first.
   - *leads:* on New York City in US NY, 'resolved', city keyed "newyork", ZIP
     blank -> Manhattan; only location_id changes (updated_at moves by its
     trigger): the text, codes, status and location_source stay. Read from
@@ -3742,8 +3744,8 @@ The rules:
   (6-hourly) or a refresh. 8. Optional: re-run the old Outside office cells.
   Rolling back goes the other way round: tell gmaps, revert the code, then
   undo the registry, cache and leads parts from their files while 169 is still
-  applied (each part refuses without it, and an NYC client keeps the moved
-  leads meanwhile), then 169's back-out.
+  applied (an NYC client keeps the moved leads meanwhile; the undo itself does
+  not need 169, so it still runs if 169 went first), then 169's back-out.
 - **Tests:** test-client-location G (162) and H (169: applied twice, the table is
   `CITY_PARTS`, `fn_entry_city_ids`, the gate's text for an NYC entry included,
   excluded and with an excluded borough, eligibility conditions, server-only,
@@ -3755,9 +3757,10 @@ The rules:
   test-auto-push L4 (no ZIP and spaces only: Manhattan; 11201: New York City);
   test-lead-places (the edit, the inference with its AI pass from a stub, the
   queue's save and the resolver from a stub, a state_pre_clean-only "New York"
-  staying on New York City; the backfill's leads and cache parts; W:
-  `zipChangeSql` against `zipPlace`, an upload's merge and replace, the leads
-  API and the Bison import changing a ZIP);
+  staying on New York City; the backfill's leads and cache parts, B2 their
+  undo with 169 backed out first; W: `zipChangeSql` against `zipPlace`, an
+  upload's merge and replace, the leads API and the Bison import changing a
+  ZIP);
   test-client-targeting (the chip and the pairs for NYC, Manhattan and excluded
   boroughs); test-places-feed R and P (the parts with their ref_ids);
   test-companies A1c, A6 (office keys, `placeKeysOf`, `companyMatch`) and R1

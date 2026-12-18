@@ -36,10 +36,13 @@
 // candidates. The dry run prints counts and shapes only, never a name.
 //
 // ORDER (CLAUDE.md "New York, the Bronx and accents"): migration 169 applied
-// (each part refuses without it: an NYC client must keep these leads), then
-// the code deployed, then leads, cache, registry, each its own go. Undo the
-// leads part before the 2026-12-17 backfill's undo (that one skips leads this
-// one moved).
+// (each part's dry run and apply refuse without it: an NYC client must keep
+// these leads), then the code deployed, then leads, cache, registry, each its
+// own go. Rolling back: undo the registry, cache and leads parts from their
+// files while 169 is still applied (an NYC client keeps the moved leads
+// meanwhile), then 169's back-out; the undo needs 162 only, so it still runs
+// if 169 went first. Undo the leads part before the 2026-12-17 backfill's undo
+// (that one skips leads this one moved).
 //
 //   node --env-file=.env.local scripts/backfill-nyc-manhattan.mjs --part=leads --dry-run
 //   node --env-file=.env.local scripts/backfill-nyc-manhattan.mjs --part=leads --apply --expect=<the dry run's count> --undo-file=<new file>
@@ -93,11 +96,14 @@ async function readOnly(pool, sql, params = [], timeout = "120s") {
 }
 
 /**
- * The checks every part makes first: 162 and 169 applied (fn_entry_city_ids gives New York City's entry Manhattan,
- * so an NYC client keeps what moves), New York in NY is New York City, and the two places are the ones named.
+ * The checks a part makes first: 162 applied, New York in NY is New York City, the two places are the ones named,
+ * and 169 applied (fn_entry_city_ids gives New York City's entry Manhattan, so an NYC client keeps what moves). An
+ * undo (`undo`) skips 169's: it puts rows back on New York City, which an NYC entry takes with or without 169, so it
+ * still runs when 169 was backed out first (the rollback's order is the undo first, while 169 is still applied).
+ * @param {{ undo?: boolean }} [opts]
  * @returns {Promise<string[]>} why not, or [] when all hold
  */
-export async function preconditions(pool) {
+export async function preconditions(pool, { undo = false } = {}) {
   const [r] = await readOnly(pool, `
     SELECT to_regprocedure('public.fn_city_key(text)') IS NOT NULL AND to_regprocedure('public.fn_city_ids(text,text,text)') IS NOT NULL AS has162,
            to_regprocedure('public.fn_entry_city_ids(text,text,text)') IS NOT NULL AND to_regclass('public.geo_city_parts') IS NOT NULL AS has169,
@@ -105,13 +111,14 @@ export async function preconditions(pool) {
     [NYC_ID, MANHATTAN_ID]);
   const why = [];
   if (!r.has162) why.push("migration 162 (fn_city_key, fn_city_ids) is not applied");
-  if (!r.has169) why.push("migration 169 (geo_city_parts, fn_entry_city_ids) is not applied: an NYC client would lose these leads; apply 169 first");
+  if (!undo && !r.has169) why.push("migration 169 (geo_city_parts, fn_entry_city_ids) is not applied: an NYC client would lose these leads; apply 169 first");
   if (r.nyc !== "New York City" || r.manhattan !== "Manhattan") why.push(`the geo reference does not hold New York City (${NYC_ID}) and Manhattan (${MANHATTAN_ID}) as named`);
   if (why.length) return why;
-  const [g] = await readOnly(pool, `
-    SELECT fn_city_ids('US', 'NY', 'New York')::text AS ny, $1::bigint = ANY(fn_entry_city_ids('US', 'NY', 'New York City')) AS covered`, [MANHATTAN_ID]);
+  const [g] = await readOnly(pool, `SELECT fn_city_ids('US', 'NY', 'New York')::text AS ny`);
   if (g.ny !== `{${NYC_ID}}`) why.push(`fn_city_ids('US', 'NY', 'New York') is ${g.ny}, not {${NYC_ID}}`);
-  if (!g.covered) why.push("fn_entry_city_ids does not give an NYC entry Manhattan: 169 is not as this script knows it");
+  if (undo) return why;
+  const [c] = await readOnly(pool, `SELECT $1::bigint = ANY(fn_entry_city_ids('US', 'NY', 'New York City')) AS covered`, [MANHATTAN_ID]);
+  if (!c.covered) why.push("fn_entry_city_ids does not give an NYC entry Manhattan: 169 is not as this script knows it");
   return why;
 }
 
@@ -419,7 +426,7 @@ async function main() {
   const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 2 });
   pool.on("error", (e) => console.warn(`pool error (ignored): ${e.message}`));
   try {
-    const why = await preconditions(pool);
+    const why = await preconditions(pool, { undo });
     if (why.length) {
       console.error(`refused:\n${why.map((w) => `  - ${w}`).join("\n")}`);
       process.exitCode = 1;

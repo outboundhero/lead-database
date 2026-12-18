@@ -19,7 +19,8 @@
 //
 // Run it under the shared local-database lock, with migrations 162 and 169 in
 // the local database (169: scripts/fixtures/migration-169.mjs apply, and
-// back-out after, until 169 is on main). Nothing reaches a network: fetch is
+// back-out after, until 169 is on main); B2 backs 169 out through that fixture
+// for a moment and applies it again. Nothing reaches a network: fetch is
 // replaced here and in the child processes, and refuses every address but the
 // stub's. The routes run for real through the TypeScript loader
 // (scripts/fixtures/test-support.mjs) with stand-ins for the session, the
@@ -51,6 +52,10 @@
 //      file that exists; in batches, only the expected leads, the undo file
 //      first), undo (only the leads still as it left them); the cache part's
 //      dry run, apply and undo
+//   B2. the backfill's undo with 169 backed out first: the command's undo of
+//      the leads and cache parts runs (only the rows still as the apply left
+//      them; nothing more a second time; refused without its file or with
+//      another part's), its dry run and apply refuse; 169 applied again
 //   W. a write that changes a placed "New York", NY lead's ZIP moves it by
 //      the lead rule in the same statement (zipChangeSql): an upload's merge
 //      (a ZIP filled where there was none or a placeholder; a stored ZIP kept)
@@ -73,6 +78,7 @@ import { cityKey } from "./lib/aiark/geo.mjs";
 import {
   applyRegistry, applyRows, dryRunCache, dryRunLeads, preconditions, readUndo, undoRows,
 } from "./backfill-nyc-manhattan.mjs";
+import { apply169, backOut169, status169 } from "./fixtures/migration-169.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -577,6 +583,75 @@ async function partB(ids) {
   }
 }
 
+// ── B2. The backfill's undo with 169 backed out first ───────────────────────
+
+async function partB2() {
+  section("B2. The backfill's undo with 169 backed out first (the rollback's order the other way round): the undo runs; the dry run and the apply refuse");
+  const dir = join(tmpdir(), `lpt169-${randomUUID()}`);
+  const undoLeads = `${dir}-leads.jsonl`;
+  const undoCache = `${dir}-cache.jsonl`;
+  const applyFile = `${dir}-apply.jsonl`;
+  const cmd = (...args) => spawnSync(process.execPath, [fileURLToPath(new URL("./backfill-nyc-manhattan.mjs", import.meta.url)), ...args], {
+    env: { ...process.env, DATABASE_URL: url }, encoding: "utf8", timeout: 120_000,
+  });
+  const at = { state: "New York", country: "USA", state_code: "NY", country_code: "US", location_status: "resolved", location_source: "source", company: "lpt162 backfill 169" };
+  const move = [await lead({ ...at, location_id: NYC, city: "New York", postal_code: null }), await lead({ ...at, location_id: NYC, city: "new york", postal_code: " " })];
+  await pool.query(`INSERT INTO company_locations (company_key, geoname_id, city, state_code, country_code, granularity, source)
+                    VALUES ('lpt162 b2 ny', $1, 'New York', 'NY', 'US', 'city', 'propagation')`, [NYC]);
+  const cacheId = async () => (await one(`SELECT geoname_id::int AS id FROM company_locations WHERE company_key = 'lpt162 b2 ny'`)).id;
+  // Applied with 169 there, as the deploy does.
+  const rl = await applyRows(pool, "leads", { expect: (await dryRunLeads(pool)).total, undoFile: undoLeads });
+  const rc = await applyRows(pool, "cache", { expect: (await dryRunCache(pool)).total, undoFile: undoCache });
+  const moved = await Promise.all(move.map((id) => placeOf(id)));
+  check("set up with 169 applied: the made-up leads and cache row moved to Manhattan, each part's undo file written",
+    rl.left === 0 && rc.left === 0 && moved.every((m) => m.location_id === MANHATTAN_ID) && (await cacheId()) === MANHATTAN_ID && existsSync(undoLeads) && existsSync(undoCache),
+    JSON.stringify({ rl, rc, moved }));
+  // 169's back-out through its fixture (committed, under the run's lock), applied again in the finally.
+  const c = new pg.Client({ connectionString: url });
+  await c.connect();
+  try {
+    await backOut169(c);
+    check("169 backed out (its fixture's back-out: 162's gate, fn_entry_city_ids and geo_city_parts gone)", (await status169(c)).absent);
+    const why = await preconditions(pool);
+    check("without 169 the dry run's and the apply's checks refuse (an NYC client would lose the leads); the undo's pass (162, the two places, New York's alias)",
+      why.length === 1 && /^migration 169 .* is not applied/.test(why[0]) && same(await preconditions(pool, { undo: true }), []), JSON.stringify(why));
+    const dry = cmd("--part=leads", "--dry-run");
+    const apply = cmd("--part=cache", "--apply", "--expect=0", `--undo-file=${applyFile}`);
+    check("... the command's dry run and apply say so, write nothing and make no undo file",
+      [dry, apply].every((x) => x.status === 1 && /refused:\n {2}- migration 169 /.test(x.stderr)) && !existsSync(applyFile) &&
+        (await cacheId()) === MANHATTAN_ID && (await placeOf(move[1])).location_id === MANHATTAN_ID,
+      `${dry.stderr}\n${apply.stderr}`.slice(-800));
+    // A moved lead given a ZIP meanwhile: the undo leaves it where it is.
+    await pool.query(`UPDATE leads SET postal_code = '10013' WHERE id = $1`, [move[0]]);
+    const ul = cmd("--part=leads", "--undo", `--undo-file=${undoLeads}`);
+    const back = await Promise.all(move.map((id) => placeOf(id)));
+    check("the command's undo of the leads part runs without 169: the leads the file lists that are still as the apply left them back on New York City; one given a ZIP since stays on Manhattan",
+      ul.status === 0 && /^leads undo: [\d,]+ put back of [\d,]+ the file lists; 1 left as they are/m.test(ul.stdout) &&
+        back[0].location_id === MANHATTAN_ID && back[1].location_id === NYC, `${ul.stdout}\n${ul.stderr}\n${JSON.stringify(back)}`.slice(-800));
+    const uc = cmd("--part=cache", "--undo", `--undo-file=${undoCache}`);
+    check("... and the cache part's: its row back on New York City", uc.status === 0 && /^cache undo: [\d,]+ put back/m.test(uc.stdout) && (await cacheId()) === NYC,
+      `${uc.stdout}\n${uc.stderr}`.slice(-600));
+    const again = cmd("--part=leads", "--undo", `--undo-file=${undoLeads}`);
+    const noFile = cmd("--part=leads", "--undo");
+    const wrong = cmd("--part=leads", "--undo", `--undo-file=${undoCache}`);
+    check("... an undo run again puts nothing more back; the undo still refuses without its file, or with another part's",
+      again.status === 0 && /^leads undo: 0 put back/m.test(again.stdout) && noFile.status === 1 && /--undo needs --undo-file/.test(noFile.stderr) &&
+        wrong.status === 1 && /is not an undo file of this script's leads part/.test(wrong.stderr) && (await placeOf(move[0])).location_id === MANHATTAN_ID,
+      `${again.stdout}\n${noFile.stderr}\n${wrong.stderr}`.slice(-800));
+  } finally {
+    let after = null;
+    try {
+      await apply169(c);
+      after = await status169(c);
+    } catch (e) {
+      after = { error: e.message };
+    }
+    await c.end();
+    check("169 applied again (its fixture's apply)", after?.applied === true, JSON.stringify(after));
+    for (const f of [undoLeads, undoCache, applyFile]) rmSync(f, { force: true });
+  }
+}
+
 // ── W. Writes that change a ZIP ─────────────────────────────────────────────
 
 async function partW(ids) {
@@ -768,6 +843,7 @@ try {
   await partU();
   await partR();
   await partB(ids);
+  await partB2();
   await partW(ids);
   section("N. The network");
   check("nothing reached a network", refused === 0, String(refused));
