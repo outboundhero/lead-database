@@ -210,9 +210,9 @@ async function partC() {
   check("low under the client's minimum: Peoria and the unknown city", JSON.stringify(filtered.payload.low.map((l) => l.label).sort()) === JSON.stringify(["Peoria, IL", "Zzyzxville, IL"]));
 
   section("C1b. Coverage of an NYC entry counts its boroughs (169), less a borough the client excludes");
-  const NYCT = T("NYC");
+  const NYC_TAG = T("NYC");
   const NYP = (city) => ({ city, state: "NY", country: "US" });
-  await addClient(NYCT, { places: [NYP("New York City"), NYP("Brooklyn")], exclude: [NYP("Staten Island")] });
+  await addClient(NYC_TAG, { places: [NYP("New York City"), NYP("Brooklyn")], exclude: [NYP("Staten Island")] });
   try {
     const placed = [["nyc", 5128581], ["man", 5125771], ["bk1", 5110302], ["bk2", 5110302], ["qn", 5133273], ["si", 5139568]];
     for (const [local, id] of placed) {
@@ -222,15 +222,15 @@ async function partC() {
         [`${local}@nyc-${RUN}.${HOST}`, id]
       );
     }
-    const nycEntries = (await one(`SELECT include_locations FROM client_targeting WHERE client_tag = $1`, [NYCT])).include_locations;
-    const cov = await computeCoverage(pool, { tag: NYCT, entries: nycEntries, threshold: 1 });
+    const nycEntries = (await one(`SELECT include_locations FROM client_targeting WHERE client_tag = $1`, [NYC_TAG])).include_locations;
+    const cov = await computeCoverage(pool, { tag: NYC_TAG, entries: nycEntries, threshold: 1 });
     check("the NYC entry counts New York City, Manhattan, Brooklyn and Queens (5), not the excluded Staten Island; the Brooklyn entry its own 2; the total 5",
       at(cov, "New York City, NY")?.available === 5 && at(cov, "Brooklyn, NY")?.available === 2 && cov.total === 5 && at(cov, "New York City, NY")?.resolved === true,
       JSON.stringify(cov.payload.locations));
   } finally {
     await pool.query(`DELETE FROM leads WHERE email LIKE $1`, [`%@nyc-${RUN}.${HOST}`]);
-    await pool.query(`DELETE FROM client_targeting WHERE client_tag = $1`, [NYCT]);
-    await pool.query(`DELETE FROM client_tags WHERE tag = $1`, [NYCT]);
+    await pool.query(`DELETE FROM client_targeting WHERE client_tag = $1`, [NYC_TAG]);
+    await pool.query(`DELETE FROM client_tags WHERE tag = $1`, [NYC_TAG]);
   }
 
   section("C2. The coverage refresh");

@@ -56,9 +56,18 @@
 -- Safe to run twice: a second run changes nothing. It ends with a check that
 -- rolls everything back unless the end state holds.
 --
--- Before applying (read-only; paste and run on its own), with the expected answer:
+-- Before applying (read-only; paste and run each on its own), with the expected answers:
 --   SELECT md5(pg_get_functiondef('public.fn_location_entry_condition(jsonb,boolean)'::regprocedure));
 --     -- 369112f47e5c59f8b90a4daafaf4b24c (162's). Anything else: someone changed the gate since; stop and compare.
+--   SELECT t.client_tag, x.side, x.e->>'city' AS city
+--     FROM client_targeting t
+--     CROSS JOIN LATERAL (SELECT 'include' AS side, e FROM jsonb_array_elements(CASE WHEN jsonb_typeof(t.include_locations) = 'array' THEN t.include_locations ELSE '[]' END) e
+--                         UNION ALL
+--                         SELECT 'exclude', e FROM jsonb_array_elements(CASE WHEN jsonb_typeof(t.exclude_locations) = 'array' THEN t.exclude_locations ELSE '[]' END) e) x
+--    WHERE jsonb_typeof(x.e) = 'object' AND upper(btrim(x.e->>'state')) = 'NY' AND btrim(x.e->>'country') = 'US'
+--      AND fn_city_key(x.e->>'city') IN ('newyorkcity', 'newyork') ORDER BY 1, 2;
+--     -- the entries 169 widens: one client includes New York City on 2026-12-18 (it gains Staten Island's leads),
+--     -- none excludes it. Exclusions of a single borough are unchanged by 169.
 
 BEGIN;
 SET LOCAL lock_timeout = '5s';
