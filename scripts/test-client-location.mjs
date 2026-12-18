@@ -24,6 +24,14 @@
 //      geo_city_aliases is CITY_ALIASES (scripts/lib/city-aliases.mjs),
 //      fn_city_ids and the send gate read the aliases in their own state only
 //      and fold accents, everything server-only, the back-out rolled back
+//   H. migration 169 applied twice (after G, which puts 162's gate back):
+//      geo_city_parts is CITY_PARTS, fn_entry_city_ids gives New York City
+//      (written either way) its five boroughs and every other place what
+//      fn_city_ids gives, the send gate's text for an NYC entry included and
+//      excluded and for an excluded borough, a made-up client's eligibility
+//      conditions with an NYC entry and an excluded borough, everything
+//      server-only, the back-out rolled back. Needs 169's file only: the run
+//      leaves 169 applied (the nycb gate backs it out after the suite)
 //   P. serviceAreaFor: the client's own value, else the sheet's places text
 //      (600 characters at most, a non-answer skipped), else a label of the
 //      places, else nothing
@@ -58,7 +66,8 @@ import { readFileSync } from "node:fs";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader, seedFixtureVariant } from "./fixtures/test-support.mjs";
 import { installChatStub } from "./fixtures/chat-stub.mjs";
 import { backOutStatements, ENTRY_066_MD5 } from "./fixtures/migration-162.mjs";
-import { CITY_ALIASES, MANHATTAN_ID } from "./lib/city-aliases.mjs";
+import { backOutStatements as backOutStatements169, ENTRY_162_MD5, ENTRY_169_MD5 } from "./fixtures/migration-169.mjs";
+import { CITY_ALIASES, CITY_PARTS, MANHATTAN_ID } from "./lib/city-aliases.mjs";
 import { cityKey } from "./lib/aiark/geo.mjs";
 import { ck } from "./lib/lead-places.mjs";
 import { cleanServiceArea, LABEL_CITIES, placesLabel, SERVICE_AREA, serviceAreaFor, sheetAreaText } from "./lib/enrich/service-area.mjs";
@@ -69,7 +78,7 @@ import { loadOriginals } from "./lib/enrich/compile-original.mjs";
 import { compileTemplates, variantName } from "./lib/enrich/templates.mjs";
 import { PEOPLE_COLUMNS, SERVICE_AREA_COLUMN } from "./lib/enrich/people-template.mjs";
 import { INBOX_COLUMNS } from "./lib/enrich/inbox-template.mjs";
-import { EXCLUDE_KEYWORDS_MAX } from "./lib/targeting-answers.mjs";
+import { EXCLUDE_KEYWORDS_MAX, partExclusionWords } from "./lib/targeting-answers.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -274,6 +283,127 @@ async function partG() {
   check("the back-out in the file's comment puts 066's send gate back and removes the rest (rolled back here)",
     Boolean(def066) && drops.length === 3 && inside?.gate === ENTRY_066_MD5 && inside.gone === true, JSON.stringify({ inside, drops }));
   check("... and 162 is whole again after the roll back", same(await snap(), s2));
+}
+
+// ── H. Migration 169 ───────────────────────────────────────────────────────
+
+const M169 = "supabase/migrations/169_city_parts.sql";
+/** New York City and its five boroughs, as fn_entry_city_ids gives them (id order). */
+const NYC_SIX = [5110266, 5110302, 5125771, 5128581, 5133273, 5139568];
+const notAnyOf = (ids) => `(NOT COALESCE(${anyOf(ids)}, false))`;
+
+async function partH() {
+  section("H. Migration 169 applied twice: New York City's parts, fn_entry_city_ids and the send gate through it");
+  const file = source(M169);
+  const snap = () =>
+    one(`SELECT md5(pg_get_functiondef('public.fn_location_entry_condition(jsonb,boolean)'::regprocedure)) AS gate,
+                md5(pg_get_functiondef('public.fn_entry_city_ids(text,text,text)'::regprocedure)) AS ids,
+                (SELECT json_agg(x ORDER BY x.place_id, x.part_id)
+                   FROM (SELECT country_code, state_code, place_id::text, part_id::text, note, created_at::text AS at FROM geo_city_parts) x) AS rows,
+                (SELECT coalesce(relacl::text, '') FROM pg_class WHERE oid = 'public.geo_city_parts'::regclass) AS acl`);
+  await pool.query(file);
+  const s1 = await snap();
+  await pool.query(file);
+  const s2 = await snap();
+  check("applied twice (G put 162's gate back first): the second run changes nothing (the function, the rows and their times, the rights); the gate is 169's",
+    same(s1, s2) && s1.gate === ENTRY_169_MD5 && s1.rows?.length === CITY_PARTS.length, JSON.stringify({ s1, s2 }));
+
+  const rows = await all(
+    `SELECT p.country_code AS country, p.state_code AS state, p.place_id::int AS place, o.city_key AS "placeKey", o.city AS "placeName",
+            p.part_id::int AS id, g.city_key AS key, g.city AS name
+       FROM geo_city_parts p JOIN geo_locations g ON g.geoname_id = p.part_id JOIN geo_locations o ON o.geoname_id = p.place_id
+      ORDER BY p.place_id, p.part_id`
+  );
+  const listed = [...CITY_PARTS].map((p) => ({ ...p })).sort((a, b) => a.place - b.place || a.id - b.id);
+  check("geo_city_parts holds exactly the JavaScript list (CITY_PARTS), each with its place's and its own key and name: New York City's five boroughs",
+    same(rows, listed) && listed.length === 5 && listed.every((p) => p.place === 5128581 && p.placeKey === "newyorkcity" && cityKey(p.name) === p.key) &&
+      same(listed.map((p) => p.id).sort(), [5110266, 5110302, 5125771, 5133273, 5139568]),
+    JSON.stringify({ rows, listed }));
+
+  const brooklyn = await referenceIds("US", "NY", "brooklyn");
+  const tx = await referenceIds("US", "TX", "newyork");
+  const got = await one(
+    `SELECT fn_entry_city_ids('US', 'NY', 'New York City') AS nyc, fn_entry_city_ids(' US ', 'ny', ' new york ') AS ny,
+            fn_city_ids('US', 'NY', 'New York City') AS nyc_own, fn_entry_city_ids('US', 'NY', 'Brooklyn') AS brooklyn,
+            fn_entry_city_ids('US', 'NY', 'Manhattan') AS manhattan, fn_entry_city_ids('US', 'NY', 'Bronx') AS bronx,
+            fn_entry_city_ids('US', 'NY', 'Staten Island') AS staten, fn_entry_city_ids('US', 'TX', 'New York') AS tx,
+            fn_entry_city_ids('US', 'NY', 'Albany') = fn_city_ids('US', 'NY', 'Albany') AS albany, fn_entry_city_ids('US', 'NY', 'Xqnowhere') AS none`
+  );
+  check("fn_entry_city_ids: New York City, written New York City or New York, is New York City and its five boroughs, in id order",
+    same(idsOf(got.nyc), NYC_SIX) && same(idsOf(got.ny), NYC_SIX), JSON.stringify(got));
+  check("... fn_city_ids itself is unchanged (an NYC name still names the one place); a borough, Albany and Texas' New York are as fn_city_ids reads them; an unknown name is null",
+    same(idsOf(got.nyc_own), [5128581]) && brooklyn?.length === 3 && same(idsOf(got.brooklyn), brooklyn) && same(idsOf(got.manhattan), [MANHATTAN_ID]) &&
+      same(idsOf(got.bronx), [5110266]) && same(idsOf(got.staten), [5139568]) && tx?.length > 0 && same(idsOf(got.tx), tx) && got.albany === true && got.none === null,
+    JSON.stringify({ got, brooklyn, tx }));
+  check("the send gate: an NYC entry (either spelling) takes the six; excluded, it leaves the six out; an excluded borough only itself (Brooklyn its three reference places)",
+    (await entryCondition({ country: "US", state: "NY", city: "New York City" })) === anyOf(NYC_SIX) &&
+      (await entryCondition({ country: "US", state: "NY", city: "New York" })) === anyOf(NYC_SIX) &&
+      (await entryCondition({ country: "US", state: "NY", city: "New York City" }, true)) === notAnyOf(NYC_SIX) &&
+      (await entryCondition({ country: "US", state: "NY", city: "Staten Island" }, true)) === notAnyOf([5139568]) &&
+      (await entryCondition({ country: "US", state: "NY", city: "Brooklyn" }, true)) === notAnyOf(brooklyn) &&
+      (await entryCondition({ country: "US", state: "TX", city: "New York" })) === anyOf(tx) &&
+      (await entryCondition({ country: "US", state: "NY", city: "Xqnowhere" })) === "false",
+    await entryCondition({ country: "US", state: "NY", city: "New York City" }));
+  // A made-up client (no lead read): its eligibility conditions, the include OR'ed, the excluded borough a hard AND.
+  await pool.query(
+    `INSERT INTO client_targeting (client_tag, countries, include_locations, exclude_locations, exclude_terms, source, updated_at)
+     VALUES ($1, '{US}', $2::jsonb, $3::jsonb, '{}', 'manual', now())`,
+    [B, JSON.stringify([{ country: "US", state: "NY", city: "New York City" }]), JSON.stringify([{ country: "US", state: "NY", city: "Staten Island" }])]
+  );
+  try {
+    const conds = (await one(`SELECT fn_client_eligibility_conditions($1) AS c`, [B])).c ?? [];
+    check("a client listing New York City and excluding Staten Island: its conditions take the six and leave Staten Island out (exclusions win)",
+      conds.some((c) => c.includes(anyOf(NYC_SIX))) && conds.includes(notAnyOf([5139568])), JSON.stringify(conds));
+  } finally {
+    await pool.query(`DELETE FROM client_targeting WHERE client_tag = $1`, [B]);
+  }
+
+  const open = await one(
+    `SELECT (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.geo_city_parts'::regclass) AS rls,
+            (SELECT count(*)::int FROM pg_policy WHERE polrelid = 'public.geo_city_parts'::regclass) AS policies,
+            has_table_privilege('anon', 'public.geo_city_parts', 'SELECT') OR has_table_privilege('authenticated', 'public.geo_city_parts', 'SELECT') AS readable,
+            has_function_privilege('anon', 'public.fn_entry_city_ids(text,text,text)', 'EXECUTE')
+              OR has_function_privilege('authenticated', 'public.fn_entry_city_ids(text,text,text)', 'EXECUTE') AS callable,
+            has_function_privilege('service_role', 'public.fn_entry_city_ids(text,text,text)', 'EXECUTE')
+              AND has_table_privilege('service_role', 'public.geo_city_parts', 'SELECT') AS service`
+  );
+  check("server-only: RLS on with no policy, nothing for anon or authenticated, the function and the table for service_role",
+    open.rls === true && open.policies === 0 && open.readable === false && open.callable === false && open.service === true, JSON.stringify(open));
+
+  // The back-out exactly as the file's comment gives it (162's entry function, then the drops), in a transaction that is
+  // rolled back: the statements scripts/fixtures/migration-169.mjs back-out runs.
+  const [def162, ...drops] = backOutStatements169();
+  const c = await pool.connect();
+  let inside = null;
+  try {
+    await c.query("BEGIN");
+    await c.query(def162);
+    for (const d of drops) await c.query(d);
+    inside = (await c.query(
+      `SELECT md5(pg_get_functiondef('public.fn_location_entry_condition(jsonb,boolean)'::regprocedure)) AS gate,
+              to_regprocedure('public.fn_entry_city_ids(text,text,text)') IS NULL AND to_regclass('public.geo_city_parts') IS NULL AS gone,
+              fn_location_entry_condition('{"country": "US", "state": "NY", "city": "New York City"}'::jsonb, false) AS nyc,
+              to_regprocedure('public.fn_city_ids(text,text,text)') IS NOT NULL AND to_regclass('public.geo_city_aliases') IS NOT NULL AS kept162`
+    )).rows[0];
+  } finally {
+    await c.query("ROLLBACK").catch(() => {});
+    c.release();
+  }
+  check("the back-out in the file's comment puts 162's send gate back (NYC one place again) and removes the rest, 162 kept (rolled back here)",
+    Boolean(def162) && drops.length === 2 && inside?.gate === ENTRY_162_MD5 && inside.gone === true && inside.nyc === anyOf([5128581]) && inside.kept162 === true,
+    JSON.stringify({ inside, drops }));
+  check("... and 169 is whole again after the roll back", same(await snap(), s2));
+
+  // The line the Rules dialog and the Clay tab show under an include place with parts (targeting-validate.ts).
+  const tv = await srcModule("lib/clients/targeting-validate.ts");
+  const note = "New York City covers Manhattan, Brooklyn, Queens, The Bronx and Staten Island; add one to Exclude locations to leave it out.";
+  check("the Rules dialog's line under an NYC place (either spelling): the five boroughs and how to leave one out; none for a borough, Texas' New York or a state",
+    tv.partsNote({ country: "US", state: "NY", city: "New York City" }) === note && tv.partsNote({ country: "us", state: " ny ", city: "new york" }) === note &&
+      tv.partsNote({ country: "US", state: "NY", city: "Brooklyn" }) === null && tv.partsNote({ country: "US", state: "TX", city: "New York" }) === null &&
+      tv.partsNote({ country: "US", state: "NY" }) === null);
+  const dialog = source("src/components/clients/client-targeting-dialog.tsx");
+  const tab = source("src/components/clay/location-tab.tsx");
+  check("... shown under the include places in the Rules dialog and the Clay tab's Location", /include\.map\(partsNote\)/.test(dialog) && /form\.include\.map\(partsNote\)/.test(tab));
 }
 
 // ── P. serviceAreaFor ───────────────────────────────────────────────────────
@@ -680,8 +810,8 @@ async function partN() {
   const g = await rowOf(G);
   check(`... "New York, NY" saved as New York City, "bronx, new york" as The Bronx, Texas' New York as itself, "Canon City" in the reference's accented spelling`,
     saved.status === 200 && same(g?.include_locations, [NYC, BRONX, TX_NY, CANON]), JSON.stringify({ body: saved.body, places: g?.include_locations }));
-  check("... and the send gate matches each place saved, the accented one too",
-    same(await conditions(g?.include_locations), [anyOf([5128581]), anyOf([5110266]), anyOf(tx), anyOf(canon)]), JSON.stringify(await conditions(g?.include_locations)));
+  check("... and the send gate matches each place saved (New York City with its five boroughs, 169), the accented one too",
+    same(await conditions(g?.include_locations), [anyOf(NYC_SIX), anyOf([5110266]), anyOf(tx), anyOf(canon)]), JSON.stringify(await conditions(g?.include_locations)));
 
   const { syncSheetClients } = await import("./sync-client-targeting-from-sheet.mjs");
   dropPaidKeys(); // the script reads .env.local when imported
@@ -692,9 +822,18 @@ async function partN() {
   check(`the sheet sync keeps "New York" as New York City and "Bronx" as The Bronx, beside Manhattan, Texas' New York and Cañon City`,
     same(f?.include_locations, [NYC, BRONX, MANHATTAN, TX_NY, CANON]) && same(f?.countries, ["US"]) && out.includes(`${F}: 5 locations`), out);
   check(`... and drops only Texas' "Bronx", saying why`, /dropped 1 location entries/.test(out) && out.includes('"bronx" not a known place in TX, US'), out);
-  check("... and the send gate matches New York City, The Bronx and Manhattan as three places",
-    same(await conditions(f?.include_locations), [anyOf([5128581]), anyOf([5110266]), anyOf([MANHATTAN_ID]), anyOf(tx), anyOf(canon)]),
+  check("... and the send gate matches New York City (with its boroughs, 169), The Bronx and Manhattan as three entries",
+    same(await conditions(f?.include_locations), [anyOf(NYC_SIX), anyOf([5110266]), anyOf([MANHATTAN_ID]), anyOf(tx), anyOf(canon)]),
     JSON.stringify(await conditions(f?.include_locations)));
+  check("... its sheet text names no excluded borough, so its line has no borough warning", !out.includes("may leave out a borough"), out);
+  ai.locationReply = "new york: new york city";
+  const warned = await captured(() => syncSheetClients(pool, new Map([[F, { ...sheetRow(F, "n2"), locations: `All of NYC except Staten Island (${F}, n2)` }]])));
+  ai.locationReply = "illinois: decatur, peoria";
+  const f2 = await rowOf(F);
+  check('a sheet text "All of NYC except Staten Island": the line warns to add the borough to Exclude locations by hand, and the sync writes no exclusion',
+    warned.includes(`${F}: 1 locations`) && warned.includes('[check: the sheet may leave out a borough of New York City ("except staten island")') &&
+      same(f2?.include_locations, [NYC]) && same(f2?.exclude_locations, []) && same(partExclusionWords(`All of NYC except Staten Island`), ["except staten island"]),
+    warned);
 }
 
 // ── K. The sheet sync's exclusion keywords ──────────────────────────────────
@@ -772,6 +911,7 @@ try {
   enrichDb = await srcModule("lib/enrich/db.ts");
   R = { location: await route("clients/location"), targeting: await route("clients/targeting") };
   await partG();
+  await partH();
   partP();
   await partC();
   await partE();

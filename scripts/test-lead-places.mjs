@@ -1,41 +1,65 @@
-#!/usr/bin/env node
-// A lead's place outside the location job's passes, with migration 162's rules:
-// a lead's edit (PATCH /api/leads/edit) and the company inference
-// (scripts/infer-company-locations.mjs). LOCAL DATABASE ONLY: made-up leads
-// under lpt162.example and made-up company_locations rows (company keys
-// "lpt162 ..."), removed at the end and before the start (a cut-off run's).
-// The inference runs once (--skip-ai, no OpenAI key) over every lead of the
-// local database with no place at all, as its cron would.
+// A lead's place outside the location job's passes, with migration 162's rules
+// and the lead rule of 2026-12-19 (a "New York", NY lead with no ZIP or a
+// Manhattan ZIP is Manhattan, with another ZIP New York City): a lead's edit
+// (PATCH /api/leads/edit), the company inference
+// (scripts/infer-company-locations.mjs), the Unresolved queue's save (POST
+// /api/locations/unresolved) and its AI resolver
+// (scripts/resolve-unresolved-locations.mjs), and the backfill of the stored
+// rows (scripts/backfill-nyc-manhattan.mjs). LOCAL DATABASE ONLY: made-up
+// leads under lpt162.example, made-up company_locations rows (company keys
+// "lpt162 ..."), removed at the end and before the start (a cut-off run's);
+// the location_aliases row the queue and the resolver write for "newyork" is
+// put back as it was. The inference and the resolver run once each over every
+// lead of the local database they take, as their crons would, with OpenAI's
+// answers from a stub (scripts/fixtures/openai-stub.mjs, a made-up key).
 //
 //   node --env-file=.env.local scripts/test-lead-places.mjs
 //
-// Run it under the shared local-database lock. Migration 162 must be in the
-// local database (scripts/fixtures/migration-162.mjs apply; back it out after,
-// until 162 is on main). Nothing reaches a network: fetch is replaced and
-// refuses every address, and the inference gets --skip-ai and no key. The route
-// runs for real through the TypeScript loader (scripts/fixtures/test-support.mjs)
-// with stand-ins for the session, the service client (a pg-backed one for the
-// route's four calls) and the shared pool.
+// Run it under the shared local-database lock, with migrations 162 and 169 in
+// the local database (169: scripts/fixtures/migration-169.mjs apply, and
+// back-out after, until 169 is on main). Nothing reaches a network: fetch is
+// replaced here and in the child processes, and refuses every address but the
+// stub's. The routes run for real through the TypeScript loader
+// (scripts/fixtures/test-support.mjs) with stand-ins for the session, the
+// service client (a pg-backed one for the routes' calls) and the shared pool.
 //
 //   E. the edit: a ZIP edit of a "New York", NY lead whose country text is
 //      "USA" (as the location job writes it) moves it between Manhattan and
 //      New York City and keeps its codes, its texts and the source of its
-//      place; a city edit with country "USA" re-resolves (it used to find no
-//      state and send the lead to the Unresolved queue); "new york" typed with
-//      a Manhattan ZIP; Texas' New York left alone by a ZIP edit; a country
-//      typed by name; a country no one has
-//   I. the inference: a cached "New York" / "Bronx" with no id placed on New
-//      York City / The Bronx; a cached city the reference doesn't hold left
-//      partial, never 'resolved' with no id; a propagated "New York" from
-//      partial leads placed on New York City, with its new cache row; a cached
-//      place with an id as before
+//      place; clearing its ZIP puts it on Manhattan (the lead rule); a city
+//      edit with country "USA" re-resolves (it used to find no state and send
+//      the lead to the Unresolved queue); "new york" typed with a Manhattan
+//      ZIP; Texas' New York left alone by a ZIP edit; a country typed by name;
+//      a country no one has
+//   I. the inference: a cached "New York" with no id, a propagated "New York"
+//      from partial leads and an AI answer "New York", NY placed on Manhattan
+//      (the lead rule, no ZIP: the AI's text kept), "New York City" on New York
+//      City, a cached "Bronx" on The Bronx; a cached city the reference doesn't
+//      hold left partial, never 'resolved' with no id; a cached place with an
+//      id as before
+//   U. the Unresolved queue's save: a "New York" variation saved as New York
+//      City in NY places each lead by its own ZIP and keeps its text; another
+//      place as before
+//   R. the AI resolver: a "New York" variation resolved to New York City (its
+//      first pass, and its per-lead pass) places each lead by its own ZIP
+//   B. the backfill of stored rows: the leads part's dry run (counts and
+//      shapes), apply (refused without the dry run's number, or over an undo
+//      file that exists; in batches, only the expected leads, the undo file
+//      first), undo (only the leads still as it left them); the cache part's
+//      dry run, apply and undo
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader } from "./fixtures/test-support.mjs";
 import { CITY_ALIASES, MANHATTAN_ID } from "./lib/city-aliases.mjs";
+import {
+  applyRegistry, applyRows, dryRunCache, dryRunLeads, preconditions, readUndo, undoRows,
+} from "./backfill-nyc-manhattan.mjs";
 
 const url = localDatabaseUrl();
 dropPaidKeys();
@@ -48,6 +72,7 @@ const BRONX = CITY_ALIASES.find((a) => a.alias === "bronx").id;
 
 const pool = new pg.Pool({ connectionString: url, max: 4 });
 const one = async (sql, params) => (await pool.query(sql, params)).rows[0];
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 let refused = 0;
 globalThis.fetch = async () => {
@@ -160,7 +185,13 @@ async function partE(ids) {
     p.location_id === NYC && p.location_status === "resolved" && same(p, a0, KEPT), JSON.stringify(p));
   r = await edit(a, { postal_code: "" });
   p = await placeOf(a);
-  check("... and no ZIP at all leaves it on New York City", p.location_id === NYC && p.postal_code === null && same(p, a0, KEPT), JSON.stringify(p));
+  check("... and clearing its ZIP puts it on Manhattan (the lead rule: a \"New York\", NY lead with no ZIP is Manhattan's), the same columns kept",
+    p.location_id === MANHATTAN_ID && p.location_status === "resolved" && p.postal_code === null && same(p, a0, KEPT) && /re-resolved from the ZIP/.test(r.note),
+    JSON.stringify({ p, note: r.note }));
+  r = await edit(a, { postal_code: "10301" });
+  p = await placeOf(a);
+  check("... a Staten Island ZIP (10301) puts it back on New York City: a ZIP outside Manhattan is the city's, never a borough's",
+    p.location_id === NYC && p.location_status === "resolved" && same(p, a0, KEPT), JSON.stringify(p));
 
   // A city edit on a lead whose country text is "USA": the state lookup now reads it as US.
   const c = await lead({ city: "Dallas", state: "TX", country: "USA", state_code: "TX", country_code: "US", location_id: ids.dallas, location_status: "resolved", location_source: "source" });
@@ -209,8 +240,19 @@ async function partE(ids) {
 
 // ── I. The company inference ────────────────────────────────────────────────
 
+const STUB = fileURLToPath(new URL("./fixtures/openai-stub.mjs", import.meta.url));
+/** A script of this folder run as a child process with OpenAI's answers from the stub and a made-up key: { status, out }. */
+function runScript(name, args, answers) {
+  const run = spawnSync(process.execPath, ["--import", STUB, fileURLToPath(new URL(`./${name}`, import.meta.url)), ...args], {
+    env: { ...process.env, DATABASE_URL: url, OPENAI_API_KEY: "made-up-for-the-stub", OPENAI_STUB: JSON.stringify(answers) },
+    encoding: "utf8",
+    timeout: 180_000,
+  });
+  return { status: run.status, out: `${run.stdout}\n${run.stderr}` };
+}
+
 async function partI(ids) {
-  section("I. The company inference: a city with no id looked up as the gate reads it; never 'resolved' with no id");
+  section("I. The company inference: a city with no id looked up as a lead with no ZIP is placed; never 'resolved' with no id");
   const cache = async (key, city, id, source) =>
     pool.query(`INSERT INTO company_locations (company_key, geoname_id, city, state_code, country_code, granularity, source)
                 VALUES ($1, $2, $3, 'NY', 'US', 'city', $4)`, [key, id, city, source]);
@@ -228,20 +270,26 @@ async function partI(ids) {
     await lead({ company: "LPT162 Prop", city: "New York", state: "New York", country: "USA", state_code: "NY", country_code: "US", location_status: "partial", location_source: "source" });
   }
   const prop = await lead({ ...none, company: "LPT162 Prop" });
+  // Companies only the AI pass places (no phone, a .com domain): its answers from the stub.
+  const aiNy = await lead({ ...none, company: "LPT162 AI NY", domain: "lpt162-ai-ny.example" });
+  const aiNyc = await lead({ ...none, company: "LPT162 AI NYC", domain: "lpt162-ai-nyc.example" });
+  const aiBronx = await lead({ ...none, company: "LPT162 AI Bronx", domain: "lpt162-ai-bronx.example" });
 
-  const run = spawnSync(process.execPath, [fileURLToPath(new URL("./infer-company-locations.mjs", import.meta.url)), "--skip-ai"], {
-    env: { ...process.env, DATABASE_URL: url, OPENAI_API_KEY: "" },
-    encoding: "utf8",
-    timeout: 180_000,
+  const run = runScript("infer-company-locations.mjs", [], {
+    byName: {
+      "LPT162 AI NY": { city: "New York", state_code: "NY", country: "US", confidence: "high" },
+      "LPT162 AI NYC": { city: "New York City", state_code: "NY", country: "US", confidence: "high" },
+      "LPT162 AI Bronx": { city: "Bronx", state_code: "NY", country: "US", confidence: "high" },
+    },
   });
-  const out = `${run.stdout}\n${run.stderr}`;
-  check("the inference ran (--skip-ai)", run.status === 0, out.slice(-600));
-  check("... and found 4 companies' cities with no id, 3 of them by name", /cities with no geoname id: 4 companies, 3 placed by name/.test(out), out.slice(-600));
+  check("the inference ran, its AI pass answered by the stub and nothing else reached", run.status === 0 && !/\[openai-stub\] refused/.test(run.out) &&
+    /\[openai-stub\] [1-9]\d* call\(s\) answered/.test(run.out), run.out.slice(-600));
+  check("... and found 4 companies' cities with no id, 3 of them placed", /cities with no geoname id: 4 companies, 3 placed by name/.test(run.out), run.out.slice(-600));
 
   const at = (id) => placeOf(id);
   let p = await at(cny);
-  check('a cached "New york", NY with no id: New York City, resolved, the cached text and the company source',
-    p.location_id === NYC && p.location_status === "resolved" && p.city === "New york" && p.state_code === "NY" && p.location_source === "company-propagation",
+  check('a cached "New york", NY with no id: Manhattan (the lead rule, no ZIP), resolved, the cached text and the company source',
+    p.location_id === MANHATTAN_ID && p.location_status === "resolved" && p.city === "New york" && p.state_code === "NY" && p.location_source === "company-propagation",
     JSON.stringify(p));
   p = await at(cbx);
   check('a cached "Bronx", NY with no id: The Bronx, resolved', p.location_id === BRONX && p.location_status === "resolved", JSON.stringify(p));
@@ -251,23 +299,247 @@ async function partI(ids) {
   p = await at(cpl);
   check("a cached place with an id: placed on it as before", p.location_id === ids.albany && p.location_status === "resolved", JSON.stringify(p));
   p = await at(prop);
-  check('a company whose placed leads are "New York", NY with no id: its lead on New York City, resolved, company-propagation',
-    p.location_id === NYC && p.location_status === "resolved" && p.city === "New York" && p.location_source === "company-propagation", JSON.stringify(p));
-  const rows = (await pool.query(`SELECT company_key, geoname_id::int AS id FROM company_locations WHERE company_key LIKE $1 ORDER BY 1`, [KEYS])).rows;
+  check('a company whose placed leads are "New York", NY with no id: its lead on Manhattan, resolved, company-propagation',
+    p.location_id === MANHATTAN_ID && p.location_status === "resolved" && p.city === "New York" && p.location_source === "company-propagation", JSON.stringify(p));
+  const ai = [await at(aiNy), await at(aiNyc), await at(aiBronx)];
+  check('the AI pass: "New York", NY is Manhattan, its text kept; "New York City" New York City; "Bronx" The Bronx in the reference\'s spelling; all company-ai',
+    ai[0].location_id === MANHATTAN_ID && ai[0].city === "New York" && ai[1].location_id === NYC && ai[1].city === "New York City" &&
+      ai[2].location_id === BRONX && ai[2].city === "The Bronx" && ai.every((x) => x.location_status === "resolved" && x.location_source === "company-ai"),
+    JSON.stringify(ai));
+  const rows = (await pool.query(`SELECT company_key, geoname_id::int AS id, city FROM company_locations WHERE company_key LIKE $1 ORDER BY 1`, [KEYS])).rows;
   const byKey = Object.fromEntries(rows.map((r) => [r.company_key, r.id]));
-  check("... its new cache row holds the id; cache rows already stored keep what they held (the prepared SQL sets those)",
-    byKey["lpt162 prop"] === NYC && byKey["lpt162 cache ny"] === null && byKey["lpt162 cache bronx"] === null && byKey["lpt162 cache placed"] === ids.albany,
+  check("... the new cache rows hold those ids; cache rows already stored keep what they held (the backfill's cache part sets those)",
+    byKey["lpt162 prop"] === MANHATTAN_ID && byKey["lpt162 ai ny"] === MANHATTAN_ID && byKey["lpt162 ai nyc"] === NYC && byKey["lpt162 ai bronx"] === BRONX &&
+      byKey["lpt162 cache ny"] === null && byKey["lpt162 cache bronx"] === null && byKey["lpt162 cache placed"] === ids.albany,
     JSON.stringify(byKey));
   const bad = await one(`SELECT count(*)::int AS n FROM leads WHERE email LIKE $1 AND location_status = 'resolved' AND location_id IS NULL`, [`%@${DOMAIN}`]);
   check("no made-up lead is 'resolved' with no id", bad.n === 0, JSON.stringify(bad));
+}
+
+// ── The location_aliases row the queue and the resolver write ───────────────
+
+/** The row of location_aliases under this key now (null when none), to put back after. */
+const aliasRow = (key) => one(`SELECT * FROM location_aliases WHERE alias_key = $1`, [key]).then((r) => r ?? null);
+async function putAliasBack(key, row) {
+  await pool.query(`DELETE FROM location_aliases WHERE alias_key = $1`, [key]);
+  if (!row) return;
+  const cols = Object.keys(row);
+  await pool.query(`INSERT INTO location_aliases (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(", ")})`,
+    cols.map((c) => row[c]));
+}
+
+/** Made-up unresolved leads of one variation text, each with its ZIP: [{ id, zip }]. */
+async function unresolved(text, zips, company) {
+  const out = [];
+  for (const zip of zips) {
+    out.push({ zip, id: await lead({ company, city: text, state: null, country: null, postal_code: zip, location_status: "unresolved" }) });
+  }
+  return out;
+}
+
+// ── U. The Unresolved queue's save ──────────────────────────────────────────
+
+async function partU() {
+  section('U. The Unresolved queue\'s save: a "New York" variation saved as New York City in NY goes by each lead\'s ZIP, its text kept');
+  const R = await route("locations/unresolved");
+  T.role = "admin";
+  const before = await aliasRow("newyork");
+  try {
+    const text = "New-York";
+    const leads = await unresolved(text, [null, "   ", "10013", "11201", "10301-1234"], "lpt162 queue");
+    const res = await call(R.POST, { body: { variation: text, country: "US", state: "NY", city: "New York City" } });
+    const got = await Promise.all(leads.map(async (l) => ({ zip: l.zip, ...(await placeOf(l.id)) })));
+    const want = [MANHATTAN_ID, MANHATTAN_ID, MANHATTAN_ID, NYC, NYC];
+    check("each lead by its own ZIP: none, spaces only or a Manhattan ZIP is Manhattan; a Brooklyn or Staten Island ZIP New York City",
+      res.status === 200 && res.body?.updated === 5 && res.body?.byZip === true && same(got.map((g) => g.location_id), want), JSON.stringify({ body: res.body, got }));
+    check("... each keeps its city text, resolved in NY, US, saved by hand",
+      got.every((g) => g.city === text && g.location_status === "resolved" && g.state_code === "NY" && g.country_code === "US" && g.location_source === "manual" &&
+        g.state === "New York"), JSON.stringify(got));
+    const other = await unresolved("Lpt Albny", [null], "lpt162 queue");
+    const res2 = await call(R.POST, { body: { variation: "Lpt Albny", country: "US", state: "NY", city: "Albany" } });
+    const o = await placeOf(other[0].id);
+    check("another variation saved as another place is placed as before: the reference's spelling, every lead the same",
+      res2.status === 200 && res2.body?.byZip === undefined && o.city === "Albany" && o.location_status === "resolved" && Number.isInteger(o.location_id) && o.location_id !== NYC,
+      JSON.stringify({ body: res2.body, o }));
+  } finally {
+    await putAliasBack("newyork", before);
+    await putAliasBack("lptalbny", null);
+  }
+  check("... and the location_aliases row it wrote for \"newyork\" is put back as it was", same(await aliasRow("newyork"), before));
+}
+
+// ── R. The AI resolver ──────────────────────────────────────────────────────
+
+async function partR() {
+  section('R. The AI resolver: a "New York" variation resolved to New York City goes by each lead\'s ZIP, its text kept');
+  const before = await aliasRow("newyork");
+  try {
+    // First pass: "NEW-YORK" answered as the city "New York City" (one state holds that name). Per-lead pass: "New York"
+    // (several states hold that name) answered lead by lead, by company.
+    const first = await unresolved("NEW-YORK", [null, "10021", "11375"], "lpt162 first");
+    const perLead = await unresolved("New York", [null, "10013", "10451"], "lpt162 per lead");
+    const run = runScript("resolve-unresolved-locations.mjs", [], {
+      byText: {
+        "NEW-YORK": { kind: "city", country: "US", state_code: "NY", city: "New York City" },
+        "New York": { kind: "city", country: "US", state_code: "NY", city: "New York" },
+      },
+      byCompany: { "lpt162 per lead": { country: "US", state_code: "NY", confidence: "high" } },
+    });
+    check("the resolver ran on the stub's answers, nothing else reached", run.status === 0 && !/\[openai-stub\] refused/.test(run.out), run.out.slice(-600));
+    const a = await Promise.all(first.map((l) => placeOf(l.id)));
+    check("first pass: no ZIP or a Manhattan ZIP is Manhattan, a Queens ZIP New York City; the text kept, resolved, ai-queue",
+      same(a.map((x) => x.location_id), [MANHATTAN_ID, MANHATTAN_ID, NYC]) &&
+        a.every((x) => x.city === "NEW-YORK" && x.location_status === "resolved" && x.state_code === "NY" && x.location_source === "ai-queue"),
+      JSON.stringify(a));
+    const b = await Promise.all(perLead.map((l) => placeOf(l.id)));
+    check("per-lead pass: no ZIP or a Manhattan ZIP is Manhattan, a Bronx ZIP New York City (a ZIP never names a borough); the text kept, ai-queue-lead",
+      same(b.map((x) => x.location_id), [MANHATTAN_ID, MANHATTAN_ID, NYC]) &&
+        b.every((x) => x.city === "New York" && x.location_status === "resolved" && x.state_code === "NY" && x.location_source === "ai-queue-lead"),
+      JSON.stringify(b));
+  } finally {
+    await putAliasBack("newyork", before);
+  }
+}
+
+// ── B. The backfill of stored rows ──────────────────────────────────────────
+
+/** The leads part's counts, as a delta from a baseline (the local database may hold other leads). */
+const minus = (a, b) => ({ total: a.total - b.total, inferred: a.inferred - b.inferred, contactable: a.contactable - b.contactable });
+
+async function partB(ids) {
+  section("B. The backfill of stored rows (scripts/backfill-nyc-manhattan.mjs): dry run, apply and undo, leads and cache");
+  const dir = join(tmpdir(), `lpt169-${randomUUID()}`);
+  const undoLeads = `${dir}-leads.jsonl`;
+  const undoCache = `${dir}-cache.jsonl`;
+  try {
+    check("its checks pass with 162 and 169 applied", same(await preconditions(pool), []), JSON.stringify(await preconditions(pool)));
+    const base = await dryRunLeads(pool);
+    const at = { state: "New York", country: "USA", state_code: "NY", country_code: "US", location_status: "resolved", location_source: "source" };
+    const nyc = (fields) => lead({ ...at, location_id: NYC, company: "lpt162 backfill", ...fields });
+    const move = [
+      await nyc({ city: "New York", postal_code: null, validation_status: "valid" }),
+      await nyc({ city: "New york", postal_code: "   ", is_bounced: true }),
+      await nyc({ city: "NEW YORK", postal_code: "", location_source: "company-propagation", is_suppressed: true }),
+    ];
+    const stay = [
+      await nyc({ city: "New York City", postal_code: null }),
+      await nyc({ city: "New York", postal_code: "11201" }),
+      await nyc({ city: "New York", postal_code: "10013" }),
+      await nyc({ city: "New York", postal_code: null, location_status: "partial" }),
+      await lead({ ...at, state_code: "TX", state: "Texas", city: "New York", location_id: ids.txNewYork, postal_code: null, company: "lpt162 backfill" }),
+      await lead({ ...at, city: "New York", location_id: MANHATTAN_ID, postal_code: null, company: "lpt162 backfill" }),
+    ];
+    const snap = async (list) => Promise.all(list.map(async (id) => one(
+      `SELECT city, postal_code, state_code, country_code, location_id::int AS location_id, location_status, location_source, updated_at::text AS at
+         FROM leads WHERE id = $1`, [id])));
+    const stayBefore = await snap(stay);
+    const moveBefore = await snap(move);
+    const d = await dryRunLeads(pool);
+    check("dry run: the 3 made-up leads on New York City written \"New York\" (any case) with no ZIP (none, empty, spaces), 1 company-inferred, 1 contactable",
+      same(minus(d, base), { total: 3, inferred: 1, contactable: 1 }), JSON.stringify({ d, base }));
+    check("... by shape only (inferred or not, the text's shape, the ZIP's): never a name",
+      d.shapes.every((x) => Object.keys(x).sort().join() === "contactable,inferred,n,text,zip") &&
+        ["New York", "other case or spaces"].every((t) => d.shapes.some((x) => x.text === t)) && JSON.stringify(d).indexOf("lpt162") < 0,
+      JSON.stringify(d.shapes));
+    check("... and what stays on New York City, by why: written New York City, another ZIP, not resolved",
+      ["written New York City", "written New York, another ZIP", "written New York, not resolved in US NY"].every((w) => d.staying.some((x) => x.why === w)),
+      JSON.stringify(d.staying));
+    const cli = spawnSync(process.execPath, [fileURLToPath(new URL("./backfill-nyc-manhattan.mjs", import.meta.url)), "--part=leads", "--dry-run"], {
+      env: { ...process.env, DATABASE_URL: url }, encoding: "utf8", timeout: 120_000,
+    });
+    check("the command's dry run says the count and the --expect to give, and writes nothing",
+      cli.status === 0 && cli.stdout.includes(`--apply needs --expect=${d.total}`) && /leads to move from New York City \(5128581\) to Manhattan \(5125771\)/.test(cli.stdout) &&
+        same(await snap(move), moveBefore), `${cli.stdout}\n${cli.stderr}`.slice(-800));
+
+    let refusedWhy = "";
+    try {
+      await applyRows(pool, "leads", { expect: d.total + 1, undoFile: undoLeads });
+    } catch (e) {
+      refusedWhy = e.message;
+    }
+    check("apply refuses an --expect that is not the dry run's number, and makes no undo file",
+      /^refused: .* would move now, not --expect=/.test(refusedWhy) && !existsSync(undoLeads) && same(await snap(move), moveBefore), refusedWhy);
+    writeFileSync(undoLeads, "");
+    refusedWhy = "";
+    try {
+      await applyRows(pool, "leads", { expect: d.total, undoFile: undoLeads });
+    } catch (e) {
+      refusedWhy = e.message;
+    }
+    check("... and an undo file that exists already (it is never overwritten)", /exists already/.test(refusedWhy) && same(await snap(move), moveBefore), refusedWhy);
+    rmSync(undoLeads, { force: true });
+
+    const r = await applyRows(pool, "leads", { expect: d.total, undoFile: undoLeads, batch: 2 });
+    const moved = await snap(move);
+    check("apply (batches of 2): every expected lead moved, none skipped, none left",
+      r.moved === d.total && r.skipped === 0 && r.left === 0 && r.listed === d.total, JSON.stringify(r));
+    check("... the made-up ones on Manhattan, only location_id changed (and updated_at moved): text, ZIP, codes, status and source kept",
+      moved.every((m, i) => m.location_id === MANHATTAN_ID && m.at !== moveBefore[i].at &&
+        ["city", "postal_code", "state_code", "country_code", "location_status", "location_source"].every((k) => m[k] === moveBefore[i][k])),
+      JSON.stringify(moved));
+    check("... and every other lead as it was (New York City written out, another ZIP, a Manhattan ZIP on the city, partial, Texas, Manhattan)",
+      same(await snap(stay), stayBefore), JSON.stringify(await snap(stay)));
+    const { head, rest } = readUndo(undoLeads, "leads");
+    const listed = rest.flatMap((l) => l.keys);
+    check("the undo file: its header, then each batch's ids, written before the batch committed",
+      head.part === "leads" && head.from === NYC && head.to === MANHATTAN_ID && head.expect === d.total && rest.every((l) => l.keys.length <= 2) &&
+        move.every((id) => listed.includes(id)) && listed.length === d.total,
+      JSON.stringify({ head, n: listed.length }));
+    check("a second dry run finds none left of the made-up ones", minus(await dryRunLeads(pool), base).total === 0);
+
+    // One moved lead gets a ZIP meanwhile: the undo leaves it where it is.
+    await pool.query(`UPDATE leads SET postal_code = '10013' WHERE id = $1`, [move[0]]);
+    const u = await undoRows(pool, "leads", { undoFile: undoLeads });
+    const back = await snap(move);
+    check("undo: the leads the file lists that are still as the apply left them go back to New York City; one given a ZIP since stays on Manhattan",
+      u.listed === d.total && u.moved === d.total - 1 && u.skipped === 1 && back[0].location_id === MANHATTAN_ID &&
+        back.slice(1).every((m) => m.location_id === NYC), JSON.stringify({ u, back }));
+    check("... and every other lead still as it was", same(await snap(stay), stayBefore));
+    const u2 = await undoRows(pool, "leads", { undoFile: undoLeads });
+    check("... an undo run again changes nothing more", u2.moved === 0 && u2.skipped === d.total, JSON.stringify(u2));
+    await pool.query(`UPDATE leads SET location_id = $2 WHERE id = $1`, [move[0], NYC]);
+
+    // The cache part.
+    const cacheBase = await dryRunCache(pool);
+    const row = (key, city, id, source = "propagation", state = "NY") =>
+      pool.query(`INSERT INTO company_locations (company_key, geoname_id, city, state_code, country_code, granularity, source) VALUES ($1, $2, $3, $4, 'US', 'city', $5)`,
+        [key, id, city, state, source]);
+    await row("lpt162 bf ny", "New York", NYC);
+    await row("lpt162 bf ny2", "new york", NYC, "ai");
+    await row("lpt162 bf nyc", "New York City", NYC);
+    await row("lpt162 bf tx", "New York", ids.txNewYork, "propagation", "TX");
+    const cacheOf = async () => Object.fromEntries((await pool.query(
+      `SELECT company_key, geoname_id::int AS id FROM company_locations WHERE company_key LIKE 'lpt162 bf %'`)).rows.map((x) => [x.company_key, x.id]));
+    const dc = await dryRunCache(pool);
+    check("cache dry run: the 2 made-up \"New York\" NY rows on New York City (any source), by source and text shape; \"New York City\" stays",
+      dc.total - cacheBase.total === 2 && dc.staying.some((x) => x.why === "written New York City"), JSON.stringify({ dc, cacheBase }));
+    const rc = await applyRows(pool, "cache", { expect: dc.total, undoFile: undoCache });
+    const c1 = await cacheOf();
+    check("cache apply: those two on Manhattan, New York City written out and Texas as they were",
+      rc.moved === dc.total && rc.left === 0 && c1["lpt162 bf ny"] === MANHATTAN_ID && c1["lpt162 bf ny2"] === MANHATTAN_ID && c1["lpt162 bf nyc"] === NYC &&
+        c1["lpt162 bf tx"] === ids.txNewYork, JSON.stringify({ rc, c1 }));
+    const uc = await undoRows(pool, "cache", { undoFile: undoCache });
+    const c2 = await cacheOf();
+    check("cache undo: both back on New York City", uc.moved === dc.total && c2["lpt162 bf ny"] === NYC && c2["lpt162 bf ny2"] === NYC, JSON.stringify({ uc, c2 }));
+    let wrongPart = "";
+    try {
+      await undoRows(pool, "leads", { undoFile: undoCache });
+    } catch (e) {
+      wrongPart = e.message;
+    }
+    check("an undo refuses another part's file", /is not an undo file of this script's leads part/.test(wrongPart), wrongPart);
+    check("the registry part is tested with the registry's made-up companies (scripts/test-companies.mjs)", typeof applyRegistry === "function");
+  } finally {
+    for (const f of [undoLeads, undoCache]) rmSync(f, { force: true });
+  }
 }
 
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 let failedHard = false;
 try {
-  if (!(await one(`SELECT to_regprocedure('public.fn_city_ids(text,text,text)') IS NOT NULL AS ok`)).ok) {
-    console.error("Refusing to run: migration 162 (fn_city_ids) is not in this database: node scripts/fixtures/migration-162.mjs apply (and back-out after, until 162 is on main).");
+  if (!(await one(`SELECT to_regprocedure('public.fn_city_ids(text,text,text)') IS NOT NULL AND to_regprocedure('public.fn_entry_city_ids(text,text,text)') IS NOT NULL AS ok`)).ok) {
+    console.error("Refusing to run: migrations 162 and 169 (fn_city_ids, fn_entry_city_ids) are not both in this database: node scripts/fixtures/migration-169.mjs apply (and back-out after, until 169 is on main).");
     process.exit(1);
   }
   await cleanup();
@@ -281,6 +553,9 @@ try {
   check("the geo reference holds the made-up leads' places", Object.values(ids).every((v) => Number.isInteger(v)) && !Object.values(ids).includes(NYC), JSON.stringify(ids));
   await partE(ids);
   await partI(ids);
+  await partU();
+  await partR();
+  await partB(ids);
   section("N. The network");
   check("nothing reached a network", refused === 0, String(refused));
 } catch (e) {

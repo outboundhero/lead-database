@@ -856,10 +856,12 @@ const UNPLACEABLE = new Set(["junk", "none"]);
 // Leads put in by hand, as other imports leave them: the passes on odd text, and pass 3 (a review flag).
 const WIDE_SPACE = String.fromCharCode(0x3000); // spaces JavaScript's trim() takes and btrim() doesn't
 const NO_BREAK = String.fromCharCode(0xa0);
-// New York City and the Bronx (migration 162), with a ZIP where it matters: the ZIP rule, the aliases, Texas' own New York.
+// New York City and the Bronx (migration 162), with a ZIP where it matters: the lead rule (a "New York", NY lead with no
+// ZIP or a Manhattan ZIP is Manhattan, with another ZIP New York City; 2026-12-19), the aliases, Texas' own New York.
 const NEW_YORK = [
   ["New York", "NY", null, null, "10013"], ["New York", "New York", null, null, null], ["Bronx", "NY", null, null, null],
-  ["New York", "TX", null, null, "10013"], ["New York City", "NY", null, null, "10013"],
+  ["New York", "TX", null, null, "10013"], ["New York City", "NY", null, null, "10013"], ["New York", "NY", null, null, "11201"],
+  ["new york", "NY", null, null, "   "],
 ];
 const ODD = [
   ["springfield ", "il", null, null], [null, "NV", null, null], ["  ", "NV", null, null], ["Manchester", "England", null, null],
@@ -1001,14 +1003,16 @@ async function partL(ctx) {
     odd.length === 0 && cronAfter.some((x) => x.location_status === "unresolved") && handAfter.some((x) => x.location_source === "aptest"), JSON.stringify(odd));
   const txNewYork = (await one(`SELECT min(geoname_id)::text AS id FROM geo_locations WHERE country_code = 'US' AND admin1_code = 'TX' AND city_key = 'newyork'`)).id;
   const ny = cronAfter.slice(ODD.length - NEW_YORK.length).map((x) => x && { city: x.city, state_code: x.state_code, location_id: x.location_id, location_status: x.location_status });
-  check('"New York, NY 10013" is Manhattan, "New York, New York" New York City and "Bronx, NY" The Bronx, each city text kept; ' +
-    "Texas' New York and \"New York City\" written out are themselves, whatever the ZIP (162)",
+  check('"New York, NY 10013" and "New York, New York" with no ZIP are Manhattan (the lead rule), "New York, NY 11201" New York City, "Bronx, NY" ' +
+    "The Bronx, each city text kept; Texas' New York and \"New York City\" written out are themselves, whatever the ZIP (162, 2026-12-19)",
     same(ny, [
       { city: "New York", state_code: "NY", location_id: "5125771", location_status: "resolved" },
-      { city: "New York", state_code: "NY", location_id: "5128581", location_status: "resolved" },
+      { city: "New York", state_code: "NY", location_id: "5125771", location_status: "resolved" },
       { city: "Bronx", state_code: "NY", location_id: "5110266", location_status: "resolved" },
       { city: "New York", state_code: "TX", location_id: txNewYork, location_status: "resolved" },
       { city: "New York City", state_code: "NY", location_id: "5128581", location_status: "resolved" },
+      { city: "New York", state_code: "NY", location_id: "5128581", location_status: "resolved" },
+      { city: "new york", state_code: "NY", location_id: "5125771", location_status: "resolved" },
     ]) && txNewYork !== null,
     JSON.stringify(ny));
   check("nothing is left for the location job for any of these leads", (await leftToPlace([...eIds, ...fIds, ...byHand, ...toCron])).length === 0);

@@ -55,12 +55,17 @@
 // "Clay lists in AI Ark searches" switch off (as before), on, and on under a
 // save, and a pull refused when the lists changed since the page loaded them.
 //
-// A1c (2026-12-19, no database): a New York City or The Bronx entry goes out
-// under both its names ("New York City, New York" and "New York, New York"),
-// included or left out, written either way; a state, any other city, Texas'
-// New York and Manhattan as before; places counted by entry, a note saying so,
-// entries that can't be placed reported as before, the place groups within AI
-// Ark's limits and the excluded places cut whole at its 300 values.
+// A1c (2026-12-19, no database): a New York City entry goes out under both its
+// names and those of its five boroughs ("New York City, New York", "New York,
+// New York", "Manhattan, New York" ... "Staten Island, New York"; migration
+// 169), Manhattan also as "New York, New York" (a "New York" person with no ZIP
+// is Manhattan's), The Bronx under both its names, included or left out,
+// written either way; an included place leaves out every name an excluded
+// place goes out under (a place left with none is not searched, and with none
+// left at all a blocker stands); a state, any other city and Texas' New York as
+// before; places counted by entry, a note saying so, entries that can't be
+// placed reported as before, the place groups within AI Ark's limits and the
+// excluded places cut whole at its 300 values.
 
 import pg from "pg";
 import ts from "typescript";
@@ -196,65 +201,88 @@ function sizeUnknownFilters(t, geo) {
       say({ ...ready, size_check: big, rule_match: "bar" }) === "Outside the company size");
 }
 
-/** A1c. New York City and The Bronx go out under both their names (the owner's call, 2026-12-19). */
+/** A1c. A city under every name it goes by and those of the places it covers (the owner's calls, 2026-12-19). */
 function bothNamesChecks(geo) {
-  section("A1c. New York City and The Bronx under both their names");
+  section("A1c. New York City (with its boroughs), Manhattan and The Bronx under all their names");
   const NY = (city) => ({ ...(city ? { city } : {}), state: "NY", country: "US" });
   const send = (targeting) => buildRequests({ targeting, people: TEST_PEOPLE, geo });
   const loc = (r) => r.requests[0]?.contact?.location?.any;
-  check("citySpellings: New York City and The Bronx under both names, written either way, the reference's first; any other city as written",
-    JSON.stringify(["New York City", "new york", "The Bronx", "BRONX"].map((c) => citySpellings("US", "NY", c))) ===
-      JSON.stringify([["New York City", "New York"], ["New York City", "New York"], ["The Bronx", "Bronx"], ["The Bronx", "Bronx"]]) &&
-      JSON.stringify([citySpellings("US", "TX", "New York"), citySpellings("US", "NY", "Manhattan"), citySpellings("US", "NY", "Armonk")]) === JSON.stringify([["New York"], ["Manhattan"], ["Armonk"]]));
+  const NYC_NAMES = ["New York City", "New York", "Manhattan", "Brooklyn", "Queens", "The Bronx", "Bronx", "Staten Island"];
+  const inNY = (names) => names.map((n) => `${n}, New York`);
+  check("citySpellings: New York City under both its names and its boroughs', written either way; Manhattan also as New York; The Bronx under both; any other city as written",
+    JSON.stringify(["New York City", "new york", "The Bronx", "BRONX", "Manhattan"].map((c) => citySpellings("US", "NY", c))) ===
+      JSON.stringify([NYC_NAMES, NYC_NAMES, ["The Bronx", "Bronx"], ["The Bronx", "Bronx"], ["Manhattan", "New York"]]) &&
+      JSON.stringify([citySpellings("US", "TX", "New York"), citySpellings("US", "NY", "Brooklyn"), citySpellings("US", "NY", "Armonk")]) === JSON.stringify([["New York"], ["Brooklyn"], ["Armonk"]]));
   const t = { include_locations: [NY("New York City"), NY("Bronx"), NY("Armonk"), { state: "CT", country: "US" }], exclude_locations: [NY("Bedford")], exclude_terms: ["bar"], commercial_cleaning: true };
   const r = send(t);
-  check("an NYC entry, and a Bronx entry written Bronx, go out under both names; Armonk, a state and the excluded Bedford as before",
+  check("an NYC entry under all its names and its boroughs', a Bronx entry written Bronx under both (each name once); Armonk, a state and the excluded Bedford as before",
     r.requests.length === 1 && JSON.stringify(loc(r)) === JSON.stringify({
-      include: ["New York City, New York", "New York, New York", "The Bronx, New York", "Bronx, New York", "Armonk, New York", "Connecticut"], exclude: ["Bedford, New York"],
+      include: [...inNY(NYC_NAMES), "Armonk, New York", "Connecticut"], exclude: ["Bedford, New York"],
     }), JSON.stringify(loc(r)));
   check("  … the report counts places by entry (4) and lists each once as its entry writes it, as placeLists does",
     r.report.locations.total === 4 && r.report.locations.sent === 4 &&
       JSON.stringify(r.report.locations.examples) === JSON.stringify(["New York City, New York", "Bronx, New York", "Armonk, New York", "Connecticut"]) &&
       JSON.stringify(placeLists(t, geo)) === JSON.stringify({ include: r.report.locations.examples, exclude: ["Bedford, New York"] }), JSON.stringify(r.report.locations));
-  const note = r.notes.find((n) => n.includes("also goes out as"));
-  check("  … and a note says in plain words that both names go out, each one place",
-    note === `"New York City, New York" also goes out as "New York, New York", and "The Bronx, New York" as "Bronx, New York", the way AI Ark often writes them: one place each, searched or left out under both names.`, note);
+  const note = r.notes.find((n) => n.includes("also goes out"));
+  check("  … and a note says in plain words what else goes out, the places an entry covers apart, each entry one place",
+    note === `"New York City, New York" also goes out as "New York, New York", the way AI Ark often writes it, and with the places it covers: ` +
+      `"Manhattan, New York", "Brooklyn, New York", "Queens, New York", "The Bronx, New York", "Bronx, New York" and "Staten Island, New York". ` +
+      `"The Bronx, New York" also goes out as "Bronx, New York", the way AI Ark often writes it. Each is one place of the client's, searched or left out under all of its names.`, note);
   const ex = send({ include_locations: [NY("Armonk"), NY(null)], exclude_locations: [NY("New York")] });
-  check("an excluded NYC written New York is left out under both names; the state New York and Armonk as before",
-    JSON.stringify(loc(ex)) === JSON.stringify({ include: ["Armonk, New York", "New York"], exclude: ["New York City, New York", "New York, New York"] }) &&
+  check("an excluded NYC written New York is left out under all its names and its boroughs'; the state New York and Armonk as before",
+    JSON.stringify(loc(ex)) === JSON.stringify({ include: ["Armonk, New York", "New York"], exclude: inNY(NYC_NAMES) }) &&
       JSON.stringify(ex.report.excludeLocations) === JSON.stringify({ total: 1, sent: 1 }) &&
-      ex.notes.some((n) => n.startsWith(`"New York City, New York" also goes out as "New York, New York", the way AI Ark often writes it: one place,`)), JSON.stringify({ loc: loc(ex), notes: ex.notes }));
+      ex.notes.some((n) => n.startsWith(`"New York City, New York" also goes out as "New York, New York", the way AI Ark often writes it, and with the places it covers:`)),
+    JSON.stringify({ loc: loc(ex), notes: ex.notes }));
   const written = send({ include_locations: [NY("New York")] });
-  check("an NYC entry written New York goes out under both names, the reference's first, and is listed and counted once as written",
-    JSON.stringify(loc(written)?.include) === JSON.stringify(["New York City, New York", "New York, New York"]) && written.report.locations.total === 1 &&
+  check("an NYC entry written New York goes out under every name, the reference's first, and is listed and counted once as written",
+    JSON.stringify(loc(written)?.include) === JSON.stringify(inNY(NYC_NAMES)) && written.report.locations.total === 1 &&
       JSON.stringify(written.report.locations.examples) === JSON.stringify(["New York, New York"]) && JSON.stringify(placeLists({ include_locations: [NY("New York")] }, geo).include) === JSON.stringify(["New York, New York"]));
+  const minusBorough = send({ include_locations: [NY("New York City")], exclude_locations: [NY("Staten Island")] });
+  check("an NYC entry with Staten Island excluded: Staten Island left out of its names and sent as excluded, the rest as before",
+    JSON.stringify(loc(minusBorough)) === JSON.stringify({ include: inNY(NYC_NAMES.filter((n) => n !== "Staten Island")), exclude: ["Staten Island, New York"] }) &&
+      minusBorough.blockers.length === 0, JSON.stringify(loc(minusBorough)));
+  const minusManhattan = send({ include_locations: [NY("New York City"), NY("Armonk")], exclude_locations: [NY("Manhattan")] });
+  check(`... with Manhattan excluded: "Manhattan" and "New York" (a "New York" person with no ZIP is Manhattan's) left out of its names, both sent as excluded`,
+    JSON.stringify(loc(minusManhattan)) === JSON.stringify({
+      include: [...inNY(["New York City", "Brooklyn", "Queens", "The Bronx", "Bronx", "Staten Island"]), "Armonk, New York"], exclude: inNY(["Manhattan", "New York"]),
+    }), JSON.stringify(loc(minusManhattan)));
+  const inside = send({ include_locations: [NY("Brooklyn"), NY("Armonk")], exclude_locations: [NY("New York City")] });
+  check("a Brooklyn entry under an excluded NYC has no name left: not searched, and a note says so; Armonk still searched",
+    JSON.stringify(loc(inside)) === JSON.stringify({ include: ["Armonk, New York"], exclude: inNY(NYC_NAMES) }) && inside.report.locations.total === 2 &&
+      inside.notes.includes(`1 included place is not searched: inside a place the rules leave out ("Brooklyn, New York").`) && inside.blockers.length === 0,
+    JSON.stringify({ loc: loc(inside), notes: inside.notes }));
+  const nothing = send({ include_locations: [NY("Brooklyn")], exclude_locations: [NY("New York City")] });
+  check("... and when every included place is inside an excluded one: a blocker, no request (never a search with no place)",
+    nothing.requests.length === 0 && nothing.blockers.some((b) => b.startsWith("Every place the client's rules include is inside a place they leave out")),
+    JSON.stringify(nothing.blockers));
   const odd = send({ include_locations: [NY("New York City"), { city: "Bronx", country: "US" }], exclude_locations: [{ city: "New York", state: "ZZ", country: "US" }] });
   check("an entry that can't be placed is reported and not sent, as before, whatever its city (a Bronx with no state, a New York in an unknown state)",
     JSON.stringify(odd.report.locations.dropped) === JSON.stringify([
       { entry: { city: "Bronx", country: "US" }, why: "a city without a state" }, { entry: { city: "New York", state: "ZZ", country: "US" }, why: "unknown state ZZ in US", exclude: true },
-    ]) && odd.notes.some((n) => n.startsWith("2 location entries were left out")) && JSON.stringify(loc(odd)) === JSON.stringify({ include: ["New York City, New York", "New York, New York"] }),
+    ]) && odd.notes.some((n) => n.startsWith("2 location entries were left out")) && JSON.stringify(loc(odd)) === JSON.stringify({ include: inNY(NYC_NAMES) }),
     JSON.stringify({ dropped: odd.report.locations.dropped, loc: loc(odd) }));
-  const plain = send({ include_locations: [NY("Armonk"), NY(null), { city: "New York", state: "TX", country: "US" }, NY("Manhattan")] });
-  check("no NYC or Bronx entry: one name each, as before, and no such note (Texas' New York and Manhattan are not New York City)",
-    JSON.stringify(loc(plain)?.include) === JSON.stringify(["Armonk, New York", "New York", "New York, Texas", "Manhattan, New York"]) && !plain.notes.some((n) => n.includes("also goes out as")));
+  const plain = send({ include_locations: [NY("Armonk"), NY(null), { city: "New York", state: "TX", country: "US" }, NY("Brooklyn")] });
+  check("no NYC, Manhattan or Bronx entry: one name each, as before, and no such note (Texas' New York and a borough are not New York City)",
+    JSON.stringify(loc(plain)?.include) === JSON.stringify(["Armonk, New York", "New York", "New York, Texas", "Brooklyn, New York"]) && !plain.notes.some((n) => n.includes("also goes out")));
   const towns = (n, stem) => Array.from({ length: n }, (_, i) => NY(`${stem} ${i}`));
   const big = send({ include_locations: [...towns(60, "Madeupville"), NY("New York City"), ...towns(60, "Madeupburg")] });
   const groups = big.requests.map((q) => q.contact.location.any.include);
-  check("packed with the second name: every group within 950 bytes and 300 values, every name sent once, 121 places counted",
-    groups.length > 1 && groups.every((g) => Buffer.byteLength(JSON.stringify(g)) <= 950 && g.length <= 300) && groups.flat().length === 122 &&
-      new Set(groups.flat()).size === 122 && groups.flat().includes("New York, New York") && big.report.locations.total === 121,
+  check("packed with every name: every group within 950 bytes and 300 values, every name sent once, 121 places counted",
+    groups.length > 1 && groups.every((g) => Buffer.byteLength(JSON.stringify(g)) <= 950 && g.length <= 300) && groups.flat().length === 128 &&
+      new Set(groups.flat()).size === 128 && groups.flat().includes("Staten Island, New York") && big.report.locations.total === 121,
     JSON.stringify({ groups: groups.map((g) => g.length), total: big.report.locations.total }));
   const cut = send({ include_locations: [NY("Armonk")], exclude_locations: [...towns(150, "Outville"), NY("New York City"), ...towns(149, "Outburg")] });
   const cutOut = loc(cut)?.exclude ?? [];
-  check("300 excluded places with NYC among them: whole places within AI Ark's 300 values (299 places, 300 names), the last one not sent and said so",
-    cutOut.length === 300 && cutOut.includes("New York, New York") && !cutOut.includes("Outburg 148, New York") &&
-      JSON.stringify(cut.report.excludeLocations) === JSON.stringify({ total: 300, sent: 299 }) &&
-      cut.notes.includes("Only the first 299 of 300 excluded places are sent; all are re-checked after the pull."), JSON.stringify({ n: cutOut.length, report: cut.report.excludeLocations }));
-  const edge = send({ include_locations: [NY("Armonk")], exclude_locations: [...towns(299, "Outville"), NY("New York City")] });
-  check("  … NYC as the 300th: both its names left off, never one alone, and the note says 299 of 300",
-    (loc(edge)?.exclude ?? []).length === 299 && !(loc(edge)?.exclude ?? []).some((s) => s.startsWith("New York")) &&
-      JSON.stringify(edge.report.excludeLocations) === JSON.stringify({ total: 300, sent: 299 }) && !edge.notes.some((n) => n.includes("also goes out as")) &&
-      edge.notes.includes("Only the first 299 of 300 excluded places are sent; all are re-checked after the pull."));
+  check("300 excluded places with NYC among them: whole places within AI Ark's 300 values (293 places, 300 names: NYC's 8), the rest not sent and said so",
+    cutOut.length === 300 && cutOut.includes("Staten Island, New York") && cutOut.includes("Outburg 141, New York") && !cutOut.includes("Outburg 142, New York") &&
+      JSON.stringify(cut.report.excludeLocations) === JSON.stringify({ total: 300, sent: 293 }) &&
+      cut.notes.includes("Only the first 293 of 300 excluded places are sent; all are re-checked after the pull."), JSON.stringify({ n: cutOut.length, report: cut.report.excludeLocations }));
+  const edge = send({ include_locations: [NY("Armonk")], exclude_locations: [...towns(295, "Outville"), NY("New York City")] });
+  check("  … NYC as the 296th with room for 5 names: all its 8 names left off, never some alone, and the note says 295 of 296",
+    (loc(edge)?.exclude ?? []).length === 295 && !(loc(edge)?.exclude ?? []).some((s) => NYC_NAMES.some((n) => s === `${n}, New York`)) &&
+      JSON.stringify(edge.report.excludeLocations) === JSON.stringify({ total: 296, sent: 295 }) && !edge.notes.some((n) => n.includes("also goes out")) &&
+      edge.notes.includes("Only the first 295 of 296 excluded places are sent; all are re-checked after the pull."));
 }
 
 async function partA(geo) {
@@ -3438,6 +3466,13 @@ async function areaAgainstGate(geo) {
     "The Bronx": await rule("BRONX", { include: [{ country: "US", state: "NY", city: "The Bronx" }] }),
     "Texas' New York": await rule("TXNY", { include: [{ country: "US", state: "TX", city: "New York" }] }),
     "New York state, New York excluded": await rule("EXNY", { include: [{ country: "US", state: "NY" }], exclude: [{ country: "US", state: "NY", city: "New York" }] }),
+    // New York City's boroughs (169): an NYC entry takes them, an excluded borough leaves only itself out.
+    "New York City, Staten Island excluded": await rule("NYCXSI", {
+      include: [{ country: "US", state: "NY", city: "New York City" }], exclude: [{ country: "US", state: "NY", city: "Staten Island" }],
+    }),
+    "New York City, Manhattan excluded": await rule("NYCXMAN", {
+      include: [{ country: "US", state: "NY", city: "New York City" }], exclude: [{ country: "US", state: "NY", city: "Manhattan" }],
+    }),
   };
   const P = {
     places: clients["city entries"],
@@ -3452,6 +3487,8 @@ async function areaAgainstGate(geo) {
     bronx: clients["The Bronx"],
     txny: clients["Texas' New York"],
     exny: clients["New York state, New York excluded"],
+    nycxsi: clients["New York City, Staten Island excluded"],
+    nycxman: clients["New York City, Manhattan excluded"],
   };
   const people = [
     // A state gives the country, however the country is spelled.
@@ -3498,7 +3535,7 @@ async function areaAgainstGate(geo) {
     { city: "Montreal", state: "Quebec", country: "Canada" },
     // States nobody knows.
     { city: "San Juan", state: "Puerto Rico", country: US },
-    // "New York" in NY is New York City and "Bronx" The Bronx (162), in NY only.
+    // "New York" in NY with no ZIP is Manhattan (the lead rule, 2026-12-19) and "Bronx" The Bronx (162), in NY only; the boroughs (169).
     { city: "New York", state: "New York", country: US },
     { city: "New York", state: "NY", country: "USA" },
     { city: "NEW-YORK", state: "ny", country: US },
@@ -3507,6 +3544,8 @@ async function areaAgainstGate(geo) {
     { city: "Bronx", state: "New York", country: US },
     { city: "The Bronx", state: "NY", country: US },
     { city: "Brooklyn", state: "New York", country: US },
+    { city: "Staten Island", state: "New York", country: US },
+    { city: "Queens", state: "NY", country: US },
     { city: "New York", state: "Texas", country: US },
     { city: "Bronx", state: "Texas", country: US },
     { city: "New York", state: "", country: US },
@@ -3583,21 +3622,36 @@ async function areaAgainstGate(geo) {
   const ny = await placed("area", person("New York", "New York"));
   const bx = await placed("area", person("Bronx", "New York"));
   const tx = await placed("area", person("New York", "Texas"));
-  check('the location job: "New York", NY is New York City and "Bronx", NY The Bronx, their city text kept as written',
-    ny?.id === 5128581 && ny.city === "New York" && ny.status === "resolved" && bx?.id === 5110266 && bx.city === "Bronx" && bx.status === "resolved",
+  check('the location job: "New York", NY with no ZIP is Manhattan (the lead rule, 2026-12-19) and "Bronx", NY The Bronx, their city text kept as written',
+    ny?.id === 5125771 && ny.city === "New York" && ny.status === "resolved" && bx?.id === 5110266 && bx.city === "Bronx" && bx.status === "resolved",
     JSON.stringify({ ny, bx }));
   check("... Texas' New York stays itself, in the reference's spelling", txIds.length === 1 && tx?.id === txIds[0] && tx.city === "New York", JSON.stringify({ tx, txIds }));
   check('a "New York, New York" person is inside a client listing New York City, and one spelling it New York',
     (await shows(P.nyc, { city: "New York", state: "New York", country: US })) === "Inside" && (await shows(P.nyAlias, { city: "New York City", state: "NY", country: US })) === "Inside");
   check('a "Bronx, NY" person is inside a client listing The Bronx', (await shows(P.bronx, { city: "Bronx", state: "NY", country: US })) === "Inside");
   const noZip = await area(P.manhattan, { city: "New York", state: "New York", country: US });
-  check('a client listing Manhattan does not take a "New York" person with no ZIP (an open question, left as it was), nor does the gate',
-    noZip.value === false && noZip.display === "Outside" && (await gateFor(P.manhattan)).get(email("area", person("New York", "New York"))) === false, noZip.note);
+  check('a client listing Manhattan takes a "New York" person with no ZIP (the owner\'s answer, 2026-12-19), and so does the gate',
+    noZip.value === true && noZip.display === "Inside" && (await gateFor(P.manhattan)).get(email("area", person("New York", "New York"))) === true, noZip.note);
+  check('... one listing New York City takes every borough\'s people (169), "New York City" written out too; a Manhattan client not those',
+    (await Promise.all([["Brooklyn", "New York"], ["Staten Island", "New York"], ["Queens", "NY"], ["The Bronx", "NY"], ["New York City", "New York"]]
+      .map(([c, st]) => shows(P.nyc, { city: c, state: st, country: US })))).every((x) => x === "Inside") &&
+      (await shows(P.manhattan, { city: "Brooklyn", state: "New York", country: US })) === "Outside" &&
+      (await shows(P.manhattan, { city: "New York City", state: "New York", country: US })) === "Outside");
+  const si = await area(P.nycxsi, { city: "Staten Island", state: "New York", country: US });
+  check("an NYC client excluding Staten Island: a Staten Island person is outside (the exclusion wins), a Brooklyn one inside; the gate agrees",
+    si.value === false && /Inside a place the client excludes: Staten Island, NY, US/.test(si.note) &&
+      (await shows(P.nycxsi, { city: "Brooklyn", state: "New York", country: US })) === "Inside" &&
+      (await gateFor(P.nycxsi)).get(email("area", person("Staten Island", "New York"))) === false &&
+      (await gateFor(P.nycxsi)).get(email("area", person("Brooklyn", "New York"))) === true, si.note);
+  check('an NYC client excluding Manhattan: a "New York" person with no ZIP is outside (Manhattan\'s), "New York City" written out inside',
+    (await shows(P.nycxman, { city: "New York", state: "NY", country: US })) === "Outside" &&
+      (await shows(P.nycxman, { city: "New York City", state: "NY", country: US })) === "Inside");
   check(`Texas' "New York" is not New York City, and a client listing it takes no New York City person`,
     (await shows(P.nyc, { city: "New York", state: "Texas", country: US })) === "Outside" && (await shows(P.txny, { city: "New York", state: "Texas", country: US })) === "Inside" &&
       (await shows(P.txny, { city: "New York", state: "New York", country: US })) === "Outside");
-  check("a New York City exclusion written New York excludes a New York City person, not a Brooklyn one",
-    (await shows(P.exny, { city: "New York City", state: "NY", country: US })) === "Outside" && (await shows(P.exny, { city: "Brooklyn", state: "NY", country: US })) === "Inside");
+  check("a New York City exclusion written New York excludes a New York City person and its boroughs' (169), not Albany's",
+    (await shows(P.exny, { city: "New York City", state: "NY", country: US })) === "Outside" && (await shows(P.exny, { city: "Brooklyn", state: "NY", country: US })) === "Outside" &&
+      (await shows(P.exny, { city: "Albany", state: "NY", country: US })) === "Inside");
 
   // The ZIP rule (the location job only).
   const z = [];
@@ -3606,9 +3660,10 @@ async function areaAgainstGate(geo) {
     z[0]?.id === 5125771 && z[0].city === "New York" && z[1]?.id === 5128581 && z[2]?.id === 5128581 && z[3]?.id === txIds[0] && z[4]?.id === 5125771 && z[4].city === "new york",
     JSON.stringify(z));
   const zipGate = { manhattan: await gateFor(P.manhattan), nyc: await gateFor(P.nyc) };
-  check("... so a client listing Manhattan takes the Manhattan-ZIP leads, and one listing New York City the others (no borough is New York City's here)",
+  check("... so a client listing Manhattan takes the Manhattan-ZIP leads and not the others; one listing New York City takes them all (Manhattan is one of its boroughs, 169)",
     zipGate.manhattan.get(email("zip", 0)) === true && zipGate.manhattan.get(email("zip", 4)) === true && zipGate.manhattan.get(email("zip", 1)) === false &&
-      zipGate.nyc.get(email("zip", 0)) === false && zipGate.nyc.get(email("zip", 1)) === true && zipGate.nyc.get(email("zip", 2)) === true,
+      zipGate.nyc.get(email("zip", 0)) === true && zipGate.nyc.get(email("zip", 1)) === true && zipGate.nyc.get(email("zip", 2)) === true &&
+      zipGate.nyc.get(email("zip", 3)) === false,
     JSON.stringify({ manhattan: [...zipGate.manhattan].filter(([e]) => e.startsWith("zip")), nyc: [...zipGate.nyc].filter(([e]) => e.startsWith("zip")) }));
   check("a state exclusion sees Québec", /excludes/.test((await area(P.exstate, { city: "Laval", state: "Québec", country: "Canada" })).note));
   check("a country-only entry, a metro with no state → can't tell", (await shows(P.country, { city: "Greater Seattle Area", country: US })) === "Can't tell");

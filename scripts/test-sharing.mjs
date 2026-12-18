@@ -50,7 +50,7 @@ import { checker, dropPaidKeys, localDatabaseUrl } from "./fixtures/test-support
 import { clientPool, flagOn, settingsFrom } from "./lib/enrich/settings.mjs";
 import { CRON_LOCATION_BACKFILL, SHARE_SKIP_REASONS, SHARING_CAPABILITY, TOPUP_FILTER_KEY } from "./lib/overlap-topup.mjs";
 import { beginAdd } from "./lib/aiark/add.mjs";
-import { candidateReceivers, jobLeads, jobLeadsSql, pickOwner, reasonsSql, receiversByTag } from "./lib/share/decide.mjs";
+import { candidateReceivers, ENTRY_IDS_SQL, jobLeads, jobLeadsSql, matchPlace, pickOwner, reasonsSql, receiversByTag } from "./lib/share/decide.mjs";
 import { claimDue, decideJob, discoverJobs, recheckOne } from "./lib/share/jobs.mjs";
 import { newUpkeepMemory, prune, pushTimer, writeTags } from "./lib/share/upkeep.mjs";
 import { newShareMemory, shareRound } from "./lib/share/step.mjs";
@@ -786,6 +786,20 @@ async function partI() {
     pickOwner([{ tag: "B2", place: null, available: null }, { tag: "B3", place: null, available: 5 }]) === "B3" &&
     pickOwner([{ tag: "B3", place: null, available: null }, { tag: "B2", place: null, available: null }]) === "B2");
   ok("the reasons statement uses the stand-in filter only when one is loaded", reasonsSql(true).includes("~*") && !reasonsSql(false).includes("$6"));
+  // New York City's boroughs (169): an entry's own ids and every id it matches; the label is the entry naming the lead's own place first.
+  const NYCe = { country: "US", state: "NY", city: "New York City" };
+  const BKe = { country: "US", state: "NY", city: "Brooklyn" };
+  const rN = { tag: "XN", include_locations: [NYCe, BKe, { country: "US", state: "NY" }] };
+  const idsN = new Map([
+    ["XN|1", { own: new Set(["5128581"]), all: new Set(["5110266", "5110302", "5125771", "5128581", "5133273", "5139568"]) }],
+    ["XN|2", { own: new Set(["5110302"]), all: new Set(["5110302"]) }],
+  ]);
+  const labelN = (id) => matchPlace(rN, { location_id: id, country_code: "US", state_code: "NY" }, idsN)?.label ?? null;
+  ok("matchPlace (169): a Brooklyn lead under the Brooklyn entry though the NYC entry comes first and covers it; a Queens lead under New York City; another NY lead state-wide",
+    labelN("5110302") === "Brooklyn, NY" && labelN("5133273") === "New York City, NY" && labelN("5128581") === "New York City, NY" && labelN("5106834") === "NY (state-wide)",
+    JSON.stringify([labelN("5110302"), labelN("5133273"), labelN("5106834")]));
+  ok("... the statement reads each entry's own ids (fn_city_ids) and every id it matches (fn_entry_city_ids) in one go",
+    /fn_city_ids\(e\.entry ->> 'country'/.test(ENTRY_IDS_SQL) && /fn_entry_city_ids\(x\.country, x\.state, x\.city\)/.test(ENTRY_IDS_SQL));
 }
 
 // ── J. Preview, apply, tags, undo ───────────────────────────────────────────

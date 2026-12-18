@@ -40,9 +40,15 @@
 //      name, the lowest id on a tie; an unknown city, a state and a country
 //      give null; "St. Paul" and "Saint Paul" stay different names; "New
 //      York" and "Bronx" in NY are New York City and The Bronx, Texas' New
-//      York is its own (migration 162); every city's ref_id is one of the ids
-//      the send gate gives its entry; entries trimmed and sorted, one with no
-//      country left out; lat and lng null
+//      York is its own (migration 162); an NYC entry brings its boroughs as
+//      places of their own, each with its ref_id, a borough already listed
+//      not twice (169); every city's ref_id is one of the ids the send gate
+//      gives its entry; entries trimmed and sorted, one with no country left
+//      out; lat and lng null
+//   P. the parts (169, feedWithParts): an included NYC without some
+//      boroughs gains them, less those the client excludes; one listing all
+//      five gains none and keeps its version; an excluded NYC excludes its
+//      boroughs too
 //   L. the locked flag
 //   V. the version: the sha256 of what is sent; stable across reads, through a
 //      write that leaves the places alone, a new stored order, the lock; it
@@ -101,7 +107,8 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader } from "./fixtures/test-support.mjs";
-import { cityKey } from "./lib/aiark/geo.mjs";
+import { cityKey, cityKeyIn } from "./lib/aiark/geo.mjs";
+import { CITY_PARTS, placeParts } from "./lib/city-aliases.mjs";
 import { TERM_FLAGS, WHOLE_WORD_MAX, WORD_CHAR } from "./lib/enrich/client-checks.mjs";
 
 const url = localDatabaseUrl();
@@ -490,9 +497,29 @@ async function main() {
       CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.include_locations) = 'array' THEN t.include_locations ELSE '[]'::jsonb END) e
       WHERE jsonb_typeof(e) = 'object' AND jsonb_typeof(e->'country') = 'string' AND btrim(e->>'country') <> ''`
   );
+  // The parts an included place with parts brings (169), counted apart from the feed's code: each part of an NYC entry
+  // that no entry of the client names in that state (included or excluded).
+  const storedPlaces = await all(`SELECT include_locations AS inc, exclude_locations AS exc FROM client_targeting`);
+  const listOf = (v) => (Array.isArray(v) ? v.filter((e) => e && typeof e === "object" && typeof e.country === "string" && e.country.trim()) : []);
+  const keyOf = (e) => {
+    const country = String(e.country ?? "").trim().toUpperCase();
+    const state = String(e.state ?? "").trim().toUpperCase();
+    const town = String(e.city ?? "").trim();
+    return state && town ? `${country}|${state}|${cityKeyIn(country, state, town)}` : null;
+  };
+  const partsAdded = storedPlaces.reduce((n, r) => {
+    const named = new Set([...listOf(r.inc), ...listOf(r.exc)].map(keyOf).filter(Boolean));
+    const wanted = new Set();
+    for (const k of listOf(r.inc).map(keyOf).filter(Boolean)) {
+      const [country, state, town] = k.split("|");
+      for (const part of placeParts(country, state, town)) if (!named.has(`${country}|${state}|${part.key}`)) wanted.add(`${country}|${state}|${part.key}`);
+    }
+    return n + wanted.size;
+  }, 0);
   const sent = feed.clients.reduce((n, c) => n + c.places.length, 0);
   const resolved = feed.clients.reduce((n, c) => n + c.places.filter((p) => p.ref_id !== null).length, 0);
-  check("every stored place with a country is sent, once", sent === sums.places, `${sent} sent, ${sums.places} stored`);
+  check("every stored place with a country is sent, once, with the boroughs an NYC entry brings (169)", sent === sums.places + partsAdded,
+    `${sent} sent, ${sums.places} stored, ${partsAdded} parts`);
   console.log(`  info  the whole local table: ${feed.clients.length} clients, ${sent} places, ${resolved} with a ref_id; read in ${ms} ms`);
 
   // ── R ──
@@ -523,6 +550,11 @@ async function main() {
     placeIn(a.places, "New York", "NY")?.ref_id === 5128581 && placeIn(a.places, "Bronx", "NY")?.ref_id === 5110266 &&
       Number.isSafeInteger(expect.texasNewYork) && expect.texasNewYork !== 5128581 && placeIn(a.places, "New York", "TX")?.ref_id === expect.texasNewYork,
     JSON.stringify([placeIn(a.places, "New York", "NY"), placeIn(a.places, "Bronx", "NY"), placeIn(a.places, "New York", "TX"), expect.texasNewYork]));
+  const partOf = (key) => CITY_PARTS.find((p) => p.key === key);
+  check(`an NYC entry ("New York", NY) brings its boroughs as places of their own, each with its ref_id; The Bronx, listed as "Bronx", not twice (169)`,
+    ["manhattan", "brooklyn", "queens", "statenisland"].every((k) => placeIn(a.places, partOf(k).name, "NY")?.ref_id === partOf(k).id) &&
+      !placeIn(a.places, "The Bronx", "NY") && a.places.filter((p) => p.state === "NY").length === 6,
+    JSON.stringify(a.places.filter((p) => p.state === "NY")));
   check('an accent left out of the entry: "Canon City", CO is the reference\'s Cañon City', Number.isSafeInteger(expect.canonCity) &&
     placeIn(a.places, "Canon City")?.ref_id === expect.canonCity, JSON.stringify([placeIn(a.places, "Canon City"), expect.canonCity]));
   // The send gate's ids for each city place as the feed sends it (fn_location_entry_condition): the feed and the gate read places alike.
@@ -544,7 +576,7 @@ async function main() {
   check("an entry trimmed and its codes upper-cased before it is matched", same(placeIn(a.places, "Tacoma"), { country: "US", state: "WA", city: "Tacoma", ref_id: expect.tacoma, lat: null, lng: null }),
     JSON.stringify(placeIn(a.places, "Tacoma")));
   check("an entry with no country and an entry that is no object are left out; the rest are sent, sorted by country, state, city",
-    !a.places.some((p) => p.city === "Seattle") && a.places.length === A_INCLUDE.length - 2 && same(a.places, [...a.places].sort(byPlace)) &&
+    !a.places.some((p) => p.city === "Seattle") && a.places.length === A_INCLUDE.length - 2 + 4 && same(a.places, [...a.places].sort(byPlace)) &&
       a.places[0].country === "CA" && a.places[0].state === null,
     `${a.places.length} of ${A_INCLUDE.length}`);
   if (shared) {
@@ -617,6 +649,37 @@ async function main() {
       { country: "US", state: "WA", city: "Spokane Valley", ref_id: valley, lat: null, lng: null },
     ]), JSON.stringify(c.exclude_places));
   check("and kept apart from the places", same(c.places, [{ country: "US", state: "WA", city: "Spokane", ref_id: expect.spokane, lat: null, lng: null }]), JSON.stringify(c.places));
+
+  // ── P ──
+  section("P. The places an entry covers (169): New York City's boroughs");
+  const NYP = (c) => city("US", "NY", c);
+  const parts = feedLib.feedWithParts;
+  const placesOf = (list) => list.map((p) => `${p.state}|${p.city}`);
+  const nycAll = feedLib.feedEntries([NYP("New York City"), NYP("Manhattan"), NYP("Brooklyn"), NYP("Queens"), NYP("The Bronx"), NYP("Staten Island")]);
+  check("an NYC entry listing all five boroughs already: nothing added, the very list feedEntries sends (so its version does not move)",
+    parts(nycAll) === nycAll && nycAll.length === 6);
+  const four = feedLib.feedEntries([NYP("New York City"), NYP("Manhattan"), NYP("Brooklyn"), NYP("Queens"), NYP("The Bronx")]);
+  check("an NYC entry listing four boroughs gains the fifth, Staten Island, in sorted order",
+    same(placesOf(parts(four)), ["NY|Brooklyn", "NY|Manhattan", "NY|New York City", "NY|Queens", "NY|Staten Island", "NY|The Bronx"]), JSON.stringify(parts(four)));
+  check("... less a borough the client excludes, and with no exclusion the five, The Bronx once however it is written",
+    same(placesOf(parts(feedLib.feedEntries([NYP("New York")]), feedLib.feedEntries([NYP("Staten Island")]))),
+      ["NY|Brooklyn", "NY|Manhattan", "NY|New York", "NY|Queens", "NY|The Bronx"]) &&
+      same(placesOf(parts(feedLib.feedEntries([NYP("New York"), NYP("Bronx")]))), ["NY|Bronx", "NY|Brooklyn", "NY|Manhattan", "NY|New York", "NY|Queens", "NY|Staten Island"]));
+  check("an entry with no parts (Brooklyn, Texas' New York, a state) brings nothing",
+    same(parts(feedLib.feedEntries([NYP("Brooklyn"), city("US", "TX", "New York"), { country: "US", state: "NY" }])),
+      feedLib.feedEntries([NYP("Brooklyn"), city("US", "TX", "New York"), { country: "US", state: "NY" }])));
+  await setClient(D, { include: [NYP("New York City"), NYP("Brooklyn")], exclude: [NYP("Queens")] });
+  const dP = clientIn((await asKey()).body, D);
+  check("read through the feed: places New York City, Brooklyn and the three boroughs not excluded, each with its ref_id; the excluded Queens only in exclude_places",
+    same(placesOf(dP.places), ["NY|Brooklyn", "NY|Manhattan", "NY|New York City", "NY|Staten Island", "NY|The Bronx"]) &&
+      placeIn(dP.places, "New York City", "NY")?.ref_id === 5128581 && placeIn(dP.places, "Staten Island", "NY")?.ref_id === partOf("statenisland").id &&
+      same(placesOf(dP.exclude_places), ["NY|Queens"]) &&
+      dP.version === sha16({ countries: dP.countries, places: dP.places, exclude_places: dP.exclude_places }), JSON.stringify(dP));
+  await setClient(D, { include: [{ country: "US", state: "NY" }], exclude: [NYP("New York City")] });
+  const dX = clientIn((await asKey()).body, D);
+  check("an excluded NYC excludes its five boroughs too, as the send gate does",
+    same(placesOf(dX.exclude_places), ["NY|Brooklyn", "NY|Manhattan", "NY|New York City", "NY|Queens", "NY|Staten Island", "NY|The Bronx"]), JSON.stringify(dX.exclude_places));
+  await setClient(D, { include: [] });
 
   // ── N ──
   section("N. A client with no places");

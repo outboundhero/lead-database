@@ -35,9 +35,14 @@
 //      rails: with linkedin_sources off, the AI Ark tab, company pulls, people
 //      runs, pushes and exports behave exactly as before 128
 //   R. (Builder L2) the routes and their refusals
-//   A6 (2026-12-19): New York City and The Bronx go out under both their
-//      names in LinkedIn company and people searches, included or left out;
-//      the excluded places' limit counts every name sent, the places by entry
+//   A6 (2026-12-19): New York City goes out under both its names and its five
+//      boroughs' (migration 169) and The Bronx under both its names in LinkedIn
+//      company and people searches, included or left out, less the names of
+//      the places left out; the excluded places' limit counts every name sent,
+//      the places by entry. A9 also narrows with New York City's boroughs: an
+//      NYC rule covers an own Brooklyn place, an excluded NYC leaves its
+//      boroughs out, an own NYC place under rules listing some boroughs is
+//      replaced by them
 //   Q. (migration 147) each client's own Clay search lists: AI Ark's industry
 //      list and LinkedIn's renames, a search rebuilt from a made-up copy, its
 //      lists as AI Ark filters (what can't be sent named), the resolver and the
@@ -411,19 +416,22 @@ function partA() {
   });
   const nyCo = linkedinCompanyRequests({ effective: nyOf("companies"), geo: NY_GEO });
   const nyPe = linkedinPeopleRequests({ effective: nyOf("people"), geo: NY_GEO });
-  const wantNy = JSON.stringify({ include: ["New York City, New York", "New York, New York", "Quuxville, Zedland"], exclude: ["The Bronx, New York", "Bronx, New York"] });
-  check("LinkedIn company and people searches send New York City and an excluded Bronx under both names; the places counted by entry, with the builders' note",
+  const inNY = (names) => names.map((n) => `${n}, New York`);
+  const wantNy = JSON.stringify({
+    include: [...inNY(["New York City", "New York", "Manhattan", "Brooklyn", "Queens", "Staten Island"]), "Quuxville, Zedland"], exclude: inNY(["The Bronx", "Bronx"]),
+  });
+  check("LinkedIn company and people searches send New York City under its names and its boroughs' less an excluded Bronx's (left out under both); the places counted by entry, with the builders' note",
     nyCo.blockers.length === 0 && JSON.stringify(nyCo.requests[0]?.account?.location?.any) === wantNy && nyPe.requests.length > 0 &&
       nyPe.requests.every((b) => JSON.stringify(b.contact.location.any) === wantNy) && nyCo.report.locations.total === 2 && nyCo.report.linkedin.excludePlacesSent === 1 &&
-      [nyCo, nyPe].every((x) => x.notes.some((n) => n.startsWith(`"New York City, New York" also goes out as "New York, New York", and "The Bronx, New York" as "Bronx, New York"`))),
+      [nyCo, nyPe].every((x) => x.notes.some((n) => n.startsWith(`"New York City, New York" also goes out as "New York, New York", the way AI Ark often writes it, and with the places it covers: "Manhattan, New York"`))),
     JSON.stringify({ co: nyCo.requests[0]?.account?.location, b: nyCo.blockers, notes: nyCo.notes }));
-  // 38 made-up places and New York City would fit one search under one name each (939 bytes); its second name takes them past 950.
+  // 38 made-up places and New York City would fit one search under one name each (939 bytes); its other names take them past 950.
   const fill = Array.from({ length: 38 }, (_, i) => place(`Quuxburg ${String(i).padStart(3, "0")}`));
   const oneName = [...fill.map((e) => placeText(e, NY_GEO)), "New York City, New York"];
   const nyFull = linkedinCompanyRequests({ effective: nyOf("companies", { include_locations: [place("Quuxville")], exclude_locations: [...fill, place("New York City", "NY")] }), geo: NY_GEO });
-  check("  … the excluded places' limit counts every name sent: one name each would fit, both don't, so blocked, counting 39 places and 40 names",
+  check("  … the excluded places' limit counts every name sent: one name each would fit, all of them don't, so blocked, counting 39 places and 46 names",
     bytes(oneName) <= EXCLUDE_PLACES_BYTES && bytes([...oneName, "New York, New York"]) > EXCLUDE_PLACES_BYTES && nyFull.requests.length === 0 &&
-      nyFull.blockers.some((b) => b.startsWith("This client's 39 LinkedIn places to leave out (40 names: a place AI Ark is sent under two names counts twice) are more than one AI Ark search can hold")),
+      nyFull.blockers.some((b) => b.startsWith("This client's 39 LinkedIn places to leave out (46 names: a place AI Ark is sent under several names counts once for each) are more than one AI Ark search can hold")),
     JSON.stringify({ bytes: bytes(oneName), blockers: nyFull.blockers }));
   check("the starter list not loaded: blocked", linkedinPeopleRequests({ effective: { ...noStarter, kind: "people" }, geo: GEO }).requests.length === 0);
   const kept = linkedinRunFilters(people);
@@ -663,6 +671,24 @@ function partO3() {
   check("a country entry is replaced by the rules' places inside it", country.include.length === 3 && country.replaced[0].by.length === 3);
   const excluded = narrowPlaces([QV, B], { include_locations: [place(null)], exclude_locations: [B] });
   check("an entry the rules exclude is left out", excluded.include.length === 1 && excluded.notSearched[0].why === NOT_SEARCHED_EXCLUDED);
+  // New York City's boroughs (169): a rule entry covers its parts, an excluded NYC leaves them out, an own NYC place under
+  // rules listing some boroughs is replaced by them as a state is.
+  const NYP = (city) => place(city, "NY");
+  const nycRule = narrowPlaces([NYP("Brooklyn"), NYP("Manhattan")], { include_locations: [NYP("New York City")], exclude_locations: [] });
+  check("an NYC rule covers an own Brooklyn or Manhattan place (its boroughs, 169): kept, and not outside the rules",
+    JSON.stringify(nycRule.include.map((e) => e.city)) === JSON.stringify(["Brooklyn", "Manhattan"]) && !nycRule.notSearched.length &&
+      outsideRules([NYP("Brooklyn")], { include_locations: [NYP("New York")] }).length === 0);
+  const nycOut = narrowPlaces([NYP("Queens"), NYP("Albany")], { include_locations: [place(null, "NY")], exclude_locations: [NYP("New York City")] });
+  check("an excluded NYC leaves its boroughs out (an own Queens place not searched), Albany kept",
+    JSON.stringify(nycOut.include.map((e) => e.city)) === JSON.stringify(["Albany"]) && nycOut.notSearched[0]?.entry.city === "Queens" &&
+      nycOut.notSearched[0].why === NOT_SEARCHED_EXCLUDED);
+  const nycOwn = narrowPlaces([NYP("New York City")], { include_locations: [NYP("Brooklyn"), NYP("Queens"), NYP("Albany")], exclude_locations: [NYP("Queens")] });
+  check("an own NYC place under rules listing only some boroughs is replaced by those boroughs (an excluded one left out), as a state place is",
+    JSON.stringify(nycOwn.include.map((e) => e.city)) === JSON.stringify(["Brooklyn"]) && nycOwn.replaced.length === 1 &&
+      nycOwn.replaced[0].entry.city === "New York City" && JSON.stringify(nycOwn.replaced[0].by.map((e) => e.city)) === JSON.stringify(["Brooklyn"]),
+    JSON.stringify(nycOwn));
+  const nycNone = narrowPlaces([NYP("New York City")], { include_locations: [NYP("Albany")], exclude_locations: [] });
+  check("... and under rules with no borough, left out as any city the rules don't cover", !nycNone.include.length && nycNone.notSearched[0]?.why === NOT_SEARCHED);
   const none = narrowPlaces([QV, F], null);
   const empty = narrowPlaces([QV, F], { include_locations: [], exclude_locations: [] });
   check("a client whose rules hold no include places (no row, or none) is not narrowed",

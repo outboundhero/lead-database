@@ -46,10 +46,19 @@
 //   A1b (2026-12-12). Every list in full: placeLists and the plan views'
 //      placeList / excludePlaceList (never stored on a pull), and the pull
 //      panel's source: no list cut to "and N more"
-//   A1c, A6 (2026-12-19). New York City and The Bronx go out under both their
-//      names in company searches, included or left out; places counted and
-//      listed by entry, a note saying so, the groups and the 300 excluded
-//      values kept; the registry copy still keys each place once
+//   A1c, A6 (2026-12-19). New York City goes out under both its names and its
+//      five boroughs' (migration 169), Manhattan also as "New York", The Bronx
+//      under both, in company searches, included or left out, less the names
+//      of the places left out; places counted and listed by entry, a note
+//      saying so, the groups and the 300 excluded values kept. An office
+//      "New York, New York" keys as Manhattan (the lead rule, no ZIP), and the
+//      registry copy reads an entry's parts: an NYC client takes a Brooklyn
+//      office, an excluded borough leaves only itself out
+//   R1 (2026-12-19). The registry part of scripts/backfill-nyc-manhattan.mjs on
+//      made-up registry companies: the dry run's counts, the apply (only
+//      companies whose keys change by 'US|NY|newyorkcity' and
+//      'US|NY|manhattan', guarded by their old keys; any other difference left
+//      alone), the undo file and the undo
 //   C10 (C8). Facebook emails, end to end on made-up companies with AnyAPI's
 //      stand-in (scripts/fixtures/anyapi-standin.mjs): a Maps listing's page
 //      (one page read, no search) and a searched page, each address checked in
@@ -85,8 +94,9 @@ import { competitorsFrom, COMPETITORS_LIST_NAME, readCompetitors } from "./lib/a
 import { CLEANING_EXCLUDE_KEYWORDS } from "./lib/aiark/cleaning-filters.mjs";
 import {
   buildCompanyRequests, companyFiltersFor, companyMatch, companyPlaceKeys, companySpendCeiling, hasWords, matchesCompanyFilters,
-  officesOf, placeKeyOf, resolveOffice,
+  officesOf, placeKeyOf, placeKeysOf, resolveOffice,
 } from "./lib/aiark/company-filters.mjs";
+import { applyRegistry, dryRunRegistry, readUndo, registryPlan, undoRegistry } from "./backfill-nyc-manhattan.mjs";
 import { advanceOneCompanyRun, COMPANY_SERIES_MAX, createCompanyRun, ensureTemplateTable, pageSizeAt, seriesStart } from "./lib/aiark/company-runs.mjs";
 import { createRun, listsMadeToday } from "./lib/aiark/runs.mjs";
 import { pullsToAdd } from "./lib/aiark/add.mjs";
@@ -577,35 +587,41 @@ async function partA(geo) {
     listsSrc.includes("Not sent to AI Ark ({fmt(total)})") && !listsSrc.includes("it has no value for them") && !/n\.into\.slice\(0, \d+\)/.test(listsSrc) &&
       !/and \{fmt\(errors\.length - 20\)\} more/.test(listsSrc) && listsSrc.includes("<LinkedinLists view={view} onCard />"));
 
-  section("A1c. New York City and The Bronx under both their names (2026-12-19)");
+  section("A1c. New York City with its boroughs, Manhattan and The Bronx under all their names (2026-12-19)");
   const NY = (city) => ({ ...(city ? { city } : {}), state: "NY", country: "US" });
+  const inNY = (names) => names.map((n) => `${n}, New York`);
+  const NYC_NAMES = ["New York City", "New York", "Manhattan", "Brooklyn", "Queens", "The Bronx", "Bronx", "Staten Island"];
   const nyT = { include_locations: [NY("New York City"), IL("Springfield")], exclude_locations: [NY("Bronx")] };
   const ny = buildCompanyRequests({ targeting: nyT, filters: null, geo });
-  check("company searches: New York City and an excluded Bronx go out under both names, Springfield as before",
+  check("company searches: New York City under its names and its boroughs' less The Bronx's (left out under both), Springfield as before",
     JSON.stringify(ny.requests[0]?.account?.location?.any) ===
-      JSON.stringify({ include: ["New York City, New York", "New York, New York", "Springfield, Illinois"], exclude: ["The Bronx, New York", "Bronx, New York"] }),
+      JSON.stringify({ include: [...inNY(["New York City", "New York", "Manhattan", "Brooklyn", "Queens", "Staten Island"]), "Springfield, Illinois"], exclude: inNY(["The Bronx", "Bronx"]) }),
     JSON.stringify(ny.requests[0]?.account?.location));
-  check("  … places counted by entry and listed once (placeLists), with a note naming both names",
+  check("  … places counted by entry and listed once (placeLists), with a note naming the names and the places covered",
     ny.report.locations.total === 2 && JSON.stringify(ny.report.excludeLocations) === JSON.stringify({ total: 1, sent: 1 }) &&
       JSON.stringify(placeLists(nyT, geo)) === JSON.stringify({ include: ["New York City, New York", "Springfield, Illinois"], exclude: ["Bronx, New York"] }) &&
-      ny.notes.some((n) => n.startsWith(`"New York City, New York" also goes out as "New York, New York", and "The Bronx, New York" as "Bronx, New York", the way AI Ark often writes them`)),
+      ny.notes.some((n) => n.startsWith(`"New York City, New York" also goes out as "New York, New York", the way AI Ark often writes it, and with the places it covers: "Manhattan, New York", "Brooklyn, New York", "Queens, New York" and "Staten Island, New York". "The Bronx, New York" also goes out as "Bronx, New York"`)),
     JSON.stringify(ny.notes));
   const nyMany = buildCompanyRequests({ targeting: { include_locations: [...Array.from({ length: 400 }, (_, i) => ({ city: `Town${i}`, state: "NY", country: "US" })), NY("New York City")] }, geo });
   const nyGroups = nyMany.requests.map((q) => q.account.location.any.include);
   check("  … the place groups still within 950 bytes and 300 values, every name once, 401 places counted",
-    nyGroups.length > 1 && nyGroups.every((g) => bytes(g) <= 950 && g.length <= 300) && nyGroups.flat().length === 402 && new Set(nyGroups.flat()).size === 402 &&
+    nyGroups.length > 1 && nyGroups.every((g) => bytes(g) <= 950 && g.length <= 300) && nyGroups.flat().length === 408 && new Set(nyGroups.flat()).size === 408 &&
       nyMany.report.locations.total === 401, JSON.stringify({ groups: nyGroups.map((g) => g.length), total: nyMany.report.locations.total }));
   const nyOut = buildCompanyRequests({
     targeting: { include_locations: [IL("Springfield")], exclude_locations: [NY("New York City"), ...Array.from({ length: 449 }, (_, i) => ({ city: `Out${i}`, state: "NY", country: "US" }))] }, geo,
   });
   const nyOutSent = nyOut.requests[0]?.account?.location?.any?.exclude ?? [];
-  check("  … 450 places left out with New York City first: 300 names sent, 299 places, and the note says so",
-    nyOutSent.length === 300 && nyOutSent.slice(0, 2).join("|") === "New York City, New York|New York, New York" &&
-      JSON.stringify(nyOut.report.excludeLocations) === JSON.stringify({ total: 450, sent: 299 }) &&
-      nyOut.notes.includes("Only the first 299 of 450 excluded places are sent; all are re-checked after the pull."), JSON.stringify(nyOut.report.excludeLocations));
+  check("  … 450 places left out with New York City first: 300 names sent, 293 places (New York City's 8 names), and the note says so",
+    nyOutSent.length === 300 && nyOutSent.slice(0, 8).join("|") === inNY(NYC_NAMES).join("|") &&
+      JSON.stringify(nyOut.report.excludeLocations) === JSON.stringify({ total: 450, sent: 293 }) &&
+      nyOut.notes.includes("Only the first 293 of 450 excluded places are sent; all are re-checked after the pull."), JSON.stringify(nyOut.report.excludeLocations));
+  const covered = buildCompanyRequests({ targeting: { include_locations: [NY("Brooklyn")], exclude_locations: [NY("New York City")] }, geo });
+  check("  … an included borough under an excluded New York City has no name left: blocked, never a search with no place",
+    covered.requests.length === 0 && covered.blockers.some((b) => b.startsWith("Every place the client's rules include is inside a place they leave out")),
+    JSON.stringify(covered.blockers));
   check("  … the pull panel's \"Places left out\" row gives AI Ark's limit in names (300), not the places sent",
     pullSrc.includes("const EXCLUDE_NAMES_MAX = 300;") && !pullSrc.includes("(a search takes at most ${fmt(sentOut)})") &&
-      pullSrc.includes("sent (a search takes at most ${fmt(EXCLUDE_NAMES_MAX)} names: a place AI Ark is sent under two names counts twice)`"));
+      pullSrc.includes("sent (a search takes at most ${fmt(EXCLUDE_NAMES_MAX)} names: a place AI Ark is sent under several names counts once for each)`"));
 
   section("A2. People requests send the same bytes as before the refactor (cleaning ones with the competitors list since 2026-11-21)");
   for (const [i, f] of A2_FIXTURES.entries()) {
@@ -676,10 +692,17 @@ async function partA(geo) {
   check("an office's keys and a client entry's key agree, for a city, a state and a country", entries.every((e) => keys.includes(placeKeyOf(e))), JSON.stringify({ keys, entries: entries.map(placeKeyOf) }));
   const nyc = { city: "New York City", state: "NY", country: "US" };
   const officeIn = (city, state) => companyPlaceKeys({ location: { headquarter: { city, state, country: "United States" } } }, geo);
-  check(`AI Ark's "New York, New York" office is a client's New York City, as an entry spelled New York is; Texas' New York is not (migration 162)`,
-    officeIn("New York", "New York").includes(placeKeyOf(nyc)) && placeKeyOf({ ...nyc, city: "New York" }) === placeKeyOf(nyc) &&
+  check(`AI Ark's "New York, New York" office is Manhattan (read as a lead with no ZIP, 2026-12-19), "New York City, NY" New York City; an entry spelled New York is New York City (162); Texas' New York is neither`,
+    JSON.stringify(officeIn("New York", "New York")) === JSON.stringify(["US", "US|NY", "US|NY|manhattan"]) && officeIn("New York City", "NY").includes(placeKeyOf(nyc)) &&
+      placeKeyOf({ ...nyc, city: "New York" }) === placeKeyOf(nyc) && placeKeyOf(nyc) === "US|NY|newyorkcity" &&
       officeIn("Bronx", "NY").includes("US|NY|thebronx") && !officeIn("New York", "Texas").includes(placeKeyOf(nyc)) && officeIn("New York", "Texas").includes("US|TX|newyork"),
     JSON.stringify({ ny: officeIn("New York", "New York"), tx: officeIn("New York", "Texas"), nyc: placeKeyOf(nyc) }));
+  check("an office's postal code is not read: a \"New York, New York\" office with a Brooklyn ZIP is Manhattan all the same (its leads carry no ZIP)",
+    companyPlaceKeys({ location: { headquarter: { city: "New York", state: "NY", country: "United States", postal_code: "11201" } } }, geo).includes("US|NY|manhattan"));
+  check("placeKeysOf: an NYC entry (either spelling) covers its own key and its five boroughs'; a borough, a state or a country only its own",
+    JSON.stringify(placeKeysOf(NY("New York"))) === JSON.stringify(["US|NY|newyorkcity", "US|NY|manhattan", "US|NY|brooklyn", "US|NY|queens", "US|NY|thebronx", "US|NY|statenisland"]) &&
+      JSON.stringify(placeKeysOf(NY("Brooklyn"))) === JSON.stringify(["US|NY|brooklyn"]) && JSON.stringify(placeKeysOf(NY(null))) === JSON.stringify(["US|NY"]) &&
+      JSON.stringify(placeKeysOf({ country: "US" })) === JSON.stringify(["US"]) && JSON.stringify(placeKeysOf({ city: "X", country: "US" })) === JSON.stringify([]));
   const match = companyMatch({ targeting: { include_locations: [IL("Springfield")], exclude_locations: [IL("Normal")] }, request: r.requests[0], geo });
   const rec = (location, summary = {}) => ({ id: "c", summary: { name: "Northgate Dental Group", industry: "dental", type: "PRIVATELY_HELD", staff: { total: 20, range: { start: 11, end: 50 } }, ...summary }, industries: ["dental"], location });
   check("the free copy takes a company with its head office in the place", matchesCompanyFilters(rec({ headquarter: { city: "Springfield", state: "Illinois", country: "United States" } }), match, geo));
@@ -688,15 +711,26 @@ async function partA(geo) {
   check("... nor one with an office in an excluded place", !matchesCompanyFilters(rec({ headquarter: { city: "Springfield", state: "Illinois" }, locations: [{ city: "Normal", state: "IL" }] }), match, geo));
   check("... nor a government agency, for a cleaning client", !matchesCompanyFilters(rec({ headquarter: { city: "Springfield", state: "Illinois" } }, { type: "GOVERNMENT_AGENCY" }), match, geo));
   check("... nor one whose name holds an excluded word", !matchesCompanyFilters(rec({ headquarter: { city: "Springfield", state: "Illinois" } }, { name: "Springfield Janitorial" }), match, geo));
-  // AI Ark is sent New York City and The Bronx under both their names (2026-12-19); the registry copy keys each place once, unchanged.
+  // An entry covers its parts in the registry copy too (169): an NYC client's keys hold the five boroughs', an excluded borough only its own.
   const nyRules = { include_locations: [NY("New York City")], exclude_locations: [NY("Bronx")] };
   const nyMatch = companyMatch({ targeting: nyRules, request: buildCompanyRequests({ targeting: nyRules, geo }).requests[0], geo });
   const hqIn = (city, state, locations = []) => rec({ headquarter: { city, state, country: "United States" }, locations });
-  check("the free copy keys each place once though AI Ark gets both names: a head office written New York, New York or New York City, NY is in; one with an office in Bronx, NY, or in Brooklyn, is not",
-    JSON.stringify(nyMatch.include) === JSON.stringify(["US|NY|newyorkcity"]) && JSON.stringify(nyMatch.exclude) === JSON.stringify(["US|NY|thebronx"]) &&
+  check("the free copy reads an NYC entry with its boroughs: a head office written New York, New York (Manhattan), New York City, NY or Brooklyn is in; one with an office in an excluded Bronx is not",
+    JSON.stringify(nyMatch.include) === JSON.stringify(["US|NY|newyorkcity", "US|NY|manhattan", "US|NY|brooklyn", "US|NY|queens", "US|NY|thebronx", "US|NY|statenisland"]) &&
+      JSON.stringify(nyMatch.exclude) === JSON.stringify(["US|NY|thebronx"]) &&
       matchesCompanyFilters(hqIn("New York", "New York"), nyMatch, geo) && matchesCompanyFilters(hqIn("New York City", "NY"), nyMatch, geo) &&
-      !matchesCompanyFilters(hqIn("New York", "New York", [{ city: "Bronx", state: "NY" }]), nyMatch, geo) && !matchesCompanyFilters(hqIn("Brooklyn", "New York"), nyMatch, geo),
+      matchesCompanyFilters(hqIn("Brooklyn", "New York"), nyMatch, geo) && !matchesCompanyFilters(hqIn("New York", "New York", [{ city: "Bronx", state: "NY" }]), nyMatch, geo) &&
+      !matchesCompanyFilters(hqIn("Albany", "New York"), nyMatch, geo),
     JSON.stringify(nyMatch));
+  const manRules = { include_locations: [NY("Manhattan")] };
+  const manMatch = companyMatch({ targeting: manRules, request: buildCompanyRequests({ targeting: manRules, geo }).requests[0], geo });
+  check("a Manhattan client's free copy takes a \"New York, New York\" office (the lead rule), not a \"New York City, NY\" or Brooklyn one",
+    JSON.stringify(manMatch.include) === JSON.stringify(["US|NY|manhattan"]) && matchesCompanyFilters(hqIn("New York", "New York"), manMatch, geo) &&
+      !matchesCompanyFilters(hqIn("New York City", "NY"), manMatch, geo) && !matchesCompanyFilters(hqIn("Brooklyn", "NY"), manMatch, geo), JSON.stringify(manMatch));
+  const exNyc = companyMatch({ targeting: { include_locations: [NY(null)], exclude_locations: [NY("New York City")] }, request: null, geo });
+  check("an excluded New York City leaves out its boroughs' offices too, not Albany's",
+    exNyc.exclude.length === 6 && !matchesCompanyFilters(hqIn("Queens", "NY"), { ...exNyc, terms: [] }, geo) && matchesCompanyFilters(hqIn("Albany", "NY"), { ...exNyc, terms: [] }, geo),
+    JSON.stringify(exNyc));
 
   section("A7. Phase 1's own steps are gone");
   check("no pick_emails or verify_emails action, and no v1 columns or prompts in company-template.mjs",
@@ -1129,6 +1163,78 @@ const CLAY_PEOPLE = Object.freeze({
   employee_size_unknown: false, industries: [], exclude_industries: [], people_per_company: 7,
   not_sent: [{ field: "job_functions", value: "Quux Function", why: "Clay's job functions are not carried over" }], renamed: [],
 });
+
+// ── R1. The registry part of the NYC backfill ───────────────────────────────
+
+/**
+ * Made-up registry companies keyed as the code before 2026-12-19 keyed them (a "New York, New York" office
+ * 'US|NY|newyorkcity'), re-keyed by scripts/backfill-nyc-manhattan.mjs's registry part and put back by its undo.
+ */
+async function registryR1() {
+  section("R1. The registry part of the NYC backfill (scripts/backfill-nyc-manhattan.mjs) on made-up companies");
+  const base = await dryRunRegistry(pool);
+  if (base.keyed !== 0) {
+    check("the local registry holds no other company keyed 'US|NY|newyorkcity' (this part would re-key it)", false, JSON.stringify(base));
+    return;
+  }
+  const office = (city, state) => ({ city, state, country: "United States" });
+  const rec = (id, hq, locations = []) => ({ id, summary: { name: "Made-up R1 Company" }, location: { headquarter: hq, locations } });
+  const OLD = ["US", "US|NY", "US|NY|newyorkcity"];
+  const rows = [
+    ["cptest-r1-ny", rec("cptest-r1-ny", office("New York", "New York")), OLD, null],
+    ["cptest-r1-both", rec("cptest-r1-both", office("New York City", "NY"), [office("New York", "NY")]), OLD, null],
+    ["cptest-r1-nyc", rec("cptest-r1-nyc", office("New York City", "NY")), OLD, null],
+    ["cptest-r1-other", rec("cptest-r1-other", office("New York", "NY"), [office("Springfield", "IL")]), OLD, null],
+    ["cptest-r1-hq", rec("cptest-r1-hq", office("New York", "New York")), OLD, OLD],
+    ["cptest-r1-none", rec("cptest-r1-none", office("Albany", "NY")), ["US", "US|NY", "US|NY|albany"], null],
+  ];
+  for (const [id, record, keys, hq] of rows) {
+    await pool.query(`INSERT INTO aiark_companies (company_id, demo, name, place_keys, hq_keys, record) VALUES ($1, true, 'Made-up R1 Company', $2, $3, $4)`,
+      [id, keys, hq, JSON.stringify(record)]);
+  }
+  const keysOf = async () => Object.fromEntries((await all(`SELECT company_id, place_keys, hq_keys FROM aiark_companies WHERE starts_with(company_id, 'cptest-r1-')`))
+    .map((r) => [r.company_id, { place: r.place_keys, hq: r.hq_keys }]));
+  const before = await keysOf();
+  const d = await dryRunRegistry(pool);
+  check("dry run: 5 companies keyed 'US|NY|newyorkcity'; 3 to re-key (2 lose it, 1 keeps it beside Manhattan; all 3 gain Manhattan), 1 with no change, 1 with another difference left alone",
+    d.keyed === 5 && d.rekey === 3 && d.gainManhattan === 3 && d.loseNyc === 2 && d.keepNyc === 1 && d.same === 1 && d.other === 1 && d.demo === 5 &&
+      d.otherShapes.length === 1 && !JSON.stringify(d).includes("Made-up"), JSON.stringify(d));
+  const plan = Object.fromEntries((await registryPlan(pool)).map((x) => [x.id, x]));
+  check("... the new keys are what the code gives each stored record (companyPlaceKeys, companyHqKeys; hq_keys left NULL when NULL)",
+    JSON.stringify(plan["cptest-r1-ny"].newPlace) === JSON.stringify(["US", "US|NY", "US|NY|manhattan"]) && plan["cptest-r1-ny"].newHq === null &&
+      JSON.stringify(plan["cptest-r1-both"].newPlace) === JSON.stringify(["US", "US|NY", "US|NY|newyorkcity", "US|NY|manhattan"]) &&
+      JSON.stringify(plan["cptest-r1-hq"].newHq) === JSON.stringify(["US", "US|NY", "US|NY|manhattan"]) && plan["cptest-r1-other"].kind === "other",
+    JSON.stringify(plan));
+  const file = `${process.env.TMPDIR || "/tmp"}/cptest-r1-${Date.now()}.jsonl`;
+  try {
+    let why = "";
+    try {
+      await applyRegistry(pool, { expect: 4, undoFile: file });
+    } catch (e) {
+      why = e.message;
+    }
+    check("apply refuses an --expect that is not the dry run's number", /^refused: 3 companies would be re-keyed now, not --expect=4/.test(why), why);
+    const r = await applyRegistry(pool, { expect: 3, undoFile: file, batch: 2 });
+    const after = await keysOf();
+    check("apply (batches of 2): the 3 re-keyed, guarded by their old keys; the unchanged one, the other difference and the one with no NYC key as they were",
+      r.moved === 3 && r.skipped === 0 && r.left === 0 && JSON.stringify(after["cptest-r1-ny"].place) === JSON.stringify(["US", "US|NY", "US|NY|manhattan"]) &&
+        JSON.stringify(after["cptest-r1-hq"].hq) === JSON.stringify(["US", "US|NY", "US|NY|manhattan"]) && after["cptest-r1-both"].place.includes("US|NY|manhattan") &&
+        ["cptest-r1-nyc", "cptest-r1-other", "cptest-r1-none"].every((k) => JSON.stringify(after[k]) === JSON.stringify(before[k])), JSON.stringify({ r, after }));
+    const { head, rest } = readUndo(file, "registry");
+    check("the undo file: its header, then each batch's companies with their old and new keys", head.part === "registry" && head.expect === 3 &&
+      rest.flatMap((l) => l.rows).length === 3 && rest.flatMap((l) => l.rows).every((x) => JSON.stringify(x.old.place) === JSON.stringify(OLD)), JSON.stringify(rest));
+    // One re-keyed company is registered again meanwhile with other keys: the undo leaves it.
+    await pool.query(`UPDATE aiark_companies SET place_keys = '{US,US|NY,US|NY|newyorkcity,US|NY|manhattan,US|NY|albany}' WHERE company_id = 'cptest-r1-both'`);
+    const u = await undoRegistry(pool, { undoFile: file });
+    const back = await keysOf();
+    check("undo: the companies still holding the apply's keys get their old keys back; one changed since is left as it is",
+      u.listed === 3 && u.moved === 2 && u.skipped === 1 && JSON.stringify(back["cptest-r1-ny"]) === JSON.stringify(before["cptest-r1-ny"]) &&
+        JSON.stringify(back["cptest-r1-hq"]) === JSON.stringify(before["cptest-r1-hq"]) && back["cptest-r1-both"].place.includes("US|NY|albany"), JSON.stringify({ u, back }));
+  } finally {
+    await pool.query(`DELETE FROM aiark_companies WHERE starts_with(company_id, 'cptest-r1-')`);
+    await import("node:fs").then((fs) => fs.rmSync(file, { force: true }));
+  }
+}
 
 async function listOrderA11(geo) {
   section("A11. One list order for company searches (P3): a save first, the company Clay lists second, the standard lists third");
@@ -2633,6 +2739,7 @@ try {
   GEO = await loadGeo(pool);
   await partA(GEO);
   await listOrderA11(GEO);
+  await registryR1();
   enrichDb = await srcModule("lib/enrich/db.ts");
   const routes = {
     setup: await route("companies/setup"),

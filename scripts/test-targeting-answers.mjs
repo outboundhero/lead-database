@@ -18,7 +18,7 @@
 // sync itself against the local database.
 import { readFileSync } from "node:fs";
 import { clientTermTest, WHOLE_WORD_MAX } from "./lib/enrich/client-checks.mjs";
-import { cleanKeywords, echoesExample, exampleItems, EXCLUDE_KEYWORDS_MAX, isNonAnswer, said } from "./lib/targeting-answers.mjs";
+import { cleanKeywords, echoesExample, exampleItems, EXCLUDE_KEYWORDS_MAX, isNonAnswer, partExclusionWords, said } from "./lib/targeting-answers.mjs";
 import { categoriesFromReply, categoriesPlan, categoriesValue, targetOnlyChange } from "./lib/target-categories.mjs";
 
 let passed = 0, failed = 0;
@@ -251,6 +251,23 @@ check("the target cell is judged by categoriesPlan alone (scripts/lib/target-cat
 check("before 168 (no target_categories column) the sync reads none and writes none, and says so once",
   source.includes("to_jsonb(t) -> 'target_categories' AS target_categories") && source.includes("column_name = 'target_categories'") &&
     source.includes('console.log("categories: migration 168 not applied'));
+
+// ── An excluded borough (migration 169) ─────────────────────────────────────
+console.log("an excluded borough: the sync warns, a person adds the exclusion");
+check("exclusion wording next to New York City or a borough is found, lower case, spaces single, once each, from either cell",
+  JSON.stringify(partExclusionWords("All of NYC except Staten Island", "No restaurants, no   Bronx")) === JSON.stringify(["except staten island", "no bronx"]) &&
+    JSON.stringify(partExclusionWords("Manhattan and Brooklyn, but not the Bronx")) === JSON.stringify(["but not the bronx"]) &&
+    JSON.stringify(partExclusionWords("New York City excluding Queens", "Queens (excluded); Staten Island - not included")) ===
+      JSON.stringify(["excluding queens", "queens (excluded)", "staten island - not included"]) &&
+    JSON.stringify(partExclusionWords("Every borough other than Manhattan")) === JSON.stringify(["other than manhattan"]));
+check("no warning for a place list of the boroughs, other exclusions, bare New York, other places or a blank cell",
+  [
+    "new york: bronx, brooklyn, manhattan, new york, queens", "No restaurants, no bars", "Not New York state", "Boston metro excluding Cambridge",
+    "Long Island and Westchester, no Long Island City", "Queensbury, NY", "", null, undefined,
+  ].every((t) => partExclusionWords(t).length === 0));
+check("the sync puts the warning on the client's line and on the dry run's listing, never writing an exclusion",
+  source.includes("partExclusionWords(c.locations, c.exclusion)") && (source.match(/\$\{boroughCheck\(c\)\}/g) ?? []).length === 2 &&
+    !/exclude_locations\s*=/.test(source.slice(source.indexOf("const boroughCheck"), source.indexOf("const boroughCheck") + 900)));
 
 // ── The sync script keeps the test guard's rule ────────────────────────────
 console.log("guards");

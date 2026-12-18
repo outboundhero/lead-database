@@ -97,8 +97,10 @@
 //      long: the held domains, then the keywords, never the filters; places
 //      split into queries; blocked only when one place's filters don't fit),
 //      and a Clay company record as a Companies row; Q5a (2026-12-19), New
-//      York City and The Bronx under both their names in company and people
-//      queries, included or left out, each place listed once with a note, a
+//      York City under both its names and its five boroughs' (migration 169),
+//      Manhattan also as "New York", The Bronx under both, in company and people
+//      queries, included or left out, less the names of the places left out
+//      (a city left with none not sent), each place listed once with a note, a
 //      city's names kept in one query when places are split; Q5b, run 2's parts and
 //      queries (T3, as the pilot probe chose: the company list inside the job's
 //      block, never at the top level; the place guard per country, the size
@@ -2282,52 +2284,74 @@ function partQ() {
   check("placeUnits for people: a person's countries (location_country), with why for one Clay doesn't list",
     placeUnits([{ country: "US", state: "IL" }], QGEO, { person: true }).units.length === 1 && placeUnits([{ country: "ZZ" }], QGEO, { person: true }).notSent.length === 1);
 
-  section("Q5a. New York City and The Bronx under both their names, companies and people (2026-12-19)");
+  section("Q5a. New York City with its boroughs, Manhattan and The Bronx under all their names, companies and people (2026-12-19)");
   const NYQ = { ...QGEO, stateName: new Map([...QGEO.stateName, ["US|NY", "New York"]]) };
   const ny = (city) => ({ country: "US", state: "NY", ...(city ? { city } : {}) });
+  const q = (names) => names.map((n) => `"${n}"`).join(", ");
+  const NYC_NAMES = ["New York City", "New York", "Manhattan", "Brooklyn", "Queens", "The Bronx", "Bronx", "Staten Island"];
   const nyIn = [ny("New York City"), ny("Buffalo")];
   const nyOut = [ny("Bronx")];
-  const bothNote = `"New York City" also goes out as "New York", and "The Bronx" as "Bronx", the way Clay often writes them: one place each, searched or left out under both names.`;
+  const sentIn = ["New York City", "New York", "Manhattan", "Brooklyn", "Queens", "Staten Island"];
+  const bothNote = `"New York City" also goes out as "New York", the way Clay often writes it, and with the places it covers: "Manhattan", "Brooklyn", "Queens" and "Staten Island". ` +
+    `"The Bronx" also goes out as "Bronx", the way Clay often writes it. Each is one place of the client's, searched or left out under all of its names.`;
   const nyCo = companyQueryPlan({ effective: qEffective({ include: nyIn, exclude: nyOut }), geo: NYQ });
   const nyCoText = nyCo.queries[0]?.text ?? "";
-  check("companies: New York City under both names in the head office's city, Buffalo as written, an excluded Bronx (written Bronx) under both",
+  check("companies: New York City under its names and its boroughs' less an excluded Bronx's in the head office's city, Buffalo as written, the Bronx left out under both",
     nyCo.blockers.length === 0 && nyCo.queries.length === 1 &&
-      nyCoText.includes(`locations.any(is_headquarters = true and (country_name = "United States" and (state_or_province = "New York" and city in ("New York City", "New York", "Buffalo"))))`) &&
-      nyCoText.includes(`not locations.any(is_headquarters = true and (country_name = "United States" and (state_or_province = "New York" and city in ("The Bronx", "Bronx"))))`), nyCoText.slice(0, 600));
-  check("  … the plan lists each place once, as its entry writes it, and a note says both names go out",
+      nyCoText.includes(`locations.any(is_headquarters = true and (country_name = "United States" and (state_or_province = "New York" and city in (${q([...sentIn, "Buffalo"])}))))`) &&
+      nyCoText.includes(`not locations.any(is_headquarters = true and (country_name = "United States" and (state_or_province = "New York" and city in ("The Bronx", "Bronx"))))`), nyCoText.slice(0, 700));
+  check("  … the plan lists each place once, as its entry writes it, and a note says what else goes out",
     same(nyCo.sent.places, ["New York City, Buffalo (New York, United States)"]) && same(nyCo.sent.placesOut, ["Bronx (New York, United States)"]) && nyCo.notes.includes(bothNote),
     JSON.stringify(nyCo.notes));
   const nyPe = peopleQueryPlan({ effective: pEff({ include: nyIn, exclude: nyOut }), geo: NYQ, tracks, peoplePerCompany: 13 });
-  check("people: the person's own city under both names in every query, the excluded Bronx under both, the same note",
-    nyPe.blockers.length === 0 && nyPe.queries.length > 0 && nyPe.queries.every((q) =>
-      q.text.startsWith(`select from people\nwhere (location_country = "United States" and (location_state = "New York" and location_city in ("New York City", "New York", "Buffalo")))`) &&
-        q.text.includes(`\n  and not (location_country = "United States" and (location_state = "New York" and location_city in ("The Bronx", "Bronx")))`)) &&
-      same(nyPe.sent.places, nyCo.sent.places) && nyPe.notes.includes(bothNote), nyPe.queries[0]?.text.slice(0, 400));
+  check("people: the person's own city under the same names in every query, the excluded Bronx under both, the same note",
+    nyPe.blockers.length === 0 && nyPe.queries.length > 0 && nyPe.queries.every((x) =>
+      x.text.startsWith(`select from people\nwhere (location_country = "United States" and (location_state = "New York" and location_city in (${q([...sentIn, "Buffalo"])})))`) &&
+        x.text.includes(`\n  and not (location_country = "United States" and (location_state = "New York" and location_city in ("The Bronx", "Bronx")))`)) &&
+      same(nyPe.sent.places, nyCo.sent.places) && nyPe.notes.includes(bothNote), nyPe.queries[0]?.text.slice(0, 500));
   const written = companyQueryPlan({ effective: qEffective({ include: [ny("New York")] }), geo: NYQ });
-  check("an entry written New York in NY is New York City: both names, listed as written, the note for it alone",
-    (written.queries[0]?.text ?? "").includes(`(state_or_province = "New York" and city in ("New York City", "New York"))`) && same(written.sent.places, ["New York (New York, United States)"]) &&
-      written.notes.includes(`"New York City" also goes out as "New York", the way Clay often writes it: one place, searched or left out under both names.`), JSON.stringify(written.notes));
+  check("an entry written New York in NY is New York City: every name, listed as written, the note for it alone",
+    (written.queries[0]?.text ?? "").includes(`(state_or_province = "New York" and city in (${q(NYC_NAMES)}))`) && same(written.sent.places, ["New York (New York, United States)"]) &&
+      written.notes.includes(`"New York City" also goes out as "New York", the way Clay often writes it, and with the places it covers: "Manhattan", "Brooklyn", "Queens", "The Bronx", "Bronx" and "Staten Island". Each is one place of the client's, searched or left out under all of its names.`),
+    JSON.stringify(written.notes));
+  const manhattan = companyQueryPlan({ effective: qEffective({ include: [ny("Manhattan")] }), geo: NYQ });
+  const noManhattan = companyQueryPlan({ effective: qEffective({ include: [ny("New York City")], exclude: [ny("Manhattan")] }), geo: NYQ });
+  check(`Manhattan goes out also as "New York" (a "New York" person with no ZIP is Manhattan's); excluding it drops both names from an NYC entry`,
+    (manhattan.queries[0]?.text ?? "").includes(`city in ("Manhattan", "New York")`) &&
+      (noManhattan.queries[0]?.text ?? "").includes(`city in (${q(["New York City", "Brooklyn", "Queens", "The Bronx", "Bronx", "Staten Island"])})`) &&
+      (noManhattan.queries[0]?.text ?? "").includes(`not locations.any(is_headquarters = true and (country_name = "United States" and (state_or_province = "New York" and city in ("Manhattan", "New York"))))`),
+    (noManhattan.queries[0]?.text ?? "").slice(0, 600));
+  const covered = companyQueryPlan({ effective: qEffective({ include: [ny("Brooklyn"), ny("Buffalo")], exclude: [ny("New York City")] }), geo: NYQ });
+  const coveredAll = companyQueryPlan({ effective: qEffective({ include: [ny("Brooklyn")], exclude: [ny("New York City")] }), geo: NYQ });
+  check("a Brooklyn entry under an excluded NYC has no name left: not sent, with why; with nothing else to ask for, blocked",
+    (covered.queries[0]?.text ?? "").includes(`(state_or_province = "New York" and city in ("Buffalo"))`) && !(covered.queries[0]?.text ?? "").includes(`city in ("Brooklyn"`) &&
+      covered.notSent.some((n) => n.field === "places" && n.why === "inside a place left out" && n.value.includes("Brooklyn")) &&
+      coveredAll.queries.length === 0 && coveredAll.blockers.some((b) => /has no places Clay can be asked for/.test(b)),
+    JSON.stringify({ notSent: covered.notSent, blockers: coveredAll.blockers }));
   const state = companyQueryPlan({ effective: qEffective({ include: [ny(null)] }), geo: NYQ });
   const plainCity = companyQueryPlan({ effective: qEffective({ include: [ny("Buffalo"), { country: "US", state: "IL", city: "Springfield" }] }), geo: NYQ });
-  check("the state New York and any other city as before, with no such note; a unit holds the names only for such a city",
+  check("the state New York and any other city as before, with no such note; a unit holds the names only for a city sent under others",
     (state.queries[0]?.text ?? "").includes(`(country_name = "United States" and state_or_province = "New York")`) && !(state.queries[0]?.text ?? "").includes("city in") &&
       (plainCity.queries[0]?.text ?? "").includes(`(state_or_province = "New York" and city in ("Buffalo"))`) &&
-      ![state, plainCity].some((x) => x.notes.some((n) => n.includes("also goes out as"))) &&
+      ![state, plainCity].some((x) => x.notes.some((n) => n.includes("also goes out"))) &&
       same(placeUnits([ny("Buffalo")], NYQ).units, [{ country: "United States", state: "New York", cities: ["Buffalo"] }]) &&
-      same(placeUnits([ny("New York City")], NYQ).units, [{ country: "United States", state: "New York", cities: ["New York City"], spellings: { "New York City": ["New York City", "New York"] } }]));
+      same(placeUnits([ny("New York City")], NYQ).units, [{
+        country: "United States", state: "New York", cities: ["New York City"], spellings: { "New York City": NYC_NAMES },
+        covers: { "New York City": ["Manhattan", "Brooklyn", "Queens", "The Bronx", "Bronx", "Staten Island"] },
+      }]));
   const nyOdd = companyQueryPlan({ effective: qEffective({ include: [ny("New York City"), { country: "US", state: "XX", city: "New York City" }], exclude: [{ country: "ZZ", state: "NY", city: "Bronx" }] }), geo: NYQ });
   check("a place Clay can't be asked for is still not sent and listed with why, whatever its city; the rest go as above",
     same(nyOdd.notSent.filter((n) => n.field === "places" || n.field === "places_left_out").map((n) => [n.field, n.why]),
       [["places", "XX is not a state of United States the lead database knows"], ["places_left_out", "ZZ is not a supported country"]]) &&
-      (nyOdd.queries[0]?.text ?? "").includes(`city in ("New York City", "New York")`) && !(nyOdd.queries[0]?.text ?? "").includes("Bronx"), JSON.stringify(nyOdd.notSent));
+      (nyOdd.queries[0]?.text ?? "").includes(`city in (${q(NYC_NAMES)})`), JSON.stringify(nyOdd.notSent));
   const nyLong = [...Array.from({ length: 350 }, (_, i) => ny(`Madeupville Number ${i}`)), ny("New York City"), ...Array.from({ length: 350 }, (_, i) => ny(`Madeupburg Number ${i}`))];
   const nySplit = companyQueryPlan({ effective: qEffective({ include: nyLong }), geo: NYQ, queryChars: 8000 });
-  const cityLists = nySplit.queries.map((q) => (/[( ]city in \(([^()]*)\)/.exec(q.text)?.[1].match(/"[^"]*"/g) ?? []).map((v) => v.slice(1, -1)));
+  const cityLists = nySplit.queries.map((x) => (/[( ]city in \(([^()]*)\)/.exec(x.text)?.[1].match(/"[^"]*"/g) ?? []).map((v) => v.slice(1, -1)));
   const withNyc = cityLists.filter((l) => l.includes("New York City"));
-  check("  … places split into queries by length, the second name counted: each under the limit, every name once, New York City's two names in one query",
-    nySplit.blockers.length === 0 && nySplit.queries.length > 1 && nySplit.queries.every((q) => q.chars <= 8000) && cityLists.flat().length === 702 &&
-      new Set(cityLists.flat()).size === 702 && withNyc.length === 1 && withNyc[0].includes("New York"),
-    JSON.stringify({ n: nySplit.queries.length, chars: nySplit.queries.map((q) => q.chars), b: nySplit.blockers }));
+  check("  … places split into queries by length, every name counted: each under the limit, every name once, New York City's 8 names in one query",
+    nySplit.blockers.length === 0 && nySplit.queries.length > 1 && nySplit.queries.every((x) => x.chars <= 8000) && cityLists.flat().length === 708 &&
+      new Set(cityLists.flat()).size === 708 && withNyc.length === 1 && NYC_NAMES.every((n) => withNyc[0].includes(n)),
+    JSON.stringify({ n: nySplit.queries.length, chars: nySplit.queries.map((x) => x.chars), b: nySplit.blockers }));
 
   section("Q5b. Run 2, Find People from LinkedIn (Clay): at its companies: its parts from the people plan and the rules, and its queries (T3, as the pilot probe chose)");
   // The client's rules: its countries (US, Canada), its places (a city in California, Washington, the whole of Canada).

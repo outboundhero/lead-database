@@ -49,6 +49,7 @@ import { backfillReasonsSql, candidateSql, countPlace, decideWindow, ownersOf, r
 import { acquireLease, backfillOnce, oneLine, releaseLease, roomOf, skipOf, totalsOf } from "./lib/backfill/run.mjs";
 import { previewShareJob, applyShareJob, retryShareJob, ShareActionError, undoShareJob } from "./lib/share/actions.mjs";
 import { read } from "./lib/share/db.mjs";
+import { matchPlace } from "./lib/share/decide.mjs";
 
 const url = process.env.DATABASE_URL;
 if (!url || !["127.0.0.1", "localhost"].includes(new URL(url).hostname)) {
@@ -1089,6 +1090,45 @@ async function partH() {
   ok("npm run backfill-worker runs it", pkg.scripts?.["backfill-worker"] === "node scripts/backfill-worker.mjs");
 }
 
+// ── N. New York City's boroughs (169) ───────────────────────────────────────
+
+async function partN() {
+  sec("N. New York City's boroughs (169): an entry's own and covered ids, its windows on them, a lead's place by its own entry first");
+  const tag = await client("nyc", { group: 9, places: [ST("NV")] });
+  const NYC = { country: "US", state: "NY", city: "New York City" };
+  const BK = { country: "US", state: "NY", city: "Brooklyn" };
+  await pool.query(`UPDATE client_targeting SET include_locations = $2::jsonb WHERE client_tag = $1`, [tag, JSON.stringify([NYC, BK])]);
+  const six = ["5110266", "5110302", "5125771", "5128581", "5133273", "5139568"];
+  const brooklyn = (await one(`SELECT fn_city_ids('US', 'NY', 'Brooklyn')::text[] AS ids`)).ids.sort();
+  const ids = await cityIdsOf(dbOf(pool), [tag]);
+  const nyc = ids.get(`${tag}|1`);
+  const bk = ids.get(`${tag}|2`);
+  ok("cityIdsOf: an NYC entry's own id (fn_city_ids) and every id it matches (fn_entry_city_ids, the six); Brooklyn its three for both",
+    same(sorted(nyc?.own ?? []), ["5128581"]) && same(sorted(nyc?.all ?? []), six) && brooklyn.length === 3 && same(sorted(bk?.own ?? []), brooklyn) && same(sorted(bk?.all ?? []), brooklyn),
+    JSON.stringify({ nyc: nyc && [[...nyc.own], [...nyc.all]], bk: bk && [[...bk.own], [...bk.all]] }));
+  const { places, unresolved } = placesOf(tag, [NYC, BK], ids);
+  const nycPlace = places.find((p) => p.city === "New York City");
+  const bkPlace = places.find((p) => p.city === "Brooklyn");
+  ok("placesOf: the NYC place reads all six ids (its windows read the boroughs' leads too), Brooklyn its three; none unresolved",
+    same(nycPlace?.ids, six) && same(bkPlace?.ids, brooklyn) && unresolved.length === 0, JSON.stringify(places));
+  const inBrooklyn = await lead("nyc-bk", { city: "Brooklyn", state: "NY", geo: "5110302" });
+  const inQueens = await lead("nyc-qn", { city: "Queens", state: "NY", geo: "5133273" });
+  const readIds = async (place) => new Set((await readWindow(pool, { place, bounds: windowBounds(1, 0), receiver: tag })).map((r) => r.id));
+  const fromNyc = await readIds(nycPlace);
+  const fromBk = await readIds(bkPlace);
+  ok("a window of the NYC place reads the Brooklyn and Queens leads; the Brooklyn place only Brooklyn's (the second read is the already_shared check's to drop)",
+    fromNyc.has(inBrooklyn) && fromNyc.has(inQueens) && fromBk.has(inBrooklyn) && !fromBk.has(inQueens), JSON.stringify({ nyc: [...fromNyc], bk: [...fromBk] }));
+  const r = { tag, include_locations: [NYC, BK] };
+  const at = (id) => matchPlace(r, { location_id: id, country_code: "US", state_code: "NY" }, ids)?.label ?? null;
+  ok("matchPlace: a Brooklyn lead is the Brooklyn entry's though the NYC entry comes first and covers it; a Queens lead and an NYC one the NYC entry's",
+    at("5110302") === "Brooklyn, NY" && at("5133273") === "New York City, NY" && at("5128581") === "New York City, NY" && at("5125771") === "New York City, NY" && at("4500000") === null,
+    JSON.stringify([at("5110302"), at("5133273"), at("5128581")]));
+  const plain = new Map([[`${tag}|1`, new Set(["5128581"])], [`${tag}|2`, new Set(brooklyn)]]);
+  ok("... and a map of plain sets (an entry with no parts, as before) still reads as own and all alike",
+    matchPlace(r, { location_id: "5110302", country_code: "US", state_code: "NY" }, plain)?.label === "Brooklyn, NY" &&
+      matchPlace(r, { location_id: "5133273", country_code: "US", state_code: "NY" }, plain) === null);
+}
+
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 const baseline = {};
@@ -1127,6 +1167,7 @@ try {
   await partF();
   await partG();
   await partH();
+  await partN();
   const made = await one(
     `SELECT (SELECT count(*) FROM share_backfill_runs)::int AS runs, (SELECT count(*) FROM share_jobs WHERE kind = 'backfill')::int AS jobs,
             (SELECT count(*) FROM lead_shares WHERE origin_tag = $1)::int AS shares, (SELECT count(*) FROM share_backfill_cursors)::int AS cursors`,
