@@ -24,23 +24,6 @@ import { said } from "./targeting-answers.mjs";
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 /**
- * The names a client's categories may hold, lower case -> stored spelling, from
- * lead_categories' rows ({name, family}: family is on_category_tab, 168): once
- * the taxonomy sync has marked any row, only the marked ones (the "Category:"
- * tab families the feed sends), so a stored list never holds a name the feed
- * would leave out; before that, every name (the feed sends not_parsed then
- * anyway). Pass B's prompt and the exclusions keep every name.
- *
- * @param {Array<{ name: string, family?: boolean }>} rows
- * @returns {Map<string, string>}
- */
-export function familyLookup(rows) {
-  const list = Array.isArray(rows) ? rows.filter((r) => r && typeof r.name === "string" && r.name) : [];
-  const marked = list.filter((r) => r.family === true);
-  return new Map((marked.length ? marked : list).map((r) => [r.name.toLowerCase(), r.name]));
-}
-
-/**
  * The categories a Pass B reply targets: its include names, each trimmed and
  * mapped case-insensitively to lead_categories' own spelling (catByLower: lower
  * case -> stored name), minus its exclude names mapped the same way (a name on

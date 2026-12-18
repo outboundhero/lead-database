@@ -753,6 +753,10 @@ async function main() {
   const okPure = fc({ status: "ok", categories: [" pftest CAFES ", "PFTEST Cafes", NOT_A_FAMILY, "", 7, null], text: "PFTEST made-up answer" });
   check("ok: each name trimmed and matched with case ignored, sent once in the family's spelling; a name that is no family, a blank one and a non-string left out and counted",
     okPure.status === "ok" && same(okPure.categories, ["PFTEST Cafes"]) && okPure.text === "PFTEST made-up answer" && okPure.dropped === 4 && !okPure.malformed, JSON.stringify(okPure));
+  const okKnown = feedLib.feedCategories({ status: "ok", categories: [" pftest CAFES ", "PFTEST Cafes", NOT_A_FAMILY, "PFTEST Nowhere", "", 7], text: "PFTEST made-up answer" },
+    fams, new Set(["pftest cafes", NOT_A_FAMILY.toLowerCase()]));
+  check("... with the read's names given, a name of a row that is no family (unmarked) is left out without a count; one no row holds, a blank and a non-string are counted",
+    same(okKnown.categories, ["PFTEST Cafes"]) && okKnown.dropped === 3, JSON.stringify(okKnown));
   check("ok with no answer stored, or one that is not a string: categories_text null",
     fc({ status: "ok", categories: [] }).status === "ok" && fc({ status: "ok", categories: [] }).text === null && fc({ status: "ok", categories: [], text: 5 }).text === null);
   check("no family at all (no lead_categories row marked): not_parsed whatever is stored, an ok list and a no_answer too, not counted",
@@ -762,7 +766,7 @@ async function main() {
   const isNotParsed = (cl) => cl?.categories_status === "not_parsed" && same(cl.categories, []) && cl.categories_text === null && cl.categories_version === NO_LIST.not_parsed;
   const catsOf = (cl) => [cl?.categories_version, cl?.categories_status, cl?.categories, cl?.categories_text];
   const categoriesLines = (logged) => logged.split("\n").filter((l) => l.startsWith("[places feed] categories:"));
-  const LEFT_OUT = /^\[places feed\] categories: (\d+) stored name\(s\) of (\d+) client\(s\) left out \(no family on a "Category:" tab by that name now\); (\d+) stored value\(s\) not as the targeting sync writes them, sent as not_parsed$/;
+  const LEFT_OUT = /^\[places feed\] categories: (\d+) stored name\(s\) of (\d+) client\(s\) left out \(no lead_categories row by that name now\); (\d+) stored value\(s\) not as the targeting sync writes them, sent as not_parsed$/;
   const NO_FAMILY = /^\[places feed\] categories: no lead_categories row is marked as a family on a "Category:" tab \((\d+) row\(s\) read; the taxonomy sync has not marked one yet, or migration 168 is not applied\): every client's categories are sent as not_parsed, (\d+) client\(s\) with a stored value among them$/;
   const categoryRowsNow = async () => (await one(`SELECT count(*)::int AS n FROM lead_categories`)).n;
   if (has168) {
@@ -811,8 +815,8 @@ async function main() {
       empty1.categories_status === "ok" && same(empty1.categories, []) && empty1.categories_text === "PFTEST made-up answer naming no family" && empty1.categories_version === NO_LIST.ok,
       JSON.stringify(catsOf(empty1)));
     const left1 = LEFT_OUT.exec(g1.lines[0] ?? "");
-    check("the names left out are logged in one line, as counts only (here 4 names of 1 client, no value malformed), never a name or an answer",
-      g1.lines.length === 1 && Boolean(left1) && !/pftest/i.test(g1.logged) && (othersHold > 0 || (left1[1] === "4" && left1[2] === "1" && left1[3] === "0")), g1.logged.slice(0, 300));
+    check("the names left out are logged in one line, as counts only (here 3 names of 1 client: no row holds one, one is blank, one no string; the unmarked row's name is left out without a count; no value malformed), never a name or an answer",
+      g1.lines.length === 1 && Boolean(left1) && !/pftest/i.test(g1.logged) && (othersHold > 0 || (left1[1] === "3" && left1[2] === "1" && left1[3] === "0")), g1.logged.slice(0, 300));
     const marked = new Set((await all(`SELECT name FROM lead_categories WHERE on_category_tab`)).map((r) => r.name));
     const offVersion = g1.feed.clients.filter((cl) => cl.categories_version !== sha16({ categories: cl.categories, categories_status: cl.categories_status }));
     const offFamily = g1.feed.clients.filter((cl) => cl.categories.some((n) => !marked.has(n)));
@@ -844,7 +848,7 @@ async function main() {
     check('a family unmarked (on no "Category:" tab now) or gone from lead_categories: left out from the next read; a stored name that becomes a family: sent',
       same(ok4.categories, NOW_SENT) && ok4.categories_version === sha16({ categories: NOW_SENT, categories_status: "ok" }), JSON.stringify(catsOf(ok4)));
     const left4 = LEFT_OUT.exec(g4.lines[0] ?? "");
-    check("... and the line counts them (now 5 names of 1 client)", g4.lines.length === 1 && Boolean(left4) && (othersHold > 0 || (left4[1] === "5" && left4[2] === "1")),
+    check("... and the line counts them (now 4 names of 1 client: the deleted family now counts, the unmarked one does not)", g4.lines.length === 1 && Boolean(left4) && (othersHold > 0 || (left4[1] === "4" && left4[2] === "1")),
       g4.lines.join(" | ").slice(0, 300));
 
     const otherMarked = (await one(`SELECT count(*)::int AS n FROM lead_categories WHERE on_category_tab AND NOT starts_with(name, $1)`, [CAT_PREFIX])).n;

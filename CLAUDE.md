@@ -555,7 +555,7 @@ scripts/test-places-feed.mjs               - Local checks for the feed (the key,
 ── Onboarding categories in the places feed (G4, Gmaps' C12; migration 168, 2026-12-18; see the section of that name) ──
 supabase/migrations/168_target_categories.sql - client_targeting.target_categories, lead_categories' family marker (placeholder number)
 scripts/fixtures/migration-168.mjs         - apply, back-out and status of 168 on the shared local test database
-scripts/lib/target-categories.mjs          - The categories' pure rules: a reply's list, each client's plan, the stored value, a target-only edit, the families
+scripts/lib/target-categories.mjs          - The categories' pure rules: a reply's list, each client's plan, the stored value, a target-only edit
 scripts/sync-taxonomy-from-sheet.mjs       - The "Category:" families into lead_categories, marked, in one transaction (nothing deleted by default)
 scripts/client-sync-cron.mjs               - client-sync's firing: the taxonomy sync, then the client and targeting syncs and the refreshes
 scripts/test-target-categories.mjs         - The sync's categories paths, the AI stubbed (needs 168)
@@ -3326,7 +3326,8 @@ guess. The contract was agreed with the Gmaps session on 2026-12-18.
     no lead_categories row marked as a family yet: then every client).
   - `categories`: the stored names, each matched case-insensitively to a family (a
     lead_categories row marked `on_category_tab`) and sent in its current spelling;
-    a name that is no family now is left out and counted in a counts-only log line;
+    a name that is no family now is left out (a counts-only log line counts those no
+    lead_categories row holds at all, never a client-specific row's);
     each once, code-unit order. [] unless `ok`.
   - `categories_text`: the target answer the list was made from, when `ok`; null
     otherwise. It can lag the sheet after a failed pass: it always shows the text the
@@ -3359,8 +3360,11 @@ guess. The contract was agreed with the Gmaps session on 2026-12-18.
     database backfill's trigger and the Location tab's version.
   - A failed categories pass never holds `sheet_raw` back (that would re-run places
     and exclusions next time).
-  - A list holds only families once any row is marked (`familyLookup`); Pass B's prompt
-    and the exclusions keep every name.
+  - A list keeps every lead_categories name the reply maps to; the feed sends only the
+    families marked at each read, so a name whose tab comes back goes out again with no
+    new parse. Pass B's prompt and the exclusions use every name, as before.
+  - Each client is written in the sheet's order whichever path it takes (one pass), as a
+    Sync-rules job writes them, so the cron and a job never lock rows in opposite orders.
   - An unchanged client with nothing stored is left to the backfill
     (`--categories-only`), so the cron never backfills on its own.
   - Flags: `--categories-only` (the include-only backfill: Pass B for every client
@@ -3382,7 +3386,11 @@ guess. The contract was agreed with the Gmaps session on 2026-12-18.
   then `sync-clients`, `sync-targeting`, `coverage-refresh` and `filter-cache-refresh`
   chained as `&&` chains them, one summary line, exit 1 if any step failed. client-sync's
   start command is switched to it as a deploy step (below), after comparing the live
-  command; until then the table above is what runs.
+  command; until then client-sync runs its live start command. Read it before switching: the
+  services table above lists three steps, but `scripts/refresh-filter-cache.mjs` and the
+  Performance batch 1 notes put `filter-cache-refresh` last. If the live command differs
+  from the runner's steps, make `STEPS` (and its header) match it first, then set the table's
+  row to `npm run client-sync-cron`.
 - **Migration 168** (`supabase/migrations/168_target_categories.sql`, a placeholder
   number: at the push, renumber the file, its messages, `scripts/fixtures/migration-168.mjs`
   and every "168" here to the next free number on main). One transaction (lock_timeout

@@ -90,6 +90,13 @@ export async function POST(request: NextRequest) {
   try {
     // One transaction: either every client goes back or none does.
     await client.query("begin");
+    // A job snapshotted while 168 was applied holds target_categories; once 168 is backed out the column is gone, so the
+    // revert leaves the field out rather than failing every client (the other G4 paths tolerate a database without 168).
+    const hasCategories =
+      ((await client.query(
+        `select 1 from information_schema.columns where table_schema = 'public' and table_name = 'client_targeting' and column_name = $1`,
+        [CATEGORIES_FIELD]
+      )).rowCount ?? 0) > 0;
     let restored = 0;
     for (const row of snapshot) {
       if (!row?.client_tag) continue;
@@ -99,7 +106,7 @@ export async function POST(request: NextRequest) {
         // jsonb columns must go back as JSON text; text[] as JS arrays.
         return f === "include_locations" || f === "sheet_raw" ? JSON.stringify(v ?? null) : (v ?? []);
       });
-      if (Object.hasOwn(row, CATEGORIES_FIELD)) {
+      if (hasCategories && Object.hasOwn(row, CATEGORIES_FIELD)) {
         const v = row[CATEGORIES_FIELD];
         fields.push(CATEGORIES_FIELD);
         values.push(v === null || v === undefined ? null : JSON.stringify(v));

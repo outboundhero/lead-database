@@ -19,7 +19,7 @@
 import { readFileSync } from "node:fs";
 import { clientTermTest, WHOLE_WORD_MAX } from "./lib/enrich/client-checks.mjs";
 import { cleanKeywords, echoesExample, exampleItems, EXCLUDE_KEYWORDS_MAX, isNonAnswer, said } from "./lib/targeting-answers.mjs";
-import { categoriesFromReply, categoriesPlan, categoriesValue, familyLookup, targetOnlyChange } from "./lib/target-categories.mjs";
+import { categoriesFromReply, categoriesPlan, categoriesValue, targetOnlyChange } from "./lib/target-categories.mjs";
 
 let passed = 0, failed = 0;
 const check = (name, ok, detail = "") => {
@@ -167,16 +167,13 @@ check("... items that are not names are dropped (null, a number, an object)",
 check("a reply that is not one (not an object, an array, no include list, include not a list) is null: a failed pass, never an empty list",
   [undefined, null, "TCTEST Beta", ["TCTEST Beta"], {}, { exclude: [] }, { include: "TCTEST Beta" }].every((r) => categoriesFromReply(r, CAT) === null));
 
-const fam = familyLookup([{ name: "TCTEST Zeta", family: true }, { name: "TCTEST alpha", family: false }, { name: "TCTEST Beta", family: true }]);
-const famNone = familyLookup([{ name: "TCTEST Zeta", family: false }, { name: "TCTEST alpha" }]);
-check("the names a list may hold: the marked families once any row is marked (an unmarked name a reply gives is left out); before any mark, every name",
-  SAME([...fam.values()], ["TCTEST Zeta", "TCTEST Beta"]) && fam.get("tctest zeta") === "TCTEST Zeta" && !fam.has("tctest alpha") &&
-    SAME(categoriesFromReply({ include: ["TCTEST alpha", "tctest beta", "TCTEST Zeta"], exclude: [] }, fam), ["TCTEST Beta", "TCTEST Zeta"]) &&
-    SAME([...famNone.values()], ["TCTEST Zeta", "TCTEST alpha"]) && familyLookup(null).size === 0 && familyLookup([{ name: "" }, null, { family: true }]).size === 0,
-  JSON.stringify([...fam.entries()]));
-check("the sync maps a client's categories through familyLookup over lead_categories' marks (to_jsonb, so before 168 every name), and its exclusions through every name",
-  source.includes("const familyByLower = familyLookup(await readTaxonomyRows());") && source.includes("catByLower: familyByLower, at: catsAt") &&
-    source.includes("coalesce((to_jsonb(lc) ->> 'on_category_tab')::boolean, false) AS family FROM lead_categories lc"));
+check("the sync keeps every name a reply maps to (catByLower over every lead_categories name): the feed sends only the families marked at each read",
+  source.includes("catByLower, at: catsAt, model: MODEL,") && !source.includes("familyByLower") && source.includes("SELECT name FROM lead_categories ORDER BY name"));
+const revertSource = readFileSync(new URL("../src/app/api/clients/sync-rules/revert/route.ts", import.meta.url), "utf8");
+check("the Sync-rules revert restores target_categories only while the column exists (a job snapshotted under 168 stays revertable after its back-out)",
+  revertSource.includes("column_name = $1") && revertSource.includes("if (hasCategories && Object.hasOwn(row, CATEGORIES_FIELD)) {"));
+check("the sync writes each client in the sheet's order, whichever path it takes (one pass over the clients), as a Sync-rules job does",
+  source.includes("for (const c of clients) {\n        if (fullTags.has(c.tag)) await writeFull(c);\n        else if (ownTags.has(c.tag)) await writeOwn(c);"));
 
 console.log("the onboarding categories: each client's plan");
 const OK = { status: "ok", categories: ["TCTEST Beta"], text: "Gyms and pools", exclusion: "No bars", at: "2026-12-01T00:00:00.000Z", model: "gpt-6-luna" };

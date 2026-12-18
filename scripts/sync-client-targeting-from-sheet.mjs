@@ -65,7 +65,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import pg from "pg";
 import { cleanKeywords, echoesExample, exampleItems, EXCLUDE_KEYWORDS_MAX, isNonAnswer, said } from "./lib/targeting-answers.mjs";
-import { categoriesPlan, categoriesValue, familyLookup, targetOnlyChange } from "./lib/target-categories.mjs";
+import { categoriesPlan, categoriesValue, targetOnlyChange } from "./lib/target-categories.mjs";
 
 // Load .env.local when present (local runs); Railway provides real env vars.
 try {
@@ -818,15 +818,11 @@ export async function syncSheetClients(pool, sheetClients, {
     const targetOnlyTags = new Set(targetOnly.map((c) => c.tag));
     const full = changed.filter((c) => !targetOnlyTags.has(c.tag));
     const fullTags = new Set(full.map((c) => c.tag));
-    // lead_categories' rows, read once: every name is Pass B's list (and the exclusions'); with no name, no categories
-    // are made (never "ok" with []). A row's family mark (168's on_category_tab, read through to_jsonb so a database
-    // without 168 reads none) decides which names a client's categories may hold (familyLookup).
-    let taxonomyRows = null;
-    const readTaxonomyRows = async () =>
-      (taxonomyRows ??= (await pool.query(
-        `SELECT name, coalesce((to_jsonb(lc) ->> 'on_category_tab')::boolean, false) AS family FROM lead_categories lc ORDER BY name`
-      )).rows);
-    const readTaxonomy = async () => (await readTaxonomyRows()).map((r) => r.name);
+    // lead_categories' names, read once (Pass B's list; with no name, no categories are made: never "ok" with []). A
+    // client's list keeps every name the reply maps to: the feed sends only the families marked at each read, so a
+    // name unmarked today goes out again once its tab is back, with no new parse.
+    let taxonomy = null;
+    const readTaxonomy = async () => (taxonomy ??= (await pool.query(`SELECT name FROM lead_categories ORDER BY name`)).rows.map((r) => r.name));
     const noTaxonomy = categoriesAware && (await readTaxonomy()).length === 0;
     const storedCats = (tag) => existingByTag.get(tag)?.target_categories ?? null;
     // Each visited client's categories plan (categoriesPlan): every client of the full and target-only paths, and an
@@ -899,8 +895,6 @@ export async function syncSheetClients(pool, sheetClients, {
 
     const categoryNames = await readTaxonomy();
     const catByLower = new Map(categoryNames.map((n) => [n.toLowerCase(), n]));
-    // The names a client's categories may hold: the marked families once any row is marked, else every name.
-    const familyByLower = familyLookup(await readTaxonomyRows());
 
     // Pass A: locations (one call per client, 4-wide) + geo validation.
     // A parse failure — or a parse whose entries ALL fail geo validation —
@@ -1007,7 +1001,7 @@ export async function syncSheetClients(pool, sheetClients, {
     // failed pass over a stored value: it stays, and is tried again next run).
     const catsAt = new Date().toISOString();
     const catsValue = new Map(catsTodo.map((c) => [c.tag, categoriesValue(catsPlan.get(c.tag).do, {
-      stored: storedCats(c.tag), cell: c, reply: catRes.failed.has(c.tag) ? undefined : catRes.out[c.tag], catByLower: familyByLower, at: catsAt, model: MODEL,
+      stored: storedCats(c.tag), cell: c, reply: catRes.failed.has(c.tag) ? undefined : catRes.out[c.tag], catByLower, at: catsAt, model: MODEL,
     })]));
 
     // Write — one transaction. Per client, a field is only overwritten when its
@@ -1099,7 +1093,9 @@ export async function syncSheetClients(pool, sheetClients, {
     const keptByHand = [];
     try {
       await client.query("begin");
-      for (const c of full) {
+      // Each client written in the sheet's order, whichever path it takes, as a Sync-rules job writes them: two runs at
+      // once then lock the same rows in the same order (no deadlock between the cron and a job).
+      const writeFull = async (c) => {
         const ex = existingByTag.get(c.tag);
         // Places edited by hand (139) are kept as stored, as a non-answer keeps them.
         const handLocked = lockedTags.has(c.tag);
@@ -1188,16 +1184,21 @@ export async function syncSheetClients(pool, sheetClients, {
         const line = `${c.tag}: ${placesNote}, ${exclNote}${allOk ? "" : "  [PARTIAL: will retry next run]"}${catsOut.note ? ` | ${catsOut.note}` : ""}`;
         console.log(`  ${line}`);
         await jobLog(line);
-      }
+      };
       // The target-only and categories-only clients (168): their categories alone (and a target-only change's
       // sheet_raw target), by the same statement.
-      for (const c of own) {
+      const writeOwn = async (c) => {
         const catsOut = await writeCategories(client, c);
         if (catsOut.moved) ownWritten++;
         const path = targetOnlyTags.has(c.tag) ? "only the target answer changed (no places or exclusion pass)" : "categories only";
         const line = `${c.tag}: ${path} | ${catsOut.note}`;
         console.log(`  ${line}`);
         await jobLog(line);
+      };
+      const ownTags = new Set(own.map((c) => c.tag));
+      for (const c of clients) {
+        if (fullTags.has(c.tag)) await writeFull(c);
+        else if (ownTags.has(c.tag)) await writeOwn(c);
       }
       await client.query("commit");
       await jobSet({ synced: written + ownWritten, failed: partial.length, phase: "Saved" });

@@ -274,7 +274,11 @@ export type FeedCategories = {
   status: CategoriesStatus;
   categories: string[];
   text: string | null;
-  /** Stored names left out of an "ok" list: no family by that name now, or no name at all (blank, not a string). */
+  /**
+   * Stored names left out of an "ok" list that the log counts: no lead_categories row by that name at all now (when the
+   * read's names are given), or no name at all (blank, not a string). A name of a row that is no family (unmarked) is
+   * left out too, but not counted: client-specific rows are expected there.
+   */
   dropped: number;
   /** The stored value is not one the targeting sync writes, so it went out as "not_parsed". */
   malformed: boolean;
@@ -289,7 +293,9 @@ export type FeedCategories = {
  * - "ok": each stored name trimmed and matched to a family, case ignored, and
  *   sent in the family's current spelling, so a family the taxonomy sync
  *   respells goes out respelled with no new parse. A name that is no family
- *   now (unmarked, gone, never one) is left out and counted. Each once, in
+ *   now (unmarked, gone, never one) is left out; it is counted (for the log
+ *   line) only when no lead_categories row holds it at all (`held`, the
+ *   read's names; without them every such name counts). Each once, in
  *   code-unit order (as feedTerms), so the stored order never moves
  *   categories_version. text is the stored answer the list was made from
  *   (null if the value holds none).
@@ -300,7 +306,7 @@ export type FeedCategories = {
  *   an "ok" with no categories list) is not_parsed too, and counted as
  *   malformed; 168's check keeps such values out of the column.
  */
-export function feedCategories(stored: unknown, families: ReadonlyMap<string, string>): FeedCategories {
+export function feedCategories(stored: unknown, families: ReadonlyMap<string, string>, held: ReadonlySet<string> | null = null): FeedCategories {
   const none = (malformed: boolean): FeedCategories => ({ status: "not_parsed", categories: [], text: null, dropped: 0, malformed });
   if (stored === null || stored === undefined) return none(false);
   if (typeof stored !== "object" || Array.isArray(stored)) return none(true);
@@ -313,8 +319,8 @@ export function feedCategories(stored: unknown, families: ReadonlyMap<string, st
   let dropped = 0;
   for (const n of v.categories as unknown[]) {
     const family = typeof n === "string" ? families.get(n.trim().toLowerCase()) : undefined;
-    if (family === undefined) dropped++;
-    else sent.add(family);
+    if (family !== undefined) sent.add(family);
+    else if (typeof n !== "string" || !held || !held.has(n.trim().toLowerCase())) dropped++;
   }
   return { status: "ok", categories: [...sent].sort(), text: typeof v.text === "string" ? v.text : null, dropped, malformed: false };
 }
@@ -351,7 +357,7 @@ function categoriesNote(cats: readonly FeedCategories[], stored: readonly unknow
   if (!dropped && !malformed) return null;
   return (
     `[places feed] categories: ${dropped} stored name(s) of ${cats.filter((c) => c.dropped > 0).length} client(s) left out ` +
-    `(no family on a "Category:" tab by that name now); ${malformed} stored value(s) not as the targeting sync writes them, sent as not_parsed`
+    `(no lead_categories row by that name now); ${malformed} stored value(s) not as the targeting sync writes them, sent as not_parsed`
   );
 }
 
@@ -426,6 +432,8 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
     const { rows } = await client.query<TargetingRow>(TARGETING_SQL);
     const { rows: categoryRows } = await client.query<CategoryRow>(CATEGORIES_SQL);
     const families = categoryFamilies(categoryRows);
+    // Every name lead_categories holds now (lower case): a stored name of an unmarked row is left out without a count.
+    const heldNames = new Set(categoryRows.flatMap((c) => (typeof c.name === "string" && c.name.trim() ? [c.name.trim().toLowerCase()] : [])));
     const read = rows.map((r) => ({
       row: r,
       countries: feedCountries(r.countries),
@@ -433,7 +441,7 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
       exclude: feedEntries(r.exclude_locations),
       exclude_terms: feedTerms(r.exclude_terms),
       include_terms: feedTerms(r.include_terms),
-      cats: feedCategories(r.target_categories, families),
+      cats: feedCategories(r.target_categories, families, heldNames),
     }));
     const note = categoriesNote(
       read.map((c) => c.cats),
