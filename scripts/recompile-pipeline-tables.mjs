@@ -15,8 +15,14 @@
 // It stops (exit 2) when any column that is not free would change its action,
 // config, inputs, kind, run condition or phase (its saved answers would be paid
 // for again), when a new paid column would be added, when a column would be
-// removed with its cells, or when a formula other than the Outcome's would
-// change. Nothing is written either way.
+// removed with its cells, when the "Duplicate of" column would lose an input it
+// has (the C6 review's D2: without its street input the step fails closed on
+// every row of a client on the duplicate check), or when a formula other than
+// the Outcome's would change. Nothing is written either way. Run it from main
+// as it is: a clone older than the street rule has neither that refusal nor
+// the street input, so its recompile takes the input away; the duplicate check
+// goes off before one runs (CLAUDE.md, the C6 and C7 deploy section's off
+// switches).
 //
 // --kinds   only these of each client's three tables, joined with commas:
 //           companies, inboxes (the General table), people; all three when it

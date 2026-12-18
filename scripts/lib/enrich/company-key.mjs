@@ -1,9 +1,15 @@
 // The company key (C6 and C7, migration 164): one function for every reader.
-// Inside each client's Companies table, a company is its cleaned name plus
-// its city and state, whatever the street. The "Duplicate of" step and its
-// backfill (C6), the 3-month general email rule and its seed (C7), the Clay
-// cell panel and the Companies tab all key a row here, and every record is
-// stored as (client_tag, key), so a key never crosses clients.
+// Inside each client's Companies table, the key is a row's base: its cleaned
+// name plus its city and state; it never reads the street. Since the street
+// rule (C6 option B, 2026-12-18) a company is one street of its base: rows at
+// two or more different streets are different companies, and the key alone is
+// not the company. The street rule's own module reads the street beside the
+// key and gives each street's company a record of its own (K|a<street key>),
+// so the "Duplicate of" step and its backfill (C6) key a row here and decide
+// its company there. The 3-month general email rule and its seed (C7), the
+// Clay cell panel and the Companies tab key a row here as before: C7's
+// records stay one per key, so one per base. Every record is stored as
+// (client_tag, key), so a key never crosses clients.
 //
 // The forms (the rules of 12-16, decisions 1 to 4):
 //   n1|<name>|<ST>|<city>   rule 1: a row with a name, a city and a state

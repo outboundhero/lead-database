@@ -30,6 +30,8 @@
 //         B3); the backfill's plan as a fixed point (20,000 bases; a done own row first); the review sample's
 //         shapes, made up (43 of 50, the 7 differences pinned, replayed through the claim's decision)
 //   S     (no database) the settings: defaults, kept values, out of range, the switch, the sheet's sentences
+//   R1-R2 (no database) the recompile's rules: C8's paid columns added only behind their switch; an input of the
+//         "Duplicate of" column never taken away (the C6 review's D2: KEPT_INPUTS, inputsTakenAway)
 //   H     the bulk write limit: the verdict (no database) and the local database's size
 //   M     migration 164: the end state, a second run changes nothing, a kept value stays, its checks,
 //         the primary key's range scan, the switch's SQL twin
@@ -57,7 +59,9 @@
 //         the settings and the engine's writes as the code has them
 //   D2    the statements in those sections, each in a rolled-back transaction on a made-up client and key:
 //         the switch on, off for one client and for all, a split by hand and taken back, the days, the bulk
-//         write limit, and every read
+//         write limit, every read, the rows parked for a missing street input queued (the C6 review's D2), and
+//         the next day's C7 check (D5): its counts, read through enrich_cells_filter_idx, and the request as
+//         written leaving no setting behind
 
 import pg from "pg";
 import { createHash, randomUUID } from "node:crypto";
@@ -89,6 +93,7 @@ import {
 } from "./lib/enrich/search-ledger.mjs";
 import {
   addCompanySplit, claimCompanyRecord, COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATE_COLUMN, keyDuplicateRows, moveGoneRowAnswers,
+  STREET_INPUT_MISSING,
 } from "./lib/enrich/company-records.mjs";
 import { followOwnRows, projectContact, relist, relistLeft } from "./lib/enrich/project-contacts.mjs";
 import { promotable } from "./lib/enrich/promote.mjs";
@@ -97,7 +102,7 @@ import {
   searchedNote, SEARCHED_ON_REQUEST, SECOND_SEARCH as WORDS_SECOND,
 } from "./lib/enrich/search-ledger-words.mjs";
 import { companyOutcomeFormula, FACEBOOK_COLUMN_KEYS, SEARCHED_BEFORE_OUTCOME } from "./lib/enrich/company-template-v2.mjs";
-import { newColumnAllowed, RECOMPILE_NEW_PAID } from "./lib/enrich/recompile.mjs";
+import { inputsTakenAway, KEPT_INPUTS, newColumnAllowed, RECOMPILE_NEW_PAID } from "./lib/enrich/recompile.mjs";
 import { compileTemplates } from "./lib/enrich/templates.mjs";
 import { originalRows, originalsMap } from "./lib/enrich/seed-originals.mjs";
 import { fixtureSeedExports } from "./fixtures/clay-originals/fixtures.mjs";
@@ -1423,6 +1428,24 @@ function partRecompileRule() {
     !newColumnAllowed("companies", { key: "krtest_new_paid", kind: "action", action: "ai_web", config: { flag: ["facebook_emails"] } }) &&
       !newColumnAllowed("companies", { ...search, config: { ...search.config, flag: [] } }) && !newColumnAllowed("inboxes", search) &&
       !newColumnAllowed("companies", { ...reoon, key: "krtest_reoon" }) && newColumnAllowed("companies", { key: "krtest_formula", kind: "formula" }));
+
+  // R2 (the C6 review's D2): the "Duplicate of" step fails closed without its street input, so a recompile may add or
+  // change an input of it, never take one away (a recompile from a clone older than the street rule has no such
+  // refusal: the docs' off switches cover it).
+  section("R2. The recompile never takes an input of the 'Duplicate of' column away (the C6 review's D2): adding or changing one is a free change");
+  const dup = cols.find((c) => c.key === DUPLICATE_COLUMN);
+  const older = Object.fromEntries(Object.entries(dup?.inputs ?? {}).filter(([k]) => k !== "street"));
+  check("KEPT_INPUTS names the 'Duplicate of' column alone, and this code compiles it with its street input",
+    same(KEPT_INPUTS, { companies: [DUPLICATE_COLUMN], inboxes: [], people: [] }) && dup?.inputs?.street === "{{office}}?.office?.street" &&
+      Object.keys(older).length === Object.keys(dup?.inputs ?? {}).length - 1, JSON.stringify(dup?.inputs ?? null));
+  check("a compile without the street input over a column that has it takes 'street' away: refused; this code's over 12-17's column takes nothing away",
+    same(inputsTakenAway("companies", DUPLICATE_COLUMN, dup?.inputs, older), ["street"]) && same(inputsTakenAway("companies", DUPLICATE_COLUMN, older, dup?.inputs), []) &&
+      same(inputsTakenAway("companies", DUPLICATE_COLUMN, dup?.inputs, dup?.inputs), []) &&
+      same(inputsTakenAway("companies", DUPLICATE_COLUMN, { ...dup?.inputs, krtest_more: "{{company}}" }, dup?.inputs), ["krtest_more"]) &&
+      same(inputsTakenAway("companies", DUPLICATE_COLUMN, { ...dup?.inputs, street: "{{office}}?.office?.address" }, dup?.inputs), []));
+  check("... and no other column is held to it (a free step's inputs change as before), nor a column of another kind or with no inputs stored",
+    same(inputsTakenAway("companies", "client_office", { krtest_gone: "{{company}}" }, {}), []) && same(inputsTakenAway("inboxes", DUPLICATE_COLUMN, dup?.inputs, older), []) &&
+      same(inputsTakenAway("companies", DUPLICATE_COLUMN, null, older), []));
 }
 
 function partSettings() {
@@ -2540,12 +2563,15 @@ async function partDocsSql() {
     // The street rule's (option B) read-only checks before any go.
     state0: find(dep, (x) => x.includes("AS dup_of") && x.includes("AS switch")),
     withStreet: find(dep, (x) => x.includes("AS with_street")),
+    // The C6 review's D2 (the rows parked for the street input queued once it is back) and D5 (the next day's C7 check).
+    requeueStreet: find(dep, (x) => x.startsWith("UPDATE enrich_rows") && x.includes("needs the street input")),
+    taken: find(dep, (x) => x.includes("reused_search")),
   };
-  const all23 = Object.values(sql).every(Boolean);
-  check("the sections hold their statements, each once: 12 for C6, 5 for C7, 6 for the deploy",
-    c6.length === 12 && c7.length === 5 && dep.length === 6 && all23 && new Set(Object.values(sql)).size === 23,
+  const allFound = Object.values(sql).every(Boolean);
+  check("the sections hold their statements, each once: 12 for C6, 5 for C7, 8 for the deploy",
+    c6.length === 12 && c7.length === 5 && dep.length === 8 && allFound && new Set(Object.values(sql)).size === 25,
     JSON.stringify({ c6: c6.length, c7: c7.length, deploy: dep.length, missing: Object.entries(sql).filter(([, v]) => !v).map(([k]) => k) }));
-  if (!all23) return;
+  if (!allFound) return;
 
   const TAG = `${PREFIX}DOC`;
   const OTHER = `${PREFIX}DOC2`;
@@ -2744,6 +2770,107 @@ async function partDocsSql() {
     check("the bulk write limit: the owner's number read as the scripts read it, then 118 again, every other key kept",
       read(lim.raised).company_pipeline.bulk_write_limit_gib === 125 && read(lim.back).company_pipeline.bulk_write_limit_gib === 118 &&
         same({ ...lim.back, bulk_write_limit_gib: null }, { ...before, bulk_write_limit_gib: null }));
+
+    // The C6 review's D2: once the street input is back, the rows a column without it parked in error are queued, and no
+    // other row; through enrich_cells_filter_idx (the Companies tables, the column, the status), never all of enrich_cells.
+    const usesFilterIdx = (/** @type {any[]} */ rows) => JSON.stringify(rows).includes('"Index Name":"enrich_cells_filter_idx"');
+    const rq = await fresh(async () => {
+      const t = (await c.query(`INSERT INTO enrich_tables (client_tag, kind, name, template) VALUES ($1, 'companies', 'Docs test', 'companies_v2') RETURNING id`, [TAG])).rows[0].id;
+      const row = async (/** @type {string} */ k, /** @type {string} */ status) =>
+        String((await c.query(`INSERT INTO enrich_rows (table_id, row_key, run_status, attempts, last_error) VALUES ($1, $2, $3, 3, 'made up') RETURNING id`,
+          [t, `krtest:${RUN}:${k}`, status])).rows[0].id);
+      const cell = (/** @type {string} */ id, /** @type {string} */ status, /** @type {string | null} */ note) =>
+        c.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, note) VALUES ($1, $2, $3, $4, $5)`, [id, DUPLICATE_COLUMN, t, status, note]);
+      const parked = await row("parked", "error");
+      await cell(parked, "error", STREET_INPUT_MISSING);
+      const other = await row("other-error", "error");
+      await cell(other, "error", "the company's record kept changing while it was read");
+      const retrying = await row("retrying", "queued");
+      await cell(retrying, "error", STREET_INPUT_MISSING);
+      const done = await row("done", "done");
+      await cell(done, "done", null);
+      await c.query("SET LOCAL enable_seqscan = off");
+      const plan = (await c.query(`EXPLAIN (FORMAT JSON) ${sql.requeueStreet}`)).rows;
+      await c.query("SET LOCAL enable_seqscan = on");
+      await c.query(sql.requeueStreet);
+      const st = Object.fromEntries((await c.query(`SELECT id::text AS id, run_status, attempts, last_error FROM enrich_rows WHERE id = ANY($1::bigint[])`,
+        [[parked, other, retrying, done]])).rows.map((r) => [r.id, r]));
+      return { parked, other, retrying, done, st, plan };
+    });
+    check("the street input back: a row parked in error for it is queued (attempts 0, no last error); a row in error for another reason, one still retrying and a done one are left",
+      rq.st[rq.parked]?.run_status === "queued" && rq.st[rq.parked]?.attempts === 0 && rq.st[rq.parked]?.last_error === null &&
+        rq.st[rq.other]?.run_status === "error" && rq.st[rq.retrying]?.run_status === "queued" && rq.st[rq.retrying]?.attempts === 3 &&
+        rq.st[rq.done]?.run_status === "done", JSON.stringify(rq.st));
+    check("... found through enrich_cells_filter_idx (the Companies tables, the column, the status), never a scan of enrich_cells", usesFilterIdx(rq.plan),
+      JSON.stringify(rq.plan).slice(0, 400));
+
+    // The C6 review's D5: the next day's check of C7's taken answers, one client, read only, under SET LOCAL statement_timeout.
+    const wrapped = /^BEGIN READ ONLY; SET LOCAL statement_timeout = '(\d+)s'; (SELECT [^;]+); ROLLBACK;$/.exec(sql.taken);
+    check("the next day's C7 check is one read-only request: BEGIN READ ONLY, SET LOCAL statement_timeout, the read, ROLLBACK", Boolean(wrapped),
+      sql.taken.slice(0, 160));
+    if (wrapped) {
+      const select = ours(wrapped[2]);
+      const tk = await fresh(async () => {
+        const t = (await c.query(`INSERT INTO enrich_tables (client_tag, kind, name, template) VALUES ($1, 'companies', 'Docs test', 'companies_v2') RETURNING id`, [TAG])).rows[0].id;
+        const t2 = (await c.query(`INSERT INTO enrich_tables (client_tag, kind, name, template) VALUES ($1, 'companies', 'Docs test', 'companies_v2') RETURNING id`, [OTHER])).rows[0].id;
+        const row = async (/** @type {string} */ k, table = t) =>
+          String((await c.query(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, $2, 'done') RETURNING id`, [table, `krtest:${RUN}:taken:${k}`])).rows[0].id);
+        const own = await row("own"); // the street company's own row (holds its street's record and K)
+        const dup = await row("dup"); // its duplicate, whose answer the others took
+        const aside = await row("aside"); // another duplicate of it, whose first search stepped aside
+        const otherStreet = await row("other-street"); // another street's company's own row
+        const ownAnswer = await row("own-answer"); // a third street's own row, taking its own answer
+        const free = await row("free"); // no record and no mark
+        const elsewhere = await row("elsewhere", t2); // another client's row
+        const rec = (/** @type {string} */ key, /** @type {string} */ id) =>
+          c.query(`INSERT INTO enrich_company_records (client_tag, key, row_id, passes) VALUES ($1, $2, $3, true)`, [TAG, key, id]);
+        await rec(KEY, own);
+        await rec(`${KEY}|a100mainst`, own);
+        await rec(`${KEY}|a200oakave`, otherStreet);
+        await rec(`${KEY}|a300elmst`, ownAnswer);
+        for (const id of [dup, aside]) {
+          await c.query(`INSERT INTO enrich_company_duplicates (row_id, client_tag, key, holder_row_id, passes) VALUES ($1, $2, $3, $4, true)`, [id, TAG, `${KEY}|a100mainst`, own]);
+        }
+        const cell = (/** @type {string} */ id, /** @type {string} */ col, /** @type {string} */ status, /** @type {any} */ value, table = t) =>
+          c.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, $2, $3, $4, $5::jsonb)`, [id, col, table, status, JSON.stringify(value)]);
+        const took = (/** @type {string} */ from) => ({ answer: "N/A", reused_search: { on: "2026-12-01", row: Number(from), found: false, from: FIRST_SEARCH } });
+        await cell(own, FIRST_SEARCH, "done", took(dup));
+        await cell(aside, SECOND_SEARCH, "skipped", { reused_search: { aside: true, row: Number(dup), from: SECOND_SEARCH } });
+        await cell(otherStreet, FIRST_SEARCH, "done", took(dup));
+        await cell(ownAnswer, SECOND_SEARCH, "done", took(ownAnswer));
+        await cell(free, FIRST_SEARCH, "done", took(dup));
+        await cell(dup, FIRST_SEARCH, "done", { answer: "N/A" }); // an answer of its own: not taken
+        await cell(own, "companys_website", "done", took(dup)); // another column: never read
+        await cell(elsewhere, FIRST_SEARCH, "done", took(dup), t2); // another client's: never read
+        await c.query(`SET LOCAL statement_timeout = '${wrapped[1]}s'`);
+        const out = (await c.query(select)).rows;
+        await c.query("SET LOCAL enable_seqscan = off");
+        const plan = (await c.query(`EXPLAIN (FORMAT JSON) ${select}`)).rows;
+        return { out, plan, ids: { otherStreet, free } };
+      });
+      const r0 = tk.out[0] ?? {};
+      const notSame = (Array.isArray(r0.not_same_rows) ? r0.not_same_rows : []).map(String);
+      check("one client's taken answers counted (C#31 and C#32 only, a step-aside too): its own 1, within one own row 2, not the same own row 2 (another street's company, a row with no company), named",
+        Number(r0.taken) === 5 && Number(r0.its_own) === 1 && Number(r0.same_own_row) === 2 && Number(r0.not_same) === 2 &&
+          same(notSame, [tk.ids.otherStreet, tk.ids.free].sort((a, b) => Number(a) - Number(b))), JSON.stringify(tk.out));
+      check("... read through enrich_cells_filter_idx (the client's Companies table, the two columns, the statuses), never enrich_cells by value", usesFilterIdx(tk.plan),
+        JSON.stringify(tk.plan).slice(0, 400));
+      // The request as written, on a client of its own outside any transaction: it ends its own transaction and leaves no
+      // setting behind (SET LOCAL, never a session SET).
+      const solo = await pool.connect();
+      try {
+        const show = async () => (await solo.query("SELECT current_setting('statement_timeout') AS t, current_setting('transaction_read_only') AS ro")).rows[0];
+        const was = await show();
+        const res = await solo.query(ours(sql.taken));
+        const results = Array.isArray(res) ? res : [res];
+        const read = results.find((x) => x.command === "SELECT");
+        const now = await show();
+        check("... and as written, on its own: the read's one row, then nothing left behind (the timeout and the read-only mode as they were)",
+          results.length === 4 && read?.rows?.length === 1 && Number(read.rows[0].taken) === 0 && same(now, was), JSON.stringify({ was, now, n: results.length }));
+      } finally {
+        solo.release();
+      }
+    }
     check("nothing the statements did is left: company_pipeline as it was", same(await cp(), committed));
   } finally {
     c.release();

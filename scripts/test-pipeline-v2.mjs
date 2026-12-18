@@ -60,7 +60,8 @@
 //      (C8's facebook_emails and the street rule's too, each refused while the worker lists all the others) and the
 //      bulk write limit, --apply adding the column and the Outcome's line with every
 //      saved cell kept, the next pass paying nothing, a second run writing nothing, a 'Duplicate of' compiled before
-//      the street rule given its street input as a free change); H2 and H3 today's duplicates under the street rule
+//      the street rule given its street input as a free change, and a compile that would take one of its inputs away
+//      refused (the C6 review's D2)); H2 and H3 today's duplicates under the street rule
 //      (scripts/mark-duplicate-companies.mjs) on rows worked end to end, each company's rows at one street written
 //      several ways: H2 the dry run (its counts and the street rule's line, nothing written), the review file (only
 //      outside the repo, its columns: the base, the company's street record, each row's street and street key) and
@@ -3125,6 +3126,24 @@ async function partH1() {
     olderApply.code === 0 && /^Recompiled 1 client's tables; no saved answer was touched\./m.test(olderApply.out) && sameJson(fixedCol?.inputs, current?.inputs) &&
       fixedCol?.inputs?.street === "{{office}}?.office?.street" && fixedCol?.description === current?.description && (await savedCells(w1.rowId)) === cellsNow,
     `${olderApply.out}\n${JSON.stringify(fixedCol)}`);
+
+  // The C6 review's D2: a recompile never takes an input of the 'Duplicate of' column away (without its street input the
+  // step fails closed on every row of a client on the check). This code's template always has the street input, so a
+  // made-up input it lacks stands for one a later template might drop.
+  await pool.query(`UPDATE enrich_columns SET inputs = inputs || '{"pvtest_kept": "{{company}}"}'::jsonb WHERE table_id = $1 AND key = 'duplicate_of'`, [ht]);
+  const cellsKept = await savedCells(w1.rowId);
+  const lostDry = recompile();
+  const lostApply = recompile("--apply");
+  const keptCol = await one(`SELECT inputs FROM enrich_columns WHERE table_id = $1 AND key = 'duplicate_of'`, [ht]);
+  check("a compile that would take an input of 'Duplicate of' away (a made-up input this code's template lacks): the dry run and --apply stop, naming it, writing nothing",
+    lostDry.code === 2 && /^Stopped: the input pvtest_kept of duplicate_of \(Companies\) would be taken away, and a recompile never takes one of its inputs away/m.test(lostDry.out) &&
+      lostApply.code === 2 && /^Stopped: the input pvtest_kept of duplicate_of \(Companies\)/m.test(lostApply.out) && keptCol?.inputs?.pvtest_kept === "{{company}}" &&
+      keptCol?.inputs?.street === "{{office}}?.office?.street" && (await savedCells(w1.rowId)) === cellsKept,
+    `${lostDry.out}\n${lostApply.out}`);
+  await pool.query(`UPDATE enrich_columns SET inputs = inputs - 'pvtest_kept' WHERE table_id = $1 AND key = 'duplicate_of'`, [ht]);
+  const keptBack = recompile();
+  check("... and once the column is as this code compiles it, the tables are current again", keptBack.code === 0 && /would be recompiled \(1 already current\)/.test(keptBack.out),
+    keptBack.out);
 }
 
 async function partH2(tmp) {

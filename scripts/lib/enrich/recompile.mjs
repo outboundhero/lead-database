@@ -18,12 +18,19 @@
 //             not free (but the Facebook steps' paid columns, C8, each added
 //             behind the facebook_emails switch: RECOMPILE_NEW_PAID, so a
 //             client off never runs them); a column that would be pruned with
-//             its cells; a column changing kind; and a formula or waterfall
+//             its cells; a column changing kind; a formula or waterfall
 //             change other than the Outcome's (company_outcome, whose new
-//             lines are C6's and C7's, and C8's four)
+//             lines are C6's and C7's, and C8's four); and an input of the
+//             "Duplicate of" column taken away (KEPT_INPUTS: the C6 review's
+//             D2. Without its street input the step fails closed on every row
+//             of a client on the duplicate check, so a later template that
+//             dropped one is refused, never written. A recompile run from a
+//             clone older than the street rule has no such refusal: the
+//             duplicate check goes off before one, CLAUDE.md's off switches)
 //   free      a free action's inputs, config or run condition (it runs on
 //             every pass anyway): client_office and rule_match gained the Clay
-//             inputs since most tables were compiled
+//             inputs since most tables were compiled, and "Duplicate of" its
+//             street input (an input added or changed, never one taken away)
 //   added     a new input, formula or free action column ("Duplicate of"),
 //             or one of RECOMPILE_NEW_PAID's (the Facebook steps, switched off)
 //   cosmetic  names, positions, descriptions, providers and the like: no
@@ -48,9 +55,11 @@
 // ensurePipelineTables() is with all three). A client whose plan changed to a
 // refusal in between is left as it was and named. Rows are not worked again:
 // saved cells stay as they are, so the next pass of each row reads its answers
-// from the cell cache. The command refuses until the worker running lists
-// company_records (worker-check.mjs) and while the database is over its bulk
-// write limit (headroom.mjs), whatever the kinds; its dry run always works.
+// from the cell cache. The command refuses until every worker running lists
+// company_records, general_search, facebook_emails and company_records_street,
+// asked in that order (worker-check.mjs; a refusal names the first one
+// missing), and while the database is over its bulk write limit
+// (headroom.mjs), whatever the kinds; its dry run always works.
 //
 // SET LOCAL only, never a session SET: every transaction here sets its own
 // timeouts. The dry run reads inside read-only transactions.
@@ -63,6 +72,7 @@ import { OriginalsMissing } from "./compile-original.mjs";
 import { normTag } from "./settings.mjs";
 import { readOnly, transient } from "./bulk-write.mjs";
 import { FACEBOOK_FLAG } from "./facebook.mjs";
+import { DUPLICATE_COLUMN } from "./company-records.mjs";
 
 /** The template kinds, in the order they are compiled and shown. */
 export const KINDS = Object.freeze(/** @type {const} */ (["companies", "inboxes", "people"]));
@@ -95,6 +105,32 @@ export function newColumnAllowed(kind, col) {
   return Boolean(rule && rule.keys.includes(col.key) && Array.isArray(col.config?.flag) && col.config.flag.includes(rule.flag));
 }
 
+/**
+ * Free columns whose inputs a recompile may add to or change, never take away (the C6 review's D2): the "Duplicate
+ * of" step fails closed without its street input (every row of a client on the duplicate check errors, and is parked
+ * in error after three tries), so a compile that would remove an input the stored column has (a later template that
+ * dropped one) is refused, never written. It guards this code and later: a recompile from a clone older than the
+ * street rule has no such refusal, so the duplicate check goes off before one (CLAUDE.md's off switches).
+ */
+export const KEPT_INPUTS = Object.freeze({ companies: Object.freeze([DUPLICATE_COLUMN]), inboxes: Object.freeze([]), people: Object.freeze([]) });
+
+/**
+ * The inputs a recompile would take away from a KEPT_INPUTS column: the names the stored column's inputs have and the
+ * compiled column's lack, sorted ([] for any other column, and for inputs only added or changed).
+ *
+ * @param {Kind} kind
+ * @param {string} key  the column's key
+ * @param {unknown} stored  the stored column's inputs (enrich_columns.inputs)
+ * @param {unknown} compiled  the compiled column's inputs
+ * @returns {string[]}
+ */
+export function inputsTakenAway(kind, key, stored, compiled) {
+  if (!(/** @type {Record<string, readonly string[] | undefined>} */ (KEPT_INPUTS))[kind]?.includes(key)) return [];
+  const names = (/** @type {unknown} */ x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.keys(x) : []);
+  const now = new Set(names(compiled));
+  return names(stored).filter((k) => !now.has(k)).sort();
+}
+
 /** The fields whose change makes a paid column pay again or overwrite its answers. */
 const PAID_FIELDS = Object.freeze(["kind", "action", "config", "inputs", "run_if", "phase"]);
 /** The fields of a free column whose change alters what it does (it runs on every pass anyway, so nothing is paid again). */
@@ -106,8 +142,9 @@ export const isFreeAction = (/** @type {string | null | undefined} */ action) =>
 /**
  * @typedef {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[], rowCount?: number | null }> }} Db
  * @typedef {"companies" | "inboxes" | "people"} Kind
- * @typedef {{ kind: Kind, key: string, why: "paid_change" | "new_paid" | "pruned" | "kind_change" | "formula_change", fields?: string[],
- *             cells?: number, action?: string | null }} Refusal
+ * @typedef {{ kind: Kind, key: string, why: "paid_change" | "new_paid" | "pruned" | "kind_change" | "formula_change" | "input_removed",
+ *             fields?: string[], cells?: number, action?: string | null }} Refusal
+ *   fields: the fields that would change (paid_change, formula_change, kind_change), or the inputs taken away (input_removed)
  * @typedef {{ tag: string, skipped: string | null, variant: string | null, fallback: string | null, kinds: Kind[],
  *   tables: Record<Kind, string | null>, refusals: Refusal[],
  *   added: Array<{ kind: Kind, key: string, column: string, action: string | null }>,   column: the new column's kind
@@ -175,9 +212,11 @@ export async function pipelineClients(db, { tags = null, except = null } = {}) {
  * @param {string | null} id  the table's id (null: not made yet)
  * @param {Array<Record<string, any>>} cols  the kind's compiled columns (compileTemplates): a new paid column is allowed
  *   only as newColumnAllowed says, by its compiled switch
+ * @param {Map<string, unknown>} [stored]  the stored inputs of the table's KEPT_INPUTS columns, by key: such a column
+ *   that would lose an input (inputsTakenAway) is refused
  * @returns {Pick<ClientPlan, "refusals" | "added" | "free" | "allowed" | "cosmetic" | "pruned" | "changes">}
  */
-function sortDiff(kind, d, id, cols) {
+function sortDiff(kind, d, id, cols, stored = new Map()) {
   /** @type {Pick<ClientPlan, "refusals" | "added" | "free" | "allowed" | "cosmetic" | "pruned" | "changes">} */
   const s = { refusals: [], added: [], free: [], allowed: [], cosmetic: [], pruned: [], changes: 0 };
   for (const a of d.added) {
@@ -199,6 +238,11 @@ function sortDiff(kind, d, id, cols) {
     }
     if (c.fields.includes("kind")) {
       s.refusals.push({ kind, key: c.key, why: "kind_change", fields: c.fields });
+      continue;
+    }
+    const lost = c.fields.includes("inputs") ? inputsTakenAway(kind, c.key, stored.get(c.key), cols.find((x) => x.key === c.key)?.inputs) : [];
+    if (lost.length) {
+      s.refusals.push({ kind, key: c.key, why: "input_removed", fields: lost, action: c.action ?? c.old_action });
       continue;
     }
     const logic = c.fields.filter((f) => f === "formula" || f === "waterfall");
@@ -254,7 +298,13 @@ export async function planClient(db, tag, { settings = null, kinds = KINDS } = {
   for (const kind of KINDS) {
     const id = tables.find((x) => x.kind === PIPELINE_TEMPLATES[kind].kind && x.template === PIPELINE_TEMPLATES[kind].template)?.id ?? null;
     plan.tables[kind] = id;
-    const s = sortDiff(kind, await diffTemplateColumns(db, id, cols[kind]), id, cols[kind]);
+    // The stored inputs of the columns whose inputs are never taken away (KEPT_INPUTS), to compare with the compile.
+    const kept = KEPT_INPUTS[kind];
+    const stored = id && kept.length
+      ? new Map((await db.query(`SELECT key, inputs FROM enrich_columns WHERE table_id = $1 AND key = ANY($2::text[])`, [id, [...kept]])).rows
+        .map((r) => [r.key, r.inputs]))
+      : new Map();
+    const s = sortDiff(kind, await diffTemplateColumns(db, id, cols[kind]), id, cols[kind], stored);
     if (!chosen.includes(kind)) {
       plan.unchosen[kind] = { refusals: s.refusals, changes: s.changes };
       continue;
@@ -307,7 +357,10 @@ export function refusalLines(/** @type {ClientPlan[]} */ plans) {
               ? `the column ${r.key} (${TABLE_WORDS[r.kind]}) would be removed with its cells`
               : r.why === "kind_change"
                 ? `the column ${r.key} (${TABLE_WORDS[r.kind]}) would change kind`
-                : `the ${/** @type {string[]} */ (r.fields).join(" and ")} of ${r.key} (${TABLE_WORDS[r.kind]}) would change, and only the Outcome's may`;
+                : r.why === "input_removed"
+                  ? `the input${(r.fields ?? []).length === 1 ? "" : "s"} ${(r.fields ?? []).join(", ")} of ${r.key} (${TABLE_WORDS[r.kind]}) would be taken away, ` +
+                    "and a recompile never takes one of its inputs away (without its street input the duplicate check fails closed on every row)"
+                  : `the ${/** @type {string[]} */ (r.fields).join(" and ")} of ${r.key} (${TABLE_WORDS[r.kind]}) would change, and only the Outcome's may`;
       const k = `${r.why}|${r.kind}|${r.key}|${(r.fields ?? []).join(",")}`;
       const e = by.get(k) ?? { text: what, tables: new Set() };
       e.tables.add(`${p.tag}:${r.kind}`);
@@ -348,7 +401,7 @@ export function unchosenLines(plans) {
     const groups = new Map();
     for (const x of refused) {
       for (const r of x.refusals) {
-        const fields = r.why === "paid_change" || r.why === "formula_change" ? r.fields ?? [] : [];
+        const fields = r.why === "paid_change" || r.why === "formula_change" || r.why === "input_removed" ? r.fields ?? [] : [];
         const k = `${r.why}|${fields.join(",")}`;
         const g = groups.get(k) ?? { why: r.why, fields, cols: new Map() };
         const col = r.why === "new_paid" ? `${r.key} (${r.action})` : r.key;
@@ -370,7 +423,9 @@ export function unchosenLines(plans) {
               ? `the column${many ? "s" : ""} ${list} would be removed with ${many ? "their" : "its"} cells`
               : g.why === "kind_change"
                 ? `the column${many ? "s" : ""} ${list} would change kind`
-                : `the ${g.fields.join(" and ")} of ${list} would change`;
+                : g.why === "input_removed"
+                  ? `the input${g.fields.length === 1 ? "" : "s"} ${g.fields.join(", ")} of ${list} would be taken away`
+                  : `the ${g.fields.join(" and ")} of ${list} would change`;
       return same ? `${text}, in ${tables(sizes[0])}` : text;
     });
     lines.push(`${head}${count(refused.length)} of ${tables(live.length)} would be refused: ${what.join("; ")}.`);

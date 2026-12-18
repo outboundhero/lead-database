@@ -601,27 +601,27 @@ scripts/test-lead-places.mjs               - Local checks for a lead's edit (cou
 
 ── Duplicate rows and the 3-month general email rule (C6 and C7, 164, 2026-12-17; the street rule, option B, 2026-12-18; see the sections of those names) ──
 supabase/migrations/164_company_records_search_ledger.sql - Five server-only tables, enrich_companies.duplicate_of, enrich_contacts.moved_from, three settings
-scripts/lib/enrich/company-key.mjs         - The company key (cleaned name, city and state; the no-name and no-place forms; splits) and the listing key; pure, the web imports it
+scripts/lib/enrich/company-key.mjs         - The company key, a row's base (cleaned name, city and state; the no-name and no-place forms; splits), and the listing key; pure, the web imports it
 scripts/lib/enrich/company-key-lists.mjs   - The lists a website is checked against and the splits (keyLists), the shared websites' count and refresh
 scripts/lib/enrich/domain.mjs              - Also the host lists the key reads (directories, website builders, link pages) and hostProblem
 scripts/lib/enrich/company-street.mjs      - The street rule (option B): the street key, the record keys, the claim's decision table, the look after a claim and the sweep's, the backfill's plan; pure
-scripts/lib/enrich/company-records.mjs     - The "Duplicate of" step (company_record): the claim (the street rule's under the base locks), takeovers, the engine's gate, the worker's sweep, splits
+scripts/lib/enrich/company-records.mjs     - The "Duplicate of" step (company_record): the claim (the street rule's under the base locks), takeovers (a deleted holder's answers with them), the engine's gate, the worker's sweep, splits
 scripts/lib/enrich/project-contacts.mjs    - Also: contacts follow the company's own row (projectContact, followOwnRows) and the relists of a move (stage 10)
 src/app/api/enrich/rows/route.ts           - Also: deleting an own row puts its duplicates' contacts back under them first (stage 10)
 scripts/lib/enrich/company-records-words.mjs - The settings sheet's three read-only sentences (the duplicate check, the days, the bulk write limit)
 scripts/lib/enrich/search-ledger.mjs       - The 3-month rule: the record, its per-column merge, the engine's pass (another row's answer only within one C6 own row), pruning
-scripts/lib/enrich/search-ledger-words.mjs - Its notes, the cell panel's line, the Companies tab's date, the worker's log lines
+scripts/lib/enrich/search-ledger-words.mjs - Its notes, the cell panel's line, the Companies tab's date, the worker's log lines; a row's C6 own row (OWN_ROWS_SQL) and its company's answers (answersForRow)
 scripts/lib/enrich/engine.mjs              - Also: the gate on duplicates and the 3-month rule's pass; its writes are enrich_memory and enrich_search_ledger
 scripts/lib/enrich/headroom.mjs            - The bulk write limit: database + WAL against company_pipeline.bulk_write_limit_gib
 scripts/lib/enrich/worker-check.mjs        - Does every worker seen in the last 2 minutes list a capability
 scripts/lib/enrich/bulk-write.mjs          - The bulk scripts' read-only and retried transactions (SET LOCAL only)
-scripts/lib/enrich/recompile.mjs           - The recompile's plan and refusals (no change that would pay again), for the kinds a run chooses
+scripts/lib/enrich/recompile.mjs           - The recompile's plan and refusals (no change that would pay again; no input of "Duplicate of" taken away), for the kinds a run chooses
 scripts/lib/enrich/duplicate-backfill.mjs  - Today's duplicates: the scan (the office's street), the plan (the street rule's, base by base), the review file, verdicts, --apply under the base locks, --undo
 scripts/lib/enrich/ledger-seed.mjs         - The search record's seed from past searches
 scripts/recompile-pipeline-tables.mjs      - Every client's three pipeline tables brought up to date (dry run, then --apply; --kinds=companies for the Companies tables only)
 scripts/mark-duplicate-companies.mjs       - Today's duplicates (dry run and review file, --verdicts, --apply, --undo)
 scripts/seed-search-ledger.mjs             - Past general email searches into the search record (dry run, then --apply)
-src/lib/enrich/search-ledger.ts            - The screens' reads of the record (the cell panel's line, the Companies tab's dates)
+src/lib/enrich/search-ledger.ts            - The screens' reads of the record (the cell panel's line, the Companies tab's dates; on the check, a row's own company's answers only)
 scripts/test-company-records.mjs           - Local checks: the key, its lists, the settings, 164, the bulk write limit, C7's rules, the street rule (pure), the SQL in these sections
 scripts/test-duplicate-backfill.mjs        - Local checks for today's duplicates under the street rule (the review sample's shapes, made up; the base locks)
 ```
@@ -5075,8 +5075,11 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   AI Ark pulls' people with no email into People tables and hands found addresses
   back); the heartbeat has no new info field for it. Since 164 it also lists
   `company_records` (the "Duplicate of" step, its gate and its sweep) and `general_search`
-  (the 3-month general email rule); the recompile, the seed and the backfill of those
-  sections refuse their writes until it does.
+  (the 3-month general email rule), and since the street rule (C6 option B, 2026-12-18)
+  `company_records_street`; the recompile and the backfill of those sections refuse their
+  writes until every worker lists all three (the recompile C8's `facebook_emails` too), and
+  the seed until every worker lists `general_search` ("C6 and C7: what writes what, the bulk
+  write limit and the deploy order", its worker check).
 - **The pull** (the AI Ark tab's **Pull companies** since 2026-12-12; a sheet on the
   Clay tab from 2026-12-08; the Companies tab before that, see "Pulls on the AI Ark
   tab"): what AI Ark will be asked, its company filters (read only: size and industries
@@ -9255,9 +9258,11 @@ reads "Duplicate of row N" and makes no paid step. Nothing is deleted, nothing i
 across clients, and phone is never read. It ships **off** (`company_pipeline.duplicates`
 `{enabled: false, tags: []}`: on for a client only while `enabled` is true and its tag is
 listed), and the 3-month general email rule (next section) keys its records by the company
-key as before, sharing an answer only within one company. The deploy order, the bulk write
-limit and what writes what are in "C6 and C7: what writes what, the bulk write limit and the
-deploy order" below.
+key as before, sharing an answer only within one company (one answer per search for a name,
+city and state: its item 4 says what that costs). The review of 2026-12-19 is folded in
+below. The deploy order, the bulk write limit, what writes what and the decisions the review
+left to the owner ("Open owner decisions") are in "C6 and C7: what writes what, the bulk
+write limit and the deploy order" below.
 
 - **The company key** (`scripts/lib/enrich/company-key.mjs`: plain JS with no database
   code and no node imports, so the worker, the scripts and the web share it;
@@ -9304,8 +9309,9 @@ deploy order" below.
   modules or the key modules, which a test checks). One client at a time, for a row whose
   key is an unsplit `n1` or `s1` key K (the base):
   - A street is **live** while a row of K at that street passes the client's rules (a row
-    parked in error counts while it holds, or is marked under, its street's record). Each
-    live street is one company: every row of K at that street, passing or not.
+    parked in error counts while it holds, or is marked under, its street's record; a row
+    with no city or state that rule 4 joined is no row of K and never keeps a street live).
+    Each live street is one company: every row of K at that street, passing or not.
   - A row with **no street** belongs to the company of K's only live street. With none, or
     two or more, the rows of K with no street are one company of their own, **the company
     with no street**, worked only when one of them passes (the owner's default of
@@ -9318,27 +9324,42 @@ deploy order" below.
   - *The street* is the row's chosen office's, `office.office.street`, the office the row
     shows (`client_office`): Google Maps' `address_info.address` (the place is the row's only
     office), AI Ark's street as written (the office in the area, the head office first).
-    Clay never gives one, and neither does a place with only "City, ST", a PO box or a unit
-    alone ("Suite 100"): those rows have **no street**. The step reads it through its street
-    input, the backfill from the done office cell; never `enrich_companies.address`. Every
-    office cell has carried it since 6b50adc, so no row is worked again for it.
-  - *The street key* (`streetKey`): accents dropped, lower case; "P.O. Box" and "Post Office
-    Box" read "po box"; the text is cut into parts at commas, semicolons and line breaks; a
-    part starting with a PO box goes; a unit (`#`, ste, suite, unit, apt, room, bldg, floor,
-    dept, pmb and the like, or glued as "ste220") at the start of a part goes with the word
-    after it, and later in a part cuts it there, as does an ordinal before floor ("3rd
-    floor"; a bare "fl" is never a unit: "FL-123" is a road). The street is the first part
-    that starts with a number and has a word with a letter after it, else the first part with
-    a letter, else none. A first word one to ten is its digits; directions, ordinals and
-    street types are written one way ("North" n, "Fifth" 5th, "Street" st, "Avenue" ave,
-    "Boulevard" blvd, "Wy" way); "US Highway" reads "us", "State Road" "sr", "County Road"
-    "cr", and the row's own state code before a number "sr" (so a Florida row's "FL-123" is
-    "State Road 123"; a direction code such as Nebraska's "NE" never is). The words are joined
-    with nothing, with a "-" between two digit runs, so "2222 Fifth Ave" (`2222-5thave`) is
-    never "222 25th Ave" (`222-25thave`); over 120 characters it is cut and ends in `~` and a
-    hash. So "482 South Maple Street, Suite 310", "482 S Maple St Ste 310" and "Maple Court
-    Building, 482 S. Maple St #310" are all `482smaplest`, and "100 Space Center Blvd" is not
-    "100 Center Blvd".
+    Clay never gives one, and neither does a place with only "City, ST", a PO box, a unit
+    alone ("Suite 100") or a placeholder ("N/A", "Unknown", Google's "Unnamed Road"): those
+    rows have **no street**. The step reads it through its street input, the backfill from
+    the done office cell; never `enrich_companies.address`. Every office cell has carried it
+    since 6b50adc, so no row is worked again for it.
+  - *The street key* (`streetKey`): accents dropped, lower case; "P.O. Box", "Post Office
+    Box", "PO Drawer", and "POB" before a number read "po box" (a number glued on, "PO
+    Box123", is parted); the text is cut into parts at commas, semicolons and line breaks; a
+    part that says there is no street goes ("N/A", "None", "Unknown", "Not available", "TBD",
+    "Unnamed Road" and the like), and a part of numbers alone joins the next part when that
+    one starts with a letter ("100, Main St" is "100 Main St"). A PO box part goes ("PO Box
+    ...", "Box 12", "Drawer 9"). "Ste" between the house number and a name is Sainte ("100
+    Ste. Rosalie Ave" is `100strosalieave`). A unit (`#`, ste, suite, unit, apt, room, bldg,
+    floor, dept, pmb and the like, or glued as "ste220"; space, trailer, department and lot
+    only before a unit's id: "Lot 4", never "Parking Lot Rd") at the start of a part goes
+    with the word after it, and later in a part cuts it there, as do an ordinal before floor
+    ("3rd floor"), "po box", and "fl" with a number after a street type ("Elm St Fl 2"; "fl"
+    right after the house number is a road: "FL-123"). A "#" after words that only name a
+    numbered road is dropped and its number kept ("County Road #12" is `cr12`, "Highway #7"
+    `hwy7`). The street is the first part that starts with a number and has a word with a
+    letter after it, else the first part with a letter, else none. "U.S." and "United States"
+    before a highway or route word or a number read "us"; a first word one to ten is its
+    digits; directions, ordinals and street types are written one way ("North" n, "Fifth"
+    5th, "Street" st, "Avenue" ave, "Boulevard" blvd, "Wy" way, "Sainte" st); "US Highway"
+    and "US Route" read "us", "State Road" "sr", "County Road" and "County Route" "cr", and
+    the row's own state code (never first) before a number, or before "Route" or "Highway"
+    and a number, "sr" (so a Florida row's "100 FL-123" and "100 FL Route 123" are "100 State
+    Road 123", and a Pennsylvania row's "100 PA Route 611" is "100 SR 611"; a direction code
+    such as Nebraska's "NE" never is). The words are joined with nothing, with a "-" between
+    two digit runs, so "2222 Fifth Ave" (`2222-5thave`) is never "222 25th Ave"
+    (`222-25thave`); over 120 characters it is cut and ends in `~` and a hash. So "482 South
+    Maple Street, Suite 310", "482 S Maple St Ste 310" and "Maple Court Building, 482 S. Maple
+    St #310" are all `482smaplest`, "250 US-9 #14", "250 U.S. Highway 9, Suite 14" and "250
+    US Route 9" are all `250us9`, and "100 Space Center Blvd" is not "100 Center Blvd". A
+    building's name before the number with no comma between stays in the key (the review's
+    A4 d, left as it is).
   - *The records* (`enrich_company_records` and `enrich_company_duplicates`, no migration):
     `K|a<street key>` is one street's company; K alone is the company with no street, and
     while K has exactly one live street it is held by that street's own row too, its alias,
@@ -9347,11 +9368,19 @@ deploy order" below.
     was worked first, as a Clay row often is) holds that street's record and K. A street row
     is marked under its street's record and a row with no street under K, always naming that
     record's holder, so whether a street is live is read from the records and the marks,
-    never guessed from other rows. "a" sorts before "r" (`COLLATE "C"`), so `[K|a, K|b)` holds
-    exactly a base's street records and never a split key, and a name's range never takes in
-    a longer name's ("spring" against "springfield"). The longest keys (n1 447 characters, s1
-    500) fit 164's 600 and its `^(n1|s1|ns1)\|.` check, and the row index is not unique, so one
-    row may hold two records.
+    never guessed from other rows. So a row that loses a street's record to another row is
+    marked under that record only when it is at that street, and a row with no street under K
+    only when K goes to the new holder; else it is not marked (an adopter that keeps K is its
+    own company's own row, a row now at another street is another company's): a passing mark
+    under a street's record keeps that street live. A row with no city or state that rule 4
+    joined is marked under the record it matched, a street's record too, but it is no row of
+    the base: the base's reads leave its mark out (`BASE_ROW_MARK`: a mark whose row's office
+    cell is done with no city or no state; every other mark counts, a row in its first pass
+    included, whose office cell is written after its claim). "a" sorts before "r" (`COLLATE
+    "C"`), so `[K|a, K|b)` holds exactly a base's street records and never a split key, and a
+    name's range never takes in a longer name's ("spring" against "springfield"). The longest
+    keys (n1 447 characters, s1 500) fit 164's 600 and its `^(n1|s1|ns1)\|.` check, and the
+    row index is not unique, so one row may hold two records.
   - *The lock:* the street claim is one transaction on a client of the worker's pool
     (`SET LOCAL lock_timeout` 5 s and `statement_timeout` 30 s) under the **base locks**:
     `pg_advisory_xact_lock(164, hashtext('<tag>|<base>'))` for every base the row touches (its
@@ -9359,16 +9388,22 @@ deploy order" below.
     one statement each (the two-int key space never meets the codebase's one-key locks; the
     backfill takes the same locks in the same order). It reads the row again under them (its
     bases changed: it starts over), reads the base (`BASE_READ`: K and `[K|a, K|b)`, each
-    holder's row and office cell, and up to two rows marked under each record that pass) and
-    decides (`decideBase`). Every write must change a row (a claim or an add inserts, a
-    compare-and-set or a drop finds its holder, a mark finds its row), else the base changed
-    under it: it rolls back and reads again, at most 4 times, then the cell is an error that
-    is retried. Then SETTLE (the records it keeps, its mark), the queues (the rows of a record
-    given up: done, waiting or error; the rows a takeover or a move concerns: done or
-    waiting; `recheck_at` on a running one), the look at every locked base after the writes
-    (`baseCheck`: K moved to the one street's own row, or K's holder queued when its own pass
-    would change anything), COMMIT, and the no-place holder nudged for an n1 row that newly
-    owns. A lock waited on over 5 s, or a deadlock, is a cell error that is retried, and the
+    holder's row and office cell, and up to two rows of the base marked under each record that
+    pass, never a rule-4 row's) and decides (`decideBase`). Every write must change a row (a
+    claim or an add inserts, a compare-and-set or a drop finds its holder, a mark finds its
+    row), else the base changed under it: it rolls back and reads again, at most 4 times, then
+    the cell is an error that is retried. A record taken from a deleted holder by
+    compare-and-set takes that row's recorded general email answers with it (C7's item 4).
+    Then SETTLE (the records it keeps, its mark), the queues (the rows of a record given up:
+    done, waiting or error; the rows a takeover or a move concerns: done or waiting;
+    `recheck_at` on a running one), the no-place holder nudged for an n1 row that newly owns
+    (inside the transaction: a failed queue fails the claim, which is tried again whole), the
+    look at every locked base after the writes (`baseCheck`: K moved to the one street's own
+    row, or K's holder queued when its own pass would change anything; the rows marked under
+    K's holder's records are queued with it only when this claim changed the base (a write, a
+    record given up, its mark written, changed or removed) or the look moved K, so a
+    company's duplicates no longer queue each other for the whole of its own row's pass), and
+    COMMIT. A lock waited on over 5 s, or a deadlock, is a cell error that is retried, and the
     gate keeps every paid step from running meanwhile.
   - *The decision* (`decideBase`, in summary; a record is bad when its holder is deleted or
     parked in error, or the record fails; the live streets count this row's when it passes):
@@ -9378,12 +9413,14 @@ deploy order" below.
       worked row: it yields); else it is the own row (keeping K too while one street is
       live). Another row holds the record: a bad holder is taken over (by K's worked row with
       no street while one street is live, else by this row when it passes; the old holder is
-      marked); a holder at this street, or one with no street while one street is live, is
-      this row's own row; a holder of another company (another street, or no street while two
-      or more are live) gives it to this row when it passes, else this row is free. No record
-      at its street: with no other live street, K's worked row with no street adopts the
-      street (this row is its duplicate; nothing is paid), else this row claims it (K too
-      when K's holder is bad); with another live street, it claims it.
+      marked under that record when it is at that street, under K when it has no street and K
+      goes to the new holder, else not at all, and a deleted one never); a holder at this
+      street, or one with no street while one street is live, is this row's own row; a holder
+      of another company (another street, or no street while two or more are live) gives it to
+      this row when it passes, else this row is free. No record at its street: with no other
+      live street, K's worked row with no street adopts the street (this row is its
+      duplicate; nothing is paid), else this row claims it (K too when K's holder is bad);
+      with another live street, it claims it.
     - *A row with no street:* one live street: it is that company's (its own row when it is
       the adopter; it takes a bad holder's record over when it passes; else it is the
       street's own row's duplicate under K, K added to that row when missing, or moved to it
@@ -9393,16 +9430,26 @@ deploy order" below.
       street, when it passes; else free).
     - When K leaves a row that is bad or has no street, that row's street records go too
       (dropped, their rows queued).
-    - *Unsure:* K's holder is being worked (or its office cell is not done) and holds K and a
-      street's record, so its street can't be read. Every street it may be at is tried; when
-      the decisions differ, this row is its duplicate for now (nothing paid), writes nothing
-      else and sets `recheck_at` on its own mark, so the sweep queues it once it is not
-      running.
+    - *Unsure:* K's holder is being worked (or, not parked in error, its office cell is not
+      done) and holds K and a street's record, so its street can't be read. Every street it
+      may be at is tried; when the decisions differ, this row is its duplicate for now
+      (nothing paid): it keeps its own street's record when it holds it (so no row of that
+      company is queued to claim it and pay again; for that pass it holds a record and has a
+      mark, and the gate skips its paid steps), gives up any other, writes nothing else and
+      sets `recheck_at` on its own mark, so the sweep queues it once that row is not running.
+    - K's holder parked in error with its office cell not done (its office step failed, so
+      its claim never ran) counts as a row with no street: it is taken over either way, so it
+      no longer makes every other row of the base unsure, pass after pass, until a person
+      retries it; and its holding a street's record keeps no street live (a passing row
+      marked under that record still does).
   - It was checked against a model of random interleaved passes (stale office cells, street
-    and pass changes, deletions, paid steps in error, retries and the sweep): no row of a
-    company pays while another row holds its record, every base settles into the rule after
-    the queue and the sweep, and a mark always names its record's holder. The backfill's plan
-    of a base is a fixed point of the decision (`checkPlan`).
+    and pass changes, deletions, paid steps in error, retries and the sweep; since the review
+    of 2026-12-19 also office steps failing, rows with no city or state marked under the
+    base's records, harsher settings, and a street paid twice counted): no row of a company
+    pays while another row holds its record, every base settles into the rule after the queue
+    and the sweep, and a mark always names its record's holder. One way a street can still
+    pay twice is left open (the yield, "Left as they are"). The backfill's plan of a base is a
+    fixed point of the decision (`checkPlan`).
 - **The step** ("Duplicate of", key `duplicate_of`, action `company_record` in
   `scripts/lib/enrich/company-records.mjs`: free, never cached), compiled right after
   `passes_filters` and before `held_email`, so it runs before every paid step; `config.flag`
@@ -9423,10 +9470,13 @@ deploy order" below.
     since every paid step needs the client's rules).
   - A later row is the holder's duplicate, unless the holder's row was deleted or is parked
     in error and this row passes: then it takes over by compare-and-set, and the earlier row
-    is marked its duplicate and queued, so it marks itself. A takeover queues done or waiting
-    rows only: an earlier row parked in error stays parked (marked) until a person retries it,
-    so a company whose paid steps fail on every row never moves back and forth between its
-    rows (each takeover goes to a row that has not failed yet).
+    is marked its duplicate and queued, so it marks itself (under the street rule only as
+    *The records* above says). A deleted holder is never marked: its recorded general email
+    answers go to the new holder in the same transaction, in the street claim and the
+    single-key claim alike (C7's item 4). A takeover queues done or waiting rows only: an
+    earlier row parked in error stays parked (marked) until a person retries it, so a company
+    whose paid steps fail on every row never moves back and forth between its rows (each
+    takeover goes to a row that has not failed yet).
   - A holder that stops passing, whose name, office or street changes, or that loses its key
     gives the record up, and the record's duplicates are queued at once (a running one gets
     `recheck_at`), so a passing duplicate claims it.
@@ -9435,15 +9485,25 @@ deploy order" below.
     state when it has one, over the bases' bare keys and street records; ties by claim time,
     then row id, then key; the first 200; never a split key or a base split for the row).
     It is marked under the base's bare key K when that own row holds K too (a street's alias,
-    or an adopter), else under the street's record it found. Only with none does it claim
+    or an adopter), else under the street's record it found; it is no row of that base, so
+    its mark never keeps a street live (`BASE_ROW_MARK`, above). Only with none does it claim
     its `ns1` key, so it never takes a placed row's key. A placed row that newly holds its
-    company queues the `ns1` holder, which then marks itself.
+    company queues the `ns1` holder, which then marks itself: inside the street claim's
+    transaction (a failed queue fails the claim, which is tried again whole; after its commit
+    the retry would find the company held and queue nobody), and after its statements on the
+    split-key path.
   - In-memory rows (id 0) are never checked.
   - A column compiled before the street rule (no street input) **fails closed**: the cell is
     an error that is retried, "The duplicate check needs the street input: run
-    scripts/recompile-pipeline-tables.mjs --apply --kinds=companies", never the rule of 12-16.
-    A worker without `company_records_street` runs the rule of 12-16, so the recompile and the
-    backfill refuse until every worker lists it.
+    scripts/recompile-pipeline-tables.mjs --apply --kinds=companies", never the rule of 12-16;
+    after its third try the row is parked in error, its paid steps not run, until a person
+    retries it (the deploy section's off switches have the statement that queues them all
+    once the input is back). Older code takes the input away: a pull of a web older than the
+    street rule (a revert of the push), or a recompile from a clone older than it. So the
+    check goes off before either (the off switches), and this code's recompile refuses to
+    take an input of the "Duplicate of" column away. A worker without
+    `company_records_street` runs the rule of 12-16, so the recompile and the backfill refuse
+    until every worker lists it, and the check goes off before an older worker runs.
 
   What the cell says (`claimCell`; the street claim's words are `streetNote`'s): the own row
   is empty, "This row is the company's own row: no earlier row of this client has the same
@@ -9494,15 +9554,24 @@ deploy order" below.
   reviewer took out of the key (C7: its next pass drops it), and, for the street rule, the
   bare K holder (done or waiting) of a base with a street record another row holds, when its
   own pass would change anything (`sweepBase`, counted as `why.base`: a base can change with
-  no claim running, a deletion or a street's last passing row gone); it drops the marks of
-  deleted rows (every client). Held rows are never queued, and neither the sweep nor a
-  takeover queues a row in error because of its own row's state, so nothing loops (the
-  review of 12-17 found a takeover that queued the errored own row back, which then took the
-  company back once the new own row failed too, over and over). The admin delete route has
-  no hook for the marks (it only puts back the contacts an own row lists for its duplicates,
-  below): after an own row is deleted, the sweep queues its passing duplicates within about 5
-  minutes (one that doesn't pass stays marked: it pays for nothing either way). A street
-  record held by a deleted row stays until a row at that street takes it over.
+  no claim running, a deletion or a street's last passing row gone). That base look reads at
+  most 5,000 bases a sweep, in (client, key) order, each sweep after the base where the last
+  one stopped and back to the first after the end, so every base is looked at in turn however
+  many match; the worker process keeps where it stopped, so a restart starts from the first
+  base (its read at production size after go 6 is not measured yet). It runs on its own: a
+  look that fails (an error, the pool's 70 s query timeout) is logged, "duplicate rows: the
+  street rule's look at the bases failed (the other repairs were queued): <error>", and the
+  sweep's other repairs (takeovers, rechecks, splits) are queued all the same. The sweep
+  drops the marks of deleted rows (every client). Held rows are never queued, and neither
+  the sweep nor a takeover queues a row in error because of its own row's state, so nothing
+  loops (the review of 12-17 found a takeover that queued the errored own row back, which
+  then took the company back once the new own row failed too, over and over). The admin
+  delete route has no hook for the marks (it only puts back the contacts an own row lists
+  for its duplicates, below): after an own row is deleted, the sweep queues its passing
+  duplicates within about 5 minutes (one that doesn't pass stays marked: it pays for nothing
+  either way). A street record held by a deleted row stays until a row at that street takes
+  it over, and the row that takes it gets the deleted row's recorded general email answers
+  (C7's item 4).
 - **A reviewer's "not the same company"** (the review's fix d; `enrich_company_splits`:
   `row_id` 0 splits the whole key, every row its own company; a row id takes that row out of
   its base). A split names a base K (the review file's `key`), never a street record
@@ -9534,9 +9603,12 @@ deploy order" below.
     (`PERSON_COMPANY_ROW_SQL`, `scripts/lib/clay/runs.mjs`).
   - The Companies tab's counts strip has the chip "Duplicate (same name, town and street)"
     (hover: "Another row of this client is the same company: the same name, city and state at
-    the same street (a row with no street counts with the name's only street there). It makes
-    no paid step. Opens these rows in the Clay section."), which opens those rows in the Clay
-    section.
+    the same street (a row with no street counts with the name's one live street there, a
+    street with a row that passes the client's rules; with no live street, or two or more, the
+    rows with no street are a company of their own; with no name, the same website, city and
+    state; with no city or state, the same name and website). It makes no paid step. Opens
+    these rows in the Clay section."), which opens those rows in the Clay section. The
+    settings sheet's sentence says the same (`duplicatesSentence`).
 - **Contacts follow the company's own row** (build stage 10, the owner's answer to the
   design's question 1 on 2026-12-17: move them). A contact (an inbox or People row's summary
   in `enrich_contacts`) found under a row marked "Duplicate of row N" is listed under row N,
@@ -9600,27 +9672,43 @@ deploy order" below.
     street rule: N bases (a name, or a website, in a town); N streets; N street companies; N
     rows with no street joined to their base's one street; N companies with no street in
     bases with two or more streets; N bases the 12-16 rule merged are now kept apart; N rows
-    in no company"), the rows left to the live step (queued, running or held; their office
-    cell not done, and the bases such a row holds a record of, left whole; the rows left by
-    the self-check, expected 0), the claims, and the riskiest merges: companies with two or
-    more websites of their own (and how many hold two or more listed rows), listed rows
-    folding into an own row with another website or none, and rows of another company that a
-    freed listing key would list; and the contacts that would move to their company's own row
-    (stage 10: the General and People emails under the rows it would mark, how many are usable
-    and new, so promotable once the own row is listed, how many were promoted before, and, the
-    review's count, how many usable new ones are at the duplicate's own website where its own
-    row has another). Nothing is written. The plan follows the live step: the rows of each
-    base are planned together (`planBase`): its companies by the street rule, each company's
-    own row its record's holder already (a live or earlier claim wins; for a street company
-    with rows with no street, the street record's holder first, then K's) while that row is
-    still a member, passes and is not in error, else of the passing members one not in error,
+    in no company"), the rows left to the live step ("Left to the live step (they check
+    themselves when worked): N queued, N running, N held; N rows whose office cell is not done
+    (N bases left whole: such a row holds one of their records); N bases or keys left whole
+    while a row in its first pass (no summary yet), queued or being worked holds one of their
+    records, or would be given one; N rows left by the self-check (expected 0)", each
+    parenthesis and the bases or keys only when above 0), the records ("Company records: N to
+    claim, N to replace (N held by deleted rows: their general email answers go to the new
+    holder), N to drop.", the parenthesis only when above 0), and the riskiest merges:
+    companies with two or more websites of their own (and how many hold two or more listed
+    rows), listed rows folding into an own row with another website or none, and rows of
+    another company that a freed listing key would list; and the contacts that would move to
+    their company's own row (stage 10: the General and People emails under the rows it would
+    mark, how many are usable and new, so promotable once the own row is listed, how many were
+    promoted before, and, the review's count, how many usable new ones are at the duplicate's
+    own website where its own row has another). Nothing is written. The plan follows the live
+    step: the rows of each base are planned together (`planBase`): its companies by the
+    street rule, each company's own row its record's holder already (a live or earlier claim
+    wins; for a street company with rows with no street, the street record's holder first,
+    then K's) while that row is still a member, passes and is not in error, else of the
+    passing members one not in error, then a done one (a row waiting, queued or running has
+    paid steps still to run: as the own row they would run, as a duplicate they are skipped),
     the listed one, then the lowest row id; a street company with rows with no street holds K
     too; every other member marked under its own street's record (a row with no street under
-    K). Then the self-check (`checkPlan`): every planned row not in error, decided again
-    against the planned records and marks, must change nothing, else the base is left to the
-    live step (counted). Split rows and the rows with no city or state are planned as before;
-    rule 4 runs over the records as the claims will leave them, ordered as the live lookup
-    orders them (claim time, holder id, key; the first 200), marked under K when the record's
+    K). A base is left whole to the live step (nothing written, its marked rows not queued;
+    the catch-up and the next run look again) while one of its records is held by a row whose
+    office cell is not done, by a row the scan does not see (a row in its first pass has no
+    summary until the pass ends, though its live claim may hold the record), or by a row
+    queued or being worked (its summary is its last pass's), and while the plan would give a
+    company to a row being worked (its claim may have run in this pass already); split and
+    ns1 keys alike. So a live claim the scan can't judge always wins, and the rows pulls,
+    client runs, scraper cards, Maps deliveries and Clay adds insert during a run keep their
+    live claims. Then the self-check (`checkPlan`): every planned row not in error, decided
+    again against the planned records and marks, must change nothing, else the base is left
+    to the live step (counted). Split rows and the rows with no city or state are planned as
+    before (their own row in the same order: not in error, done, listed, lowest id); rule 4
+    runs over the records as the claims will leave them, ordered as the live lookup orders
+    them (claim time, holder id, key; the first 200), marked under K when the record's
     holder holds it. A company with no passing row is not marked. (The design's counts of
     2026-12-16, under the rule of 12-16 and before the trim: 7,712 groups and 14,649 rows to
     mark, 6,668 passing, 301 listed; the street rule marks fewer rows and keeps more own
@@ -9642,38 +9730,73 @@ deploy order" below.
     is the same company; any other word stops the run with its line. A file without the
     `company` column was drawn before the street rule (as the file of 2026-12-18) and is
     refused whole: exit 2, nothing written, "the file was drawn before the street rule; draw a
-    new review file". The dry run shows what the verdicts change; `--apply` writes them first.
+    new review file", and so is one with `company` but no `street_key` ("the file lacks the
+    column(s) street_key"). Each verdict carries its line's company and street key: it is
+    written only while its row is still in that base at the street the reviewer saw (its done
+    office cell's street key now); else it is left out and named, in the dry run and
+    `--apply` alike ("  N verdict line(s) whose row has changed since the review left out
+    (--apply leaves them out too): line L: <why>; ...", why being "the row is gone, or is
+    another client's", "the row's company key has changed since the review", "the row's street
+    has changed since the review" or "the row's street is not known now (its office cell is
+    not done)"). With `--client` only those clients' lines are read ("  N verdict line(s) of
+    clients outside --client left out."). The dry run shows what the verdicts change;
+    `--apply` writes them first.
   - `--apply [--verdicts=<file>]`, only with the owner's go after the review. It refuses
     (exit 2) until the worker running lists `company_records`, `general_search` and
     `company_records_street`, while a Companies table in scope lacks the "Duplicate of"
     column or its street input (run the recompile of the Companies tables first, go 4), and
     at or over the bulk write limit (asked again every minute between pages). Then it
-    refreshes the shared sites, writes the verdicts, drops the records of deleted rows,
-    claims each base's records under its base lock (up to 200 bases a transaction, the live
-    claim's locks in the live claim's order; a base whose records changed since the scan is
-    left to the live step and the catch-up, counted: "Company records: N claimed, N
-    replaced, N dropped; N bases changed since the scan, left to the live step."), switches
-    the check on for every client in scope that has a Companies table (an audit row), waits
-    35 s (`--settle-seconds`) for the worker to read it, and marks in pages: the page's base
-    locks first, then its rows (`FOR UPDATE SKIP LOCKED`, done, waiting or error only), each
-    keyed again and its street read again; a street mark is written only when the row's
-    decision on its base as it now is (`decideBase`) is that very duplicate and changes
-    nothing, else it is left to the live step ("changed"); a page decides again up to 3
-    times, so a failing row whose street is live only through a passing row marked in the
-    same page is marked too. For each mark: the "Duplicate of" cell (`was` keeps the Outcome
-    it had, for `--undo`; its note "Marked on <day> with today's duplicates: same company as
-    row N (same name, city and state, at the same street)." or the street rule's other
-    reasons), the Outcome cell (on a done row that passes the client's rules and is not
-    never-contact), the mark, `duplicate_of`, the row's contacts moved under its own row
-    (`followOwnRows`, in the same transaction), and a relist with that base. After each page
-    the marked rows' contacts are followed once more (a contact the worker wrote while the
-    page held its row), then any other row the contacts left, then the own rows that gained
-    contacts or waited "Listed under another row", then each listing key a listed duplicate
-    gave up are relisted; rows no longer marked (a mark of the rule of 12-16 at another
-    street, a row now free) are queued; one catch-up pass ends it. It prints how many
-    contacts moved. Nothing is deleted. Run it again about an hour later: it changes only
-    the rows finished in between. It keeps about 1.4 KB a worked row in memory (about 600 MB
-    for 430,000 rows): run it in `--client` batches if that is too much.
+    refreshes the shared sites, writes the verdicts (its clients' lines that still fit their
+    rows), and claims each base's records under its base lock (up to 200 bases a
+    transaction, the live claim's locks in the live claim's order; a base whose records,
+    deleted holders included, changed since the scan is left to the live step and the
+    catch-up, counted: "Company records: N claimed, N replaced, N dropped; N bases changed
+    since the scan, left to the live step."). A record held by a deleted row is taken over by
+    compare-and-set when the plan keeps its key, and that row's recorded general email
+    answers go to the new holder in the same transaction (`moveGoneRowAnswers`, as the live
+    claim gives them: for a base the search record is the base's, and the street record's new
+    holder wins over K's; for a split or ns1 key, that key's), "  N of the records replaced
+    were held by deleted rows; their general email answers went to the new holders (M search
+    records)." when above 0; a deleted row's record that no company keeps is dropped, and one
+    of a base or key the plan does not write is left to the live step. Then it switches the
+    check on for every client in scope that has a Companies table (an audit row), waits 35 s
+    (`--settle-seconds`) for the worker to read it, and marks in pages: the page's base locks
+    first, then its rows (`FOR UPDATE SKIP LOCKED`, done, waiting or error only), each keyed
+    again and its street read again; a street mark is written only when the row's decision on
+    its base as it now is (`decideBase`) is that very duplicate and changes nothing, else it
+    is left to the live step ("changed"); a page decides again up to 3 times, so a failing row
+    whose street is live only through a passing row marked in the same page is marked too.
+    For each mark: the "Duplicate of" cell (`was` keeps the Outcome it had, for `--undo`: the
+    Outcome cell's answer, or on a row whose Outcome already reads "Duplicate of another row"
+    the `was` its "Duplicate of" cell kept; its note "Marked on <day> with today's duplicates:
+    same company as row N (same name, city and state, at the same street). Its outcome before
+    was '<outcome>'. ..." or the street rule's other reasons; a row whose Outcome reads
+    "Duplicate of another row" with no `was` kept, because the live step marked it first, gets
+    neither `was` nor `marked` and the note "Same company as row N (<why>): marked again with
+    today's duplicates on <day>. Its outcome before the duplicate check is not known, so
+    --undo queues it. ...", and `--undo` counts it among the worker's marks), the Outcome
+    cell (on a done row that passes the client's rules and is not never-contact), the mark,
+    `duplicate_of` and the row's contacts moved under its own row (`followOwnRows`): the
+    page's transaction holds the base and row locks for those decisions and writes only (a
+    live claim waits at most 5 s for a base lock). After its commit, on the pool, each tried
+    again up to 3 times on a transient failure: the marked rows' contacts followed once more
+    (a contact the worker wrote while the page held its row), the marked rows relisted, then
+    any other row the contacts left, then the own rows that gained contacts or waited "Listed
+    under another row", then each listing key a listed duplicate gave up. Rows no longer
+    marked (a mark of the rule of 12-16 at another street, a row now free) are queued; one
+    catch-up pass follows, then the listing check ("Listings checked: N rows relisted (out of
+    step with their contacts or their mark), M listed on a key no row held.": every Companies
+    row of the clients in scope whose listing is out of step with its contacts or its mark,
+    not only the rows this run touched, never one queued or being worked, `repairListing`; a
+    row it lists makes its contacts promotable; skipped when the run stopped at the bulk write
+    limit; about 110 read pages of 5,000 rows over all clients, not yet timed at that size).
+    It prints how many contacts moved. Nothing is deleted. A base lock held
+    elsewhere through 3 waits of 5 s stops the run (exit 1) with that page unwritten; a
+    failed `--apply` or `--undo` ends "Run it again: it goes on from what was written." Run it
+    again about an hour later (it changes only the rows finished in between), and after any
+    run that stopped or failed part way (it goes on from what was written and puts the
+    listings right). It keeps about 1.4 KB a worked row in memory (about 600 MB for 430,000
+    rows): run it in `--client` batches if that is too much.
   - `--undo [--client=ABC] [--dry-run]`: switches the check off (for those clients, or for
     all) and waits 35 s, puts each mark of this script that the worker has not touched back
     (the Outcome cell's answer and the relist base: no row is queued, nothing is paid), clears
@@ -9682,10 +9805,13 @@ deploy order" below.
     found under (exactly, by `moved_from`: the rows they leave are relisted first, then the
     rows put back; last, any moved contact of the clients whose row is no longer marked),
     queues each company's own row whose general email search holds another row's answer (with
-    the check off a row keeps only its own answers, so it searches for itself and may pay),
-    drops the clients' company records (street records too), and keeps the reviewer's splits.
-    A marked row that is running is left (its contacts under its own row, and the records
-    kept): run it again. The bulk write limit applies; `--dry-run` counts what it would do.
+    the check off a row keeps only its own answers, so it searches for itself and may pay; an
+    answer the claim gave it from a deleted own row is its own, and stays), drops the
+    clients' company records (street records too), keeps the reviewer's splits, and ends with
+    the same listing check ("Listings checked: ..."), so an `--undo` stopped part way is put
+    right by the next. A marked row that is running is left (its contacts under its own row,
+    and the records kept): run it again. The bulk write limit applies; `--dry-run` counts what
+    it would do.
 - **The statements** (TAG: a client's tag; KEY: a base, as the review file's `key` column
   gives it, or the part of a "Duplicate of" cell's `key` before `|a`). The backfill's
   `--apply` and `--undo` switch with an audit row; these don't:
@@ -9741,40 +9867,74 @@ deploy order" below.
   - A row that leaves a base by the single-key paths (its key split, or now an ns1 key) gives
     up its street records without that base's lock; its marked rows are queued and the
     sweep repairs any stale mark within about 5 minutes (no duplicate pays meanwhile).
+  - A street can still pay twice through a yield: a street's own row that handed its street
+    to the company with no street (one street live, K held by a worked row with no street) is
+    that company's duplicate, and when that company splits again (a second street goes
+    live), the street's next claim may go to another row, which pays again. The model counts
+    it in 18 of 20,000 random runs of 30 events and 3 of 20,000 of 12 (open since the review
+    of 2026-12-19).
+  - Two street companies of one website in one town, one office written two ways by two
+    sources, and C7's one answer per search for a name, city and state: "Open owner
+    decisions" in the deploy section.
 - **Tests** (local database only, 164 applied, under the shared lock): `scripts/test-company-records.mjs`
   (made-up `KRTEST_` clients; the key, its lists and their cache, the settings and the
   sheet's sentences, the bulk write limit, 164 run twice and its checks, C7's rules and
-  statements, and the statements and file map in this file's C6 and C7 sections, each
-  statement in a rolled-back transaction; B1 to B7, the street rule with no database: the
-  street key's table and pairs on made-up streets, the record keys and their range, C7's keys
-  byte for byte against a golden of d8c0fbb with a street in every input, who may import the
-  module, every case of the decision, the look after a claim and the sweep's, the model's
-  random interleaved passes ported (20,000 scenarios in each read), the backfill's plan as a
-  fixed point on 20,000 bases, and the review sample's 50 shapes, made up: 43 of 50, the 7
-  differences pinned, each replayed live); `test-pipeline-v2.mjs` C12 (switched off and on,
-  the same street a duplicate and another street a company of its own, two rows at once, a
-  row with no street and a street row at once 20 times, the gate with no paid call of any
-  kind, saved answers kept with stale hashes, forcing, failing closed (a column with no
-  street input, a base lock held over 5 s), the column first, no column no gate, every
-  takeover with the duplicate worked first, a takeover whose new own row fails too with
-  neither row queued again, rules 2 and 4 (marked under K or the street's record), splits
-  widened to the street records, listing, the outcome; C12k to C12m the street rule's own
-  cases: adoption, K added for the street's own row, a second street splitting the company
-  with no street off and one street merging it back, a yield, a row unsure while K's holder
-  is worked, checked again through `recheck_at` and the sweep) and H1 to H3 (the recompile,
-  the street input a free change, the backfill run as commands on worked rows at one street
-  each, the global state they touch put back) and H5 (`--kinds=companies` run again for the
-  street input); `test-duplicate-backfill.mjs` (made-up `DBFTEST_` clients: the review file
-  and verdicts under the street rule, the plan's own cases, the review sample's shapes made
-  up (one street joined by a row with no street, the company with no street at two streets,
-  a failing row at another street, one suite of two pages, eight rows behind a building's
-  name, a row with no city or state), the dry run's lines, the refusals (a file drawn before
-  the street rule, no `company_records_street`, no street input, the bulk write limit),
-  `--apply` with row splits equal to the live step (every row decided again by `decideBase`
-  and by the live claim itself, the catch-up writing nothing), the base locks (waited for,
-  ascending, a base changed since the scan left), marks decided again (12-16's marks re-marked
-  or queued) and `--undo`); `test-companies.mjs` (the listing key, the settings read-only and
-  kept by a save, the chip), `test-people.mjs`, `test-clay.mjs` (P9b, P9g), `test-fit.mjs`
+  statements, the recompile's rules (R1 C8's paid columns, R2 an input of the "Duplicate
+  of" column never taken away), and the statements and file map in this file's C6 and C7
+  sections, each statement in a rolled-back transaction; B1 to B7, the street rule with no
+  database: the street key's table and pairs on made-up streets (with the review of
+  2026-12-19's spellings: U.S., county and state routes, PO boxes and placeholders, Sainte,
+  a road's "#", the long unit words, a lone number part, "Fl 2"), the record keys and their
+  range, C7's keys byte for byte against a golden of d8c0fbb with a street in every input,
+  who may import the module, every case of the decision (with the review's: an adopter in
+  error not marked under a street it lost, an unsure row keeping its street's record, K's
+  holder parked in error with its office cell not done) and each refusal's message, the
+  look after a claim and the sweep's, the model's random interleaved passes ported (20,000
+  scenarios in each read; harsher settings, office steps failing, rows with no city or
+  state, a street paid twice counted), the backfill's plan as a fixed point on 20,000 bases
+  (a done own row first), and the review sample's 50 shapes, made up: 43 of 50, the 7
+  differences pinned, each replayed through the claim's decision in the model's simulator;
+  C12t the street claim's error paths on a made-up pool: a base that keeps changing read
+  again 4 times then the error, every client handed back, a lock timeout not read again);
+  `test-pipeline-v2.mjs` C12 (switched off and on, the same street a duplicate and another
+  street a company of its own, two rows at once, a row with no street and a street row at
+  once 20 times, the gate with no paid call of any kind, saved answers kept with stale
+  hashes, forcing, failing closed (a column with no street input, a base lock held over
+  5 s), the column first, no column no gate, every takeover with the duplicate worked first,
+  a takeover whose new own row fails too with neither row queued again, rules 2 and 4
+  (marked under K or the street's record), splits widened to the street records, listing,
+  the outcome; C12k to C12m the street rule's own cases: adoption, K added for the street's
+  own row, a second street splitting the company with no street off and one street merging
+  it back, a yield, a row unsure while K's holder is worked, checked again through
+  `recheck_at` and the sweep; C12n to C12r the review's: a rule-4 row's passing mark under a
+  street's record never keeping that street live, a claim that changed nothing queueing no
+  other duplicate while its own row is worked (a new duplicate's fresh mark counted), the
+  sweep's base look moving on through the bases on a client of its own and a failed look
+  stopping none of the other repairs, a failed nudge undoing the claim, a marked duplicate
+  moved to another street of its town) and H1 to H3 (the recompile, the street input a free
+  change, an input of the "Duplicate of" column never taken away, the backfill run as
+  commands on worked rows at one street each, the stamped day read either side of midnight,
+  the global state they touch put back) and H5 (`--kinds=companies` run again for the street
+  input); `test-duplicate-backfill.mjs` (made-up `DBFTEST_` clients, F0 to F9, about 22 s:
+  the review file and verdicts under the street rule (a client's lines only, each with its
+  line's company and street key), the plan's own cases (a deleted holder's record taken over
+  with its answers, a base or key left whole while a row the scan can't judge holds its
+  record or would get it, the no-place rows' own row a done one), the review sample's shapes
+  made up (one street joined by a row with no street, the company with no street at two
+  streets, a failing row at another street, one suite of one website's two pages, eight rows
+  behind a building's name, a row with no city or state; 3 risky merges), the dry run's
+  lines, the refusals (a file drawn before the street rule, no `company_records_street`, no
+  street input, the bulk write limit, the verdicts of other clients and of rows changed
+  since), `--apply` with row splits equal to the live step (every row decided again by
+  `decideBase` and by the live claim itself, the catch-up writing nothing), the base locks
+  (waited for, ascending, a base changed since the scan left; F8: `writeMarks` under a held
+  base lock, past the retries, a page at a time, no relist inside a page, which waits 15 s
+  on purpose), marks decided again (12-16's marks re-marked keeping their `was`, or queued; a
+  row the live step marked first), F9 (a stopped run put right by the listing check, a
+  deleted own row's answers taken over with its street record and its ns1 key, the base
+  read leaving a rule-4 row's mark out, the verdicts against the rows as they are now) and
+  `--undo`); `test-companies.mjs` (the listing key, the settings read-only and kept by a
+  save, the chip and its hover), `test-people.mjs`, `test-clay.mjs` (P9b, P9g), `test-fit.mjs`
   (the pickers) and `test-client-runs.mjs` (the outcome's group). The worker's 60-second
   block checks in `test-found-emails.mjs`, `test-upload-enrich.mjs` and
   `test-rate-limit-retry.mjs` include the sweep. Contacts following the own row (stage 10):
@@ -9810,8 +9970,10 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   payer of the same client is named, another client's row never is (the answer then names
   this row, `memory: true`). Each column keeps one answer: `{status, value, display, at,
   found, emails, row_id}` (`found`: C#34's regex finds an address in its
-  `company_emails_found`), with `memory` and `nothing_since` when they apply. `searched_at` is
-  the newest search of either column; `reuses` counts the takings.
+  `company_emails_found`), with `memory` and `nothing_since` when they apply, and
+  `searched_by` on an answer C6's claim gave to the row that took a deleted row's company
+  over (item 4). `searched_at` is the newest search of either column; `reuses` counts the
+  takings.
 - **The merge** (one statement, `LEDGER_UPSERT`, the live path's and the seed's): a newer
   answer replaces an older one and dates never move back; within the days a nothing-found
   answer never replaces a found one (the found one stays, `nothing_since` notes the later
@@ -9837,18 +9999,37 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
      (`company_duplicates`, the review's fix c): until the owner has reviewed the key and
      switched it on, nothing is copied between rows, though every search is recorded. Nor is
      the answer of a row a reviewer took out of the company (fix d), by either search. And
-     only **within one company** (C6's street rule, option B): the record is still one per
-     name, city and state (its keys unchanged), so it can hold the answers of two streets'
-     companies, and another row's answer is taken only when both rows have the same C6 own
-     row (`OWN_ROWS`: a row's own row is itself while it holds a company record, else the row
-     its mark names, else none). It is read once a pass for the rows not read yet, only with
-     the check on and another row's answer in the record; a failed read is an error that is
-     retried, unless the saved answer stands. So a new own row after a takeover takes its
-     company's answers, a row at another street (another company) searches for itself, and a
-     row deleted since it answered (it has no own row) is no longer taken from. A row always
-     takes its own (its inputs changed inside the days). With the check on, a duplicate never
-     reaches C#31 or C#32, so the record serves the own row's repeats, a new own row after a
-     takeover, and the tracking.
+     only **within one company** (C6's street rule, option B): another row's answer is taken
+     only when both rows have the same C6 own row (`OWN_ROWS`, `OWN_ROWS_SQL` in
+     `search-ledger-words.mjs`: a row's own row is itself while it holds a company record,
+     else the row its mark names, else none). It is read once a pass for the rows not read
+     yet, only with the check on and another row's answer in the record; a failed read is an
+     error that is retried, unless the saved answer stands. So a new own row after a takeover
+     takes its company's answers, a row at another street (another company) searches for
+     itself, and a row always takes its own (its inputs changed inside the days). With the
+     check on, a duplicate never reaches C#31 or C#32, so the record serves the own row's
+     repeats, a new own row after a takeover, and the tracking. What it costs, plainly (C7 is
+     not re-keyed, this round's decision of 2026-12-19, which the owner may change: "Open
+     owner decisions" in the deploy section):
+     - *One answer per search for a name, city and state.* The record's key is still the base
+       (its keys unchanged), and it keeps one answer per column, so the companies at a name's
+       different streets replace each other's answers: a company whose answer was replaced
+       searches again, and pays, inside the days, at its next own row after a takeover or a
+       re-work with changed inputs (a re-work with unchanged inputs keeps its own saved
+       answer). The settings sheet's sentence says so.
+     - *A deleted own row's answers are taken.* C6's claim gives them to the row that takes
+       its company over (a takeover, a hand-over, or K moved; the single-key ns1 takeover
+       too), in the claim's transaction: their `row_id` becomes that row, `searched_by` the
+       deleted row (kept through later moves), so that row takes them with no call, as 12-17
+       did. The notes name the row that searched, "row 48100, deleted since", and the cell
+       panel "by row 48100 (deleted since)". Such an answer is that row's own: kept with the
+       check off and after `--undo`, and it leaves the company with that row on a reviewer's
+       split.
+     - *A row that gave its company up, or moved, keeps its answers.* A row that stopped
+       passing (it gives its record up and holds no record and no mark) or moved to another
+       street keeps its answers under its own name, so its former company's next own row does
+       not take them and searches again inside the days, at most once per such change (that
+       search is then its own).
   5. A taken answer keeps its status, value and display; its value gains `reused_search`
      (`on`, `again_from`, `row`, `found`, `from`, `at`, `key`, `input_hash`, and `memory`),
      and it is saved with `runs` 0 and `input_hash` NULL, so every later pass reads the record
@@ -9886,12 +10067,20 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
 - **Tracking:** the Clay cell panel of C#31, C#32 and the Outcome of a Companies row shows the
   record's line, read at display time by the cell route (`general_search`, under a savepoint,
   behind a cached `to_regclass`): "General email last searched on Dec 1, 2026 by row 48211:
-  nothing found. Not searched again before Mar 1, 2027." ("No general email search recorded
-  for this company yet." with none). It covers unlisted rows and the searches the seed filled
-  in. The Companies tab shows "General email searched Dec 1, 2026" under each listed company
-  (`listCompanies`, one extra read a page, `src/lib/enrich/search-ledger.ts`) and the chip
-  "Searched before, nothing found". The screens key a row exactly as the worker does (its
-  cells, the worker's lists and splits).
+  nothing found. Not searched again before Mar 1, 2027." ("... by row 48100 (deleted since)
+  ..." for an answer the claim gave to the row that took a deleted row's company over; "No
+  general email search recorded for this company yet." with none). It covers unlisted rows
+  and the searches the seed filled in. The Companies tab shows "General email searched Dec 1,
+  2026" under each listed company (`listCompanies`, one extra read a page,
+  `src/lib/enrich/search-ledger.ts`) and the chip "Searched before, nothing found". The
+  screens key a row exactly as the worker does (its cells, the worker's lists and splits).
+  For a client on the duplicate check the panel's line and the Companies tab's date read
+  only the answers the row's own company may take, as the worker takes them
+  (`answersForRow`: its own, and those of rows with the same C6 own row not taken out by a
+  reviewer, the own rows read with `OWN_ROWS_SQL`, one statement, only when the record holds
+  another row's answer), so another street's company's search never shows as this one's
+  (with none left: "No general email search recorded for this company yet."); with the check
+  off they read the whole record.
 - **The setting** `company_pipeline.general_search_days` (a whole number from 0 to 3650,
   default 90; anything else reads 90), read by the worker within 30 s, no deploy. 0 is the off
   switch: no column is skipped, and every search is still recorded. It doesn't touch
@@ -9936,12 +10125,18 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   reviewer's split (by hand and by `addCompanySplit`, of a row or a whole company) and the
   check switched off dropping a copied answer, `--undo`'s copied rows, C13q's street rule (one
   record per name, city and state as before; a row at another street searching for itself, a
-  row with no street that took its company over taking the answer), the cell panel's line
-  through the cell route) and H4 (the seed as a command); `test-company-records.mjs` C13 and
-  C13s (the pure rules, a split row's answer never taken, the words, the merge in SQL, a
-  split row's answers taken out of the record, pruning); `test-companies.mjs` D1b and D3b
-  (the date, a missing table, the chip); `test-client-runs.mjs` (the outcome's group);
-  `test-held-caps.mjs` deletes its record rows.
+  row with no street that took its company over taking the answer), C13t (an own row
+  deleted: the takeover takes its answers with no call, in the street claim and the
+  single-key ns1 claim), C13u (the own rows' read failing: a retryable error, no paid call,
+  or the saved answer kept), C13v (the panel's line and the Companies tab's date per company
+  with the check on), the cell panel's line through the cell route) and H4 (the seed as a
+  command); `test-company-records.mjs` C13 and C13s (the pure rules, a split row's answer
+  never taken, the words (the deleted searcher's among them), a record as one row's company
+  sees it (`answersForRow`), the merge in SQL, a split row's answers taken out of the
+  record, a deleted row's answers given to the row that took its record
+  (`moveGoneRowAnswers`), pruning); `test-companies.mjs` D1b and D3b (the date, a missing
+  table, the chip); `test-client-runs.mjs` (the outcome's group); `test-held-caps.mjs`
+  deletes its record rows.
 
 ### C6 and C7: what writes what, the bulk write limit and the deploy order (migration 164)
 
@@ -9967,15 +10162,18 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
     tables (the "Duplicate of" step's below).
   - *The "Duplicate of" step* (an action, `company-records.mjs`): `enrich_company_records`
     (claims, takeovers, keys given up; the street rule's records too, its inserts,
-    compare-and-sets and drops in one transaction under the base locks) and
-    `enrich_company_duplicates` (marks, and `recheck_at` on its own while unsure), and it
-    queues the rows a change concerns in `enrich_rows` (never a held or running row: a running
-    one gets `recheck_at`; a takeover never queues one in error).
+    compare-and-sets and drops in one transaction under the base locks),
+    `enrich_company_duplicates` (marks, and `recheck_at` on its own while unsure) and
+    `enrich_search_ledger` (a record taken from a deleted holder takes that row's recorded
+    general email answers to the new holder, in the claim's transaction), and it queues the
+    rows a change concerns in `enrich_rows` (never a held or running row: a running one gets
+    `recheck_at`; a takeover never queues one in error).
   - *The worker*: the projection writes `enrich_companies.duplicate_of`, moves contacts to and
     from the company's own row (`enrich_contacts.company_row_id` and `moved_from`:
     `projectContact`, `followOwnRows`, stage 10) and relists (`relist`, `relistFreedKey`);
-    the 60-second block's sweep queues rows (the street rule's base look among them), clears
-    `recheck_at` and drops the marks of deleted rows; the daily upkeep (looked at every 10
+    the 60-second block's sweep queues rows (the street rule's base look among them, at most
+    5,000 bases a sweep, each after where the last one stopped), clears `recheck_at` and
+    drops the marks of deleted rows; the daily upkeep (looked at every 10
     minutes on a pool of its own, never in a draining run; tried again an hour after a
     failure) replaces `enrich_shared_sites` and its `shared_sites` stamp once a day, then
     prunes old answers of `enrich_search_ledger`.
@@ -9984,15 +10182,20 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
     `ensurePipelineTables` is with all three; no cell), the seed (`enrich_shared_sites`,
     `enrich_search_ledger`), the backfill (`enrich_shared_sites`, `enrich_company_splits`,
     `enrich_search_ledger` (a row its verdicts take out of a company leaves the company's
-    record), `enrich_company_records` (each base's records under its base lock), the switch
-    with an audit row, two cells of each marked row, `enrich_company_duplicates`,
-    `enrich_companies.duplicate_of`, the marked
-    rows' contacts (`enrich_contacts.company_row_id` and `moved_from`) and listings, and
-    queued rows). Their dry runs write nothing.
+    record; a deleted holder's answers go to the row its claims give the record,
+    `moveGoneRowAnswers`), `enrich_company_records` (each base's records under its base
+    lock), the switch with an audit row, two cells of each marked row,
+    `enrich_company_duplicates`, `enrich_companies.duplicate_of`, the marked rows' contacts
+    (`enrich_contacts.company_row_id` and `moved_from`) and listings, the listing of any
+    Companies row of the clients in scope that is out of step with its contacts or its mark,
+    not only the rows it touched (`repairListing`, through `relist` and `relistFreedKey`;
+    never a row queued or being worked), and queued rows). Their dry runs write nothing.
   - *The web* writes none of these tables: the cell route and the Companies tab read the
-    record (a savepoint, a cached `to_regclass`), and the settings sheet's saves keep the
-    three settings as stored. The Clay section's row delete puts the contacts a deleted own
-    row lists for its duplicates back under them first (`enrich_contacts`, stage 10).
+    record (a savepoint, a cached `to_regclass`) and, for a client on the duplicate check,
+    the rows' C6 own rows (`enrich_company_records` and `enrich_company_duplicates`, one
+    statement, `OWN_ROWS_SQL`), and the settings sheet's saves keep the three settings as
+    stored. The Clay section's row delete puts the contacts a deleted own row lists for its
+    duplicates back under them first (`enrich_contacts`, stage 10).
 - **The bulk write limit** (the review's fix e, `scripts/lib/enrich/headroom.mjs`): every
   write the three scripts offer (the recompile's, the seed's and the backfill's `--apply`,
   and the backfill's `--undo`) refuses to start while `pg_database_size` plus the files in
@@ -10024,9 +10227,15 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   action, config, inputs, kind, run condition or phase (its hash: saved answers would be paid
   for again), when a new paid column would be added (but C8's three Facebook paid columns,
   each added behind `facebook_emails`: `RECOMPILE_NEW_PAID`), when a column would be removed
-  with its cells, or when a formula other than the Outcome's would change; free steps' changes
-  and cosmetic ones are listed. `--apply` plans the same, then one transaction a client under its
-  pipeline-tables lock, planned again under the lock, then `ensurePipelineTables()`. Rows are
+  with its cells, when the "Duplicate of" column would lose an input it has ("Stopped: the
+  input street of duplicate_of (Companies) would be taken away ...": `KEPT_INPUTS`, the
+  review's D2; without its street input every row of a client on the check fails closed.
+  It guards this code and later templates: a recompile from a clone older than the street
+  rule has no such refusal, so the check goes off before one, the off switches below), or
+  when a formula other than the Outcome's would change; free steps' changes (an input added
+  or changed among them) and cosmetic ones are listed. `--apply` plans the same, then one
+  transaction a client under its pipeline-tables lock, planned again under the lock, then
+  `ensurePipelineTables()`. Rows are
   not worked again and no cell is touched: each row's next pass reuses its saved answers. A
   client already current is not written. `--kinds=companies[,inboxes,people]` (`inboxes` is the
   General table; all three when it is not given, the command as it was) limits all of it to
@@ -10045,7 +10254,8 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   is a free step's change: in a table that has the column from an earlier run, the dry run
   lists `companies.duplicate_of (inputs, description)` among the free steps' changes and
   refuses nothing, and `--apply` writes it with no cell touched (H1 for all three kinds, H5
-  for `--kinds=companies`).
+  for `--kinds=companies`); a compile that would take an input of it away is refused (H1,
+  with a made-up input that this code's template lacks).
 - **The People tables' lag** (production's dry run, read only, 2026-12-18): the recompile of
   all three tables stopped (exit 2) for every client. In 233 People (pipeline) tables ten paid
   steps would change their run condition (`reoon_validation`, `enrichly_validation`,
@@ -10061,6 +10271,33 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   keep their old definitions until a pull recompiles them (a pull's `ensurePipelineTables()`
   compiles all three) or a later decision; the recompile's dry run keeps the lag in sight
   (its People line).
+- **Open owner decisions** (the review of 2026-12-19 left these to the owner; today's
+  behaviour stays until the owner decides; the first two are to be measured in production,
+  read-only, before go 6):
+  - *Two street companies of one website in one town* (CC1). The listing key is unchanged
+    (`domain|STATE|city`, one listed row a key), so of a name's street companies in one town
+    that share a website only one can be listed: each other one shows "Listed under another
+    row" and its contacts are never promoted, yet it is an own row and pays every paid step
+    the database checks don't stop (and C7 gives it none of the others' recorded answers).
+    Rows with no street, as Clay adds bring, usually on the same website, form the company
+    with no street in such a town and fare the same. On the 50-group sample of 2026-12-18,
+    35 of the 67 street companies in the 20 groups with two or more live streets share their
+    website with another street company of their base (in 13 groups). To measure: per client,
+    the planned own rows (the backfill's dry run's plan) whose listing key equals another
+    planned own row's, and the paid steps such a row runs. The choices: list by street, keep
+    the rows of one website at one name and town one company, or accept the cost.
+  - *One office written two ways by two sources* (CC6). Google Maps' street
+    (`address_info.address`) and AI Ark's (its own text) may write one office differently (a
+    building's name, a second line with no comma), giving two street keys: two companies, both
+    paid, where the rule of 12-16 merged them. No sample group has both a Maps and an AI Ark
+    street (104 of the sample's 118 Maps rows and 3 of its 4 AI Ark rows have one), so it was
+    never measured. To measure: the bases with rows from both Google Maps and AI Ark or
+    LinkedIn whose street keys (not empty) differ, and a dozen of them by shape.
+  - *C7's record per name, city and state* (D4). Not re-keyed (this round's decision): one
+    answer per search a base, so the companies at a name's different streets replace each
+    other's answers, and the one replaced searches again, and pays, inside the days (C7's
+    item 4). A record per company (the street record's key) would need every record
+    re-keyed.
 - **Deploy order** (each step with a go; nothing in it pays for anything by itself). The
   street rule (option B, 2026-12-18) is folded into 12-17's gos: it adds no migration and
   keeps C7's keys, so 164 and the seed are not run again for it, and what is left runs in
@@ -10102,12 +10339,15 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
      before this upload (recording continues) and back to 90 at go 6. An older worker that
      meets the new column treats its unknown switch as off and skips it; one without
      `company_records_street` would run the rule of 12-16 once the check is on, which is why
-     the recompile and the backfill wait for every worker to list it.
+     the recompile and the backfill wait for every worker to list it, and why, once go 6 has
+     switched the check on, the check goes off before an older worker runs (the off
+     switches below).
   5. **Go 3: the push to main.** The web deploys by itself: the chip "Duplicate (same name,
      town and street)", the date, the cell panel's line, the settings sentences and the run
      pages' words; and from then a pull compiles the "Duplicate of" column with its street
      input. It comes before the recompile, so an older web's pull can't compile the input
-     away again.
+     away again; for the same reason, once the check is on, a revert of this push waits for
+     the check to be off (the off switches below).
   6. **The bulk write limit,** a check: 164 seeds 118 GiB (the line agreed for the 135 GB
      disk, see above). Read the size (the statement below) before gos 4 to 6, which refuse at
      or over the limit; another line is a settings write with its own go.
@@ -10136,11 +10376,13 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   9. **The backfill's dry run** with `--review-out=<a path outside the repo>` and no
      `--verdicts`: the counts (the contacts that will move to their own rows among them) and
      the 50 companies. Expect "Already marked: 0", 0 to replace and 0 to drop, "Marked before
-     but not a duplicate now" 0, 0 rows left by the self-check, and plausible counts of
+     but not a duplicate now" 0, 0 rows left by the self-check, few bases or keys left whole
+     for a row being worked (the catch-up and the rerun plan them), and plausible counts of
      streets, street companies, rows with no street joined to their one street and companies
      with no street; spot-check a few companies in the file. The owner reviews them only if
      they want verdicts on the street rule's companies (a verdict on each line). Question 1
-     is answered (2026-12-17: the contacts move; stage 10 is built).
+     is answered (2026-12-17: the contacts move; stage 10 is built). The open owner
+     decisions above are measured before go 6.
   10. **Go 6: the backfill's `--apply`**, first with `--client=<one small client>`, then for
       all, **without** the review file of 2026-12-18 (drawn before the street rule, it is
       refused anyway); `--verdicts=<file>` only with a new file the owner reviewed. The one
@@ -10150,14 +10392,25 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
       Companies table's "Duplicate of" has its street input, and the database is under the
       limit. Then the shared sites, the splits, the claims under the base locks, the switch
       on for the clients (an audit row), 35 s, the marks, the marked rows' contacts moved
-      under their own rows, the relists, and a catch-up pass. Run it again about an hour
-      later. People runs and client runs open meanwhile need no pause: they count a person
-      by the row it was found under, so a company marked during its run buys no one more.
+      under their own rows, the relists, a catch-up pass and the listing check. Run it again
+      about an hour later, and after any run that stopped or failed part way (it goes on from
+      what was written and puts the listings right). Nothing needs a pause meanwhile. People
+      runs and client runs count a person by the row it was found under, so a company marked
+      during its run buys no one more. And the Companies tables' inflows (pulls, client runs'
+      company stages, scraper cards, Maps deliveries, Clay adds) keep their live claims: a
+      row they insert has no summary until its first pass ends, so the scan can't see it,
+      and a base or key whose record such a row (or a queued or running one) holds, or that
+      would go to a running row, is left whole to the live step (the dry run's "Left to the
+      live step" line counts them; the review's C-01 and CC3); the rerun an hour later plans
+      those bases once their rows are done.
   11. **The next day:** the counts below and in the two sections above (the records by kind:
       bare K against street records), one client's "Duplicate (same name, town and street)"
       chips and their cells' street notes, its "Searched before, nothing found" chip, and C7's
-      taken answers only within one own row (`reused_search.row` naming a row with the same
-      own row).
+      taken answers only within one own row (the statement below, for that client: it reads
+      the client's Companies table's two search columns through `enrich_cells_filter_idx`,
+      under `SET LOCAL statement_timeout`, never `enrich_cells` by value; expect `not_same` 0,
+      or only rows not worked since their company changed, each of which drops or takes again
+      its answer on its next pass).
 
   **Off switches:** the duplicate check off for a client or for all (the statements in
   "Duplicate rows"), which the worker reads within 30 s, so no row is gated from its next
@@ -10167,6 +10420,31 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   but the marked rows stay unlisted (their contacts listed under their own rows) until each
   is worked again or the limit is raised and `--undo` runs. The 3-month rule:
   `general_search_days` 0 (recording continues).
+
+  ⚠ **Older code once go 6 has switched the check on** (the review's D2 and CC2). Switch the
+  duplicate check off for every client (the statement in "Duplicate rows") and wait 30 s
+  before any of these, and keep it off until this code is back:
+  - a revert of the push (the reverted web's pulls compile "Duplicate of" without its street
+    input);
+  - any recompile from a clone older than the street rule, C8's and C10's own clones among
+    them (it takes the street input away; this code's recompile refuses to);
+  - an enrich-worker from a commit older than the street rule (a Railway rollback, or an
+    upload from an older clone): it runs the rule of 12-16, whose claim reads only the bare
+    key and gives up the street records its own rows hold, so a street's company is later
+    claimed by another of its rows, which pays again.
+
+  With the check off no row is gated (a duplicate worked meanwhile pays as before C6). Once
+  this code is back (every worker listing `company_records_street`, `with_street` equal to
+  `tables`): the backfill's dry run, then `--apply`, which plans every base again as the rule
+  has it (its records, and the marks of the rows worked meanwhile) and switches the check
+  back on with an audit row (not the switch statement alone). If the input was taken away
+  while the check was on, a column without it fails closed: every pass of the client's rows
+  ends in error, a row is parked in error after its third try, its paid steps not run, and
+  once the input is back the sweep's takeovers of the own rows parked so would pay their
+  companies' chains again. Then leave the check on, put the input back at once (this code's
+  recompile, go 4's `--apply --kinds=companies`, or the push again), and queue the parked
+  rows right away (the statement below): queued, an own row is no longer parked in error, so
+  no duplicate takes its company over, and every row is checked again behind the gate.
 
   ```sql
   -- Before any go of the street rule: nothing written yet (all 0), the switch {enabled: false, tags: []}:
@@ -10181,6 +10459,10 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   UPDATE enrich_settings SET value = jsonb_set(value, '{bulk_write_limit_gib}', '118') WHERE key = 'company_pipeline';
   -- 164's objects (all true once it is applied):
   SELECT to_regclass('public.enrich_company_records') IS NOT NULL AS records, to_regclass('public.enrich_company_duplicates') IS NOT NULL AS duplicates, to_regclass('public.enrich_company_splits') IS NOT NULL AS splits, to_regclass('public.enrich_search_ledger') IS NOT NULL AS ledger, to_regclass('public.enrich_shared_sites') IS NOT NULL AS shared_sites, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_companies'::regclass AND attname = 'duplicate_of' AND NOT attisdropped) AS duplicate_of, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.enrich_contacts'::regclass AND attname = 'moved_from' AND NOT attisdropped) AS moved_from;
+  -- The street input back (with_street = tables, every worker listing company_records_street) after it was taken away with the check on: queue the rows parked in error for it (their "Duplicate of" cell the error naming the street input), so each is checked again behind the gate (the off switches above):
+  UPDATE enrich_rows r SET run_status = 'queued', next_run_at = now(), attempts = 0, last_error = NULL, updated_at = now() FROM enrich_cells c WHERE c.table_id = ANY (ARRAY(SELECT t.id FROM enrich_tables t WHERE t.template = 'companies_v2')) AND c.column_key = 'duplicate_of' AND c.status = 'error' AND starts_with(coalesce(c.note, ''), 'The duplicate check needs the street input') AND r.id = c.row_id AND r.run_status = 'error';
+  -- The next day (step 11), one client: C7's taken answers (C#31 or C#32 holding a recorded answer, or stepping aside for one) and whether each row and the row it took from have the same C6 own row now (not_same: expected 0, or only rows not worked since their company changed); read-only, one client's two columns through enrich_cells_filter_idx:
+  BEGIN READ ONLY; SET LOCAL statement_timeout = '60s'; SELECT count(*) AS taken, count(*) FILTER (WHERE x.took = c.row_id) AS its_own, count(*) FILTER (WHERE x.took <> c.row_id AND o.own = f.own) AS same_own_row, count(*) FILTER (WHERE x.took <> c.row_id AND (o.own IS NULL OR o.own IS DISTINCT FROM f.own)) AS not_same, (array_agg(c.row_id ORDER BY c.row_id) FILTER (WHERE x.took <> c.row_id AND (o.own IS NULL OR o.own IS DISTINCT FROM f.own)))[1:20] AS not_same_rows FROM enrich_cells c CROSS JOIN LATERAL (SELECT (c.value #>> '{reused_search,row}')::bigint AS took) x CROSS JOIN LATERAL (SELECT coalesce((SELECT c.row_id WHERE EXISTS (SELECT 1 FROM enrich_company_records r WHERE r.row_id = c.row_id)), (SELECT d.holder_row_id FROM enrich_company_duplicates d WHERE d.row_id = c.row_id)) AS own) o CROSS JOIN LATERAL (SELECT coalesce((SELECT x.took WHERE EXISTS (SELECT 1 FROM enrich_company_records r WHERE r.row_id = x.took)), (SELECT d.holder_row_id FROM enrich_company_duplicates d WHERE d.row_id = x.took)) AS own) f WHERE c.table_id = ANY (ARRAY(SELECT t.id FROM enrich_tables t WHERE t.client_tag = 'TAG' AND t.template = 'companies_v2')) AND c.column_key IN ('email_extraction_claygent', 'email_extraction_claygent_2') AND c.status IN ('done', 'skipped') AND c.value ? 'reused_search'; ROLLBACK;
   ```
 
 ### Facebook emails (C8, migration 167, 2026-12-18)
