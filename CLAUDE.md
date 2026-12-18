@@ -623,7 +623,7 @@ scripts/test-company-records.mjs           - Local checks: the key, its lists, t
 ```
 
 ```
-── Facebook emails (C8, 167 a placeholder number, 2026-12-18; see "Facebook emails (C8, migration 167, 2026-12-18)") ──
+── Facebook emails (C8, 167, 2026-12-18; see "Facebook emails (C8, migration 167, 2026-12-18)") ──
 supabase/migrations/167_facebook_found_by.sql - enrich_companies.found_by may say facebook, with its back-out
 scripts/lib/enrich/facebook.mjs            - Pure: Facebook page links and keys, name words, the city followed by its state, the rule over a search's results, the location check
 scripts/lib/enrich/anyapi.mjs              - The AnyAPI adapter: the two APIs and their price caps, the Idempotency-Key, the day's calls, the dollars, the pauses
@@ -9794,9 +9794,9 @@ and changes no outcome.
   again while the others wait for its answer. A 409, a 429 past its waits, a 5xx and no answer are errors the row
   tries again (the lost-send guard stops a cell after 2 sends with no answer); a 400 on a search is an error a person
   looks at.
-- **Migration 167** (`supabase/migrations/167_facebook_found_by.sql`; a placeholder number, renumbered to the next free
-  one at the push): `enrich_companies_found_by_check` takes `'facebook'`, NOT VALID under a 3 s lock wait, then
-  validated and checked. Widening only, idempotent. It stops with nothing changed unless the live check is 125's or
+- **Migration 167** (`supabase/migrations/167_facebook_found_by.sql`): `enrich_companies_found_by_check` takes
+  `'facebook'`, NOT VALID under a 3 s lock wait, then validated and checked. Widening only, idempotent. It stops
+  with nothing changed unless the live check is 125's or
   already 167's, validated or not: its guard ignores the " NOT VALID" Postgres writes on a check whose VALIDATE never
   ran (as 161's does), so running the file again after a cut-off VALIDATE (a timeout, a dropped session, a cancel), its
   own or its back-out's, completes it. Its header has the back-out, which refuses while any company says found by
@@ -9812,7 +9812,7 @@ and changes no outcome.
   1. **Before the push:** the gate (every suite under the shared lock with 166 and 167 applied for its run, `npx tsc
      --noEmit`, eslint on the changed files, `next build`, a scan of the added lines for client tags, names, emails,
      keys and local paths), and the owner's go on the design.
-  2. **Go 1: migration 167** (its real number then) in the SQL editor; check that the constraint shows `'facebook'`
+  2. **Go 1: migration 167** in the SQL editor; check that the constraint shows `'facebook'`
      and is validated (the statement below). Pure widening: safe before the code. If it is not validated, run the
      file again: it completes it. Until 167 is in, the sheet refuses to switch the step on.
   3. **Go 2: the push to main**, after C10's push (this branch sits on C10's commits). The web deploys by itself.

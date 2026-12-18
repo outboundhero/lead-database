@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Migration 167 (C8: enrich_companies.found_by may say 'facebook'; a
-// placeholder number) on the shared LOCAL test database (127.0.0.1 only),
-// until 167 is on main. Other sessions share the database and run main's
-// tests, so 167 is applied only for this branch's runs and backed out after,
-// under the same lock:
+// Migration 167 (C8: enrich_companies.found_by may say 'facebook') on the
+// shared LOCAL test database (127.0.0.1 only), until the shared database keeps
+// 167 applied. Other sessions share the database and run main's tests, so 167
+// is applied only for this branch's runs and backed out after, under the same
+// lock:
 //
 //   lockf -k <the local-db lock> sh -c 'node scripts/fixtures/migration-167.mjs apply &&
 //     node scripts/test-companies.mjs; node scripts/fixtures/migration-167.mjs back-out'
@@ -21,7 +21,7 @@
 // the states a cut-off run leaves (each check not validated), and refuses the
 // Facebook switch on the settings route while the check lacks 'facebook'.
 // Once 167 is on main, the local database keeps it like any other migration;
-// those checks keep using this file, so it stays (renamed with 167).
+// those checks keep using this file, so it stays.
 
 import pg from "pg";
 import { readFileSync } from "node:fs";
