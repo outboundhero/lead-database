@@ -46,6 +46,10 @@
 //   A1b (2026-12-12). Every list in full: placeLists and the plan views'
 //      placeList / excludePlaceList (never stored on a pull), and the pull
 //      panel's source: no list cut to "and N more"
+//   A1c, A6 (2026-12-19). New York City and The Bronx go out under both their
+//      names in company searches, included or left out; places counted and
+//      listed by entry, a note saying so, the groups and the 300 excluded
+//      values kept; the registry copy still keys each place once
 //   C10 (C8). Facebook emails, end to end on made-up companies with AnyAPI's
 //      stand-in (scripts/fixtures/anyapi-standin.mjs): a Maps listing's page
 //      (one page read, no search) and a searched page, each address checked in
@@ -573,6 +577,33 @@ async function partA(geo) {
     listsSrc.includes("Not sent to AI Ark ({fmt(total)})") && !listsSrc.includes("it has no value for them") && !/n\.into\.slice\(0, \d+\)/.test(listsSrc) &&
       !/and \{fmt\(errors\.length - 20\)\} more/.test(listsSrc) && listsSrc.includes("<LinkedinLists view={view} onCard />"));
 
+  section("A1c. New York City and The Bronx under both their names (2026-12-19)");
+  const NY = (city) => ({ ...(city ? { city } : {}), state: "NY", country: "US" });
+  const nyT = { include_locations: [NY("New York City"), IL("Springfield")], exclude_locations: [NY("Bronx")] };
+  const ny = buildCompanyRequests({ targeting: nyT, filters: null, geo });
+  check("company searches: New York City and an excluded Bronx go out under both names, Springfield as before",
+    JSON.stringify(ny.requests[0]?.account?.location?.any) ===
+      JSON.stringify({ include: ["New York City, New York", "New York, New York", "Springfield, Illinois"], exclude: ["The Bronx, New York", "Bronx, New York"] }),
+    JSON.stringify(ny.requests[0]?.account?.location));
+  check("  … places counted by entry and listed once (placeLists), with a note naming both names",
+    ny.report.locations.total === 2 && JSON.stringify(ny.report.excludeLocations) === JSON.stringify({ total: 1, sent: 1 }) &&
+      JSON.stringify(placeLists(nyT, geo)) === JSON.stringify({ include: ["New York City, New York", "Springfield, Illinois"], exclude: ["Bronx, New York"] }) &&
+      ny.notes.some((n) => n.startsWith(`"New York City, New York" also goes out as "New York, New York", and "The Bronx, New York" as "Bronx, New York", the way AI Ark often writes them`)),
+    JSON.stringify(ny.notes));
+  const nyMany = buildCompanyRequests({ targeting: { include_locations: [...Array.from({ length: 400 }, (_, i) => ({ city: `Town${i}`, state: "NY", country: "US" })), NY("New York City")] }, geo });
+  const nyGroups = nyMany.requests.map((q) => q.account.location.any.include);
+  check("  … the place groups still within 950 bytes and 300 values, every name once, 401 places counted",
+    nyGroups.length > 1 && nyGroups.every((g) => bytes(g) <= 950 && g.length <= 300) && nyGroups.flat().length === 402 && new Set(nyGroups.flat()).size === 402 &&
+      nyMany.report.locations.total === 401, JSON.stringify({ groups: nyGroups.map((g) => g.length), total: nyMany.report.locations.total }));
+  const nyOut = buildCompanyRequests({
+    targeting: { include_locations: [IL("Springfield")], exclude_locations: [NY("New York City"), ...Array.from({ length: 449 }, (_, i) => ({ city: `Out${i}`, state: "NY", country: "US" }))] }, geo,
+  });
+  const nyOutSent = nyOut.requests[0]?.account?.location?.any?.exclude ?? [];
+  check("  … 450 places left out with New York City first: 300 names sent, 299 places, and the note says so",
+    nyOutSent.length === 300 && nyOutSent.slice(0, 2).join("|") === "New York City, New York|New York, New York" &&
+      JSON.stringify(nyOut.report.excludeLocations) === JSON.stringify({ total: 450, sent: 299 }) &&
+      nyOut.notes.includes("Only the first 299 of 450 excluded places are sent; all are re-checked after the pull."), JSON.stringify(nyOut.report.excludeLocations));
+
   section("A2. People requests send the same bytes as before the refactor (cleaning ones with the competitors list since 2026-11-21)");
   for (const [i, f] of A2_FIXTURES.entries()) {
     const out = buildRequests({ targeting: f.targeting, people: f.people === "cleaning" ? CLEANING_DEFAULTS : f.people, geo: A2_GEO, cleaning: f.cleaning });
@@ -654,6 +685,15 @@ async function partA(geo) {
   check("... nor one with an office in an excluded place", !matchesCompanyFilters(rec({ headquarter: { city: "Springfield", state: "Illinois" }, locations: [{ city: "Normal", state: "IL" }] }), match, geo));
   check("... nor a government agency, for a cleaning client", !matchesCompanyFilters(rec({ headquarter: { city: "Springfield", state: "Illinois" } }, { type: "GOVERNMENT_AGENCY" }), match, geo));
   check("... nor one whose name holds an excluded word", !matchesCompanyFilters(rec({ headquarter: { city: "Springfield", state: "Illinois" } }, { name: "Springfield Janitorial" }), match, geo));
+  // AI Ark is sent New York City and The Bronx under both their names (2026-12-19); the registry copy keys each place once, unchanged.
+  const nyRules = { include_locations: [NY("New York City")], exclude_locations: [NY("Bronx")] };
+  const nyMatch = companyMatch({ targeting: nyRules, request: buildCompanyRequests({ targeting: nyRules, geo }).requests[0], geo });
+  const hqIn = (city, state, locations = []) => rec({ headquarter: { city, state, country: "United States" }, locations });
+  check("the free copy keys each place once though AI Ark gets both names: a head office written New York, New York or New York City, NY is in; one with an office in Bronx, NY, or in Brooklyn, is not",
+    JSON.stringify(nyMatch.include) === JSON.stringify(["US|NY|newyorkcity"]) && JSON.stringify(nyMatch.exclude) === JSON.stringify(["US|NY|thebronx"]) &&
+      matchesCompanyFilters(hqIn("New York", "New York"), nyMatch, geo) && matchesCompanyFilters(hqIn("New York City", "NY"), nyMatch, geo) &&
+      !matchesCompanyFilters(hqIn("New York", "New York", [{ city: "Bronx", state: "NY" }]), nyMatch, geo) && !matchesCompanyFilters(hqIn("Brooklyn", "New York"), nyMatch, geo),
+    JSON.stringify(nyMatch));
 
   section("A7. Phase 1's own steps are gone");
   check("no pick_emails or verify_emails action, and no v1 columns or prompts in company-template.mjs",

@@ -4,8 +4,9 @@
 // company-runs.mjs).
 //
 // The request reuses the people search's parts (filters.mjs): the places go
-// out the same way ("City, State", a state or a country, packed into groups AI
-// Ark is known to take), and the company filters are the same accountFilters()
+// out the same way ("City, State", a state or a country, New York City and The
+// Bronx under both their names, packed into groups AI Ark is known to take:
+// placesFor), and the company filters are the same accountFilters()
 // people searches send, so both kinds of pull ask for the same companies. There
 // are no job titles: one search per group of places.
 //
@@ -33,6 +34,7 @@ import {
   listTermsNote,
   MAX_REQUESTS,
   pack,
+  placesFor,
   PLACES_BYTES,
   VALUE_MAX,
 } from "./filters.mjs";
@@ -133,21 +135,10 @@ export function buildCompanyRequests({ targeting, filters = null, geo, cleaning 
     return { requests: [], report: { locations: { total: 0, sent: 0, requests: 0, examples: [], dropped: [] } }, notes, blockers, pullBlockers };
   }
 
-  const placesIn = [];
-  const dropped = [];
-  for (const e of Array.isArray(targeting.include_locations) ? targeting.include_locations : []) {
-    const r = placeString(e, geo);
-    if (r.value) placesIn.push(r.value);
-    else dropped.push({ entry: e, why: r.why });
-  }
-  const uniq = [...new Set(placesIn)];
-  const placesOut = [];
-  for (const e of Array.isArray(targeting.exclude_locations) ? targeting.exclude_locations : []) {
-    const r = placeString(e, geo);
-    if (r.value) placesOut.push(r.value);
-    else dropped.push({ entry: e, why: r.why, exclude: true });
-  }
-  const excludePlaces = [...new Set(placesOut)].slice(0, ARRAY_MAX);
+  // The places once each (what the plan counts), and every string they go out as (New York City under both names).
+  const { include, exclude, dropped, twice } = placesFor(targeting, geo);
+  const uniq = include.places;
+  const excludePlaces = exclude.sent.values;
 
   if (!uniq.length) blockers.push("The client's rules have no locations, so AI Ark would search everywhere. Add locations first.");
   if (uniq.length) {
@@ -156,10 +147,13 @@ export function buildCompanyRequests({ targeting, filters = null, geo, cleaning 
   if (uniq.some((s) => s.includes(","))) {
     notes.push(`Places are sent as "City, State". AI Ark's docs don't say how it reads a city with its state, so every company is re-checked against the client's area after the pull.`);
   }
+  if (twice) notes.push(twice);
   if (dropped.length) {
     notes.push(`${dropped.length} location ${dropped.length === 1 ? "entry was" : "entries were"} left out: ${dropped.slice(0, 3).map((d) => `${JSON.stringify(d.entry)} (${d.why})`).join("; ")}${dropped.length > 3 ? " …" : ""}`);
   }
-  if (placesOut.length > ARRAY_MAX) notes.push(`Only the first ${ARRAY_MAX} of ${placesOut.length} excluded places are sent; all are re-checked after the pull.`);
+  if (exclude.sent.places < exclude.places.length) {
+    notes.push(`Only the first ${exclude.sent.places} of ${exclude.places.length} excluded places are sent; all are re-checked after the pull.`);
+  }
 
   const acct = accountFilters({ targeting, filters: pickCompanyFilters(filters), cleaning, competitors });
   if (acct.list?.note) notes.push(acct.list.note);
@@ -171,7 +165,7 @@ export function buildCompanyRequests({ targeting, filters = null, geo, cleaning 
     notes.push(`${acct.tooLong.length} filter ${acct.tooLong.length === 1 ? "value is" : "values are"} over ${VALUE_MAX} characters and left out.`);
   }
 
-  const placeGroups = pack(uniq, PLACES_BYTES);
+  const placeGroups = pack(include.values, PLACES_BYTES);
   if (placeGroups.length > MAX_REQUESTS) {
     blockers.push(`These ${uniq.length.toLocaleString("en-US")} places would take ${placeGroups.length} searches, more than one pull can send (${MAX_REQUESTS}). Shorten the locations.`);
   }
@@ -202,7 +196,7 @@ export function buildCompanyRequests({ targeting, filters = null, geo, cleaning 
     requests,
     report: {
       locations: { total: uniq.length, sent: uniq.length, requests: requests.length, examples: uniq.slice(0, 6), dropped },
-      excludeLocations: { total: placesOut.length, sent: excludePlaces.length },
+      excludeLocations: { total: exclude.placed, sent: exclude.sent.places },
       excludeTerms: {
         total: acct.terms.length, sent: acct.termsCovered, standard: acct.standardTerms.length,
         ...(acct.list ? { list: acct.listAdded.length, checkedAfter: acct.checkedAfter.length } : {}),

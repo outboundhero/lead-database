@@ -239,7 +239,11 @@ export function keywordsFor(own, competitors = undefined) {
 
 // ── Places ──────────────────────────────────────────────────────────────────
 
-/** The text the AI Ark tab shows for an entry: what AI Ark is sent ("Spokane, Washington", "Ontario", "United States"). */
+/**
+ * The text the AI Ark tab shows for an entry: what AI Ark is sent ("Spokane, Washington", "Ontario", "United States"),
+ * one text an entry, which placeFromText reads back. New York City and The Bronx also go out under their other name
+ * (placeString's values); the plan's note says so.
+ */
 export function placeText(entry, geo) {
   const r = placeString(entry, geo);
   return r.value ?? JSON.stringify(canonEntry(entry));

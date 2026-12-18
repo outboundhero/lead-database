@@ -22,16 +22,17 @@
 //                   its saved AI Ark people filters; cleaning always on
 //
 // Excluded places go in every search with no way to split them, so a list
-// over what one search may hold is a blocker, never cut.
+// over what one search may hold is a blocker, never cut. Places go out as the
+// builders send them: New York City and The Bronx under both their names
+// (placesFor in filters.mjs), which count against that limit as sent.
 //
 // Registers the "linkedin" people source (by area).
 //
 // Plain JavaScript: the routes, the worker and the tests share it.
 
 import { ARRAY_MAX } from "./client.mjs";
-import { buildRequests, bytes, MAX_REQUESTS, PLACES_BYTES } from "./filters.mjs";
+import { buildRequests, bytes, MAX_REQUESTS, placesFor, PLACES_BYTES } from "./filters.mjs";
 import { buildCompanyRequests, pickCompanyFilters } from "./company-filters.mjs";
-import { placeString } from "./geo.mjs";
 import { LINKEDIN_LABELS } from "./linkedin-labels.mjs";
 import { CHECKED_AFTER, NOT_SEARCHED_FIX } from "./linkedin-settings.mjs";
 import { registerPeopleSource, trackOf } from "./people-requests.mjs";
@@ -78,13 +79,18 @@ function searchOf(effective) {
 /** The keywords AI Ark's request could not take (override O1): checked after the pull. */
 const checkedAfterOf = (k) => k.checkedAfter ?? [];
 
-/** The excluded places as AI Ark is sent them, and a blocker when they can't go in one search. */
+/**
+ * The excluded places once each (`sent`, as the plan counts them), and a blocker when every string they go out as
+ * (New York City and The Bronx under both their names: placesFor) can't go in one search.
+ */
 function excludedPlaces(effective, geo) {
-  const sent = [...new Set(searchOf(effective).exclude.map((e) => placeString(e, geo).value).filter(Boolean))];
+  const { exclude } = placesFor({ exclude_locations: searchOf(effective).exclude }, geo);
+  const sent = exclude.places;
   const blockers = [];
-  if (sent.length > ARRAY_MAX || bytes(sent) > EXCLUDE_PLACES_BYTES) {
+  if (exclude.values.length > ARRAY_MAX || bytes(exclude.values) > EXCLUDE_PLACES_BYTES) {
+    const names = exclude.values.length > sent.length ? ` (${fmt(exclude.values.length)} names: a place AI Ark is sent under two names counts twice)` : "";
     blockers.push(
-      `This client's ${fmt(sent.length)} LinkedIn places to leave out are more than one AI Ark search can hold (${fmt(EXCLUDE_PLACES_BYTES)} bytes, ${ARRAY_MAX} places), and they go in every search. Shorten them on the AI Ark tab.`
+      `This client's ${fmt(sent.length)} LinkedIn places to leave out${names} are more than one AI Ark search can hold (${fmt(EXCLUDE_PLACES_BYTES)} bytes, ${ARRAY_MAX} places), and they go in every search. Shorten them on the AI Ark tab.`
     );
   }
   return { sent, blockers };

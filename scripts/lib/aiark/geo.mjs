@@ -3,9 +3,10 @@
 // "country": "US"}). A place goes out as "Armonk, New York", with no country;
 // AI Ark documents no format for a city with its state. Read from geo_admin1,
 // supported_countries and location_aliases, the same reference the location
-// resolver uses.
+// resolver uses. A city an alias names goes out under both its names
+// (citySpellings: "New York City, New York" and "New York, New York").
 
-import { cityAlias } from "../city-aliases.mjs";
+import { CITY_ALIASES, cityAlias } from "../city-aliases.mjs";
 
 const clean = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 const fold = (v) => clean(v).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
@@ -48,7 +49,15 @@ export async function loadGeo(db) {
   return { stateName, stateCode, countryName, countryCode };
 }
 
-/** One client_targeting location entry as an AI Ark location string, or why it can't be one. */
+/**
+ * One client_targeting location entry as an AI Ark location string, or why it
+ * can't be one. `value` is the entry as written ("Armonk, New York", a state or
+ * a country): what the plans show and count, one place. `values` is every
+ * string the entry goes out as: `[value]`, or for a city an alias names both
+ * of its names (citySpellings), the reference's first.
+ *
+ * @returns {{ value: string, values: string[] } | { why: string }}
+ */
 export function placeString(entry, geo) {
   const country = clean(entry?.country).toUpperCase();
   const state = clean(entry?.state).toUpperCase();
@@ -56,10 +65,49 @@ export function placeString(entry, geo) {
   if (!country) return { why: "no country" };
   const countryName = geo.countryName.get(country);
   if (!countryName) return { why: `country ${country} is not a supported country` };
-  if (!state) return city ? { why: "a city without a state" } : { value: countryName };
+  if (!state) return city ? { why: "a city without a state" } : { value: countryName, values: [countryName] };
   const stateName = geo.stateName.get(`${country}|${state}`);
   if (!stateName) return { why: `unknown state ${state} in ${country}` };
-  return { value: city ? `${city}, ${stateName}` : stateName };
+  if (!city) return { value: stateName, values: [stateName] };
+  return { value: `${city}, ${stateName}`, values: citySpellings(country, state, city).map((c) => `${c}, ${stateName}`) };
+}
+
+/**
+ * The names a city in its state (codes, upper case) goes out under in an AI
+ * Ark or Clay search: the city as written, or for a place an alias of that
+ * state names (city-aliases.mjs) both of its names, the reference's first,
+ * whichever the entry is written with: "New York City" and "New York" in NY,
+ * "The Bronx" and "Bronx". AI Ark and Clay often write New York City "New
+ * York, New York", which a search for "New York City" alone can miss (the
+ * owner's call, 2026-12-19: send both). Only for a city: a state or a country
+ * goes out as before. Matching is unchanged: cityKeyIn reads both names as
+ * the one place.
+ *
+ * @param {string} country  code, upper case
+ * @param {string} state  code, upper case
+ * @param {string} city
+ * @returns {string[]}
+ */
+export function citySpellings(country, state, city) {
+  const key = cityKeyIn(country, state, city);
+  const a = CITY_ALIASES.find((x) => x.country === country && x.state === state && x.key === key);
+  return a ? [a.name, a.spelling] : [clean(city)];
+}
+
+/**
+ * What a plan says of the places it sends under two names (citySpellings), or
+ * null when none goes out so: each place's names as sent, the reference's
+ * first, and that it is still one place.
+ *
+ * @param {string[][]} spelled  the names each place goes out under (a place with one is left out)
+ * @param {string} to  who is sent them: "AI Ark" or "Clay"
+ */
+export function bothNamesNote(spelled, to) {
+  const pairs = [...new Map(spelled.filter((v) => v.length > 1).map((v) => [v.join("|"), v])).values()];
+  if (!pairs.length) return null;
+  const q = (s) => `"${s}"`;
+  const said = pairs.map((v, i) => `${q(v[0])} ${i ? "as" : "also goes out as"} ${v.slice(1).map(q).join(" and ")}`).join(", and ");
+  return `${said}, the way ${to} often writes ${pairs.length === 1 ? "it: one place" : "them: one place each"}, searched or left out under both names.`;
 }
 
 /**

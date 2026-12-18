@@ -25,6 +25,9 @@
 //     and (company_type is_null or company_type not_in (...))       Government Agency, Self Employed
 //     and (description is_null or not (description contains (...)))  excluded keywords
 //     and clay.exclude_company_identifiers((...))                    domains the client holds
+// A city goes in as its entry writes it, and New York City and The Bronx under
+// both their names (city in ("New York City", "New York"); placeUnits), as Clay
+// often writes them; the plan lists each place once and says so in a note.
 // A company with an empty field is kept (is_null), as AI Ark kept them: Clay
 // does not document how not and not_in treat empty fields. `contains` is a
 // whole-word match, so a keyword holding a shorter one already sent adds
@@ -50,6 +53,7 @@ import { createHash } from "node:crypto";
 import { getDomain } from "tldts";
 import { clayFiltersOf } from "../aiark/clay-lists.mjs";
 import { CLEANING_DEFAULTS, condensePhrases } from "../aiark/filters.mjs";
+import { bothNamesNote, citySpellings } from "../aiark/geo.mjs";
 import { NOT_SEARCHED_FIX } from "../aiark/linkedin-settings.mjs";
 import { ROLE_ORDER, titlesByRole } from "../aiark/linkedin-requests.mjs";
 import { hostProblem } from "./companies.mjs";
@@ -161,14 +165,17 @@ function sizeConjunct(bands, unknownToo, prefix = "") {
  * spelling (the country from the geo reference's names, checked against
  * Clay's list: an office's countries for companies, a person's own for people;
  * the state's full name); a place Clay can't be asked for goes to `notSent`
- * with why.
+ * with why. A city an alias names goes out under both its names ("New York
+ * City" and "New York": citySpellings in ../aiark/geo.mjs): its unit lists it
+ * once as its entry writes it (what the plan shows), and `spellings` gives
+ * every name it is sent under (only on a unit holding such a city).
  *
  * @param {Array<{ country: string, state?: string, city?: string }>} entries
  * @param {{ countryName: Map<string, string>, stateName: Map<string, string> }} geo
  * @param {{ person?: boolean }} [opts]  person: the countries a person's location_country takes
  */
 export function placeUnits(entries, geo, { person = false } = {}) {
-  /** @type {Array<{ country: string, state?: string, cities?: string[] }>} */
+  /** @type {Array<{ country: string, state?: string, cities?: string[], spellings?: Record<string, string[]> }>} */
   const units = [];
   const notSent = [];
   const byKey = new Map();
@@ -214,12 +221,20 @@ export function placeUnits(entries, geo, { person = false } = {}) {
       units.push(u);
     }
     if (!u.cities.includes(city)) u.cities.push(city);
+    const names = citySpellings(cc, sc, city);
+    if (names.length > 1) u.spellings = { ...u.spellings, [city]: names };
   }
   // A whole country or state holds its own cities and states: those are not sent twice.
   const whole = (country, state = null) => units.some((u) => u.country === country && !u.cities && (state === null ? !u.state : !u.state || u.state === state));
   const kept = units.filter((u) => (u.cities ? !whole(u.country, u.state) : u.state ? !whole(u.country) : true));
   return { units: kept, notSent };
 }
+
+/** A city unit's cities as its query sends them: each under every name it goes out as (placeUnits' spellings), once. */
+const citiesOut = (u) => uniq((u.cities ?? []).flatMap((c) => u.spellings?.[c] ?? [c]));
+
+/** The plan's note on the cities these units send under both names (bothNamesNote), or null. */
+const twiceNote = (units) => bothNamesNote(units.flatMap((u) => Object.values(u.spellings ?? {})), "Clay");
 
 /** One country's units as a predicate on an office (country_name, state_or_province, city). */
 function officePredicate(units) {
@@ -237,7 +252,7 @@ function officePredicate(units) {
       continue;
     }
     const states = list.map((u) =>
-      u.cities ? `(state_or_province = ${clayValue(u.state)} and city in ${listOf(u.cities.map(clayValue))})` : `state_or_province = ${clayValue(u.state)}`
+      u.cities ? `(state_or_province = ${clayValue(u.state)} and city in ${listOf(citiesOut(u).map(clayValue))})` : `state_or_province = ${clayValue(u.state)}`
     );
     ors.push(states.length === 1 ? `${c} and ${states[0]}` : `${c} and (${states.join(" or ")})`);
   }
@@ -391,6 +406,8 @@ export function companyQueryPlan({ effective, geo, held = [], queryChars = QUERY
   if (search.replaced?.length) {
     notes.push(`${fmt(search.replaced.length)} state or country ${search.replaced.length === 1 ? "place is" : "places are"} searched only where ${effective.tag}'s sending rules reach inside it.`);
   }
+  const twice = twiceNote([...inc.units, ...exc.units]);
+  if (twice) notes.push(twice);
 
   const exclPlaces = hqIn(exc.units);
   const conjunctsFor = (units) =>
@@ -610,7 +627,7 @@ function personPredicate(units) {
       continue;
     }
     const states = list.map((u) =>
-      u.cities ? `(location_state = ${clayValue(u.state)} and location_city in ${listOf(u.cities.map(clayValue))})` : `location_state = ${clayValue(u.state)}`
+      u.cities ? `(location_state = ${clayValue(u.state)} and location_city in ${listOf(citiesOut(u).map(clayValue))})` : `location_state = ${clayValue(u.state)}`
     );
     ors.push(states.length === 1 ? `${c} and ${states[0]}` : `${c} and (${states.join(" or ")})`);
   }
@@ -783,6 +800,8 @@ export function peopleQueryPlan({ effective, geo, tracks = null, held = [], quer
   if (search.replaced?.length) {
     notes.push(`${fmt(search.replaced.length)} state or country ${search.replaced.length === 1 ? "place is" : "places are"} searched only where ${tag}'s sending rules reach inside it.`);
   }
+  const twice = twiceNote([...inc.units, ...exc.units]);
+  if (twice) notes.push(twice);
   const exclPlaces = personPredicate(exc.units);
 
   const blockOf = (titles) =>

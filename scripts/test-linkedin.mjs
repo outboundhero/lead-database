@@ -35,6 +35,9 @@
 //      rails: with linkedin_sources off, the AI Ark tab, company pulls, people
 //      runs, pushes and exports behave exactly as before 128
 //   R. (Builder L2) the routes and their refusals
+//   A6 (2026-12-19): New York City and The Bronx go out under both their
+//      names in LinkedIn company and people searches, included or left out;
+//      the excluded places' limit counts every name sent, the places by entry
 //   Q. (migration 147) each client's own Clay search lists: AI Ark's industry
 //      list and LinkedIn's renames, a search rebuilt from a made-up copy, its
 //      lists as AI Ark filters (what can't be sent named), the resolver and the
@@ -399,6 +402,29 @@ function partA() {
   const longOut = Array.from({ length: 80 }, (_, i) => place(`Quuxburg Number ${i}`));
   const tooMany = linkedinCompanyRequests({ effective: resolveLinkedin({ tag: "LITEST_A", kind: "companies", row: { ...row, exclude_locations: longOut }, targeting: rules, starter, saved: null }), geo: GEO });
   check("excluded places over what one search holds: blocked, never cut", tooMany.requests.length === 0 && tooMany.blockers.some((b) => /to leave out are more than one AI Ark search can hold/.test(b)) && bytes(longOut.map((e) => placeText(e, GEO))) > EXCLUDE_PLACES_BYTES);
+  // New York City and The Bronx go out under both their names (2026-12-19), as the AI Ark tab's builders send them.
+  const NY_GEO = { ...GEO, stateName: new Map([...GEO.stateName, ["US|NY", "New York"]]), stateCode: new Map([...GEO.stateCode, ["US|new york", "NY"], ["US|ny", "NY"]]) };
+  const nyRules = { include_locations: [place("New York City", "NY"), place("Quuxville")], exclude_locations: [], version: "rules-ny" };
+  const nyOf = (kind, over = {}) => resolveLinkedin({
+    tag: "LITEST_A", kind, targeting: nyRules, starter, saved: null, clientType: "Non-Cleaning",
+    row: { ...row, kind, include_locations: [place("New York City", "NY"), place("Quuxville")], exclude_locations: [place("Bronx", "NY")], ...over },
+  });
+  const nyCo = linkedinCompanyRequests({ effective: nyOf("companies"), geo: NY_GEO });
+  const nyPe = linkedinPeopleRequests({ effective: nyOf("people"), geo: NY_GEO });
+  const wantNy = JSON.stringify({ include: ["New York City, New York", "New York, New York", "Quuxville, Zedland"], exclude: ["The Bronx, New York", "Bronx, New York"] });
+  check("LinkedIn company and people searches send New York City and an excluded Bronx under both names; the places counted by entry, with the builders' note",
+    nyCo.blockers.length === 0 && JSON.stringify(nyCo.requests[0]?.account?.location?.any) === wantNy && nyPe.requests.length > 0 &&
+      nyPe.requests.every((b) => JSON.stringify(b.contact.location.any) === wantNy) && nyCo.report.locations.total === 2 && nyCo.report.linkedin.excludePlacesSent === 1 &&
+      [nyCo, nyPe].every((x) => x.notes.some((n) => n.startsWith(`"New York City, New York" also goes out as "New York, New York", and "The Bronx, New York" as "Bronx, New York"`))),
+    JSON.stringify({ co: nyCo.requests[0]?.account?.location, b: nyCo.blockers, notes: nyCo.notes }));
+  // 38 made-up places and New York City would fit one search under one name each (939 bytes); its second name takes them past 950.
+  const fill = Array.from({ length: 38 }, (_, i) => place(`Quuxburg ${String(i).padStart(3, "0")}`));
+  const oneName = [...fill.map((e) => placeText(e, NY_GEO)), "New York City, New York"];
+  const nyFull = linkedinCompanyRequests({ effective: nyOf("companies", { include_locations: [place("Quuxville")], exclude_locations: [...fill, place("New York City", "NY")] }), geo: NY_GEO });
+  check("  … the excluded places' limit counts every name sent: one name each would fit, both don't, so blocked, counting 39 places and 40 names",
+    bytes(oneName) <= EXCLUDE_PLACES_BYTES && bytes([...oneName, "New York, New York"]) > EXCLUDE_PLACES_BYTES && nyFull.requests.length === 0 &&
+      nyFull.blockers.some((b) => b.startsWith("This client's 39 LinkedIn places to leave out (40 names: a place AI Ark is sent under two names counts twice) are more than one AI Ark search can hold")),
+    JSON.stringify({ bytes: bytes(oneName), blockers: nyFull.blockers }));
   check("the starter list not loaded: blocked", linkedinPeopleRequests({ effective: { ...noStarter, kind: "people" }, geo: GEO }).requests.length === 0);
   const kept = linkedinRunFilters(people);
   check("what a run keeps: the places searched and those not, the keywords sent, checked after and the whole union, the version",

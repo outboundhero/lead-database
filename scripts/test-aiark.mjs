@@ -54,6 +54,13 @@
 // used; B20 (rolled back) startRun and the weekly top-up's preparePull with the
 // "Clay lists in AI Ark searches" switch off (as before), on, and on under a
 // save, and a pull refused when the lists changed since the page loaded them.
+//
+// A1c (2026-12-19, no database): a New York City or The Bronx entry goes out
+// under both its names ("New York City, New York" and "New York, New York"),
+// included or left out, written either way; a state, any other city, Texas'
+// New York and Manhattan as before; places counted by entry, a note saying so,
+// entries that can't be placed reported as before, the place groups within AI
+// Ark's limits and the excluded places cut whole at its 300 values.
 
 import pg from "pg";
 import ts from "typescript";
@@ -70,7 +77,7 @@ import { buildCompanyRequests } from "./lib/aiark/company-filters.mjs";
 import { CLEANING_EXCLUDE_KEYWORDS } from "./lib/aiark/cleaning-filters.mjs";
 import { RUN_COLUMNS } from "./lib/aiark/columns.mjs";
 import { addState, autoAddConfig, beginAdd, emailFound, EXTRA_FIELDS, finishAdd, headcount, IMPORT_COLUMNS, importRow, names, pullsToAdd, requestAdd } from "./lib/aiark/add.mjs";
-import { cityKey, findState } from "./lib/aiark/geo.mjs";
+import { cityKey, citySpellings, findState } from "./lib/aiark/geo.mjs";
 import { ck } from "./lib/lead-places.mjs";
 import { advanceOneRun, aiArkFor, createRun, PART_MAX, partMax, runDue, webhookFor } from "./lib/aiark/runs.mjs";
 import { planLists } from "./lib/aiark/list-set.mjs";
@@ -189,6 +196,67 @@ function sizeUnknownFilters(t, geo) {
       say({ ...ready, size_check: big, rule_match: "bar" }) === "Outside the company size");
 }
 
+/** A1c. New York City and The Bronx go out under both their names (the owner's call, 2026-12-19). */
+function bothNamesChecks(geo) {
+  section("A1c. New York City and The Bronx under both their names");
+  const NY = (city) => ({ ...(city ? { city } : {}), state: "NY", country: "US" });
+  const send = (targeting) => buildRequests({ targeting, people: TEST_PEOPLE, geo });
+  const loc = (r) => r.requests[0]?.contact?.location?.any;
+  check("citySpellings: New York City and The Bronx under both names, written either way, the reference's first; any other city as written",
+    JSON.stringify(["New York City", "new york", "The Bronx", "BRONX"].map((c) => citySpellings("US", "NY", c))) ===
+      JSON.stringify([["New York City", "New York"], ["New York City", "New York"], ["The Bronx", "Bronx"], ["The Bronx", "Bronx"]]) &&
+      JSON.stringify([citySpellings("US", "TX", "New York"), citySpellings("US", "NY", "Manhattan"), citySpellings("US", "NY", "Armonk")]) === JSON.stringify([["New York"], ["Manhattan"], ["Armonk"]]));
+  const t = { include_locations: [NY("New York City"), NY("Bronx"), NY("Armonk"), { state: "CT", country: "US" }], exclude_locations: [NY("Bedford")], exclude_terms: ["bar"], commercial_cleaning: true };
+  const r = send(t);
+  check("an NYC entry, and a Bronx entry written Bronx, go out under both names; Armonk, a state and the excluded Bedford as before",
+    r.requests.length === 1 && JSON.stringify(loc(r)) === JSON.stringify({
+      include: ["New York City, New York", "New York, New York", "The Bronx, New York", "Bronx, New York", "Armonk, New York", "Connecticut"], exclude: ["Bedford, New York"],
+    }), JSON.stringify(loc(r)));
+  check("  … the report counts places by entry (4) and lists each once as its entry writes it, as placeLists does",
+    r.report.locations.total === 4 && r.report.locations.sent === 4 &&
+      JSON.stringify(r.report.locations.examples) === JSON.stringify(["New York City, New York", "Bronx, New York", "Armonk, New York", "Connecticut"]) &&
+      JSON.stringify(placeLists(t, geo)) === JSON.stringify({ include: r.report.locations.examples, exclude: ["Bedford, New York"] }), JSON.stringify(r.report.locations));
+  const note = r.notes.find((n) => n.includes("also goes out as"));
+  check("  … and a note says in plain words that both names go out, each one place",
+    note === `"New York City, New York" also goes out as "New York, New York", and "The Bronx, New York" as "Bronx, New York", the way AI Ark often writes them: one place each, searched or left out under both names.`, note);
+  const ex = send({ include_locations: [NY("Armonk"), NY(null)], exclude_locations: [NY("New York")] });
+  check("an excluded NYC written New York is left out under both names; the state New York and Armonk as before",
+    JSON.stringify(loc(ex)) === JSON.stringify({ include: ["Armonk, New York", "New York"], exclude: ["New York City, New York", "New York, New York"] }) &&
+      JSON.stringify(ex.report.excludeLocations) === JSON.stringify({ total: 1, sent: 1 }) &&
+      ex.notes.some((n) => n.startsWith(`"New York City, New York" also goes out as "New York, New York", the way AI Ark often writes it: one place,`)), JSON.stringify({ loc: loc(ex), notes: ex.notes }));
+  const written = send({ include_locations: [NY("New York")] });
+  check("an NYC entry written New York goes out under both names, the reference's first, and is listed and counted once as written",
+    JSON.stringify(loc(written)?.include) === JSON.stringify(["New York City, New York", "New York, New York"]) && written.report.locations.total === 1 &&
+      JSON.stringify(written.report.locations.examples) === JSON.stringify(["New York, New York"]) && JSON.stringify(placeLists({ include_locations: [NY("New York")] }, geo).include) === JSON.stringify(["New York, New York"]));
+  const odd = send({ include_locations: [NY("New York City"), { city: "Bronx", country: "US" }], exclude_locations: [{ city: "New York", state: "ZZ", country: "US" }] });
+  check("an entry that can't be placed is reported and not sent, as before, whatever its city (a Bronx with no state, a New York in an unknown state)",
+    JSON.stringify(odd.report.locations.dropped) === JSON.stringify([
+      { entry: { city: "Bronx", country: "US" }, why: "a city without a state" }, { entry: { city: "New York", state: "ZZ", country: "US" }, why: "unknown state ZZ in US", exclude: true },
+    ]) && odd.notes.some((n) => n.startsWith("2 location entries were left out")) && JSON.stringify(loc(odd)) === JSON.stringify({ include: ["New York City, New York", "New York, New York"] }),
+    JSON.stringify({ dropped: odd.report.locations.dropped, loc: loc(odd) }));
+  const plain = send({ include_locations: [NY("Armonk"), NY(null), { city: "New York", state: "TX", country: "US" }, NY("Manhattan")] });
+  check("no NYC or Bronx entry: one name each, as before, and no such note (Texas' New York and Manhattan are not New York City)",
+    JSON.stringify(loc(plain)?.include) === JSON.stringify(["Armonk, New York", "New York", "New York, Texas", "Manhattan, New York"]) && !plain.notes.some((n) => n.includes("also goes out as")));
+  const towns = (n, stem) => Array.from({ length: n }, (_, i) => NY(`${stem} ${i}`));
+  const big = send({ include_locations: [...towns(60, "Madeupville"), NY("New York City"), ...towns(60, "Madeupburg")] });
+  const groups = big.requests.map((q) => q.contact.location.any.include);
+  check("packed with the second name: every group within 950 bytes and 300 values, every name sent once, 121 places counted",
+    groups.length > 1 && groups.every((g) => Buffer.byteLength(JSON.stringify(g)) <= 950 && g.length <= 300) && groups.flat().length === 122 &&
+      new Set(groups.flat()).size === 122 && groups.flat().includes("New York, New York") && big.report.locations.total === 121,
+    JSON.stringify({ groups: groups.map((g) => g.length), total: big.report.locations.total }));
+  const cut = send({ include_locations: [NY("Armonk")], exclude_locations: [...towns(150, "Outville"), NY("New York City"), ...towns(149, "Outburg")] });
+  const cutOut = loc(cut)?.exclude ?? [];
+  check("300 excluded places with NYC among them: whole places within AI Ark's 300 values (299 places, 300 names), the last one not sent and said so",
+    cutOut.length === 300 && cutOut.includes("New York, New York") && !cutOut.includes("Outburg 148, New York") &&
+      JSON.stringify(cut.report.excludeLocations) === JSON.stringify({ total: 300, sent: 299 }) &&
+      cut.notes.includes("Only the first 299 of 300 excluded places are sent; all are re-checked after the pull."), JSON.stringify({ n: cutOut.length, report: cut.report.excludeLocations }));
+  const edge = send({ include_locations: [NY("Armonk")], exclude_locations: [...towns(299, "Outville"), NY("New York City")] });
+  check("  … NYC as the 300th: both its names left off, never one alone, and the note says 299 of 300",
+    (loc(edge)?.exclude ?? []).length === 299 && !(loc(edge)?.exclude ?? []).some((s) => s.startsWith("New York")) &&
+      JSON.stringify(edge.report.excludeLocations) === JSON.stringify({ total: 300, sent: 299 }) && !edge.notes.some((n) => n.includes("also goes out as")) &&
+      edge.notes.includes("Only the first 299 of 300 excluded places are sent; all are re-checked after the pull."));
+}
+
 async function partA(geo) {
   section("A1. Filter mapper");
   const t = {
@@ -247,6 +315,7 @@ async function partA(geo) {
   check("  … and the plan says so if one reaches it", buildRequests({ targeting: t, people: { ...CLEANING_DEFAULTS, titles: ["Owner", long] }, geo }).notes.some((n) => n.includes("over 120 characters")));
 
   sizeUnknownFilters(t, geo);
+  bothNamesChecks(geo);
 
   section("A2. AI Ark client: every documented answer");
   const scripted = (seq) => {
