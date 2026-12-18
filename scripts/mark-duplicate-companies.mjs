@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 // mark-duplicate-companies.mjs: today's duplicates (C6, migration 164, build
-// stage 7). Rows of a client's Companies (pipeline) table worked before the
-// "Duplicate of" step was on, grouped by the company key (the same name, city
-// and state; the no-name and no-place forms) and marked as the step marks
-// them. The rules are in scripts/lib/enrich/duplicate-backfill.mjs.
+// stage 7), under the street rule (option B, 2026-12-18: rows at two or more
+// different streets are different companies). Rows of a client's Companies
+// (pipeline) table worked before the "Duplicate of" step was on, grouped into
+// companies (the same name, city and state at the same street; a row with no
+// street joins the name's only street there, and with two or more streets the
+// rows with no street are a company of their own; the no-name and no-place
+// forms as before) and marked as the step marks them. The rules are in
+// scripts/lib/enrich/duplicate-backfill.mjs and company-street.mjs.
 //
 //   node --env-file=.env.local scripts/mark-duplicate-companies.mjs [--client=ABC,XYZ] [--review-out=<file>] [--verdicts=<file>] [--verbose]
 //   node --env-file=.env.local scripts/mark-duplicate-companies.mjs --apply [--client=ABC,XYZ] [--verdicts=<file>]
@@ -11,44 +15,60 @@
 //
 // The dry run (the default) reads every worked row in read-only transactions
 // (SET LOCAL only, never a session SET), keys each with the worker's lists
-// (the shared websites counted now, as --apply's refresh will count them) and
-// prints what --apply would do: the groups, the rows it would mark (how many
-// pass the client's rules, how many are listed today and would be unlisted),
-// the rows with no city or state matched by name and website, the rows left
-// to the live step (queued, running or held), the riskiest merges (two or
-// more websites of their own at two or more streets; listed rows folding into
-// an own row with another website, or none; rows of another company listed on
-// a listing key a duplicate gives up), and the contacts that would move to
-// their company's own row (build stage 10: General and People emails under
-// the rows it would mark, how many are usable and new, so promotable once the
-// own row is listed, and how many are at the duplicate's own website where
-// the own row has another). Nothing is written to the database.
+// (the shared websites counted now, as --apply's refresh will count them),
+// reads its street from its office cell, and prints what --apply would do:
+// the groups, the rows it would mark (how many pass the client's rules, how
+// many are listed today and would be unlisted), the rows with no city or
+// state matched by name and website, the street rule's counts (the streets,
+// the street companies, the rows with no street joined to their name's one
+// street, the companies with no street where the name has two or more
+// streets, the names the 12-16 rule made one company that are now kept apart,
+// the rows in no company), the rows left to the live step (queued, running
+// or held; their office cell not done; left by the self-check, expected 0),
+// the riskiest merges (two or more websites of their own in one company;
+// listed rows folding into an own row with another website, or none; rows of
+// another company listed on a listing key a duplicate gives up), and the
+// contacts that would move to their company's own row (build stage 10:
+// General and People emails under the rows it would mark, how many are usable
+// and new, so promotable once the own row is listed, and how many are at the
+// duplicate's own website where the own row has another). Nothing is written
+// to the database.
 //
 // --review-out  writes the 50-group review file there (a CSV, one line per
-//               row, a blank your_verdict). It must be outside this public
-//               repository: it names clients. The sample over-samples the
-//               riskiest merges, on a fixed seed (--seed to change it).
+//               row: its street and street key, the company's record key in
+//               "company", a blank your_verdict). It must be outside this
+//               public repository: it names clients. The sample over-samples
+//               the street rule's riskiest merges, on a fixed seed (--seed to
+//               change it).
 // --verdicts    the reviewed file: "no" on a line takes that row out of its
-//               group, "all different" splits the whole group (blank or yes:
-//               the same company). The dry run shows what they change; --apply
-//               writes them to enrich_company_splits first. Any other word
-//               stops the run, with its line.
+//               name in that town (a row split), "all different" takes every
+//               row of that company out (a row split each, never the whole
+//               key; blank or yes: the same company). The dry run shows what
+//               they change; --apply writes them to enrich_company_splits
+//               first. Any other word stops the run, with its line, and so
+//               does a file drawn before the street rule (no "company"
+//               column): exit 2, nothing written.
 // --apply       only with the owner's go after the review. It refuses (exit 2)
-//               until the enrichment worker running lists company_records and
+//               until the enrichment worker running lists company_records,
 //               general_search (the switch also lets a company's rows share
-//               its recorded email search), while a Companies table in scope
-//               lacks the "Duplicate of" column (run the recompile first), and
-//               while the database and
-//               its WAL take company_pipeline.bulk_write_limit_gib (118 GiB) or
-//               more; it looks again between pages and stops there. Then:
-//               refreshes the shared websites, writes the verdicts, claims each
-//               company's own row (live claims win), switches the check on for
-//               the clients and waits 35 s (--settle-seconds) for the worker to
-//               read it, marks the duplicates (done, waiting or error rows; a
-//               row being worked is left to the live step), moves each marked
-//               row's contacts under its own row, relists, and makes one
-//               catch-up pass. Nothing is deleted. Run it again about an hour
-//               later: it changes only rows finished in between.
+//               its recorded email search) and company_records_street (the
+//               street rule), while a Companies table in scope lacks the
+//               "Duplicate of" column or its street input (run the recompile
+//               first), and while the database and its WAL take
+//               company_pipeline.bulk_write_limit_gib (118 GiB) or more; it
+//               looks again between pages and stops there. Then: refreshes the
+//               shared websites, writes the verdicts, claims each company's own
+//               row under its base's lock (the live claim's: a name, or a
+//               website, in a town; a base whose records changed since the
+//               scan is left to the live step; live claims win), switches the
+//               check on for the clients and waits 35 s (--settle-seconds) for
+//               the worker to read it, marks the duplicates (done, waiting or
+//               error rows, each only when the live step's decision on its
+//               base as it now is says the same; a row being worked is left to
+//               the live step), moves each marked row's contacts under its own row,
+//               relists, and makes one catch-up pass. Nothing is deleted. Run it
+//               again about an hour later: it changes only rows finished in
+//               between.
 // --undo        switches the check off (for --client, those clients only),
 //               puts each untouched mark of this script back (its outcome and
 //               listing, no row queued, nothing paid), clears the rest and
@@ -68,7 +88,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { COMPANY_RECORDS_CAPABILITY, DUPLICATE_COLUMN } from "./lib/enrich/company-records.mjs";
+import { COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATE_COLUMN } from "./lib/enrich/company-records.mjs";
 import {
   applyBackfill, BACKFILL_NOTE, contactsToMove, copiedAnswerRows, dryRunLists, insideRepo, movedContacts, parseVerdicts, planClient, readRecords,
   REVIEW_SEED, reviewCsv, reviewDetails, reviewSample, scanRows, totals, undoBackfill, withSplits,
@@ -170,10 +190,12 @@ async function dryRunOrApply() {
       console.log(`Stopped: the review file's verdicts can't all be read:\n  ${verdicts.bad.join("\n  ")}\nNothing written.`);
       return 2;
     }
-    console.log(`The review file's verdicts: ${verdicts.splits.length} split(s) (${verdicts.splits.filter((s) => s.rowId === "0").length} of a whole group).`);
+    console.log(`The review file's verdicts: ${verdicts.splits.length} row split(s) (${verdicts.splits.filter((s) => s.why === "all different").length} for ` +
+      "companies all different).");
   }
+  // A table is ready with the "Duplicate of" column and its street input (the street rule reads the row's street).
   const { rows: tables } = await pool.query(
-    `SELECT t.client_tag, EXISTS (SELECT 1 FROM enrich_columns c WHERE c.table_id = t.id AND c.key = $2) AS has_column
+    `SELECT t.client_tag, EXISTS (SELECT 1 FROM enrich_columns c WHERE c.table_id = t.id AND c.key = $2 AND c.inputs ? 'street') AS has_column
        FROM enrich_tables t WHERE t.template = 'companies_v2' AND ($1::text[] IS NULL OR t.client_tag = ANY($1::text[]))`,
     [tags, DUPLICATE_COLUMN]
   );
@@ -200,16 +222,24 @@ async function dryRunOrApply() {
         `${t.noPlaceGrouped ? `, ${fmt(t.noPlaceGrouped)} more among themselves` : ""}.`
     );
     console.log(
+      `  The street rule: ${fmt(t.bases)} bases (a name, or a website, in a town); ${fmt(t.streets)} streets; ${fmt(t.streetCompanies)} street companies; ` +
+        `${fmt(t.joined)} rows with no street joined to their base's one street; ${fmt(t.noStreetCompanies)} companies with no street in bases with two or ` +
+        `more streets; ${fmt(t.apart)} bases the 12-16 rule merged are now kept apart; ${fmt(t.free)} rows in no company (they don't pass the client's ` +
+        "rules, and no row that does is in their company: never marked)."
+    );
+    console.log(
       `  Already marked: ${fmt(t.already)}. Left to the live step (they check themselves when worked): ${fmt(t.left?.queued)} queued, ` +
-        `${fmt(t.left?.running)} running, ${fmt(t.left?.held)} held. Groups with no row that passes the client's rules (nothing marked): ` +
-        `${fmt(t.noOwnGroups)}. Rows with no company key: ${fmt(t.noKey)}.`
+        `${fmt(t.left?.running)} running, ${fmt(t.left?.held)} held; ${fmt(t.noOffice)} rows whose office cell is not done` +
+        `${t.officeHeld ? ` (${fmt(t.officeHeld)} bases left whole: such a row holds one of their records)` : ""}; ${fmt(t.selfCheck)} rows left by the ` +
+        `self-check (expected 0)${t.selfCheckBases ? ` in ${fmt(t.selfCheckBases)} bases` : ""}. Groups with no row that passes the client's rules ` +
+        `(nothing marked): ${fmt(t.noOwnGroups)}. Rows with no company key: ${fmt(t.noKey)}.`
     );
     console.log(
       `  Company records: ${fmt(t.claims)} to claim, ${fmt(t.replaced)} to replace, ${fmt(t.releases)} to drop. Marked before but not a duplicate now ` +
         `(queued to check again): ${fmt(t.stale)}.`
     );
     console.log(
-      `  Riskiest merges: ${fmt(t.riskyGroups)} groups have two or more websites of their own at two or more streets (${fmt(t.riskyListed)} with two or more ` +
+      `  Riskiest merges: ${fmt(t.riskyGroups)} companies have two or more websites of their own (${fmt(t.riskyListed)} with two or more ` +
         `listed rows). Of the ${fmt(t.unlisted)} listed rows that would be unlisted, ${fmt(t.unlistedOwnOtherSite)} fold into an own row with another website ` +
         `of its own and ${fmt(t.unlistedOwnNoSite)} into one with none. On the listing keys they give up, ${fmt(t.relistOwn)} rows of the same company and ` +
         `${fmt(t.relistOther)} of another company would be listed.`
@@ -223,7 +253,8 @@ async function dryRunOrApply() {
         "are at the duplicate's own website where its own row has another."
     );
     if (unready.length) {
-      console.log(`  ${fmt(unready.length)} Companies table(s) lack the "Duplicate of" column: --apply refuses until the recompile (scripts/recompile-pipeline-tables.mjs).`);
+      console.log(`  ${fmt(unready.length)} Companies table(s) lack the "Duplicate of" column or its street input: --apply refuses until the recompile ` +
+        "(scripts/recompile-pipeline-tables.mjs --apply --kinds=companies).");
     }
     if (opts["review-out"]) {
       const sample = reviewSample(plans.flatMap((p) => p.groups.map((g) => ({ ...g, tag: p.tag }))), { seed });
@@ -237,9 +268,10 @@ async function dryRunOrApply() {
     return 0;
   }
 
-  // --apply: the checks first. The worker runs the "Duplicate of" step, and the 3-month general email rule the switch
-  // lets a company's rows share.
-  for (const [capability, what] of [[COMPANY_RECORDS_CAPABILITY, 'the "Duplicate of" step'], [GENERAL_SEARCH_CAPABILITY, "the 3-month general email rule"]]) {
+  // --apply: the checks first. The worker runs the "Duplicate of" step by the street rule, and the 3-month general email
+  // rule the switch lets a company's rows share.
+  for (const [capability, what] of [[COMPANY_RECORDS_CAPABILITY, 'the "Duplicate of" step'], [GENERAL_SEARCH_CAPABILITY, "the 3-month general email rule"],
+    [COMPANY_STREET_CAPABILITY, "the street rule"]]) {
     const w = await workerHasCapability(pool, capability, { what });
     console.log(w.text);
     if (!w.ok) return 2;
@@ -249,8 +281,8 @@ async function dryRunOrApply() {
     return 2;
   }
   if (unready.length) {
-    console.log(`Stopped: ${fmt(unready.length)} Companies table(s) lack the "Duplicate of" column (${unready.slice(0, 20).join(", ")}${unready.length > 20 ? ", ..." : ""}): ` +
-      "run scripts/recompile-pipeline-tables.mjs --apply first. Nothing written.");
+    console.log(`Stopped: ${fmt(unready.length)} Companies table(s) lack the "Duplicate of" column or its street input (${unready.slice(0, 20).join(", ")}` +
+      `${unready.length > 20 ? ", ..." : ""}): run scripts/recompile-pipeline-tables.mjs --apply --kinds=companies first. Nothing written.`);
     return 2;
   }
   const limitGib = settings.company_pipeline.bulk_write_limit_gib;

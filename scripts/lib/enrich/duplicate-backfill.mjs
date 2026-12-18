@@ -1,55 +1,90 @@
-// Today's duplicates (C6, migration 164, build stage 7): the rows of every
-// client's Companies (pipeline) table already worked before the "Duplicate of"
-// step was switched on, grouped by the company key and marked as the step
-// would mark them. scripts/mark-duplicate-companies.mjs is its command; this
-// module holds the rules, so the tests run them on their own.
+// Today's duplicates (C6, migration 164, build stage 7), under the street rule
+// (option B, the owner's decision of 2026-12-18: rows at two or more different
+// streets are different companies): the rows of every client's Companies
+// (pipeline) table already worked before the "Duplicate of" step was switched
+// on, grouped into companies and marked as the step would mark them.
+// scripts/mark-duplicate-companies.mjs is its command; this module holds the
+// rules, so the tests run them on their own. The street rule itself (the
+// street key, the record keys, the decision, the plan of one base) is
+// company-street.mjs's, the same module the live claim decides with.
 //
 // The scan (scanRows): every worked row (enrich_companies, companies_v2),
 // paged by row id, with its row status, its domain input cell (the key's site
-// is the input domain, as the step reads it), its Outcome and "Duplicate of"
-// cells and its mark (enrich_company_duplicates). Each row is keyed in JS by
-// companyKeyOf with the lists the worker uses (keyLists: the shared sites, a
-// reviewer's splits), so there is no SQL copy of the rule. Rows not worked
-// yet are left to the live step.
+// is the input domain, as the step reads it), its office cell (the street is
+// the chosen office's, office.office.street, as the step's street input reads
+// it; never enrich_companies.address), its Outcome and "Duplicate of" cells and
+// its mark (enrich_company_duplicates). Each row is keyed in JS by companyKeyOf
+// with the lists the worker uses (keyLists: the shared sites, a reviewer's
+// splits) and its street by streetKey, so there is no SQL copy of either rule.
+// Rows not worked yet are left to the live step, and so is a row whose office
+// cell is not done (its street is not known).
 //
 // The plan (planClient, pure; one client at a time, since keys never cross
 // clients), the live step's rules applied to the rows as they are:
-//   own row   only a row that passes the client's rules holds a company
-//             (company-records.mjs): the row holding the key's record already
-//             (a live or earlier claim wins) while it is still in the group and
-//             passes; else, of the passing rows, one not in error first, the
-//             listed one first (so as little as possible is unlisted), then the
-//             lowest row id. A group with no passing row has no own row and
-//             nothing in it is marked (the live step marks its rows only once a
-//             passing row holds the company).
-//   rule 4    a row with no city or state joins the oldest own row with the same
-//             name and website, in its state when it has one, as the live
-//             lookup orders them: the record's claim time (the backfill's own
-//             claims all carry the time its claim step started), then the row
-//             id, never a split key or a key split for this row, never a holder
-//             in error, among the first 200. Else it groups with the other
-//             no-place rows on its ns1 key.
-//   marks     every other row of a group with an own row, when it is done,
+//   bases     the rows of one unsplit n1 or s1 key (a name, or a website, in a
+//             town: the base K) are planned together (planBase): each street
+//             with a row that passes the client's rules is a company of its own
+//             (its record K|a<street key>), every row of K at that street in it,
+//             passing or not; a row with no street joins the base's only such
+//             street, and with none or two or more the rows with no street are a
+//             company of their own (record K), worked only when one of them
+//             passes; a row that fails at a street no passing row has is in no
+//             company (free: never marked). A company's own row is its record's
+//             holder already (a live or earlier claim wins; for a street company
+//             with rows with no street, the street record's holder first, then
+//             K's) while that row is still a member, passes and is not in error;
+//             else, of the passing members, one not in error first, the listed
+//             one first (so as little as possible is unlisted), then the lowest
+//             row id. A street company with rows with no street holds K too.
+//             Every other member is marked under its own street's record (a row
+//             with no street under K). A base where a row whose office cell is
+//             not done holds a record is left whole to the live step.
+//   self-check every planned row of a base that is not in error is decided again
+//             by decideBase against the planned records and marks: it must
+//             write nothing, keep the planned records and give the planned mark,
+//             else the base is left to the live step (expected never).
+//   splits    a split row (<key>|r<row id>, a reviewer's) is a company of its
+//             own, as before; the street is not read.
+//   rule 4    a row with no city or state joins the oldest company record of
+//             the same name and website, in its state when it has one, as the
+//             live lookup orders them: the record's claim time (the backfill's
+//             own claims all carry the time its claim step started), then the
+//             holder's row id, then the key, never a split key or a key split
+//             for this row, never a holder in error, among the first 200 records,
+//             over the records as the claims will leave them. It is marked under
+//             the base's bare key K when the record's holder holds K, else under
+//             the record's own key. Else it groups with the other no-place rows
+//             on its ns1 key, as before.
+//   marks     every other row of a company with an own row, when it is done,
 //             waiting or in error. Queued, running and held rows are left to the
 //             live step (they run it when they are worked). A row already marked
 //             the same way is not written again, so a second run changes
 //             nothing. A row marked earlier that the plan no longer marks (a
-//             split, a key that changed) is queued, so the live step looks again.
-//   claims    each own row's record, written before the switch goes on, with
-//             INSERT ... ON CONFLICT DO NOTHING (live claims win); a record whose
-//             holder is no longer its key's own row is replaced by compare-and-
-//             set, or dropped when the group has no passing row any more; a
-//             record held by a row the plan marks (a no-place row that now joins
-//             a placed own row) is given up, as the live step gives it up.
+//             split, a key or street that changed, a row now free) is queued, so
+//             the live step looks again.
+//   claims    each base's records as the plan has them, written before the
+//             switch goes on, base by base under the base's lock (the live
+//             claim's): the base's records read again first, and a base whose
+//             records changed since the scan left to the live step and the
+//             catch-up; then the records the plan drops, then new ones (ON
+//             CONFLICT DO NOTHING) and holders replaced by compare-and-set. The
+//             other keys (split rows, rows with no city or state) as before: a
+//             record whose holder is no longer its key's own row is replaced,
+//             or dropped when the group has no passing row any more; a record
+//             held by a row the plan marks is given up.
 //
-// A mark writes, in one short transaction per page (the rows locked FOR UPDATE
-// SKIP LOCKED, done, waiting or error only; each row keyed again and its own
-// row read again first, so a row that changed since the scan is left to the
-// live step):
-//   - the "Duplicate of" cell: done, { row_id, key, rule, was, marked }, "Duplicate
-//     of row N", its note naming the own row and the outcome it had before
-//     ("was" is the Outcome cell's answer, for --undo; the live step keeps
-//     was and marked while the own row and key stay the same);
+// A mark writes, in one short transaction per page (the page's bases locked as
+// the live claim locks them, then its rows locked FOR UPDATE SKIP LOCKED, done,
+// waiting or error only; each row keyed again and its street read again first;
+// a street mark is written only when the row's decision on its base as it is
+// now, decideBase, is that very duplicate and changes nothing, so a row or a
+// base that changed since the scan is left to the live step; the marks of rows
+// with no city or state as before):
+//   - the "Duplicate of" cell: done, { row_id, key, rule, was, marked } (key: the
+//     record key), "Duplicate of row N", its note naming the own row, why they
+//     are one company (the street rule's words) and the outcome it had before
+//     ("was" is the Outcome cell's answer, for --undo; the live step keeps was
+//     and marked while the own row and key stay the same);
 //   - the Outcome cell, "Duplicate of another row", only on a done row that
 //     passes the client's rules and is not on the never-contact list (the line
 //     comes after the client's rules, so any other duplicate keeps its reason);
@@ -75,30 +110,35 @@
 // back (the Outcome cell's answer and the relist base: no row is queued, so
 // nothing is paid), moves every contact the marks moved back under the row it
 // was found under (enrich_contacts.moved_from: exactly where it was), clears
-// the marks and records of the clients, and queues the rows the live step
-// marked (done or waiting), which then work as before the switch and may pay.
-// It also queues each company's own row whose general email search holds
-// another row's answer (C7 copies one only while the check is on): with the
-// check off a row keeps only its own answers, so it then searches for itself
-// and may pay.
+// the marks and records of the clients (street records too), and queues the
+// rows the live step marked (done or waiting), which then work as before the
+// switch and may pay. It also queues each company's own row whose general
+// email search holds another row's answer (C7 copies one only while the check
+// is on): with the check off a row keeps only its own answers, so it then
+// searches for itself and may pay.
 //
-// The review file (reviewSample, reviewCsv): 50 groups on a fixed seed,
-// over-sampling the riskiest merges (should-fix d): two or more different
-// websites of their own at two or more streets (10, half with two or more
-// listed rows when there are), names made only of generic words (5), a
-// client's name in 3 or more towns (5), rows with no city or state matched by
-// name and website (5), then the design's strata (mixed sources, two-address
-// and same-address pairs, 3 to 5, 6 to 20 and over 20 rows). Each line is one
-// row of a group, with a blank "your_verdict": "no" takes that row out of its
-// group, "all different" splits the whole group (enrich_company_splits, which
-// the claim, this backfill and C7 all read through companyKeyOf);
-// parseVerdicts reads them back for --apply --verdicts.
+// The review file (reviewSample, reviewCsv): 50 companies of two or more rows
+// on a fixed seed, over-sampling the riskiest of the street rule's merges
+// (should-fix d): a street company joined by rows with no street, with two or
+// more websites of their own (10, half with two or more listed rows when there
+// are), a company with no street where the name has two or more streets (5),
+// one street with two or more websites (5), names made only of generic words
+// (5), rows with no city or state matched by name and website (5), then mixed
+// sources, same-street pairs and the sizes (3 to 5, 6 to 20 and over 20 rows).
+// Each line is one row of a company, with its street and street key, the
+// company's record key ("company") and a blank "your_verdict": "no" takes that
+// row out of its base (a row split), "all different" takes every row of that
+// company out (a row split each, never a split of the whole key), so the claim,
+// this backfill and C7 all read them through companyKeyOf (enrich_company_splits).
+// parseVerdicts reads them back for --apply --verdicts, and refuses a file
+// drawn before the street rule (it has no "company" column).
 //
 // SET LOCAL only, never a session SET. Reads run in read-only transactions.
 
 import { companyKeyOf, isSplit, keyName, noPlaceRange, parseCompanyKey, siteProblem } from "./company-key.mjs";
 import { countSharedSites, keyLists, refreshSharedSites, resetKeyListsCache } from "./company-key-lists.mjs";
-import { addCompanySplit, DUPLICATE_COLUMN, savedRowId } from "./company-records.mjs";
+import { addCompanySplit, BASE_LOCK_SPACE, DUPLICATE_COLUMN, savedRowId } from "./company-records.mjs";
+import { baseSnapshot, checkPlan, decideBase, markShort, parseRecordKey, planBase, streetKey } from "./company-street.mjs";
 import { DUPLICATE_ROW_OUTCOME } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
 import { inTransaction, readOnly } from "./bulk-write.mjs";
@@ -109,6 +149,8 @@ import { normTag } from "./settings.mjs";
 /** Rows the scan reads a page, and marks a page writes. */
 export const SCAN_PAGE = 5_000;
 export const MARK_PAGE = 200;
+/** The bases whose records one claim transaction writes, under their locks. */
+export const CLAIM_BASES = 200;
 /** The review file's size and its fixed seed. */
 export const REVIEW_SIZE = 50;
 export const REVIEW_SEED = 20_261_217;
@@ -122,6 +164,8 @@ const MARKABLE = new Set(["done", "waiting", "error"]);
 export const BACKFILL_NOTE = "Marked on ";
 /** What the "Duplicate of" step shows with the switch off (the engine's words). */
 export const SWITCHED_OFF_NOTE = "Switched off: company_duplicates";
+/** A review file without the "company" column was drawn before the street rule: its verdicts are never read. */
+export const PRE_RULE_FILE = 'the file was drawn before the street rule; draw a new review file (it has no "company" column, so its groups are the 12-16 rule\'s)';
 
 /** Words a name made only of is generic (the review file's sampling only, never the key). */
 export const GENERIC_WORDS = Object.freeze(new Set((
@@ -138,16 +182,12 @@ export const GENERIC_WORDS = Object.freeze(new Set((
   "lawyer lawyers attorney attorneys apartments apartment homes home house management property properties studio studios post usps"
 ).split(" ")));
 
-const SHORT = Object.freeze({
-  n1: "same name, city and state",
-  s1: "no name, and the same website, city and state",
-  ns1: "same name and website; no city or state",
-});
+/** A mark of a row with no city or state, in a few words (the street rule's marks say theirs with markShort). */
+const NO_PLACE_SHORT = "same name and website; no city or state";
 
 const text = (v) => (v == null ? "" : String(v));
-/** A street or address compared loosely: lower case, letters and digits only. */
-const addrKey = (v) => text(v).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 const byNumber = (/** @type {{ n: number }} */ a, /** @type {{ n: number }} */ b) => a.n - b.n;
+const byText = (/** @type {string} */ a, /** @type {string} */ b) => (a < b ? -1 : a > b ? 1 : 0);
 const interned = new Map();
 /** One copy of each repeated text (tags, statuses, outcomes, sources), so a large scan stays small. */
 const intern = (/** @type {string | null} */ s) => {
@@ -162,19 +202,32 @@ const intern = (/** @type {string | null} */ s) => {
  * @typedef {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[], rowCount?: number | null }> }} Db
  * @typedef {import("./company-key.mjs").KeyLists} KeyLists
  * @typedef {{ id: string, n: number, tag: string, tableId: string, company: string | null, city: string | null,
- *   state: string | null, key: string | null, rule: "n1" | "s1" | "ns1" | null, name: string, site: string | null,
- *   inputSite: string | null, ownSite: string | null, addr: string, src: string | null, passes: boolean, nc: boolean,
+ *   state: string | null, key: string | null, rule: "n1" | "s1" | "ns1" | null, split: boolean, name: string, site: string | null,
+ *   inputSite: string | null, ownSite: string | null, st: string | null, src: string | null, passes: boolean, nc: boolean,
  *   listed: boolean, outcome: string | null, listingKey: string | null, dupOf: string | null, status: string,
  *   ownOutcome: string | null, dupCell: { status: string, rowId: string | null, key: string | null, untouched: boolean } | null,
  *   mark: { key: string, holder: string } | null }} Row
- *   n: the row id as a number (ordering); key, rule: its company key (null: none); site: the key's site (rule 2 and 4);
- *   inputSite: its domain input's bare domain (the live rule-4 lookup compares a holder's); ownSite: its website when it
- *   is its own (not shared), for the review's counts; addr: its address, compared loosely; dupCell: the "Duplicate of"
- *   cell (untouched: still the backfill's own mark)
- * @typedef {{ row_id: string, passes: boolean, at: number }} Rec  a company record (at: claimed_at in ms)
- * @typedef {{ row: Row, key: string, holder: string, rule: "n1" | "s1" | "ns1", matched: "key" | "name_and_site", rowKey: string }} Mark
- * @typedef {{ key: string, rule: "n1" | "s1" | "ns1", own: Row, dups: Row[], matched: Row[], kind: "placed" | "no_place",
- *   sites: number, addrs: number, srcs: number, listedRows: number, chain: boolean, generic: boolean, risky: boolean }} MergeGroup
+ *   n: the row id as a number (ordering); key, rule: its company key (null: none); split: the key is a reviewer's split
+ *   (<base>|r<row id>); site: the key's site (rule 2 and 4); inputSite: its domain input's bare domain (the live rule-4
+ *   lookup compares a holder's); ownSite: its website when it is its own (not shared), for the review's counts; st: its
+ *   street key (streetKey of its done office cell's street, with its key's state; "" for no street), null while the
+ *   office cell is not done; dupCell: the "Duplicate of" cell (untouched: still the backfill's own mark)
+ * @typedef {{ row_id: string, passes: boolean, at: number, gone?: boolean }} Rec  a company record (at: claimed_at in ms;
+ *   gone: its holder's row is deleted)
+ * @typedef {{ row: Row, key: string, holder: string, rule: "n1" | "s1" | "ns1", matched: "key" | "name_and_site", rowKey: string,
+ *   base: string | null, company: string }} Mark
+ *   key: the record it is marked under; rowKey: the row's own key when planned; base: the base of a street mark (decided
+ *   again when written), null for the marks of rows with no city or state; company: its company's record key
+ * @typedef {{ key: string, company: string, rule: "n1" | "s1" | "ns1", own: Row, dups: Row[], matched: Row[], kind: "placed" | "no_place",
+ *   street: string, streets: number, noStreetRows: number, sites: number, srcs: number, listedRows: number, chain: boolean,
+ *   generic: boolean, risky: boolean }} MergeGroup
+ *   one planned company of two or more rows. key: its base (the review file's "key", what a verdict splits); company: its
+ *   record key (K|a<street>, K, or an ns1 key); street: its street key ("" for none); streets: the base's live streets;
+ *   noStreetRows: its rows with no street; risky: two or more websites of their own
+ * @typedef {{ base: string, seen: Array<{ key: string, holder: string, passes: boolean }>,
+ *   claims: Array<{ key: string, row: string, replace: string | null }>, releases: Array<{ key: string, holder: string }> }} BaseWrite
+ *   one base's records as the plan writes them; seen: its records as the scan read them (a base whose records are no
+ *   longer these is left)
  */
 
 // ── The scan ────────────────────────────────────────────────────────────────
@@ -187,9 +240,11 @@ const SCAN_SQL = `
          (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'company_outcome' AND c.status = 'done') AS own_outcome,
          (SELECT jsonb_build_object('status', c.status, 'value', c.value, 'note', c.note) FROM enrich_cells c
            WHERE c.row_id = e.row_id AND c.column_key = '${DUPLICATE_COLUMN}') AS dup_cell,
+         o.status AS office_status, o.value #>> '{office,street}' AS office_street,
          d.key AS mark_key, d.holder_row_id::text AS mark_holder
     FROM enrich_companies e
     JOIN enrich_rows r ON r.id = e.row_id
+    LEFT JOIN enrich_cells o ON o.row_id = e.row_id AND o.column_key = 'office'
     LEFT JOIN enrich_company_duplicates d ON d.row_id = e.row_id
    WHERE e.row_id > $1::bigint AND e.template = 'companies_v2' AND ($3::text[] IS NULL OR e.client_tag = ANY($3::text[]))
    ORDER BY e.row_id
@@ -210,8 +265,10 @@ export function rowOf(r, lists) {
   return {
     id: String(r.id), n: Number(r.id), tag: /** @type {string} */ (intern(r.tag)), tableId: /** @type {string} */ (intern(r.table_id)),
     company: r.company ?? null, city: r.city ?? null, state: r.state ?? null,
-    key: k?.key ?? null, rule: k?.rule ?? null, name: k?.name ?? keyName(r.company), site: k?.site ?? null,
-    inputSite: bareDomain(r.domain_input), ownSite: own && siteProblem(own, lists) === null ? own : null, addr: addrKey(r.address),
+    key: k?.key ?? null, rule: k?.rule ?? null, split: k?.split === true, name: k?.name ?? keyName(r.company), site: k?.site ?? null,
+    inputSite: bareDomain(r.domain_input), ownSite: own && siteProblem(own, lists) === null ? own : null,
+    // The street as the live step's street input reads it: the done office cell's, folded with the key's state.
+    st: r.office_status === "done" ? streetKey(r.office_street, { state: k?.state ?? null }) : null,
     src: intern(r.source ?? null), passes: r.passes === true, nc: r.never_contact === true, listed: r.listed === true,
     outcome: intern(r.outcome ?? null), listingKey: r.listing_key ?? null, dupOf: r.dup_of ?? null,
     status: /** @type {string} */ (intern(r.run_status)), ownOutcome: intern(r.own_outcome ?? null),
@@ -255,7 +312,8 @@ export async function scanRows(pool, { tags = null, lists, pageRows = SCAN_PAGE,
 }
 
 /**
- * The company records of the clients (all when tags is null), by client.
+ * The company records of the clients (all when tags is null), by client
+ * (gone: the holder's row is deleted; writeClaims drops those first).
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {{ tags?: string[] | null }} [opts]
@@ -264,8 +322,9 @@ export async function scanRows(pool, { tags = null, lists, pageRows = SCAN_PAGE,
 export async function readRecords(pool, { tags = null } = {}) {
   const rows = await readOnly(pool, (c) =>
     c.query(
-      `SELECT client_tag, key, row_id::text AS row_id, passes, (extract(epoch FROM claimed_at) * 1000)::float8 AS at
-         FROM enrich_company_records WHERE $1::text[] IS NULL OR client_tag = ANY($1::text[])`,
+      `SELECT r.client_tag, r.key, r.row_id::text AS row_id, r.passes, (extract(epoch FROM r.claimed_at) * 1000)::float8 AS at, x.id IS NULL AS gone
+         FROM enrich_company_records r LEFT JOIN enrich_rows x ON x.id = r.row_id
+        WHERE $1::text[] IS NULL OR r.client_tag = ANY($1::text[])`,
       [tags?.length ? tags : null]
     ).then((r) => r.rows)
   );
@@ -274,7 +333,7 @@ export async function readRecords(pool, { tags = null } = {}) {
   for (const r of rows) {
     let m = out.get(r.client_tag);
     if (!m) out.set(r.client_tag, (m = new Map()));
-    m.set(r.key, { row_id: r.row_id, passes: r.passes === true, at: Number(r.at) });
+    m.set(r.key, { row_id: r.row_id, passes: r.passes === true, at: Number(r.at), gone: r.gone === true });
   }
   return out;
 }
@@ -306,6 +365,12 @@ function ownOrder(/** @type {Row} */ a, /** @type {Row} */ b) {
   return (a.status === "error" ? 1 : 0) - (b.status === "error" ? 1 : 0) || (a.listed ? 0 : 1) - (b.listed ? 0 : 1) || a.n - b.n;
 }
 
+/** A base's key in the record key's space: the base of a street record or of a bare unsplit n1 or s1 key, else null. */
+function baseOfRecord(/** @type {string} */ key) {
+  const p = parseRecordKey(key);
+  return p && (p.rule === "n1" || p.rule === "s1") && !p.splitRow ? p.base : null;
+}
+
 /**
  * One client's plan (see the top of this file). Pure: the rows as scanned,
  * the client's company records, the lists the rows were keyed with, and the
@@ -317,26 +382,110 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
   const recs = records ?? new Map();
   /** @type {Map<string, Row>} */
   const byId = new Map(rows.map((r) => [r.id, r]));
-  /** @type {Map<string, { key: string, rule: "n1" | "s1" | "ns1", rows: Row[] }>} */
+  /** @type {Map<string, { key: string, rule: "n1" | "s1" | "ns1", rows: Row[] }>} the split rows and the no-place rows, by key */
   const groups = new Map();
   const add = (/** @type {Row} */ r) => {
     const g = groups.get(/** @type {string} */ (r.key));
     if (g) g.rows.push(r);
     else groups.set(/** @type {string} */ (r.key), { key: /** @type {string} */ (r.key), rule: /** @type {any} */ (r.rule), rows: [r] });
   };
+  /** @type {Map<string, Row[]>} the unsplit n1 and s1 rows whose street is known, by base */
+  const byBase = new Map();
   let noKey = 0;
+  let noOffice = 0;
   /** @type {Row[]} */
   const noPlace = [];
   for (const r of rows) {
     if (!r.key) noKey++;
     else if (r.rule === "ns1") noPlace.push(r);
-    else add(r);
+    else if (r.split) add(r);
+    else if (r.st === null) noOffice++;
+    else {
+      const list = byBase.get(r.key);
+      if (list) list.push(r);
+      else byBase.set(r.key, [r]);
+    }
   }
 
+  // The records as they stand (a deleted holder's left out: writeClaims drops those first), a base's (K and its street
+  // records) by base, the other keys' by key.
+  /** @type {Map<string, Map<string, Rec>>} */
+  const baseRecs = new Map();
+  /** @type {Map<string, Rec>} */
+  const otherRecs = new Map();
+  for (const [key, rec] of recs) {
+    if (rec.gone) continue;
+    const base = baseOfRecord(key);
+    if (!base) otherRecs.set(key, rec);
+    else {
+      const m = baseRecs.get(base);
+      if (m) m.set(key, rec);
+      else baseRecs.set(base, new Map([[key, rec]]));
+    }
+  }
+
+  // The bases, each planned by the street rule (planBase) and checked by its decision (checkPlan).
+  /** @type {Map<string, { rows: Row[], plan: ReturnType<typeof planBase>, had: Map<string, Rec> }>} */
+  const planned = new Map();
+  /** @type {Set<string>} the bases left whole to the live step */
+  const leftBases = new Set();
+  let selfCheck = 0;
+  let selfCheckBases = 0;
+  let officeHeld = 0;
+  for (const [base, brows] of byBase) {
+    const had = baseRecs.get(base) ?? new Map();
+    // A row of the base whose office cell is not done holds one of its records: its street is not known, so the live step
+    // decides the base when that row is worked.
+    if ([...had.values()].some((rec) => byId.get(rec.row_id)?.key === base && byId.get(rec.row_id)?.st === null)) {
+      officeHeld++;
+      leftBases.add(base);
+      continue;
+    }
+    const planRows = brows.map((r) => ({ id: r.id, key: base, st: /** @type {string} */ (r.st), passes: r.passes, status: r.status, listed: r.listed }));
+    const plan = planBase(planRows, had);
+    const bad = checkPlan(planRows, plan);
+    if (bad.length) {
+      selfCheck += bad.length;
+      selfCheckBases++;
+      leftBases.add(base);
+      continue;
+    }
+    planned.set(base, { rows: brows, plan, had });
+  }
+  /** @type {Map<string, string>} each planned row's company (its record key) */
+  const companyOfRow = new Map();
+  for (const { plan } of planned.values()) for (const c of plan.companies) for (const id of c.members) companyOfRow.set(id, c.key);
+
+  // A base with records and no planned row (its rows moved, were split or are gone): a record whose holder is a row of
+  // another key now is dropped; the rest (a holder not scanned, or a row of this base whose office cell is not done)
+  // stay as they are.
+  /** @type {BaseWrite[]} */
+  const baseWrites = [];
+  /** @type {Map<string, Map<string, Rec>>} the records that stay, of the bases not planned */
+  const staying = new Map();
+  for (const [base, had] of baseRecs) {
+    if (planned.has(base)) continue;
+    if (leftBases.has(base)) {
+      staying.set(base, had);
+      continue;
+    }
+    /** @type {BaseWrite} */
+    const w = { base, seen: [...had].map(([key, rec]) => ({ key, holder: rec.row_id, passes: rec.passes })), claims: [], releases: [] };
+    const kept = new Map();
+    for (const [key, rec] of had) {
+      const h = byId.get(rec.row_id);
+      if (h && h.key !== base) w.releases.push({ key, holder: rec.row_id });
+      else kept.set(key, rec);
+    }
+    if (w.releases.length) baseWrites.push(w);
+    if (kept.size) staying.set(base, kept);
+  }
+
+  // The split rows' own rows (the no-place rows' come after rule 4): as before.
   /** @type {Map<string, { own: Row | null, rec: Rec | null, at: number }>} */
   const owns = new Map();
   const choose = (/** @type {{ key: string, rows: Row[] }} */ g) => {
-    const rec = recs.get(g.key) ?? null;
+    const rec = otherRecs.get(g.key) ?? null;
     const holder = rec ? byId.get(rec.row_id) : undefined;
     if (rec && holder && holder.key === g.key && holder.passes) {
       owns.set(g.key, { own: holder, rec, at: rec.at });
@@ -347,21 +496,39 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
   };
   for (const g of groups.values()) choose(g);
 
-  // Rule 4: a no-place row joins the oldest own row (by claim time, then row id) with the same name and website. The
-  // placed own rows are kept by name, each name's in that order, so a row reads only its own name's.
-  /** @type {Map<string, Array<{ key: string, own: Row, at: number }>>} */
+  // Rule 4: a no-place row joins the oldest rule-1 company record (by claim time, then holder id, then key) with the same
+  // name and website, over the records as the claims will leave them. They are kept by name, each name's in that order,
+  // so a row reads only its own name's. markKey: the bare base key when the record's holder holds it too.
+  /** @type {Map<string, Array<{ key: string, base: string, holder: Row, at: number, markKey: string, company: string }>>} */
   const ownByName = new Map();
-  const ownN1 = [...groups.values()]
-    .filter((g) => g.rule === "n1" && owns.get(g.key)?.own)
-    .map((g) => ({ key: g.key, own: /** @type {Row} */ (owns.get(g.key)?.own), at: /** @type {number} */ (owns.get(g.key)?.at) }))
-    .sort((a, b) => a.at - b.at || a.own.n - b.own.n);
-  for (const o of ownN1) {
-    const name = parseCompanyKey(o.key)?.name;
-    if (!name) continue;
+  const candidate = (/** @type {string} */ key, /** @type {string} */ base, /** @type {Row | undefined} */ holder, /** @type {number} */ at,
+    /** @type {string} */ markKey, /** @type {string} */ company) => {
+    const name = parseCompanyKey(base)?.name;
+    if (!holder || !name || !base.startsWith("n1|")) return;
     const list = ownByName.get(name);
-    if (list) list.push(o);
-    else ownByName.set(name, [o]);
+    const c = { key, base, holder, at, markKey, company };
+    if (list) list.push(c);
+    else ownByName.set(name, [c]);
+  };
+  for (const [base, { plan, had }] of planned) {
+    const kHolder = plan.records.get(base)?.holder;
+    for (const c of plan.companies) {
+      for (const key of c.keys) {
+        const holder = /** @type {string} */ (plan.records.get(key)?.holder);
+        const old = had.get(key);
+        candidate(key, base, byId.get(holder), old && old.row_id === holder && old.passes ? old.at : claimAt, kHolder === holder ? base : key, c.key);
+      }
+    }
   }
+  for (const [base, kept] of staying) {
+    const kHolder = kept.get(base)?.row_id;
+    for (const [key, rec] of kept) candidate(key, base, byId.get(rec.row_id), rec.at, kHolder === rec.row_id ? base : key, key);
+  }
+  for (const g of groups.values()) {
+    const o = owns.get(g.key);
+    if (g.rule === "n1" && o?.own) candidate(g.key, /** @type {string} */ (parseCompanyKey(g.key)?.base), o.own, o.at, g.key, g.key);
+  }
+  for (const list of ownByName.values()) list.sort((a, b) => a.at - b.at || a.holder.n - b.holder.n || byText(a.key, b.key));
   /** @type {Mark[]} */
   const matched = [];
   for (const r of noPlace) {
@@ -369,16 +536,31 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
     let hit = null;
     if (range && r.site) {
       const firsts = (ownByName.get(r.name) ?? [])
-        .filter((o) => o.key.startsWith(range.from) && o.own.status !== "error" && o.own.id !== r.id)
+        .filter((o) => o.key.startsWith(range.from) && o.holder.status !== "error" && o.holder.id !== r.id)
         .slice(0, NO_PLACE_CANDIDATES);
-      hit = firsts.find((o) => !parseCompanyKey(o.key)?.splitRow && !isSplit(lists, tag, o.key, r.id) && o.own.inputSite === r.site) ?? null;
+      hit = firsts.find((o) => !parseRecordKey(o.key)?.splitRow && !isSplit(lists, tag, o.base, r.id) && o.holder.inputSite === r.site) ?? null;
     }
-    if (hit) matched.push({ row: r, key: hit.key, holder: hit.own.id, rule: "ns1", matched: "name_and_site", rowKey: /** @type {string} */ (r.key) });
-    else add(r);
+    if (hit) {
+      matched.push({ row: r, key: hit.markKey, holder: hit.holder.id, rule: "ns1", matched: "name_and_site", rowKey: /** @type {string} */ (r.key), base: null,
+        company: hit.company });
+      companyOfRow.set(r.id, hit.company);
+    } else add(r);
   }
   for (const g of groups.values()) if (g.rule === "ns1" && !owns.has(g.key)) choose(g);
 
-  // Claims, and records that no longer stand.
+  // Claims, and records that no longer stand: each planned base's, key by key, under its lock (writeClaims) ...
+  for (const [base, { plan, had }] of planned) {
+    /** @type {BaseWrite} */
+    const w = { base, seen: [...had].map(([key, rec]) => ({ key, holder: rec.row_id, passes: rec.passes })), claims: [], releases: [] };
+    for (const [key, rec] of had) if (!plan.records.has(key)) w.releases.push({ key, holder: rec.row_id });
+    for (const [key, rec] of plan.records) {
+      const old = had.get(key);
+      if (!old) w.claims.push({ key, row: rec.holder, replace: null });
+      else if (old.row_id !== rec.holder || !old.passes) w.claims.push({ key, row: rec.holder, replace: old.row_id });
+    }
+    if (w.claims.length || w.releases.length) baseWrites.push(w);
+  }
+  // ... and the other keys' as before.
   /** @type {Array<{ key: string, row: string, replace: string | null }>} */
   const claims = [];
   /** @type {Array<{ key: string, holder: string }>} */
@@ -388,7 +570,7 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
     if (o.own && (!o.rec || o.rec.row_id !== o.own.id)) claims.push({ key: g.key, row: o.own.id, replace: o.rec ? o.rec.row_id : null });
     else if (!o.own && o.rec) releases.push({ key: g.key, holder: o.rec.row_id });
   }
-  for (const [key, rec] of recs) {
+  for (const [key, rec] of otherRecs) {
     if (groups.has(key)) continue;
     const holder = byId.get(rec.row_id);
     if (holder && holder.key !== key) releases.push({ key, holder: rec.row_id });
@@ -415,14 +597,50 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
   };
   /** @type {MergeGroup[]} */
   const merges = [];
-  /** @type {Map<string, Mark[]>} */
+  /** @type {Map<string, Mark[]>} the rows with no city or state, by the company they join */
   const matchedBy = new Map();
   for (const m of matched) {
-    const l = matchedBy.get(m.key);
+    const l = matchedBy.get(m.company);
     if (l) l.push(m);
-    else matchedBy.set(m.key, [m]);
+    else matchedBy.set(m.company, [m]);
   }
+  const group = (/** @type {Omit<MergeGroup, "sites" | "srcs" | "listedRows" | "chain" | "generic" | "risky">} */ g) => {
+    const all = [g.own, ...g.dups, ...g.matched];
+    const sites = new Set(all.map((r) => r.ownSite).filter(Boolean));
+    merges.push({
+      ...g, sites: sites.size, srcs: new Set(all.map((r) => r.src).filter(Boolean)).size, listedRows: all.filter((r) => r.listed).length,
+      chain: false, generic: genericName(g.own.company), risky: sites.size >= 2,
+    });
+  };
   let noOwn = 0;
+  const street = { streets: 0, streetCompanies: 0, joined: 0, noStreetCompanies: 0, apart: 0, free: 0 };
+  for (const [base, { rows: brows, plan }] of planned) {
+    const rule = /** @type {"n1" | "s1"} */ (brows[0].rule);
+    const rowOfId = new Map(brows.map((r) => [r.id, r]));
+    const streets = plan.companies.filter((c) => c.street).length;
+    street.streets += new Set(brows.filter((r) => r.st).map((r) => r.st)).size;
+    street.streetCompanies += streets;
+    street.free += plan.free.length;
+    if (brows.length > 1 && !plan.companies.length) noOwn++;
+    // The 12-16 rule made a base of two or more rows with a passing row one company; the street rule may keep it apart.
+    if (brows.length > 1 && brows.some((r) => r.passes) && (plan.companies.length !== 1 || plan.free.length)) street.apart++;
+    for (const r of brows) {
+      const m = plan.marks.get(r.id);
+      if (m) want({ row: r, key: m.key, holder: m.holder, rule, matched: "key", rowKey: base, base, company: /** @type {string} */ (companyOfRow.get(r.id)) });
+    }
+    for (const c of plan.companies) {
+      const members = c.members.map((id) => /** @type {Row} */ (rowOfId.get(id)));
+      const noStreet = members.filter((r) => !r.st).length;
+      if (c.street) street.joined += noStreet;
+      else if (streets >= 2) street.noStreetCompanies++;
+      const own = /** @type {Row} */ (rowOfId.get(c.own));
+      const dups = members.filter((r) => r !== own);
+      const extra = (matchedBy.get(c.key) ?? []).map((m) => m.row);
+      if (!dups.length && !extra.length) continue;
+      group({ key: base, company: c.key, rule, own, dups, matched: extra, kind: dups.length ? "placed" : "no_place", street: c.street, streets,
+        noStreetRows: noStreet });
+    }
+  }
   for (const g of groups.values()) {
     const own = owns.get(g.key)?.own ?? null;
     if (!own) {
@@ -430,37 +648,38 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
       continue;
     }
     const dups = g.rows.filter((r) => r !== own);
-    for (const r of dups) want({ row: r, key: g.key, holder: own.id, rule: g.rule, matched: "key", rowKey: g.key });
-    const extra = matchedBy.get(g.key) ?? [];
-    for (const m of extra) want(m);
-    if (!dups.length && !extra.length) continue;
-    const all = [own, ...dups, ...extra.map((m) => m.row)];
-    const sites = new Set(all.map((r) => r.ownSite).filter(Boolean));
-    const addrs = new Set(all.map((r) => r.addr).filter(Boolean));
-    merges.push({
-      key: g.key, rule: g.rule, own, dups, matched: extra.map((m) => m.row), kind: g.rule === "ns1" || (!dups.length && extra.length) ? "no_place" : "placed",
-      sites: sites.size, addrs: addrs.size, srcs: new Set(all.map((r) => r.src).filter(Boolean)).size,
-      listedRows: all.filter((r) => r.listed).length, chain: false, generic: genericName(own.company), risky: sites.size >= 2 && addrs.size >= 2,
-    });
+    for (const r of [own, ...dups]) companyOfRow.set(r.id, g.key);
+    for (const r of dups) want({ row: r, key: g.key, holder: own.id, rule: g.rule, matched: "key", rowKey: g.key, base: null, company: g.key });
+    if (!dups.length) continue;
+    group({ key: g.key, company: g.key, rule: g.rule, own, dups, matched: [], kind: g.rule === "ns1" ? "no_place" : "placed", street: "", streets: 0,
+      noStreetRows: 0 });
   }
+  for (const m of matched) want(m);
+  // Passing rows' marks first: a failing row at a street counts as at a live street once a passing row there is marked
+  // (decideBase reads the marks), so writeMarks meets them in that order.
+  marks.sort((a, b) => Number(b.row.passes) - Number(a.row.passes) || a.row.n - b.row.n);
   // A chain's name: the client has it in CHAIN_TOWNS towns or more.
-  /** @type {Map<string, number>} */
+  /** @type {Map<string, Set<string>>} */
   const towns = new Map();
-  for (const g of groups.values()) if (g.rule === "n1") {
-    const name = parseCompanyKey(g.key)?.name;
-    if (name) towns.set(name, (towns.get(name) ?? 0) + 1);
+  for (const r of rows) {
+    if (r.rule !== "n1" || !r.key) continue;
+    const p = parseCompanyKey(r.key);
+    if (!p?.name) continue;
+    const s = towns.get(p.name);
+    if (s) s.add(p.base);
+    else towns.set(p.name, new Set([p.base]));
   }
   for (const m of merges) {
     const name = parseCompanyKey(m.key)?.name;
-    m.chain = Boolean(name) && (towns.get(/** @type {string} */ (name)) ?? 0) >= CHAIN_TOWNS;
+    m.chain = Boolean(name) && (towns.get(/** @type {string} */ (name))?.size ?? 0) >= CHAIN_TOWNS;
   }
   // Marked earlier, not a duplicate now: the live step looks again.
   const stale = rows.filter((r) => (r.mark || r.dupOf) && !wanted.has(r.id));
-  // A record held by a row the plan marks (a no-place row that now joins a placed own row, say) is given up, as the
-  // live step gives it up when the row is marked.
+  // A record of another key held by a row the plan marks (a no-place row that now joins a placed own row, say) is given
+  // up, as the live step gives it up when the row is marked.
   const claimed = new Set(claims.map((c) => c.key));
   const released = new Set(releases.map((x) => x.key));
-  for (const [key, rec] of recs) {
+  for (const [key, rec] of otherRecs) {
     if (wanted.has(rec.row_id) && !claimed.has(key) && !released.has(key)) releases.push({ key, holder: rec.row_id });
   }
 
@@ -485,23 +704,27 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
       else {
         const next = waiting.filter((w) => w.listingKey === r.listingKey && w.id !== mg.own.id).sort(byNumber)[0];
         if (next) {
-          if (next.key && next.key === mg.key) relistOwn++;
+          if (companyOfRow.get(next.id) === mg.company) relistOwn++;
           else relistOther++;
         }
       }
     }
   }
 
+  const baseClaims = baseWrites.flatMap((w) => w.claims);
   const passingMarks = marks.filter((m) => m.row.passes).length;
   return {
-    tag, groups: merges, marks, claims, releases, stale, matched,
+    tag, groups: merges, marks, claims, releases, bases: baseWrites, stale, matched,
     stats: {
       rows: rows.length, noKey, noOwnGroups: noOwn, groups: merges.length, marks: marks.length, already, passingMarks,
       listedMarks: marks.filter((m) => m.row.listed).length, listedGroups: merges.filter((g) => [...g.dups, ...g.matched].some((r) => r.listed)).length,
       noPlaceMatched: matched.length, noPlaceGrouped: [...groups.values()].filter((g) => g.rule === "ns1" && owns.get(g.key)?.own).reduce((n, g) => n + g.rows.length - 1, 0),
-      left, claims: claims.filter((c) => !c.replace).length, replaced: claims.filter((c) => c.replace).length, releases: releases.length, stale: stale.length,
+      left, claims: claims.filter((c) => !c.replace).length + baseClaims.filter((c) => !c.replace).length,
+      replaced: claims.filter((c) => c.replace).length + baseClaims.filter((c) => c.replace).length,
+      releases: releases.length + baseWrites.reduce((n, w) => n + w.releases.length, 0), stale: stale.length,
       riskyGroups: merges.filter((g) => g.risky).length, riskyListed: merges.filter((g) => g.risky && g.listedRows >= 2).length,
       unlisted, unlistedOwnOtherSite, unlistedOwnNoSite, relistOwn, relistOther,
+      bases: planned.size, ...street, selfCheck, selfCheckBases, noOffice, officeHeld,
     },
   };
 }
@@ -605,25 +828,37 @@ function seeded(/** @type {number} */ seed) {
   };
 }
 
-/** The strata, in the order a group is assigned (its first match), with how many each takes. */
+const sizeOf = (/** @type {MergeGroup} */ g) => 1 + g.dups.length + g.matched.length;
+
+/**
+ * The strata, in the order a group is assigned (its first match), with how many each takes: the street rule's riskiest
+ * merges first (rows with no street joining a street company with two or more websites; the rows with no street of a
+ * name at two or more streets; one street with two or more websites).
+ */
 export const STRATA = Object.freeze([
-  { kind: "different_websites", quota: 10, test: (/** @type {MergeGroup} */ g) => g.risky },
-  { kind: "generic_name", quota: 5, test: (/** @type {MergeGroup} */ g) => g.generic && g.addrs >= 2 },
-  { kind: "chain", quota: 5, test: (/** @type {MergeGroup} */ g) => g.chain && g.addrs >= 2 },
+  { kind: "no_street_joined", quota: 10, test: (/** @type {MergeGroup} */ g) => Boolean(g.street) && g.noStreetRows > 0 && g.sites >= 2 },
+  { kind: "no_street_company", quota: 5, test: (/** @type {MergeGroup} */ g) => g.rule !== "ns1" && !g.street && g.streets >= 2 },
+  { kind: "one_street_websites", quota: 5, test: (/** @type {MergeGroup} */ g) => Boolean(g.street) && g.sites >= 2 },
+  { kind: "generic_name", quota: 5, test: (/** @type {MergeGroup} */ g) => g.generic },
   { kind: "no_city_or_state", quota: 5, test: (/** @type {MergeGroup} */ g) => g.matched.length > 0 },
   { kind: "mixed_sources", quota: 4, test: (/** @type {MergeGroup} */ g) => g.srcs >= 2 },
-  { kind: "two_addresses", quota: 5, test: (/** @type {MergeGroup} */ g) => 1 + g.dups.length + g.matched.length === 2 && g.addrs === 2 },
-  { kind: "same_address", quota: 4, test: (/** @type {MergeGroup} */ g) => 1 + g.dups.length + g.matched.length === 2 && g.addrs <= 1 },
-  { kind: "rows_3_to_5", quota: 4, test: (/** @type {MergeGroup} */ g) => { const n = 1 + g.dups.length + g.matched.length; return n >= 3 && n <= 5; } },
-  { kind: "rows_6_to_20", quota: 4, test: (/** @type {MergeGroup} */ g) => { const n = 1 + g.dups.length + g.matched.length; return n >= 6 && n <= 20; } },
-  { kind: "over_20_rows", quota: 4, test: (/** @type {MergeGroup} */ g) => 1 + g.dups.length + g.matched.length > 20 },
+  { kind: "same_street_pair", quota: 4, test: (/** @type {MergeGroup} */ g) => Boolean(g.street) && g.noStreetRows === 0 && sizeOf(g) === 2 },
+  { kind: "rows_3_to_5", quota: 4, test: (/** @type {MergeGroup} */ g) => sizeOf(g) >= 3 && sizeOf(g) <= 5 },
+  { kind: "rows_6_to_20", quota: 4, test: (/** @type {MergeGroup} */ g) => sizeOf(g) >= 6 && sizeOf(g) <= 20 },
+  { kind: "over_20_rows", quota: 4, test: (/** @type {MergeGroup} */ g) => sizeOf(g) > 20 },
 ]);
 
-/** Why a group was picked, in words (the review file's "why" column). */
+/** Why a group was picked, in words (the review file's "why" column): its rows, its street and the base's streets, its websites. */
 function whyWords(/** @type {MergeGroup} */ g) {
-  const n = 1 + g.dups.length + g.matched.length;
+  const what = g.rule === "s1" ? "website" : "name";
+  const where = g.rule === "ns1"
+    ? null
+    : g.street
+      ? g.streets === 1 ? `the ${what}'s only street there` : `one of the ${what}'s ${g.streets} streets there`
+      : g.streets >= 2 ? `no street, and the ${what} at ${g.streets} streets there` : "no street";
   return [
-    `${n} rows`, `${g.addrs} ${g.addrs === 1 ? "address" : "addresses"}`, `${g.sites} ${g.sites === 1 ? "website" : "websites"} of their own`,
+    `${sizeOf(g)} rows`, where, g.street && g.noStreetRows ? `${g.noStreetRows} with no street` : null,
+    `${g.sites} ${g.sites === 1 ? "website" : "websites"} of their own`,
     g.listedRows ? `${g.listedRows} listed` : null, g.chain ? "a chain's name" : null, g.generic ? "a generic name" : null,
     g.srcs >= 2 ? `${g.srcs} sources` : null, g.matched.length ? `${g.matched.length} with no city or state` : null,
   ].filter(Boolean).join("; ");
@@ -631,9 +866,9 @@ function whyWords(/** @type {MergeGroup} */ g) {
 
 /**
  * The review sample: REVIEW_SIZE groups on a fixed seed, stratum by stratum
- * (STRATA; the first, two or more websites at two or more streets, takes half
- * its quota from groups with two or more listed rows when it can), then any
- * groups left to fill it.
+ * (STRATA; the first, rows with no street joining a street company with two
+ * or more websites, takes half its quota from groups with two or more listed
+ * rows when it can), then any groups left to fill it.
  *
  * @param {Array<MergeGroup & { tag: string }>} groups  every client's merge groups, each with its tag
  * @param {{ seed?: number, size?: number }} [opts]
@@ -641,7 +876,7 @@ function whyWords(/** @type {MergeGroup} */ g) {
  */
 export function reviewSample(groups, { seed = REVIEW_SEED, size = REVIEW_SIZE } = {}) {
   const rand = seeded(seed);
-  const order = [...groups].sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const order = [...groups].sort((a, b) => byText(a.tag, b.tag) || byText(a.key, b.key) || byText(a.company ?? "", b.company ?? ""));
   const shuffle = (/** @type {any[]} */ xs) => {
     const a = [...xs];
     for (let i = a.length - 1; i > 0; i--) {
@@ -669,7 +904,7 @@ export function reviewSample(groups, { seed = REVIEW_SEED, size = REVIEW_SIZE } 
   for (const s of STRATA) {
     const pool = /** @type {Array<MergeGroup & { tag: string }>} */ (by.get(s.kind));
     let quota = Math.min(s.quota, size - out.length);
-    if (s.kind === "different_websites") {
+    if (s === STRATA[0]) {
       const listed = shuffle(pool.filter((g) => g.listedRows >= 2)).slice(0, Math.ceil(quota / 2));
       for (const g of listed) take(g, s.kind);
       quota -= listed.length;
@@ -683,10 +918,14 @@ export function reviewSample(groups, { seed = REVIEW_SEED, size = REVIEW_SIZE } 
   return out.slice(0, size);
 }
 
-/** The review file's columns, in order. */
+/**
+ * The review file's columns, in order. key: the base (what a verdict splits); company: the company's record key (the
+ * street rule's: K|a<street key>, K for the company with no street); streets: the base's live streets; street: each
+ * row's office street as read, street_key: as the rule folds it.
+ */
 export const REVIEW_COLUMNS = Object.freeze([
-  "group", "kind", "why", "client", "cleaned_name", "city", "state", "key", "rows", "addresses", "websites", "sources", "passing", "listed",
-  "row_id", "role", "match", "name", "address", "website", "source", "outcome_now", "listed_now", "passes", "status", "your_verdict",
+  "group", "kind", "why", "client", "cleaned_name", "city", "state", "key", "company", "rows", "streets", "websites", "sources", "passing", "listed",
+  "row_id", "role", "match", "name", "address", "street", "street_key", "website", "source", "outcome_now", "listed_now", "passes", "status", "your_verdict",
 ]);
 
 const csvCell = (/** @type {unknown} */ v) => {
@@ -697,8 +936,8 @@ const csvCell = (/** @type {unknown} */ v) => {
 /**
  * The review file: one line per row of each sampled group (its own row
  * first), the group's columns repeated, and a blank your_verdict. details:
- * each row's name, address, website, city, state, source, outcome, listed,
- * passes and status as read for the file (by row id).
+ * each row's name, address, office street, website, city, state, source,
+ * outcome, listed, passes and status as read for the file (by row id).
  *
  * @param {ReturnType<typeof reviewSample>} sample
  * @param {Map<string, Record<string, any>>} details
@@ -718,15 +957,15 @@ export function reviewCsv(sample, details) {
     const all = members.map((m) => m.r);
     const group = {
       group: i + 1, kind: s.kind, why: s.why, client: g.tag, cleaned_name: p?.name ?? "", city: ownD.city ?? p?.city ?? "",
-      state: ownD.state ?? p?.state ?? "", key: g.key, rows: all.length, addresses: g.addrs, websites: g.sites, sources: g.srcs,
+      state: ownD.state ?? p?.state ?? "", key: g.key, company: g.company, rows: all.length, streets: g.streets, websites: g.sites, sources: g.srcs,
       passing: all.filter((r) => r.passes).length, listed: all.filter((r) => r.listed).length,
     };
     for (const m of members) {
       const d = details.get(m.r.id) ?? {};
       const line = {
-        ...group, row_id: m.r.id, role: m.role, match: m.match, name: d.company ?? m.r.company ?? "", address: d.address ?? "",
-        website: d.website ?? d.domain ?? "", source: d.source ?? "", outcome_now: d.outcome ?? "", listed_now: d.listed ? "yes" : "no",
-        passes: d.passes ? "yes" : "no", status: d.run_status ?? "", your_verdict: "",
+        ...group, row_id: m.r.id, role: m.role, match: m.match, name: d.company ?? m.r.company ?? "", address: d.address ?? "", street: d.street ?? "",
+        street_key: m.r.st ?? "", website: d.website ?? d.domain ?? "", source: d.source ?? "", outcome_now: d.outcome ?? "",
+        listed_now: d.listed ? "yes" : "no", passes: d.passes ? "yes" : "no", status: d.run_status ?? "", your_verdict: "",
       };
       lines.push(REVIEW_COLUMNS.map((c) => csvCell(/** @type {any} */ (line)[c])).join(","));
     }
@@ -735,7 +974,8 @@ export function reviewCsv(sample, details) {
 }
 
 /**
- * The details the review file shows of some rows, by row id (read-only).
+ * The details the review file shows of some rows, by row id (read-only):
+ * street is the done office cell's street (the one the rule reads).
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {string[]} ids
@@ -746,7 +986,8 @@ export async function reviewDetails(pool, ids) {
   const rows = await readOnly(pool, (c) =>
     c.query(
       `SELECT e.row_id::text AS id, e.company, e.address, e.website, e.domain, e.city, e.state, e.source, e.outcome, e.listed,
-              coalesce(e.passes, false) AS passes, r.run_status
+              coalesce(e.passes, false) AS passes, r.run_status,
+              (SELECT c.value #>> '{office,street}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'office' AND c.status = 'done') AS street
          FROM enrich_companies e JOIN enrich_rows r ON r.id = e.row_id WHERE e.row_id = ANY($1::bigint[])`,
       [ids]
     ).then((r) => r.rows)
@@ -795,12 +1036,18 @@ const ALL_DIFFERENT = new Set(["all different", "split all", "none the same", "n
 
 /**
  * A reviewer's verdicts read back from the review file: "no" (and its
- * variants) takes that row out of its group (a split of the row), "all
- * different" splits the whole group (row 0); blank or "yes" changes nothing.
- * Any other word is refused, with its line, so nothing is guessed.
+ * variants) takes that row out of its base (a split of the row, on the key
+ * column); "all different" on any line of a company (its client and its
+ * "company" column) takes every row line of that company out, a row split
+ * each (never a split of the whole key: the base's other companies stay as
+ * they are); blank or "yes" changes nothing. A file without the "company"
+ * column was drawn before the street rule and is refused whole (PRE_RULE_FILE).
+ * Any other word, or a line whose client, key, company or row is not one the
+ * file writes, is refused with its line, so nothing is guessed.
  *
  * @param {string} csv
- * @returns {{ splits: Array<{ clientTag: string, key: string, rowId: string, line: number, match: string }>, bad: string[] }}
+ * @returns {{ splits: Array<{ clientTag: string, key: string, rowId: string, line: number, match: string, why: "no" | "all different" }>,
+ *   bad: string[] }}
  */
 export function parseVerdicts(csv) {
   const [head, ...rows] = parseCsv(csv);
@@ -808,34 +1055,42 @@ export function parseVerdicts(csv) {
   const need = ["client", "key", "row_id", "match", "your_verdict"];
   const missing = need.filter((c) => at(c) < 0);
   if (missing.length) return { splits: [], bad: [`the file lacks the column(s) ${missing.join(", ")}`] };
-  /** @type {Array<{ clientTag: string, key: string, rowId: string, line: number, match: string }>} */
+  if (at("company") < 0) return { splits: [], bad: [PRE_RULE_FILE] };
+  const cell = (/** @type {string[]} */ r, /** @type {string} */ c) => (r[at(c)] ?? "").trim();
+  const lines = rows.map((r, i) => ({
+    line: i + 2, v: cell(r, "your_verdict").toLowerCase().replace(/\s+/g, " ").replace(/[.!]$/, ""), tag: normTag(r[at("client")]),
+    key: cell(r, "key"), company: cell(r, "company"), row: cell(r, "row_id"), match: cell(r, "match"),
+  }));
+  /** A line as the file writes it: its key a base (never a split), its company that base or one of its street records, a saved row. */
+  const valid = (/** @type {typeof lines[number]} */ l) => {
+    const p = parseCompanyKey(l.key);
+    const c = parseRecordKey(l.company);
+    return Boolean(l.tag && p && p.rule !== "r1" && !p.splitRow && c && !c.splitRow && c.base === l.key && savedRowId(l.row));
+  };
+  const allDifferent = new Set(lines.filter((l) => ALL_DIFFERENT.has(l.v)).map((l) => `${l.tag}|${l.company}`));
+  /** @type {ReturnType<typeof parseVerdicts>["splits"]} */
   const splits = [];
   const bad = [];
   const seen = new Set();
-  rows.forEach((r, i) => {
-    const v = (r[at("your_verdict")] ?? "").trim().toLowerCase().replace(/\s+/g, " ").replace(/[.!]$/, "");
-    const tag = normTag(r[at("client")]);
-    const key = (r[at("key")] ?? "").trim();
-    const row = (r[at("row_id")] ?? "").trim();
-    if (SAME.has(v)) return;
-    const p = parseCompanyKey(key);
-    if (!tag || !p || p.rule === "r1" || p.splitRow || !savedRowId(row)) {
-      bad.push(`line ${i + 2}: the client, key or row id is not one the review file writes`);
-      return;
-    }
-    let s;
-    if (NOT_SAME.has(v)) s = { clientTag: tag, key, rowId: row, line: i + 2, match: (r[at("match")] ?? "").trim() };
-    else if (ALL_DIFFERENT.has(v)) s = { clientTag: tag, key, rowId: "0", line: i + 2, match: "key" };
+  for (const l of lines) {
+    /** @type {"no" | "all different"} */
+    let why;
+    if (NOT_SAME.has(l.v)) why = "no";
+    else if (ALL_DIFFERENT.has(l.v) || (SAME.has(l.v) && allDifferent.has(`${l.tag}|${l.company}`))) why = "all different";
+    else if (SAME.has(l.v)) continue;
     else {
-      bad.push(`line ${i + 2}: "${v.slice(0, 40)}" is not a verdict (blank or yes: the same company; no: this row is not; all different: no two rows are)`);
-      return;
+      bad.push(`line ${l.line}: "${l.v.slice(0, 40)}" is not a verdict (blank or yes: the same company; no: this row is not; all different: no two rows are)`);
+      continue;
     }
-    const k = `${s.clientTag}|${s.key}|${s.rowId}`;
-    if (!seen.has(k)) {
-      seen.add(k);
-      splits.push(s);
+    if (!valid(l)) {
+      bad.push(`line ${l.line}: the client, key, company or row id is not one the review file writes`);
+      continue;
     }
-  });
+    const k = `${l.tag}|${l.key}|${l.row}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    splits.push({ clientTag: l.tag, key: l.key, rowId: l.row, line: l.line, match: l.match, why });
+  }
   return { splits, bad };
 }
 
@@ -844,7 +1099,7 @@ export function parseVerdicts(csv) {
  * dry run shows what the verdicts would change before --apply writes them).
  *
  * @param {KeyLists} lists
- * @param {ReturnType<typeof parseVerdicts>["splits"]} splits
+ * @param {Array<{ clientTag: string, key: string, rowId: string }>} splits
  * @returns {KeyLists}
  */
 export function withSplits(lists, splits) {
@@ -864,12 +1119,12 @@ export function withSplits(lists, splits) {
  * Writes the reviewer's splits (addCompanySplit, which also queues the rows
  * it concerns, and takes a row taken out of its company out of the company's
  * general email record). A row split is written only while the row is still
- * under that key (its own key; a row matched by name and website, under the
- * own row's), so a verdict on a row that has changed since the review is left
- * out.
+ * in that base (its own key's base, whatever its street: a split takes a row
+ * out of its base; a row matched by name and website, under the own row's),
+ * so a verdict on a row that has changed since the review is left out.
  *
  * @param {Db & { connect: () => Promise<any> }} pool
- * @param {ReturnType<typeof parseVerdicts>["splits"]} splits
+ * @param {Array<{ clientTag: string, key: string, rowId: string, line: number, match: string }>} splits
  * @param {{ lists: KeyLists }} opts
  * @returns {Promise<{ added: number, kept: number, skipped: Array<{ line: number, why: string }> }>}
  */
@@ -967,17 +1222,96 @@ export async function setDuplicateSwitch(pool, { on, tags = null, why }) {
 // ── --apply's writes ────────────────────────────────────────────────────────
 
 /**
- * Drops the records of rows that are gone, then writes the plan's claims:
- * new records (ON CONFLICT DO NOTHING, so a live claim wins), replacements
- * (compare-and-set on the holder the plan read) and releases.
+ * Takes the street rule's locks on some bases of a client, in the caller's
+ * transaction, as the live claim takes them (company-records.mjs lockBases):
+ * pg_advisory_xact_lock(BASE_LOCK_SPACE, hashtext(<tag>|<base>)), the same ids
+ * in ascending order, so a claim and the backfill never wait on each other in
+ * a ring. One statement for a page's bases (up to CLAIM_BASES of them, not a
+ * round trip each): the ids go sorted into an array, and unnest WITH
+ * ORDINALITY returns them, and so locks them, in that order (the planner knows
+ * the scan is in ordinality order; were it to sort, a volatile select list is
+ * computed after the sort). scripts/test-duplicate-backfill.mjs checks it.
+ *
+ * @param {Db} c  a client inside a transaction
+ * @param {string} tag
+ * @param {Iterable<string>} bases
+ */
+export async function lockBases(c, tag, bases) {
+  const list = [...new Set(bases)];
+  if (!list.length) return;
+  const { rows } = await c.query(`SELECT DISTINCT hashtext($1::text || '|' || b) AS id FROM unnest($2::text[]) AS b`, [normTag(tag), list]);
+  const ids = rows.map((r) => Number(r.id)).sort((a, b) => a - b);
+  await c.query(`SELECT pg_advisory_xact_lock(${BASE_LOCK_SPACE}, x.id) FROM unnest($1::int[]) WITH ORDINALITY AS x(id, n) ORDER BY x.n`, [ids]);
+}
+
+// The records of some bases of a client ($2): each base's bare key K and its street records [K|a, K|b) (COLLATE "C":
+// never a split key, never another base), with whether the holder's row is gone.
+const BASE_RECORDS_SQL = `
+  SELECT b.base, r.key, r.row_id::text AS row_id, r.passes, x.id IS NULL AS gone
+    FROM unnest($2::text[]) AS b(base)
+    CROSS JOIN LATERAL (
+      SELECT key, row_id, passes FROM enrich_company_records WHERE client_tag = $1::text AND key = b.base
+      UNION ALL
+      SELECT key, row_id, passes FROM enrich_company_records WHERE client_tag = $1::text AND key >= b.base || '|a' AND key < b.base || '|b'
+    ) r
+    LEFT JOIN enrich_rows x ON x.id = r.row_id`;
+
+// The same read as the live claim's (BASE_READ): the holders' rows and office cells, and up to two rows marked under
+// each key with passes (their rows there), so decideBase knows exactly whether a row other than the deciding one is.
+const BASE_READ_SQL = `
+  SELECT b.base, r.key, r.row_id::text AS row_id, r.passes, x.id IS NULL AS holder_gone, x.run_status,
+         o.status AS office_status, o.value #>> '{office,street}' AS office_street,
+         ARRAY(SELECT d.row_id::text FROM enrich_company_duplicates d JOIN enrich_rows y ON y.id = d.row_id
+                WHERE d.client_tag = $1::text AND d.key = r.key AND d.passes ORDER BY d.row_id LIMIT 2) AS passing_marks
+    FROM unnest($2::text[]) AS b(base)
+    CROSS JOIN LATERAL (
+      SELECT key, row_id, passes FROM enrich_company_records WHERE client_tag = $1::text AND key = b.base
+      UNION ALL
+      SELECT key, row_id, passes FROM enrich_company_records WHERE client_tag = $1::text AND key >= b.base || '|a' AND key < b.base || '|b'
+    ) r
+    LEFT JOIN enrich_rows x ON x.id = r.row_id
+    LEFT JOIN enrich_cells o ON o.row_id = r.row_id AND o.column_key = 'office'
+   ORDER BY b.base, r.key`;
+
+/**
+ * Some bases of a client as decideBase reads them (baseSnapshot), by base.
+ *
+ * @param {Db} c
+ * @param {string} tag
+ * @param {string[]} bases
+ */
+async function readBases(c, tag, bases) {
+  const list = [...new Set(bases)];
+  /** @type {Map<string, any[]>} */
+  const by = new Map(list.map((b) => [b, []]));
+  if (list.length) for (const r of (await c.query(BASE_READ_SQL, [tag, list])).rows) by.get(r.base)?.push(r);
+  return new Map([...by].map(([b, rows]) => [b, baseSnapshot(b, rows, { state: parseCompanyKey(b)?.state ?? null })]));
+}
+
+/** A base's records read now are the ones the plan read: the same keys, holders and passes, and no holder gone since. */
+function sameRecords(/** @type {any[]} */ now, /** @type {BaseWrite["seen"]} */ seen) {
+  if (now.length !== seen.length || now.some((x) => x.gone)) return false;
+  const m = new Map(seen.map((x) => [x.key, x]));
+  return now.every((x) => m.get(x.key)?.holder === x.row_id && m.get(x.key)?.passes === (x.passes === true));
+}
+
+/**
+ * Drops the records of rows that are gone, then writes the plan's claims.
+ * Each base's records (the street rule's), CLAIM_BASES bases a transaction,
+ * under the bases' locks: the bases' records read again, a base whose records
+ * changed since the scan left as it is (the live step and the catch-up decide
+ * it), then the records the plan drops, new records (ON CONFLICT DO NOTHING)
+ * and replacements (compare-and-set on the holder the plan read). The other
+ * keys (split rows, rows with no city or state) as before. skipped: the bases
+ * left.
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {Array<ReturnType<typeof planClient>>} plans
  * @param {{ claimAt: number, tags?: string[] | null, retryMs?: number }} opts
- * @returns {Promise<{ gone: number, claimed: number, replaced: number, released: number }>}
+ * @returns {Promise<{ gone: number, claimed: number, replaced: number, released: number, skipped: number }>}
  */
 export async function writeClaims(pool, plans, { claimAt, tags = null, retryMs }) {
-  const out = { gone: 0, claimed: 0, replaced: 0, released: 0 };
+  const out = { gone: 0, claimed: 0, replaced: 0, released: 0, skipped: 0 };
   const g = await inTransaction(pool, (c) =>
     c.query(
       `DELETE FROM enrich_company_records r WHERE ($1::text[] IS NULL OR r.client_tag = ANY($1::text[]))
@@ -987,6 +1321,48 @@ export async function writeClaims(pool, plans, { claimAt, tags = null, retryMs }
   out.gone = g.rowCount ?? 0;
   const at = new Date(claimAt).toISOString();
   for (const p of plans) {
+    for (let i = 0; i < p.bases.length; i += CLAIM_BASES) {
+      const part = p.bases.slice(i, i + CLAIM_BASES);
+      const r = await inTransaction(pool, async (c) => {
+        await lockBases(c, p.tag, part.map((w) => w.base));
+        /** @type {Map<string, any[]>} */
+        const now = new Map(part.map((w) => [w.base, []]));
+        for (const x of (await c.query(BASE_RECORDS_SQL, [p.tag, part.map((w) => w.base)])).rows) now.get(x.base)?.push(x);
+        const ok = part.filter((w) => sameRecords(/** @type {any[]} */ (now.get(w.base)), w.seen));
+        const drop = ok.flatMap((w) => w.releases);
+        const fresh = ok.flatMap((w) => w.claims.filter((x) => !x.replace));
+        const swaps = ok.flatMap((w) => w.claims.filter((x) => x.replace));
+        const res = { claimed: 0, replaced: 0, released: 0, skipped: part.length - ok.length };
+        if (drop.length) {
+          res.released = (await c.query(
+            `DELETE FROM enrich_company_records r USING unnest($2::text[], $3::bigint[]) AS x(key, row_id)
+              WHERE r.client_tag = $1::text AND r.key = x.key AND r.row_id = x.row_id`,
+            [p.tag, drop.map((x) => x.key), drop.map((x) => x.holder)]
+          )).rowCount ?? 0;
+        }
+        if (fresh.length) {
+          res.claimed = (await c.query(
+            `INSERT INTO enrich_company_records (client_tag, key, row_id, passes, claimed_at)
+             SELECT $1::text, x.key, x.row_id, true, $4::timestamptz FROM unnest($2::text[], $3::bigint[]) AS x(key, row_id)
+             ON CONFLICT (client_tag, key) DO NOTHING`,
+            [p.tag, fresh.map((x) => x.key), fresh.map((x) => x.row), at]
+          )).rowCount ?? 0;
+        }
+        if (swaps.length) {
+          res.replaced = (await c.query(
+            `UPDATE enrich_company_records r SET row_id = x.row_id, passes = true, claimed_at = $5::timestamptz
+               FROM unnest($2::text[], $3::bigint[], $4::bigint[]) AS x(key, row_id, was)
+              WHERE r.client_tag = $1::text AND r.key = x.key AND r.row_id = x.was`,
+            [p.tag, swaps.map((x) => x.key), swaps.map((x) => x.row), swaps.map((x) => x.replace), at]
+          )).rowCount ?? 0;
+        }
+        return res;
+      }, { retryMs });
+      out.claimed += r.claimed;
+      out.replaced += r.replaced;
+      out.released += r.released;
+      out.skipped += r.skipped;
+    }
     const fresh = p.claims.filter((x) => !x.replace);
     for (let i = 0; i < fresh.length; i += 2_000) {
       const part = fresh.slice(i, i + 2_000);
@@ -1018,14 +1394,16 @@ export async function writeClaims(pool, plans, { claimAt, tags = null, retryMs }
   return out;
 }
 
-// A page's rows as they are now (each keyed again before its mark is written).
+// A page's rows as they are now (each keyed again, and its street read again, before its mark is written).
 const MARK_STATE_SQL = `
   SELECT e.row_id::text AS id, e.client_tag AS tag, e.table_id::text AS table_id, e.company, e.city, e.state,
          coalesce(e.passes, false) AS passes, coalesce(e.never_contact, false) AS never_contact, coalesce(e.listed, false) AS listed,
          e.outcome, e.company_key AS listing_key, r.run_status,
          (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'domain' AND c.status = 'done') AS domain_input,
-         (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'company_outcome' AND c.status = 'done') AS own_outcome
+         (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'company_outcome' AND c.status = 'done') AS own_outcome,
+         o.status AS office_status, o.value #>> '{office,street}' AS office_street
     FROM enrich_companies e JOIN enrich_rows r ON r.id = e.row_id
+    LEFT JOIN enrich_cells o ON o.row_id = e.row_id AND o.column_key = 'office'
    WHERE e.row_id = ANY($1::bigint[])`;
 
 const CELLS_SQL = `
@@ -1036,15 +1414,32 @@ const CELLS_SQL = `
     SET status = EXCLUDED.status, value = EXCLUDED.value, display = EXCLUDED.display, note = EXCLUDED.note,
         input_hash = NULL, updated_at = now()`;
 
+// Marks ($2: row_id, key, holder, passes), written or changed (marked_at kept while the key and holder stay the same).
+const MARKS_SQL = `
+  INSERT INTO enrich_company_duplicates AS d (row_id, client_tag, key, holder_row_id, passes)
+  SELECT x.row_id, $1::text, x.key, x.holder, x.passes FROM jsonb_to_recordset($2::jsonb) AS x(row_id bigint, key text, holder bigint, passes boolean)
+  ON CONFLICT (row_id) DO UPDATE
+     SET client_tag = EXCLUDED.client_tag, key = EXCLUDED.key, holder_row_id = EXCLUDED.holder_row_id, passes = EXCLUDED.passes,
+         marked_at = CASE WHEN d.client_tag = EXCLUDED.client_tag AND d.key = EXCLUDED.key AND d.holder_row_id = EXCLUDED.holder_row_id
+                          THEN d.marked_at ELSE now() END`;
+
+/** How many times a page decides its street marks again, each time reading the marks the last time wrote. */
+const MARK_ROUNDS = 3;
+
 /**
  * The marks of one client, written a page at a time (see the top of this
  * file), each marked row's contacts moved under its own row in the same
  * transaction (build stage 10), and followed once more after its commit (a
- * contact written meanwhile). Then the rows other than the marked ones that
- * lost contacts are relisted, then the own rows that gained contacts or waited
- * on a listing key a duplicate gave up, then each freed key (relistFreedKey).
- * checkRoom, when given, is asked between pages and stops the writes while it
- * answers false (the database grew past its bulk write limit).
+ * contact written meanwhile). A street mark is written only when the row's
+ * decision on its base as it now is (decideBase, under the base's lock) is
+ * that duplicate and changes nothing; the page decides its street marks again
+ * up to MARK_ROUNDS times, each reading the marks the last wrote (a failing
+ * row's street is live through a passing row marked there). Then the rows
+ * other than the marked ones that lost contacts are relisted, then the own
+ * rows that gained contacts or waited on a listing key a duplicate gave up,
+ * then each freed key (relistFreedKey). checkRoom, when given, is asked
+ * between pages and stops the writes while it answers false (the database grew
+ * past its bulk write limit).
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {ReturnType<typeof planClient>} plan
@@ -1052,7 +1447,8 @@ const CELLS_SQL = `
  *           log?: (line: string) => void }} opts
  * @returns {Promise<{ marked: number, outcomes: number, unlisted: number, changed: number, busy: number, relisted: number,
  *   freedListed: number, contacts: number, general: number, people: number, usableNew: number, stopped: boolean }>}
- *   relisted: own rows listed that were not; contacts: moved (general, people; usableNew: usable and not already a lead)
+ *   relisted: own rows listed that were not; contacts: moved (general, people; usableNew: usable and not already a lead);
+ *   changed: rows (or their bases) that changed since the scan, left to the live step
  */
 export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE, retryMs, checkRoom, log = () => {} }) {
   const out = {
@@ -1073,6 +1469,8 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
         ids: /** @type {string[]} */ ([]),
       };
       const ids = page.map((m) => m.row.id);
+      // The page's bases first, in the order every claim takes them, then its rows.
+      await lockBases(c, plan.tag, page.flatMap((m) => (m.base ? [m.base] : [])));
       const { rows: locked } = await c.query(
         `SELECT id::text AS id FROM enrich_rows WHERE id = ANY($1::bigint[]) AND run_status IN ('done', 'waiting', 'error') ORDER BY id FOR UPDATE SKIP LOCKED`,
         [ids]
@@ -1082,26 +1480,69 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
       if (!lockedIds.size) return res;
       const { rows: state } = await c.query(MARK_STATE_SQL, [[...lockedIds]]);
       const now = new Map(state.map((s) => [s.id, s]));
-      const keys = [...new Set(page.map((m) => m.key))];
-      const { rows: recs } = await c.query(`SELECT key, row_id::text AS row_id FROM enrich_company_records WHERE client_tag = $1 AND key = ANY($2::text[])`, [plan.tag, keys]);
-      const holderOf = new Map(recs.map((x) => [x.key, x.row_id]));
-      /** @type {any[]} */
-      const cells = [];
-      /** @type {any[]} */
-      const dups = [];
-      /** @type {Array<{ id: string, base: string | null }>} */
-      const relists = [];
+      // The marks of rows with no city or state, as before: the key's holder now.
+      const keys = [...new Set(page.filter((m) => !m.base).map((m) => m.key))];
+      const holderOf = new Map(keys.length
+        ? (await c.query(`SELECT key, row_id::text AS row_id FROM enrich_company_records WHERE client_tag = $1 AND key = ANY($2::text[])`, [plan.tag, keys])).rows
+          .map((x) => [x.key, x.row_id])
+        : []);
+      // A street mark's row holds no record (its decision keeps none): one that still holds one is left to the live step.
+      const holding = new Set((await c.query(`SELECT DISTINCT row_id::text AS id FROM enrich_company_records WHERE row_id = ANY($1::bigint[])`, [[...lockedIds]]))
+        .rows.map((x) => x.id));
+      /** @type {Array<{ m: Mark, s: any, holder: string, why: string, written: boolean }>} */
+      const ok = [];
+      /** @type {Array<{ m: Mark, s: any, st: string }>} */
+      let pending = [];
       for (const m of page) {
         if (!lockedIds.has(m.row.id)) continue;
         const s = now.get(m.row.id);
         const k = s ? companyKeyOf({ company: s.company, city: s.city, state: s.state, domain: s.domain_input, clientTag: s.tag, rowId: s.id }, lists) : null;
-        const holder = holderOf.get(m.key);
-        if (!s || k?.key !== m.rowKey || !holder || holder === m.row.id) {
+        if (!s || !k || k.key !== m.rowKey) {
           res.changed++;
           continue;
         }
+        if (m.base) {
+          if (s.office_status !== "done" || holding.has(s.id)) res.changed++;
+          else pending.push({ m, s, st: streetKey(s.office_street, { state: k.state }) });
+          continue;
+        }
+        const holder = holderOf.get(m.key);
+        if (!holder || holder === m.row.id) {
+          res.changed++;
+          continue;
+        }
+        ok.push({ m, s, holder, why: NO_PLACE_SHORT, written: false });
+      }
+      for (let round = 0; pending.length && round < MARK_ROUNDS; round++) {
+        const snaps = await readBases(c, plan.tag, pending.map((p) => /** @type {string} */ (p.m.base)));
+        /** @type {Array<{ p: typeof pending[number], d: ReturnType<typeof decideBase> }>} */
+        const accepted = [];
+        /** @type {typeof pending} */
+        const next = [];
+        for (const p of pending) {
+          const d = decideBase(/** @type {any} */ (snaps.get(/** @type {string} */ (p.m.base))), { id: p.s.id, st: p.st, passes: p.s.passes === true });
+          const same = d.kind === "duplicate" && !d.writes.length && !d.recheckSelf && d.mark?.key === p.m.key && d.mark.holder === p.m.holder;
+          if (same) accepted.push({ p, d });
+          else next.push(p);
+        }
+        if (!accepted.length) break;
+        // Written now, so the next round reads them.
+        await c.query(MARKS_SQL, [plan.tag, JSON.stringify(accepted.map(({ p }) => ({ row_id: p.s.id, key: p.m.key, holder: p.m.holder, passes: p.s.passes })))]);
+        for (const { p, d } of accepted) {
+          const holderSt = d.holderSt ?? ownById.get(p.m.holder)?.st ?? p.st;
+          const why = markShort(p.m.rule === "s1" ? "s1" : "n1", { st: p.st, holderSt, streets: d.streets ?? 1 });
+          ok.push({ m: p.m, s: p.s, holder: p.m.holder, why, written: true });
+        }
+        pending = next;
+      }
+      res.changed += pending.length;
+      if (!ok.length) return res;
+      /** @type {any[]} */
+      const cells = [];
+      /** @type {Array<{ id: string, base: string | null }>} */
+      const relists = [];
+      for (const { m, s, holder, why } of ok) {
         const outcome = s.run_status === "done" && s.passes && !s.never_contact;
-        const why = SHORT[m.rule];
         cells.push({
           row_id: s.id, column_key: DUPLICATE_COLUMN, table_id: s.table_id, status: "done",
           value: { row_id: Number(holder), key: m.key, rule: m.rule, was: s.own_outcome ?? null, marked: day },
@@ -1113,7 +1554,6 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
           cells.push({ row_id: s.id, column_key: "company_outcome", table_id: s.table_id, status: "done", value: DUPLICATE_ROW_OUTCOME, display: DUPLICATE_ROW_OUTCOME, note: null });
           res.outcomes++;
         }
-        dups.push({ row_id: s.id, key: m.key, holder, passes: s.passes });
         if (s.passes) relists.push({ id: s.id, base: outcome ? DUPLICATE_ROW_OUTCOME : null });
         if (s.listed) {
           res.unlisted++;
@@ -1122,28 +1562,20 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
         res.owns.add(holder);
         res.marked++;
       }
-      if (!dups.length) return res;
       await c.query(CELLS_SQL, [JSON.stringify(cells)]);
-      await c.query(
-        `INSERT INTO enrich_company_duplicates AS d (row_id, client_tag, key, holder_row_id, passes)
-         SELECT x.row_id, $1::text, x.key, x.holder, x.passes FROM jsonb_to_recordset($2::jsonb) AS x(row_id bigint, key text, holder bigint, passes boolean)
-         ON CONFLICT (row_id) DO UPDATE
-            SET client_tag = EXCLUDED.client_tag, key = EXCLUDED.key, holder_row_id = EXCLUDED.holder_row_id, passes = EXCLUDED.passes,
-                marked_at = CASE WHEN d.client_tag = EXCLUDED.client_tag AND d.key = EXCLUDED.key AND d.holder_row_id = EXCLUDED.holder_row_id
-                                 THEN d.marked_at ELSE now() END`,
-        [plan.tag, JSON.stringify(dups)]
-      );
+      const rest = ok.filter((o) => !o.written);
+      if (rest.length) await c.query(MARKS_SQL, [plan.tag, JSON.stringify(rest.map((o) => ({ row_id: o.s.id, key: o.m.key, holder: o.holder, passes: o.s.passes })))]);
       await c.query(
         `UPDATE enrich_companies e SET duplicate_of = x.holder, updated_at = now()
            FROM jsonb_to_recordset($1::jsonb) AS x(row_id bigint, holder bigint) WHERE e.row_id = x.row_id`,
-        [JSON.stringify(dups.map((d) => ({ row_id: d.row_id, holder: d.holder })))]
+        [JSON.stringify(ok.map((o) => ({ row_id: o.s.id, holder: o.holder })))]
       );
       // Their contacts follow the company's own row (build stage 10), in this transaction.
-      res.ids = dups.map((d) => String(d.row_id));
+      res.ids = ok.map((o) => String(o.s.id));
       res.moved = await followOwnRows(c, res.ids);
       // A duplicate is never wanted, so these only ever unlist (no listing key is taken here): the passing ones with
       // their outcome as base, then any other marked row whose contacts moved, so its counts drop to 0.
-      const marked = new Set(dups.map((d) => String(d.row_id)));
+      const marked = new Set(res.ids);
       const relisted = new Set();
       for (const x of relists) {
         await relist(c, x.id, { base: x.base });
@@ -1233,6 +1665,9 @@ export async function applyBackfill(pool, { tags, switchTags = null, verdicts = 
     const claimAt = now().getTime();
     const plans = [...scanned.entries()].map(([tag, rows]) => planClient({ tag, rows, records: records.get(tag) ?? null, lists, claimAt }));
     const claims = await writeClaims(pool, plans, { claimAt, tags, retryMs });
+    log(`${pass === "first" ? "Company records" : "Catch-up: company records"}: ${claims.claimed.toLocaleString("en-US")} claimed, ` +
+      `${claims.replaced.toLocaleString("en-US")} replaced, ${claims.released.toLocaleString("en-US")} dropped; ${claims.skipped.toLocaleString("en-US")} bases ` +
+      "changed since the scan, left to the live step.");
     if (pass === "first") {
       const scope = switchTags?.length ? switchTags : tags?.length ? tags : [...scanned.keys()];
       result.switched = await setDuplicateSwitch(pool, { on: true, tags: scope, why: "mark-duplicate-companies --apply" });
