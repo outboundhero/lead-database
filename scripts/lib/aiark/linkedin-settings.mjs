@@ -38,10 +38,14 @@
 // places narrowed to its database rules (client_targeting.include_locations),
 // so nothing is paid for outside the area the send gate allows: an entry the
 // rules cover is kept, a state or country entry the rules don't cover is
-// replaced by the rules' entries inside it, a city entry they don't cover is
-// left out, and so is an entry the rules exclude. A client whose rules hold no
-// include places is not narrowed. The stored lists never change; what is left
-// out is listed as "not searched: outside the client's sending rules".
+// replaced by the rules' entries inside it (and a city with parts, New York
+// City, by the rules' entries among its parts: migration 169), a city entry
+// they don't cover is left out, and so is an entry the rules exclude. A rule
+// entry covers the places its parts are too (an NYC rule covers an own
+// Brooklyn place; an excluded NYC leaves its boroughs out: placeKeysOf). A
+// client whose rules hold no include places is not narrowed. The stored lists
+// never change; what is left out is listed as "not searched: outside the
+// client's sending rules".
 //
 // Places are client_targeting's format ({country, state, city} codes, the geo
 // reference's city spelling with accents folded), so placeString() sends them
@@ -57,7 +61,7 @@
 
 import { accountFilters, cleanPeopleFilters, VALUE_MAX } from "./filters.mjs";
 import { clayFiltersOf } from "./clay-lists.mjs";
-import { placeKeyOf } from "./company-filters.mjs";
+import { placeKeyOf, placeKeysOf } from "./company-filters.mjs";
 import { readCompetitors } from "./competitors.mjs";
 import { cityKey, findState, placeString } from "./geo.mjs";
 import { filtersFor } from "./standard-filters.mjs";
@@ -128,8 +132,8 @@ import { normTag, starterFrom } from "../enrich/settings.mjs";
  * @typedef {{ include: PlaceEntry[], exclude: PlaceEntry[], notSearched: Array<{ entry: PlaceEntry, why: string }>,
  *   replaced: Array<{ entry: PlaceEntry, by: PlaceEntry[] }>, narrowed: boolean, rulePlaces: number }} PlacesSearched
  *   include: the places sent (de-duplicated, in order); exclude: the client's own places left out, sent as stored;
- *   notSearched: own include places left out, with why; replaced: own state or country places the rules don't cover,
- *   and the rules' places inside each that are searched instead; narrowed: false when the rules hold no include places
+ *   notSearched: own include places left out, with why; replaced: own state or country places the rules don't cover
+ *   (or an own city with parts, New York City), and the rules' places inside each that are searched instead; narrowed: false when the rules hold no include places
  */
 
 export const LINKEDIN_KINDS = Object.freeze(["people", "companies"]);
@@ -382,11 +386,16 @@ function holdsPlace(keys, e) {
   return keys.has(k) || Boolean(state && keys.has(`${country}|${state}`)) || keys.has(country);
 }
 
+/** Every place key a list of rule entries covers: each entry's own and its parts' (placeKeysOf; New York City's boroughs). */
+const coveredKeys = (entries) => new Set(entriesOf(entries).flatMap(placeKeysOf));
+
 /**
  * The client's own include places its database area does not cover: an entry
  * is covered when the rules' include places hold it, its state or its country
- * (by place key). Under the sending rules (narrowPlaces) none of them is
- * searched as it stands: a city is left out, a state or country is replaced by
+ * (by place key; a rule entry holds the places it covers too, so an NYC rule
+ * covers an own Brooklyn place). Under the sending rules (narrowPlaces) none
+ * of them is searched as it stands: a city is left out (or, with parts, is
+ * replaced by the rules' places among them), a state or country is replaced by
  * the rules' places inside it.
  *
  * @param {PlaceEntry[]} entries
@@ -394,7 +403,7 @@ function holdsPlace(keys, e) {
  * @returns {PlaceEntry[]}
  */
 export function outsideRules(entries, targeting) {
-  const keys = new Set(entriesOf(targeting?.include_locations).map(placeKeyOf).filter(Boolean));
+  const keys = coveredKeys(targeting?.include_locations);
   return entriesOf(entries).filter((e) => !placeKeyOf(e) || !holdsPlace(keys, e));
 }
 
@@ -402,10 +411,13 @@ export function outsideRules(entries, targeting) {
  * The places a LinkedIn search sends (override O2): the client's own include
  * places narrowed to its sending rules (client_targeting.include_locations),
  * so no record is paid for outside the area the send gate allows.
- *   - an entry the rules cover (they hold its key, its state's or its country's) is kept;
+ *   - an entry the rules cover (they hold its key, its state's or its country's; a rule entry holds its parts' keys
+ *     too, so an NYC rule covers an own Brooklyn place) is kept;
  *   - a state or country entry they don't cover is replaced by the rules' entries inside it;
- *   - a city entry they don't cover is left out;
- *   - an entry the rules' exclude_locations hold is left out.
+ *   - a city entry with parts they don't cover (an own NYC place under rules listing only some boroughs) is replaced
+ *     by the rules' entries among its parts, as a state is;
+ *   - any other city entry they don't cover is left out;
+ *   - an entry the rules' exclude_locations hold is left out (an excluded NYC holds its boroughs).
  * De-duplicated (by place key), in a stable order. A client whose rules hold no
  * include places (no row, or an empty list) is not narrowed: its send gate does
  * not limit places. The own lists are never changed. Pure.
@@ -430,8 +442,8 @@ export function narrowPlaces(entries, targeting, { exclude = [] } = {}) {
     for (const e of own) send(e);
     return out;
   }
-  const ruleKeys = new Set(rules.map(placeKeyOf));
-  const ruleOut = new Set(entriesOf(targeting?.exclude_locations).map(placeKeyOf).filter(Boolean));
+  const ruleKeys = coveredKeys(rules);
+  const ruleOut = coveredKeys(targeting?.exclude_locations);
   const leftOut = (e) => ruleOut.size > 0 && holdsPlace(ruleOut, e);
   for (const e of own) {
     if (!placeKeyOf(e)) {
@@ -446,13 +458,15 @@ export function narrowPlaces(entries, targeting, { exclude = [] } = {}) {
       send(e);
       continue;
     }
-    if (!e.city) {
-      const inside = rules.filter((r) => r.country === e.country && (!e.state || r.state === e.state) && !leftOut(r));
-      if (inside.length) {
-        out.replaced.push({ entry: e, by: inside });
-        for (const r of inside) send(r);
-        continue;
-      }
+    // A state or a country: the rules' places inside it. A city with parts (New York City): the rules' places among them.
+    const parts = new Set(placeKeysOf(e).slice(1));
+    const inside = !e.city
+      ? rules.filter((r) => r.country === e.country && (!e.state || r.state === e.state) && !leftOut(r))
+      : parts.size ? rules.filter((r) => parts.has(placeKeyOf(r)) && !leftOut(r)) : [];
+    if (inside.length) {
+      out.replaced.push({ entry: e, by: inside });
+      for (const r of inside) send(r);
+      continue;
     }
     out.notSearched.push({ entry: e, why: NOT_SEARCHED });
   }

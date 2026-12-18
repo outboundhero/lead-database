@@ -1,6 +1,7 @@
 // Place names the geo reference does not hold the way leads and clients write
 // them, read the same way by every path that turns a city in a state into a
-// GeoNames place (migration 162, 2026-12-16):
+// GeoNames place (migration 162, 2026-12-16), and the places an entry covers
+// (migration 169, 2026-12-19):
 //
 //   aliases   "New York" in NY is New York City (5128581), "Bronx" in NY is
 //             The Bronx (5110266). GeoNames calls them "New York City" and
@@ -8,17 +9,31 @@
 //             other states, which keep their names: an alias holds in its own
 //             state only. In that state it comes before the reference's key
 //             (162 checks that no city there has the alias's key).
-//   ZIP rule  a lead whose city is "New York" in NY and whose ZIP is one of
-//             Manhattan's is in Manhattan (5125771), not just New York City.
-//             Leads only: a client's place has no ZIP, so the send gate never
-//             needs it, and the pipeline's leads come with no ZIP.
+//   lead rule a lead whose city is "New York" in NY is in Manhattan (5125771)
+//             when its ZIP is blank (NULL or spaces only) or one of
+//             Manhattan's, and in New York City only with another ZIP (the
+//             owner's answer, 2026-12-19: count a "New York" lead with no ZIP
+//             for Manhattan; before, a blank ZIP left it on New York City).
+//             "New York City" written out stays New York City whatever its
+//             ZIP. Leads only: a client's place has no ZIP, so an entry "New
+//             York" in NY still means the whole city (the alias). A person or
+//             an office the pipeline judges has no ZIP: leadKeyIn
+//             (scripts/lib/aiark/geo.mjs) reads it as Manhattan.
+//   parts     an entry for New York City also covers its five boroughs
+//             (Manhattan, Brooklyn, Queens, The Bronx, Staten Island; the
+//             owner's answer, 2026-12-19), one level deep, in its own state
+//             only: CITY_PARTS. Neighbourhood places inside the boroughs are no
+//             parts. An excluded borough is an exclude entry, and exclusions
+//             win as before.
 //
-// The aliases are in the database too (geo_city_aliases, seeded by 162): the
-// send gate and every SQL lookup read them through fn_city_ids. This list is
-// the same rows for the JavaScript that matches places without a read (the
-// location job, judgePlace, AI Ark's office keys); test-client-location
-// checks that the two are equal. Keys are city keys: accents folded, a-z only
-// (cityKey in scripts/lib/aiark/geo.mjs, ck in scripts/lib/lead-places.mjs).
+// The aliases and the parts are in the database too (geo_city_aliases, seeded
+// by 162; geo_city_parts, by 169): the send gate and every SQL lookup read
+// them through fn_city_ids and fn_entry_city_ids. These lists are the same rows
+// for the JavaScript that matches places without a read (the location job,
+// judgePlace, AI Ark's office and entry keys, the names AI Ark and Clay are
+// sent, the City chip, the places feed); test-client-location checks that the
+// two are equal. Keys are city keys: accents folded, a-z only (cityKey in
+// scripts/lib/aiark/geo.mjs, ck in scripts/lib/lead-places.mjs).
 
 /**
  * Each alias: the key as written in its country and state, the place it names,
@@ -73,9 +88,9 @@ export const MANHATTAN_ZIPS = Object.freeze([
 const ZIPS = new Set(MANHATTAN_ZIPS);
 
 /**
- * Does the ZIP rule read this place's ZIP? Only a city keyed "newyork" in
- * US NY (New York City's alias); "New York City" written out stays New York
- * City whatever its ZIP.
+ * Does the lead rule read this place's ZIP (zipPlace)? Only a city keyed
+ * "newyork" in US NY (New York City's alias); "New York City" written out
+ * stays New York City whatever its ZIP.
  *
  * @param {string | null | undefined} country
  * @param {string | null | undefined} state
@@ -86,9 +101,11 @@ export function zipDecides(country, state, key) {
 }
 
 /**
- * The ZIP rule: Manhattan's id when zipDecides and the postal code's first
+ * The lead rule: Manhattan's id when zipDecides and the postal code's first
  * five characters, spaces around it removed (SQL's left(btrim(postal_code), 5)),
- * are a Manhattan ZIP ("10013", "10013-1234"); else null.
+ * are blank (no ZIP: NULL, "" or spaces only) or a Manhattan ZIP ("10013",
+ * "10013-1234"); else null, and the alias puts the lead on New York City (a
+ * ZIP outside Manhattan, "11201"). Before 2026-12-19 a blank ZIP gave null.
  *
  * @param {string | null | undefined} country
  * @param {string | null | undefined} state
@@ -99,20 +116,39 @@ export function zipDecides(country, state, key) {
 export function zipPlace(country, state, key, postal) {
   if (!zipDecides(country, state, key)) return null;
   const zip = String(postal ?? "").replace(/^ +| +$/g, "").slice(0, 5);
-  return ZIPS.has(zip) ? MANHATTAN_ID : null;
+  return zip === "" || ZIPS.has(zip) ? MANHATTAN_ID : null;
 }
 
 /**
- * The city texts a lead on a place an alias or the ZIP rule reaches may hold,
- * whatever an entry for that place is spelled. Through an alias or the ZIP rule
- * the location job keeps a lead's city as written, so a "New York" lead is on
- * New York City, or on Manhattan by its ZIP, and a "Bronx" lead on The Bronx;
- * a lead whose name matched holds the reference's name ("New York City", "The
- * Bronx"). A match on the city text that must agree with the place (the Leads
- * page's City chip next to the client's pairs, src/lib/hooks/use-filters.ts)
- * needs them all. Empty for any other place. The common spelling only: the
- * text is kept in any case ("New york"), which a case-blind match covers, but
- * a rarer form ("New-York") is not listed.
+ * The lead rule as SQL, for a statement that places every lead of one "New
+ * York", NY text at once (the Unresolved queue's save, the AI resolver): an
+ * expression giving Manhattan's id for a lead whose ZIP (the column `postal`)
+ * is blank or one of `zipsParam` (a text[] parameter holding MANHATTAN_ZIPS),
+ * else New York City's. Only for leads zipDecides takes; it reads the ZIP as
+ * zipPlace does (left(btrim(postal), 5), NULL as blank).
+ *
+ * @param {string} postal  the ZIP column, e.g. "postal_code"
+ * @param {string} zipsParam  the parameter, e.g. "$9"
+ */
+export function leadPlaceSql(postal, zipsParam) {
+  const nyc = CITY_ALIASES.find((a) => zipDecides(a.country, a.state, a.alias))?.id;
+  if (!Number.isInteger(nyc) || !/^[a-z_][a-z0-9_.]*$/i.test(postal) || !/^\$\d+$/.test(zipsParam)) throw new Error("leadPlaceSql: a column and a $n parameter");
+  const zip = `left(btrim(${postal}), 5)`;
+  return `CASE WHEN coalesce(${zip}, '') = '' OR ${zip} = ANY(${zipsParam}::text[]) THEN ${MANHATTAN_ID} ELSE ${nyc} END`;
+}
+
+/**
+ * The city texts a lead on a place an alias or the lead rule reaches may hold,
+ * whatever an entry for that place is spelled. Through an alias or the lead
+ * rule the location job keeps a lead's city as written, so a "New York" lead
+ * is on Manhattan (no ZIP, or a Manhattan ZIP) or New York City (another ZIP),
+ * and a "Bronx" lead on The Bronx; a lead whose name matched holds the
+ * reference's name ("New York City", "The Bronx"). A match on the city text
+ * that must agree with the place (the Leads page's City chip next to the
+ * client's pairs, src/lib/hooks/use-filters.ts) needs them all. Empty for any
+ * other place. The common spelling only: the text is kept in any case ("New
+ * york"), which a case-blind match covers, but a rarer form ("New-York") is
+ * not listed.
  *
  * @param {string | null | undefined} country  code, upper case
  * @param {string | null | undefined} state  code, upper case
@@ -124,4 +160,105 @@ export function keptSpellings(country, state, key) {
   const zipAlias = CITY_ALIASES.find((a) => zipDecides(a.country, a.state, a.alias));
   if (zipAlias && country === zipAlias.country && state === zipAlias.state && key === MANHATTAN_KEY) out.push(zipAlias.spelling);
   return [...new Set(out)];
+}
+
+// ── Parts (migration 169) ───────────────────────────────────────────────────
+
+/**
+ * The places a place covers, one level deep, in its own country and state:
+ * the rows of geo_city_parts (169), each with the place it belongs to (its id,
+ * its own key in its state and its name in the reference) and the part's id,
+ * key and name. An entry for New York City, written "New York City" or "New
+ * York" (the alias), also covers its five boroughs. Each part is the place the
+ * location job gives a lead written with its name (169 checks it: Brooklyn's
+ * is 5110302, the most populous of the three "Brooklyn" places in NY).
+ */
+export const CITY_PARTS = Object.freeze([
+  Object.freeze({ country: "US", state: "NY", place: 5128581, placeKey: "newyorkcity", placeName: "New York City", id: 5125771, key: "manhattan", name: "Manhattan" }),
+  Object.freeze({ country: "US", state: "NY", place: 5128581, placeKey: "newyorkcity", placeName: "New York City", id: 5110302, key: "brooklyn", name: "Brooklyn" }),
+  Object.freeze({ country: "US", state: "NY", place: 5128581, placeKey: "newyorkcity", placeName: "New York City", id: 5133273, key: "queens", name: "Queens" }),
+  Object.freeze({ country: "US", state: "NY", place: 5128581, placeKey: "newyorkcity", placeName: "New York City", id: 5110266, key: "thebronx", name: "The Bronx" }),
+  Object.freeze({ country: "US", state: "NY", place: 5128581, placeKey: "newyorkcity", placeName: "New York City", id: 5139568, key: "statenisland", name: "Staten Island" }),
+]);
+
+/**
+ * The parts of the place keyed `key` in a country and state (codes, upper
+ * case), in CITY_PARTS' order; none for a place with no parts.
+ *
+ * @param {string | null | undefined} country
+ * @param {string | null | undefined} state
+ * @param {string} key  the place's own key in its state (cityKeyIn)
+ */
+export function placeParts(country, state, key) {
+  return CITY_PARTS.filter((p) => p.country === country && p.state === state && p.placeKey === key);
+}
+
+const clean = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
+
+/** Names once each, case aside, the first spelling kept; blanks dropped. */
+function uniqueNames(names) {
+  const seen = new Set();
+  const out = [];
+  for (const n of names.map(clean)) {
+    if (!n || seen.has(n.toLowerCase())) continue;
+    seen.add(n.toLowerCase());
+    out.push(n);
+  }
+  return out;
+}
+
+/**
+ * The names one place goes by: its name in the reference when these lists know
+ * it (an alias's place, a place with parts, a part), else as `written`, then
+ * the texts keptSpellings gives it. New York City: "New York City", "New
+ * York"; Manhattan: "Manhattan", "New York" (the lead rule's text); The Bronx:
+ * "The Bronx", "Bronx"; any other city: as written. The place alone, not its
+ * parts.
+ *
+ * @param {string | null | undefined} country  code, upper case
+ * @param {string | null | undefined} state  code, upper case
+ * @param {string} key  the place's own key in its state (cityKeyIn)
+ * @param {string | null | undefined} written  the name as an entry writes it
+ * @returns {string[]}
+ */
+export function placeNames(country, state, key, written) {
+  const at = (p) => p.country === country && p.state === state;
+  const known = CITY_ALIASES.find((a) => at(a) && a.key === key)?.name
+    ?? CITY_PARTS.find((p) => at(p) && p.placeKey === key)?.placeName
+    ?? CITY_PARTS.find((p) => at(p) && p.key === key)?.name
+    ?? null;
+  return uniqueNames([known ?? clean(written), ...keptSpellings(country, state, key)]);
+}
+
+/**
+ * Every name an entry goes by, the places it covers too: placeNames of its
+ * place (`own`), then those of each of its parts not already among them
+ * (`parts`), once each, case aside. New York City: own "New York City", "New
+ * York"; parts "Manhattan", "Brooklyn", "Queens", "The Bronx", "Bronx",
+ * "Staten Island". `leaveOut`: keys of parts not to cover (the client's
+ * excluded boroughs). The names AI Ark and Clay are sent (citySpellings in
+ * scripts/lib/aiark/geo.mjs) and the texts a lead on the entry's places may
+ * hold (the City chip).
+ *
+ * @param {string | null | undefined} country  code, upper case
+ * @param {string | null | undefined} state  code, upper case
+ * @param {string} key  the entry's own key in its state (cityKeyIn)
+ * @param {string | null | undefined} written  the city as the entry writes it
+ * @param {{ leaveOut?: Iterable<string> }} [opts]
+ * @returns {{ own: string[], parts: string[] }}
+ */
+export function entryNames(country, state, key, written, { leaveOut = [] } = {}) {
+  const skip = new Set(leaveOut);
+  const own = placeNames(country, state, key, written);
+  const seen = new Set(own.map((n) => n.toLowerCase()));
+  const parts = [];
+  for (const p of placeParts(country, state, key)) {
+    if (skip.has(p.key)) continue;
+    for (const n of placeNames(country, state, p.key, p.name)) {
+      if (seen.has(n.toLowerCase())) continue;
+      seen.add(n.toLowerCase());
+      parts.push(n);
+    }
+  }
+  return { own, parts };
 }

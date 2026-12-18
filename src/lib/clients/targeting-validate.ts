@@ -7,6 +7,9 @@
 // browser, the routes the validation half, each with the database client of
 // their own transaction.
 
+import { cityKeyIn } from "../../../scripts/lib/aiark/geo.mjs";
+import { placeParts } from "../../../scripts/lib/city-aliases.mjs";
+
 /** One place: a country, a state in it, or a city in a state ({country, state?, city?}, client_targeting's shape). */
 export type LocationEntry = { country: string; state?: string; city?: string };
 
@@ -45,6 +48,26 @@ export function entryLabel(e: LocationEntry): string {
   if (e.city) return `${e.city}, ${e.state}${e.country !== "US" ? `, ${e.country}` : ""}`;
   if (e.state) return `${e.state}${e.country !== "US" ? `, ${e.country}` : ""}`;
   return TARGET_COUNTRIES.find((c) => c.code === e.country)?.label ?? e.country;
+}
+
+/**
+ * The line the Rules dialog and the Clay tab show under an include place that
+ * covers others (migration 169: New York City, stored so whether written "New
+ * York City" or "New York" in NY), or null for any other place: "New York City
+ * covers Manhattan, Brooklyn, Queens, The Bronx and Staten Island; add one to
+ * Exclude locations to leave it out." Codes only (a state typed by its name
+ * shows no line until it is saved as its code).
+ */
+export function partsNote(e: Partial<LocationEntry>): string | null {
+  const country = String(e.country ?? "").trim().toUpperCase();
+  const state = String(e.state ?? "").trim().toUpperCase();
+  const city = String(e.city ?? "").trim();
+  if (!country || !state || !city) return null;
+  const parts = placeParts(country, state, cityKeyIn(country, state, city));
+  if (!parts.length) return null;
+  const names = parts.map((p) => p.name);
+  const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  return `${parts[0].placeName} covers ${list}; add one to Exclude locations to leave it out.`;
 }
 
 /** Countries as sent: trimmed, upper case, blanks dropped, once each. Not a list: null. */

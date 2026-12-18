@@ -21,11 +21,18 @@ import "dotenv/config";
  *
  * Nothing is guessed: anything unresolved after both passes stays in the queue.
  *
+ * A "New York" variation (key "newyork") resolved to New York City in NY is
+ * placed lead by lead by the lead rule, as the location job places it
+ * (scripts/lib/city-aliases.mjs): no ZIP or a Manhattan ZIP is Manhattan,
+ * another ZIP New York City (the owner's answer of 2026-12-19), and each lead
+ * keeps its city text (the variation's text when its own is blank).
+ *
  * Usage: node --env-file=.env.local scripts/resolve-unresolved-locations.mjs
  *          [--dry-run] [--limit=N] [--skip-lead-pass]
  */
 
 import pg from "pg";
+import { cityAlias, leadPlaceSql, MANHATTAN_ZIPS, zipDecides, zipPlace } from "./lib/city-aliases.mjs";
 
 const DRY = process.argv.includes("--dry-run");
 const SKIP_LEADS = process.argv.includes("--skip-lead-pass");
@@ -109,6 +116,11 @@ async function lookupCity(city, stateCode, country) {
 const MATCH = `location_status = 'unresolved' AND
   COALESCE(NULLIF(btrim(city), ''), raw_data->>'city_pre_clean', raw_data->>'state_pre_clean', '(none)') = $1`;
 
+// Is this the lead rule's case: a "New York" text (key "newyork") resolved to New York City, the alias's place, in NY?
+// Then each lead goes by its own ZIP (Manhattan with none or a Manhattan one) and keeps its city text.
+const byLeadRule = (text, country, stateCode, geonameId) =>
+  zipDecides(country, stateCode, ck(text)) && geonameId === cityAlias(country, stateCode, ck(text))?.id;
+
 async function applyResolution(variation, res) {
   // res: {kind, country, state_code, city, geoname_id}
   if (DRY) return 0;
@@ -131,6 +143,16 @@ async function applyResolution(variation, res) {
       state_code=EXCLUDED.state_code, geoname_id=EXCLUDED.geoname_id, source='ai'`,
     [variation, res.geoname_id ? "city" : "state", res.country, res.state_code ?? null, res.geoname_id ?? null]);
   const stateName = res.state_code ? admin1.get(`${res.country}|${res.state_code}`) ?? null : null;
+  if (res.geoname_id && byLeadRule(variation, res.country, res.state_code, res.geoname_id)) {
+    const r = await q(`
+      UPDATE leads SET
+        city = COALESCE(NULLIF(btrim(city), ''), $1), state = COALESCE($2, state), state_code = COALESCE($3, state_code),
+        country = $4, country_code = $5, location_id = ${leadPlaceSql("postal_code", "$6")},
+        location_status = 'resolved', location_source = 'ai-queue'
+      WHERE ${MATCH}`,
+      [variation, stateName, res.state_code, countryDisp.get(res.country) ?? null, res.country, [...MANHATTAN_ZIPS]]);
+    return r.rowCount;
+  }
   const r = await q(`
     UPDATE leads SET
       city = COALESCE($2, city), state = COALESCE($3, state), state_code = COALESCE($4, state_code),
@@ -238,7 +260,10 @@ Respond JSON: {"results":[{"i":<index>,"country":"US|CA|AU|NZ|GB|IE"|null,"state
         // The per-lead answer must still name a real place in that state.
         const g = await lookupCity(v.v, r.state_code, r.country);
         if (!g) { leadUnknown++; continue; }
-        ups.push({ id: b[j].id, city: g.city, geoname_id: Number(g.geoname_id),
+        // "New York" in NY: the lead rule, by the lead's own ZIP, its text kept.
+        const rule = byLeadRule(v.v, r.country, r.state_code, Number(g.geoname_id));
+        ups.push({ id: b[j].id, city: rule ? (String(b[j].city ?? "").trim() ? b[j].city : v.v) : g.city,
+                   geoname_id: rule ? (zipPlace(r.country, r.state_code, ck(v.v), b[j].postal_code) ?? Number(g.geoname_id)) : Number(g.geoname_id),
                    state_code: r.state_code, state: admin1.get(`${r.country}|${r.state_code}`),
                    country: r.country });
         leadResolved++;

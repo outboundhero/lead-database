@@ -151,7 +151,7 @@ async function allClients(pool) {
  * @param {Pool} pool
  * @param {string[]} tags
  * @param {{ settings: any, bf: import("./settings.mjs").DatabaseBackfill }} ctx
- * @returns {Promise<{ facts: ClientFacts[], geoIds: Map<string, Set<string>> }>}
+ * @returns {Promise<{ facts: ClientFacts[], geoIds: Map<string, import("../share/decide.mjs").EntryIds> }>}
  */
 export async function clientFacts(pool, tags, { settings, bf }) {
   const db = reader(pool);
@@ -343,7 +343,7 @@ const zeroReasons = () => Object.fromEntries(BACKFILL_REASONS.map((k) => [k, 0])
  *
  * @param {Pool} pool
  * @param {{ settings: any, bf: import("./settings.mjs").DatabaseBackfill, pattern: string | null, clients: Map<string, any>,
- *           geoIds: Map<string, Set<string>> }} ctx
+ *           geoIds: Map<string, import("../share/decide.mjs").EntryIds> }} ctx
  * @param {ClientFacts} f
  * @param {{ mode: "preview" | "apply", deadline: number, firing: Firing, now: () => number, timeoutFor?: () => string }} opts
  * @returns {Promise<{ counts: Record<string, any>, places: PlaceDetail[], today: number, capped: Capped | null }>}

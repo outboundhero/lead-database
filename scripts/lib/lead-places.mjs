@@ -13,10 +13,12 @@
 //            reference doesn't hold there). A code no country has: unresolved,
 //            and the state text is cleared. The city in its state is read as
 //            every path reads it (scripts/lib/city-aliases.mjs, migration
-//            162): a "New York" in NY with a Manhattan ZIP is Manhattan, then
-//            the state's aliases ("New York" in NY is New York City, "Bronx"
-//            The Bronx), then the reference's own name. Through a ZIP or an
-//            alias the lead keeps its city text as written.
+//            162): the lead rule first (a "New York" in NY with no ZIP or a
+//            Manhattan ZIP is Manhattan; the owner's answer of 2026-12-19 for
+//            no ZIP), then the state's aliases ("New York" in NY with another
+//            ZIP is New York City, "Bronx" The Bronx), then the reference's
+//            own name. Through the lead rule or an alias the lead keeps its
+//            city text as written.
 //   pass 1b  a longer state ("Illinois", "Ontario"): the state of that name,
 //            in the same country order, then the city as in pass 1. Text that
 //            names no state ("North America", "your area") is left exactly as
@@ -169,9 +171,10 @@ function countryForStateCode(ref, code) {
 }
 
 // Passes 1 and 1b once the state is known: the city in it, or the state alone.
-// A Manhattan ZIP, then the state's aliases, then the reference's own name
-// (scripts/lib/city-aliases.mjs); through a ZIP or an alias no cityDisp, so the
-// lead's city text stays as written.
+// The lead rule ("New York" in NY with no ZIP or a Manhattan ZIP is Manhattan),
+// then the state's aliases, then the reference's own name
+// (scripts/lib/city-aliases.mjs); through the lead rule or an alias no
+// cityDisp, so the lead's city text stays as written.
 function withCity(ref, base, city, country, a1, postal) {
   if (city && city.trim()) {
     const key = ck(city);
@@ -253,12 +256,14 @@ export function placeByCity(ref, r) {
 export const cityTriple = (country, state, city) => `${country}|${state}|${city}`;
 
 /**
- * The geoname id of each city in its state (codes), read as the send gate reads
- * an entry (fn_city_ids, migration 162: accents folded, then the state's
- * aliases, so "New York" in NY is New York City), the most populous match then
- * the lowest id; one read per 5,000 cities. A city the reference doesn't hold
- * there is left out. For text that names a city with no id yet (the company
- * inference's propagated and cached cities).
+ * The geoname id of each city in its state (codes), read as a lead with no ZIP
+ * is placed: the lead rule first ("New York" in NY is Manhattan, zipPlace with
+ * no ZIP; the owner's answer of 2026-12-19), else as the send gate reads an
+ * entry (fn_city_ids, migration 162: accents folded, then the state's aliases,
+ * so "Bronx" in NY is The Bronx), the most populous match then the lowest id;
+ * one read per 5,000 cities. A city the reference doesn't hold there is left
+ * out. For text that names a city with no id yet (the company inference's
+ * propagated and cached cities, its AI answers), which comes with no ZIP.
  *
  * @param {(text: string, params?: unknown[]) => Promise<{ rows: any[] }>} query
  * @param {Array<{ country: string, state: string, city: string }>} places
@@ -267,8 +272,14 @@ export const cityTriple = (country, state, city) => `${country}|${state}|${city}
 export async function cityIdOf(query, places) {
   const list = [...new Map(places.map((p) => [cityTriple(p.country, p.state, p.city), p])).values()];
   const out = new Map();
-  for (let i = 0; i < list.length; i += 5000) {
-    const part = list.slice(i, i + 5000);
+  const asked = [];
+  for (const p of list) {
+    const byRule = leadRuleId(p.country, p.state, p.city);
+    if (byRule) out.set(cityTriple(p.country, p.state, p.city), byRule);
+    else asked.push(p);
+  }
+  for (let i = 0; i < asked.length; i += 5000) {
+    const part = asked.slice(i, i + 5000);
     const { rows } = await query(
       `SELECT u.i::int AS i,
               (SELECT g.geoname_id FROM geo_locations g
@@ -284,6 +295,21 @@ export async function cityIdOf(query, places) {
     }
   }
   return out;
+}
+
+/**
+ * The lead rule with no ZIP for a city in its state as text names it (the
+ * country trimmed, the state trimmed and upper case, as fn_city_ids reads
+ * them): Manhattan's id for "New York" in NY, else null.
+ *
+ * @param {unknown} country
+ * @param {unknown} state
+ * @param {unknown} city
+ * @returns {number | null}
+ */
+export function leadRuleId(country, state, city) {
+  if (city == null) return null;
+  return zipPlace(String(country ?? "").trim(), String(state ?? "").trim().toUpperCase(), ck(city), null);
 }
 
 /**

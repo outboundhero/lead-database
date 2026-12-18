@@ -50,7 +50,7 @@
 //                      empty), and no spend.
 
 import { names } from "../aiark/add.mjs";
-import { cityKey, cityKeyIn, findState, loadGeo } from "../aiark/geo.mjs";
+import { cityKey, entryKeysIn, findState, leadKeyIn, loadGeo } from "../aiark/geo.mjs";
 import { SERVICE_AREA, serviceAreaFor } from "./service-area.mjs";
 
 const TTL_MS = 30_000;
@@ -494,11 +494,16 @@ async function soleState(db, cities, key) {
 /**
  * Is a place ({city, state, country} as AI Ark writes them) inside a client's
  * area? Decided the way the location resolver and then the send gate would
- * place a lead there: a city and an entry's city match in their state as
- * cityKeyIn reads them, accents folded and the state's aliases applied
- * (migration 162: "New York" in NY is New York City). No ZIP is read: the
- * pipeline's leads come with none, so the ZIP rule never places them. The
- * answer is the cell client_area writes
+ * place a lead there: the place's city is read as a lead's with no ZIP
+ * (leadKeyIn: accents folded, the state's aliases applied, and "New York" in
+ * NY is Manhattan by the lead rule, the owner's answer of 2026-12-19), and an
+ * entry takes it when that key is one the entry covers in the entry's state
+ * (entryKeysIn: its own, migration 162's alias read in, and its parts', 169:
+ * an entry "New York City" takes the five boroughs). No ZIP is read: the
+ * pipeline's leads come with none (promotion writes a city and a state), so
+ * every "New York" person or office counts as Manhattan's. Exclusions are
+ * checked first, the same way: a person in an excluded borough is outside.
+ * The answer is the cell client_area writes
  * ({status: "done", value: true | false, display, note}), plus `place`: the
  * {country, state} codes the lead database would give it (state null when it
  * couldn't place it), or null when the country is unknown. client_office runs
@@ -534,12 +539,13 @@ export async function judgePlace(inputs, { targeting: t, db }) {
     return outside(allowed.length ? `${country} is not one of the client's countries (${allowed.join(", ")})` : "The client's rules list no countries");
   }
   const state = place?.state ?? null;
-  // The person's city in its state, and an entry's in the entry's state (only an entry of the same state can match).
-  const own = state ? cityKeyIn(country, state, inputs.city) : city;
+  // The person's city in its state, read as a lead's with no ZIP, and the keys an entry covers in the entry's state
+  // (only an entry of the same state can match).
+  const own = state ? leadKeyIn(country, state, inputs.city) : city;
   const matches = (e) =>
     text(e?.country).toUpperCase() === country &&
     (!text(e?.state) || (state !== null && text(e.state).toUpperCase() === state)) &&
-    (!text(e?.city) || (own !== "" && cityKeyIn(country, text(e?.state).toUpperCase(), e.city) === own));
+    (!text(e?.city) || (own !== "" && entryKeysIn(country, text(e?.state).toUpperCase(), e.city).includes(own)));
 
   const out = exclude.find(matches);
   if (out) return outside(`Inside a place the client excludes: ${entryLabel(out)}`);

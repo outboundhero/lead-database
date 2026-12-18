@@ -7,9 +7,13 @@
 //               include entries, rules time and minimum (135).
 //   Places      each include entry with a city and a state is a city place
 //               (its geoname ids resolved as fn_location_entry_condition
-//               resolves them; none: unresolved, never read); one with a
-//               state and no city is a state place. Keys "US|AZ|tucson" and
-//               "US|AZ", as the top-up keys them (the city reduced to letters).
+//               resolves them, the places it covers too: an entry "New York
+//               City" reads its five boroughs' leads, migration 169; none:
+//               unresolved, never read); one with a state and no city is a
+//               state place. Keys "US|AZ|tucson" and "US|AZ", as the top-up
+//               keys them (the city reduced to letters). Places that overlap
+//               (New York City and Brooklyn) read a borough's leads twice; the
+//               already_shared check drops the second.
 //   Order       places under the client's minimum first, fewest available
 //               first (the client's stored coverage), then the rest, fewest
 //               first, then places with no coverage in entry order. Clients
@@ -23,6 +27,7 @@
 
 import { cityKey } from "../aiark/geo.mjs";
 import { hasMinimumColumn } from "../coverage.mjs";
+import { ENTRY_IDS_SQL, entryIdsOf, idsOfEntry } from "../share/decide.mjs";
 
 /** Leads per window a pass aims at. */
 export const WINDOW_ROWS = 25_000;
@@ -35,7 +40,8 @@ export const WINDOWS_MAX = 256;
  * @typedef {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[], rowCount?: number | null }> }} Db
  * @typedef {{ key: string, kind: "city" | "state", country: string, state: string, city: string | null, label: string,
  *             ids: string[] | null, entry: number }} Place
- *   ids: the city's geoname ids (null for a state place); entry: the 1-based index of its include entry
+ *   ids: every geoname id the city entry matches, its parts' too (null for a state place); entry: the 1-based index of
+ *   its include entry
  * @typedef {Place & { available: number | null, low: boolean }} RankedPlace
  * @typedef {{ tag: string, client_type: string | null, group_no: number | null, block: string | null, include_locations: any[],
  *             rules_at: string | null, min_leads_per_place: number | null }} ReceiverRow
@@ -94,32 +100,22 @@ export function placeKey(p) {
 }
 
 /**
- * The geoname ids of each city entry of these clients' include lists, keyed
- * "<tag>|<1-based entry index>", resolved exactly as
- * fn_location_entry_condition resolves them (its lookup, fn_city_ids: 162;
- * the same statement as scripts/lib/share/decide.mjs, so matchPlace() reads
- * them the same way).
+ * The places of each city entry of these clients' include lists, keyed
+ * "<tag>|<1-based entry index>": its own ids (fn_city_ids) and every id it
+ * matches (fn_entry_city_ids, 169), resolved exactly as
+ * fn_location_entry_condition resolves them; the same statement as
+ * scripts/lib/share/decide.mjs (ENTRY_IDS_SQL), so matchPlace() reads them the
+ * same way: an entry naming the lead's own place before one whose parts hold
+ * it. Needs 169.
  *
  * @param {Db} db
  * @param {string[]} tags
- * @returns {Promise<Map<string, Set<string>>>}
+ * @returns {Promise<Map<string, import("../share/decide.mjs").EntryIds>>}
  */
 export async function cityIdsOf(db, tags) {
   if (!tags.length) return new Map();
-  const { rows } = await db.query(
-    `SELECT x.tag, x.idx::int AS idx, array_agg(g.id::text) AS ids
-       FROM (SELECT t.client_tag AS tag, e.entry, e.idx
-               FROM client_targeting t
-               CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.include_locations) = 'array'
-                                                            THEN t.include_locations ELSE '[]'::jsonb END) WITH ORDINALITY AS e(entry, idx)
-              WHERE t.client_tag = ANY($1::text[]) AND jsonb_typeof(e.entry) = 'object'
-                AND nullif(btrim(e.entry ->> 'city'), '') IS NOT NULL AND nullif(btrim(e.entry ->> 'state'), '') IS NOT NULL
-                AND nullif(btrim(e.entry ->> 'country'), '') IS NOT NULL) x
-       CROSS JOIN LATERAL unnest(fn_city_ids(x.entry ->> 'country', x.entry ->> 'state', btrim(x.entry ->> 'city'))) AS g(id)
-      GROUP BY x.tag, x.idx`,
-    [tags]
-  );
-  return new Map(rows.map((r) => [`${r.tag}|${r.idx}`, new Set(r.ids)]));
+  const { rows } = await db.query(ENTRY_IDS_SQL, [tags]);
+  return entryIdsOf(rows);
 }
 
 /**
@@ -130,7 +126,7 @@ export async function cityIdsOf(db, tags) {
  *
  * @param {string} tag
  * @param {unknown} entries  client_targeting.include_locations
- * @param {Map<string, Set<string>>} ids  cityIdsOf()
+ * @param {Map<string, import("../share/decide.mjs").EntryIds | Set<string>>} ids  cityIdsOf() (a plain Set: an entry with no parts)
  * @returns {{ places: Place[], unresolved: Array<{ key: string, label: string, entry: number }> }}
  */
 export function placesOf(tag, entries, ids) {
@@ -149,12 +145,12 @@ export function placesOf(tag, entries, ids) {
     if (seen.has(key)) return;
     seen.add(key);
     if (city) {
-      const found = ids.get(`${tag}|${i + 1}`);
-      if (!found || !found.size) {
+      const found = idsOfEntry(ids.get(`${tag}|${i + 1}`));
+      if (!found || !found.own.size) {
         unresolved.push({ key, label: `${city}, ${state}`, entry: i + 1 });
         return;
       }
-      places.push({ key, kind: "city", country, state, city, label: `${city}, ${state}`, ids: [...found].sort(), entry: i + 1 });
+      places.push({ key, kind: "city", country, state, city, label: `${city}, ${state}`, ids: [...found.all].sort(), entry: i + 1 });
     } else {
       places.push({ key, kind: "state", country, state, city: null, label: `${state} (state-wide)`, ids: null, entry: i + 1 });
     }

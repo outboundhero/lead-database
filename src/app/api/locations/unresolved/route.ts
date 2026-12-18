@@ -2,11 +2,19 @@ import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getPool } from "@/lib/db/pool";
+import { cityKey } from "../../../../../scripts/lib/aiark/geo.mjs";
+import { cityAlias, leadPlaceSql, MANHATTAN_ZIPS, zipDecides } from "../../../../../scripts/lib/city-aliases.mjs";
 
 // The Unresolved Location queue (client spec req 8/23): distinct raw location
 // variations we couldn't confidently resolve, with lead counts. Resolving one
 // manually stores a location_aliases row so the same variation auto-resolves
 // forever after, and applies the fix to every matching lead immediately.
+//
+// A "New York" variation (key "newyork") resolved to New York City in NY is
+// placed lead by lead by the lead rule, as the location job places it
+// (scripts/lib/city-aliases.mjs): no ZIP or a Manhattan ZIP is Manhattan,
+// another ZIP New York City (the owner's answer of 2026-12-19), and each lead
+// keeps its city text (the variation's text when its own is blank).
 
 // GET /api/locations/unresolved — variations by volume
 export async function GET() {
@@ -100,6 +108,23 @@ export async function POST(request: NextRequest) {
         level = EXCLUDED.level, country_code = EXCLUDED.country_code,
         state_code = EXCLUDED.state_code, geoname_id = EXCLUDED.geoname_id, source = 'manual'
     `, [variation, city ? "city" : state ? "state" : "country", country, state, geonameId]);
+
+    // The lead rule: a "New York" variation resolved to New York City in NY, each lead by its own ZIP, its text kept.
+    const key = cityKey(variation);
+    if (geonameId && state && zipDecides(country, state, key) && geonameId === cityAlias(country, state, key)?.id) {
+      const r = await pool.query(`
+        UPDATE leads SET
+          city = COALESCE(NULLIF(btrim(city), ''), $1), state = COALESCE($2, state), state_code = COALESCE($3, state_code),
+          country = $4, country_code = $5, location_id = ${leadPlaceSql("postal_code", "$6")},
+          location_status = 'resolved', location_source = 'manual'
+        WHERE ${matchWhere}`,
+        [variation, stateName, state, disp.rows[0].display_name, country, [...MANHATTAN_ZIPS]]);
+      return NextResponse.json({
+        updated: r.rowCount,
+        resolved: { city: variation, state: stateName, state_code: state, country_code: country },
+        byZip: true,
+      });
+    }
 
     const r = await pool.query(`
       UPDATE leads SET

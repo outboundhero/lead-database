@@ -258,7 +258,7 @@ export async function groupOwnerHeld(pool, { leads, receiver, groupNo, clients }
 /**
  * @typedef {{ tag: string, client_type: string | null, group_no: number | null, include_locations: any[] }} Receiver
  * @typedef {{ settings: import("../enrich/settings.mjs").PipelineSettings, untagged: boolean, clients: Map<string, ClientRow>,
- *             pattern: string | null, geoIds: Map<string, Set<string>> }} DecideContext
+ *             pattern: string | null, geoIds: Map<string, import("../share/decide.mjs").EntryIds> }} DecideContext
  * @typedef {{ checked: number, fits: number, shared: Array<{ id: string, place: MatchedPlace | null }>,
  *             reasons: Record<string, number>, outcomes: Map<string, string> }} WindowDecision
  *   outcomes: each fitting lead's outcome (shared, or its reason), for the counts' readers and the tests

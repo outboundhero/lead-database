@@ -170,14 +170,16 @@ export async function computeCoverage(pool, { tag, entries, threshold, pattern =
   }
 
   // Resolve all city entries to geoname ids in one round trip, with
-  // fn_location_entry_condition's own lookup (fn_city_ids, migration 162).
+  // fn_location_entry_condition's own lookup (fn_entry_city_ids, migration 169:
+  // fn_city_ids, 162, plus the places an entry covers), so a New York City
+  // entry counts its five boroughs' leads too. Needs 169.
   const cityEntries = entries.filter((e) => e.city && e.state);
   const idsByIdx = new Map();
   if (cityEntries.length > 0) {
     const { rows } = await pool.query(
       `select e.idx::int as idx, array_agg(g.id::text) as ids
          from unnest($1::text[], $2::text[], $3::text[]) with ordinality as e(country, state, city, idx)
-         cross join lateral unnest(fn_city_ids(e.country, e.state, e.city)) as g(id)
+         cross join lateral unnest(fn_entry_city_ids(e.country, e.state, e.city)) as g(id)
         group by e.idx`,
       [cityEntries.map((e) => e.country), cityEntries.map((e) => e.state), cityEntries.map((e) => e.city)]);
     for (const r of rows) idsByIdx.set(Number(r.idx), r.ids ?? []);

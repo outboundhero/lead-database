@@ -23,8 +23,9 @@
 //
 // Excluded places go in every search with no way to split them, so a list
 // over what one search may hold is a blocker, never cut. Places go out as the
-// builders send them: New York City and The Bronx under both their names
-// (placesFor in filters.mjs), which count against that limit as sent.
+// builders send them: a city under every name it goes by and those of the
+// places it covers, New York City's boroughs (placesFor in filters.mjs), which
+// count against that limit as sent.
 //
 // Registers the "linkedin" people source (by area).
 //
@@ -81,14 +82,14 @@ const checkedAfterOf = (k) => k.checkedAfter ?? [];
 
 /**
  * The excluded places once each (`sent`, as the plan counts them), and a blocker when every string they go out as
- * (New York City and The Bronx under both their names: placesFor) can't go in one search.
+ * (New York City under all its names and its boroughs': placesFor) can't go in one search.
  */
 function excludedPlaces(effective, geo) {
   const { exclude } = placesFor({ exclude_locations: searchOf(effective).exclude }, geo);
   const sent = exclude.places;
   const blockers = [];
   if (exclude.values.length > ARRAY_MAX || bytes(exclude.values) > EXCLUDE_PLACES_BYTES) {
-    const names = exclude.values.length > sent.length ? ` (${fmt(exclude.values.length)} names: a place AI Ark is sent under two names counts twice)` : "";
+    const names = exclude.values.length > sent.length ? ` (${fmt(exclude.values.length)} names: a place AI Ark is sent under several names counts once for each)` : "";
     blockers.push(
       `This client's ${fmt(sent.length)} LinkedIn places to leave out${names} are more than one AI Ark search can hold (${fmt(EXCLUDE_PLACES_BYTES)} bytes, ${ARRAY_MAX} places), and they go in every search. Shorten them on the AI Ark tab.`
     );
@@ -128,7 +129,7 @@ function linkedinParts(effective, built, kind, geo) {
   }
   if (search.replaced.length) {
     const by = search.replaced.reduce((n, r) => n + r.by.length, 0);
-    notes.push(`${fmt(search.replaced.length)} state or country ${search.replaced.length === 1 ? "place is" : "places are"} searched only where the client's sending rules reach inside ${search.replaced.length === 1 ? "it" : "them"} (${fmt(by)} ${by === 1 ? "place" : "places"} of the rules). ${NOT_SEARCHED_FIX}`);
+    notes.push(`${fmt(search.replaced.length)} ${search.replaced.length === 1 ? "state, country or city with boroughs is" : "states, countries or cities with boroughs are"} searched only where the client's sending rules reach inside ${search.replaced.length === 1 ? "it" : "them"} (${fmt(by)} ${by === 1 ? "place" : "places"} of the rules). ${NOT_SEARCHED_FIX}`);
   }
   if (kind === "companies") {
     notes.push("AI Ark finds a company when any of its offices is in one of these places. A LinkedIn pull keeps only companies whose head office is in the client's area: the others are paid for and marked Outside (head office).");

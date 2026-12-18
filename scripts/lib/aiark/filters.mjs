@@ -4,9 +4,10 @@
 // size), turned into People Search filter bodies in the shapes AI Ark documents
 // (docs.ai-ark.com, checked 2026-10-30). The one thing it does not document is
 // a city with its state, so places go out as "City, State" on trust and every
-// person is re-checked after the pull. New York City and The Bronx go out under
-// both their names ("New York, New York" beside "New York City, New York":
-// placesFor), as AI Ark often writes them. A cleaning client's search starts from
+// person is re-checked after the pull. A city goes out under every name it goes
+// by and those of the places it covers ("New York City, New York" also as "New
+// York, New York" and as its five boroughs: placesFor), as AI Ark often writes
+// them, less every name a place the client excludes goes out under. A cleaning client's search starts from
 // the standard filters in cleaning-filters.mjs, and its rules add to them.
 //
 // Nothing is dropped silently: a value that can't be used is refused when the
@@ -25,7 +26,7 @@ import {
   CLEANING_TITLES,
 } from "./cleaning-filters.mjs";
 import { cleanCompetitorTerms, COMPETITORS_FALLBACK } from "./competitors.mjs";
-import { bothNamesNote, placeString } from "./geo.mjs";
+import { namesNote, placeString } from "./geo.mjs";
 
 export { loadGeo } from "./geo.mjs";
 
@@ -385,15 +386,21 @@ const fmtN = (n) => Number(n).toLocaleString("en-US");
  * A client's places as its searches send them (placeString), for people and
  * company searches alike. Each side lists its places once each in the rules'
  * order as their entries write them (`places`: what the plans show and count)
- * and every string they go out as, once each (`values`: New York City and The
- * Bronx under both their names, citySpellings in geo.mjs). The excluded places
- * go in every search, so `exclude.sent` holds what one search takes: whole
- * places in the rules' order while their strings stay within AI Ark's
- * ARRAY_MAX (`values`), and how many places that is (`places`); with one name
- * each, the first ARRAY_MAX places as before. `exclude.placed` counts the
- * excluded entries placed, repeats included. `dropped`: the entries that can't
- * be placed, the excluded ones marked. `twice`: the plans' note on the places
- * sent under both names (bothNamesNote), or null.
+ * and every string they go out as, once each (`values`: every name a city goes
+ * by and those of the places it covers, citySpellings in geo.mjs: New York
+ * City also as "New York" and its five boroughs). An included place goes out
+ * without any string an excluded place goes out under (excluding Manhattan
+ * drops "Manhattan, New York" and "New York, New York" from an NYC entry's
+ * strings: a "New York" person with no ZIP is Manhattan's); an included place
+ * left with none is not searched (`include.emptied`, as its entry writes it).
+ * The excluded places go in every search, so `exclude.sent` holds what one
+ * search takes: whole places in the rules' order while their strings stay
+ * within AI Ark's ARRAY_MAX (`values`), and how many places that is
+ * (`places`); with one name each, the first ARRAY_MAX places as before.
+ * `exclude.placed` counts the excluded entries placed, repeats included.
+ * `dropped`: the entries that can't be placed, the excluded ones marked.
+ * `twice`: the plans' note on the places sent under more than one name
+ * (namesNote), or null.
  *
  * @param {object | null} targeting  client_targeting's row
  * @param {object} geo  the geo reference (loadGeo)
@@ -401,7 +408,7 @@ const fmtN = (n) => Number(n).toLocaleString("en-US");
 export function placesFor(targeting, geo) {
   const dropped = [];
   const side = (entries, exclude) => {
-    const names = new Map(); // a place as its entry writes it -> the strings it goes out as
+    const names = new Map(); // a place as its entry writes it -> { values: the strings it goes out as, parts: those of its parts }
     let placed = 0;
     for (const e of Array.isArray(entries) ? entries : []) {
       const r = placeString(e, geo);
@@ -410,32 +417,66 @@ export function placesFor(targeting, geo) {
         continue;
       }
       placed++;
-      if (!names.has(r.value)) names.set(r.value, r.values);
+      if (!names.has(r.value)) names.set(r.value, { values: r.values, parts: r.parts });
     }
-    return { names, placed, places: [...names.keys()], values: [...new Set([...names.values()].flat())] };
+    return { names, placed, places: [...names.keys()] };
   };
   const include = side(targeting?.include_locations, false);
   const exclude = side(targeting?.exclude_locations, true);
+  const excludedValues = [...new Set([...exclude.names.values()].flatMap((n) => n.values))];
+  const out = new Set(excludedValues);
+  const emptied = [];
+  for (const [place, n] of include.names) {
+    const values = n.values.filter((v) => !out.has(v));
+    if (!values.length) emptied.push(place);
+    include.names.set(place, { values, parts: n.parts.filter((v) => !out.has(v)) });
+  }
   const sent = { values: [], places: 0 };
-  for (const v of exclude.names.values()) {
-    const add = v.filter((s) => !sent.values.includes(s));
+  for (const n of exclude.names.values()) {
+    const add = n.values.filter((s) => !sent.values.includes(s));
     if (sent.values.length + add.length > ARRAY_MAX) break;
     sent.values.push(...add);
     sent.places++;
   }
+  const spelled = [...include.names.values(), ...[...exclude.names.values()].slice(0, sent.places)].map((n) => ({ names: n.values, parts: n.parts }));
   return {
-    include: { places: include.places, values: include.values },
-    exclude: { placed: exclude.placed, places: exclude.places, values: exclude.values, sent },
+    include: { places: include.places, values: [...new Set([...include.names.values()].flatMap((n) => n.values))], emptied },
+    exclude: { placed: exclude.placed, places: exclude.places, values: excludedValues, sent },
     dropped,
-    twice: bothNamesNote([...include.names.values(), ...[...exclude.names.values()].slice(0, sent.places)], "AI Ark"),
+    twice: namesNote(spelled, "AI Ark"),
+  };
+}
+
+/**
+ * The notes and blocker a plan adds for the included places its exclusions
+ * cover whole (placesFor's `include.emptied`): a note naming them, and a
+ * blocker when that is every included place (the search would have no place
+ * to ask for, so AI Ark would search everywhere).
+ *
+ * @param {ReturnType<typeof placesFor>["include"]} include
+ * @returns {{ notes: string[], blockers: string[] }}
+ */
+export function emptiedPlaces(include) {
+  const n = include.emptied.length;
+  if (!n) return { notes: [], blockers: [] };
+  if (!include.values.length) {
+    return {
+      notes: [],
+      blockers: ["Every place the client's rules include is inside a place they leave out, so AI Ark would have no place to ask for and would search everywhere. Fix the locations first."],
+    };
+  }
+  const shown = include.emptied.slice(0, 3).map((p) => `"${p}"`).join(", ");
+  return {
+    notes: [`${n} included ${n === 1 ? "place is" : "places are"} not searched: inside a place the rules leave out (${shown}${n > 3 ? " …" : ""}).`],
+    blockers: [],
   };
 }
 
 /**
  * Every place a client's searches ask for and every place they leave out, once
  * each in the rules' order, as AI Ark is sent them ("City, State", a state or a
- * country; a place sent under two names, New York City or The Bronx, once, as
- * its entry writes it: the plan's note names both). An entry that can't be
+ * country; a place sent under several names, New York City or The Bronx, once,
+ * as its entry writes it: the plan's note names them all). An entry that can't be
  * placed is not here: the builders report it in `dropped`. The pull panels and
  * the AI Ark tab show these lists in full (2026-12-12): a request carries at
  * most ARRAY_MAX places left out, and there are no requests at all while a
@@ -473,12 +514,15 @@ export function buildRequests({ targeting, people, geo, cleaning = false, compet
     return { requests: [], report: { locations: { total: 0, sent: 0, requests: 0, examples: [], dropped: [] } }, notes, blockers, pullBlockers };
   }
 
-  // The places once each (what the plan counts), and every string they go out as (New York City under both names).
+  // The places once each (what the plan counts), and every string they go out as (New York City under all its names).
   const { include, exclude, dropped, twice } = placesFor(targeting, geo);
   const uniq = include.places;
   const excludePlaces = exclude.sent.values;
 
   if (!uniq.length) blockers.push("The client's rules have no locations, so AI Ark would search everywhere. Add locations first.");
+  const emptied = emptiedPlaces(include);
+  blockers.push(...emptied.blockers);
+  notes.push(...emptied.notes);
   if (uniq.some((s) => s.includes(","))) {
     notes.push(`Places are sent as "City, State". AI Ark's docs don't say how it reads a city with its state, so every person is re-checked against the client's area after the pull.`);
   }

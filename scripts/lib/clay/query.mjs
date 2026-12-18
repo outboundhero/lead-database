@@ -25,9 +25,11 @@
 //     and (company_type is_null or company_type not_in (...))       Government Agency, Self Employed
 //     and (description is_null or not (description contains (...)))  excluded keywords
 //     and clay.exclude_company_identifiers((...))                    domains the client holds
-// A city goes in as its entry writes it, and New York City and The Bronx under
-// both their names (city in ("New York City", "New York"); placeUnits), as Clay
-// often writes them; the plan lists each place once and says so in a note.
+// A city goes in under every name it goes by and those of the places it covers
+// (city in ("New York City", "New York", "Manhattan", "Brooklyn", ...);
+// placeUnits, citySpellings in ../aiark/geo.mjs), as Clay often writes them,
+// less every name a place the client excludes goes out under; the plan lists
+// each place once and says so in a note.
 // A company with an empty field is kept (is_null), as AI Ark kept them: Clay
 // does not document how not and not_in treat empty fields. `contains` is a
 // whole-word match, so a keyword holding a shorter one already sent adds
@@ -53,7 +55,7 @@ import { createHash } from "node:crypto";
 import { getDomain } from "tldts";
 import { clayFiltersOf } from "../aiark/clay-lists.mjs";
 import { CLEANING_DEFAULTS, condensePhrases } from "../aiark/filters.mjs";
-import { bothNamesNote, citySpellings } from "../aiark/geo.mjs";
+import { cityNames, namesNote } from "../aiark/geo.mjs";
 import { NOT_SEARCHED_FIX } from "../aiark/linkedin-settings.mjs";
 import { ROLE_ORDER, titlesByRole } from "../aiark/linkedin-requests.mjs";
 import { hostProblem } from "./companies.mjs";
@@ -165,21 +167,40 @@ function sizeConjunct(bands, unknownToo, prefix = "") {
  * spelling (the country from the geo reference's names, checked against
  * Clay's list: an office's countries for companies, a person's own for people;
  * the state's full name); a place Clay can't be asked for goes to `notSent`
- * with why. A city an alias names goes out under both its names ("New York
- * City" and "New York": citySpellings in ../aiark/geo.mjs): its unit lists it
- * once as its entry writes it (what the plan shows), and `spellings` gives
- * every name it is sent under (only on a unit holding such a city).
+ * with why. A city goes out under every name it goes by and those of the
+ * places it covers (cityNames in ../aiark/geo.mjs: "New York City", "New
+ * York", "Manhattan", "Brooklyn", "Queens", "The Bronx", "Bronx", "Staten
+ * Island"; "Manhattan", "New York"; "The Bronx", "Bronx"), less every name a
+ * city of `leaveOut` (the places left out) in the same state goes out under:
+ * its unit lists it once as its entry writes it (what the plan shows),
+ * `spellings` gives every name it is sent under and `covers` which of them
+ * are its parts' (only on a unit holding a city sent under other names than
+ * its own). A city left with no name is not sent (`notSent`: inside a place
+ * left out).
  *
  * @param {Array<{ country: string, state?: string, city?: string }>} entries
  * @param {{ countryName: Map<string, string>, stateName: Map<string, string> }} geo
- * @param {{ person?: boolean }} [opts]  person: the countries a person's location_country takes
+ * @param {{ person?: boolean, leaveOut?: Array<{ country: string, state?: string, city?: string }> }} [opts]
+ *   person: the countries a person's location_country takes; leaveOut: the places left out
  */
-export function placeUnits(entries, geo, { person = false } = {}) {
-  /** @type {Array<{ country: string, state?: string, cities?: string[], spellings?: Record<string, string[]> }>} */
+export function placeUnits(entries, geo, { person = false, leaveOut = [] } = {}) {
+  /** @type {Array<{ country: string, state?: string, cities?: string[], spellings?: Record<string, string[]>, covers?: Record<string, string[]> }>} */
   const units = [];
   const notSent = [];
   const byKey = new Map();
   const known = person ? isClayPersonCountry : isClayCountry;
+  // The names each left-out city goes out under, by its country and state (lower case).
+  const outNames = new Map();
+  for (const e of leaveOut ?? []) {
+    const cc = clean(e?.country).toUpperCase();
+    const sc = clean(e?.state).toUpperCase();
+    const city = clean(e?.city);
+    if (!cc || !sc || !city) continue;
+    const n = cityNames(cc, sc, city);
+    const set = outNames.get(`${cc}|${sc}`) ?? new Set();
+    for (const name of [...n.own, ...n.parts]) set.add(name.toLowerCase());
+    outNames.set(`${cc}|${sc}`, set);
+  }
   for (const e of entries ?? []) {
     const cc = clean(e?.country).toUpperCase();
     const country = geo.countryName.get(cc) ?? null;
@@ -214,6 +235,14 @@ export function placeUnits(entries, geo, { person = false } = {}) {
       notSent.push({ field: "places", value: JSON.stringify(e), why: "a city name Clay's query can't hold" });
       continue;
     }
+    const out = outNames.get(`${cc}|${sc}`);
+    const n = cityNames(cc, sc, city);
+    const keep = (name) => !out?.has(name.toLowerCase());
+    const names = [...n.own, ...n.parts].filter(keep);
+    if (!names.length) {
+      notSent.push({ field: "places", value: JSON.stringify(e), why: "inside a place left out" });
+      continue;
+    }
     let u = byKey.get(`t|${cc}|${sc}`);
     if (!u) {
       u = { country, state, cities: [] };
@@ -221,8 +250,10 @@ export function placeUnits(entries, geo, { person = false } = {}) {
       units.push(u);
     }
     if (!u.cities.includes(city)) u.cities.push(city);
-    const names = citySpellings(cc, sc, city);
-    if (names.length > 1) u.spellings = { ...u.spellings, [city]: names };
+    if (names.length > 1 || names[0] !== city) {
+      u.spellings = { ...u.spellings, [city]: names };
+      u.covers = { ...u.covers, [city]: n.parts.filter(keep) };
+    }
   }
   // A whole country or state holds its own cities and states: those are not sent twice.
   const whole = (country, state = null) => units.some((u) => u.country === country && !u.cities && (state === null ? !u.state : !u.state || u.state === state));
@@ -233,8 +264,9 @@ export function placeUnits(entries, geo, { person = false } = {}) {
 /** A city unit's cities as its query sends them: each under every name it goes out as (placeUnits' spellings), once. */
 const citiesOut = (u) => uniq((u.cities ?? []).flatMap((c) => u.spellings?.[c] ?? [c]));
 
-/** The plan's note on the cities these units send under both names (bothNamesNote), or null. */
-const twiceNote = (units) => bothNamesNote(units.flatMap((u) => Object.values(u.spellings ?? {})), "Clay");
+/** The plan's note on the cities these units send under more than one name (namesNote), or null. */
+const twiceNote = (units) =>
+  namesNote(units.flatMap((u) => Object.entries(u.spellings ?? {}).map(([c, names]) => ({ names, parts: u.covers?.[c] ?? [] }))), "Clay");
 
 /** One country's units as a predicate on an office (country_name, state_or_province, city). */
 function officePredicate(units) {
@@ -392,7 +424,7 @@ export function companyQueryPlan({ effective, geo, held = [], queryChars = QUERY
 
   // Places: the resolver's, narrowed to the sending rules.
   const search = effective.search ?? { include: effective.own?.include_locations ?? [], exclude: effective.own?.exclude_locations ?? [], notSearched: [], replaced: [] };
-  const inc = placeUnits(search.include, geo);
+  const inc = placeUnits(search.include, geo, { leaveOut: search.exclude });
   const exc = placeUnits(search.exclude, geo);
   notSent.push(...inc.notSent, ...exc.notSent.map((n) => ({ ...n, field: "places_left_out" })));
   if (!inc.units.length && !blockers.length) {
@@ -404,7 +436,7 @@ export function companyQueryPlan({ effective, geo, held = [], queryChars = QUERY
     notes.push(`${fmt(search.notSearched.length)} of ${effective.tag}'s places are not searched: they are outside its sending rules. ${NOT_SEARCHED_FIX}`);
   }
   if (search.replaced?.length) {
-    notes.push(`${fmt(search.replaced.length)} state or country ${search.replaced.length === 1 ? "place is" : "places are"} searched only where ${effective.tag}'s sending rules reach inside it.`);
+    notes.push(`${fmt(search.replaced.length)} ${search.replaced.length === 1 ? "state, country or city with boroughs is" : "states, countries or cities with boroughs are"} searched only where ${effective.tag}'s sending rules reach inside ${search.replaced.length === 1 ? "it" : "them"}.`);
   }
   const twice = twiceNote([...inc.units, ...exc.units]);
   if (twice) notes.push(twice);
@@ -786,7 +818,7 @@ export function peopleQueryPlan({ effective, geo, tracks = null, held = [], quer
 
   // Places: the person's own, narrowed to the sending rules (the resolver's).
   const search = effective.search ?? { include: effective.own?.include_locations ?? [], exclude: effective.own?.exclude_locations ?? [], notSearched: [], replaced: [] };
-  const inc = placeUnits(search.include, geo, { person: true });
+  const inc = placeUnits(search.include, geo, { person: true, leaveOut: search.exclude });
   const exc = placeUnits(search.exclude, geo, { person: true });
   notSent.push(...inc.notSent, ...exc.notSent.map((n) => ({ ...n, field: "places_left_out" })));
   if (!inc.units.length && !blockers.length) {
@@ -798,7 +830,7 @@ export function peopleQueryPlan({ effective, geo, tracks = null, held = [], quer
     notes.push(`${fmt(search.notSearched.length)} of ${tag}'s places are not searched: they are outside its sending rules. ${NOT_SEARCHED_FIX}`);
   }
   if (search.replaced?.length) {
-    notes.push(`${fmt(search.replaced.length)} state or country ${search.replaced.length === 1 ? "place is" : "places are"} searched only where ${tag}'s sending rules reach inside it.`);
+    notes.push(`${fmt(search.replaced.length)} ${search.replaced.length === 1 ? "state, country or city with boroughs is" : "states, countries or cities with boroughs are"} searched only where ${tag}'s sending rules reach inside ${search.replaced.length === 1 ? "it" : "them"}.`);
   }
   const twice = twiceNote([...inc.units, ...exc.units]);
   if (twice) notes.push(twice);

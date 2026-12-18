@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { TagInput } from "@/components/ui/ios/tag-input";
 import { cn } from "@/lib/utils";
 import { useHasPermission } from "@/lib/context/role-context";
-import { entryLabel, parseEntry, samePlaces, TARGET_COUNTRIES, type LocationEntry } from "@/lib/clients/targeting-validate";
+import { entryLabel, parseEntry, partsNote, samePlaces, TARGET_COUNTRIES, type LocationEntry } from "@/lib/clients/targeting-validate";
 import type { LocationView, ServiceAreaFrom } from "@/lib/clients/location-server";
 import type { LocationSaveView } from "@/app/api/clients/location/route";
 
@@ -248,6 +248,9 @@ export function LocationTab({ tag }: { tag: string }) {
         ) : (
           chips(form.include)
         )}
+        {[...new Set(form.include.map(partsNote).filter((n): n is string => n !== null))].map((n) => (
+          <p key={n} className="text-[12px] text-muted-foreground">{n}</p>
+        ))}
         <p className="text-[12px] text-muted-foreground">Empty means the whole of the countries above.</p>
       </section>
 

@@ -46,7 +46,7 @@ const usd = (n: number) => n.toLocaleString("en-US", { style: "currency", curren
 const bandText = (b: EmployeeBand) => (b.end ? `${fmt(b.start ?? 1)} to ${fmt(b.end)}` : `${fmt(b.start ?? 1)}+`);
 
 const PER_COMPANY = 0.1; // AI Ark credits per company returned
-const EXCLUDE_NAMES_MAX = 300; // names one AI Ark search can leave out (ARRAY_MAX); a place sent under two names takes two
+const EXCLUDE_NAMES_MAX = 300; // names one AI Ark search can leave out (ARRAY_MAX); a place sent under several names takes one for each
 // The worst case of a company's paid steps, from the settings: the website
 // search and the two email searches, each at its model's prices and its most
 // tool calls, and the Reoon checks (AI Ark's own email, then each general
@@ -283,7 +283,7 @@ export function LinkedinPlanBox({ tag, plan, onEdit }: { tag: string; plan: Link
         ) : null}
         {plan.narrowed ? (
           <span className="block text-[12px] text-muted-foreground">
-            {fmt(plan.narrowed)} {plan.narrowed === 1 ? "state or country" : "states or countries"} searched only where the client&apos;s rules reach inside{" "}
+            {fmt(plan.narrowed)} {plan.narrowed === 1 ? "state, country or city with boroughs" : "states, countries or cities with boroughs"} searched only where the client&apos;s rules reach inside{" "}
             {plan.narrowed === 1 ? "it" : "them"}
           </span>
         ) : null}
@@ -406,7 +406,7 @@ export function PlanCard({ tag, setup }: { tag: string; setup: CompaniesSetup })
             {out.length ? (
               <>
                 {sentOut < out.length
-                  ? `${fmt(sentOut)} of ${fmt(out.length)} sent (a search takes at most ${fmt(EXCLUDE_NAMES_MAX)} names: a place AI Ark is sent under two names counts twice)`
+                  ? `${fmt(sentOut)} of ${fmt(out.length)} sent (a search takes at most ${fmt(EXCLUDE_NAMES_MAX)} names: a place AI Ark is sent under several names counts once for each)`
                   : fmt(out.length)}
                 <FullList items={out} />
               </>

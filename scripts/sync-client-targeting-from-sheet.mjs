@@ -64,7 +64,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import pg from "pg";
-import { cleanKeywords, echoesExample, exampleItems, EXCLUDE_KEYWORDS_MAX, isNonAnswer, said } from "./lib/targeting-answers.mjs";
+import { cleanKeywords, echoesExample, exampleItems, EXCLUDE_KEYWORDS_MAX, isNonAnswer, partExclusionWords, said } from "./lib/targeting-answers.mjs";
 import { categoriesPlan, categoriesValue, targetOnlyChange } from "./lib/target-categories.mjs";
 
 // Load .env.local when present (local runs); Railway provides real env vars.
@@ -503,6 +503,19 @@ const EXAMPLE_PLACES = exampleItems(CLIENT_LOCATION_PROMPT, "returns:\n"); // th
 // A client that names Texas may really work the example's towns.
 const TEXAS_WORDS = ["texas", "tx"];
 
+// An entry "New York City" covers its five boroughs unless the onboarding form
+// explicitly excludes one (the owner's answer of 2026-12-19; migration 169).
+// The sync never writes exclude_locations, so a client whose places or
+// exclusions cell has exclusion wording next to a borough or NYC gets a
+// warning on its line, and a person adds the borough to Exclude locations in
+// the Rules dialog (partExclusionWords in scripts/lib/targeting-answers.mjs).
+const boroughCheck = (c) => {
+  const words = partExclusionWords(c.locations, c.exclusion);
+  return words.length
+    ? `  [check: the sheet may leave out a borough of New York City (${words.map((w) => `"${w}"`).join(", ")}): add it to Exclude locations in the Rules dialog; the sync never writes them]`
+    : "";
+};
+
 // INCLUDE_KEYWORDS_PROMPT was removed 2026-08-18: include_keywords is no longer
 // derived from the sheet (see the write phase). Recover it from git history if
 // the include side is ever reinstated.
@@ -868,8 +881,10 @@ export async function syncSheetClients(pool, sheetClients, {
       const kept = (cell) => (isNonAnswer(cell) ? "  [no answer: stored rules kept]" : "");
       const placesKept = (c) => (lockedTags.has(c.tag) ? "  [places kept (edited by hand)]" : kept(c.locations));
       for (const c of changed.slice(0, 15)) {
-        console.log(`\n=== ${c.tag} ===\n  L: ${c.target.slice(0, 150)}\n  M: ${c.exclusion.slice(0, 150)}${kept(c.exclusion)}\n  O: ${c.locations.slice(0, 200)}${placesKept(c)}`);
+        console.log(`\n=== ${c.tag} ===\n  L: ${c.target.slice(0, 150)}\n  M: ${c.exclusion.slice(0, 150)}${kept(c.exclusion)}\n  O: ${c.locations.slice(0, 200)}${placesKept(c)}${boroughCheck(c)}`);
       }
+      const boroughs = changed.filter((c) => boroughCheck(c)).map((c) => c.tag);
+      if (boroughs.length) console.log(`\n${boroughs.length} changed client(s) whose sheet may leave out a borough of New York City (add it to Exclude locations by hand): ${boroughs.join(", ")}`);
       const noAnswer = changed.filter((c) => isNonAnswer(c.exclusion) || isNonAnswer(c.locations)).map((c) => c.tag);
       if (noAnswer.length) console.log(`\n${noAnswer.length} changed client(s) with a blank or non-answer cell, kept as stored: ${noAnswer.join(", ")}`);
       const byHand = changed.filter((c) => lockedTags.has(c.tag)).map((c) => c.tag);
@@ -1181,7 +1196,7 @@ export async function syncSheetClients(pool, sheetClients, {
           : `${exclInd.length} excl-cats, ${exclKw.length} excl-keywords`;
         // The categories (168) after the row's own write; their note ends the line, so the line reads as before.
         const catsOut = categoriesAware ? await writeCategories(client, c) : { note: null };
-        const line = `${c.tag}: ${placesNote}, ${exclNote}${allOk ? "" : "  [PARTIAL: will retry next run]"}${catsOut.note ? ` | ${catsOut.note}` : ""}`;
+        const line = `${c.tag}: ${placesNote}, ${exclNote}${allOk ? "" : "  [PARTIAL: will retry next run]"}${catsOut.note ? ` | ${catsOut.note}` : ""}${boroughCheck(c)}`;
         console.log(`  ${line}`);
         await jobLog(line);
       };

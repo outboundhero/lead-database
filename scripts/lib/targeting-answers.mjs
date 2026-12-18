@@ -99,3 +99,36 @@ export const EXCLUDE_KEYWORDS_MAX = 300;
 export function cleanKeywords(list) {
   return [...new Set((Array.isArray(list) ? list : []).map((s) => String(s ?? "").trim().toLowerCase()).filter((s) => s && s.length <= 60))];
 }
+
+// ── An excluded borough (migration 169) ─────────────────────────────────────
+
+// New York City and its boroughs as a sheet writes them (no bare "New York":
+// that is as often the state), and the words that leave a place out.
+const PART_PLACE = "(?:new\\s+york\\s+city|nyc|staten\\s+island|the\\s+bronx|bronx|brooklyn|queens|manhattan)";
+const LEAVE_OUT = "(?:except(?:\\s+for)?|excluding|exclude[sd]?|not(?:\\s+including)?|no|without|but\\s+not|other\\s+than|minus|outside(?:\\s+of)?)";
+const PART_EXCLUSION = [
+  new RegExp(`\\b${LEAVE_OUT}\\s+(?:(?:the|in|for)\\s+)?${PART_PLACE}\\b`, "gi"),
+  new RegExp(`\\b${PART_PLACE}\\s*(?:[(:-]\\s*)?(?:excluded|not\\s+included)\\b\\)?`, "gi"),
+];
+
+/**
+ * Exclusion wording next to New York City or one of its boroughs in a sheet
+ * text (the places cell or the exclusions cell): each phrase found, lower case
+ * and its spaces single ("except staten island", "the bronx excluded"), once
+ * each; [] for none. An entry "New York City" covers the five boroughs unless
+ * the client's onboarding form explicitly excludes one (the owner's answer of
+ * 2026-12-19), and the sheet sync never writes exclude_locations, so the sync
+ * only warns: a person adds the borough to Exclude locations in the Rules
+ * dialog. No sheet text held such wording on 2026-12-18.
+ *
+ * @param {...unknown} texts
+ * @returns {string[]}
+ */
+export function partExclusionWords(...texts) {
+  const out = new Set();
+  for (const t of texts) {
+    const text = String(t ?? "");
+    for (const re of PART_EXCLUSION) for (const m of text.matchAll(re)) out.add(m[0].toLowerCase().replace(/\s+/g, " ").trim());
+  }
+  return [...out];
+}

@@ -4,9 +4,10 @@
 // company-runs.mjs).
 //
 // The request reuses the people search's parts (filters.mjs): the places go
-// out the same way ("City, State", a state or a country, New York City and The
-// Bronx under both their names, packed into groups AI Ark is known to take:
-// placesFor), and the company filters are the same accountFilters()
+// out the same way ("City, State", a state or a country, a city under every
+// name it goes by and those of the places it covers, New York City's boroughs,
+// less the names of the places left out, packed into groups AI Ark is known to
+// take: placesFor), and the company filters are the same accountFilters()
 // people searches send, so both kinds of pull ask for the same companies. There
 // are no job titles: one search per group of places.
 //
@@ -15,11 +16,15 @@
 // so every row re-checks its offices against the client's area (client_office).
 //
 // Place keys: 'US', 'US|IL' and 'US|IL|springfield' (a city reduced to letters
-// in its state, cityKeyIn in geo.mjs: AI Ark's "New York, New York" office is
-// 'US|NY|newyorkcity', as a client's "New York City" entry, migration 162). The
-// registry (aiark_companies.place_keys) holds the keys of a company's head
-// office and every other office; a client's entry has one key. A company is in
-// a client's places when an office key equals an entry key.
+// in its state). An office's city is read as a lead's with no ZIP (leadKeyIn in
+// geo.mjs: AI Ark's "New York, New York" office is 'US|NY|manhattan', a "New
+// York City, NY" one 'US|NY|newyorkcity'; the owner's answer of 2026-12-19). An
+// entry has its own key (placeKeyOf: its identity, "New York" in NY is
+// 'US|NY|newyorkcity') and covers the keys of its parts too (placeKeysOf: New
+// York City's boroughs, migration 169). The registry
+// (aiark_companies.place_keys) holds the keys of a company's head office and
+// every other office. A company is in a client's places when an office key is
+// one an entry covers.
 //
 // Plain JavaScript: the Companies tab's routes and the worker share it.
 
@@ -29,6 +34,7 @@ import {
   BANDS_NOTE,
   bytes,
   CLEANING_DEFAULTS,
+  emptiedPlaces,
   EMPTY_PEOPLE_FILTERS,
   keywordsRecord,
   listTermsNote,
@@ -38,7 +44,8 @@ import {
   PLACES_BYTES,
   VALUE_MAX,
 } from "./filters.mjs";
-import { cityKey, cityKeyIn, findState, placeString } from "./geo.mjs";
+import { cityKey, cityKeyIn, findState, leadKeyIn, placeString } from "./geo.mjs";
+import { placeParts } from "../city-aliases.mjs";
 import { filtersFor } from "./standard-filters.mjs";
 
 export const OFFICES_MAX = 25; // offices kept on a row, head office first
@@ -135,12 +142,15 @@ export function buildCompanyRequests({ targeting, filters = null, geo, cleaning 
     return { requests: [], report: { locations: { total: 0, sent: 0, requests: 0, examples: [], dropped: [] } }, notes, blockers, pullBlockers };
   }
 
-  // The places once each (what the plan counts), and every string they go out as (New York City under both names).
+  // The places once each (what the plan counts), and every string they go out as (New York City under all its names).
   const { include, exclude, dropped, twice } = placesFor(targeting, geo);
   const uniq = include.places;
   const excludePlaces = exclude.sent.values;
 
   if (!uniq.length) blockers.push("The client's rules have no locations, so AI Ark would search everywhere. Add locations first.");
+  const emptied = emptiedPlaces(include);
+  blockers.push(...emptied.blockers);
+  notes.push(...emptied.notes);
   if (uniq.length) {
     notes.push("AI Ark finds a company when any of its offices is in one of these places, not only its head office. Each company's offices are checked against the client's area after the pull, and the office inside it is the one used.");
   }
@@ -289,7 +299,10 @@ export function stateHalves(state) {
 /**
  * One office as codes, the way the location resolver places a lead: the state
  * (either half of "nj - new jersey") decides, and the country only rules a
- * state out. No state: just the country, if AI Ark gave one we know.
+ * state out. No state: just the country, if AI Ark gave one we know. The city
+ * is read as a lead's with no ZIP (leadKeyIn: "New York", NY is 'manhattan'),
+ * since a lead made from the office carries none, even when AI Ark gives the
+ * office's.
  * @returns {{ country: string | null, state: string | null, city: string | null }}
  */
 export function resolveOffice(office, geo) {
@@ -298,7 +311,7 @@ export function resolveOffice(office, geo) {
   const place = found && (!said || found.country === said) ? found : null;
   const country = place?.country ?? said;
   const state = place?.state ?? null;
-  return { country, state, city: (state ? cityKeyIn(country, state, office?.city) : cityKey(office?.city)) || null };
+  return { country, state, city: (state ? leadKeyIn(country, state, office?.city) : cityKey(office?.city)) || null };
 }
 
 /** The place keys of one resolved office. */
@@ -309,7 +322,12 @@ export function officeKeys(resolved) {
   return city ? [country, `${country}|${state}`, `${country}|${state}|${city}`] : [country, `${country}|${state}`];
 }
 
-/** The place key of one client_targeting entry ({city, state, country} codes), or null. */
+/**
+ * The place key of one client_targeting entry ({city, state, country} codes),
+ * or null: the entry's identity (the same place written twice has one key; an
+ * entry "New York" in NY is New York City, 'US|NY|newyorkcity'). What it
+ * covers: placeKeysOf.
+ */
 export function placeKeyOf(entry) {
   const country = clean(entry?.country).toUpperCase();
   const state = clean(entry?.state).toUpperCase();
@@ -317,6 +335,22 @@ export function placeKeyOf(entry) {
   if (!country) return null;
   if (!state) return city ? null : country;
   return city ? `${country}|${state}|${city}` : `${country}|${state}`;
+}
+
+/**
+ * Every place key one entry covers: its own (placeKeyOf), then those of the
+ * places it covers (its parts, as entryKeysIn in geo.mjs: New York City's 'US|NY|manhattan',
+ * 'US|NY|brooklyn', 'US|NY|queens', 'US|NY|thebronx', 'US|NY|statenisland';
+ * migration 169). [] when placeKeyOf has none.
+ *
+ * @returns {string[]}
+ */
+export function placeKeysOf(entry) {
+  const own = placeKeyOf(entry);
+  if (!own) return [];
+  const [country, state, city] = own.split("|");
+  if (!city) return [own];
+  return [own, ...placeParts(country, state, city).map((p) => `${country}|${state}|${p.key}`)];
 }
 
 /** Every place key of a company's offices, for aiark_companies.place_keys. */
@@ -340,19 +374,23 @@ export function companyHqKeys(record, geo) {
 
 /**
  * What a company must match to be copied into a client's table: the client's
- * places as keys (only entries AI Ark was sent), and the company filters
- * exactly as the pull's request sent them. Made when the pull is created and
- * kept on the run (filters.copy).
+ * places as keys (only entries AI Ark was sent), each entry with the keys of
+ * the places it covers (placeKeysOf: an NYC entry its boroughs', an excluded
+ * NYC its boroughs' too), and the company filters exactly as the pull's
+ * request sent them. Made when the pull is created and kept on the run
+ * (filters.copy). The excluded places are the first ARRAY_MAX of them, each
+ * with what it covers.
  */
 export function companyMatch({ targeting, request, geo }) {
-  const keysOf = (entries) => [
-    ...new Set((Array.isArray(entries) ? entries : []).filter((e) => placeString(e, geo).value).map(placeKeyOf).filter(Boolean)),
+  const placesOf = (entries) => [
+    ...new Map((Array.isArray(entries) ? entries : []).filter((e) => placeString(e, geo).value && placeKeyOf(e)).map((e) => [placeKeyOf(e), placeKeysOf(e)])).values(),
   ];
+  const keysOf = (places) => [...new Set(places.flat())];
   const a = request?.account ?? {};
   const contentOf = (x) => (Array.isArray(x) ? x : Array.isArray(x?.content) ? x.content : []);
   return {
-    include: keysOf(targeting?.include_locations),
-    exclude: keysOf(targeting?.exclude_locations).slice(0, ARRAY_MAX),
+    include: keysOf(placesOf(targeting?.include_locations)),
+    exclude: keysOf(placesOf(targeting?.exclude_locations).slice(0, ARRAY_MAX)),
     bands: Array.isArray(a.employeeSize?.range) ? a.employeeSize.range : [],
     industries: contentOf(a.industries?.any?.include).map((s) => String(s).toLowerCase()),
     exclude_industries: contentOf(a.industries?.any?.exclude).map((s) => String(s).toLowerCase()),

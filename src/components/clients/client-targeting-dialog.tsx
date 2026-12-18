@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { TagInput } from "@/components/ui/ios/tag-input";
 import { IosToggle } from "@/components/ui/ios/ios-toggle";
 import { useHasPermission } from "@/lib/context/role-context";
-import { entryLabel, parseEntry, TARGET_COUNTRIES as COUNTRIES, type LocationEntry as Entry } from "@/lib/clients/targeting-validate";
+import { entryLabel, parseEntry, partsNote, TARGET_COUNTRIES as COUNTRIES, type LocationEntry as Entry } from "@/lib/clients/targeting-validate";
 import { toast } from "sonner";
 
 // Per-client targeting rules editor. Location entries are typed naturally —
@@ -216,6 +216,9 @@ export function ClientTargetingDialog({ tag, onClose }: Props) {
                 splitOn={null}
                 onChange={(arr) => setInclude(arr.map(parseEntry))}
               />
+              {[...new Set(include.map(partsNote).filter((n): n is string => n !== null))].map((n) => (
+                <p key={n} className="mt-1 px-1 text-[12px] text-muted-foreground">{n}</p>
+              ))}
               <p className="mt-1 px-1 text-[12px] text-muted-foreground">
                 Empty = the whole targeted country list. Saving changed places (or countries) keeps them from the
                 onboarding sheet sync until you follow the sheet again.

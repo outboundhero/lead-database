@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Pool } from "pg";
-import { cityKey } from "../../../scripts/lib/aiark/geo.mjs";
+import { cityKey, cityKeyIn } from "../../../scripts/lib/aiark/geo.mjs";
+import { placeParts } from "../../../scripts/lib/city-aliases.mjs";
 
 // The places feed (GET /api/targeting/places): every client's places for the
 // GMaps scraper app (gmaps-ui), so its search towns come from the lead
@@ -32,6 +33,13 @@ import { cityKey } from "../../../scripts/lib/aiark/geo.mjs";
  * ("New York" in NY is New York City); when several reference cities there
  * share the key, the most populous, then the lowest id. null when the place
  * is no city or nothing in the reference matches.
+ *
+ * An entry that covers other places (New York City's five boroughs,
+ * migration 169: what the send gate matches for it) brings each of them as a
+ * place of its own, with its own ref_id (feedWithParts): an included NYC
+ * brings the boroughs the client does not exclude, an excluded NYC every
+ * borough (an exclusion wins, as in the send gate). A borough the list names
+ * already is not sent twice. The entry's own place and ref_id are unchanged.
  *
  * lat and lng are always null for now: geo_locations holds no coordinates
  * (neither 064 nor scripts/load-geo-reference.mjs loads any). They are in the
@@ -204,6 +212,30 @@ export function feedEntries(list: unknown): Place[] {
     out.push({ country, state: text(r.state).toUpperCase() || null, city: text(r.city) || null });
   }
   return out.sort(byPlace);
+}
+
+/**
+ * A list as feedEntries sends it, with the places its entries cover (169):
+ * after each city entry with parts, each part (its reference name, in the
+ * entry's country and state) that neither this list nor `others` (the client's
+ * other list) names already (by cityKeyIn in that state), then sorted as
+ * feedEntries sorts. A client with no such entry gets feedEntries' answer
+ * exactly, so its version is unchanged.
+ */
+export function feedWithParts(list: Place[], others: Place[] = []): Place[] {
+  const keyOf = (p: Place) => (p.state && p.city ? `${p.country}|${p.state}|${cityKeyIn(p.country, p.state, p.city)}` : null);
+  const named = new Set([...list, ...others].map(keyOf).filter((k): k is string => k !== null));
+  const added: Place[] = [];
+  for (const p of list) {
+    if (!p.state || !p.city) continue;
+    for (const part of placeParts(p.country, p.state, cityKeyIn(p.country, p.state, p.city))) {
+      const k = `${p.country}|${p.state}|${part.key}`;
+      if (named.has(k)) continue;
+      named.add(k);
+      added.push({ country: p.country, state: p.state, city: part.name });
+    }
+  }
+  return added.length ? [...list, ...added].sort(byPlace) : list;
 }
 
 /** Countries as sent: trimmed, upper case, blanks dropped, once each, sorted. */
@@ -434,15 +466,21 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
     const families = categoryFamilies(categoryRows);
     // Every name lead_categories holds now (lower case): a stored name of an unmarked row is left out without a count.
     const heldNames = new Set(categoryRows.flatMap((c) => (typeof c.name === "string" && c.name.trim() ? [c.name.trim().toLowerCase()] : [])));
-    const read = rows.map((r) => ({
-      row: r,
-      countries: feedCountries(r.countries),
-      include: feedEntries(r.include_locations),
-      exclude: feedEntries(r.exclude_locations),
-      exclude_terms: feedTerms(r.exclude_terms),
-      include_terms: feedTerms(r.include_terms),
-      cats: feedCategories(r.target_categories, families, heldNames),
-    }));
+    const read = rows.map((r) => {
+      const include = feedEntries(r.include_locations);
+      const exclude = feedEntries(r.exclude_locations);
+      return {
+        row: r,
+        countries: feedCountries(r.countries),
+        // The places an entry covers (169): an included NYC's boroughs the client doesn't exclude; an excluded NYC's
+        // boroughs all (an exclusion wins over an inclusion, as in the send gate).
+        include: feedWithParts(include, exclude),
+        exclude: feedWithParts(exclude),
+        exclude_terms: feedTerms(r.exclude_terms),
+        include_terms: feedTerms(r.include_terms),
+        cats: feedCategories(r.target_categories, families, heldNames),
+      };
+    });
     const note = categoriesNote(
       read.map((c) => c.cats),
       rows.map((r) => r.target_categories),

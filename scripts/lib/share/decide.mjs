@@ -182,51 +182,94 @@ export async function receiversByTag(pool, tags, originTag = null) {
 // ── Places ──────────────────────────────────────────────────────────────────
 
 /**
- * The geoname ids of each city entry of these clients' include lists, keyed
- * "<tag>|<1-based entry index>", resolved exactly as
- * fn_location_entry_condition resolves them (its lookup, fn_city_ids: 162).
+ * The places of each city entry of these clients' include lists, keyed
+ * "<tag>|<1-based entry index>": `own`, the geoname ids of the place the entry
+ * names (fn_city_ids, 162), and `all`, every id it matches, as
+ * fn_location_entry_condition resolves it (fn_entry_city_ids, 169: an entry
+ * "New York City" also holds its five boroughs). One statement; an entry the
+ * reference doesn't know is left out. Needs 169.
+ *
+ * @returns {Promise<Map<string, EntryIds>>}
  */
 async function cityIds(pool, tags) {
   if (!tags.length) return new Map();
-  const { rows } = await read(
-    pool,
-    `SELECT x.tag, x.idx::int AS idx, array_agg(g.id::text) AS ids
-       FROM (SELECT t.client_tag AS tag, e.entry, e.idx
-               FROM client_targeting t
-               CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.include_locations) = 'array'
-                                                            THEN t.include_locations ELSE '[]'::jsonb END) WITH ORDINALITY AS e(entry, idx)
-              WHERE t.client_tag = ANY($1::text[]) AND jsonb_typeof(e.entry) = 'object'
-                AND nullif(btrim(e.entry ->> 'city'), '') IS NOT NULL AND nullif(btrim(e.entry ->> 'state'), '') IS NOT NULL
-                AND nullif(btrim(e.entry ->> 'country'), '') IS NOT NULL) x
-       CROSS JOIN LATERAL unnest(fn_city_ids(x.entry ->> 'country', x.entry ->> 'state', btrim(x.entry ->> 'city'))) AS g(id)
-      GROUP BY x.tag, x.idx`,
-    [tags]
-  );
-  return new Map(rows.map((r) => [`${r.tag}|${r.idx}`, new Set(r.ids)]));
+  const { rows } = await read(pool, ENTRY_IDS_SQL, [tags]);
+  return entryIdsOf(rows);
+}
+
+/**
+ * @typedef {{ own: Set<string>, all: Set<string> }} EntryIds
+ *   own: the ids of the place an entry names; all: every id it matches (its parts' too)
+ */
+
+/**
+ * The statement both readers of the entries' places use (here and
+ * scripts/lib/backfill/places.mjs): each city entry of the clients $1, its own
+ * ids (fn_city_ids) and every id it matches (fn_entry_city_ids), as text.
+ */
+export const ENTRY_IDS_SQL = `
+    SELECT x.tag, x.idx::int AS idx, x.own::text[] AS own, fn_entry_city_ids(x.country, x.state, x.city)::text[] AS ids
+      FROM (SELECT t.client_tag AS tag, e.idx, e.entry ->> 'country' AS country, e.entry ->> 'state' AS state, btrim(e.entry ->> 'city') AS city,
+                   fn_city_ids(e.entry ->> 'country', e.entry ->> 'state', btrim(e.entry ->> 'city')) AS own
+              FROM client_targeting t
+              CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.include_locations) = 'array'
+                                                           THEN t.include_locations ELSE '[]'::jsonb END) WITH ORDINALITY AS e(entry, idx)
+             WHERE t.client_tag = ANY($1::text[]) AND jsonb_typeof(e.entry) = 'object'
+               AND nullif(btrim(e.entry ->> 'city'), '') IS NOT NULL AND nullif(btrim(e.entry ->> 'state'), '') IS NOT NULL
+               AND nullif(btrim(e.entry ->> 'country'), '') IS NOT NULL) x
+     WHERE x.own IS NOT NULL`;
+
+/**
+ * ENTRY_IDS_SQL's rows as the map matchPlace and the backfill's placesOf read.
+ *
+ * @param {Array<{ tag: string, idx: number, own: string[] | null, ids: string[] | null }>} rows
+ * @returns {Map<string, EntryIds>}
+ */
+export function entryIdsOf(rows) {
+  return new Map(rows.map((r) => [`${r.tag}|${r.idx}`, { own: new Set(r.own ?? []), all: new Set(r.ids ?? r.own ?? []) }]));
+}
+
+/**
+ * An entry's ids as matchPlace reads them: the map's value, or a plain Set
+ * (an entry with no parts, as tests and older callers pass) for both.
+ *
+ * @param {EntryIds | Set<string> | undefined} v
+ * @returns {EntryIds | null}
+ */
+export function idsOfEntry(v) {
+  if (!v) return null;
+  return v instanceof Set ? { own: v, all: v } : v;
 }
 
 const trim = (v) => (typeof v === "string" ? v.trim() : "");
 
 /**
- * The receiver's include entry a lead matched: the city entry when the lead's
- * location_id is one of that city's geoname ids, else the state entry of its
- * (country, state); null when none (contract 2.2).
+ * The receiver's include entry a lead matched: a city entry naming the lead's
+ * own place first (its location_id among the entry's own ids), then a city
+ * entry whose parts hold it (an entry "New York City" for a Brooklyn lead,
+ * 169), else the state entry of its (country, state); null when none
+ * (contract 2.2). So a Brooklyn lead stays under a client's Brooklyn entry
+ * when the client lists New York City too, and the per-place labels and
+ * quotas are as before.
  *
  * @param {Receiver} r
  * @param {Lead} lead
- * @param {Map<string, Set<string>>} ids
+ * @param {Map<string, EntryIds | Set<string>>} ids
  * @returns {Place | null}
  */
 export function matchPlace(r, lead, ids) {
   const entries = r.include_locations;
   if (lead.location_id != null) {
-    for (let i = 0; i < entries.length; i++) {
-      const set = ids.get(`${r.tag}|${i + 1}`);
-      if (set?.has(String(lead.location_id))) {
-        const e = entries[i];
-        const state = trim(e.state).toUpperCase();
-        const city = trim(e.city);
-        return { country: trim(e.country), state, city, label: `${city}, ${state}` };
+    const id = String(lead.location_id);
+    for (const side of /** @type {const} */ (["own", "all"])) {
+      for (let i = 0; i < entries.length; i++) {
+        const set = idsOfEntry(ids.get(`${r.tag}|${i + 1}`))?.[side];
+        if (set?.has(id)) {
+          const e = entries[i];
+          const state = trim(e.state).toUpperCase();
+          const city = trim(e.city);
+          return { country: trim(e.country), state, city, label: `${city}, ${state}` };
+        }
       }
     }
   }

@@ -17,16 +17,19 @@ import "dotenv/config";
  * Everything written is tagged location_source='company-<tier>' so clients
  * can opt out of inferred locations (client_targeting.allow_inferred_location).
  * A lead is written 'resolved' only with a geoname id: a city found with none
- * (propagated from partial leads, or cached so) is looked up as the send gate
- * reads it (fn_city_ids, migration 162), and stays 'partial' when the
- * reference doesn't hold it.
+ * (propagated from partial leads, or cached so) is looked up as a lead with no
+ * ZIP is placed (cityIdOf: the lead rule, then fn_city_ids, migration 162),
+ * and stays 'partial' when the reference doesn't hold it. An inferred lead has
+ * no ZIP, so a "New York", NY answer or cached city is Manhattan (the owner's
+ * answer of 2026-12-19); propagation copies the company's dominant
+ * location_id as it is.
  *
  * Usage: node --env-file=.env.local scripts/infer-company-locations.mjs
  *          [--dry-run] [--skip-ai] [--ai-limit=N]
  */
 
 import pg from "pg";
-import { cityIdOf, cityTriple } from "./lib/lead-places.mjs";
+import { cityIdOf, cityTriple, leadRuleId } from "./lib/lead-places.mjs";
 
 const DRY = process.argv.includes("--dry-run");
 const SKIP_AI = process.argv.includes("--skip-ai");
@@ -110,9 +113,13 @@ for (const r of (await q(`SELECT country_code, state_code, name FROM geo_admin1`
 const countryDisp = new Map();
 for (const r of (await q(`SELECT code, display_name FROM supported_countries`)).rows) countryDisp.set(r.code, r.display_name);
 
-// geo validation for AI answers: the send gate's own lookup (fn_city_ids,
-// migration 162: accents folded, then the state's aliases)
+// geo validation for AI answers, as a lead with no ZIP is placed: the lead rule
+// first ("New York" in NY is Manhattan, its text kept as the location job keeps
+// it), else the send gate's own lookup (fn_city_ids, migration 162: accents
+// folded, then the state's aliases)
 async function validateCity(city, stateCode, country) {
+  const byRule = leadRuleId(country, stateCode, city);
+  if (byRule) return { geoname_id: byRule, city: String(city).trim() };
   const r = await q(`
     SELECT g.geoname_id, g.city FROM geo_locations g
     WHERE g.geoname_id = ANY(fn_city_ids($2, $3, $1))
@@ -289,8 +296,9 @@ Respond JSON: {"results":[{"i":<index>,"city":string|null,"state_code":string|nu
 // ── a city with no geoname id ──
 // A propagated city whose leads hold no id (they were partial, as "New York"
 // and "Bronx" in NY were before migration 162), or a cached one written so, is
-// looked up as the send gate reads a city (cityIdOf: fn_city_ids, so "New York"
-// in NY is New York City). A city the reference doesn't hold there keeps no id,
+// looked up as a lead with no ZIP is placed (cityIdOf: the lead rule, so "New
+// York" in NY is Manhattan, then fn_city_ids, so "Bronx" in NY is The Bronx).
+// A city the reference doesn't hold there keeps no id,
 // and its leads are written 'partial' below: never 'resolved' with no id. The
 // cache rows already stored keep what they hold (only new ones get the id).
 {

@@ -21,7 +21,9 @@ import { zipDecides, zipPlace } from "../../../../../scripts/lib/city-aliases.mj
 //     would keep targeting the old place — and merely NULLing them would hide
 //     the lead from city targeting until the location worker's WEEKLY cron
 //     caught up. A ZIP edit of a "New York", NY lead re-reads only its place in
-//     that state (New York City or Manhattan, by the ZIP).
+//     that state by the lead rule: no ZIP or a Manhattan ZIP is Manhattan,
+//     another ZIP New York City (so clearing its ZIP puts it on Manhattan;
+//     the owner's answer of 2026-12-19).
 //   * every change is written to lead_history with a field-level diff, so the
 //     History section of the panel shows who changed what.
 
@@ -39,7 +41,8 @@ type EditableField = (typeof EDITABLE_FIELDS)[number];
 const CATEGORY_FIELDS = new Set(["category", "subcategory", "additional_category"]);
 // Only these change WHERE a lead is. A postal_code fix alone must not disturb a
 // good resolution: it is read only for a "New York", NY lead, whose ZIP decides
-// between New York City and Manhattan (the ZIP rule, migration 162).
+// between New York City and Manhattan (the lead rule, scripts/lib/city-aliases.mjs:
+// no ZIP or a Manhattan ZIP is Manhattan, another ZIP New York City).
 const LOCATION_FIELDS = new Set(["city", "state", "country"]);
 const COUNTRY_PRIORITY = ["US", "CA", "AU", "NZ", "GB", "IE"];
 
@@ -67,11 +70,13 @@ async function countryCodeOf(text: string | null): Promise<string | null> {
 }
 
 // A city in a known state (codes), as the location job reads it
-// (scripts/lib/lead-places.mjs): a Manhattan ZIP first, then the gate's own
-// lookup (fn_city_ids, migration 162: accents folded, then the state's
-// aliases), the most populous match then the lowest id. The reference's
-// spelling comes back only when the name itself matched: through a ZIP or an
-// alias the city text is kept. Null when the reference holds no such city there.
+// (scripts/lib/lead-places.mjs): the lead rule first ("New York" in NY with no
+// ZIP or a Manhattan ZIP is Manhattan), then the gate's own lookup (fn_city_ids,
+// migration 162: accents folded, then the state's aliases, so "New York" with
+// another ZIP is New York City), the most populous match then the lowest id.
+// The reference's spelling comes back only when the name itself matched:
+// through the lead rule or an alias the city text is kept. Null when the
+// reference holds no such city there.
 async function cityPlace(countryCode: string, stateCode: string, city: string, postal: string | null) {
   const key = cityKey(city);
   const byZip = zipPlace(countryCode, stateCode, key, postal);
@@ -213,7 +218,8 @@ export async function PATCH(request: NextRequest) {
   const storedState = (b.state_code as string | null) || null;
   const placeEdited = Object.keys(changed).some((k) => LOCATION_FIELDS.has(k));
   // A ZIP edit alone moves only a "New York", NY lead, whose ZIP decides between
-  // New York City and Manhattan (the ZIP rule, 162), and only within its own
+  // New York City and Manhattan (the lead rule: a ZIP cleared or a Manhattan ZIP
+  // is Manhattan, another ZIP New York City), and only within its own
   // state: its codes stay, and so does the source of its place, so a
   // company-inferred lead stays one for the clients that refuse those
   // (client_targeting.allow_inferred_location).
@@ -248,7 +254,7 @@ export async function PATCH(request: NextRequest) {
       update.location_source = "manual-edit";
       // Canonical spelling/casing from the reference when the name itself
       // matched, as the location worker writes it, so the text column agrees
-      // with location_id (through a ZIP or an alias the text is kept).
+      // with location_id (through the lead rule or an alias the text is kept).
       if (geo.canonical_city) update.city = geo.canonical_city;
       locationNote =
         geo.location_status === "resolved" ? " (location re-resolved)"

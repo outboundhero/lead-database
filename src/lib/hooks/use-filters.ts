@@ -18,7 +18,7 @@ import {
   normalizeFilterState,
 } from "@/types/filters";
 import { cityKeyIn } from "../../../scripts/lib/aiark/geo.mjs";
-import { keptSpellings } from "../../../scripts/lib/city-aliases.mjs";
+import { entryNames, placeParts } from "../../../scripts/lib/city-aliases.mjs";
 
 // Everything one client tag's targeting rules contribute to the filters —
 // applied as a unit on tag select and removed as a unit on deselect.
@@ -55,21 +55,36 @@ export interface TargetingPatch {
 // Bare city names. DISPLAY value for the City chip only — never the sole
 // location filter, since a bare name matches that city in EVERY state.
 //
-// With each name come the texts a lead on that place may hold (migration 162,
-// keptSpellings in scripts/lib/city-aliases.mjs): the location job keeps a
-// lead's city as written when an alias or the ZIP rule places it, so a
-// "New York" lead is on New York City or (by its ZIP) Manhattan and a "Bronx"
-// lead on The Bronx. Without them the chip, an exact match on the text, would
-// drop those leads although the pairs take them. Case-blind, each name once.
-const entryCities = (entries: LocationTargetEntry[]) => {
+// With each name come the texts a lead on that entry's places may hold
+// (entryNames in scripts/lib/city-aliases.mjs): the location job keeps a
+// lead's city as written when an alias or the lead rule places it, so a "New
+// York" lead is on Manhattan (no ZIP, or a Manhattan ZIP) or New York City
+// (another ZIP) and a "Bronx" lead on The Bronx (162); and an entry "New York
+// City" covers its five boroughs (169), so its chip holds New York City, New
+// York, Manhattan, Brooklyn, Queens, The Bronx, Bronx and Staten Island, less
+// the boroughs the client excludes (the pairs leave those out). Without them
+// the chip, an exact match on the text, would drop leads the pairs take.
+// Case-blind, each name once.
+const entryCities = (entries: LocationTargetEntry[], excluded: LocationTargetEntry[] = []) => {
   const seen = new Set<string>();
   const out: string[] = [];
+  const codes = (e: LocationTargetEntry) => [String(e.country ?? "").trim().toUpperCase(), String(e.state ?? "").trim().toUpperCase()];
   for (const e of entries) {
     if (!e.city) continue;
-    const country = String(e.country ?? "").trim().toUpperCase();
-    const state = String(e.state ?? "").trim().toUpperCase();
-    const kept: string[] = state ? keptSpellings(country, state, cityKeyIn(country, state, e.city)) : [];
-    for (const name of [e.city, ...kept]) {
+    const [country, state] = codes(e);
+    let names: string[] = [];
+    if (state) {
+      const key = cityKeyIn(country, state, e.city);
+      const parts = new Set<string>(placeParts(country, state, key).map((p) => p.key));
+      // The parts this client excludes (an exclude entry in the same state naming one).
+      const leaveOut = excluded
+        .filter((x) => x.city && codes(x)[0] === country && codes(x)[1] === state)
+        .map((x) => cityKeyIn(country, state, x.city))
+        .filter((k) => parts.has(k));
+      const n = entryNames(country, state, key, e.city, { leaveOut });
+      names = [...n.own, ...n.parts];
+    }
+    for (const name of [e.city, ...names]) {
       if (seen.has(name.toLowerCase())) continue;
       seen.add(name.toLowerCase());
       out.push(name);
@@ -248,12 +263,12 @@ export function filterReducer(state: FilterState, action: FilterAction): FilterS
             // exact city+state pairs, so these bare names are a superset and
             // remove nothing except rows whose city TEXT contradicts their
             // resolved location (23 rows for BBS, e.g. text "Austin" on a lead
-            // that resolves to Las Vegas, NV). A text an alias or the ZIP rule
-            // kept ("New York" on Manhattan) is no contradiction: entryCities
-            // adds it (162). They must never be the ONLY
+            // that resolves to Las Vegas, NV). A text an alias or the lead rule
+            // kept ("New York" on Manhattan), or a borough of an NYC entry, is no
+            // contradiction: entryCities adds it (162, 169). They must never be the ONLY
             // location filter — that was the 2026-08-19 wrong-state bug.
-            include: mergeStrings(state.location.city.include, entryCities(action.patch.locations.include)),
-            ...(entryCities(action.patch.locations.include).length && state.location.city.include.length === 0
+            include: mergeStrings(state.location.city.include, entryCities(action.patch.locations.include, action.patch.locations.exclude)),
+            ...(entryCities(action.patch.locations.include, action.patch.locations.exclude).length && state.location.city.include.length === 0
               ? { includeMode: "exact" as const } : {}),
             // Exclude side deliberately NOT populated: a bare excluded city name
             // would drop that city in EVERY covered state. No client currently
@@ -313,7 +328,7 @@ export function filterReducer(state: FilterState, action: FilterAction): FilterS
           },
           city: {
             ...state.location.city,
-            include: removeStrings(state.location.city.include, entryCities(action.patch.locations.include)),
+            include: removeStrings(state.location.city.include, entryCities(action.patch.locations.include, action.patch.locations.exclude)),
           },
         },
         ...(action.patch.commercialCleaning ? { commercialCleaning: false } : {}),
