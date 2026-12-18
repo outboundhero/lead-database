@@ -9809,16 +9809,17 @@ and changes no outcome.
   facebook_emails" cells, every outcome as before. An older worker meeting them reads the unknown switch as off. No
   AnyAPI or OpenAI call, no spend.
 - **Deploy order** (each step with its own go; nothing here spends by itself):
-  1. **Before the push:** the gate (every suite under the shared lock with 167 applied for its run, `npx tsc
+  1. **Before the push:** the gate (every suite under the shared lock with 166 and 167 applied for its run, `npx tsc
      --noEmit`, eslint on the changed files, `next build`, a scan of the added lines for client tags, names, emails,
      keys and local paths), and the owner's go on the design.
   2. **Go 1: migration 167** (its real number then) in the SQL editor; check that the constraint shows `'facebook'`
      and is validated (the statement below). Pure widening: safe before the code. If it is not validated, run the
      file again: it completes it. Until 167 is in, the sheet refuses to switch the step on.
-  3. **Go 2: the push to main.** The web deploys by itself.
+  3. **Go 2: the push to main**, after C10's push (this branch sits on C10's commits). The web deploys by itself.
   4. **Go 3: the enrich-worker upload**, from a clean clone of the pushed commit (`railway up --service
-     enrich-worker`, when no Clay pull is mid-page). Its heartbeat must list `facebook_emails`, say
-     `keys.ANYAPI_API_KEY` false, and show `spend_today.anyapi_calls` 0.
+     enrich-worker`, when no Clay pull is mid-page), after C10's own worker upload: that commit holds C10's worker
+     too, so this upload must not be the one that ships it. Its heartbeat must list `facebook_emails`, beside C10's
+     `clay_count` and `clay_add`, say `keys.ANYAPI_API_KEY` false, and show `spend_today.anyapi_calls` 0.
   5. **Go 4: the AnyAPI key**, by the account holder (we never see or type it): the old key deleted, a new "Run APIs"
      key with a daily spend limit (about $1 a day for a pilot) and response retention set to none, saved as
      `ANYAPI_API_KEY` on the enrich-worker. Check `keys.ANYAPI_API_KEY` true; still no call (switch off, cap 0).
