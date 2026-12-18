@@ -38,7 +38,7 @@
 //      website, the general email through its inbox rows, shared memory,
 //      missing keys and Reoon credits, errors, a model swap, and the real worker
 //   D. the tab's data: the projection, keyset paging over 2,500 companies, the
-//      counts (and C6's "Duplicate (same name and town)" chip, its hover and
+//      counts (and C6's "Duplicate (same name, town and street)" chip, its hover and
 //      its link), deletes, nothing written to leads
 //   E. shared code: CSV imports, the tables list, settings (the Maps intake's
 //      checks are in scripts/test-inbound.mjs; migration 164's duplicate check,
@@ -2305,8 +2305,10 @@ async function partD(routes, c) {
   }
   const dupChip = chips.find((x) => x.outcome === DUPLICATE_ROW_OUTCOME);
   const at = (o) => chips.findIndex((x) => x.outcome === o);
-  check("the chip 'Duplicate (same name and town)', with the design's hover, for the outcome 'Duplicate of another row'",
-    dupChip?.label === "Duplicate (same name and town)" && /^Another row of this client has the same name, city and state\. It makes no paid step\./.test(dupChip?.title ?? ""),
+  check("the chip 'Duplicate (same name, town and street)', with the street rule's hover (option B), for the outcome 'Duplicate of another row'",
+    dupChip?.label === "Duplicate (same name, town and street)" &&
+      dupChip.title === "Another row of this client is the same company: the same name, city and state at the same street (a row with no street counts " +
+        "with the name's only street there). It makes no paid step. Opens these rows in the Clay section.",
     JSON.stringify(dupChip));
   check("... linked, like the template's own outcomes, to the Clay section's rows whose Outcome cell reads it (no row status, no noLink)",
     dupChip && !dupChip.noLink && !dupChip.status &&
