@@ -18,12 +18,27 @@
 -- times out, nothing changed; run it again at a quiet moment), then
 -- validated outside that transaction (a scan that does not block writes, as
 -- 140), then checked. Idempotent: a second run gives the same end state.
+-- The check is rebuilt from the list here, so it first makes sure the live
+-- one is 125's (or already 167's): a check of any other shape (a value added
+-- since, by a hotfix or another migration) stops the file with nothing
+-- changed, rather than dropping that value.
 --
 -- Apply in the SQL editor BEFORE the push and before any client is switched
 -- on (with a go). The push alone writes no 'facebook': the step ships off.
 
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+DO $$
+DECLARE live text := (SELECT pg_get_constraintdef(oid) FROM pg_constraint
+                       WHERE conrelid = 'public.enrich_companies'::regclass AND conname = 'enrich_companies_found_by_check');
+BEGIN
+  IF live IS NOT NULL AND live NOT IN (
+    'CHECK ((found_by = ANY (ARRAY[''database''::text, ''aiark''::text, ''search_1''::text, ''search_2''::text, ''claygent_1''::text, ''claygent_2''::text])))',
+    'CHECK ((found_by = ANY (ARRAY[''database''::text, ''aiark''::text, ''search_1''::text, ''search_2''::text, ''claygent_1''::text, ''claygent_2''::text, ''facebook''::text])))'
+  ) THEN
+    RAISE EXCEPTION '167: enrich_companies_found_by_check is not 125''s (nor 167''s), so nothing was changed: %', live;
+  END IF;
+END $$;
 ALTER TABLE enrich_companies DROP CONSTRAINT IF EXISTS enrich_companies_found_by_check;
 ALTER TABLE enrich_companies ADD CONSTRAINT enrich_companies_found_by_check
   CHECK (found_by IN ('database', 'aiark', 'search_1', 'search_2', 'claygent_1', 'claygent_2', 'facebook')) NOT VALID;

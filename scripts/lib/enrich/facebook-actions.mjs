@@ -259,7 +259,7 @@ async function pageContact(ctx) {
   const cost = r.replayed ? 0 : r.costUsd;
   if (out?.found === false) {
     const value = { found: false, reason: text(out.reason) || "not_found", cost_usd: cost, lane: r.lane, replayed: r.replayed };
-    return { status: "done", value, display: "Not found", note: `Facebook has no such page (${r.costUsd ? `$${r.costUsd}` : "no charge"})`, run: r.run };
+    return { status: "done", value, display: "Not found", note: `Facebook has no such page (${cost ? `$${cost}` : "no charge"})`, run: r.run };
   }
   const item = out?.found === true && Array.isArray(out?.data?.items) ? out.data.items[0] : null;
   if (!item || typeof item !== "object") {
