@@ -552,16 +552,6 @@ src/app/api/targeting/places/route.ts      - GET: every client's places and term
 src/lib/targeting/places-feed.ts           - The feed: one read of client_targeting, one geo lookup for every ref_id, each client's version, terms and terms_version
 scripts/test-places-feed.mjs               - Local checks for the feed (the key, the shape, ref_id, the version, the terms, the categories, read only, the middleware)
 
-── Onboarding categories in the places feed (G4, Gmaps' C12; migration 168, 2026-12-18; see the section of that name) ──
-supabase/migrations/168_target_categories.sql - client_targeting.target_categories, lead_categories' family marker (placeholder number)
-scripts/fixtures/migration-168.mjs         - apply, back-out and status of 168 on the shared local test database
-scripts/lib/target-categories.mjs          - The categories' pure rules: a reply's list, each client's plan, the stored value, a target-only edit
-scripts/sync-taxonomy-from-sheet.mjs       - The "Category:" families into lead_categories, marked, in one transaction (nothing deleted by default)
-scripts/client-sync-cron.mjs               - client-sync's firing: the taxonomy sync, then the client and targeting syncs and the refreshes
-scripts/test-target-categories.mjs         - The sync's categories paths, the AI stubbed (needs 168)
-scripts/test-taxonomy-sync.mjs             - The taxonomy sync and the runner, Google stubbed, in a rolled-back transaction
-scripts/fixtures/chat-stub.mjs             - The OpenAI chat completions stand-in the targeting sync's suites share
-
 ── The one pull on the Clay tab, and the Maps pull (C2 and C5, 2026-12-17; no migration: 161 holds both; see the section of that name) ──
 scripts/lib/client-runs/pull.mjs           - The pull's steps, its plan (planPull: each stage's share, size, run/wait/skip and why), the first-pass counts, run 2 after run 1
 scripts/lib/client-runs/switches.mjs       - switchedOff: the client's own switches, shared by the lead runs and a pull's plan
@@ -645,6 +635,18 @@ scripts/lib/enrich/recompile.mjs           - Also: RECOMPILE_NEW_PAID, the Faceb
 scripts/fixtures/anyapi-standin.mjs        - AnyAPI's stand-in for the tests (a made-up world, faults, idempotency)
 scripts/fixtures/migration-167.mjs         - apply / back-out / status of 167 on the shared local database; test-companies.mjs (E4) runs 167 again through it
 scripts/test-facebook.mjs                  - Checks with no database: the helpers, the adapter against the stand-in, the six columns through runRow
+```
+
+```
+── Onboarding categories in the places feed (G4, Gmaps' C12; migration 168, 2026-12-18; see the section of that name) ──
+supabase/migrations/168_target_categories.sql - client_targeting.target_categories, lead_categories' family marker (placeholder number)
+scripts/fixtures/migration-168.mjs         - apply, back-out and status of 168 on the shared local test database
+scripts/lib/target-categories.mjs          - The categories' pure rules: a reply's list, each client's plan, the stored value, a target-only edit
+scripts/sync-taxonomy-from-sheet.mjs       - The "Category:" families into lead_categories, marked, in one transaction (nothing deleted by default)
+scripts/client-sync-cron.mjs               - client-sync's firing: the taxonomy sync, then the client and targeting syncs and the refreshes
+scripts/test-target-categories.mjs         - The sync's categories paths, the AI stubbed (needs 168)
+scripts/test-taxonomy-sync.mjs             - The taxonomy sync and the runner, Google stubbed, in a rolled-back transaction
+scripts/fixtures/chat-stub.mjs             - The OpenAI chat completions stand-in the targeting sync's suites share
 ```
 
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
