@@ -14,7 +14,10 @@ import { cityAlias, leadPlaceSql, MANHATTAN_ZIPS, zipDecides } from "../../../..
 // placed lead by lead by the lead rule, as the location job places it
 // (scripts/lib/city-aliases.mjs): no ZIP or a Manhattan ZIP is Manhattan,
 // another ZIP New York City (the owner's answer of 2026-12-19), and each lead
-// keeps its city text (the variation's text when its own is blank).
+// keeps its city text (the variation's text when its own is blank). Only a
+// lead whose own city text, or city_pre_clean, is that "New York": one whose
+// variation is its state text (state_pre_clean, no city) named no city, and
+// goes on New York City under the reference's name, as before the lead rule.
 
 // GET /api/locations/unresolved — variations by volume
 export async function GET() {
@@ -109,16 +112,20 @@ export async function POST(request: NextRequest) {
         state_code = EXCLUDED.state_code, geoname_id = EXCLUDED.geoname_id, source = 'manual'
     `, [variation, city ? "city" : state ? "state" : "country", country, state, geonameId]);
 
-    // The lead rule: a "New York" variation resolved to New York City in NY, each lead by its own ZIP, its text kept.
+    // The lead rule: a "New York" variation resolved to New York City in NY, each lead by its own ZIP, its text kept;
+    // only a lead whose own city text or city_pre_clean keys as the variation does ($7). One whose variation is its
+    // state_pre_clean (no city text) is placed as the statement below places it: New York City, the reference's name.
     const key = cityKey(variation);
     if (geonameId && state && zipDecides(country, state, key) && geonameId === cityAlias(country, state, key)?.id) {
+      const own = `(public.fn_city_key(city) = $7 OR public.fn_city_key(raw_data->>'city_pre_clean') = $7)`;
       const r = await pool.query(`
         UPDATE leads SET
-          city = COALESCE(NULLIF(btrim(city), ''), $1), state = COALESCE($2, state), state_code = COALESCE($3, state_code),
-          country = $4, country_code = $5, location_id = ${leadPlaceSql("postal_code", "$6")},
+          city = CASE WHEN ${own} THEN COALESCE(NULLIF(btrim(city), ''), $1) ELSE COALESCE($8, city) END,
+          state = COALESCE($2, state), state_code = COALESCE($3, state_code), country = $4, country_code = $5,
+          location_id = CASE WHEN ${own} THEN ${leadPlaceSql("postal_code", "$6")} ELSE $9::bigint END,
           location_status = 'resolved', location_source = 'manual'
         WHERE ${matchWhere}`,
-        [variation, stateName, state, disp.rows[0].display_name, country, [...MANHATTAN_ZIPS]]);
+        [variation, stateName, state, disp.rows[0].display_name, country, [...MANHATTAN_ZIPS], key, cityDisp, geonameId]);
       return NextResponse.json({
         updated: r.rowCount,
         resolved: { city: variation, state: stateName, state_code: state, country_code: country },

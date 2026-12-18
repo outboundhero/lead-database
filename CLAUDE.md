@@ -3596,7 +3596,11 @@ The rules:
   variation (key "newyork") resolved to New York City in NY places each lead by
   its own ZIP (the lead rule; `leadPlaceSql` in the queue and the resolver's
   first pass, `zipPlace` in its per-lead pass) and keeps each lead's text (the
-  variation's when its own is blank); the queue's answer says `byZip: true`. The
+  variation's when its own is blank); the queue's answer says `byZip: true`.
+  Only a lead whose own city text, or `city_pre_clean`, keys "newyork": one
+  whose variation is only its state text (`state_pre_clean`, no city) named no
+  city, so it goes on New York City under the reference's name, as before the
+  rule (a Manhattan-only client does not take it). The
   suggestion route only names a place: unchanged. "New York City Metropolitan
   Area" (15,429 leads), "NYC" and "New York" with no state are out of scope.
 - **AI Ark's registry keys** (`aiark_companies.place_keys`, `hq_keys`) are
@@ -3750,8 +3754,9 @@ The rules:
   Island, an excluded Manhattan; a Manhattan client takes "New York" people);
   test-auto-push L4 (no ZIP and spaces only: Manhattan; 11201: New York City);
   test-lead-places (the edit, the inference with its AI pass from a stub, the
-  queue's save, the resolver from a stub, the backfill's leads and cache parts;
-  W: `zipChangeSql` against `zipPlace`, an upload's merge and replace, the leads
+  queue's save and the resolver from a stub, a state_pre_clean-only "New York"
+  staying on New York City; the backfill's leads and cache parts; W:
+  `zipChangeSql` against `zipPlace`, an upload's merge and replace, the leads
   API and the Bison import changing a ZIP);
   test-client-targeting (the chip and the pairs for NYC, Manhattan and excluded
   boroughs); test-places-feed R and P (the parts with their ref_ids);

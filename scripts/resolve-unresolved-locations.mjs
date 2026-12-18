@@ -25,7 +25,10 @@ import "dotenv/config";
  * placed lead by lead by the lead rule, as the location job places it
  * (scripts/lib/city-aliases.mjs): no ZIP or a Manhattan ZIP is Manhattan,
  * another ZIP New York City (the owner's answer of 2026-12-19), and each lead
- * keeps its city text (the variation's text when its own is blank).
+ * keeps its city text (the variation's text when its own is blank). Only a
+ * lead whose own city text, or city_pre_clean, is that "New York": one whose
+ * variation is its state text (state_pre_clean, no city) named no city, and
+ * goes on New York City under the reference's name, as before the lead rule.
  *
  * Usage: node --env-file=.env.local scripts/resolve-unresolved-locations.mjs
  *          [--dry-run] [--limit=N] [--skip-lead-pass]
@@ -117,9 +120,13 @@ const MATCH = `location_status = 'unresolved' AND
   COALESCE(NULLIF(btrim(city), ''), raw_data->>'city_pre_clean', raw_data->>'state_pre_clean', '(none)') = $1`;
 
 // Is this the lead rule's case: a "New York" text (key "newyork") resolved to New York City, the alias's place, in NY?
-// Then each lead goes by its own ZIP (Manhattan with none or a Manhattan one) and keeps its city text.
+// Then each lead goes by its own ZIP (Manhattan with none or a Manhattan one) and keeps its city text, if its own city
+// text or city_pre_clean keys as the text does (ownText; OWN_TEXT, the key $7). One whose text is its state_pre_clean
+// (no city text) is placed as before the rule: New York City, the reference's name.
 const byLeadRule = (text, country, stateCode, geonameId) =>
   zipDecides(country, stateCode, ck(text)) && geonameId === cityAlias(country, stateCode, ck(text))?.id;
+const ownText = (lead, text) => [lead.city, lead.city_pre_clean].some((t) => t != null && ck(t) === ck(text));
+const OWN_TEXT = `(public.fn_city_key(city) = $7 OR public.fn_city_key(raw_data->>'city_pre_clean') = $7)`;
 
 async function applyResolution(variation, res) {
   // res: {kind, country, state_code, city, geoname_id}
@@ -146,11 +153,13 @@ async function applyResolution(variation, res) {
   if (res.geoname_id && byLeadRule(variation, res.country, res.state_code, res.geoname_id)) {
     const r = await q(`
       UPDATE leads SET
-        city = COALESCE(NULLIF(btrim(city), ''), $1), state = COALESCE($2, state), state_code = COALESCE($3, state_code),
-        country = $4, country_code = $5, location_id = ${leadPlaceSql("postal_code", "$6")},
+        city = CASE WHEN ${OWN_TEXT} THEN COALESCE(NULLIF(btrim(city), ''), $1) ELSE COALESCE($8, city) END,
+        state = COALESCE($2, state), state_code = COALESCE($3, state_code), country = $4, country_code = $5,
+        location_id = CASE WHEN ${OWN_TEXT} THEN ${leadPlaceSql("postal_code", "$6")} ELSE $9::bigint END,
         location_status = 'resolved', location_source = 'ai-queue'
       WHERE ${MATCH}`,
-      [variation, stateName, res.state_code, countryDisp.get(res.country) ?? null, res.country, [...MANHATTAN_ZIPS]]);
+      [variation, stateName, res.state_code, countryDisp.get(res.country) ?? null, res.country, [...MANHATTAN_ZIPS],
+       ck(variation), res.city ?? null, res.geoname_id]);
     return r.rowCount;
   }
   const r = await q(`
@@ -242,7 +251,7 @@ Respond JSON: {"results":[{"i":<index>,"country":"US|CA|AU|NZ|GB|IE"|null,"state
 
   for (const v of ambiguous) {
     const leads = (await q(`
-      SELECT id, city, company, domain, website, email, phone, company_phone, address, postal_code
+      SELECT id, city, raw_data->>'city_pre_clean' AS city_pre_clean, company, domain, website, email, phone, company_phone, address, postal_code
       FROM leads WHERE ${MATCH}`, [v.v])).rows;
     if (!leads.length) continue;
     const BATCH = 25;
@@ -260,8 +269,8 @@ Respond JSON: {"results":[{"i":<index>,"country":"US|CA|AU|NZ|GB|IE"|null,"state
         // The per-lead answer must still name a real place in that state.
         const g = await lookupCity(v.v, r.state_code, r.country);
         if (!g) { leadUnknown++; continue; }
-        // "New York" in NY: the lead rule, by the lead's own ZIP, its text kept.
-        const rule = byLeadRule(v.v, r.country, r.state_code, Number(g.geoname_id));
+        // "New York" in NY: the lead rule, by the lead's own ZIP, its text kept (a lead whose own text it is).
+        const rule = byLeadRule(v.v, r.country, r.state_code, Number(g.geoname_id)) && ownText(b[j], v.v);
         ups.push({ id: b[j].id, city: rule ? (String(b[j].city ?? "").trim() ? b[j].city : v.v) : g.city,
                    geoname_id: rule ? (zipPlace(r.country, r.state_code, ck(v.v), b[j].postal_code) ?? Number(g.geoname_id)) : Number(g.geoname_id),
                    state_code: r.state_code, state: admin1.get(`${r.country}|${r.state_code}`),

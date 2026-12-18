@@ -40,10 +40,12 @@
 //      hold left partial, never 'resolved' with no id; a cached place with an
 //      id as before
 //   U. the Unresolved queue's save: a "New York" variation saved as New York
-//      City in NY places each lead by its own ZIP and keeps its text; another
-//      place as before
+//      City in NY places each lead by its own ZIP and keeps its text, its
+//      city_pre_clean's too; a lead whose variation is only its state_pre_clean
+//      goes on New York City as before; another place as before
 //   R. the AI resolver: a "New York" variation resolved to New York City (its
-//      first pass, and its per-lead pass) places each lead by its own ZIP
+//      first pass, and its per-lead pass) places each lead by its own ZIP, a
+//      lead whose variation is only its state_pre_clean on New York City
 //   B. the backfill of stored rows: the leads part's dry run (counts and
 //      shapes), apply (refused without the dry run's number, or over an undo
 //      file that exists; in batches, only the expected leads, the undo file
@@ -353,6 +355,10 @@ async function unresolved(text, zips, company) {
   return out;
 }
 
+/** A made-up unresolved lead whose queue text comes from raw_data (city_pre_clean or state_pre_clean), its city blank: its id. */
+const prefilled = (raw, company, zip = null, city = null) =>
+  lead({ company, city, state: null, country: null, postal_code: zip, location_status: "unresolved", raw_data: raw });
+
 // ── U. The Unresolved queue's save ──────────────────────────────────────────
 
 async function partU() {
@@ -363,14 +369,25 @@ async function partU() {
   try {
     const text = "New-York";
     const leads = await unresolved(text, [null, "   ", "10013", "11201", "10301-1234"], "lpt162 queue");
+    // The same variation from a lead's city_pre_clean (its city blank), and from a lead's state_pre_clean alone.
+    const cityPre = await prefilled({ city_pre_clean: text }, "lpt162 queue");
+    const statePre = [await prefilled({ state_pre_clean: text }, "lpt162 queue"), await prefilled({ state_pre_clean: text }, "lpt162 queue", "10013", "  ")];
     const res = await call(R.POST, { body: { variation: text, country: "US", state: "NY", city: "New York City" } });
     const got = await Promise.all(leads.map(async (l) => ({ zip: l.zip, ...(await placeOf(l.id)) })));
     const want = [MANHATTAN_ID, MANHATTAN_ID, MANHATTAN_ID, NYC, NYC];
     check("each lead by its own ZIP: none, spaces only or a Manhattan ZIP is Manhattan; a Brooklyn or Staten Island ZIP New York City",
-      res.status === 200 && res.body?.updated === 5 && res.body?.byZip === true && same(got.map((g) => g.location_id), want), JSON.stringify({ body: res.body, got }));
+      res.status === 200 && res.body?.updated === 8 && res.body?.byZip === true && same(got.map((g) => g.location_id), want), JSON.stringify({ body: res.body, got }));
     check("... each keeps its city text, resolved in NY, US, saved by hand",
       got.every((g) => g.city === text && g.location_status === "resolved" && g.state_code === "NY" && g.country_code === "US" && g.location_source === "manual" &&
         g.state === "New York"), JSON.stringify(got));
+    const cp = await placeOf(cityPre);
+    check('a lead whose city_pre_clean is that "New York" (its city blank), no ZIP: Manhattan by the lead rule, the variation\'s text, saved by hand',
+      cp.location_id === MANHATTAN_ID && cp.city === text && cp.location_status === "resolved" && cp.state_code === "NY" && cp.location_source === "manual",
+      JSON.stringify(cp));
+    const sp = await Promise.all(statePre.map((id) => placeOf(id)));
+    check('a lead whose only "New York" is its state_pre_clean (no city text): New York City under the reference\'s name, as before the lead rule, with no ZIP or a Manhattan one',
+      sp.every((p) => p.location_id === NYC && p.city === "New York City" && p.location_status === "resolved" && p.state_code === "NY" && p.location_source === "manual"),
+      JSON.stringify(sp));
     const other = await unresolved("Lpt Albny", [null], "lpt162 queue");
     const res2 = await call(R.POST, { body: { variation: "Lpt Albny", country: "US", state: "NY", city: "Albany" } });
     const o = await placeOf(other[0].id);
@@ -394,6 +411,9 @@ async function partR() {
     // (several states hold that name) answered lead by lead, by company.
     const first = await unresolved("NEW-YORK", [null, "10021", "11375"], "lpt162 first");
     const perLead = await unresolved("New York", [null, "10013", "10451"], "lpt162 per lead");
+    // Each text also from a lead's city_pre_clean (its city blank) and from a lead's state_pre_clean alone, no ZIP.
+    const firstPre = [await prefilled({ city_pre_clean: "NEW-YORK" }, "lpt162 first"), await prefilled({ state_pre_clean: "NEW-YORK" }, "lpt162 first")];
+    const perLeadPre = [await prefilled({ city_pre_clean: "New York" }, "lpt162 per lead"), await prefilled({ state_pre_clean: "New York" }, "lpt162 per lead")];
     const run = runScript("resolve-unresolved-locations.mjs", [], {
       byText: {
         "NEW-YORK": { kind: "city", country: "US", state_code: "NY", city: "New York City" },
@@ -412,6 +432,13 @@ async function partR() {
       same(b.map((x) => x.location_id), [MANHATTAN_ID, MANHATTAN_ID, NYC]) &&
         b.every((x) => x.city === "New York" && x.location_status === "resolved" && x.state_code === "NY" && x.location_source === "ai-queue-lead"),
       JSON.stringify(b));
+    const [fp, pp] = [await Promise.all(firstPre.map((id) => placeOf(id))), await Promise.all(perLeadPre.map((id) => placeOf(id)))];
+    check('both passes, no ZIP: a lead whose city_pre_clean is that "New York" (its city blank) is Manhattan with that text; one whose only "New York" is its state_pre_clean New York City under the reference\'s name, as before the lead rule',
+      fp[0].location_id === MANHATTAN_ID && fp[0].city === "NEW-YORK" && pp[0].location_id === MANHATTAN_ID && pp[0].city === "New York" &&
+        fp[1].location_id === NYC && fp[1].city === "New York City" && pp[1].location_id === NYC && pp[1].city === "New York City" &&
+        [...fp, ...pp].every((x) => x.location_status === "resolved" && x.state_code === "NY") &&
+        fp.every((x) => x.location_source === "ai-queue") && pp.every((x) => x.location_source === "ai-queue-lead"),
+      JSON.stringify({ fp, pp }));
   } finally {
     await putAliasBack("newyork", before);
   }
