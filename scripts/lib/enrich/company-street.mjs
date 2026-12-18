@@ -41,7 +41,7 @@
 // and street types are written one way; digit runs keep a "-" between them,
 // so "2222 Fifth Ave" (2222-5thave) is never "222 25th Ave" (222-25thave).
 // "" means no street: every Clay row, a place with only "City, ST", a PO box,
-// a unit alone.
+// a unit alone, a placeholder ("N/A", "Unknown", "Unnamed Road").
 //
 // decideBase is the claim's decision table, from what the claim reads under
 // the base's lock; baseCheck is the look at the base after the claim's writes
@@ -51,7 +51,11 @@
 // model of random interleaved passes (scripts/test-company-records.mjs ports
 // it): no row of a company pays while another row holds its record, every
 // base settles into the rule after the queue and the sweep, and a mark always
-// names the holder of its record.
+// names the holder of its record; since the 2026-12-19 review, also with
+// office steps failing (a holder parked with its office cell not done), with
+// rule-4 rows marked under the base's records, and counting a street paid
+// twice (only the yield still can: a street's own row that handed its street
+// to the company with no street, which splits again later).
 
 import { capKeyPart, parseCompanyKey } from "./company-key.mjs";
 
@@ -62,10 +66,25 @@ export const STREET_KEY_MAX = 120;
 
 /** Words of a unit (a suite, an apartment, a room, a floor, a box): never the street. */
 const UNITS = new Set(["#", "ste", "suite", "unit", "apt", "apartment", "rm", "room", "bldg", "bldng", "building", "dept", "trlr", "spc", "pmb", "flr", "floor"]);
+/** Long forms of units that streets are named with too ("Space Harbor Blvd", "Parking Lot Rd"): a unit only before a unit's id. */
+const UNITS_BEFORE_ID = new Set(["space", "trailer", "department", "lot"]);
 /** A unit glued to its number ("ste220", "unit5b"). */
 const GLUED_UNIT = /^(ste|suite|unit|apt|rm|room|bldg|flr|floor|spc|pmb|dept)\d+[a-z]?$/;
-/** "3rd floor", "2nd fl": a floor cuts the street there. A bare "fl" is never a unit (Florida's "FL-528"). */
+/** "3rd floor", "2nd fl": a floor cuts the street there. A bare "fl" is a floor only after a street type ("Elm St Fl 2"), never right after the number (Florida's "FL-528"). */
 const FLOOR_WORDS = new Set(["floor", "flr", "fl"]);
+/** Words of a street's type as written (before the folds): after one, "fl" and a number is a floor. */
+const STREET_TYPES = new Set(["st", "street", "str", "ave", "avenue", "av", "avn", "rd", "road", "blvd", "boulevard", "boul", "dr", "drive", "drv", "ln",
+  "lane", "ct", "court", "pl", "place", "pkwy", "parkway", "pky", "hwy", "highway", "hiway", "trl", "trail", "cir", "circle", "ter", "terrace", "sq",
+  "square", "plz", "plaza", "ctr", "center", "centre", "expy", "expressway", "fwy", "freeway", "tpke", "turnpike", "rte", "route", "rt", "xing",
+  "crossing", "way", "wy", "aly", "alley", "loop", "pike", "row", "run", "path", "walk", "pt", "point", "sta", "station", "jct", "junction", "hts", "heights"]);
+/** Words that name a numbered road with no name of its own ("County Road #12", "Highway #7"): a "#" after them is the road's number. */
+const ROAD_WORDS = new Set(["county", "co", "state", "us", "u", "s", "united", "states", "highway", "hwy", "hiway", "road", "rd", "route", "rte", "rt", "cr",
+  "sr", "fm", "rr", "rural", "township", "twp", "interstate", "i"]);
+/** "U.S." and "United States" read "us" before these (as written) or a number. */
+const US_ROAD = new Set(["hwy", "highway", "hiway", "rte", "route", "rt"]);
+/** What a source writes for no street ("N/A", "Unknown", Google's "Unnamed Road"), as a part's words joined. */
+const NO_STREET = new Set(["na", "none", "null", "nil", "undefined", "unknown", "tbd", "tba", "notavailable", "notprovided", "noaddress",
+  "addressnotavailable", "unnamedroad", "unnamedrd", "generaldelivery"]);
 // Maps, not plain objects: a word like "constructor" must never be read off Object's prototype.
 const DIRECTIONS = new Map([["north", "n"], ["south", "s"], ["east", "e"], ["west", "w"], ["northeast", "ne"], ["northwest", "nw"], ["southeast", "se"], ["southwest", "sw"]]);
 const DIRECTION_CODES = new Set(DIRECTIONS.values());
@@ -74,8 +93,8 @@ const SUFFIXES = new Map([
   ["drive", "dr"], ["drv", "dr"], ["lane", "ln"], ["court", "ct"], ["place", "pl"], ["parkway", "pkwy"], ["pky", "pkwy"], ["highway", "hwy"],
   ["hiway", "hwy"], ["trail", "trl"], ["circle", "cir"], ["terrace", "ter"], ["square", "sq"], ["plaza", "plz"], ["center", "ctr"],
   ["centre", "ctr"], ["expressway", "expy"], ["freeway", "fwy"], ["turnpike", "tpke"], ["route", "rte"], ["rt", "rte"], ["crossing", "xing"],
-  ["point", "pt"], ["wy", "way"], ["mount", "mt"], ["mountain", "mtn"], ["fort", "ft"], ["saint", "st"], ["heights", "hts"], ["junction", "jct"],
-  ["alley", "aly"], ["station", "sta"], ["interstate", "i"],
+  ["point", "pt"], ["wy", "way"], ["mount", "mt"], ["mountain", "mtn"], ["fort", "ft"], ["saint", "st"], ["sainte", "st"], ["heights", "hts"],
+  ["junction", "jct"], ["alley", "aly"], ["station", "sta"], ["interstate", "i"],
 ]);
 const ORDINAL_WORDS = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth",
   "thirteenth", "fourteenth", "fifteenth", "sixteenth", "seventeenth", "eighteenth", "nineteenth", "twentieth"];
@@ -89,6 +108,18 @@ const NUMBER_WORDS = new Map([["one", "1"], ["two", "2"], ["three", "3"], ["four
 const isUnit = (/** @type {string} */ t) => UNITS.has(t) || GLUED_UNIT.test(t);
 const isOrdinal = (/** @type {string} */ t) => /^\d+(st|nd|rd|th)$/.test(t) || ORDINALS.has(t);
 const hasLetter = (/** @type {string} */ t) => /\p{L}/u.test(t);
+const startsWithDigit = (/** @type {string | undefined} */ t) => t !== undefined && /^\d/.test(t);
+/** A unit's id after its word: a number, one letter, a letter or two before a number ("4", "b", "b200"), or "#". */
+const isUnitId = (/** @type {string | undefined} */ t) => t !== undefined && (/^\d/.test(t) || /^\p{L}$/u.test(t) || /^\p{L}{1,2}\d/u.test(t) || t === "#");
+/** Word i of a part is a unit: a unit's word, a glued unit, or a long form before a unit's id. */
+const unitAt = (/** @type {string[]} */ t, /** @type {number} */ i) => isUnit(t[i]) || (UNITS_BEFORE_ID.has(t[i]) && isUnitId(t[i + 1]));
+/** A part that is a PO box (or drawer): "po box ...", "box 12", "drawer 9". */
+const isBox = (/** @type {string[]} */ t) => (t[0] === "po" && t[1] === "box") || ((t[0] === "box" || t[0] === "drawer") && startsWithDigit(t[1])) || /^box\d/.test(t[0]);
+/** The "#" at word i of a part is a road's number sign: every word before it (after a house number) names a numbered road. */
+const roadNumberAt = (/** @type {string[]} */ t, /** @type {number} */ i) => {
+  const before = startsWithDigit(t[0]) ? t.slice(1, i) : t.slice(0, i);
+  return before.length > 0 && before.every((w) => ROAD_WORDS.has(w));
+};
 /** A part's words: "#" is a word of its own; any other run of characters that are not letters or digits separates words. */
 const wordsOf = (/** @type {string} */ part) => part.replace(/#/g, " # ").split(/[^\p{L}\p{N}#]+/u).filter(Boolean);
 
@@ -99,15 +130,23 @@ const wordsOf = (/** @type {string} */ part) => part.replace(/#/g, " # ").split(
  * code, like Nebraska's "NE", is never read so).
  *
  *   1. null or blank: "". Otherwise NFKD, accents (marks) dropped, lower case, trimmed.
- *   2. "p.o. box", "p o box" and "post office box" read "po box".
- *   3. Parts at ",", ";" and line breaks; words as wordsOf splits them.
- *   4. A part starting with "po box" goes. A unit at the start of a part goes with the word after it (a glued unit
- *      alone), again while there is one; later in a part, a unit, or an ordinal before floor/flr/fl, cuts the part.
+ *   2. "p.o. box", "p o box", "pobox", "po drawer", "post office box" and "pob" before a number read "po box", a number
+ *      glued to them parted ("PO Box123").
+ *   3. Parts at ",", ";" and line breaks; words as wordsOf splits them. A part that says there is no street ("N/A",
+ *      "None", "Unknown", "Not available", "TBD", "Unnamed Road", ...) goes; a part of numbers alone joins the part
+ *      after it when that one starts with a letter ("100, Main St" is "100 Main St").
+ *   4. A PO box part goes ("po box ...", "box 12", "drawer 9"). "Ste" between the house number and a name is Sainte
+ *      ("100 Ste. Rosalie Ave"), read "st". A unit at the start of a part goes with the word after it (a glued unit
+ *      alone), again while there is one; later in a part, a unit, an ordinal before floor/flr/fl, "po box", or "fl"
+ *      and a number after a street type ("Elm St Fl 2"), cuts the part. space, trailer, department and lot are units
+ *      only before a unit's id ("Lot 4"; never "Parking Lot Rd"). A "#" after words that name a numbered road and
+ *      nothing else ("County Road #12", "Highway #7") is dropped and the number kept.
  *   5. The street is the first part starting with a number that has a word with a letter after it; else the first
  *      part with a letter; else there is none.
- *   6. A first word one to ten is its digits; directions, ordinals and street types are written one way; then
- *      "us hwy"/"us rte" read "us", "state rd"/"state rte"/"state hwy" "sr", "county rd"/"co rd" "cr", and the row's
- *      own state code before a number (not first) "sr".
+ *   6. "U.S." (u s) and "United States" before a highway or route word or a number read "us"; a first word one to ten
+ *      is its digits; directions, ordinals and street types are written one way; then "us hwy"/"us rte" read "us",
+ *      "state rd"/"state rte"/"state hwy" "sr", "county rd"/"county rte"/"co rd"/"co rte" "cr", and the row's own state
+ *      code (not first) before a number, or before "rte"/"hwy" and a number, "sr".
  *   7. The words joined, with "-" between two digit runs; cut to STREET_KEY_MAX.
  *
  * @param {unknown} street  the office's street (office.office.street)
@@ -117,27 +156,47 @@ const wordsOf = (/** @type {string} */ part) => part.replace(/#/g, " # ").split(
 export function streetKey(street, { state = null } = {}) {
   let s = (street == null ? "" : String(street)).normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().trim();
   if (!s) return "";
-  s = s.replace(/\bp\s*\.?\s*o\s*\.?\s*box\b/g, "po box").replace(/\bpost office box\b/g, "po box");
+  s = s.replace(/\bp\s*\.?\s*o\s*\.?\s*(?:box|drawer)(?=\d|\b)/g, "po box ").replace(/\bpost office box\b/g, "po box ").replace(/\bpob(?=\s*\d)/g, "po box ");
   const own = String(state ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const raws = s.split(/[,;\r\n]+/).map(wordsOf).filter((t) => t.length > 0 && !NO_STREET.has(t.join("")));
   /** @type {string[][]} */
   const parts = [];
-  for (const raw of s.split(/[,;\r\n]+/)) {
-    let t = wordsOf(raw);
-    if (!t.length || (t[0] === "po" && t[1] === "box")) continue;
-    while (t.length && isUnit(t[0])) t = t.slice(UNITS.has(t[0]) ? 2 : 1);
+  for (let j = 0; j < raws.length; j++) {
+    let t = raws[j];
+    if (j + 1 < raws.length && t.every(startsWithDigit) && /^\p{L}/u.test(raws[j + 1][0])) t = [...t, ...raws[++j]];
+    if (isBox(t)) continue;
+    if (t[1] === "ste" && startsWithDigit(t[0]) && t[2] !== undefined && /^\p{L}{2,}$/u.test(t[2]) && !unitAt(t, 2)) t = [t[0], "st", ...t.slice(2)];
+    while (t.length && unitAt(t, 0)) t = t.slice(UNITS.has(t[0]) || UNITS_BEFORE_ID.has(t[0]) ? 2 : 1);
     /** @type {string[]} */
     const kept = [];
     for (let i = 0; i < t.length; i++) {
-      if (isUnit(t[i]) || (isOrdinal(t[i]) && FLOOR_WORDS.has(t[i + 1]))) break;
-      kept.push(t[i]);
+      const w = t[i];
+      if (w === "#" && startsWithDigit(t[i + 1]) && roadNumberAt(t, i)) continue;
+      if (unitAt(t, i) || (isOrdinal(w) && FLOOR_WORDS.has(t[i + 1])) || (w === "po" && t[i + 1] === "box") ||
+        (w === "fl" && startsWithDigit(t[i + 1]) && t.slice(0, i).some((x) => STREET_TYPES.has(x)))) break;
+      kept.push(w);
     }
     if (kept.length) parts.push(kept);
   }
   const line = parts.find((t) => /^\d/.test(t[0]) && t.slice(1).some(hasLetter)) ?? parts.find((t) => t.some(hasLetter));
   if (!line) return "";
-  const folded = line
+  /** @type {string[]} */
+  const words = [];
+  for (let i = 0; i < line.length; i++) {
+    const z = line[i + 2];
+    if (((line[i] === "u" && line[i + 1] === "s") || (line[i] === "united" && line[i + 1] === "states")) && (US_ROAD.has(z) || startsWithDigit(z))) {
+      words.push("us");
+      i++;
+    } else {
+      words.push(line[i]);
+    }
+  }
+  const folded = words
     .map((x, i) => (i === 0 ? NUMBER_WORDS.get(x) ?? x : x))
     .map((x) => DIRECTIONS.get(x) ?? ORDINALS.get(x) ?? SUFFIXES.get(x) ?? x);
+  /** The row's own state code at word i, read as a state road ("FL-528", "PA Route 611"): never first, never a direction code. */
+  const ownRoad = (/** @type {number} */ i) => own !== "" && folded[i] === own && !DIRECTION_CODES.has(own) && i > 0;
+  const digits = (/** @type {string | undefined} */ x) => x !== undefined && /^\d+$/.test(x);
   /** @type {string[]} */
   const out = [];
   for (let i = 0; i < folded.length; i++) {
@@ -149,10 +208,13 @@ export function streetKey(street, { state = null } = {}) {
     } else if (x === "state" && (y === "rd" || y === "rte" || y === "hwy")) {
       out.push("sr");
       i++;
-    } else if ((x === "county" || x === "co") && y === "rd") {
+    } else if ((x === "county" || x === "co") && (y === "rd" || y === "rte")) {
       out.push("cr");
       i++;
-    } else if (own && x === own && !DIRECTION_CODES.has(x) && i > 0 && y !== undefined && /^\d+$/.test(y)) {
+    } else if (ownRoad(i) && (y === "rte" || y === "hwy") && digits(folded[i + 2])) {
+      out.push("sr");
+      i++;
+    } else if (ownRoad(i) && digits(y)) {
       out.push("sr");
     } else {
       out.push(x);
@@ -235,9 +297,12 @@ export function baseRange(base) {
  *   holderStatus   its run_status (null when gone)
  *   holderRunning  its run_status is 'running' (read from holderStatus when left out)
  *   holderSt       its office cell's street key when that cell is done, else null
- *   passingMarks   the ids of up to two rows marked under this key with passes = true whose rows exist, the reading
- *                  row included (two are enough to tell whether a row other than any one row is marked)
- *   passingMark    without passingMarks: whether a row other than the one reading is so marked
+ *   passingMarks   the ids of up to two rows of the base marked under this key with passes = true whose rows exist,
+ *                  the reading row included (two are enough to tell whether a row other than any one row is marked).
+ *                  Rows of the base only: a rule-4 row (no city or state, joined by name and website) is marked under
+ *                  the record it matched, a street's record too, but is no row of K at that street, so the read leaves
+ *                  its mark out (counted, it would keep a street live that no row of the base keeps)
+ *   passingMark    without passingMarks: whether a row of the base other than the one reading is so marked
  * passingMarks gives every look its exact answer. With passingMark alone, decideBase and sweepBase are exact (they ask
  * only about the row the read left out); baseCheck adds the claiming row's own mark but can't take out K's holder's,
  * so in one corner (K's holder itself marked under a street record of its base, after a holder in error is retried)
@@ -261,7 +326,8 @@ export function baseRange(base) {
  *   duplicate  same (of the record's holder), adopted (a street added for K's holder, a row with no street),
  *              joined (K added for the one street's own row), yielded (this row handed its record to K's holder),
  *              handed (a failed holder's record handed to K's holder), merged (K moved to the one street's own row),
- *              unsure (K's holder is being worked and its street can't be read)
+ *              unsure (K's holder is being worked, or queued again with its office cell not done, and its street
+ *              can't be read; the row keeps its own street's record when it holds it, and gives up any other)
  *   free       street_not_live, gave_up (it held a record and fails), holder_gone, other_company (the record is
  *              another company's row and this row fails), no_passing_row, no_passing_streetless
  * keep: the records this row keeps (SETTLE gives up the rest); mark: its mark (none when null); queueKeys: the rows
@@ -372,7 +438,11 @@ function decideIn(v, r) {
   };
   const kh0 = holderOf(K);
   // A holder's street: its office cell when it is not being worked (the cell its last claim read); while it is being
-  // worked, what it holds tells (K alone: no street; one street record and not K: that street).
+  // worked, what it holds tells (K alone: no street; one street record and not K: that street). A holder parked in
+  // error whose office cell is not done (its office step failed, so its claim never ran) and that holds K and a street
+  // record counts as a row with no street: it is taken over either way, and it never makes a street live by holding
+  // it (a passing row marked under that street's record still does). Its being unknown would make every other row of
+  // the base unsure until a person retries it.
   /** @type {(h: string) => string | undefined} */
   const rawStreetOf = (h) => {
     if (h === r.id) return r.st;
@@ -384,7 +454,7 @@ function decideIn(v, r) {
     const sts = hk.filter((k) => k !== K).map(v.stOfKey);
     if (!hasK && sts.length === 1) return sts[0];
     if (hasK && sts.length === 0) return "";
-    return undefined;
+    return i.status === "error" && !i.running ? "" : undefined;
   };
   const khKnown = kh0 !== undefined ? rawStreetOf(kh0) : null;
   /** @type {Array<string | null>} */
@@ -420,11 +490,15 @@ function decideIn(v, r) {
   });
   if (results.every((x) => sameDecision(x, results[0]))) return results[0];
   // Not sure: this row pays for nothing now. It is K's holder's duplicate (under its own street's record when K's
-  // holder holds it) and is looked at again once that row's pass is over.
+  // holder holds it) and is looked at again once that row's pass is over. It keeps the record of its own street when
+  // it holds it (it stays that street's company's own row: nothing is given up, so none of that company's rows is
+  // queued to claim it and pay again); any other record it holds is given up.
   const kh = /** @type {string} */ (kh0);
-  const mark = r.st && holderOf(SK(r.st)) === kh ? { key: SK(r.st), holder: kh } : { key: K, holder: kh };
+  const home = r.st ? SK(r.st) : null;
+  const keep = new Set(home !== null && holderOf(home) === r.id ? [home] : []);
+  const mark = home !== null && holderOf(home) === kh ? { key: home, holder: kh } : { key: K, holder: kh };
   return {
-    kind: "duplicate", how: "unsure", streets: null, writes: [], keep: new Set(), mark, holderSt: null, from: null,
+    kind: "duplicate", how: "unsure", streets: null, writes: [], keep, mark, holderSt: null, from: null,
     queueKeys: [], queueRows: [], recheckSelf: true,
   };
 }
@@ -459,6 +533,16 @@ function decideKnown(T, c) {
   // The row that lost `lost` is marked the new holder's duplicate (passes: as that record did).
   const markEarlier = (/** @type {string} */ row, /** @type {string} */ key, /** @type {string} */ holder, /** @type {string} */ lost) => {
     if (!gone(row) && row !== holder) out.writes.push({ op: "markEarlier", row, key, holder, passes: recs.get(lost)?.passes !== false });
+  };
+  // The row that lost a street's record `lost` to `holder` is marked under the record of its own street: `lost` when it
+  // is at that street, K when it has no street and K is `holder`'s after this decision (kTo). Otherwise it is not
+  // marked: a row with no street that keeps K is its own company's row, and a row now at another street is another
+  // company's. A mark under a street's record keeps that street live while it passes, so only a row at that street
+  // may have one.
+  const markLost = (/** @type {string} */ row, /** @type {string} */ lost, /** @type {string} */ holder, /** @type {string | undefined} */ kTo) => {
+    const s = streetOf(row);
+    if (s === v.stOfKey(lost)) markEarlier(row, lost, holder, lost);
+    else if (s === "" && kTo === holder) markEarlier(row, K, holder, lost);
   };
   const whyBad = (/** @type {string} */ k) => {
     const i = info(/** @type {string} */ (holderOf(k)));
@@ -520,7 +604,7 @@ function decideKnown(T, c) {
       if (bad(H) && nT === 1 && streetlessKh(h)) {
         // The company's own row is K's holder (a row with no street, still worked): it takes this street's record over.
         cas(H, h, /** @type {string} */ (kh));
-        markEarlier(h, H, /** @type {string} */ (kh), H);
+        markLost(h, H, /** @type {string} */ (kh), kh);
         out.queueKeys.push(H);
         return dup(H, /** @type {string} */ (kh), "handed", "");
       }
@@ -535,7 +619,7 @@ function decideKnown(T, c) {
           out.queueKeys.push(K);
           tookK = true;
         }
-        markEarlier(h, tookK && streetOf(h) === "" ? K : H, r.id, H);
+        markLost(h, H, r.id, tookK ? r.id : kh);
         out.queueKeys.push(H);
         return own("took_over", h, why);
       }
@@ -600,7 +684,7 @@ function decideKnown(T, c) {
     }
     if (bad(Ht) && streetlessKh(h1)) {
       cas(Ht, h1, /** @type {string} */ (kh));
-      markEarlier(h1, streetOf(h1) === "" ? K : Ht, /** @type {string} */ (kh), Ht);
+      markLost(h1, Ht, /** @type {string} */ (kh), kh);
       out.queueKeys.push(Ht);
       return dup(K, /** @type {string} */ (kh), "handed", "");
     }
@@ -617,7 +701,7 @@ function decideKnown(T, c) {
           out.queueRows.push(kh);
         }
       }
-      markEarlier(h1, streetOf(h1) === "" ? K : Ht, r.id, Ht);
+      markLost(h1, Ht, r.id, r.id);
       out.queueKeys.push(Ht, K);
       return own("took_over", h1, why);
     }
@@ -789,11 +873,11 @@ export function sweepBase(snapshot) {
  * claim's read of a base (BASE_READ: the base's records with their holders'
  * rows and office cells): { key, row_id, passes, holder_gone, run_status,
  * office_status (the office cell's status; "status" is read too), office_street
- * (the cell's office.street), passing_marks (text[]: up to two ids of rows
- * marked under the key with passes, whose rows exist) or passing_mark (bool:
- * one other than the reading row) }. A holder's street key is read from its
- * office cell only when that cell is done; state: the base's state code (the
- * company key's).
+ * (the cell's office.street), passing_marks (text[]: up to two ids of rows of
+ * the base marked under the key with passes, whose rows exist; never a rule-4
+ * row's, see BaseRecord) or passing_mark (bool: one other than the reading
+ * row) }. A holder's street key is read from its office cell only when that
+ * cell is done; state: the base's state code (the company key's).
  *
  * @param {string} base
  * @param {Array<Record<string, any>>} rows
@@ -835,9 +919,14 @@ export function baseSnapshot(base, rows, { state = null } = {}) {
 
 /** Row ids in number order (saved ids are whole numbers with no leading zero). */
 const idOrder = (/** @type {string} */ a, /** @type {string} */ b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
-/** The own row's order among a company's passing rows (the backfill's ownOrder): not in error, listed, lowest id. */
+/**
+ * The own row's order among a company's passing rows (the backfill's ownOrder): not in error, then done (a row
+ * waiting, queued or running has paid steps still to run: as the own row they would run, as a duplicate they are
+ * skipped, so a done row that has paid already is preferred), then listed, then the lowest id.
+ */
 const ownOrder = (/** @type {any} */ a, /** @type {any} */ b) =>
-  (a.status === "error" ? 1 : 0) - (b.status === "error" ? 1 : 0) || (a.listed ? 0 : 1) - (b.listed ? 0 : 1) || idOrder(a.id, b.id);
+  (a.status === "error" ? 1 : 0) - (b.status === "error" ? 1 : 0) || (a.status === "done" ? 0 : 1) - (b.status === "done" ? 0 : 1) ||
+  (a.listed ? 0 : 1) - (b.listed ? 0 : 1) || idOrder(a.id, b.id);
 
 /**
  * The base's records out of a client's (a Map of key -> { row_id or holder, passes }, or a list of { key, holder or
@@ -866,7 +955,7 @@ function recordsIn(records, base) {
  * done). A company's own row is its record's holder when that row is still a
  * member, passes, is not in error and the record passes (for a street company
  * with rows with no street, the street record's holder first, then K's); else
- * the passing members' first by ownOrder (not in error, listed, lowest id). A
+ * the passing members' first by ownOrder (not in error, done, listed, lowest id). A
  * street company's own row holds K|a<street> and, when the company has rows
  * with no street, K too; the company with no street's own row holds K. Every
  * other member is marked under its own street's record (a row with no street

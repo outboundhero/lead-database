@@ -18,11 +18,16 @@
 //         C7's key is C6's, the r1 fallback, the listing key unchanged (companySummaryV2's)
 //   K     (no database) long names, placeholders, a reviewer's splits, a key's parts, the no-city range
 //   B1-B7 (no database) the street rule (option B, company-street.mjs): the street key (the spec's table and pairs on
-//         made-up streets), record keys, parseRecordKey, the base's range, the longest keys and 164's checks; C7's
-//         keys byte for byte (a golden, with a street in the input) and who may import the module; the decision
-//         table's cases, the look after a claim, the sweep's look and the cell's words; random interleaved passes
-//         (the model's property test, ported: 20,000 scenarios in each read); the backfill's plan as a fixed point
-//         (20,000 bases); the review sample's shapes, made up (43 of 50, the 7 differences pinned, replayed live)
+//         made-up streets, and the 2026-12-19 review's spellings: U.S. and county and state routes, PO boxes and
+//         placeholders, Sainte, a road's '#', long unit words, a bare number part, 'Fl 2'), record keys,
+//         parseRecordKey, the base's range, the longest keys and 164's checks; C7's keys byte for byte (a golden, with
+//         a street in the input) and who may import the module; the decision table's cases (with the review's: an
+//         adopter in error not marked under a street it lost, an unsure row keeping its street's record, K's holder
+//         parked in error with its office cell not done), the look after a claim, the sweep's look, the cell's words
+//         and each refusal's message; random interleaved passes (the model's property test, ported: 20,000 scenarios
+//         in each read, harsher settings, office steps failing, rows with no city or state, a street paid twice
+//         counted); the backfill's plan as a fixed point (20,000 bases; a done own row first); the review sample's
+//         shapes, made up (43 of 50, the 7 differences pinned, replayed through the claim's decision)
 //   S     (no database) the settings: defaults, kept values, out of range, the switch, the sheet's sentences
 //   H     the bulk write limit: the verdict (no database) and the local database's size
 //   M     migration 164: the end state, a second run changes nothing, a kept value stays, its checks,
@@ -318,7 +323,50 @@ function partStreetKey() {
   const joined = apart.filter(([a, b]) => streetKey(a) === streetKey(b));
   check("different streets stay apart (neighbouring numbers, another word, another highway)", joined.length === 0, JSON.stringify(joined));
   check("digit runs keep a '-' between them, so '2222 Fifth Ave' is never '222 25th Ave' (joined blindly, both would read 22225thave)",
-    streetKey("2222 Fifth Ave") === "2222-5thave" && streetKey("222 25th Ave") === "222-25thave" && "2222" + "5thave" === "222" + "25thave");
+    streetKey("2222 Fifth Ave") === "2222-5thave" && streetKey("222 25th Ave") === "222-25thave" &&
+      streetKey("2222 Fifth Ave").replace("-", "") === streetKey("222 25th Ave").replace("-", ""));
+  // The C6 review's street key findings (A2 to A5): each spelling below is one key, or none, or apart, as said.
+  /** Each list one key (and not ""), on a row of the state given. */
+  const oneKey = (/** @type {string[]} */ l, /** @type {string | null} */ state = null) => new Set(l.map((s) => streetKey(s, { state }))).size === 1 && streetKey(l[0], { state }) !== "";
+  const keys = (/** @type {string[]} */ l, /** @type {string | null} */ state = null) => JSON.stringify(l.map((s) => streetKey(s, { state })));
+  const us = ["3600 US-9 #142", "3600 US Highway 9, Suite 142", "3600 U.S. Highway 9, Suite 142", "3600 U.S. Hwy. 9", "3600 U.S. Route 9", "3600 US Route 9",
+    "3600 U S Highway 9", "3600 United States Highway 9", "3600 U.S. 9"];
+  check("'U.S.' and 'United States' fold like 'US': every way of writing US-9 is one key (3600us9), so one office written two ways is one company",
+    oneKey(us, "FL") && streetKey(us[0], { state: "FL" }) === "3600us9", keys(us, "FL"));
+  const county = ["480 County Route 517", "480 CR 517", "480 County Road 517", "480 Co Rd 517", "480 Co Rte 517"];
+  const stateRoute = ["480 PA Route 611", "480 PA-611", "480 State Route 611", "480 SR 611"];
+  check("a county route is a county road ('cr'), and the row's own state code before 'Route' and a number is a state road ('sr'); a 'Route' of no kind, or another state's code, stays apart",
+    oneKey(county) && streetKey(county[0]) === "480cr517" && oneKey(stateRoute, "PA") && streetKey(stateRoute[0], { state: "PA" }) === "480sr611" &&
+      streetKey("480 Route 611", { state: "PA" }) !== "480sr611" && streetKey("480 PA Route 611", { state: "NJ" }) !== streetKey("480 SR 611", { state: "NJ" }),
+    `${keys(county)} ${keys(stateRoute, "PA")}`);
+  const noStreet = ["PO Box123", "P.O. Box123", "POB 123", "Box 123", "PO Drawer 9", "Drawer 9", "N/A", "None", "Unknown", "Not available", "TBD", "Unnamed Road",
+    "Unnamed Rd", "General Delivery", "null"];
+  check("no street either: a PO box with its number glued on, 'POB', 'Box' or a drawer starting a part, and a placeholder ('N/A', 'Unknown', 'TBD', Google's 'Unnamed Road')",
+    noStreet.every((s) => streetKey(s) === ""), keys(noStreet));
+  check("... a PO box after the street in the same part goes like a unit; a street named with the word 'Box' stays a street",
+    streetKey("317 Elm St PO Box 5") === "317elmst" && streetKey("317 Elm St P.O. Box 5") === "317elmst" && streetKey("120 Box Hill Rd") === "120boxhillrd" &&
+      streetKey("N/A, 317 Elm St") === "317elmst", keys(["317 Elm St PO Box 5", "120 Box Hill Rd", "N/A, 317 Elm St"]));
+  const sainte = ["100 Ste. Rosalie Ave", "100 Ste Rosalie Ave", "100 Sainte Rosalie Ave", "100 St. Rosalie Ave"];
+  check("'Ste.' between the house number and a name is Sainte (read 'st', as Saint is), not a suite: the street keeps its key, and two numbers on it stay apart; after the street it is still a suite",
+    oneKey(sainte) && streetKey(sainte[0]) === "100strosalieave" && streetKey("200 Ste. Rosalie Ave") === "200strosalieave" &&
+      streetKey("100 Linden Rd Ste. 200") === "100lindenrd" && streetKey("100 Linden Rd Ste A") === "100lindenrd", keys(sainte));
+  check("a '#' after words that only name a numbered road is the road's number ('County Road #12' is County Road 12, never County Road 15); after a named road it is still a unit",
+    oneKey(["100 County Road #12", "100 County Road 12", "100 CR 12"]) && streetKey("100 County Road #12") !== streetKey("100 County Road #15") &&
+      oneKey(["100 Highway #7", "100 Highway 7"]) && streetKey("100 Highway #7") !== streetKey("100 Highway #9") && streetKey("100 Linden Rd #5") === "100lindenrd" &&
+      streetKey("100 US Hwy #1") === streetKey("100 US-1"),
+    keys(["100 County Road #12", "100 County Road #15", "100 Highway #7", "100 Highway #9", "100 Linden Rd #5", "100 US Hwy #1"]));
+  check("space, trailer, department and lot are units before a unit's id (as spc, trlr and dept are), and stay words of a street's name otherwise",
+    ["100 Elm St Space 4", "100 Elm St Spc 4", "100 Elm St Trailer 4", "100 Elm St Trlr 4", "100 Elm St Department 4", "100 Elm St Dept 4", "100 Elm St Lot 4",
+      "100 Elm St Lot B", "Lot 4, 100 Elm St"].every((s) => streetKey(s) === "100elmst") &&
+      streetKey("100 Space Harbor Blvd") === "100spaceharborblvd" && streetKey("100 Parking Lot Rd") === "100parkinglotrd" && streetKey("100 Trailer Park Rd") === "100trailerparkrd",
+    keys(["100 Elm St Space 4", "100 Elm St Trailer 4", "100 Space Harbor Blvd", "100 Parking Lot Rd"]));
+  check("a part of numbers alone joins the street after it ('100, Main St' is '100 Main St'), so two numbers written so stay apart",
+    streetKey("100, Main St") === "100mainst" && streetKey("200, Main St") === "200mainst" && streetKey("100-110, Main St") === streetKey("100-110 Main St") &&
+      streetKey("Unit 5 & 6, 140 Birch St") === "140birchst", keys(["100, Main St", "200, Main St", "100-110, Main St"]));
+  const floors = ["317 Elm St Fl 2", "317 Elm St, Fl 2", "317 Elm St 2nd Floor", "317 Elm St Floor 2", "317 Elm St"];
+  check("'Fl' and a number after a street type is a floor, on any state's row (Florida's too); right after the house number, 'FL-528' is still Florida's state road",
+    oneKey(floors, "OH") && oneKey(floors, "FL") && streetKey(floors[0], { state: "FL" }) === "317elmst" &&
+      streetKey("1904 FL-528", { state: "FL" }) === streetKey("1904 State Road 528", { state: "FL" }), `${keys(floors, "OH")} ${keys(floors, "FL")}`);
   const none = ["PO Box 1234", "P.O. Box 77", "Post Office Box 9", "Suite 100", ", ,", "", "   ", null, undefined, "#4", "Ste220"];
   check("no street: a PO box, a unit alone, punctuation, blank or null", none.every((s) => streetKey(s) === ""), JSON.stringify(none.map((s) => streetKey(s))));
   check("a state code before a number reads as a state road only on that state's row, and a direction code (Nebraska's NE) never",
@@ -430,23 +478,26 @@ function partStreetC7() {
 }
 
 /**
- * One base as the street rule was checked against it (the model's sim.mjs, run.mjs and rule.mjs), driving
+ * One base as the street rule was checked against it (the model's sim.mjs, run-lib.mjs and rule.mjs), driving
  * company-street.mjs's own functions through snapshots built as the claim's read builds them: rows (status queued,
  * running, done, error or gone; cellSt, the street key its office cell gave at its last pass, read only when cellOk),
  * records and marks. exact: the read gives passingMarks (up to two marked rows' ids) rather than passingMark (one
- * other than the reading row).
+ * other than the reading row). Rows with no city or state (ns1: rule 4) join a record by name and website and are no
+ * rows of the base: the read leaves their marks out (as BASE_READ must), unless ns1Count (the read before the C6
+ * review's CC5, to show what it cost).
  *
  * @param {string} base
- * @param {{ exact?: boolean }} [opts]
+ * @param {{ exact?: boolean, ns1Count?: boolean }} [opts]
  */
-function streetSim(base, { exact = false } = {}) {
+function streetSim(base, { exact = false, ns1Count = false } = {}) {
   /** The rule from scratch (rule.mjs): each row's company, "st:<street>", "nost" or "free:<id>". */
   const truePartition = (/** @type {any[]} */ rows) => {
     const S = new Set(rows.filter((r) => r.st && r.pass).map((r) => r.st));
     const nostPass = rows.some((r) => !r.st && r.pass);
     return new Map(rows.map((r) => [r.id, r.st ? (S.has(r.st) ? `st:${r.st}` : `free:${r.id}`) : S.size === 1 ? `st:${[...S][0]}` : nostPass ? "nost" : `free:${r.id}`]));
   };
-  const newWorld = () => ({ rows: new Map(), recs: new Map(), marks: new Map(), viol: /** @type {any[]} */ ([]), claims: 0, pays: /** @type {string[]} */ ([]), nextId: 1, merges: 0 });
+  const newWorld = () => ({ rows: new Map(), recs: new Map(), marks: new Map(), viol: /** @type {any[]} */ ([]), claims: 0, pays: /** @type {string[]} */ ([]), nextId: 1, merges: 0,
+    second: /** @type {any[]} */ ([]), clock: 0, ns1own: /** @type {Set<string>} */ (new Set()) });
   /** @typedef {ReturnType<typeof newWorld>} World */
   const live = (/** @type {World} */ W, /** @type {string} */ id) => W.rows.get(id) && W.rows.get(id).status !== "gone";
   /** The base as the claim of row meId reads it. */
@@ -455,7 +506,7 @@ function streetSim(base, { exact = false } = {}) {
     records: [...W.recs].map(([key, rec]) => {
       const x = W.rows.get(rec.holder);
       const gone = !x || x.status === "gone";
-      const marked = [...W.marks].filter(([id, m]) => m.key === key && m.passes && live(W, id)).map(([id]) => id);
+      const marked = [...W.marks].filter(([id, m]) => m.key === key && m.passes && live(W, id) && (ns1Count || !W.rows.get(id).ns1)).map(([id]) => id);
       return {
         key, holder: rec.holder, passes: rec.passes, holderGone: gone, holderStatus: gone ? null : x.status, holderRunning: !gone && x.status === "running",
         holderSt: !gone && x.cellOk ? x.cellSt : null, ...(exact ? { passingMarks: marked.sort().slice(0, 2) } : { passingMark: marked.some((id) => id !== meId) }),
@@ -478,26 +529,50 @@ function streetSim(base, { exact = false } = {}) {
     const rec = W.recs.get(w.key);
     if (w.op === "claim" || w.op === "add") {
       if (rec) throw new Error(`${w.op} on a held key ${w.key}`);
-      W.recs.set(w.key, { holder: w.holder, passes: true });
+      W.recs.set(w.key, { holder: w.holder, passes: true, at: ++W.clock });
     } else if (w.op === "cas") {
       if (!rec || rec.holder !== w.from) throw new Error(`compare-and-set failed on ${w.key}`);
       rec.holder = w.to;
       rec.passes = true;
+      rec.at = ++W.clock;
     } else if (w.op === "drop") {
       if (rec && rec.holder === w.holder) W.recs.delete(w.key);
     } else if (w.op === "markEarlier" && live(W, w.row)) {
       W.marks.set(w.row, { key: w.key, holder: w.holder, passes: W.rows.get(w.row).lastPass ?? markPasses, recheck: false });
     }
   };
+  /**
+   * Rule 4 (ownRowByNameAndSite, without the base's lock): a row with no city or state joins the oldest record whose
+   * holder exists and is not in error (every row here shares the name and website), marked under K when that holder
+   * holds K too, else under the record found; with none, it owns its own ns1 key (outside the base). It pays nothing here.
+   */
+  const ruleFour = (/** @type {World} */ W, /** @type {string} */ id) => {
+    const r0 = W.rows.get(id);
+    W.claims++;
+    const fits = [...W.recs].filter(([, v]) => v.holder !== id && live(W, v.holder) && W.rows.get(v.holder).status !== "error")
+      .sort(([ka, a], [kb, b]) => a.at - b.at || Number(a.holder) - Number(b.holder) || (ka < kb ? -1 : ka > kb ? 1 : 0));
+    if (fits.length) {
+      const [key, rec] = fits[0];
+      W.marks.set(id, { key: W.recs.get(base)?.holder === rec.holder ? base : key, holder: rec.holder, passes: r0.pass, recheck: false });
+      W.ns1own.delete(id);
+    } else {
+      W.marks.delete(id);
+      W.ns1own.add(id);
+    }
+    r0.lastPass = r0.pass;
+    r0.pendingPay = false;
+    return { kind: fits.length ? "duplicate" : "own", how: "rule_4" };
+  };
   /** A claim (the model's claim()): the decision, a duplicate that would pay checked against the rule, the writes, SETTLE, the queues, the base check. */
   const claim = (/** @type {World} */ W, /** @type {string} */ id) => {
     const r0 = W.rows.get(id);
+    if (r0.ns1) return ruleFour(W, id);
     const d = decideBase(snapshotFor(W, id), { id, st: r0.st, passes: r0.pass });
     W.claims++;
     if (d.kind === "own" && r0.pass && r0.paidSig !== r0.st) {
       // The rows as the system knows them (each other row as of its last claim): a paid step by a row whose company's
       // record another worked row holds is a duplicate paying.
-      const known = [...W.rows.values()].filter((x) => x.status !== "gone" && (x.id === id || x.lastSt !== undefined))
+      const known = [...W.rows.values()].filter((x) => x.status !== "gone" && !x.ns1 && (x.id === id || x.lastSt !== undefined))
         .map((x) => (x.id === id ? { id: x.id, st: x.st, pass: x.pass } : { id: x.id, st: x.lastSt, pass: x.lastPass }));
       const tp = truePartition(known);
       const mine = /** @type {string} */ (tp.get(id));
@@ -525,6 +600,9 @@ function streetSim(base, { exact = false } = {}) {
     r0.lastPass = r0.pass;
     r0.lastSt = r0.st;
     r0.pendingPay = d.kind === "own" && r0.pass;
+    r0.whys = [...(r0.whys ?? []), `${d.kind}:${d.how}`];
+    // A row that newly owns queues the rows with no city or state that own their own key (nudgeNoPlaceHolder).
+    if (d.kind === "own" && d.how !== "held" && W.ns1own.size) requeue(W, W.ns1own, { errorToo: false });
     const c = baseCheck(snapshotFor(W, id), { id, st: r0.st, passes: r0.pass, mark: d.mark });
     for (const w of c.writes) write(W, w, true);
     if (c.queueRows.length) requeue(W, c.queueRows, { errorToo: false });
@@ -564,7 +642,13 @@ function streetSim(base, { exact = false } = {}) {
     }
     return queued + sweepHolder(W);
   };
-  /** One random step (run.mjs): start, claim or finish a pass (a pass that pays may end in error), an event, or the sweep. */
+  /**
+   * One random step (run-lib.mjs): start, claim or finish a pass (a pass that pays may end in error; with pOfficeErr a
+   * claim step finds the row's office step failed instead: no claim, its office cell not done, parked in error or
+   * queued for a retry), an event (a row added, with pNs1 one with no city or state; changed; deleted; retried), or the
+   * sweep. A row paying at a street where another row already paid, still passes there, never moved and never went
+   * into error since is a second payment (W.second), with that earlier row's decisions since it paid.
+   */
   const step = (/** @type {World} */ W, /** @type {() => number} */ rng, /** @type {any} */ o, /** @type {string[]} */ streets) => {
     const rows = [...W.rows.values()];
     const queued = rows.filter((x) => x.status === "queued");
@@ -585,15 +669,28 @@ function streetSim(base, { exact = false } = {}) {
       x.claimed = false;
     } else if (a === "claim") {
       const x = pick(unclaimed);
+      if (o.pOfficeErr > 0 && rng() < o.pOfficeErr) {
+        Object.assign(x, { cellOk: false, cellSt: null, status: rng() < 0.5 ? "error" : "queued" });
+        if (x.status === "error") x.clean = false;
+        return true;
+      }
       claim(W, x.id);
       x.claimed = true;
     } else if (a === "finish") {
       const x = pick(claimed);
       let status = "done";
       if (x.pendingPay && x.paidSig !== x.st) {
-        x.paidSig = x.st;
+        const earlier = x.st ? rows.find((y) => y.id !== x.id && y.clean && y.st === x.st && y.status !== "gone" && y.status !== "error" && y.pass) : undefined;
+        if (earlier) {
+          const whys = (earlier.whys ?? []).slice(earlier.paidAt ?? 0);
+          W.second.push({ payer: x.id, earlier: earlier.id, yielded: whys.includes("duplicate:yielded"), unsure: whys.includes("duplicate:unsure") });
+        }
+        Object.assign(x, { clean: true, paidAt: (x.whys ?? []).length, paidSig: x.st });
         W.pays.push(x.id);
-        if (rng() < o.pErr) status = "error";
+        if (rng() < o.pErr) {
+          status = "error";
+          x.clean = false;
+        }
       }
       x.cellSt = x.st;
       x.cellOk = true;
@@ -605,13 +702,20 @@ function streetSim(base, { exact = false } = {}) {
       if (e < 0.45 || !idle.length) {
         const id = String(W.nextId++);
         W.rows.set(id, { id, st: pick(streets), pass: rng() < o.pPass, status: "queued", cellOk: false, cellSt: null, paidSig: null });
+        if (o.pNs1 > 0 && rng() < o.pNs1) Object.assign(W.rows.get(id), { ns1: true, st: "" });
       } else if (e < 0.75) {
         const x = pick(idle);
-        if (rng() < 0.5) x.st = pick(streets);
-        else x.pass = !x.pass;
+        const was = x.st;
+        if (rng() < 0.5) {
+          const st = pick(streets);
+          if (!x.ns1) x.st = st;
+        } else x.pass = !x.pass;
+        if (x.st !== was || !x.pass) x.clean = false;
         x.status = "queued";
       } else if (e < 0.9) {
-        pick(idle).status = "gone";
+        const x = pick(idle);
+        x.status = "gone";
+        x.clean = false;
       } else {
         const errs = rows.filter((x) => x.status === "error");
         if (errs.length) pick(errs).status = "queued";
@@ -633,16 +737,20 @@ function streetSim(base, { exact = false } = {}) {
   /** The end state against the rule: marks name their record's holder, each company's active rows one own row of theirs, no failing holder. */
   const checkWorld = (/** @type {World} */ W) => {
     const bad = [];
-    const rows = [...W.rows.values()].filter((x) => x.status !== "gone");
+    const rows = [...W.rows.values()].filter((x) => x.status !== "gone" && !x.ns1); // a row with no city or state is no row of the base
     for (const [id, m] of W.marks) {
       if (W.rows.get(id)?.status === "error") continue; // a row parked in error keeps the mark it had
       const rec = W.recs.get(m.key);
       if (!rec || rec.holder !== m.holder) bad.push(`mark of ${id} under ${m.key} names ${m.holder}, the record ${rec ? rec.holder : "none"}`);
     }
-    // A row parked in error counts while it holds, or is marked under, its street's record ("<base>|a" for a row with no
-    // street: never a record).
-    const tp = truePartition(rows.map((x) => ({ id: x.id, st: x.st, pass: x.pass && (x.status !== "error" || W.recs.get(`${base}|a${x.st}`)?.holder === x.id ||
-      (W.marks.get(x.id)?.key === `${base}|a${x.st}` && W.recs.has(`${base}|a${x.st}`))) })));
+    // A row parked in error counts as its last claim left it (a change after it, or a failed office step, was never
+    // worked), while it holds, or is marked under, its street's record ("<base>|a" for a row with no street: never one).
+    const tp = truePartition(rows.map((x) => {
+      const st = x.status === "error" ? x.lastSt ?? x.st : x.st;
+      const pass = x.status === "error" ? x.lastPass ?? false : x.pass;
+      return { id: x.id, st, pass: pass && (x.status !== "error" || W.recs.get(`${base}|a${st}`)?.holder === x.id ||
+        (W.marks.get(x.id)?.key === `${base}|a${st}` && W.recs.has(`${base}|a${st}`))) };
+    }));
     const holds = (/** @type {string} */ id) => [...W.recs.values()].some((v) => v.holder === id);
     const ownOf = (/** @type {any} */ x) => (holds(x.id) ? x.id : W.marks.get(x.id)?.holder ?? null);
     const byCo = new Map();
@@ -835,6 +943,62 @@ function partStreetDecisions() {
       is(goneFree, { kind: "free", how: "holder_gone", writes: [], keep: [], mark: null }) &&
       is(errDup, { kind: "duplicate", how: "same", writes: [], keep: [], mark: { key: recAt(SA), holder: "1" } }), `${brief(goneOwn)} ${brief(goneFree)} ${brief(errDup)}`);
 
+  // The C6 review's decision findings. A1: an adopter (a row with no street holding K and a street's record) parked in
+  // error loses that street to a takeover while two streets are live. It keeps K (the company with no street), so it is
+  // not marked: a mark under the street's record would keep that street live after the street's own rows are gone.
+  const a1 = baseWorld({ 1: ["", true, "error"], 2: [SB, true], 3: [SA, true, "running"] }, { [KB]: "1", [recAt(SA)]: "1", [recAt(SB)]: "2" }, { 3: [recAt(SA), "1"] });
+  const a1d = a1.decide("3");
+  check("A1: a takeover from an adopter parked in error, two streets live: the street's record moves and the adopter, which keeps K, is not marked under it",
+    is(a1d, { kind: "own", how: "took_over", writes: [{ op: "cas", key: recAt(SA), from: "1", to: "3" }], keep: [recAt(SA)], mark: null }), brief(a1d));
+  a1.sim.claim(a1.W, "3");
+  a1.W.rows.get("3").status = "gone";
+  a1.W.rows.set("4", { id: "4", st: "", pass: true, status: "running", cellOk: false, cellSt: null, paidSig: null });
+  const a1later = a1.decide("4");
+  check("... so once that street's rows are deleted, a passing row with no street joins the one street left (no payment), where the stale mark made it pay as the company with no street",
+    a1later.kind === "duplicate" && a1later.how === "merged" && a1later.streets === 1 && a1later.mark?.holder === "2" && a1later.writes.every((w) => w.op !== "claim"),
+    brief(a1later));
+  const a1alias = baseWorld({ 1: [SA, true, "error"], 3: [SA, true, "running"] }, { [KB]: "1", [recAt(SA)]: "1" }).decide("3");
+  const a1moved = baseWorld({ 1: [SB, true, "error"], 2: [SB, true], 3: [SA, true, "running"] }, { [recAt(SA)]: "1", [recAt(SB)]: "2" }).decide("3");
+  check("... a holder at the street it lost is still marked under that street's record (with K taken: the alias), and one now at another street is not marked at all",
+    is(a1alias, { kind: "own", how: "took_over", writes: [{ op: "cas", key: recAt(SA), from: "1", to: "3" }, { op: "cas", key: KB, from: "1", to: "3" },
+      { op: "markEarlier", row: "1", key: recAt(SA), holder: "3", passes: true }], keep: [KB, recAt(SA)], mark: null }) &&
+      is(a1moved, { kind: "own", how: "took_over", writes: [{ op: "cas", key: recAt(SA), from: "1", to: "3" }], keep: [recAt(SA)], mark: null }),
+    `${brief(a1alias)} ${brief(a1moved)}`);
+
+  // B1: a street's own row that is unsure (K's holder is being worked) keeps its street's record, so its duplicates are
+  // not queued to claim the record and pay again.
+  const b1 = baseWorld({ 10: [SB, true, "running", null], 20: [SA, true, "running"], 21: [SA, true] }, { [KB]: "10", [recAt(SB)]: "10", [recAt(SA)]: "20" },
+    { 21: [recAt(SA), "20"] });
+  const b1d = b1.decide("20");
+  check("B1: a street's own row deciding while K's holder is being worked (its street unknown) is that row's duplicate for now and rechecks, but keeps its own street's record",
+    is(b1d, { kind: "duplicate", how: "unsure", writes: [], keep: [recAt(SA)], mark: { key: KB, holder: "10" } }) && b1d.recheckSelf === true, brief(b1d));
+  b1.sim.claim(b1.W, "20");
+  check("... so nothing of its company is given up: it still holds the record and its passing duplicate is not queued to take it",
+    b1.W.recs.get(recAt(SA))?.holder === "20" && b1.W.rows.get("21").status === "done" && b1.W.marks.get("21")?.holder === "20",
+    JSON.stringify({ recs: [...b1.W.recs], row21: b1.W.rows.get("21").status }));
+  Object.assign(b1.W.rows.get("10"), { status: "done", cellOk: true, cellSt: SB });
+  const b1after = b1.decide("20");
+  check("... and once K's holder is done, it is its street's own row again (held, no write)",
+    is(b1after, { kind: "own", how: "held", writes: [], keep: [recAt(SA)], mark: null }), brief(b1after));
+
+  // B2: K's holder parked in error with its office cell not done (its office step failed: its claim never ran), holding
+  // K and a street's record. It counts as a row with no street, so the base is never unsure about it.
+  const b2 = baseWorld({ 10: [SA, true, "error", null], 21: [SA, true, "running"], 22: ["", true, "running"], 23: [SB, true, "running"] },
+    { [KB]: "10", [recAt(SA)]: "10" }, { 21: [recAt(SA), "10"] });
+  const b2same = b2.decide("21");
+  const b2none = b2.decide("22");
+  const b2other = b2.decide("23");
+  check("B2: K's holder in error with its office cell not done: a passing row at its street takes the street and K over (marked under K, as a row with no street), where it was unsure every pass",
+    is(b2same, { kind: "own", how: "took_over", writes: [{ op: "cas", key: recAt(SA), from: "10", to: "21" }, { op: "cas", key: KB, from: "10", to: "21" },
+      { op: "markEarlier", row: "10", key: KB, holder: "21", passes: true }], keep: [KB, recAt(SA)], mark: null }), brief(b2same));
+  check("... a passing row with no street takes the street's company over the same way, and a row at another street is its own company",
+    is(b2none, { kind: "own", how: "took_over", writes: [{ op: "cas", key: recAt(SA), from: "10", to: "22" }, { op: "cas", key: KB, from: "10", to: "22" },
+      { op: "markEarlier", row: "10", key: KB, holder: "22", passes: true }], keep: [KB, recAt(SA)], mark: null }) &&
+      is(b2other, { kind: "own", how: "first", writes: [{ op: "claim", key: recAt(SB), holder: "23" }], keep: [recAt(SB)], mark: null }), `${brief(b2none)} ${brief(b2other)}`);
+  const b2queued = baseWorld({ 10: [SA, true, "queued", null], 23: [SB, true, "running"] }, { [KB]: "10", [recAt(SA)]: "10" }).decide("23");
+  check("... while that holder is only queued for a retry (not in error), a row whose decision hangs on its street is still unsure and looks again after the retry",
+    b2queued.how === "unsure" && b2queued.recheckSelf === true && b2queued.writes.length === 0 && same(b2queued.keep, []), brief(b2queued));
+
   // The looks after a claim and in the sweep.
   const split = baseWorld({ 1: ["", true], 2: [SA, true], 3: [SB, true, "running"] }, { [KB]: "1", [recAt(SA)]: "1", [recAt(SB)]: "3" }, { 2: [recAt(SA), "1"] });
   const q = baseCheck(split.sim.snapshotFor(split.W, "3"), { id: "3", st: SB, passes: true, mark: null });
@@ -866,55 +1030,85 @@ function partStreetDecisions() {
       `Same company as row 9: no name, and the same website, city and state (${dom("street")}, Springfield, IL) at the same street (100 Main St). This row makes no paid step; nothing on it is deleted.` &&
       markShort("n1", { st: SA, holderSt: SA, streets: 1 }) === "same name, city and state, at the same street" &&
       markShort("n1", { st: "", holderSt: "", streets: 2 }) === "same name, city and state; neither has a street");
-  let refused = 0;
-  for (const f of [() => decideBase({ base: `${KB}|r5`, records: [] }, { id: "1", st: "", passes: true }), () => decideBase({ base: KB, records: [{ key: `${KB}|r5`, holder: "2" }] }, { id: "1", st: "", passes: true }),
-    () => decideBase({ base: KB, records: [] }, { id: "0", st: "", passes: true }), () => planBase([{ id: 1, key: `ns1|x|${dom("x")}`, st: "", passes: true, status: "done" }])]) {
+  /** @type {Array<[() => unknown, RegExp]>} */
+  const refusals = [
+    [() => decideBase({ base: `${KB}|r5`, records: [] }, { id: "1", st: "", passes: true }), /is not a base \(an unsplit n1 or s1 key\)$/],
+    [() => decideBase({ base: KB, records: [{ key: `${KB}|r5`, holder: "2" }] }, { id: "1", st: "", passes: true }), /\|r5" is not a record of the base n1\|/],
+    [() => decideBase({ base: KB, records: [] }, { id: "0", st: "", passes: true }), /^the street rule's decision needs a saved row's id$/],
+    [() => planBase([{ id: 1, key: `ns1|x|${dom("x")}`, st: "", passes: true, status: "done" }]), /^"ns1\|x\|.*" is not a base \(an unsplit n1 or s1 key\)$/],
+  ];
+  const refusedWith = refusals.map(([f, want]) => {
     try {
       f();
-    } catch {
-      refused++;
+      return "not refused";
+    } catch (e) {
+      return e instanceof TypeError && want.test(e.message) ? "ok" : `${e instanceof TypeError ? "TypeError" : "other"}: ${e.message}`;
     }
-  }
-  check("a split or ns1 key is no base, a split key is no record of a base, an unsaved row (id 0) is never decided: each refused", refused === 4);
+  });
+  check("a split or ns1 key is no base, a split key is no record of a base, an unsaved row (id 0) is never decided: each refused with its own TypeError",
+    refusedWith.every((x) => x === "ok"), JSON.stringify(refusedWith));
 }
 
 function partStreetRuns() {
   section("B5. Random interleaved passes (the model's property test, ported): no duplicate pays, every base settles into the rule, marks name their holder, claims bounded");
   const streets = ["", SA, SB, "310elmst"];
-  /** @type {Array<[string, { exact: boolean }, number, { events: number, pErr: number, pPass: number }]>} */
+  /**
+   * One setting over many seeds: whether each scenario ended in the rule (fails), whether a row paid while a worked row
+   * of its company held that company's record (pays), and the second payments at a street (the earlier payer still
+   * passing there, never moved, never in error) by the earlier payer's decisions since it paid: through the yield
+   * (it handed its street to the company with no street, which later split again: an open owner decision, counted)
+   * or otherwise (none expected: an unsure row keeps its own street's record).
+   * @param {{ exact?: boolean, ns1Count?: boolean }} mode
+   * @param {number} seeds
+   * @param {{ events: number, pErr: number, pPass: number, pOfficeErr?: number, pNs1?: number }} opts
+   */
+  const runMany = (mode, seeds, opts) => {
+    const sim = streetSim(KB, mode);
+    const t = Date.now();
+    const out = { fails: 0, pays: 0, second: 0, secondYield: 0, maxClaims: 0, maxRounds: 0, merges: 0, examples: /** @type {any[]} */ ([]), secs: "" };
+    for (let seed = 1; seed <= seeds; seed++) {
+      try {
+        const res = sim.runSeed(seed, opts, streets);
+        out.maxClaims = Math.max(out.maxClaims, res.W.claims);
+        out.maxRounds = Math.max(out.maxRounds, res.rounds);
+        out.merges += res.W.merges;
+        if (res.W.viol.length) out.pays++;
+        if (res.W.second.length) {
+          if (res.W.second.every((x) => x.yielded)) out.secondYield++;
+          else out.second++;
+        }
+        if (res.bad.length || res.W.viol.length || res.W.second.some((x) => !x.yielded)) {
+          out.fails++;
+          if (out.examples.length < 2) out.examples.push({ seed, bad: res.bad.slice(0, 2), viol: res.W.viol.slice(0, 2), second: res.W.second.slice(0, 2) });
+        }
+      } catch (e) {
+        out.fails++;
+        if (out.examples.length < 2) out.examples.push({ seed, error: String(/** @type {any} */ (e).message) });
+      }
+    }
+    out.secs = ((Date.now() - t) / 1000).toFixed(1);
+    return out;
+  };
+  /** @type {Array<[string, { exact?: boolean }, number, { events: number, pErr: number, pPass: number, pOfficeErr?: number, pNs1?: number }]>} */
   const runs = [
     ["the claim's read as the spec gives it (passingMark)", { exact: false }, 20_000, { events: 30, pErr: 0.15, pPass: 0.8 }],
     ["the exact read (passingMarks)", { exact: true }, 20_000, { events: 30, pErr: 0.15, pPass: 0.8 }],
     ["harsher: half the rows fail, half the paid steps error", { exact: false }, 5_000, { events: 30, pErr: 0.5, pPass: 0.5 }],
+    ["harsher: 30% of the paid steps error (an adopter in error losing its street, the review's A1)", { exact: false }, 20_000, { events: 30, pErr: 0.3, pPass: 0.8 }],
+    ["longer: 40 events, 30% of the paid steps error", { exact: false }, 10_000, { events: 40, pErr: 0.3, pPass: 0.75 }],
+    ["a tenth of the claims find the office step failed (no claim, the office cell not done, parked in error or queued again: the review's B2)", { exact: false }, 20_000,
+      { events: 30, pErr: 0.15, pPass: 0.8, pOfficeErr: 0.1 }],
+    ["a fifth of the new rows have no city or state (rule 4: joined by name and website, marked under a record of the base; the read leaves their marks out)",
+      { exact: false }, 20_000, { events: 30, pErr: 0.15, pPass: 0.8, pNs1: 0.2 }],
   ];
   for (const [what, mode, seeds, opts] of runs) {
-    const sim = streetSim(KB, mode);
-    const t = Date.now();
-    let fails = 0;
-    let pays = 0;
-    let maxClaims = 0;
-    let maxRounds = 0;
-    let merges = 0;
-    const examples = [];
-    for (let seed = 1; seed <= seeds; seed++) {
-      try {
-        const res = sim.runSeed(seed, opts, streets);
-        maxClaims = Math.max(maxClaims, res.W.claims);
-        maxRounds = Math.max(maxRounds, res.rounds);
-        merges += res.W.merges;
-        if (res.W.viol.length) pays++;
-        if (res.bad.length || res.W.viol.length) {
-          fails++;
-          if (examples.length < 2) examples.push({ seed, bad: res.bad.slice(0, 2), viol: res.W.viol.slice(0, 2) });
-        }
-      } catch (e) {
-        fails++;
-        if (examples.length < 2) examples.push({ seed, error: String(/** @type {any} */ (e).message) });
-      }
-    }
-    check(`${what}: ${seeds.toLocaleString("en-US")} scenarios of up to ${opts.events} events (rows added, changed, deleted, retried; stale office cells; the sweep), each ending in the rule with no duplicate paying (${((Date.now() - t) / 1000).toFixed(1)}s; most claims ${maxClaims}, most sweep rounds ${maxRounds}, ${merges} merges)`,
-      fails === 0 && pays === 0 && maxClaims <= 150 && merges > 0, JSON.stringify({ fails, pays, maxClaims, examples }));
+    const r = runMany(mode, seeds, opts);
+    check(`${what}: ${seeds.toLocaleString("en-US")} scenarios of up to ${opts.events} events (rows added, changed, deleted, retried; stale office cells; the sweep), each ending in the rule with no duplicate paying (${r.secs}s; most claims ${r.maxClaims}, most sweep rounds ${r.maxRounds}, ${r.merges} merges; ${r.secondYield} with a street paid twice through the yield)`,
+      r.fails === 0 && r.pays === 0 && r.second === 0 && r.maxClaims <= 150 && r.merges > 0, JSON.stringify({ fails: r.fails, pays: r.pays, second: r.second, maxClaims: r.maxClaims, examples: r.examples }));
   }
+  const counted = runMany({ exact: false, ns1Count: true }, 5_000, { events: 30, pErr: 0.15, pPass: 0.8, pNs1: 0.2 });
+  check(`... and why the read must leave them out: counted, as the read before the review's CC5 did, a rule-4 row's passing mark keeps a street live that no row of the base keeps, and a duplicate pays (${counted.pays} of 5,000 scenarios)`,
+    counted.pays > 0, JSON.stringify({ pays: counted.pays, fails: counted.fails }));
 
   section("B6. The backfill's plan is a fixed point of the decision (planBase, checkPlan), with and without records as they are");
   let plans = 0;
@@ -951,9 +1145,15 @@ function partStreetRuns() {
     { id: "2", key: KB, st: SA, passes: true, status: "done" }], wrong).map((x) => x.id).join() === "2");
   const order = planBase([{ id: "9", key: KB, st: SA, passes: true, status: "error", listed: true }, { id: "10", key: KB, st: "", passes: true, status: "done", listed: false },
     { id: "11", key: KB, st: SA, passes: true, status: "done", listed: true }, { id: "12", key: KB, st: SB, passes: false, status: "done" }]);
-  check("the own row: not in error, then listed, then the lowest id (by number: 9 < 10); a row failing at a street with no passing row is free",
+  check("the own row: not in error, then done, then listed, then the lowest id (by number: 9 < 10); a row failing at a street with no passing row is free",
     same(order.companies, [{ key: recAt(SA), street: SA, own: "11", members: ["9", "11", "10"], keys: [recAt(SA), KB] }]) && same(order.free, ["12"]) &&
       same([...order.marks], [["9", { key: recAt(SA), holder: "11", passes: true }], ["10", { key: KB, holder: "11", passes: true }]]), JSON.stringify(order));
+  const waitingFirst = ["waiting", "queued", "running"].map((status) => planBase([{ id: "100", key: KB, st: SA, passes: true, status, listed: true },
+    { id: "200", key: KB, st: SA, passes: true, status: "done", listed: false }]));
+  check("... a done row before a waiting, queued or running one of a lower id, even listed (its waiting paid steps would run as the own row; as a duplicate they are skipped)",
+    waitingFirst.every((pl) => pl.companies[0]?.own === "200" && same([...pl.marks], [["100", { key: recAt(SA), holder: "200", passes: true }]]) && checkPlan(
+      [{ id: "100", key: KB, st: SA, passes: true, status: "waiting" }, { id: "200", key: KB, st: SA, passes: true, status: "done" }], pl).length === 0),
+    JSON.stringify(waitingFirst.map((pl) => pl.companies)));
   const keep = planBase([{ id: "3", key: KB, st: "", passes: true, status: "done" }, { id: "4", key: KB, st: SA, passes: true, status: "done", listed: true }],
     new Map([[KB, { row_id: "3", passes: true }], ["n1|other|IL|x", { row_id: "4", passes: true }]]));
   check("an existing holder still fit keeps its company (for a street company with rows with no street, the street's holder first, then K's)",
@@ -962,7 +1162,8 @@ function partStreetRuns() {
 
 /**
  * The review sample's shapes, made up (the 50 groups of 2026-12-18: names, streets, websites and row ids all
- * invented, each group's structure kept). [group, verdict ("yes", "all different", or "" with a reviewer's "no" on a
+ * invented, each group's structure kept; a group whose rows' pages differ only in their path, as G19's, G30's and
+ * G35's do, has one website). [group, verdict ("yes", "all different", or "" with a reviewer's "no" on a
  * row), state, rows]; a row: [made-up id (in the group's id order), source (M Maps, A AI Ark, C Clay), passes, listed,
  * office street ("" none; null: no city or state, joined by name and website), website ("" none), "no"].
  * @type {Array<[number, string, string, Array<[number, string, number, number, string | null, string, string?]>]>}
@@ -990,7 +1191,7 @@ const SAMPLE_SHAPES = [
   [17, "yes", "CA", [[1701, "M", 1, 1, "1520 Cobalt St", "w1"], [1702, "M", 1, 0, "1984 E Sterling Ave", "w1"], [1703, "M", 0, 0, null, "w1"]]],
   [18, "all different", "AZ", [[1801, "M", 1, 0, "100 Pine St", "w1"], [1802, "M", 1, 0, "220 Spruce Ave", "w1"], [1803, "M", 1, 0, "340 Willow Rd", "w1"],
     [1804, "M", 1, 0, "460 Aspen Ct", "w1"]]],
-  [19, "all different", "NJ", [[1901, "M", 1, 0, "Oak Ave & Linden Ave, 1406 Oak Ave", "w1"], [1902, "M", 1, 0, "973 Riverside Ave", "w2"]]],
+  [19, "all different", "NJ", [[1901, "M", 1, 0, "Oak Ave & Linden Ave, 1406 Oak Ave", "w1"], [1902, "M", 1, 0, "973 Riverside Ave", "w1"]]],
   [20, "all different", "CO", [[2001, "M", 1, 1, "88 Canal St", "w1"], [2002, "M", 1, 0, "1740 Market St", "w1"], [2003, "M", 1, 0, "2615 Bayview Ave", "w1"]]],
   [21, "yes", "TN", [[2102, "M", 1, 0, "402 Sycamore Ln", "w1"], [2101, "M", 0, 0, null, "w1"]]],
   [22, "yes", "KY", [[2202, "M", 1, 0, "1190 Hawthorne Rd", "w1"], [2201, "M", 0, 0, null, "w1"]]],
@@ -1001,12 +1202,12 @@ const SAMPLE_SHAPES = [
   [27, "yes", "MO", [[2701, "C", 1, 1, "", "w1"], [2702, "A", 1, 0, "1660 Meridian Way", "w1"]]],
   [28, "yes", "IA", [[2801, "C", 1, 1, "", "w1"], [2802, "M", 1, 0, "590 Fairmont Ave", "w1"]]],
   [29, "yes", "KS", [[2901, "C", 1, 1, "", "w1"], [2902, "M", 1, 0, "3400 Brookside Pkwy", "w1"]]],
-  [30, "yes", "SC", [[3001, "M", 1, 0, "100 Heron Pointe Blvd", "w1"], [3002, "M", 1, 0, "25 Egret Ct", "w2"]]],
+  [30, "yes", "SC", [[3001, "M", 1, 0, "100 Heron Pointe Blvd", "w1"], [3002, "M", 1, 0, "25 Egret Ct", "w1"]]],
   [31, "yes", "PA", [[3102, "M", 1, 1, "2480 Mercer St", ""], [3101, "M", 1, 0, "1735 Halsted Rd", ""]]],
   [32, "yes", "NV", [[3201, "M", 1, 1, "1771 Juniper St", "w1"], [3202, "M", 1, 0, "1763 Juniper St", "w1"]]],
   [33, "all different", "OR", [[3301, "M", 1, 0, "4410 Lakeridge Dr", "w1"], [3302, "M", 1, 0, "5025 Sunset Blvd", "w1"]]],
   [34, "yes", "OH", [[3401, "M", 1, 1, "1765 Northwest Lark Blvd", ""], [3402, "M", 1, 1, "1620 N Polaris Ave", "w1"]]],
-  [35, "", "MD", [[3501, "M", 1, 0, "7350 Commerce Blvd Ste. 410", "w1"], [3502, "M", 1, 0, "7350 Commerce Blvd Ste. 410", "w2", "no"]]],
+  [35, "", "MD", [[3501, "M", 1, 0, "7350 Commerce Blvd Ste. 410", "w1"], [3502, "M", 1, 0, "7350 Commerce Blvd Ste. 410", "w1", "no"]]],
   [36, "yes", "CA", [[3602, "C", 1, 1, "", "w1"], [3601, "C", 1, 0, "", "w1"]]],
   [37, "yes", "FL", [[3701, "M", 1, 1, "1550 Pelican Way", ""], [3702, "M", 1, 0, "1550 Pelican Way", ""]]],
   [38, "yes", "VA", [[3801, "C", 1, 1, "", "w1"], [3802, "C", 1, 0, "", "w1"]]],
@@ -1029,7 +1230,7 @@ const SAMPLE_SHAPES = [
 ];
 
 function partStreetSample() {
-  section("B7. The review sample's shapes (made up): 43 of 50 as the rule decides them, the 7 differences pinned, each group replayed through the live claim");
+  section("B7. The review sample's shapes (made up): 43 of 50 as the rule decides them, the 7 differences pinned, each group replayed through the live claim's decision (decideBase and baseCheck) in the model's simulator");
   const out = { agree: 0, differ: /** @type {number[]} */ ([]), one: [0, 0], two: [0, 0], old: 0, owns: 0, marks: 0, frees: 0, folded: 0, replays: 0, replayed: 0, violations: 0 };
   /** @type {Record<string, [number, number]>} */
   const bySrc = { M: [0, 0], A: [0, 0], C: [0, 0] };
@@ -1082,7 +1283,9 @@ function partStreetSample() {
     out.frees += R.filter((r) => String(comp.get(r.id)).startsWith("free")).length;
     desc[g] = plan.companies.map((c) => `${c.street ? `|a${c.street}` : "K"}${c.keys.length > 1 ? "+K" : ""} own ${c.own}${c.members.length > 1 ? ` + ${c.members.filter((m) => m !== c.own).join(",")}` : ""}`).join(" | ");
 
-    // The live claim in 50 random orders (sometimes two rows at once), then the queue and the sweep: the plan's companies.
+    // The live claim's decision (decideBase and baseCheck, in streetSim: the model's simulator, not company-records.mjs's SQL
+    // claim, which C12 and test-duplicate-backfill's F4 and F6 cover) in 50 random orders (sometimes two rows at once),
+    // then the queue and the sweep: the plan's companies.
     const sim = streetSim(base, { exact: false });
     const ownOfPlan = (/** @type {string} */ id) => ([...plan.records.values()].some((v) => v.holder === id) ? id : plan.marks.get(id)?.holder ?? null);
     const live = placed.map((r) => ({ id: r.id, st: /** @type {string} */ (r.st), pass: r.pass }));
@@ -1165,10 +1368,10 @@ function partStreetSample() {
   check("G1: the Clay row with no street is the own row, holding the street and K; G3: the AI Ark street row is, with K; G12: three companies, one with no street",
     desc[1] === "|a482smaplest+K own 101 + 102" && desc[3] === "|a860nelmst+K own 301 + 302" &&
       desc[12] === "|a11950slakeviewblvd own 1203 | |a13800fenwickrd own 1202 | K own 1201", JSON.stringify([desc[1], desc[3], desc[12]]));
-  check("G13: the failing row at another street is in no company; G35: one suite, one company; G44: one street, one own row and 7 duplicates; G43: 8 streets, units gone, 2222-5thave",
+  check("G13: the failing row at another street is in no company; G35: one suite and one website (two pages), one company; G44: one street, one own row and 7 duplicates; G43: 8 streets, units gone, 2222-5thave",
     desc[13] === "|a3600us9 own 1301" && desc[35] === "|a7350commerceblvd own 3501 + 3502" && desc[44] === "|a2741wexleyriverrd own 4401 + 4402,4403,4404,4405,4406,4407,4408" &&
       desc[43].split(" | ").length === 8 && desc[43].includes("|a2222-5thave own 4306"), JSON.stringify([desc[13], desc[35], desc[44], desc[43]]));
-  check("each group replayed through the live claim in 50 random orders ends in the plan's companies: 2,500 of 2,500, no duplicate paying",
+  check("each group replayed through the live claim's decision (decideBase and baseCheck in the model's simulator) in 50 random orders ends in the plan's companies: 2,500 of 2,500, no duplicate paying",
     out.replays === 2500 && out.replayed === 2500 && out.violations === 0, JSON.stringify({ replays: out.replays, replayed: out.replayed, violations: out.violations }));
 }
 
@@ -2277,6 +2480,11 @@ async function partDocsSql() {
         [person, own, dup, t, TAG, `pat@krtest-doc-${RUN}.example`]
       );
       const mine = (/** @type {any[]} */ rows) => rows.find((r) => r.client_tag === TAG) ?? null;
+      // Two made-up heartbeats seen now: one listing every capability the statement reads, one without the street rule's.
+      const allCaps = [COMPANY_RECORDS_CAPABILITY, GENERAL_SEARCH_CAPABILITY, COMPANY_STREET_CAPABILITY, "facebook_emails"];
+      for (const [id, caps] of [[`krtest-worker-all-${RUN}`, allCaps], [`krtest-worker-old-${RUN}`, allCaps.filter((x) => x !== COMPANY_STREET_CAPABILITY)]]) {
+        await c.query(`INSERT INTO enrich_worker_state (id, started_at, last_seen, info) VALUES ($1, now(), now(), $2::jsonb)`, [id, JSON.stringify({ capabilities: caps })]);
+      }
       return {
         audit: (await c.query(sql.audit)).rows,
         ownRows: mine((await c.query(sql.ownRows)).rows),
@@ -2309,6 +2517,11 @@ async function partDocsSql() {
         Number(reads.perClient?.searched_last_day) === 1, JSON.stringify({ record: reads.record, perClient: reads.perClient }));
     check("the other reads run: who switched it, the shared websites' stamp, the workers seen in the last 2 minutes",
       Array.isArray(reads.audit) && reads.stamp.length <= 1 && Array.isArray(reads.workers));
+    const beat = (/** @type {string} */ kind) => reads.workers.find((w) => w.id === `krtest-worker-${kind}-${RUN}`) ?? null;
+    const flags = (/** @type {any} */ w) => (w ? Object.entries(w).filter(([k]) => k !== "id" && k !== "last_seen") : []);
+    check("... the workers read names each capability it asks for: a heartbeat listing them all reads true in each column, one without the street rule's reads false there alone",
+      flags(beat("all")).length >= 3 && flags(beat("all")).every(([, v]) => v === true) && beat("old")?.[COMPANY_STREET_CAPABILITY] === false &&
+        flags(beat("old")).every(([k, v]) => v === (k !== COMPANY_STREET_CAPABILITY)), JSON.stringify([beat("all"), beat("old")]));
     check("what the bulk write limit compares: the database and its WAL, in GiB", reads.size.length === 1 && Number(reads.size[0].db_gib) > 0 && Number(reads.size[0].wal_gib) >= 0,
       JSON.stringify(reads.size));
     check("164's objects: all there here", reads.objects.length === 1 && Object.values(reads.objects[0]).every((v) => v === true), JSON.stringify(reads.objects));
