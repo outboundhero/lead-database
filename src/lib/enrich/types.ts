@@ -205,6 +205,8 @@ export interface GeneralSearch {
   again_from: string | null;
   /** The row whose search answered last. */
   by_row: number | null;
+  /** by_row was deleted since, and the row that took its company over holds its answer (C6's claim gave it to it). */
+  by_deleted: boolean;
   /** The addresses its answer found (0: nothing found), or null with no answer kept. */
   found: number | null;
   /** When that answer was given: before searched_at for a found answer a later search did not better. */

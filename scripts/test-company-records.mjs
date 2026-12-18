@@ -26,7 +26,8 @@
 //         parked in error with its office cell not done), the look after a claim, the sweep's look, the cell's words
 //         and each refusal's message; random interleaved passes (the model's property test, ported: 20,000 scenarios
 //         in each read, harsher settings, office steps failing, rows with no city or state, a street paid twice
-//         counted); the backfill's plan as a fixed point (20,000 bases; a done own row first); the review sample's
+//         counted; a claim that changed nothing queues no marks of K's holder, as the claim does since the review's
+//         B3); the backfill's plan as a fixed point (20,000 bases; a done own row first); the review sample's
 //         shapes, made up (43 of 50, the 7 differences pinned, replayed through the claim's decision)
 //   S     (no database) the settings: defaults, kept values, out of range, the switch, the sheet's sentences
 //   H     the bulk write limit: the verdict (no database) and the local database's size
@@ -35,8 +36,14 @@
 //   L     the key lists: refreshSharedSites, keyLists' cache and stamp, splits read back, a missing table
 //   C13   (no database) C7's rules: what is recorded (found, its addresses), the per-column merge, the
 //         decisions (take, step aside, search; another row's answer only with the duplicate check on), the
-//         taken cell and its notes, the cell panel's and the Companies tab's words, the Outcome's line
-//   C13s  C7's statements: the merge in SQL (the same as the JS), the reuse count, pruning keeps the date
+//         taken cell and its notes, the cell panel's and the Companies tab's words, the Outcome's line; a
+//         deleted own row's answer the C6 claim gave to the row that took its company over (the row's own, its
+//         words naming the row that searched); a record as one row's company sees it under the street rule
+//         (answersForRow: its own company's answers only, with the check on)
+//   C12t  (no database) the street rule's claim on a made-up pool: a base that keeps changing read again 4 times
+//         then the error, every client handed back (a broken one with its error), a lock timeout not read again
+//   C13s  C7's statements: the merge in SQL (the same as the JS), the reuse count, pruning keeps the date; a
+//         deleted row's answers given to the row that took its record (moveGoneRowAnswers)
 //   C12s  contacts follow the company's own row (build stage 10), in SQL on made-up rows: followOwnRows moves a
 //         duplicate's General and People summaries under its own row and back exactly, a second call changes
 //         nothing, the duplicate's counts drop to 0, the rows' relists (a listing key given up), projectContact
@@ -80,11 +87,13 @@ import {
   answerFrom, asideCell, asideOf, countReuse, decide, FIRST_SEARCH, GENERAL_SEARCH_CAPABILITY, GENERAL_SEARCH_KIND, LEDGER_UPSERT, markerOf,
   mergeAnswer, pruneAnswers, readLedger, recordAnswers, SECOND_SEARCH, takenCell,
 } from "./lib/enrich/search-ledger.mjs";
-import { addCompanySplit, COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATE_COLUMN, keyDuplicateRows } from "./lib/enrich/company-records.mjs";
+import {
+  addCompanySplit, claimCompanyRecord, COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATE_COLUMN, keyDuplicateRows, moveGoneRowAnswers,
+} from "./lib/enrich/company-records.mjs";
 import { followOwnRows, projectContact, relist, relistLeft } from "./lib/enrich/project-contacts.mjs";
 import { promotable } from "./lib/enrich/promote.mjs";
 import {
-  FIRST_SEARCH as WORDS_FIRST, GENERAL_SEARCH_KIND as WORDS_KIND, generalSearchedText, generalSearchLine, generalSearchSummary, searchedAgainNote,
+  answersForRow, FIRST_SEARCH as WORDS_FIRST, GENERAL_SEARCH_KIND as WORDS_KIND, generalSearchedText, generalSearchLine, generalSearchSummary, searchedAgainNote,
   searchedNote, SEARCHED_ON_REQUEST, SECOND_SEARCH as WORDS_SECOND,
 } from "./lib/enrich/search-ledger-words.mjs";
 import { companyOutcomeFormula, FACEBOOK_COLUMN_KEYS, SEARCHED_BEFORE_OUTCOME } from "./lib/enrich/company-template-v2.mjs";
@@ -496,8 +505,9 @@ function streetSim(base, { exact = false, ns1Count = false } = {}) {
     const nostPass = rows.some((r) => !r.st && r.pass);
     return new Map(rows.map((r) => [r.id, r.st ? (S.has(r.st) ? `st:${r.st}` : `free:${r.id}`) : S.size === 1 ? `st:${[...S][0]}` : nostPass ? "nost" : `free:${r.id}`]));
   };
+  // quiet: base checks after a claim that changed nothing, whose queue of K's holder's marks was left out.
   const newWorld = () => ({ rows: new Map(), recs: new Map(), marks: new Map(), viol: /** @type {any[]} */ ([]), claims: 0, pays: /** @type {string[]} */ ([]), nextId: 1, merges: 0,
-    second: /** @type {any[]} */ ([]), clock: 0, ns1own: /** @type {Set<string>} */ (new Set()) });
+    second: /** @type {any[]} */ ([]), clock: 0, ns1own: /** @type {Set<string>} */ (new Set()), quiet: 0 });
   /** @typedef {ReturnType<typeof newWorld>} World */
   const live = (/** @type {World} */ W, /** @type {string} */ id) => W.rows.get(id) && W.rows.get(id).status !== "gone";
   /** The base as the claim of row meId reads it. */
@@ -563,7 +573,11 @@ function streetSim(base, { exact = false, ns1Count = false } = {}) {
     r0.pendingPay = false;
     return { kind: fits.length ? "duplicate" : "own", how: "rule_4" };
   };
-  /** A claim (the model's claim()): the decision, a duplicate that would pay checked against the rule, the writes, SETTLE, the queues, the base check. */
+  /**
+   * A claim (the model's claim()): the decision, a duplicate that would pay checked against the rule, the writes, SETTLE,
+   * the queues, the base check (the rows marked under K's holder's records queued only when the claim changed the base:
+   * a write, a record given up, its mark written, changed or removed, as company-records.mjs claimStreet).
+   */
   const claim = (/** @type {World} */ W, /** @type {string} */ id) => {
     const r0 = W.rows.get(id);
     if (r0.ns1) return ruleFour(W, id);
@@ -583,6 +597,8 @@ function streetSim(base, { exact = false, ns1Count = false } = {}) {
       const worked = known.filter((x) => x.id !== id && x.pass && W.rows.get(x.id).status !== "error" && tp.get(x.id) === mine && holdsMine(x));
       if (worked.length) W.viol.push({ id, with: worked.map((x) => x.id), how: d.how });
     }
+    const markOf = (/** @type {any} */ m) => (m ? JSON.stringify([m.key, m.holder, m.passes]) : null);
+    const markBefore = markOf(W.marks.get(id));
     for (const w of d.writes) write(W, w);
     const released = [];
     for (const [k, v] of [...W.recs]) {
@@ -593,6 +609,7 @@ function streetSim(base, { exact = false, ns1Count = false } = {}) {
     }
     if (d.mark) W.marks.set(id, { key: d.mark.key, holder: d.mark.holder, passes: r0.pass, recheck: false });
     else W.marks.delete(id);
+    const changed = d.writes.length > 0 || released.length > 0 || markOf(W.marks.get(id)) !== markBefore;
     if (released.length) requeue(W, marksUnder(W, released, id));
     if (d.queueKeys.length) requeue(W, marksUnder(W, d.queueKeys, id), { errorToo: false });
     if (d.queueRows.length) requeue(W, d.queueRows, { errorToo: false });
@@ -606,7 +623,8 @@ function streetSim(base, { exact = false, ns1Count = false } = {}) {
     const c = baseCheck(snapshotFor(W, id), { id, st: r0.st, passes: r0.pass, mark: d.mark });
     for (const w of c.writes) write(W, w, true);
     if (c.queueRows.length) requeue(W, c.queueRows, { errorToo: false });
-    if (c.queueKeys.length) requeue(W, marksUnder(W, c.queueKeys, c.except), { errorToo: false });
+    if (c.queueKeys.length && (changed || c.kind === "merge")) requeue(W, marksUnder(W, c.queueKeys, c.except), { errorToo: false });
+    else if (c.queueKeys.length) W.quiet++;
     if (c.kind === "merge") W.merges++;
     return d;
   };
@@ -1065,13 +1083,14 @@ function partStreetRuns() {
   const runMany = (mode, seeds, opts) => {
     const sim = streetSim(KB, mode);
     const t = Date.now();
-    const out = { fails: 0, pays: 0, second: 0, secondYield: 0, maxClaims: 0, maxRounds: 0, merges: 0, examples: /** @type {any[]} */ ([]), secs: "" };
+    const out = { fails: 0, pays: 0, second: 0, secondYield: 0, maxClaims: 0, maxRounds: 0, merges: 0, quiet: 0, examples: /** @type {any[]} */ ([]), secs: "" };
     for (let seed = 1; seed <= seeds; seed++) {
       try {
         const res = sim.runSeed(seed, opts, streets);
         out.maxClaims = Math.max(out.maxClaims, res.W.claims);
         out.maxRounds = Math.max(out.maxRounds, res.rounds);
         out.merges += res.W.merges;
+        out.quiet += res.W.quiet;
         if (res.W.viol.length) out.pays++;
         if (res.W.second.length) {
           if (res.W.second.every((x) => x.yielded)) out.secondYield++;
@@ -1103,8 +1122,11 @@ function partStreetRuns() {
   ];
   for (const [what, mode, seeds, opts] of runs) {
     const r = runMany(mode, seeds, opts);
-    check(`${what}: ${seeds.toLocaleString("en-US")} scenarios of up to ${opts.events} events (rows added, changed, deleted, retried; stale office cells; the sweep), each ending in the rule with no duplicate paying (${r.secs}s; most claims ${r.maxClaims}, most sweep rounds ${r.maxRounds}, ${r.merges} merges; ${r.secondYield} with a street paid twice through the yield)`,
-      r.fails === 0 && r.pays === 0 && r.second === 0 && r.maxClaims <= 150 && r.merges > 0, JSON.stringify({ fails: r.fails, pays: r.pays, second: r.second, maxClaims: r.maxClaims, examples: r.examples }));
+    // quiet: base checks after a claim that changed nothing (K's holder being worked, or owing a pass), whose queue of the
+    // rows marked under its records was left out (the review's B3): every scenario still ends in the rule.
+    check(`${what}: ${seeds.toLocaleString("en-US")} scenarios of up to ${opts.events} events (rows added, changed, deleted, retried; stale office cells; the sweep), each ending in the rule with no duplicate paying (${r.secs}s; most claims ${r.maxClaims}, most sweep rounds ${r.maxRounds}, ${r.merges} merges, ${r.quiet} base checks after a claim that changed nothing queueing no marks; ${r.secondYield} with a street paid twice through the yield)`,
+      r.fails === 0 && r.pays === 0 && r.second === 0 && r.maxClaims <= 150 && r.merges > 0 && r.quiet > 0,
+      JSON.stringify({ fails: r.fails, pays: r.pays, second: r.second, maxClaims: r.maxClaims, quiet: r.quiet, examples: r.examples }));
   }
   const counted = runMany({ exact: false, ns1Count: true }, 5_000, { events: 30, pErr: 0.15, pPass: 0.8, pNs1: 0.2 });
   check(`... and why the read must leave them out: counted, as the read before the review's CC5 did, a rule-4 row's passing mark keeps a street live that no row of the base keeps, and a duplicate pays (${counted.pays} of 5,000 scenarios)`,
@@ -1437,10 +1459,12 @@ function partSettings() {
   section("S3. The settings sheet's read-only sentences");
   const at = (v) => companyRecordSentences(cp(v));
   const s90 = at({});
-  check("90 days: not searched again for 90 days, kept per company inside each client; after that a row's own answer still counts",
+  check("90 days: not searched again for 90 days, kept per name, city and state inside each client, one answer per search (shared by a name's streets); " +
+    "after that a row's own answer still counts",
     s90.length === 3 && /not searched again for 90 days after a search, even when nothing was found/.test(s90[1]) &&
-      /kept per company \(name, city and state\) inside each client/.test(s90[1]) && /a row's own saved answer still counts/.test(s90[1]) &&
-      /re-run on purpose/.test(s90[1]), s90[1]);
+      s90[1].includes("kept per name, city and state inside each client, one answer per search (the companies at a name's different streets share it, " +
+        "so one's answer can take another's place, and that company is searched again).") &&
+      /a row's own saved answer still counts/.test(s90[1]) && /re-run on purpose/.test(s90[1]), s90[1]);
   // The street rule's words (option B), exactly: 12-16's ("Another row of the same company takes the recorded answer
   // only for the clients on the duplicate check") no longer pass.
   check("... another row takes the recorded answer only when it is the same company (the same street) and the client is on the duplicate check",
@@ -1453,10 +1477,12 @@ function partSettings() {
       /Now: on, but for no client yet/.test(duplicatesSentence({ duplicates: { enabled: true, tags: [] } }) ?? "") &&
       (duplicatesSentence({ duplicates: { enabled: true, tags: [A, B] } }) ?? "").endsWith(`Now: on for 2 clients: ${A}, ${B}.`) &&
       (duplicatesSentence({ duplicates: { enabled: true, tags: [A] } }) ?? "").endsWith(`Now: on for 1 client: ${A}.`));
-  check("the duplicate check's rule (option B): the same name, city and state at the same street; a row with no street joins while the name has one street " +
-    "there; two or more streets are different companies",
+  check("the duplicate check's rule (option B): the same name, city and state at the same street; two or more streets are different companies; a row with " +
+    "no street joins the name's one live street, else the rows with no street are a company of their own, worked too (the owner's default 1)",
     s90[0].startsWith("Duplicate rows: a later row with the same name, city and state at the same street as an earlier row of the same client ") &&
-      s90[0].includes("(a row with no street joins while the name has one street there; rows at two or more streets are different companies)") &&
+      s90[0].includes("(rows at two or more different streets are different companies; a row with no street joins while the name has one live street " +
+        "there, a street with a row that passes the client's rules; with no live street, or two or more, the rows with no street are a company of " +
+        "their own, whose own row is worked too)") &&
       s90[0].includes('is marked "Duplicate of row N" and makes no paid step; nothing on it is deleted.'),
     s90[0]);
   check("the bulk write limit, whole or not",
@@ -1919,6 +1945,40 @@ function partSearchRules() {
     /: 2 addresses found by row 5 on .*, nothing new since\./.test(generalSearchLine(s2, { now: NOW })), generalSearchLine(s2, { now: NOW }));
   check("the Companies tab's line", generalSearchedText("2026-12-01T10:00:00Z") === "General email searched Dec 1, 2026" && generalSearchedText(null) === null);
 
+  // A deleted own row's answer the C6 claim gave to the row that took its company over (row_id that row, searched_by the
+  // deleted row: the review's D3): the row's own, taken even with the check off, its words naming the row that searched.
+  const movedAnswer = { ...na, row_id: 9, searched_by: 6 };
+  const tm = takenCell({ column: FIRST_SEARCH, answer: movedAnswer, from: FIRST_SEARCH, rowId: "9", days: 90, hash: "h7" });
+  const again5 = new Date(Date.parse(ago(5)) + 90 * DAY).toISOString().slice(0, 10);
+  check("an answer a deleted row's company took over: the row's own (taken with the check off, its marker naming the row), its note naming the row that searched, deleted since",
+    decide({ column: FIRST_SEARCH, record: { searched_at: ago(5), answers: { [FIRST_SEARCH]: movedAnswer } }, rowId: "9", crossRow: false, days: 90, now: NOW }).kind === "take" &&
+      tm.value.reused_search.row === 9 &&
+      tm.note === `Not searched again: this company's general email was searched on ${ago(5).slice(0, 10)} (row 6, deleted since, nothing found). It can be searched again from ${again5}.` &&
+      asideCell({ answer: movedAnswer, rowId: "9", days: 90 }).note.includes("by the second email search (row 6, deleted since)"),
+    tm.note);
+  const sm = generalSearchSummary({ searched_at: ago(5), answers: { [FIRST_SEARCH]: movedAnswer } }, { days: 90 });
+  check("... and the cell panel's line names it too: by row 6 (deleted since); an answer of a row there says nothing of the kind",
+    sm.by_row === 6 && sm.by_deleted === true && s1.by_deleted === false &&
+      generalSearchLine(sm, { now: NOW }) === `General email last searched on ${new Date(Date.parse(ago(5))).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })} by row 6 (deleted since): nothing found. Not searched again before ${new Date(Date.parse(ago(5)) + 90 * DAY).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })}.`,
+    generalSearchLine(sm, { now: NOW }));
+
+  // C6's street rule on the screens (the review's CC7): with the check on, a row's line and date read only its company's
+  // answers, as the rule takes them (answersForRow: its own, and those of rows with the same own row, not split out).
+  const twoStreets = { searched_at: ago(2), answers: { [FIRST_SEARCH]: { ...found, row_id: 5 }, [SECOND_SEARCH]: { ...na, row_id: 7, at: ago(2) } } };
+  const owns = new Map([["5", "5"], ["7", "7"], ["8", "5"], ["9", null]]);
+  const forRow = (/** @type {string} */ rowId, over = {}) => answersForRow(twoStreets, { rowId, crossRow: true, owns, ...over });
+  check("a record as one row's company sees it: the answers of its own company (its own row's) kept, another street's company's left out, dated by the newest kept",
+    same(forRow("8")?.answers, { [FIRST_SEARCH]: twoStreets.answers[FIRST_SEARCH] }) && forRow("8")?.searched_at === ago(10) &&
+      same(forRow("7")?.answers, { [SECOND_SEARCH]: twoStreets.answers[SECOND_SEARCH] }) && forRow("7")?.searched_at === ago(2) && forRow("5")?.searched_at === ago(10),
+    JSON.stringify({ r8: forRow("8"), r7: forRow("7") }));
+  check("... a row of no company (no record, no mark) keeps its own answers only; a row a reviewer took out is left out; with the check off the record is read whole; " +
+    "a record whose answers were pruned keeps its date",
+    forRow("9")?.searched_at === null && same(forRow("9")?.answers, {}) && forRow("8", { splitOut: (/** @type {unknown} */ r) => String(r) === "5" })?.searched_at === null &&
+      answersForRow(twoStreets, { rowId: "9", crossRow: false, owns }) === twoStreets &&
+      answersForRow({ searched_at: ago(300), answers: {} }, { rowId: "9", crossRow: true, owns })?.searched_at === ago(300) &&
+      generalSearchLine(generalSearchSummary(forRow("9"), { days: 90 }), { now: NOW }) === "No general email search recorded for this company yet.",
+    JSON.stringify(forRow("9")));
+
   section("C13. The Outcome's line 'Searched before, nothing found' (after 'No working website')");
   const outcome = (values) => evaluate(makeContext(), companyOutcomeFormula({ inclusion: false }), values);
   const passing = { in_area: true, rule_match: false, exclusion_large_company_check: true, master_filter: true, passes_filters: true, never_contact: false, use_website: "x.krtest.example" };
@@ -1929,6 +1989,79 @@ function partSearchRules() {
       outcome({ ...passing, email_extraction_claygent: { company_emails_found: "N/A" }, email_extraction_claygent_2: mark(false) }) === SEARCHED_BEFORE_OUTCOME &&
       outcome({ ...passing, email_extraction_claygent_2: mark(true) }) === "No general email found");
   check("... and a row with no working website keeps that outcome", outcome({ ...passing, use_website: "N/A", email_extraction_claygent_2: mark(false) }) === "No working website");
+}
+
+// ── C12t: the street rule's claim on a made-up pool (no database) ──────────
+
+/**
+ * A pool that answers the street rule's claim as a database would, made up: the row holds nothing and has no mark, its
+ * base is empty, and the claim's insert changes claimRows rows (0: someone else claimed it first, every time). Counts
+ * every client handed out and handed back (with the error it was handed back with).
+ *
+ * @param {{ claimRows?: number, rollbackFails?: boolean, lockFails?: boolean }} opts
+ */
+function madeUpPool({ claimRows = 0, rollbackFails = false, lockFails = false } = {}) {
+  const log = { connects: 0, releases: /** @type {Array<string | null>} */ ([]), begins: 0, rollbacks: 0, commits: 0, locks: 0, claims: 0, other: /** @type {string[]} */ ([]) };
+  const query = async (/** @type {string} */ sql) => {
+    const s = sql.trim();
+    if (s === "BEGIN") return (log.begins++, { rows: [], rowCount: null });
+    if (s === "COMMIT") return (log.commits++, { rows: [], rowCount: null });
+    if (s === "ROLLBACK") {
+      log.rollbacks++;
+      if (rollbackFails) throw new Error("made-up: the connection broke during ROLLBACK");
+      return { rows: [], rowCount: null };
+    }
+    if (s.startsWith("SET LOCAL")) return { rows: [], rowCount: null };
+    if (/FROM enrich_company_duplicates d WHERE d\.row_id = \$1::bigint$/.test(s)) return { rows: [], rowCount: 0 }; // ROW_READ: nothing held, no mark
+    if (s.includes("hashtext(b)")) return { rows: [{ id: 164 }], rowCount: 1 };
+    if (s.includes("pg_advisory_xact_lock")) {
+      log.locks++;
+      if (lockFails) throw Object.assign(new Error("made-up: canceling statement due to lock timeout"), { code: "55P03" });
+      return { rows: [{}], rowCount: 1 };
+    }
+    if (s.startsWith("WITH r AS")) return { rows: [], rowCount: 0 }; // BASE_READ: an empty base
+    if (s.startsWith("INSERT INTO enrich_company_records")) return (log.claims++, { rows: [], rowCount: claimRows });
+    log.other.push(s.slice(0, 60));
+    throw new Error(`made-up pool: a statement it does not answer (${s.slice(0, 60)})`);
+  };
+  const pool = {
+    query,
+    connect: async () => {
+      log.connects++;
+      return { query, release: (/** @type {unknown} */ e) => log.releases.push(e ? String(/** @type {any} */ (e).message ?? e) : null) };
+    },
+  };
+  return { pool, log };
+}
+
+async function partClaimErrors() {
+  section("C12t. The street rule's claim on a made-up pool (no database): a base that keeps changing is read again 4 times, then the cell's error; every client handed back (a broken one with its error); a lock that times out is not read again");
+  const input = { clientTag: `${PREFIX}FAKE`, rowId: "101", company: "KrTest Fake Bakery", city: "Springfield", state: "IL", domain: null, street: "100 Main St", passes: true, lists: null };
+  /** The claim's error (or "no error"), and the pool's counts. */
+  const run = async (/** @type {any} */ opts) => {
+    const { pool: p, log } = madeUpPool(opts);
+    let error = "no error";
+    try {
+      await claimCompanyRecord(/** @type {any} */ (p), input);
+    } catch (e) {
+      error = String(/** @type {any} */ (e)?.message ?? e);
+    }
+    return { error, log };
+  };
+  const changing = await run({ claimRows: 0 });
+  check("a claim whose write changes nothing every time (the base changed under it): read again, 4 transactions in all, each rolled back and its client handed back, then " +
+    "'the company's record kept changing while it was read' (the cell's retried error)",
+    changing.error === "the company's record kept changing while it was read" && changing.log.connects === 4 && changing.log.begins === 4 && changing.log.claims === 4 &&
+      changing.log.rollbacks === 4 && changing.log.commits === 0 && changing.log.releases.length === 4 && changing.log.releases.every((x) => x === null) &&
+      changing.log.other.length === 0, JSON.stringify(changing));
+  const broken = await run({ claimRows: 0, rollbackFails: true });
+  check("... a ROLLBACK that fails: each client is handed back with its error (the pool drops it, never reuses a client still in a transaction); as many handed back as handed out",
+    broken.error === "the company's record kept changing while it was read" && broken.log.connects === 4 && broken.log.releases.length === 4 &&
+      broken.log.releases.every((x) => x === "made-up: the connection broke during ROLLBACK"), JSON.stringify(broken.log));
+  const locked = await run({ lockFails: true });
+  check("a base's lock waited on over 5 s (lock_timeout): the claim's error at once, not read again: one transaction, rolled back, its client handed back",
+    /lock timeout/.test(locked.error) && locked.log.connects === 1 && locked.log.locks === 1 && locked.log.rollbacks === 1 && locked.log.claims === 0 &&
+      locked.log.releases.length === 1 && locked.log.releases[0] === null, JSON.stringify(locked));
 }
 
 async function partLedgerSql() {
@@ -1987,6 +2120,26 @@ async function partLedgerSql() {
   const s4 = await addCompanySplit(pool, { clientTag: tag, key, rowId: 0 });
   check("a whole company split leaves its record as it is (every row then keys apart, and none reads it)",
     s4.added && s4.answers === 0 && same(await readLedger(pool, { tag, key }), kept));
+
+  // C6's claim taking a deleted own row's company record over gives that row's answers to the new holder (company-records.mjs
+  // moveGoneRowAnswers, the statement the claim runs in its transaction): a deleted row has no own row, so C7 would never
+  // take them again (the review's D3).
+  const gk = `n1|krtestgone${RUN}|IL|springfield`;
+  const g31 = { status: "done", value: { company_emails_found: "info@krtest-g.example" }, display: null, at: at(3), found: true, emails: 1, row_id: 501 };
+  const g32 = { status: "done", value: { company_emails_found: "N/A" }, display: null, at: at(2), found: false, emails: 0, row_id: 502 };
+  await pool.query(`INSERT INTO enrich_search_ledger (kind, client_tag, key, searched_at, answers) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+    [GENERAL_SEARCH_KIND, tag, gk, at(2), JSON.stringify({ [FIRST_SEARCH]: g31, [SECOND_SEARCH]: g32 })]);
+  const m1 = await moveGoneRowAnswers(pool, { tag, key: gk, from: "501", to: "503" });
+  const g1 = await readLedger(pool, { tag, key: gk });
+  const m2 = await moveGoneRowAnswers(pool, { tag, key: gk, from: "503", to: "504" });
+  const g2 = await readLedger(pool, { tag, key: gk });
+  const m3 = await moveGoneRowAnswers(pool, { tag, key: gk, from: "999", to: "504" });
+  const m4 = await moveGoneRowAnswers(pool, { tag, key: `${gk}x`, from: "501", to: "504" });
+  check("a deleted row's answers go to the row that took its record: row_id the new holder (a number), searched_by the row that searched, kept through a " +
+    "second move; another row's answer, the date and the count untouched; a row with no answer there, or no record, changes nothing",
+    m1 === 1 && same(g1?.answers?.[FIRST_SEARCH], { ...g31, row_id: 503, searched_by: 501 }) && same(g1?.answers?.[SECOND_SEARCH], g32) && g1?.searched_at === at(2) &&
+      g1?.reuses === 0 && m2 === 1 && same(g2?.answers?.[FIRST_SEARCH], { ...g31, row_id: 504, searched_by: 501 }) && m3 === 0 && m4 === 0,
+    JSON.stringify({ m1, g1, m2, g2, m3, m4 }));
 }
 
 // ── C12s: contacts follow the company's own row (build stage 10), in SQL ────
@@ -2644,6 +2797,7 @@ try {
   partSettings();
   partRecompileRule();
   partSearchRules();
+  await partClaimErrors();
   partDocs();
   const ready = await one(`SELECT ${NEW_TABLES.map((t) => `to_regclass('public.${t}') IS NOT NULL`).join(" AND ")} AS ok`);
   if (!ready.ok) throw new Error("migration 164 is not in this database: apply supabase/migrations/164_company_records_search_ledger.sql first");

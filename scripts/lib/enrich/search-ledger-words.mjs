@@ -10,7 +10,13 @@
 // the tests share it. It also names the record's kind and the two searches'
 // columns: search-ledger.mjs re-exports them, and company-records.mjs (which
 // search-ledger.mjs imports, so it can't import that module back) reads them
-// here.
+// here. And how C7 reads a row's C6 own row (OWN_ROWS_SQL) and which of a
+// record's answers are a row's company's (answersForRow): the worker's rule
+// and the screens (src/lib/enrich/search-ledger.ts) read them the same way.
+//
+// An answer the C6 claim gave to the row that took a deleted row's company
+// record over (row_id that row, searched_by the deleted row: company-records.mjs)
+// names the row that searched: "row 48100, deleted since".
 
 const DAY_MS = 86_400_000;
 
@@ -45,9 +51,16 @@ export const foundText = (/** @type {unknown} */ emails) => {
   return n ? `${n.toLocaleString("en-US")} address${n === 1 ? "" : "es"} found` : "nothing found";
 };
 
-/** The row an answer names: "this row", or "row 48211". */
-const whoText = (/** @type {unknown} */ answerRow, /** @type {unknown} */ rowId) =>
-  String(answerRow ?? "") !== "" && String(answerRow) === String(rowId ?? "") ? "this row" : `row ${String(answerRow ?? "?")}`;
+/**
+ * The row an answer names: "this row", or "row 48211"; an answer given to the row that took a deleted row's company
+ * over names the row that searched: "row 48100, deleted since".
+ */
+const whoText = (/** @type {AnswerWords | null | undefined} */ answer, /** @type {unknown} */ rowId) => {
+  const by = answer?.searched_by;
+  if (by !== undefined && by !== null && String(by) !== "") return `row ${String(by)}, deleted since`;
+  const row = answer?.row_id;
+  return String(row ?? "") !== "" && String(row) === String(rowId ?? "") ? "this row" : `row ${String(row ?? "?")}`;
+};
 
 /**
  * Added to the note of a paid email search (or one answered from the shared
@@ -71,8 +84,9 @@ export const SEARCHED_ON_REQUEST = "Searched again on request.";
 
 /**
  * @typedef {{ at?: string, nothing_since?: string, row_id?: number | string, found?: boolean, emails?: number,
- *             memory?: boolean }} AnswerWords
- *   a recorded answer, as much of it as the words read
+ *             memory?: boolean, searched_by?: number | string }} AnswerWords
+ *   a recorded answer, as much of it as the words read (searched_by: the deleted row whose search it was, when the C6
+ *   claim gave it to the row that took that row's company over)
  */
 
 /** An answer's last search: its own date, or a later search that found nothing new. */
@@ -95,7 +109,7 @@ export function lastSearchedMs(/** @type {AnswerWords | null | undefined} */ a) 
 export function takenNote({ answer, rowId, days }) {
   const last = /** @type {number} */ (lastSearchedMs(answer));
   const at = timeMs(answer.at) ?? last;
-  const who = whoText(answer.row_id, rowId);
+  const who = whoText(answer, rowId);
   const shared = answer.memory ? ", answered from the shared answers" : "";
   const again = `It can be searched again from ${isoDay(last + days * DAY_MS)}.`;
   if (answer.found && timeMs(answer.nothing_since) !== null && last > at) {
@@ -116,7 +130,7 @@ export function takenNote({ answer, rowId, days }) {
 export function firstFoundNote({ answer, rowId, days }) {
   const last = /** @type {number} */ (lastSearchedMs(answer));
   const at = timeMs(answer.at) ?? last;
-  return `Not searched again: the first email search found this company's general email on ${isoDay(at)} (${whoText(answer.row_id, rowId)}, ` +
+  return `Not searched again: the first email search found this company's general email on ${isoDay(at)} (${whoText(answer, rowId)}, ` +
     `${foundText(answer.emails)}). It can be searched again from ${isoDay(last + days * DAY_MS)}.`;
 }
 
@@ -130,7 +144,7 @@ export function firstFoundNote({ answer, rowId, days }) {
  */
 export function asideNote({ answer, rowId, days }) {
   const last = /** @type {number} */ (lastSearchedMs(answer));
-  return `Not searched: this company's general email was searched on ${isoDay(last)} by the second email search (${whoText(answer.row_id, rowId)}). ` +
+  return `Not searched: this company's general email was searched on ${isoDay(last)} by the second email search (${whoText(answer, rowId)}). ` +
     `It can be searched again from ${isoDay(last + days * DAY_MS)}.`;
 }
 
@@ -146,10 +160,11 @@ export const LEDGER_MISSING_LOG =
 export const LEDGER_BACK_LOG = "the 3-month general email rule is on again: enrich_search_ledger is there";
 
 /**
- * @typedef {{ searched_at: string | null, again_from: string | null, by_row: number | null, found: number | null,
- *             answered_at: string | null, from_memory: boolean, days: number, kept: boolean }} GeneralSearchSummary
+ * @typedef {{ searched_at: string | null, again_from: string | null, by_row: number | null, by_deleted: boolean,
+ *             found: number | null, answered_at: string | null, from_memory: boolean, days: number, kept: boolean }} GeneralSearchSummary
  *   searched_at: the company's newest search of either column (null: none recorded); again_from: searched_at plus
- *   the days (null at 0); by_row, found, answered_at, from_memory: the newest answer's row, its addresses (0: nothing
+ *   the days (null at 0); by_row, found, answered_at, from_memory: the newest answer's row (the row that searched:
+ *   by_deleted when that row was deleted since and its company's row took the answer over), its addresses (0: nothing
  *   found), when that answer was given (earlier than searched_at for a found answer a later search did not better)
  *   and whether it came from the shared answers; kept: whether any answer is still kept (pruned past twice the days)
  */
@@ -166,24 +181,67 @@ export function generalSearchSummary(entry, { days }) {
   const d = Number.isInteger(days) && days >= 0 ? days : 0;
   const searched = timeMs(entry?.searched_at);
   if (searched === null) {
-    return { searched_at: null, again_from: null, by_row: null, found: null, answered_at: null, from_memory: false, days: d, kept: false };
+    return { searched_at: null, again_from: null, by_row: null, by_deleted: false, found: null, answered_at: null, from_memory: false, days: d, kept: false };
   }
   const answers = Object.values(entry?.answers && typeof entry.answers === "object" ? entry.answers : {})
     .filter((a) => a && typeof a === "object" && lastSearchedMs(a) !== null)
     .sort((a, b) => /** @type {number} */ (lastSearchedMs(b)) - /** @type {number} */ (lastSearchedMs(a)) || Number(b.found === true) - Number(a.found === true));
   const best = answers[0] ?? null;
-  const row = best ? Number(best.row_id) : NaN;
+  const deleted = best?.searched_by !== undefined && best?.searched_by !== null && String(best.searched_by) !== "";
+  const row = best ? Number(deleted ? best.searched_by : best.row_id) : NaN;
   const answered = best ? timeMs(best.at) : null;
   return {
     searched_at: new Date(searched).toISOString(),
     again_from: d > 0 ? new Date(searched + d * DAY_MS).toISOString() : null,
     by_row: Number.isSafeInteger(row) && row > 0 ? row : null,
+    by_deleted: deleted && Number.isSafeInteger(row) && row > 0,
     found: best ? (best.found === true ? Math.max(1, Number(best.emails) || 0) : 0) : null,
     answered_at: answered === null ? null : new Date(answered).toISOString(),
     from_memory: best?.memory === true,
     days: d,
     kept: Boolean(best),
   };
+}
+
+/**
+ * How C7 reads rows' C6 own rows (the street rule): the row itself when it holds a company record, else the row its
+ * mark names, else none (no record and no mark: free, no key, or deleted). $1 the rows (bigint[]). The worker's rule
+ * (search-ledger.mjs) and the screens (src/lib/enrich/search-ledger.ts) both read it.
+ */
+export const OWN_ROWS_SQL = `
+  SELECT x.id::text AS id,
+         coalesce((SELECT x.id WHERE EXISTS (SELECT 1 FROM enrich_company_records c WHERE c.row_id = x.id)),
+                  (SELECT d.holder_row_id FROM enrich_company_duplicates d WHERE d.row_id = x.id))::text AS own
+    FROM unnest($1::bigint[]) AS x(id)`;
+
+/**
+ * A company's record as one row's company sees it (C6's street rule, read as C7's rule reads it): the answers that row
+ * may take: its own always; another row's only with the duplicate check on for the client (crossRow), when both rows
+ * have one C6 own row, the same (owns: row id -> own row id, null for none, as OWN_ROWS_SQL reads them), and that row
+ * was not taken out of the company by a reviewer (splitOut). searched_at becomes the newest search among them, or null
+ * when none is left ("no search recorded for this company"). A record whose answers were all pruned keeps its date
+ * (whose search it was can't be told). With the check off a record is read whole, as before the street rule.
+ *
+ * @param {{ searched_at?: unknown, answers?: Record<string, AnswerWords> | null } | null | undefined} entry
+ * @param {{ rowId: unknown, crossRow: boolean, owns: Map<string, string | null>, splitOut?: ((rowId: unknown) => boolean) | null }} p
+ */
+export function answersForRow(entry, { rowId, crossRow, owns, splitOut = null }) {
+  if (!entry || !crossRow) return entry ?? null;
+  const all = Object.entries(entry.answers && typeof entry.answers === "object" ? entry.answers : {});
+  if (!all.length) return entry;
+  const me = String(rowId ?? "");
+  const mine = owns.get(me) ?? null;
+  const kept = all.filter(([, a]) => {
+    const row = String(a?.row_id ?? "");
+    if (row === me) return true;
+    if (splitOut?.(a?.row_id)) return false;
+    const theirs = owns.get(row) ?? null;
+    return mine !== null && theirs !== null && mine === theirs;
+  });
+  if (kept.length === all.length) return entry;
+  if (!kept.length) return { ...entry, searched_at: null, answers: {} };
+  const last = Math.max(...kept.map(([, a]) => lastSearchedMs(a) ?? Number.NEGATIVE_INFINITY));
+  return { ...entry, searched_at: Number.isFinite(last) ? new Date(last).toISOString() : entry.searched_at, answers: Object.fromEntries(kept) };
 }
 
 /**
@@ -198,7 +256,7 @@ export function generalSearchSummary(entry, { days }) {
 export function generalSearchLine(s, { now = Date.now() } = {}) {
   const searched = timeMs(s?.searched_at);
   if (!s || searched === null) return "No general email search recorded for this company yet.";
-  const by = s.by_row ? ` by row ${s.by_row}` : "";
+  const by = s.by_row ? ` by row ${s.by_row}${s.by_deleted ? " (deleted since)" : ""}` : "";
   const shared = s.from_memory ? " (answered from the shared answers)" : "";
   const answered = timeMs(s.answered_at);
   const what = !s.kept

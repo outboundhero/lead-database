@@ -55,10 +55,28 @@
 //     unchanged, so one record holds the answers of every street of a name,
 //     city and state: another row's answer is taken only when both rows have
 //     the same C6 own row (the row itself when it holds a company record, else
-//     the row its mark names; one statement, OWN_ROWS, read once a pass, only
-//     when the record holds another row's answer). A row deleted since it
-//     answered has none, so its answers are no longer taken. A row always
-//     takes its own.
+//     the row its mark names; one statement, OWN_ROWS_SQL, read once a pass,
+//     only when the record holds another row's answer). A row always takes
+//     its own. What that costs, plainly:
+//       - the record keeps one answer per search (column), so in a base with
+//         two or more live streets the companies' answers take each other's
+//         place: a company whose answer was replaced searches again (and
+//         pays) inside the days, at its next own row after a takeover or a
+//         re-work with changed inputs (a re-work with unchanged inputs keeps
+//         its own saved answer);
+//       - a deleted row has no own row. When a C6 claim takes its company
+//         record over by compare-and-set, its answers are given to the new
+//         holder in the same transaction (row_id the new holder, searched_by
+//         the deleted row: company-records.mjs), so the company's next own row
+//         takes them as its own, as 12-17 did. Such an answer is then that
+//         row's own: kept with the duplicate check switched off and after the
+//         backfill's --undo, and it leaves the record with that row if a
+//         reviewer takes that row out of the company;
+//       - a row that stopped passing (it gave its company up and holds no
+//         record and no mark) or moved to another street keeps its answers
+//         under its own name: its former company's next own row does not take
+//         them and searches again inside the days (at most once per such
+//         change: that search is then its own).
 //   - A taken answer keeps its status, value and display; its value gains
 //     reused_search { on, again_from, row, found, from, at, key, input_hash,
 //     memory? }, it is saved with runs 0 and input_hash NULL, and its note
@@ -101,7 +119,7 @@ import { emailsIn } from "./pipeline-actions.mjs";
 import { flagOn, normTag } from "./settings.mjs";
 import {
   asideNote, FIRST_SEARCH, firstFoundNote, GENERAL_SEARCH_KIND, isoDay, lastSearchedMs, LEDGER_BACK_LOG, LEDGER_MISSING_LOG, notRecordedNote,
-  readErrorNote, SEARCHED_ON_REQUEST, searchedAgainNote, searchedNote, SECOND_SEARCH, takenNote, timeMs,
+  OWN_ROWS_SQL, readErrorNote, SEARCHED_ON_REQUEST, searchedAgainNote, searchedNote, SECOND_SEARCH, takenNote, timeMs,
 } from "./search-ledger-words.mjs";
 
 /**
@@ -507,12 +525,9 @@ export async function ledgerKeyForRow(db, { rowId, tag, values, rowKey = null })
 }
 
 // Each row's C6 own row (the street rule): the row itself when it holds a company record, else the row its mark names,
-// else none (no record and no mark: free, no key, or deleted). $1 the rows.
-const OWN_ROWS = `
-  SELECT x.id::text AS id,
-         coalesce((SELECT x.id WHERE EXISTS (SELECT 1 FROM enrich_company_records c WHERE c.row_id = x.id)),
-                  (SELECT d.holder_row_id FROM enrich_company_duplicates d WHERE d.row_id = x.id))::text AS own
-    FROM unnest($1::bigint[]) AS x(id)`;
+// else none (no record and no mark: free, no key, or deleted). $1 the rows. The screens read it the same way
+// (search-ledger-words.mjs OWN_ROWS_SQL).
+const OWN_ROWS = OWN_ROWS_SQL;
 
 /**
  * The rule for one pass of one row (engine.mjs runRow), or null when it does

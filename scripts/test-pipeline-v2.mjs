@@ -49,8 +49,12 @@
 //      listed and promoted under its own row, back once it is no longer one, never deleted with an own row deleted
 //      in the Clay section); C12k-C12m the street rule's own cases (adoption, K added for the street's own row, a
 //      second street splitting the company with no street off, one street again merging it back, a yield, a row
-//      unsure while K's holder is worked, checked again through recheck_at and the sweep). Needs 164 applied; the
-//      shared sites' stamp is written for the run when there is none, and put back
+//      unsure while K's holder is worked, checked again through recheck_at and the sweep); C12n-C12r the 2026-12-19
+//      review's: a rule-4 row's passing mark under a street's record never keeps that street live; a claim that changed
+//      nothing queues no other duplicate while its own row is worked (a new duplicate's fresh mark counted); the sweep's
+//      base look moving on through the bases on a client of its own (PVTEST_F), a failed look stopping none of the
+//      other repairs; a failed nudge undoing the claim, the retry nudging; a marked duplicate moved to another street of
+//      its town. Needs 164 applied; the shared sites' stamp is written for the run when there is none, and put back
 //   H. the C6 scripts (build stages 6 and 7), run as commands on a made-up client (PVTEST_H): H1 the recompile
 //      (scripts/recompile-pipeline-tables.mjs: the dry run on an older compile, its refusals, the worker's capabilities
 //      (C8's facebook_emails and the street rule's too, each refused while the worker lists all the others) and the
@@ -85,7 +89,9 @@
 //      through addCompanySplit, of a row or a whole company) and the check switched off dropping an answer taken
 //      from another row (and --undo's rows holding one), C6's street rule (C13q: one record per name, city and state
 //      as before; another row's answer taken only between rows with the same own row: a row at another street
-//      searches for itself, a row with no street that took its company over takes the answer), and the cell
+//      searches for itself, a row with no street that took its company over takes the answer), an own row deleted (the
+//      takeover takes its answers: the street claim and the single-key ns1 claim, C13t), the own rows' read failing
+//      (C13u), the panel's line and the Companies tab's date per company with the check on (C13v), and the cell
 //      panel's line through the cell route
 
 import pg from "pg";
@@ -111,7 +117,8 @@ import { ACTIONS } from "./lib/enrich/actions.mjs";
 import { companyKeyOf, keyName } from "./lib/enrich/company-key.mjs";
 import { resetKeyListsCache, SHARED_SITES_STAMP_KEY } from "./lib/enrich/company-key-lists.mjs";
 import {
-  addCompanySplit, BASE_LOCK_SPACE, DUPLICATE_CHECK_UNFINISHED, duplicateGate, removeCompanySplit, STREET_INPUT_MISSING, sweepCompanyDuplicates,
+  addCompanySplit, BASE_LOCK_SPACE, DUPLICATE_CHECK_UNFINISHED, duplicateGate, removeCompanySplit, resetSweepBasesState, STREET_INPUT_MISSING,
+  sweepBasesState, sweepCompanyDuplicates,
 } from "./lib/enrich/company-records.mjs";
 import { homeKeyOf, streetKey } from "./lib/enrich/company-street.mjs";
 import { companySummaryV2, DUPLICATE_ROW_OUTCOME } from "./lib/enrich/project-company.mjs";
@@ -157,6 +164,7 @@ const P = tag("P"); // people on, AI searches on
 const Q = tag("Q"); // people on, AI searches off
 const D = tag("D"); // C12: duplicate rows, Springfield and Peoria, "pvexcludeme" excluded
 const E = tag("E"); // C12: duplicate rows, the whole of Illinois (a row with no city can pass)
+const F = tag("F"); // C12p: the sweep's look at the bases, on a client of its own (Springfield and Peoria)
 const H = tag("H"); // H: the C6 scripts, Springfield and Peoria, "pvhexclude" excluded
 const KINDS_CLIENT = tag("KINDS"); // H5: the recompile's --kinds, Springfield
 const S = tag("S"); // C13: the 3-month general email rule with the duplicate check off, Springfield and Peoria
@@ -2072,6 +2080,171 @@ async function partC12() {
     UBb.values.duplicate_of?.row_id === UL.rowId && UBb.values.duplicate_of?.key === recKey(uCo, OAK_ST) && (await recordOf(D, recKey(uCo, OAK_ST)))?.row_id === String(UL.rowId) &&
       paidCalls(UBb) === 0 && (await paidCells(UB.rowId)).every((c) => c.runs === 0),
     JSON.stringify({ cell: UBb.cell("duplicate_of"), mark: await markOf(UB.rowId) }));
+
+  section("C12n. A row with no city or state (rule 4) marked under a street's record never makes that street live: the base's read counts the marks of its own rows only (the review's CC5)");
+  const nlCo = company("dpns1a", "Acme Rulefour Dental"); // 100 Main Street
+  plan("C31", nlCo, { company_emails_found: "N/A" });
+  const NA = await runCompany(E, nlCo, { settings: SDUP }); // street A's own row
+  const NB = await runCompany(E, company("dpns1b", "Acme Rulefour Dental", { hq: OAK }), { settings: SDUP }); // street B's own row
+  const NN = await runCompany(E, company("dpns1a", "Acme Rulefour Dental", { hq: NO_CITY }), { settings: SDUP }); // no city, street A's own row's website
+  const nk = keyOf(nlCo);
+  const nnMark = await markOf(NN.rowId);
+  check("(setup) two streets, each a company of its own; a row with no city (rule 4: it passes, the client takes the whole state) marked under street A's record, its own row's (it has the same website)",
+    own(NA.cells.duplicate_of) && own(NB.cells.duplicate_of) && NN.s.passes === true && NN.cells.duplicate_of?.value?.rule === "ns1" &&
+      nnMark?.key === recKey(nlCo) && nnMark?.holder === String(NA.rowId) && nnMark?.passes === true && !(await recordOf(E, nk)),
+    JSON.stringify({ nn: NN.cells.duplicate_of, mark: nnMark }));
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [NA.rowId]); // street A's only row of the base deleted (its record stays, no claim runs)
+  const NL = await runCompany(E, company("dpns1l", "Acme Rulefour Dental", { hq: NO_STREET }), { settings: SDUP });
+  check("a passing row with no street then: the rule-4 row's passing mark under A's record keeps A from being live (it is no row of the base), so one street is live (B), and the row joins B's company (K added for B's own row), paying nothing",
+    NL.cells.duplicate_of?.value?.row_id === NB.rowId && NL.cells.duplicate_of.value.key === nk && (await recordOf(E, nk))?.row_id === String(NB.rowId) &&
+      paidCalls(NL.w) === 0 && (await markOf(NL.rowId))?.key === nk,
+    JSON.stringify({ cell: NL.cells.duplicate_of, paid: NL.w.paid, k: await recordOf(E, nk) }));
+
+  section("C12o. A claim that changed nothing queues no other duplicate while the company's own row is worked; one that changed something queues them once (the review's B3)");
+  const qCo = company("dpquiet1", "Acme Quiet Dental", { hq: NO_STREET });
+  plan("C31", qCo, { company_emails_found: "N/A" });
+  const QL = await runCompany(D, qCo, { settings: SDUP }); // no street, the first of its name: K
+  const Q1 = await runCompany(D, company("dpquiet2", "Acme Quiet Dental"), { settings: SDUP }); // 100 Main Street: adopted
+  const Q2 = await runCompany(D, company("dpquiet3", "Acme Quiet Dental", { hq: MAIN2 }), { settings: SDUP }); // the same street
+  // A new row's office cell is written after its claim (the worker writes the pass's cells together): its fresh mark must
+  // count all the same, else the adopted street (live only through it) reads as not live to its own claim's look at the
+  // base, which then queues the row with no street and rechecks the new row, on every new duplicate (the read counts
+  // every mark but a rule-4 row's: BASE_ROW_MARK).
+  check("(setup) the row with no street holds K and the street's record (it adopted the street); two rows at the street are its duplicates under the street's record, " +
+    "neither rechecked (a new duplicate's fresh mark counts in its own claim's look at the base, though its office cell is not written yet)",
+    (await recordOf(D, keyOf(qCo)))?.row_id === String(QL.rowId) && (await recordOf(D, recKey(qCo)))?.row_id === String(QL.rowId) &&
+      (await markOf(Q1.rowId))?.holder === String(QL.rowId) && (await markOf(Q2.rowId))?.holder === String(QL.rowId) &&
+      (await statusOf(Q1.rowId)) === "done" && (await statusOf(Q2.rowId)) === "done" &&
+      (await markOf(Q1.rowId))?.recheck_at === null && (await markOf(Q2.rowId))?.recheck_at === null,
+    JSON.stringify({ q1: await markOf(Q1.rowId), q2: await markOf(Q2.rowId) }));
+  await pool.query(`UPDATE enrich_rows SET run_status = 'running' WHERE id = $1`, [QL.rowId]); // its own pass under way (minutes of paid steps)
+  const qq1b = await work(Q1.rowId, { settings: SDUP });
+  check("its own row being worked: a duplicate worked again, its claim changing nothing, is still its duplicate and queues no other duplicate (the other stays done, nothing rechecked)",
+    qq1b.values.duplicate_of?.row_id === QL.rowId && paidCalls(qq1b) === 0 && (await statusOf(Q2.rowId)) === "done" && (await markOf(Q2.rowId))?.recheck_at === null &&
+      (await markOf(Q1.rowId))?.recheck_at === null,
+    JSON.stringify({ q2: await statusOf(Q2.rowId), q2m: await markOf(Q2.rowId), q1m: await markOf(Q1.rowId), cell: qq1b.cell("duplicate_of"), ql: await statusOf(QL.rowId) }));
+  const q3Row = await addCompanyRow(D, company("dpquiet4", "Acme Quiet Dental", { hq: { ...SPRINGFIELD, street: "100 Main Street, Suite 3" } }));
+  const q3 = await work(q3Row, { settings: SDUP });
+  check("... a new row's claim (a new mark: the base changed) queues the company's other duplicates once, while its own row is worked",
+    q3.values.duplicate_of?.row_id === QL.rowId && (await statusOf(Q1.rowId)) === "queued" && (await statusOf(Q2.rowId)) === "queued",
+    JSON.stringify({ q1: await statusOf(Q1.rowId), q2: await statusOf(Q2.rowId) }));
+  const qd = [await work(Q1.rowId, { settings: SDUP }), await work(Q2.rowId, { settings: SDUP })];
+  check("... each of them, worked again (changing nothing), queues none of the others back: the new row stays done (before the review each claim queued the others, for the whole of the own row's pass)",
+    qd.every((w) => w.values.duplicate_of?.row_id === QL.rowId && paidCalls(w) === 0) && (await statusOf(Q1.rowId)) === "done" && (await statusOf(Q2.rowId)) === "done" &&
+      (await statusOf(q3Row)) === "done",
+    JSON.stringify({ q1: await statusOf(Q1.rowId), q2: await statusOf(Q2.rowId), q3: await statusOf(q3Row) }));
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = $1`, [QL.rowId]);
+
+  section("C12p. The sweep's look at the bases: at most `limit` a sweep, each sweep after the base the last one stopped at, back to the first at the end (the review's B5); a look that fails stops none of the sweep's other repairs (CC4)");
+  await addClient(F, { places: [IL("Springfield"), IL("Peoria")] });
+  resetClientChecks();
+  const cpF = BASE_ROWS.find((r) => r.key === "company_pipeline")?.value ?? {};
+  const SF = settingsWith({ spend_caps: HIGH_CAPS, company_pipeline: { ...cpF, duplicates: { enabled: true, tags: [F] } } });
+  // Two streets and the company with no street (its own row holds K beside the street records two other rows hold).
+  const threeCos = async (/** @type {string} */ slug, /** @type {string} */ name) => {
+    const a = company(`${slug}a`, name);
+    plan("C31", a, { company_emails_found: "N/A" });
+    const A1 = await runCompany(F, a, { settings: SF });
+    const B1 = await runCompany(F, company(`${slug}b`, name, { hq: OAK }), { settings: SF });
+    const L1 = await runCompany(F, company(`${slug}l`, name, { hq: NO_STREET }), { settings: SF });
+    return { A: A1.rowId, B: B1.rowId, L: L1.rowId, base: keyOf(a), ok: own(A1.cells.duplicate_of) && own(B1.cells.duplicate_of) && own(L1.cells.duplicate_of) };
+  };
+  const bx = await threeCos("dpcura", "Acme Cursor A Dental"); // X: settled (its K holder's own pass changes nothing)
+  const by = await threeCos("dpcurb", "Acme Cursor B Dental"); // Y: one street's only row deleted below (no claim runs)
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [by.B]);
+  check("(setup) two bases each with two street companies and the company with no street, X sorting before Y; one of Y's streets' only row deleted (its K holder's own pass would now merge it into the street left)",
+    bx.ok && by.ok && bx.base < by.base, JSON.stringify({ x: bx.base, y: by.base }));
+  resetSweepBasesState();
+  const bl1 = await sweepCompanyDuplicates(pool, { settings: SF, limit: 1 });
+  const at1 = sweepBasesState().after;
+  const bl2 = await sweepCompanyDuplicates(pool, { settings: SF, limit: 1 });
+  const at2 = sweepBasesState().after;
+  const bl3 = await sweepCompanyDuplicates(pool, { settings: SF, limit: 1 });
+  const at3 = sweepBasesState().after;
+  check("one base a sweep (limit 1): the first looks at X (settled: nothing queued); the next goes on to Y and queues its K holder (why.base); the next finds no base after Y and starts from the first again (a fixed first base read on every sweep would never reach Y)",
+    bl1.bases === 1 && !bl1.why.base && at1?.tag === F && at1?.base === bx.base && (await statusOf(bx.L)) === "done" &&
+      bl2.bases === 1 && bl2.why.base === 1 && at2?.base === by.base && (await statusOf(by.L)) === "queued" && bl3.bases === 0 && at3 === null &&
+      !bl1.baseError && !bl2.baseError && !bl3.baseError,
+    JSON.stringify({ bl1, at1, bl2, at2, bl3, at3 }));
+  const cz = company("dpcurz", "Acme Cursor Z Dental");
+  plan("C31", cz, { company_emails_found: "N/A" });
+  const ZA = await runCompany(F, cz, { settings: SF });
+  const ZD = await runCompany(F, company("dpcurz2", "Acme Cursor Z Dental", { hq: MAIN2 }), { settings: SF });
+  const bl5 = await sweepCompanyDuplicates(pool, { settings: SF, limit: 1 }); // the look starts from the first again: X
+  const at5 = sweepBasesState().after;
+  const zdAt5 = await statusOf(ZD.rowId);
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [ZA.rowId]); // its own row deleted: the sweep queues it to take over
+  const timesOut = wrappedDb((q) => (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) =>
+    /r\.key AS base/.test(sql) ? Promise.reject(Object.assign(new Error("made-up: canceling statement due to statement timeout"), { code: "57014" })) : q(sql, params));
+  const bl6 = await sweepCompanyDuplicates(timesOut, { settings: SF });
+  check("a look at the bases that fails (a made-up statement timeout): counted (baseError), where the next look starts kept, and the sweep's other repairs queued all the same (the deleted own row's passing duplicate, to take over)",
+    ZD.cells.duplicate_of?.value?.row_id === ZA.rowId && at5?.base === bx.base && !(bl5.why.holder_gone) && zdAt5 === "done" &&
+      /made-up: canceling statement due to statement timeout/.test(bl6.baseError ?? "") && (bl6.why.holder_gone ?? 0) === 1 && (await statusOf(ZD.rowId)) === "queued" &&
+      sweepBasesState().after?.base === bx.base,
+    JSON.stringify({ bl5, at5, bl6, after: sweepBasesState().after }));
+  resetSweepBasesState();
+
+  section("C12q. The nudge of a no-place holder runs inside the claim's transaction: a nudge that fails fails the claim, which is tried again whole and nudges (the review's E7)");
+  const nzCo = company("dpnudge", "Acme Nudge Dental", { hq: NO_CITY });
+  plan("C31", nzCo, { company_emails_found: "N/A" });
+  const NZ = await runCompany(E, nzCo, { settings: SDUP }); // no city, passing (the client takes the whole state): it holds ns1|<name>|<site>
+  const nzKey = `ns1|${keyName(nameOf(nzCo))}|${dom("dpnudge")}`;
+  const pzRow = await addCompanyRow(E, company("dpnudge", "Acme Nudge Dental")); // placed (Springfield, 100 Main Street), the same website
+  let nudgeFails = 1;
+  const nudgeDb = wrappedDb((q) => (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) =>
+    /LEFT JOIN enrich_companies e ON e\.row_id = r\.row_id/.test(sql) && nudgeFails-- > 0
+      ? Promise.reject(Object.assign(new Error("made-up: the connection dropped"), { code: "08006" }))
+      : q(sql, params));
+  const { table: eTable, columns: eCols } = await tableDef(pool, tables[E].companies);
+  const pzChanged = new Map();
+  const pz1 = await runRow({
+    row: { id: String(pzRow), created_at: new Date(), run_force: null, next_run_at: new Date() }, table: eTable, columns: eCols,
+    cells: new Map((await all(`SELECT column_key, status, value, display, note, input_hash FROM enrich_cells WHERE row_id = $1`, [pzRow])).map((c) => [c.column_key, c])),
+    env: KEYS, db: nudgeDb, settings: SDUP, hooks: { changed: (k, c) => pzChanged.set(k, c) },
+  });
+  check("(setup) the row with no city holds its ns1 key; a placed row of the same name and website, its first pass's nudge failing: its cell an error, retried; its claim undone whole (no record), and nothing queued",
+    (await recordOf(E, nzKey))?.row_id === String(NZ.rowId) && pzChanged.get("duplicate_of")?.status === "error" &&
+      /^The duplicate check could not be done: made-up: the connection dropped/.test(pzChanged.get("duplicate_of")?.note ?? "") && Boolean(pz1.retryable) &&
+      !(await one(`SELECT 1 AS x FROM enrich_company_records WHERE row_id = $1`, [pzRow])) && (await statusOf(NZ.rowId)) === "done",
+    JSON.stringify({ cell: pzChanged.get("duplicate_of"), nz: await statusOf(NZ.rowId) }));
+  const pz2 = await work(pzRow, { settings: SDUP });
+  check("... tried again, it claims its street's record and nudges: the row with no city is queued",
+    own(pz2.cell("duplicate_of")) && (await recordOf(E, recKey(nzCo)))?.row_id === String(pzRow) && (await statusOf(NZ.rowId)) === "queued",
+    JSON.stringify({ cell: pz2.cell("duplicate_of"), nz: await statusOf(NZ.rowId) }));
+  await work(NZ.rowId, { settings: SDUP });
+  check("... which, worked, marks itself the placed row's duplicate and gives its ns1 key up",
+    (await markOf(NZ.rowId))?.holder === String(pzRow) && (await markOf(NZ.rowId))?.key === recKey(nzCo) && !(await recordOf(E, nzKey)),
+    JSON.stringify(await markOf(NZ.rowId)));
+
+  section("C12r. A marked duplicate whose office moves to another street of its town, worked again: a company of its own at the new street (it pays), or that street's duplicate; a backfill mark's was and marked dropped (the review's E8)");
+  const mvCo = company("dpmv1", "Acme Moving Dental");
+  plan("C31", mvCo, { company_emails_found: "N/A" });
+  const MV1 = await runCompany(D, mvCo, { settings: SDUP }); // 100 Main Street: its own row
+  const MV2 = await runCompany(D, company("dpmv2", "Acme Moving Dental", { hq: MAIN2 }), { settings: SDUP }); // the same street: its duplicate
+  const MV3 = await runCompany(D, company("dpmv3", "Acme Moving Dental", { hq: { ...SPRINGFIELD, street: "100 Main Street, Suite 3" } }), { settings: SDUP });
+  // As the backfill marks a row (stage 7): the outcome it replaced (was) and when (marked), kept on the cell.
+  for (const id of [MV2.rowId, MV3.rowId]) {
+    await pool.query(`UPDATE enrich_cells SET value = value || '{"was": "No general email found", "marked": "2026-12-19"}'::jsonb WHERE row_id = $1 AND column_key = 'duplicate_of'`, [id]);
+  }
+  check("(setup) one company at 100 Main Street: its own row and two duplicates, each marked by the backfill (was and marked on the cell)",
+    own(MV1.cells.duplicate_of) && [MV2, MV3].every((x) => x.cells.duplicate_of?.value?.row_id === MV1.rowId) &&
+      (await cellsOf(MV2.rowId)).duplicate_of?.value?.was === "No general email found" && (await cellsOf(MV3.rowId)).duplicate_of?.value?.marked === "2026-12-19");
+  await setInput(MV2.rowId, "offices", companyInputs(company("dpmv2", "Acme Moving Dental", { hq: OAK }), { source: SOURCE_BOUGHT }).offices);
+  await requeueIds([MV2.rowId]);
+  const mv2 = await work(MV2.rowId, { settings: SDUP });
+  check("a duplicate moved to 200 Oak Avenue (the same town), no row of its name there yet: its own company, that street's record its own, its mark and the backfill's was and marked gone, and it pays; the old street's company keeps its own row",
+    own(mv2.cell("duplicate_of")) && mv2.cell("duplicate_of")?.note === "This row is the company's own row: no earlier row of this client has the same name, city and state at this street (200 Oak Avenue)." &&
+      !mv2.cell("duplicate_of")?.value && (await recordOf(D, recKey(mvCo, OAK_ST)))?.row_id === String(MV2.rowId) && !(await markOf(MV2.rowId)) && mv2.paid.probe > 0 &&
+      (await recordOf(D, recKey(mvCo)))?.row_id === String(MV1.rowId),
+    JSON.stringify({ cell: mv2.cell("duplicate_of"), paid: mv2.paid }));
+  await setInput(MV3.rowId, "offices", companyInputs(company("dpmv3", "Acme Moving Dental", { hq: OAK }), { source: SOURCE_BOUGHT }).offices);
+  await requeueIds([MV3.rowId]);
+  const mv3 = await work(MV3.rowId, { settings: SDUP });
+  const mv3v = mv3.cell("duplicate_of")?.value ?? {};
+  check("... another such duplicate moved there: that street's duplicate (of the row that moved there first), paying nothing, the backfill's was and marked dropped with the old own row and key",
+    mv3v.row_id === MV2.rowId && mv3v.key === recKey(mvCo, OAK_ST) && !("was" in mv3v) && !("marked" in mv3v) && paidCalls(mv3) === 0 &&
+      (await markOf(MV3.rowId))?.key === recKey(mvCo, OAK_ST) && (await markOf(MV3.rowId))?.holder === String(MV2.rowId),
+    JSON.stringify({ cell: mv3.cell("duplicate_of"), paid: mv3.paid }));
 }
 
 // ── C13. The 3-month general email rule (C7, migration 164) ─────────────────
@@ -2631,6 +2804,117 @@ async function partC13() {
       (await recordOf(R, keyOf(joinCo)))?.row_id === String(JM.rowId) && (await recordOf(R, recKey(joinCo)))?.row_id === String(JM.rowId) &&
       (await markOf(JA.rowId))?.holder === String(JM.rowId) && jmw.paid.openai === 0 && markerOf(jm31)?.row === JA.rowId && markerOf(jm31)?.key === keyOf(joinCo),
     JSON.stringify({ cell: jmw.cell("duplicate_of"), paid: jmw.paid, jm31 }));
+
+  section("C13t. An own row deleted: the row that takes its company over takes its recorded answers too (the claim gives them to it), with no call, as 12-17 did (the review's D3, E2)");
+  const goneCo = company("slgone1", "Acme Gone Search Dental");
+  const goneAddress = at("slgone1", "office");
+  plan("C31", goneCo, { company_emails_found: goneAddress });
+  reoon({ [goneAddress]: "safe" });
+  const GA = await runCompany(R, goneCo, { settings: R90 });
+  const GB = await runCompany(R, company("slgone2", "Acme Gone Search Dental", { hq: MAIN2 }), { settings: R90 });
+  check("(setup) the own row found an address (the record names it); the other row, at the same street, is its duplicate",
+    GA.inboxes.length === 1 && GB.cells.duplicate_of?.value?.row_id === GA.rowId && (await ledgerOf(R, keyOf(goneCo)))?.answers?.[C31]?.row_id === GA.rowId,
+    JSON.stringify({ inboxes: GA.inboxes.length, dup: GB.cells.duplicate_of }));
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [GA.rowId]); // an admin deletes it in the Clay section
+  const goneSweep = await sweepCompanyDuplicates(pool, { settings: R90 });
+  plan("C31", goneCo, { company_emails_found: "N/A" }); // were it searched again, it would find nothing
+  const goneReoon = net.calls.reoon;
+  const GB2 = await work(GB.rowId, { settings: R90 });
+  await drain(R, { settings: R90 });
+  const gb31 = await searchCell(GB.rowId, C31);
+  const goneRec = await ledgerOf(R, keyOf(goneCo));
+  check("the sweep queues the duplicate, which takes the company over; in the same claim the record's answer comes to it (row_id it, searched_by the deleted row), and its first search takes that answer with no call, its note naming the row that searched",
+    (goneSweep.why.holder_gone ?? 0) >= 1 && GB2.cell("duplicate_of")?.note === `This row is now the company's own row: row ${GA.rowId} was deleted.` &&
+      (await recordOf(R, recKey(goneCo)))?.row_id === String(GB.rowId) && goneRec?.answers?.[C31]?.row_id === GB.rowId && goneRec.answers[C31].searched_by === GA.rowId &&
+      GB2.paid.openai === 0 && markerOf(gb31)?.row === GB.rowId && markerOf(gb31)?.found === true && JSON.stringify(gb31?.value ?? null).includes(goneAddress) &&
+      Boolean(gb31?.note?.includes(`(row ${GA.rowId}, deleted since, 1 address found)`)),
+    JSON.stringify({ sweep: goneSweep, note: GB2.cell("duplicate_of")?.note, paid: GB2.paid, gb31, rec: goneRec?.answers?.[C31] }));
+  check("... its inbox row is written from that address and checked from the shared answers (no Reoon call); its Outcome: 'General emails sent to checks'",
+    (await inboxesOf(R, GB.rowId)).length === 1 && net.calls.reoon === goneReoon && GB2.values.company_outcome === "General emails sent to checks",
+    JSON.stringify({ outcome: GB2.values.company_outcome, reoon: net.calls.reoon - goneReoon }));
+  // The single-key claim (a row with no city or state that owns its ns1 key): the same, in one statement.
+  const nsGone = company("slgone3", "Acme Gone Nocity Dental", { hq: NO_CITY });
+  plan("C31", nsGone, { company_emails_found: "N/A" });
+  const NG1 = await runCompany(E, nsGone, { settings: SDUP }); // no city, passing (the whole state): its ns1 key's own row; it searches
+  const NG2 = await runCompany(E, company("slgone3", "Acme Gone Nocity Dental", { hq: { ...NO_CITY, street: "500 Birch Lane" } }), { settings: SDUP });
+  const ngKey = `ns1|${keyName(nameOf(nsGone))}|${dom("slgone3")}`;
+  check("(setup) a row with no city owns its ns1 key and searched (the record under that key names it); a second such row of the same name and website is its duplicate",
+    (await recordOf(E, ngKey))?.row_id === String(NG1.rowId) && NG2.cells.duplicate_of?.value?.row_id === NG1.rowId &&
+      (await ledgerOf(E, ngKey))?.answers?.[C31]?.row_id === NG1.rowId,
+    JSON.stringify({ dup: NG2.cells.duplicate_of, rec: (await ledgerOf(E, ngKey))?.answers?.[C31] }));
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [NG1.rowId]);
+  await sweepCompanyDuplicates(pool, { settings: SDUP });
+  const NG2b = await work(NG2.rowId, { settings: SDUP });
+  const ngRec = await ledgerOf(E, ngKey);
+  check("... the first deleted: the second takes the key over and, in the same statement, its answers (row_id it, searched_by the deleted row); its searches take them with no call",
+    (await recordOf(E, ngKey))?.row_id === String(NG2.rowId) && ngRec?.answers?.[C31]?.row_id === NG2.rowId && ngRec.answers[C31].searched_by === NG1.rowId &&
+      NG2b.paid.openai === 0 && markerOf(await searchCell(NG2.rowId, C31))?.row === NG2.rowId,
+    JSON.stringify({ rec: ngRec?.answers, paid: NG2b.paid, c31: await searchCell(NG2.rowId, C31) }));
+
+  section("C13u. The own rows' read (OWN_ROWS) failing: a row with no saved answer gets an error, retried, and no search is made; a row whose taken answer stands keeps it (the review's E6)");
+  const ownRowsFail = wrappedDb((q) => (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) =>
+    /\)::text AS own\s+FROM unnest\(\$1::bigint\[\]\) AS x\(id\)/.test(sql)
+      ? Promise.reject(Object.assign(new Error("made-up: the own rows could not be read"), { code: "57014" }))
+      : q(sql, params));
+  await pool.query(`DELETE FROM enrich_cells WHERE row_id = $1 AND column_key = $2`, [TB.rowId, C31]); // C13q's second street: no saved first search
+  const u1 = await inMemory(R, TB.rowId, ownRowsFail, R90);
+  check("a row whose company's record holds another row's answer, with no saved answer of its own: its first search's cell is an error (the record could not be read), retried, and nothing is searched",
+    u1.changed.get(C31)?.status === "error" && /^The search record could not be read: made-up: the own rows could not be read/.test(u1.changed.get(C31)?.note ?? "") &&
+      Boolean(u1.out.retryable) && u1.calls === 0,
+    JSON.stringify({ c31: u1.changed.get(C31), calls: u1.calls }));
+  const jmBefore = await searchCell(JM.rowId, C31);
+  const u2 = await inMemory(R, JM.rowId, ownRowsFail, R90);
+  check("... a row that took another row's answer (its inputs unchanged): the read failing, the answer stands, with no call",
+    markerOf(jmBefore)?.row === JA.rowId && !u2.changed.has(C31) && u2.calls === 0 && !u2.out.errors,
+    JSON.stringify({ c31: u2.changed.get(C31), calls: u2.calls }));
+
+  section("C13v. The cell panel's line and the Companies tab's date under C6's street rule: for a client on the duplicate check, only the row's own company's answers (another street's company's search is not its own); with the check off, the record whole (the review's CC7)");
+  // C13q's record (one name, city and state, two streets' companies): only the first street's own row's found address left.
+  await pool.query(
+    `UPDATE enrich_search_ledger SET answers = jsonb_build_object($3::text, (answers -> $3::text) - 'nothing_since'), searched_at = ((answers -> $3::text) ->> 'at')::timestamptz
+      WHERE client_tag = $1 AND key = $2`,
+    [R, keyOf(twoCo), C31]
+  );
+  const vLoader = routes();
+  const vCell = await vLoader.route("enrich/cell");
+  const ledgerTs = await vLoader.srcModule("lib/enrich/search-ledger.ts");
+  const panelOf = async (/** @type {number} */ rowId) => (await vLoader.call(vCell.GET, { query: { row: String(rowId), col: C31 } })).body?.general_search ?? null;
+  const datesOf = async (/** @type {number[]} */ rowIds) => {
+    const c = await pool.connect();
+    try {
+      return await ledgerTs.generalSearchedAt(c, { tag: R, rowIds });
+    } finally {
+      c.release();
+    }
+  };
+  const offB = await panelOf(TB.rowId);
+  const offDates = await datesOf([TA.rowId, TB.rowId]);
+  // The screens read the stored settings: the client on the duplicate check there for the checks, put back after.
+  const storedCpRow = await one(`SELECT value FROM enrich_settings WHERE key = 'company_pipeline'`);
+  let onA = null;
+  let onB = null;
+  let onGone = null;
+  let onDates = new Map();
+  try {
+    const dupOn = { ...(storedCpRow?.value ?? {}), duplicates: { enabled: true, tags: [R] } };
+    await pool.query(`INSERT INTO enrich_settings (key, value) VALUES ('company_pipeline', $1::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [JSON.stringify(dupOn)]);
+    onA = await panelOf(TA.rowId);
+    onB = await panelOf(TB.rowId);
+    onGone = await panelOf(GB.rowId);
+    onDates = await datesOf([TA.rowId, TB.rowId]);
+  } finally {
+    if (storedCpRow) await pool.query(`UPDATE enrich_settings SET value = $1::jsonb WHERE key = 'company_pipeline'`, [JSON.stringify(storedCpRow.value)]);
+    else await pool.query(`DELETE FROM enrich_settings WHERE key = 'company_pipeline'`);
+  }
+  check("with the check off (the stored settings here), the other street's own row reads the record whole: the first street's search, by its row (as before the street rule)",
+    offB?.by_row === TA.rowId && offB?.found === 1 && offDates.has(TA.rowId) && offDates.has(TB.rowId), JSON.stringify({ offB, offDates: [...offDates] }));
+  check("with the check on: the first street's own row reads its search; the other street's own row reads none ('No general email search recorded for this company yet.', no date on the Companies tab)",
+    onA?.by_row === TA.rowId && onA?.found === 1 && /^General email last searched on .* by row \d+: 1 address found\. Not searched again before /.test(onA?.line ?? "") &&
+      onB?.searched_at === null && onB?.line === "No general email search recorded for this company yet." && onDates.has(TA.rowId) && !onDates.has(TB.rowId),
+    JSON.stringify({ onA, onB, onDates: [...onDates] }));
+  check("... and the row that took a deleted own row's company over reads that search as its company's, by the row that searched, deleted since",
+    onGone?.by_row === GA.rowId && onGone?.by_deleted === true && Boolean(onGone?.line?.includes(`by row ${GA.rowId} (deleted since): 1 address found.`)),
+    JSON.stringify(onGone));
 
   section("C13r. The Clay cell panel's line, through the cell route (read at display time)");
   const loader = routes();

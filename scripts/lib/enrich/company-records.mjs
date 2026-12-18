@@ -44,17 +44,26 @@
 // waited on longer, or a deadlock, makes the cell an error that is retried,
 // and the gate then keeps every paid step from running. Under the locks it
 // reads the row again (the bases changed: start again), reads the base's
-// records with their holders' rows, office cells and passing marks (BASE_READ),
-// and decideBase decides. Its writes (claims, compare-and-sets, drops, the
-// earlier rows' marks) must each change a row, else the base changed under it:
-// it reads again, at most 4 times. Then SETTLE (the records it keeps, its
-// mark), the queues (the duplicates of records given up, done, waiting or
-// error rows; the rows decideBase names, done or waiting only; recheck_at on a
-// running one), and the look at each locked base after the writes (baseCheck:
-// K moved to the one street's own row, or K's holder queued when its own pass
-// would change anything). A holder's office cell is read only when the holder
-// is not being worked; while K's holder is worked and its street can't be
-// told, this row is its duplicate for now and looks again (recheck_at).
+// records with their holders' rows, office cells and passing marks (BASE_READ:
+// never a rule-4 row's mark, BASE_ROW_MARK), and decideBase decides. Its writes
+// (claims, compare-and-sets, drops, the earlier rows' marks) must each change a
+// row, else the base changed under it: it reads again, at most 4 times. A
+// record taken from a deleted holder by compare-and-set takes that row's
+// recorded general email answers with it (C7, below). Then SETTLE (the
+// records it keeps, its mark), the queues (the
+// duplicates of records given up, done, waiting or error rows; the rows
+// decideBase names, done or waiting only; recheck_at on a running one), the
+// nudge of a no-place holder (a row that newly owns, below), and the look at
+// each locked base after the writes (baseCheck: K moved to the one street's
+// own row, or K's holder queued when its own pass would change anything). The
+// rows marked under K's holder's records are queued with it only when this
+// claim changed the base (a write, a record given up, its mark written,
+// changed or removed): a claim that changed nothing gives K's holder nothing
+// new to see, and queueing them anyway had a company's duplicates queue each
+// other for the whole of its own row's pass. A holder's office cell is read
+// only when the holder is not being worked; while K's holder is worked and its
+// street can't be told, this row is its duplicate for now and looks again
+// (recheck_at).
 //
 // The other forms keep the single-key claim, one or two small statements a
 // pass (no key: nothing; a split key K|r<row id>, and an ns1 key once rule 4
@@ -69,7 +78,9 @@
 //             is parked in error (or, on an older record, doesn't pass) and this
 //             row passes: then this row takes over by compare-and-set, and the
 //             earlier row is marked this row's duplicate and queued, so it marks
-//             itself (fix a); one parked in error stays parked (below)
+//             itself (fix a); one parked in error stays parked (below); a
+//             deleted one's recorded general email answers come with the
+//             record, in the same statement (C7, below)
 //   settle    one statement, only when something changed: the keys this row no
 //             longer has are given up (an office or name change, a row that
 //             stopped passing, a key it lost), and its mark is written, changed
@@ -79,9 +90,13 @@
 // in the row's state when it has one; ties by claim time, then row id) and is
 // its duplicate: marked under the bare base key when that row holds it too,
 // else under the record it found (a street's); only with none does it claim
-// its ns1 key. It never takes a placed row's key. A placed row that newly holds
-// its company queues the no-place row holding ns1|<name>|<site>, so that row
-// marks itself.
+// its ns1 key. It never takes a placed row's key, and it is no row of that
+// base: its mark never makes a street live (the base's reads leave out the
+// mark of a row whose office cell is done with no city or no state). A placed row
+// that newly holds its company queues the no-place row holding
+// ns1|<name>|<site>, so that row marks itself: inside the street rule's
+// transaction, so a failed queue fails the claim, which is tried again whole
+// (after its commit, the retry would find the company held and queue nobody).
 //
 // Takeovers and re-queues (should-fix a): the company must never be left with
 // no worked or listed row, whatever order the worker takes rows in. When a key
@@ -95,7 +110,12 @@
 // K holder (done or waiting) sits beside a street record another row holds: a
 // base can change with no claim running (a deletion, a street's last passing
 // row gone), so K's holder is queued when its own pass would change anything
-// (sweepBase). Held rows are never queued. A takeover queues the
+// (sweepBase). That look reads at most `limit` bases a sweep, in (client,
+// key) order, each sweep after the base the last one stopped at, back to the
+// first once a look comes to the end: every base is looked at in turn,
+// however many match (a fixed first `limit` read again each sweep would never
+// reach the rest). A failed look is counted and the sweep's other repairs go
+// on. Held rows are never queued. A takeover queues the
 // key's done or waiting rows only: a row parked in error, the earlier own row
 // it took the company from included, stays parked (marked the new own row's
 // duplicate) until a person retries it. So a company whose paid steps fail on
@@ -124,7 +144,14 @@
 // C7 (search-ledger.mjs) keys its records as before (one record per name,
 // city and state), so a record can hold the answers of different companies of
 // one base: another row's answer is taken only between rows with the same own
-// row here (the row holding a record, or the row its mark names).
+// row here (the row holding a record, or the row its mark names). The record
+// keeps one answer per search, so in a base with two or more live streets the
+// companies' answers take each other's place, and a company whose answer was
+// replaced searches again (and pays) inside the days. A deleted row has no own
+// row: when a claim takes its record by compare-and-set (a takeover, a
+// hand-over, K moved), its recorded answers are given to the new holder in the
+// same transaction (row_id the new holder, searched_by the deleted row), so the
+// company's next own row takes them rather than searching again (as 12-17 did).
 //
 // Contacts follow the company's own row (build stage 10, project-contacts.mjs):
 // a duplicate's General and People emails are listed under the row it is
@@ -310,6 +337,56 @@ const CLAIM = `INSERT INTO enrich_company_records (client_tag, key, row_id, pass
 const TAKE_OVER = `UPDATE enrich_company_records SET row_id = $3::bigint, passes = true, claimed_at = now()
                     WHERE client_tag = $1::text AND key = $2::text AND row_id = $4::bigint RETURNING claimed_at`;
 
+/**
+ * The statement giving a deleted row's recorded general email answers (C7, enrich_search_ledger: one record per company
+ * key) to the row that took its company record over: each answer naming the deleted row names the new holder
+ * (row_id), and keeps the row that searched (searched_by, kept through later moves). Under the street rule C7 takes
+ * another row's answer only within one own row, and a deleted row has none: without this the company's next own row
+ * would search again inside the days (12-17 took the answer). The compare-and-set from that row proves it was the
+ * company's own row. Text parameters named by the caller: the client, the key, the deleted row, the new holder, the
+ * record's kind.
+ *
+ * @param {{ tag: string, key: string, from: string, to: string, kind: string }} p
+ */
+const answersMovedSql = ({ tag, key, from, to, kind }) => `
+  UPDATE enrich_search_ledger l
+     SET answers = (SELECT jsonb_object_agg(x.k, CASE WHEN (x.v ->> 'row_id') = ${from}::bigint::text
+                                                      THEN x.v || jsonb_build_object('row_id', ${to}::bigint,
+                                                                                     'searched_by', coalesce(x.v -> 'searched_by', to_jsonb(${from}::bigint)))
+                                                      ELSE x.v END)
+                      FROM jsonb_each(l.answers) AS x(k, v))
+   WHERE l.kind = ${kind}::text AND l.client_tag = ${tag}::text AND l.key = ${key}::text
+     AND EXISTS (SELECT 1 FROM jsonb_each(l.answers) AS x(k, v) WHERE (x.v ->> 'row_id') = ${from}::bigint::text)`;
+
+// The street rule's claim, inside its transaction: $1 the client, $2 the base, $3 the deleted row, $4 the new holder,
+// $5 the record's kind.
+const ANSWERS_OF_GONE = answersMovedSql({ tag: "$1", key: "$2", from: "$3", to: "$4", kind: "$5" });
+
+// The single-key claim's takeover from a deleted holder: the record and that row's answers move in one statement. $1 the
+// client, $2 the key, $3 this row, $4 the deleted holder, $5 the record's kind.
+const TAKE_OVER_GONE = `
+  WITH t AS (
+    UPDATE enrich_company_records SET row_id = $3::bigint, passes = true, claimed_at = now()
+     WHERE client_tag = $1::text AND key = $2::text AND row_id = $4::bigint RETURNING claimed_at
+  ), a AS (${answersMovedSql({ tag: "$1", key: "$2", from: "$4", to: "$3", kind: "$5" })}
+     AND EXISTS (SELECT 1 FROM t)
+    RETURNING 1
+  )
+  SELECT claimed_at FROM t`;
+
+/**
+ * Gives a deleted row's recorded general email answers to the row that took its company record over (answersMovedSql;
+ * the backfill can call it inside its own transaction). Returns how many records changed (0 or 1).
+ *
+ * @param {Db} db
+ * @param {{ tag: string, key: string, from: string, to: string }} p  key: the company key (the base for the street rule)
+ * @returns {Promise<number>}
+ */
+export async function moveGoneRowAnswers(db, { tag, key, from, to }) {
+  const r = await db.query(ANSWERS_OF_GONE, [tagOf(tag), key, from, to, GENERAL_SEARCH_KIND]);
+  return r.rowCount ?? 0;
+}
+
 // The earlier own row, when its row is still there, is the new own row's duplicate.
 const MARK_EARLIER = `
   INSERT INTO enrich_company_duplicates AS d (row_id, client_tag, key, holder_row_id, passes)
@@ -320,7 +397,7 @@ const MARK_EARLIER = `
 
 // The keys this row no longer has ($3: the ones it keeps, none for an empty list) are given up, and its mark is written
 // ($4: the key it is a duplicate under, $5 its own row, $6 whether it passes), changed, or removed ($4 null). An
-// unchanged mark is not written again.
+// unchanged mark is not written again. marked: whether its mark was written, changed or removed.
 const SETTLE = `
   WITH rel AS (
     DELETE FROM enrich_company_records
@@ -340,23 +417,38 @@ const SETTLE = `
            IS DISTINCT FROM (EXCLUDED.client_tag, EXCLUDED.key, EXCLUDED.holder_row_id, EXCLUDED.passes)
     RETURNING 1
   )
-  SELECT coalesce((SELECT json_agg(json_build_array(client_tag, key)) FROM rel), '[]'::json) AS released`;
+  SELECT coalesce((SELECT json_agg(json_build_array(client_tag, key)) FROM rel), '[]'::json) AS released,
+         (EXISTS (SELECT 1 FROM unmark) OR EXISTS (SELECT 1 FROM mark)) AS marked`;
 
 /**
  * Gives up the keys this row no longer has, writes or removes its mark, and
- * queues the duplicates of every key given up.
+ * queues the duplicates of every key given up. marked: whether its mark was
+ * written, changed or removed (the street rule's claim reads it: did it change
+ * the base?).
  *
  * @param {Db} db
  * @param {{ id: string, tag: string, keep: string[], mark: { key: string, holder: string, passes: boolean } | null }} p
  *   keep: the keys this row keeps (the street rule's own row may keep two: its street's record and K)
- * @returns {Promise<Settled>}
+ * @returns {Promise<Settled & { marked: boolean }>}
  */
-async function settle(db, { id, tag, keep, mark }) {
+async function settleRow(db, { id, tag, keep, mark }) {
   const { rows: [r] } = await db.query(SETTLE, [id, tag, keep, mark?.key ?? null, mark?.holder ?? null, mark?.passes ?? false]);
   /** @type {Array<[string, string]>} */
   const released = Array.isArray(r?.released) ? r.released : [];
   const requeued = released.length ? await requeueKeyDuplicates(db, released, { except: [id] }) : { queued: 0, marked: 0 };
-  return { released: released.map((p) => p[1]), requeued };
+  return { released: released.map((p) => p[1]), requeued, marked: r?.marked === true };
+}
+
+/**
+ * settleRow, as a claim's result carries it (what was given up and queued).
+ *
+ * @param {Db} db
+ * @param {{ id: string, tag: string, keep: string[], mark: { key: string, holder: string, passes: boolean } | null }} p
+ * @returns {Promise<Settled>}
+ */
+async function settle(db, p) {
+  const { released, requeued } = await settleRow(db, p);
+  return { released, requeued };
 }
 
 /**
@@ -431,9 +523,24 @@ const ROW_READ = `
   UNION ALL
   SELECT d.client_tag, d.key FROM enrich_company_duplicates d WHERE d.row_id = $1::bigint`;
 
+/**
+ * The condition on a mark (d) that leaves out a rule-4 row's (the C6 review's CC5): a row with no city or state, joined by
+ * name and website, is marked under the record it matched, a street's record too, but is no row of K at that street:
+ * counted, its mark would keep a street live that no row of the base keeps. A rule-4 row is one whose office cell is
+ * done with no city or no state, as companyKeyOf reads them (a letter in the city, a letter or a digit in the state).
+ * Every other mark counts, a row in its first pass included (it has no office cell yet: the worker writes it after the
+ * claim): leaving those out made a street that only a new row keeps live (an adopted street's new duplicate) read as
+ * not live to every claim and look in that pass. So only a rule-4 row in its first pass is counted, a mark the claim
+ * writes under a holder that exists, is not in error and is at that street (its street live through it anyway). The
+ * backfill's base read uses the same condition.
+ */
+export const BASE_ROW_MARK = `NOT EXISTS (SELECT 1 FROM enrich_cells oc WHERE oc.row_id = d.row_id AND oc.column_key = 'office' AND oc.status = 'done'
+                    AND NOT (coalesce(oc.value #>> '{office,city}', '') ~* '[a-z]' AND coalesce(oc.value #>> '{office,state}', '') ~* '[a-z0-9]'))`;
+
 // A base's records (the bare key K, and [K|a, K|b): its street records), each with its holder's row, the holder's office
-// cell and up to two rows marked under it that pass and still exist (the reading row among them or not: two are enough
-// to tell whether a row other than any one row is so marked). $1 the client, $2 the base.
+// cell and up to two rows of the base marked under it that pass and still exist (the reading row among them or not: two
+// are enough to tell whether a row other than any one row is so marked; never a rule-4 row: BASE_ROW_MARK). $1 the
+// client, $2 the base.
 const BASE_READ = `
   WITH r AS (
     SELECT * FROM enrich_company_records WHERE client_tag = $1::text AND key = $2::text
@@ -443,7 +550,7 @@ const BASE_READ = `
   SELECT r.key, r.row_id::text AS row_id, r.passes, x.id IS NULL AS holder_gone, x.run_status,
          c.status AS office_status, c.value #>> '{office,street}' AS office_street,
          ARRAY(SELECT d.row_id::text FROM enrich_company_duplicates d JOIN enrich_rows y ON y.id = d.row_id
-                WHERE d.client_tag = r.client_tag AND d.key = r.key AND d.passes ORDER BY d.row_id LIMIT 2) AS passing_marks
+                WHERE d.client_tag = r.client_tag AND d.key = r.key AND d.passes AND ${BASE_ROW_MARK} ORDER BY d.row_id LIMIT 2) AS passing_marks
     FROM r
     LEFT JOIN enrich_rows x ON x.id = r.row_id
     LEFT JOIN enrich_cells c ON c.row_id = r.row_id AND c.column_key = 'office'
@@ -541,14 +648,18 @@ const plus = (/** @type {{ queued: number, marked: number }} */ a, /** @type {{ 
 
 /**
  * The street rule's claim, inside one transaction under the base locks (see the top of this file): this row's
- * decision on its base (decideBase), its writes, SETTLE, the queues, and the look at every locked base after them
- * (baseCheck). db must be a pool (connect): the transaction needs a client of its own.
+ * decision on its base (decideBase), its writes (a deleted holder's general email answers given to the row that took
+ * its record), SETTLE, the queues, the nudge of a no-place holder when this row newly owns, and the look at every
+ * locked base after them (baseCheck; the rows marked under K's holder's records are queued only when this claim changed
+ * the base). db must be a pool (connect): the transaction needs a client of its own.
  *
  * @param {Db & { connect?: () => Promise<any> }} db
- * @param {{ tag: string, id: string, base: string, st: string, pass: boolean }} p
- * @returns {Promise<{ decision: Decision, released: string[], requeued: { queued: number, marked: number } }>}
+ * @param {{ tag: string, id: string, base: string, st: string, pass: boolean, nudge?: ((c: Db) => Promise<number>) | null }} p
+ *   nudge: run on the transaction's client when this row newly owns (first, freed, took_over, took_from_wrong): how many
+ *   rows it queued
+ * @returns {Promise<{ decision: Decision, released: string[], requeued: { queued: number, marked: number }, nudged: number }>}
  */
-async function claimStreet(db, { tag, id, base, st, pass }) {
+async function claimStreet(db, { tag, id, base, st, pass, nudge = null }) {
   if (typeof db?.connect !== "function") throw new TypeError("the street rule's claim needs a pool: it runs in a transaction of its own");
   const own = { tag, base };
   /** The bases' ids in one text, to compare two reads. */
@@ -565,28 +676,44 @@ async function claimStreet(db, { tag, id, base, st, pass }) {
       await lockBases(c, bases);
       if (ids(touchedBases((await c.query(ROW_READ, [id])).rows, own)) !== ids(bases)) throw new BaseChanged("the row's bases changed while their locks were taken");
 
-      const d = decideBase(await readBase(c, { tag, base }), { id, st, passes: pass });
+      const snapshot = await readBase(c, { tag, base });
+      const d = decideBase(snapshot, { id, st, passes: pass });
       await applyWrites(c, tag, d.writes);
-      const s = await settle(c, { id, tag, keep: d.keep, mark: d.mark ? { key: d.mark.key, holder: d.mark.holder, passes: pass } : null });
+      // A record taken from a deleted holder (a takeover, a hand-over, K moved): that row's recorded general email answers
+      // go to the new holder (C7: a deleted row has no own row, so they would never be taken again).
+      const gone = new Set(snapshot.records.filter((x) => x.holderGone).map((x) => x.holder));
+      /** @type {Map<string, string>} */
+      const fromGone = new Map();
+      for (const w of d.writes) if (w.op === "cas" && gone.has(w.from) && !fromGone.has(w.from)) fromGone.set(w.from, w.to);
+      for (const [from, to] of fromGone) await c.query(ANSWERS_OF_GONE, [tag, base, from, to, GENERAL_SEARCH_KIND]);
+      const s = await settleRow(c, { id, tag, keep: d.keep, mark: d.mark ? { key: d.mark.key, holder: d.mark.holder, passes: pass } : null });
+      // Whether this claim changed the base: a write, a record given up, its mark written, changed or removed.
+      const changed = d.writes.length > 0 || s.released.length > 0 || s.marked;
       let requeued = s.requeued;
       if (d.queueKeys.length) {
         requeued = plus(requeued, await requeueKeyDuplicates(c, d.queueKeys.map((k) => [tag, k]), { except: [id], errorToo: false }));
       }
       if (d.queueRows.length) requeued = plus(requeued, await requeueRows(c, d.queueRows, { errorToo: false }));
       if (d.recheckSelf) await c.query(`UPDATE enrich_company_duplicates SET recheck_at = now() WHERE row_id = $1::bigint`, [id]);
+      // Before the commit: a queue that fails fails the claim, which is tried again whole (after it, the retry would find
+      // the company held and nudge nobody).
+      const nudged = d.kind === "own" && d.how !== "held" && nudge ? await nudge(c) : 0;
 
       // Each locked base as it now is: K moved to its one street's own row, or K's holder queued when its own pass would
-      // change anything (a base this row left included).
+      // change anything (a base this row left included). The rows marked under K's holder's records are queued with it
+      // only when this claim changed the base, or the look moved K: a claim that changed nothing gives K's holder nothing
+      // new to see (queueing them anyway had a company's duplicates queue each other for the whole of its own row's
+      // pass, each one's claim queueing the others).
       for (const b of bases) {
         const chk = baseCheck(await readBase(c, b), { id, st, passes: pass, mark: d.mark });
         await applyWrites(c, b.tag, chk.writes);
         if (chk.queueRows.length) requeued = plus(requeued, await requeueRows(c, chk.queueRows, { errorToo: false }));
-        if (chk.queueKeys.length) {
+        if (chk.queueKeys.length && (changed || chk.kind === "merge")) {
           requeued = plus(requeued, await requeueKeyDuplicates(c, chk.queueKeys.map((k) => [b.tag, k]), { except: chk.except ? [chk.except] : [], errorToo: false }));
         }
       }
       await c.query("COMMIT");
-      return { decision: d, released: s.released, requeued };
+      return { decision: d, released: s.released, requeued, nudged };
     } catch (e) {
       try {
         await c.query("ROLLBACK");
@@ -629,17 +756,19 @@ export async function claimCompanyRecord(db, { clientTag, rowId, company, city, 
     return { kind: "none", why: noKeyReason(input, lists) ?? "no company key.", ...s };
   }
   const site = k.site;
-  const nudge = () => (k.rule === "n1" ? nudgeNoPlaceHolder(db, { tag, id, company, domain, state, lists }) : Promise.resolve(0));
+  /** @type {(on: Db) => Promise<number>} */
+  const nudgeOn = (on) => (k.rule === "n1" ? nudgeNoPlaceHolder(on, { tag, id, company, domain, state, lists }) : Promise.resolve(0));
+  const nudge = () => nudgeOn(db);
   if ((k.rule === "n1" || k.rule === "s1") && !k.split) {
     const st = streetKey(street, { state: k.state });
     const home = homeKeyOf(k.key, st);
-    const { decision: d, released, requeued } = await claimStreet(db, { tag, id, base: k.key, st, pass });
+    // The nudge runs inside the claim's transaction (claimStreet: before its commit).
+    const { decision: d, released, requeued, nudged } = await claimStreet(db, { tag, id, base: k.key, st, pass, nudge: k.rule === "n1" ? nudgeOn : null });
     const settled = { released, requeued };
     if (d.kind === "duplicate" && d.mark) {
       return { kind: "duplicate", key: d.mark.key, rule: k.rule, site, holder: d.mark.holder, matched: "key", decision: d, ...settled };
     }
     if (d.kind !== "own") return { kind: "free", key: home, rule: k.rule, site, gaveUp: d.how === "gave_up", decision: d, ...settled };
-    const nudged = d.how === "held" ? 0 : await nudge();
     return { kind: "own", key: home, rule: k.rule, site, how: /** @type {any} */ (d.how), from: d.from, nudged, decision: d, ...settled };
   }
   if (k.rule === "ns1") {
@@ -677,7 +806,10 @@ export async function claimCompanyRecord(db, { clientTag, rowId, company, city, 
     if (r.holder === id) return pass ? own("held") : free(true);
     const why = r.holder_gone ? "gone" : r.holder_status === "error" ? "error" : r.holder_passes === false ? "fails" : null;
     if (why && pass) {
-      const t = await db.query(TAKE_OVER, [tag, k.key, id, r.holder]);
+      // A deleted holder's recorded general email answers move with its record, in the same statement (C7).
+      const t = r.holder_gone
+        ? await db.query(TAKE_OVER_GONE, [tag, k.key, id, r.holder, GENERAL_SEARCH_KIND])
+        : await db.query(TAKE_OVER, [tag, k.key, id, r.holder]);
       if (!t.rowCount) continue; // another row took it over first: read again
       if (!r.holder_gone) await db.query(MARK_EARLIER, [r.holder, tag, k.key, id, r.holder_passes === true]);
       const result = await own("took_over", { row: r.holder, why });
@@ -880,12 +1012,14 @@ const SPLIT_ROWS = `
 
 // The street rule's bases the sweep looks at (a base can change with no claim running: a deletion, a street's last
 // passing row gone): a bare n1 or s1 record of the clients on the switch, whose holder is done or waiting in a table
-// with the column, beside a street record of its base another row holds. $1 the clients, $2 the column, $3 how many.
+// with the column, beside a street record of its base another row holds; after the base the last look stopped at ($4
+// the client, $5 the base: null for the first), in (client, key) order. $1 the clients, $2 the column, $3 how many.
 const BASES = `
   SELECT r.client_tag, r.key AS base
     FROM enrich_company_records r
     JOIN enrich_rows x ON x.id = r.row_id AND x.run_status IN ('done', 'waiting')
    WHERE r.client_tag = ANY($1::text[])
+     AND ($4::text IS NULL OR (r.client_tag, r.key) > ($4::text, $5::text))
      AND r.key ~ '^(n1|s1)\\|[^|]+\\|[^|]+\\|[^|]+$'
      AND EXISTS (SELECT 1 FROM enrich_company_records s
                   WHERE s.client_tag = r.client_tag AND s.key >= (r.key || '|a') AND s.key < (r.key || '|b') AND s.row_id <> r.row_id)
@@ -893,12 +1027,13 @@ const BASES = `
    ORDER BY r.client_tag, r.key
    LIMIT $3`;
 
-// Those bases' records, in one statement, as BASE_READ reads one base. $1 the clients, $2 the bases (pairwise).
+// Those bases' records, in one statement, as BASE_READ reads one base (never a rule-4 row's mark: BASE_ROW_MARK). $1 the
+// clients, $2 the bases (pairwise).
 const BASES_READ = `
   SELECT b.client_tag, b.base, r.key, r.row_id::text AS row_id, r.passes, x.id IS NULL AS holder_gone, x.run_status,
          c.status AS office_status, c.value #>> '{office,street}' AS office_street,
          ARRAY(SELECT d.row_id::text FROM enrich_company_duplicates d JOIN enrich_rows y ON y.id = d.row_id
-                WHERE d.client_tag = r.client_tag AND d.key = r.key AND d.passes ORDER BY d.row_id LIMIT 2) AS passing_marks
+                WHERE d.client_tag = r.client_tag AND d.key = r.key AND d.passes AND ${BASE_ROW_MARK} ORDER BY d.row_id LIMIT 2) AS passing_marks
     FROM unnest($1::text[], $2::text[]) AS b(client_tag, base)
     CROSS JOIN LATERAL (
       SELECT * FROM enrich_company_records r0 WHERE r0.client_tag = b.client_tag AND r0.key = b.base
@@ -914,16 +1049,43 @@ const BASES_READ = `
 const SEARCH_COLUMNS = [FIRST_SEARCH, SECOND_SEARCH];
 
 /**
+ * Where the sweep's base look stopped (this process's: a restart starts from the first base): the next look reads the
+ * bases after it, so every base is looked at in turn however many match BASES (a fixed first `limit` read on every
+ * sweep would never reach the rest). Null: from the first.
+ * @type {{ tag: string, base: string } | null}
+ */
+let basesAfter = null;
+
+/** For tests: where the sweep's next base look starts (null: from the first), and a reset to the first. */
+export function sweepBasesState() {
+  return { after: basesAfter ? { ...basesAfter } : null };
+}
+export function resetSweepBasesState() {
+  basesAfter = null;
+}
+
+/**
  * The sweep's look at the street rule's bases (BASES): K's holder is queued when its own pass would change anything
- * (sweepBase: the base changed with no claim running). Returns the holders to queue.
+ * (sweepBase: the base changed with no claim running). Reads at most `limit` bases, after where the last look stopped
+ * (basesAfter). Returns the holders to queue, and how many bases it looked at.
  *
  * @param {Db} db
  * @param {{ tags: string[], limit: number }} p
+ * @returns {Promise<{ holders: string[], looked: number }>}
  */
 async function basesToQueue(db, { tags, limit }) {
-  const { rows: bases } = await db.query(BASES, [tags, DUPLICATE_COLUMN, Math.max(1, limit)]);
-  if (!bases.length) return [];
+  const lim = Math.max(1, limit);
+  const after = basesAfter;
+  const { rows: bases } = await db.query(BASES, [tags, DUPLICATE_COLUMN, lim, after?.tag ?? null, after?.base ?? null]);
+  // The next look starts after the last base of this one; a look that came to the end (fewer than its limit) starts the
+  // next from the first. Moved only once this look is read: a failed look is tried again from where it was.
+  const next = bases.length >= lim ? { tag: String(bases[bases.length - 1].client_tag), base: String(bases[bases.length - 1].base) } : null;
+  if (!bases.length) {
+    basesAfter = next;
+    return { holders: [], looked: 0 };
+  }
   const { rows } = await db.query(BASES_READ, [bases.map((b) => b.client_tag), bases.map((b) => b.base)]);
+  basesAfter = next;
   /** @type {Map<string, any[]>} */
   const byBase = new Map();
   for (const r of rows) {
@@ -944,7 +1106,7 @@ async function basesToQueue(db, { tags, limit }) {
     }
     if (look.queue && look.holder) out.push(look.holder);
   }
-  return out;
+  return { holders: out, looked: bases.length };
 }
 
 /**
@@ -962,7 +1124,10 @@ async function basesToQueue(db, { tags, limit }) {
  *   - the street rule's K holder (done or waiting) beside a street record
  *     another row holds, when its own pass would change anything (why.base:
  *     a base changed with no claim running, a deletion or a street's last
- *     passing row gone);
+ *     passing row gone): at most `limit` bases a sweep, each sweep after the
+ *     base the last one stopped at (bases: how many it looked at). A look
+ *     that fails (an error, the pool's query timeout) is counted (baseError)
+ *     and queues nothing: the repairs above are queued all the same;
  * and drops the marks of rows that are gone, for every client. Neither the
  * sweep nor a takeover queues a row parked in error because of its own row's
  * state (the sweep queues one only for a recheck_at mark, once), so a company
@@ -971,13 +1136,17 @@ async function basesToQueue(db, { tags, limit }) {
  *
  * @param {Db} db
  * @param {{ settings: { company_pipeline?: { duplicates?: { enabled?: boolean, tags?: string[] } } } | null, limit?: number }} opts
- * @returns {Promise<{ queued: number, cleared: number, gone: number, split: number, why: Record<string, number> }>}
+ * @returns {Promise<{ queued: number, cleared: number, gone: number, split: number, why: Record<string, number>, bases: number,
+ *   baseError: string | null }>}
  */
 export async function sweepCompanyDuplicates(db, { settings, limit = 5000 }) {
   const dup = settings?.company_pipeline?.duplicates;
   const tags = dup?.enabled === true && Array.isArray(dup.tags) ? [...new Set(dup.tags.map(tagOf).filter(Boolean))] : [];
   const g = await db.query(`DELETE FROM enrich_company_duplicates d WHERE NOT EXISTS (SELECT 1 FROM enrich_rows x WHERE x.id = d.row_id)`);
-  const out = { queued: 0, cleared: 0, gone: g.rowCount ?? 0, split: 0, why: /** @type {Record<string, number>} */ ({}) };
+  const out = {
+    queued: 0, cleared: 0, gone: g.rowCount ?? 0, split: 0, why: /** @type {Record<string, number>} */ ({}), bases: 0,
+    baseError: /** @type {string | null} */ (null),
+  };
   if (!tags.length) return out;
   const { rows } = await db.query(SWEEP, [tags, DUPLICATE_COLUMN, Math.max(1, limit)]);
   /** @type {Set<string>} */
@@ -1004,10 +1173,18 @@ export async function sweepCompanyDuplicates(db, { settings, limit = 5000 }) {
     if (!queue.has(r.row_id)) out.split++;
     queue.add(r.row_id);
   }
-  for (const holder of await basesToQueue(db, { tags, limit })) {
-    if (queue.has(holder)) continue;
-    queue.add(holder);
-    out.why.base = (out.why.base ?? 0) + 1;
+  // The street rule's base look on its own: a failed one (an error, the pool's query timeout) never stops the repairs
+  // above (takeovers, rechecks, splits), which are queued below all the same.
+  try {
+    const look = await basesToQueue(db, { tags, limit });
+    out.bases = look.looked;
+    for (const holder of look.holders) {
+      if (queue.has(holder)) continue;
+      queue.add(holder);
+      out.why.base = (out.why.base ?? 0) + 1;
+    }
+  } catch (e) {
+    out.baseError = msg(e);
   }
   if (clear.length) {
     const c = await db.query(`UPDATE enrich_company_duplicates SET recheck_at = NULL WHERE row_id = ANY($1::bigint[]) AND recheck_at IS NOT NULL`, [clear]);

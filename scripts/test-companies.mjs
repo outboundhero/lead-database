@@ -2305,10 +2305,13 @@ async function partD(routes, c) {
   }
   const dupChip = chips.find((x) => x.outcome === DUPLICATE_ROW_OUTCOME);
   const at = (o) => chips.findIndex((x) => x.outcome === o);
-  check("the chip 'Duplicate (same name, town and street)', with the street rule's hover (option B), for the outcome 'Duplicate of another row'",
+  check("the chip 'Duplicate (same name, town and street)', with the street rule's hover (option B: one live street, and the rows with no street a company " +
+    "of their own beside two or more; the no-name and no-place forms named), for the outcome 'Duplicate of another row'",
     dupChip?.label === "Duplicate (same name, town and street)" &&
       dupChip.title === "Another row of this client is the same company: the same name, city and state at the same street (a row with no street counts " +
-        "with the name's only street there). It makes no paid step. Opens these rows in the Clay section.",
+        "with the name's one live street there, a street with a row that passes the client's rules; with no live street, or two or more, the rows with " +
+        "no street are a company of their own; with no name, the same website, city and state; with no city or state, the same name and website). " +
+        "It makes no paid step. Opens these rows in the Clay section.",
     JSON.stringify(dupChip));
   check("... linked, like the template's own outcomes, to the Clay section's rows whose Outcome cell reads it (no row status, no noLink)",
     dupChip && !dupChip.noLink && !dupChip.status &&

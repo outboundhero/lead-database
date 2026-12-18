@@ -546,6 +546,8 @@ async function sweepDuplicates() {
       log(`duplicate rows: ${r.queued} queued again to check their company's own row${why ? ` (${why})` : ""}${r.split ? `, ${r.split} of a key a reviewer split` : ""}`);
     }
     if (r.gone) log(`duplicate rows: ${r.gone} mark(s) of deleted rows dropped`);
+    // The street rule's base look failed on its own (an error, the pool's query timeout): the other repairs were queued.
+    if (r.baseError) log(`duplicate rows: the street rule's look at the bases failed (the other repairs were queued): ${r.baseError}`);
   } catch (e) {
     // 42P01: enrich_company_duplicates is missing, so migration 164 is not applied yet.
     if (e?.code === "42P01") {
