@@ -9829,6 +9829,9 @@ and changes no outcome.
      all in the Companies table; a run of all three is refused while the client's People table lags (C6/C7's "The
      People tables' lag").
   7. **Go 6: the cap:** "AnyAPI" in the sheet's paid calls a day, 20 for the first day, then a working number.
+     Rows waiting for the cap count as rows still to work for C10's adds: once 2,000 of them wait in the client's
+     Companies table, its Clay adds (companies and people) wait too and move only as fast as the cap clears them
+     (nothing is lost or overspent), so pick a pilot client with no Clay add going.
   8. **Go 7: the switch for that client**, after the owner's written yes on the Facebook terms question: "Facebook
      emails" on, the client listed. On the first day read the first run records (HTTP status and lane); before the
      cap goes up, a person opens about 50 accepted pages in a browser and checks they are the location's.
