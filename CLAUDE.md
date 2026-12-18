@@ -3695,21 +3695,32 @@ The rules:
     12-16 count, before new leads and without the company-inferred ones): the
     dry run gives the number at run time. Undo the leads part before the
     2026-12-17 backfill's undo, which skips leads this one moved.
-- **Deploy (each step its own go):** 0. the push: nyc-spellings and
-  nyc-boroughs to main together (the web app deploys itself). 1. Migration 169
-  in the Supabase SQL editor: first its read-only md5 check (162's,
+- **Deploy (each step its own go):** 0. Tell the gmaps session: the places
+  feed is the web app's, so at the push it adds Staten Island to one client's
+  places (its version moves once). 1. Migration 169 in the Supabase SQL
+  editor: first its read-only md5 check (162's,
   `369112f47e5c59f8b90a4daafaf4b24c`), then the file (its end check rolls back
-  on any mismatch); read-backs and the back-out are in its comment. 2. Tell the
-  gmaps session (the feed adds Staten Island to one client's places, its
-  version moves once). 3. Deploy Latest Commit for every worker that runs
-  changed code: location-worker, enrich-worker, client-sync, targeting-worker,
-  topup-worker, backfill-worker (coverage, sharing and the database backfill
-  call `fn_entry_city_ids`, so 169 comes first); check that the next
-  location-worker run puts new "New York", NY leads with no ZIP on 5125771. 4.
-  The leads part: `--dry-run`, then `--apply --expect=N --undo-file=F`
-  off-peak (about 56 batches of 2,000). 5. The cache part, the same way (one
-  batch). 6. The registry part, the same way. 7. Coverage: the next client-sync
-  run (6-hourly) or a refresh. 8. Optional: re-run the old Outside office cells.
+  on any mismatch); read-backs and the back-out are in its comment. Safe with
+  the code running now, which calls only `fn_city_ids`: alone, 169 widens the
+  gate's New York City entry (the NYC client gains Staten Island's leads). 2.
+  The push: nyc-spellings and nyc-boroughs to main together (the web app
+  deploys itself). Never before 169: the web app's coverage
+  (`/api/clients/location-coverage`), a share job's preview and apply
+  (`/api/sharing/apply`) and the backfill page (`/api/sharing/backfill`) call
+  `fn_entry_city_ids`, and fail until it exists. 3. Deploy Latest Commit for
+  every worker that runs changed code: location-worker, enrich-worker,
+  client-sync, targeting-worker, topup-worker, backfill-worker (coverage,
+  sharing and the database backfill call `fn_entry_city_ids` there too); check
+  that the next location-worker run puts new "New York", NY leads with no ZIP
+  on 5125771. 4. The leads part: `--dry-run`, then
+  `--apply --expect=N --undo-file=F` off-peak (about 56 batches of 2,000). 5.
+  The cache part, the same way (3,593 rows: 2 batches of 2,000). 6. The
+  registry part, the same way. 7. Coverage: the next client-sync run
+  (6-hourly) or a refresh. 8. Optional: re-run the old Outside office cells.
+  Rolling back goes the other way round: tell gmaps, revert the code, then
+  undo the registry, cache and leads parts from their files while 169 is still
+  applied (each part refuses without it, and an NYC client keeps the moved
+  leads meanwhile), then 169's back-out.
 - **Tests:** test-client-location G (162) and H (169: applied twice, the table is
   `CITY_PARTS`, `fn_entry_city_ids`, the gate's text for an NYC entry included,
   excluded and with an excluded borough, eligibility conditions, server-only,
