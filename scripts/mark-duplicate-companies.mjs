@@ -24,15 +24,19 @@
 // street, the companies with no street where the name has two or more
 // streets, the names the 12-16 rule made one company that are now kept apart,
 // the rows in no company), the rows left to the live step (queued, running
-// or held; their office cell not done; left by the self-check, expected 0),
-// the riskiest merges (two or more websites of their own in one company;
-// listed rows folding into an own row with another website, or none; rows of
-// another company listed on a listing key a duplicate gives up), and the
-// contacts that would move to their company's own row (build stage 10:
-// General and People emails under the rows it would mark, how many are usable
-// and new, so promotable once the own row is listed, and how many are at the
-// duplicate's own website where the own row has another). Nothing is written
-// to the database.
+// or held; their office cell not done; the bases and keys left whole while a
+// row the scan can't judge holds one of their records, or would get one: a
+// row in its first pass, which has no summary yet, or one queued or being
+// worked; left by the self-check, expected 0), the records to claim, replace
+// (of them, those held by deleted rows, whose general email answers go to the
+// new holder) or drop, the riskiest merges (two or more websites of their own
+// in one company; listed rows folding into an own row with another website,
+// or none; rows of another company listed on a listing key a duplicate gives
+// up), and the contacts that would move to their company's own row (build
+// stage 10: General and People emails under the rows it would mark, how many
+// are usable and new, so promotable once the own row is listed, and how many
+// are at the duplicate's own website where the own row has another). Nothing
+// is written to the database.
 //
 // --review-out  writes the 50-group review file there (a CSV, one line per
 //               row: its street and street key, the company's record key in
@@ -47,7 +51,12 @@
 //               they change; --apply writes them to enrich_company_splits
 //               first. Any other word stops the run, with its line, and so
 //               does a file drawn before the street rule (no "company"
-//               column): exit 2, nothing written.
+//               column): exit 2, nothing written. With --client only those
+//               clients' lines are read (the others are counted, left out),
+//               and a line whose row has changed since the review (gone, its
+//               key, or its street: it is another company now, never
+//               compared with that one) is left out, named, the dry run and
+//               --apply alike.
 // --apply       only with the owner's go after the review. It refuses (exit 2)
 //               until the enrichment worker running lists company_records,
 //               general_search (the switch also lets a company's rows share
@@ -66,9 +75,12 @@
 //               error rows, each only when the live step's decision on its
 //               base as it now is says the same; a row being worked is left to
 //               the live step), moves each marked row's contacts under its own row,
-//               relists, and makes one catch-up pass. Nothing is deleted. Run it
-//               again about an hour later: it changes only rows finished in
-//               between.
+//               relists, and makes one catch-up pass; last it relists the rows
+//               whose listing is out of step with their contacts or their mark
+//               (a run stopped part way left them so). Nothing is deleted. Run
+//               it again about an hour later: it changes only rows finished in
+//               between; after a run that stopped or failed part way, run it
+//               again too (it puts the listings right).
 // --undo        switches the check off (for --client, those clients only),
 //               puts each untouched mark of this script back (its outcome and
 //               listing, no row queued, nothing paid), clears the rest and
@@ -77,9 +89,9 @@
 //               it was found under, queues each company's own row whose
 //               general email search holds another row's answer (with the
 //               check off a row keeps only its own: it searches for itself
-//               and may pay), and drops the clients' company records. The
-//               bulk write limit applies. --undo --dry-run counts what it
-//               would do.
+//               and may pay), drops the clients' company records and relists
+//               the rows whose listing is out of step. The bulk write limit
+//               applies. --undo --dry-run counts what it would do.
 // --client      only these clients (a careful first run; the tests).
 //
 // Env: DATABASE_URL. Exit 0 done, 2 refused or stopped, 1 failed.
@@ -90,8 +102,8 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATE_COLUMN } from "./lib/enrich/company-records.mjs";
 import {
-  applyBackfill, BACKFILL_NOTE, contactsToMove, copiedAnswerRows, dryRunLists, insideRepo, movedContacts, parseVerdicts, planClient, readRecords,
-  REVIEW_SEED, reviewCsv, reviewDetails, reviewSample, scanRows, totals, undoBackfill, withSplits,
+  applyBackfill, BACKFILL_NOTE, checkVerdicts, contactsToMove, copiedAnswerRows, dryRunLists, insideRepo, movedContacts, parseVerdicts, planClient,
+  readRecords, REVIEW_SEED, reviewCsv, reviewDetails, reviewSample, scanRows, totals, undoBackfill, verdictsOf, withSplits,
 } from "./lib/enrich/duplicate-backfill.mjs";
 import { checkHeadroom } from "./lib/enrich/headroom.mjs";
 import { GENERAL_SEARCH_CAPABILITY } from "./lib/enrich/search-ledger.mjs";
@@ -173,7 +185,9 @@ try {
     code = await dryRunOrApply();
   }
 } catch (e) {
-  console.error(`Failed: ${/** @type {any} */ (e)?.message ?? e}`);
+  // A write stopped part way (a lock waited on past its retries, a lost connection): what was committed stays, a run
+  // again writes no row twice and puts the listings right.
+  console.error(`Failed: ${/** @type {any} */ (e)?.message ?? e}${opts.apply || opts.undo ? " Run it again: it goes on from what was written." : ""}`);
   code = 1;
 } finally {
   await pool.end().catch(() => {});
@@ -190,8 +204,12 @@ async function dryRunOrApply() {
       console.log(`Stopped: the review file's verdicts can't all be read:\n  ${verdicts.bad.join("\n  ")}\nNothing written.`);
       return 2;
     }
+    // Only the --client clients' lines, in the dry run and in --apply alike.
+    const mine = verdictsOf(verdicts.splits, tags);
+    verdicts = { ...verdicts, splits: mine.splits };
     console.log(`The review file's verdicts: ${verdicts.splits.length} row split(s) (${verdicts.splits.filter((s) => s.why === "all different").length} for ` +
       "companies all different).");
+    if (mine.other) console.log(`  ${fmt(mine.other)} verdict line(s) of clients outside --client left out.`);
   }
   // A table is ready with the "Duplicate of" column and its street input (the street rule reads the row's street).
   const { rows: tables } = await pool.query(
@@ -203,7 +221,13 @@ async function dryRunOrApply() {
 
   if (!opts.apply) {
     const base = await dryRunLists(pool);
-    const lists = verdicts.splits.length ? withSplits(base, verdicts.splits) : base;
+    // The verdicts as --apply would write them: a line whose row has changed since the review is left out.
+    const fit = verdicts.splits.length ? await checkVerdicts(pool, verdicts.splits, { lists: base }) : { ok: [], skipped: [] };
+    if (fit.skipped.length) {
+      console.log(`  ${fmt(fit.skipped.length)} verdict line(s) whose row has changed since the review left out (--apply leaves them out too): ` +
+        `${fit.skipped.slice(0, 20).map((s) => `line ${s.line}: ${s.why}`).join("; ")}${fit.skipped.length > 20 ? "; ..." : ""}.`);
+    }
+    const lists = fit.ok.length ? withSplits(base, fit.ok) : base;
     console.log(`Shared websites counted now: ${fmt(base.sharedCounted)} domains used by more than 3 names (written nowhere).`);
     const scanned = await scanRows(pool, { tags, lists, onPage: (n) => (n > 0 && n % 50_000 === 0 ? console.log(`  read ${fmt(n)} rows...`) : undefined) });
     const records = await readRecords(pool, { tags });
@@ -227,16 +251,22 @@ async function dryRunOrApply() {
         `more streets; ${fmt(t.apart)} bases the 12-16 rule merged are now kept apart; ${fmt(t.free)} rows in no company (they don't pass the client's ` +
         "rules, and no row that does is in their company: never marked)."
     );
+    const busy = (t.busyBases ?? 0) + (t.busyKeys ?? 0);
+    const busyWords = busy
+      ? `; ${fmt(busy)} bases or keys left whole while a row in its first pass (no summary yet), queued or being worked holds one of their ` +
+        "records, or would be given one"
+      : "";
     console.log(
       `  Already marked: ${fmt(t.already)}. Left to the live step (they check themselves when worked): ${fmt(t.left?.queued)} queued, ` +
         `${fmt(t.left?.running)} running, ${fmt(t.left?.held)} held; ${fmt(t.noOffice)} rows whose office cell is not done` +
-        `${t.officeHeld ? ` (${fmt(t.officeHeld)} bases left whole: such a row holds one of their records)` : ""}; ${fmt(t.selfCheck)} rows left by the ` +
-        `self-check (expected 0)${t.selfCheckBases ? ` in ${fmt(t.selfCheckBases)} bases` : ""}. Groups with no row that passes the client's rules ` +
-        `(nothing marked): ${fmt(t.noOwnGroups)}. Rows with no company key: ${fmt(t.noKey)}.`
+        `${t.officeHeld ? ` (${fmt(t.officeHeld)} bases left whole: such a row holds one of their records)` : ""}${busyWords}; ` +
+        `${fmt(t.selfCheck)} rows left by the self-check (expected 0)${t.selfCheckBases ? ` in ${fmt(t.selfCheckBases)} bases` : ""}. ` +
+        `Groups with no row that passes the client's rules (nothing marked): ${fmt(t.noOwnGroups)}. Rows with no company key: ${fmt(t.noKey)}.`
     );
     console.log(
-      `  Company records: ${fmt(t.claims)} to claim, ${fmt(t.replaced)} to replace, ${fmt(t.releases)} to drop. Marked before but not a duplicate now ` +
-        `(queued to check again): ${fmt(t.stale)}.`
+      `  Company records: ${fmt(t.claims)} to claim, ${fmt(t.replaced)} to replace` +
+        `${t.fromGone ? ` (${fmt(t.fromGone)} held by deleted rows: their general email answers go to the new holder)` : ""}, ${fmt(t.releases)} to drop. ` +
+        `Marked before but not a duplicate now (queued to check again): ${fmt(t.stale)}.`
     );
     console.log(
       `  Riskiest merges: ${fmt(t.riskyGroups)} companies have two or more websites of their own (${fmt(t.riskyListed)} with two or more ` +
@@ -353,6 +383,10 @@ async function undo() {
     `(${fmt(r.restored)} of this script's, no row queued); ${fmt(r.queued)} rows marked by the worker queued again; ${fmt(r.records)} company records dropped.`);
   console.log(`${fmt(r.contacts)} contacts (${fmt(r.general)} general, ${fmt(r.people)} people) moved back under the rows they were found under.`);
   if (r.copied) console.log(`${fmt(r.copied)} company own rows whose general email search held another row's answer queued again (they search for themselves and may pay).`);
+  if (r.listings) {
+    console.log(`Listings checked: ${fmt(r.listings.relisted)} rows relisted (out of step with their contacts or their mark), ` +
+      `${fmt(r.listings.freedListed)} listed on a key no row held.`);
+  }
   if (r.busy) {
     console.log(`${fmt(r.busy)} rows were being worked and were left as they are: run --undo again in a few minutes.`);
     return 2;

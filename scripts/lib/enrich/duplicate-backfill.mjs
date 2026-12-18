@@ -17,7 +17,9 @@
 // with the lists the worker uses (keyLists: the shared sites, a reviewer's
 // splits) and its street by streetKey, so there is no SQL copy of either rule.
 // Rows not worked yet are left to the live step, and so is a row whose office
-// cell is not done (its street is not known).
+// cell is not done (its street is not known). A row in its first pass has no
+// summary until the pass ends (the worker writes it then), so the scan never
+// sees it, though its live claim may already hold a record: see "bases".
 //
 // The plan (planClient, pure; one client at a time, since keys never cross
 // clients), the live step's rules applied to the rows as they are:
@@ -33,18 +35,29 @@
 //             holder already (a live or earlier claim wins; for a street company
 //             with rows with no street, the street record's holder first, then
 //             K's) while that row is still a member, passes and is not in error;
-//             else, of the passing members, one not in error first, the listed
-//             one first (so as little as possible is unlisted), then the lowest
-//             row id. A street company with rows with no street holds K too.
-//             Every other member is marked under its own street's record (a row
-//             with no street under K). A base where a row whose office cell is
-//             not done holds a record is left whole to the live step.
+//             else, of the passing members, one not in error first, then a done
+//             one (a row waiting, queued or running has paid steps still to run:
+//             as the own row they would run, as a duplicate they are skipped),
+//             the listed one first (so as little as possible is unlisted), then
+//             the lowest row id. A street company with rows with no street holds
+//             K too. Every other member is marked under its own street's record
+//             (a row with no street under K). A base is left whole to the live
+//             step, which decides it when that row is worked (the catch-up and
+//             the next run look again), while a record of it is held by a row
+//             whose office cell is not done, by a row the scan did not see (in
+//             its first pass: the live claim gave it the record), or by a row
+//             queued or being worked (its summary is its last pass's), and
+//             while the plan would give a company to a row being worked (its
+//             claim may have run already in this pass, on what it is now). So
+//             a live claim the scan cannot judge always wins.
 //   self-check every planned row of a base that is not in error is decided again
 //             by decideBase against the planned records and marks: it must
 //             write nothing, keep the planned records and give the planned mark,
 //             else the base is left to the live step (expected never).
 //   splits    a split row (<key>|r<row id>, a reviewer's) is a company of its
-//             own, as before; the street is not read.
+//             own, as before; the street is not read. The no-place rows grouped
+//             on an ns1 key take their own row by the same order as a base's
+//             companies (not in error, done, listed, lowest id).
 //   rule 4    a row with no city or state joins the oldest company record of
 //             the same name and website, in its state when it has one, as the
 //             live lookup orders them: the record's claim time (the backfill's
@@ -67,11 +80,19 @@
 //             claim's): the base's records read again first, and a base whose
 //             records changed since the scan left to the live step and the
 //             catch-up; then the records the plan drops, then new ones (ON
-//             CONFLICT DO NOTHING) and holders replaced by compare-and-set. The
-//             other keys (split rows, rows with no city or state) as before: a
-//             record whose holder is no longer its key's own row is replaced,
-//             or dropped when the group has no passing row any more; a record
-//             held by a row the plan marks is given up.
+//             CONFLICT DO NOTHING) and holders replaced by compare-and-set. A
+//             record whose holder's row is deleted is replaced the same way,
+//             and that row's recorded general email answers (C7) go to the new
+//             holder in the same transaction, as the live claim gives them
+//             (company-records.mjs moveGoneRowAnswers: a deleted row has no own
+//             row, so they would never be taken again); a deleted holder's
+//             record the plan does not keep is dropped, and one of a base or
+//             key the plan does not write is left to the live step. The other
+//             keys (split rows, rows with no city or state) as before: a record
+//             whose holder is no longer its key's own row is replaced (a
+//             deleted holder's answers with it), or dropped when the group has
+//             no passing row any more; a record held by a row the plan marks is
+//             given up.
 //
 // A mark writes, in one short transaction per page (the page's bases locked as
 // the live claim locks them, then its rows locked FOR UPDATE SKIP LOCKED, done,
@@ -83,8 +104,13 @@
 //   - the "Duplicate of" cell: done, { row_id, key, rule, was, marked } (key: the
 //     record key), "Duplicate of row N", its note naming the own row, why they
 //     are one company (the street rule's words) and the outcome it had before
-//     ("was" is the Outcome cell's answer, for --undo; the live step keeps was
-//     and marked while the own row and key stay the same);
+//     ("was" is the Outcome cell's answer, for --undo; on a row marked before,
+//     whose Outcome cell already reads "Duplicate of another row", the was its
+//     "Duplicate of" cell kept; the live step keeps was and marked while the own
+//     row and key stay the same). A row whose Outcome reads "Duplicate of
+//     another row" with no was kept (the live step marked it first) is marked
+//     with neither was nor marked and a note that says so: its outcome before
+//     the check is not known, so --undo queues it, as it queues the live step's;
 //   - the Outcome cell, "Duplicate of another row", only on a done row that
 //     passes the client's rules and is not on the never-contact list (the line
 //     comes after the client's rules, so any other duplicate keeps its reason);
@@ -92,19 +118,34 @@
 //   - its contacts (build stage 10): each General and People row's summary
 //     found under it is put under the own row (enrich_contacts.company_row_id,
 //     moved_from the duplicate: followOwnRows), so the own row is listed and
-//     promoted with them and the duplicate's counts drop to 0;
-//   - relist(row), on a row that passes: a done row with that outcome as its
-//     base, a waiting or error row showing its status until it is worked again
-//     (never listed: a duplicate is never wanted); on any other row whose
-//     contacts moved, so its counts are right.
-// After each page the marked rows' contacts are followed once more (a contact
-// the worker wrote while the page's transaction held its row may have landed
-// under that row; projectContact also reads the marks again after its write),
-// then the rows other than the marked ones that lost contacts are relisted,
-// then the own rows that gained contacts or waited "Listed under another
-// row", then each listing key a listed duplicate gave up (relistFreedKey).
-// Nothing is deleted: rows, cells, contacts, General and People rows and leads
-// all stay.
+//     promoted with them and the duplicate's counts drop to 0.
+// The locks (the bases' and the rows') are held for those decisions and writes
+// only, a few statements: a live claim of those bases waits at most 5 s for its
+// lock, and the relists, one statement a row, would hold them for seconds from
+// a machine far from the database. After the page's commit, on the pool, each
+// tried again on a transient failure: the marked rows' contacts are followed
+// once more (a contact the worker wrote while the page's transaction held its
+// row may have landed under that row; projectContact also reads the marks again
+// after its write); relist(row) on each marked row that passes (a done row with
+// its outcome as its base, a waiting or error row showing its status until it
+// is worked again; never listed: a duplicate is never wanted) and on any other
+// marked row whose contacts moved, so its counts are right; then the rows other
+// than the marked ones that lost contacts; then the own rows that gained
+// contacts or waited "Listed under another row"; then each listing key a listed
+// duplicate gave up (relistFreedKey). Nothing is deleted: rows, cells,
+// contacts, General and People rows and leads all stay.
+//
+// The listings are checked last, after the catch-up (repairListing; --undo
+// too): a run stopped between a page's commit and its relists (Ctrl-C, a
+// crash, a lost connection) left rows listed, or counted, as before, and the
+// next run finds those rows marked already, so it would never relist them. It
+// relists every Companies row of the clients whose listing no longer matches
+// its contacts or its mark (a duplicate still listed; counts that are not its
+// contacts'; a done row whose Outcome cell and shown outcome disagree about
+// "Duplicate of another row"; never a row queued or being worked, whose pass
+// ends with its own relist), then offers each listing key no row lists to the
+// rows waiting "Listed under another row" on it. On rows that agree it writes
+// nothing.
 //
 // --undo switches the check off, puts each untouched mark of the backfill's
 // back (the Outcome cell's answer and the relist base: no row is queued, so
@@ -131,17 +172,21 @@
 // company out (a row split each, never a split of the whole key), so the claim,
 // this backfill and C7 all read them through companyKeyOf (enrich_company_splits).
 // parseVerdicts reads them back for --apply --verdicts, and refuses a file
-// drawn before the street rule (it has no "company" column).
+// drawn before the street rule (it has no "company" column). Each verdict
+// carries its line's company and street key: a verdict is written only while
+// its row is still in that base at the street the reviewer saw (a row that has
+// moved to another street since is another company now, never compared with
+// it), and the command reads only the lines of its --client clients.
 //
 // SET LOCAL only, never a session SET. Reads run in read-only transactions.
 
 import { companyKeyOf, isSplit, keyName, noPlaceRange, parseCompanyKey, siteProblem } from "./company-key.mjs";
 import { countSharedSites, keyLists, refreshSharedSites, resetKeyListsCache } from "./company-key-lists.mjs";
-import { addCompanySplit, BASE_LOCK_SPACE, DUPLICATE_COLUMN, savedRowId } from "./company-records.mjs";
+import { addCompanySplit, BASE_LOCK_SPACE, BASE_ROW_MARK, DUPLICATE_COLUMN, moveGoneRowAnswers, savedRowId } from "./company-records.mjs";
 import { baseSnapshot, checkPlan, decideBase, markShort, parseRecordKey, planBase, streetKey } from "./company-street.mjs";
 import { DUPLICATE_ROW_OUTCOME } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
-import { inTransaction, readOnly } from "./bulk-write.mjs";
+import { inTransaction, readOnly, transient } from "./bulk-write.mjs";
 import { followOwnRows, LISTED_WORDS, relist, relistFreedKey, relistLeft } from "./project-contacts.mjs";
 import { FIRST_SEARCH, SECOND_SEARCH } from "./search-ledger.mjs";
 import { normTag } from "./settings.mjs";
@@ -160,6 +205,8 @@ export const CHAIN_TOWNS = 3;
 const NO_PLACE_CANDIDATES = 200;
 /** The statuses a mark is written on: a row being worked, waiting its turn or held is left to the live step. */
 const MARKABLE = new Set(["done", "waiting", "error"]);
+/** A row queued or being worked: its summary is its last pass's, and its claim may run (or have run) on what it is now. */
+const BEING_WORKED = new Set(["queued", "running"]);
 /** The backfill's note starts so: --undo tells its untouched marks by it. */
 export const BACKFILL_NOTE = "Marked on ";
 /** What the "Duplicate of" step shows with the switch off (the engine's words). */
@@ -224,10 +271,17 @@ const intern = (/** @type {string | null} */ s) => {
  *   one planned company of two or more rows. key: its base (the review file's "key", what a verdict splits); company: its
  *   record key (K|a<street>, K, or an ns1 key); street: its street key ("" for none); streets: the base's live streets;
  *   noStreetRows: its rows with no street; risky: two or more websites of their own
- * @typedef {{ base: string, seen: Array<{ key: string, holder: string, passes: boolean }>,
- *   claims: Array<{ key: string, row: string, replace: string | null }>, releases: Array<{ key: string, holder: string }> }} BaseWrite
- *   one base's records as the plan writes them; seen: its records as the scan read them (a base whose records are no
- *   longer these is left)
+ * @typedef {{ clientTag: string, key: string, rowId: string, line: number, match: string, why?: "no" | "all different", company?: string,
+ *   street?: string }} Verdict
+ *   a reviewer's row split from a review file's line: key the base it takes the row out of; company the line's company
+ *   (its record key); street the line's street key (the row's street as the reviewer saw it, "" for none)
+ * @typedef {{ key: string, row: string, replace: string | null, gone?: boolean }} Claim
+ *   a record claimed for row (replace: the holder it is taken from by compare-and-set, null for a new record; gone: that
+ *   holder's row is deleted, so its recorded general email answers go to row in the same transaction)
+ * @typedef {{ base: string, seen: Array<{ key: string, holder: string, passes: boolean, gone: boolean }>,
+ *   claims: Claim[], releases: Array<{ key: string, holder: string }> }} BaseWrite
+ *   one base's records as the plan writes them; seen: its records as the scan read them, a deleted holder's included (a
+ *   base whose records are no longer these is left)
  */
 
 // ── The scan ────────────────────────────────────────────────────────────────
@@ -313,7 +367,8 @@ export async function scanRows(pool, { tags = null, lists, pageRows = SCAN_PAGE,
 
 /**
  * The company records of the clients (all when tags is null), by client
- * (gone: the holder's row is deleted; writeClaims drops those first).
+ * (gone: the holder's row is deleted; the plan takes such a record over by
+ * compare-and-set, with that row's answers, or drops it, or leaves it).
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {{ tags?: string[] | null }} [opts]
@@ -360,9 +415,14 @@ export function genericName(/** @type {unknown} */ company) {
   return Boolean(cleaned) && (cleaned.length <= 4 || words.every((w) => GENERIC_WORDS.has(w)));
 }
 
-/** The own row's order among a group's passing rows: not in error, listed, lowest id. */
+/**
+ * The own row's order among a split or ns1 group's passing rows, as planBase orders a base's (company-street.mjs): not in
+ * error, then done (a row waiting, queued or running has paid steps still to run: as the own row they would run, as a
+ * duplicate they are skipped, so a done row that has paid already is preferred), then listed, then the lowest id.
+ */
 function ownOrder(/** @type {Row} */ a, /** @type {Row} */ b) {
-  return (a.status === "error" ? 1 : 0) - (b.status === "error" ? 1 : 0) || (a.listed ? 0 : 1) - (b.listed ? 0 : 1) || a.n - b.n;
+  return (a.status === "error" ? 1 : 0) - (b.status === "error" ? 1 : 0) || (a.status === "done" ? 0 : 1) - (b.status === "done" ? 0 : 1) ||
+    (a.listed ? 0 : 1) - (b.listed ? 0 : 1) || a.n - b.n;
 }
 
 /** A base's key in the record key's space: the base of a street record or of a bare unsplit n1 or s1 key, else null. */
@@ -407,22 +467,36 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
     }
   }
 
-  // The records as they stand (a deleted holder's left out: writeClaims drops those first), a base's (K and its street
-  // records) by base, the other keys' by key.
+  // The records as they stand, a base's (K and its street records) by base, the other keys' by key; a deleted holder's
+  // apart (gone: the plan takes such a record over by compare-and-set, with that row's answers, or drops it).
   /** @type {Map<string, Map<string, Rec>>} */
   const baseRecs = new Map();
+  /** @type {Map<string, Map<string, Rec>>} */
+  const baseGone = new Map();
   /** @type {Map<string, Rec>} */
   const otherRecs = new Map();
+  /** @type {Map<string, Rec>} */
+  const otherGone = new Map();
   for (const [key, rec] of recs) {
-    if (rec.gone) continue;
     const base = baseOfRecord(key);
-    if (!base) otherRecs.set(key, rec);
+    if (!base) (rec.gone ? otherGone : otherRecs).set(key, rec);
     else {
-      const m = baseRecs.get(base);
+      const into = rec.gone ? baseGone : baseRecs;
+      const m = into.get(base);
       if (m) m.set(key, rec);
-      else baseRecs.set(base, new Map([[key, rec]]));
+      else into.set(base, new Map([[key, rec]]));
     }
   }
+  /** A base's records as the scan read them, a deleted holder's included (writeClaims compares them with the base now). */
+  const seenOf = (/** @type {string} */ base) =>
+    [...(baseRecs.get(base) ?? []), ...(baseGone.get(base) ?? [])].map(([key, rec]) => ({ key, holder: rec.row_id, passes: rec.passes, gone: rec.gone === true }));
+  // A record the scan can't judge (the review's C-01): its holder was not scanned (a row in its first pass has no summary
+  // until the pass ends, though its live claim holds the record) or is queued or being worked (its summary is its last
+  // pass's). Its live claim wins: what holds such a record is left to the live step.
+  const unseenHolder = (/** @type {Rec} */ rec) => {
+    const h = byId.get(rec.row_id);
+    return !h || BEING_WORKED.has(h.status);
+  };
 
   // The bases, each planned by the street rule (planBase) and checked by its decision (checkPlan).
   /** @type {Map<string, { rows: Row[], plan: ReturnType<typeof planBase>, had: Map<string, Rec> }>} */
@@ -432,6 +506,8 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
   let selfCheck = 0;
   let selfCheckBases = 0;
   let officeHeld = 0;
+  /** @type {Set<string>} the bases left whole while a row the scan can't judge holds, or would get, one of their records */
+  const busyBaseKeys = new Set();
   for (const [base, brows] of byBase) {
     const had = baseRecs.get(base) ?? new Map();
     // A row of the base whose office cell is not done holds one of its records: its street is not known, so the live step
@@ -441,8 +517,23 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
       leftBases.add(base);
       continue;
     }
+    // A row the scan can't judge holds one: dropping or moving that record would hand the company to a row of the scan,
+    // queued as no longer a duplicate, which would pay again.
+    if ([...had.values()].some(unseenHolder)) {
+      busyBaseKeys.add(base);
+      leftBases.add(base);
+      continue;
+    }
     const planRows = brows.map((r) => ({ id: r.id, key: base, st: /** @type {string} */ (r.st), passes: r.passes, status: r.status, listed: r.listed }));
     const plan = planBase(planRows, had);
+    // The plan gives a company to a row being worked (none of the base's records is its: it would get a new one): its
+    // claim may have run already in this pass, on what it is now, which the record would not follow (a row that ends
+    // the pass failing would hold a record that says it passes).
+    if (plan.companies.some((c) => byId.get(c.own)?.status === "running")) {
+      busyBaseKeys.add(base);
+      leftBases.add(base);
+      continue;
+    }
     const bad = checkPlan(planRows, plan);
     if (bad.length) {
       selfCheck += bad.length;
@@ -457,20 +548,21 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
   for (const { plan } of planned.values()) for (const c of plan.companies) for (const id of c.members) companyOfRow.set(id, c.key);
 
   // A base with records and no planned row (its rows moved, were split or are gone): a record whose holder is a row of
-  // another key now is dropped; the rest (a holder not scanned, or a row of this base whose office cell is not done)
-  // stay as they are.
+  // another key now is dropped; the rest (a row of this base whose office cell is not done) stay as they are, and so
+  // does the whole base while a row the scan can't judge holds one of them. A deleted holder's record stays (the live
+  // step takes it over, with that row's answers, when a row of the base is worked).
   /** @type {BaseWrite[]} */
   const baseWrites = [];
   /** @type {Map<string, Map<string, Rec>>} the records that stay, of the bases not planned */
   const staying = new Map();
   for (const [base, had] of baseRecs) {
     if (planned.has(base)) continue;
-    if (leftBases.has(base)) {
+    if (leftBases.has(base) || [...had.values()].some(unseenHolder)) {
       staying.set(base, had);
       continue;
     }
     /** @type {BaseWrite} */
-    const w = { base, seen: [...had].map(([key, rec]) => ({ key, holder: rec.row_id, passes: rec.passes })), claims: [], releases: [] };
+    const w = { base, seen: seenOf(base), claims: [], releases: [] };
     const kept = new Map();
     for (const [key, rec] of had) {
       const h = byId.get(rec.row_id);
@@ -481,17 +573,29 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
     if (kept.size) staying.set(base, kept);
   }
 
-  // The split rows' own rows (the no-place rows' come after rule 4): as before.
-  /** @type {Map<string, { own: Row | null, rec: Rec | null, at: number }>} */
+  // The split rows' own rows (the no-place rows' come after rule 4): as before, but a key a row the scan can't judge holds,
+  // or that would go to a row being worked, is left to the live step (left), as a base is.
+  /** @type {Map<string, { own: Row | null, rec: Rec | null, at: number, left?: boolean }>} */
   const owns = new Map();
+  let busyKeys = 0;
   const choose = (/** @type {{ key: string, rows: Row[] }} */ g) => {
     const rec = otherRecs.get(g.key) ?? null;
+    if (rec && unseenHolder(rec)) {
+      owns.set(g.key, { own: null, rec, at: rec.at, left: true });
+      busyKeys++;
+      return;
+    }
     const holder = rec ? byId.get(rec.row_id) : undefined;
     if (rec && holder && holder.key === g.key && holder.passes) {
       owns.set(g.key, { own: holder, rec, at: rec.at });
       return;
     }
     const own = g.rows.filter((r) => r.passes).sort(ownOrder)[0] ?? null;
+    if (own?.status === "running") {
+      owns.set(g.key, { own: null, rec, at: claimAt, left: true });
+      busyKeys++;
+      return;
+    }
     owns.set(g.key, { own, rec, at: claimAt });
   };
   for (const g of groups.values()) choose(g);
@@ -548,30 +652,38 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
   }
   for (const g of groups.values()) if (g.rule === "ns1" && !owns.has(g.key)) choose(g);
 
-  // Claims, and records that no longer stand: each planned base's, key by key, under its lock (writeClaims) ...
+  // Claims, and records that no longer stand: each planned base's, key by key, under its lock (writeClaims). A deleted
+  // holder's record the plan keeps is taken over by compare-and-set (gone: its answers go with it), else dropped ...
   for (const [base, { plan, had }] of planned) {
+    const gone = baseGone.get(base) ?? new Map();
     /** @type {BaseWrite} */
-    const w = { base, seen: [...had].map(([key, rec]) => ({ key, holder: rec.row_id, passes: rec.passes })), claims: [], releases: [] };
-    for (const [key, rec] of had) if (!plan.records.has(key)) w.releases.push({ key, holder: rec.row_id });
+    const w = { base, seen: seenOf(base), claims: [], releases: [] };
+    for (const [key, rec] of [...had, ...gone]) if (!plan.records.has(key)) w.releases.push({ key, holder: rec.row_id });
     for (const [key, rec] of plan.records) {
       const old = had.get(key);
-      if (!old) w.claims.push({ key, row: rec.holder, replace: null });
-      else if (old.row_id !== rec.holder || !old.passes) w.claims.push({ key, row: rec.holder, replace: old.row_id });
+      const dead = gone.get(key);
+      if (old) {
+        if (old.row_id !== rec.holder || !old.passes) w.claims.push({ key, row: rec.holder, replace: old.row_id });
+      } else if (dead) w.claims.push({ key, row: rec.holder, replace: dead.row_id, gone: true });
+      else w.claims.push({ key, row: rec.holder, replace: null });
     }
     if (w.claims.length || w.releases.length) baseWrites.push(w);
   }
-  // ... and the other keys' as before.
-  /** @type {Array<{ key: string, row: string, replace: string | null }>} */
+  // ... and the other keys' as before (a deleted holder's record taken over the same way).
+  /** @type {Claim[]} */
   const claims = [];
   /** @type {Array<{ key: string, holder: string }>} */
   const releases = [];
   for (const g of groups.values()) {
-    const o = /** @type {{ own: Row | null, rec: Rec | null }} */ (owns.get(g.key));
-    if (o.own && (!o.rec || o.rec.row_id !== o.own.id)) claims.push({ key: g.key, row: o.own.id, replace: o.rec ? o.rec.row_id : null });
-    else if (!o.own && o.rec) releases.push({ key: g.key, holder: o.rec.row_id });
+    const o = /** @type {{ own: Row | null, rec: Rec | null, left?: boolean }} */ (owns.get(g.key));
+    if (o.left) continue;
+    const dead = o.rec ? null : otherGone.get(g.key) ?? null;
+    if (o.own && (!o.rec || o.rec.row_id !== o.own.id)) {
+      claims.push(dead ? { key: g.key, row: o.own.id, replace: dead.row_id, gone: true } : { key: g.key, row: o.own.id, replace: o.rec ? o.rec.row_id : null });
+    } else if (!o.own && o.rec) releases.push({ key: g.key, holder: o.rec.row_id });
   }
   for (const [key, rec] of otherRecs) {
-    if (groups.has(key)) continue;
+    if (groups.has(key) || unseenHolder(rec)) continue;
     const holder = byId.get(rec.row_id);
     if (holder && holder.key !== key) releases.push({ key, holder: rec.row_id });
   }
@@ -642,6 +754,7 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
     }
   }
   for (const g of groups.values()) {
+    if (owns.get(g.key)?.left) continue;
     const own = owns.get(g.key)?.own ?? null;
     if (!own) {
       if (g.rows.length > 1) noOwn++;
@@ -673,14 +786,17 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
     const name = parseCompanyKey(m.key)?.name;
     m.chain = Boolean(name) && (towns.get(/** @type {string} */ (name))?.size ?? 0) >= CHAIN_TOWNS;
   }
-  // Marked earlier, not a duplicate now: the live step looks again.
-  const stale = rows.filter((r) => (r.mark || r.dupOf) && !wanted.has(r.id));
+  // Marked earlier, not a duplicate now: the live step looks again. Not the rows of a base or key left to the live step
+  // because a row the scan can't judge holds it, or would: their marks are that live claim's.
+  /** @type {Set<string>} */
+  const busy = new Set([...busyBaseKeys, ...[...owns].filter(([, o]) => o.left).map(([k]) => k)]);
+  const stale = rows.filter((r) => (r.mark || r.dupOf) && !wanted.has(r.id) && !(r.key && busy.has(r.key)));
   // A record of another key held by a row the plan marks (a no-place row that now joins a placed own row, say) is given
-  // up, as the live step gives it up when the row is marked.
+  // up, as the live step gives it up when the row is marked (never one a row the scan can't judge holds).
   const claimed = new Set(claims.map((c) => c.key));
   const released = new Set(releases.map((x) => x.key));
   for (const [key, rec] of otherRecs) {
-    if (wanted.has(rec.row_id) && !claimed.has(key) && !released.has(key)) releases.push({ key, holder: rec.row_id });
+    if (wanted.has(rec.row_id) && !claimed.has(key) && !released.has(key) && !unseenHolder(rec)) releases.push({ key, holder: rec.row_id });
   }
 
   // What the listing loses and gains (the review's counts): each listed duplicate's listing key is given up; the own row
@@ -721,10 +837,11 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
       noPlaceMatched: matched.length, noPlaceGrouped: [...groups.values()].filter((g) => g.rule === "ns1" && owns.get(g.key)?.own).reduce((n, g) => n + g.rows.length - 1, 0),
       left, claims: claims.filter((c) => !c.replace).length + baseClaims.filter((c) => !c.replace).length,
       replaced: claims.filter((c) => c.replace).length + baseClaims.filter((c) => c.replace).length,
+      fromGone: claims.filter((c) => c.gone).length + baseClaims.filter((c) => c.gone).length,
       releases: releases.length + baseWrites.reduce((n, w) => n + w.releases.length, 0), stale: stale.length,
       riskyGroups: merges.filter((g) => g.risky).length, riskyListed: merges.filter((g) => g.risky && g.listedRows >= 2).length,
       unlisted, unlistedOwnOtherSite, unlistedOwnNoSite, relistOwn, relistOther,
-      bases: planned.size, ...street, selfCheck, selfCheckBases, noOffice, officeHeld,
+      bases: planned.size, ...street, selfCheck, selfCheckBases, noOffice, officeHeld, busyBases: busyBaseKeys.size, busyKeys,
     },
   };
 }
@@ -1043,11 +1160,12 @@ const ALL_DIFFERENT = new Set(["all different", "split all", "none the same", "n
  * they are); blank or "yes" changes nothing. A file without the "company"
  * column was drawn before the street rule and is refused whole (PRE_RULE_FILE).
  * Any other word, or a line whose client, key, company or row is not one the
- * file writes, is refused with its line, so nothing is guessed.
+ * file writes, is refused with its line, so nothing is guessed. Each split
+ * carries its line's company and street key (the street the reviewer saw):
+ * writeVerdicts writes it only while its row is still there (checkVerdicts).
  *
  * @param {string} csv
- * @returns {{ splits: Array<{ clientTag: string, key: string, rowId: string, line: number, match: string, why: "no" | "all different" }>,
- *   bad: string[] }}
+ * @returns {{ splits: Verdict[], bad: string[] }}
  */
 export function parseVerdicts(csv) {
   const [head, ...rows] = parseCsv(csv);
@@ -1056,10 +1174,11 @@ export function parseVerdicts(csv) {
   const missing = need.filter((c) => at(c) < 0);
   if (missing.length) return { splits: [], bad: [`the file lacks the column(s) ${missing.join(", ")}`] };
   if (at("company") < 0) return { splits: [], bad: [PRE_RULE_FILE] };
+  if (at("street_key") < 0) return { splits: [], bad: ["the file lacks the column(s) street_key"] };
   const cell = (/** @type {string[]} */ r, /** @type {string} */ c) => (r[at(c)] ?? "").trim();
   const lines = rows.map((r, i) => ({
     line: i + 2, v: cell(r, "your_verdict").toLowerCase().replace(/\s+/g, " ").replace(/[.!]$/, ""), tag: normTag(r[at("client")]),
-    key: cell(r, "key"), company: cell(r, "company"), row: cell(r, "row_id"), match: cell(r, "match"),
+    key: cell(r, "key"), company: cell(r, "company"), row: cell(r, "row_id"), match: cell(r, "match"), street: cell(r, "street_key"),
   }));
   /** A line as the file writes it: its key a base (never a split), its company that base or one of its street records, a saved row. */
   const valid = (/** @type {typeof lines[number]} */ l) => {
@@ -1089,9 +1208,23 @@ export function parseVerdicts(csv) {
     const k = `${l.tag}|${l.key}|${l.row}`;
     if (seen.has(k)) continue;
     seen.add(k);
-    splits.push({ clientTag: l.tag, key: l.key, rowId: l.row, line: l.line, match: l.match, why });
+    splits.push({ clientTag: l.tag, key: l.key, rowId: l.row, line: l.line, match: l.match, why, company: l.company, street: l.street });
   }
   return { splits, bad };
+}
+
+/**
+ * The verdicts of some clients only (the command's --client: a file's lines of other clients are left out, in the dry
+ * run and in --apply alike); all of them when tags is null or empty.
+ *
+ * @param {Verdict[]} splits
+ * @param {string[] | null} tags
+ */
+export function verdictsOf(splits, tags) {
+  if (!tags?.length) return { splits, other: 0 };
+  const want = new Set(tags.map(normTag));
+  const mine = splits.filter((s) => want.has(normTag(s.clientTag)));
+  return { splits: mine, other: splits.length - mine.length };
 }
 
 /**
@@ -1116,26 +1249,32 @@ export function withSplits(lists, splits) {
 }
 
 /**
- * Writes the reviewer's splits (addCompanySplit, which also queues the rows
- * it concerns, and takes a row taken out of its company out of the company's
- * general email record). A row split is written only while the row is still
- * in that base (its own key's base, whatever its street: a split takes a row
- * out of its base; a row matched by name and website, under the own row's),
- * so a verdict on a row that has changed since the review is left out.
+ * The reviewer's splits that still fit the rows as they are now (read only;
+ * the dry run shows them, writeVerdicts writes them). A row split fits while
+ * its row is still the line's client's and in the line's base (its own key's
+ * base; a row matched by name and website, under the own row's) and, on a
+ * base of the street rule, at the street the reviewer saw (the line's street
+ * key; its done office cell's street now): a row that has moved to another
+ * street since is another company now, which the reviewer never compared, so
+ * its line is left out (a split would make it a company of its own, and it
+ * would pay). skipped: the lines left out, with why.
  *
- * @param {Db & { connect: () => Promise<any> }} pool
- * @param {Array<{ clientTag: string, key: string, rowId: string, line: number, match: string }>} splits
+ * @param {Db} pool
+ * @param {Verdict[]} splits
  * @param {{ lists: KeyLists }} opts
- * @returns {Promise<{ added: number, kept: number, skipped: Array<{ line: number, why: string }> }>}
+ * @returns {Promise<{ ok: Verdict[], skipped: Array<{ line: number, why: string }> }>}
  */
-export async function writeVerdicts(pool, splits, { lists }) {
-  const out = { added: 0, kept: 0, skipped: /** @type {Array<{ line: number, why: string }>} */ ([]) };
+export async function checkVerdicts(pool, splits, { lists }) {
+  /** @type {{ ok: Verdict[], skipped: Array<{ line: number, why: string }> }} */
+  const out = { ok: [], skipped: [] };
   const ids = splits.filter((s) => s.rowId !== "0").map((s) => s.rowId);
   const rows = ids.length
     ? (await pool.query(
         `SELECT e.row_id::text AS id, e.client_tag, e.company, e.city, e.state,
-                (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'domain' AND c.status = 'done') AS domain_input
-           FROM enrich_companies e WHERE e.row_id = ANY($1::bigint[])`,
+                (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'domain' AND c.status = 'done') AS domain_input,
+                o.status AS office_status, o.value #>> '{office,street}' AS office_street
+           FROM enrich_companies e LEFT JOIN enrich_cells o ON o.row_id = e.row_id AND o.column_key = 'office'
+          WHERE e.row_id = ANY($1::bigint[])`,
         [ids]
       )).rows
     : [];
@@ -1154,8 +1293,34 @@ export async function writeVerdicts(pool, splits, { lists }) {
           out.skipped.push({ line: s.line, why: "the row's company key has changed since the review" });
           continue;
         }
+        if ((k.rule === "n1" || k.rule === "s1") && typeof s.street === "string") {
+          const st = r.office_status === "done" ? streetKey(r.office_street, { state: k.state }) : null;
+          if (st !== s.street) {
+            out.skipped.push({ line: s.line, why: st === null ? "the row's street is not known now (its office cell is not done)" : "the row's street has changed since the review" });
+            continue;
+          }
+        }
       }
     }
+    out.ok.push(s);
+  }
+  return out;
+}
+
+/**
+ * Writes the reviewer's splits that still fit the rows (checkVerdicts):
+ * addCompanySplit, which also queues the rows it concerns, and takes a row
+ * taken out of its company out of the company's general email record.
+ *
+ * @param {Db & { connect: () => Promise<any> }} pool
+ * @param {Verdict[]} splits
+ * @param {{ lists: KeyLists }} opts
+ * @returns {Promise<{ added: number, kept: number, skipped: Array<{ line: number, why: string }> }>}
+ */
+export async function writeVerdicts(pool, splits, { lists }) {
+  const { ok, skipped } = await checkVerdicts(pool, splits, { lists });
+  const out = { added: 0, kept: 0, skipped };
+  for (const s of ok) {
     const a = await addCompanySplit(pool, { clientTag: s.clientTag, key: s.key, rowId: s.rowId, note: `review file, line ${s.line}` });
     if (a.added) out.added++;
     else out.kept++;
@@ -1257,12 +1422,14 @@ const BASE_RECORDS_SQL = `
     LEFT JOIN enrich_rows x ON x.id = r.row_id`;
 
 // The same read as the live claim's (BASE_READ): the holders' rows and office cells, and up to two rows marked under
-// each key with passes (their rows there), so decideBase knows exactly whether a row other than the deciding one is.
+// each key with passes (their rows there), so decideBase knows exactly whether a row other than the deciding one is;
+// never a rule-4 row's mark (BASE_ROW_MARK: a row with no city or state is no row of the base, so its mark never makes a
+// street live).
 const BASE_READ_SQL = `
   SELECT b.base, r.key, r.row_id::text AS row_id, r.passes, x.id IS NULL AS holder_gone, x.run_status,
          o.status AS office_status, o.value #>> '{office,street}' AS office_street,
          ARRAY(SELECT d.row_id::text FROM enrich_company_duplicates d JOIN enrich_rows y ON y.id = d.row_id
-                WHERE d.client_tag = $1::text AND d.key = r.key AND d.passes ORDER BY d.row_id LIMIT 2) AS passing_marks
+                WHERE d.client_tag = $1::text AND d.key = r.key AND d.passes AND ${BASE_ROW_MARK} ORDER BY d.row_id LIMIT 2) AS passing_marks
     FROM unnest($2::text[]) AS b(base)
     CROSS JOIN LATERAL (
       SELECT key, row_id, passes FROM enrich_company_records WHERE client_tag = $1::text AND key = b.base
@@ -1288,37 +1455,64 @@ async function readBases(c, tag, bases) {
   return new Map([...by].map(([b, rows]) => [b, baseSnapshot(b, rows, { state: parseCompanyKey(b)?.state ?? null })]));
 }
 
-/** A base's records read now are the ones the plan read: the same keys, holders and passes, and no holder gone since. */
+/** A base's records read now are the ones the plan read: the same keys, holders and passes, and the same holders deleted. */
 function sameRecords(/** @type {any[]} */ now, /** @type {BaseWrite["seen"]} */ seen) {
-  if (now.length !== seen.length || now.some((x) => x.gone)) return false;
+  if (now.length !== seen.length) return false;
   const m = new Map(seen.map((x) => [x.key, x]));
-  return now.every((x) => m.get(x.key)?.holder === x.row_id && m.get(x.key)?.passes === (x.passes === true));
+  return now.every((x) => {
+    const s = m.get(x.key);
+    return s?.holder === x.row_id && s.passes === (x.passes === true) && s.gone === (x.gone === true);
+  });
 }
 
 /**
- * Drops the records of rows that are gone, then writes the plan's claims.
- * Each base's records (the street rule's), CLAIM_BASES bases a transaction,
- * under the bases' locks: the bases' records read again, a base whose records
- * changed since the scan left as it is (the live step and the catch-up decide
- * it), then the records the plan drops, new records (ON CONFLICT DO NOTHING)
- * and replacements (compare-and-set on the holder the plan read). The other
- * keys (split rows, rows with no city or state) as before. skipped: the bases
- * left.
+ * The records a compare-and-set just took from deleted holders (SWAP_SQL's rows with gone), as the live claim gives
+ * those rows' general email answers (C7): each deleted holder's to the row that took its street's record when it held
+ * one (the company it searched for), else K's. Returns [deleted row, new holder] pairs, once each.
+ *
+ * @param {Array<{ key: string, row: string, was: string, gone: boolean }>} taken
+ * @param {string} base
+ * @returns {Array<[string, string]>}
+ */
+function goneAnswersTo(taken, base) {
+  /** @type {Map<string, string>} */
+  const to = new Map();
+  for (const x of [...taken].filter((t) => t.gone).sort((a, b) => Number(a.key === base) - Number(b.key === base))) {
+    if (!to.has(x.was)) to.set(x.was, x.row);
+  }
+  return [...to];
+}
+
+// The plan's replacements, by compare-and-set on the holder the plan read ($2 keys, $3 new holders, $4 the holders
+// read), each returning whether the row it took the record from is deleted (its answers go with the record).
+const SWAP_SQL = `
+  UPDATE enrich_company_records r SET row_id = x.row_id, passes = true, claimed_at = $5::timestamptz
+    FROM unnest($2::text[], $3::bigint[], $4::bigint[]) AS x(key, row_id, was)
+   WHERE r.client_tag = $1::text AND r.key = x.key AND r.row_id = x.was
+  RETURNING r.key, x.row_id::text AS row, x.was::text AS was, NOT EXISTS (SELECT 1 FROM enrich_rows y WHERE y.id = x.was) AS gone`;
+
+/**
+ * Writes the plan's claims. Each base's records (the street rule's),
+ * CLAIM_BASES bases a transaction, under the bases' locks: the bases' records
+ * read again, a base whose records changed since the scan left as it is (the
+ * live step and the catch-up decide it), then the records the plan drops, new
+ * records (ON CONFLICT DO NOTHING) and replacements (compare-and-set on the
+ * holder the plan read). A record taken from a deleted holder takes that row's
+ * recorded general email answers to its new holder in the same transaction
+ * (moveGoneRowAnswers, as the live claim does: a deleted row has no own row,
+ * so the company's next own row would search again). The other keys (split
+ * rows, rows with no city or state) as before, a deleted holder's answers the
+ * same way. skipped: the bases left; fromGone: records taken from deleted
+ * holders; answersMoved: the search records whose answers went to the new
+ * holder.
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {Array<ReturnType<typeof planClient>>} plans
- * @param {{ claimAt: number, tags?: string[] | null, retryMs?: number }} opts
- * @returns {Promise<{ gone: number, claimed: number, replaced: number, released: number, skipped: number }>}
+ * @param {{ claimAt: number, retryMs?: number }} opts
+ * @returns {Promise<{ claimed: number, replaced: number, released: number, skipped: number, fromGone: number, answersMoved: number }>}
  */
-export async function writeClaims(pool, plans, { claimAt, tags = null, retryMs }) {
-  const out = { gone: 0, claimed: 0, replaced: 0, released: 0, skipped: 0 };
-  const g = await inTransaction(pool, (c) =>
-    c.query(
-      `DELETE FROM enrich_company_records r WHERE ($1::text[] IS NULL OR r.client_tag = ANY($1::text[]))
-          AND NOT EXISTS (SELECT 1 FROM enrich_rows x WHERE x.id = r.row_id)`,
-      [tags?.length ? tags : null]
-    ), { retryMs });
-  out.gone = g.rowCount ?? 0;
+export async function writeClaims(pool, plans, { claimAt, retryMs }) {
+  const out = { claimed: 0, replaced: 0, released: 0, skipped: 0, fromGone: 0, answersMoved: 0 };
   const at = new Date(claimAt).toISOString();
   for (const p of plans) {
     for (let i = 0; i < p.bases.length; i += CLAIM_BASES) {
@@ -1332,7 +1526,7 @@ export async function writeClaims(pool, plans, { claimAt, tags = null, retryMs }
         const drop = ok.flatMap((w) => w.releases);
         const fresh = ok.flatMap((w) => w.claims.filter((x) => !x.replace));
         const swaps = ok.flatMap((w) => w.claims.filter((x) => x.replace));
-        const res = { claimed: 0, replaced: 0, released: 0, skipped: part.length - ok.length };
+        const res = { claimed: 0, replaced: 0, released: 0, skipped: part.length - ok.length, fromGone: 0, answersMoved: 0 };
         if (drop.length) {
           res.released = (await c.query(
             `DELETE FROM enrich_company_records r USING unnest($2::text[], $3::bigint[]) AS x(key, row_id)
@@ -1349,12 +1543,21 @@ export async function writeClaims(pool, plans, { claimAt, tags = null, retryMs }
           )).rowCount ?? 0;
         }
         if (swaps.length) {
-          res.replaced = (await c.query(
-            `UPDATE enrich_company_records r SET row_id = x.row_id, passes = true, claimed_at = $5::timestamptz
-               FROM unnest($2::text[], $3::bigint[], $4::bigint[]) AS x(key, row_id, was)
-              WHERE r.client_tag = $1::text AND r.key = x.key AND r.row_id = x.was`,
-            [p.tag, swaps.map((x) => x.key), swaps.map((x) => x.row), swaps.map((x) => x.replace), at]
-          )).rowCount ?? 0;
+          const { rows: taken } = await c.query(SWAP_SQL, [p.tag, swaps.map((x) => x.key), swaps.map((x) => x.row), swaps.map((x) => x.replace), at]);
+          res.replaced = taken.length;
+          res.fromGone = taken.filter((x) => x.gone === true).length;
+          /** @type {Map<string, any[]>} the base of each key taken */
+          const byBase = new Map();
+          const baseOfKey = new Map(ok.flatMap((w) => w.claims.map((x) => [x.key, w.base])));
+          for (const x of taken) {
+            const b = /** @type {string} */ (baseOfKey.get(x.key));
+            const l = byBase.get(b);
+            if (l) l.push(x);
+            else byBase.set(b, [x]);
+          }
+          for (const [base, list] of byBase) {
+            for (const [from, to] of goneAnswersTo(list, base)) res.answersMoved += await moveGoneRowAnswers(c, { tag: p.tag, key: base, from, to });
+          }
         }
         return res;
       }, { retryMs });
@@ -1362,6 +1565,8 @@ export async function writeClaims(pool, plans, { claimAt, tags = null, retryMs }
       out.replaced += r.replaced;
       out.released += r.released;
       out.skipped += r.skipped;
+      out.fromGone += r.fromGone;
+      out.answersMoved += r.answersMoved;
     }
     const fresh = p.claims.filter((x) => !x.replace);
     for (let i = 0; i < fresh.length; i += 2_000) {
@@ -1375,15 +1580,18 @@ export async function writeClaims(pool, plans, { claimAt, tags = null, retryMs }
         ), { retryMs });
       out.claimed += r.rowCount ?? 0;
     }
+    // Each replacement in a transaction of its own: a deleted holder's answers go with its record (its key: a split or
+    // ns1 key is its own search record's key).
     const swaps = p.claims.filter((x) => x.replace);
     for (const x of swaps) {
-      const r = await inTransaction(pool, (c) =>
-        c.query(
-          `UPDATE enrich_company_records SET row_id = $3::bigint, passes = true, claimed_at = $5::timestamptz
-            WHERE client_tag = $1 AND key = $2 AND row_id = $4::bigint`,
-          [p.tag, x.key, x.row, x.replace, at]
-        ), { retryMs });
-      out.replaced += r.rowCount ?? 0;
+      const r = await inTransaction(pool, async (c) => {
+        const { rows: [t] } = await c.query(SWAP_SQL, [p.tag, [x.key], [x.row], [x.replace], at]);
+        const moved = t?.gone === true ? await moveGoneRowAnswers(c, { tag: p.tag, key: x.key, from: t.was, to: t.row }) : 0;
+        return { replaced: t ? 1 : 0, fromGone: t?.gone === true ? 1 : 0, moved };
+      }, { retryMs });
+      out.replaced += r.replaced;
+      out.fromGone += r.fromGone;
+      out.answersMoved += r.moved;
     }
     for (const x of p.releases) {
       const r = await inTransaction(pool, (c) =>
@@ -1394,13 +1602,15 @@ export async function writeClaims(pool, plans, { claimAt, tags = null, retryMs }
   return out;
 }
 
-// A page's rows as they are now (each keyed again, and its street read again, before its mark is written).
+// A page's rows as they are now (each keyed again, and its street read again, before its mark is written); dup_was: the
+// "was" its "Duplicate of" cell keeps (the Outcome it had before a mark made it "Duplicate of another row").
 const MARK_STATE_SQL = `
   SELECT e.row_id::text AS id, e.client_tag AS tag, e.table_id::text AS table_id, e.company, e.city, e.state,
          coalesce(e.passes, false) AS passes, coalesce(e.never_contact, false) AS never_contact, coalesce(e.listed, false) AS listed,
          e.outcome, e.company_key AS listing_key, r.run_status,
          (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'domain' AND c.status = 'done') AS domain_input,
          (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'company_outcome' AND c.status = 'done') AS own_outcome,
+         (SELECT c.value ->> 'was' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = '${DUPLICATE_COLUMN}' AND jsonb_typeof(c.value) = 'object') AS dup_was,
          o.status AS office_status, o.value #>> '{office,street}' AS office_street
     FROM enrich_companies e JOIN enrich_rows r ON r.id = e.row_id
     LEFT JOIN enrich_cells o ON o.row_id = e.row_id AND o.column_key = 'office'
@@ -1427,19 +1637,46 @@ const MARKS_SQL = `
 const MARK_ROUNDS = 3;
 
 /**
+ * A step run on the pool after a commit (a relist: run twice, it gives the same result), tried again on a transient
+ * failure (a lost connection, a lock or statement timeout: bulk-write.mjs transient), up to 3 times, waiting retryMs
+ * times the attempt between tries, as inTransaction tries its transactions.
+ *
+ * @template T
+ * @param {() => Promise<T>} fn
+ * @param {number} [retryMs]
+ * @returns {Promise<T>}
+ */
+async function again(fn, retryMs = 5_000) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!transient(e) || attempt >= 3) throw e;
+      await new Promise((r) => setTimeout(r, retryMs * attempt));
+    }
+  }
+}
+
+/**
  * The marks of one client, written a page at a time (see the top of this
  * file), each marked row's contacts moved under its own row in the same
- * transaction (build stage 10), and followed once more after its commit (a
- * contact written meanwhile). A street mark is written only when the row's
+ * transaction (build stage 10). A street mark is written only when the row's
  * decision on its base as it now is (decideBase, under the base's lock) is
  * that duplicate and changes nothing; the page decides its street marks again
  * up to MARK_ROUNDS times, each reading the marks the last wrote (a failing
- * row's street is live through a passing row marked there). Then the rows
- * other than the marked ones that lost contacts are relisted, then the own
- * rows that gained contacts or waited on a listing key a duplicate gave up,
- * then each freed key (relistFreedKey). checkRoom, when given, is asked
- * between pages and stops the writes while it answers false (the database grew
- * past its bulk write limit).
+ * row's street is live through a passing row marked there). The page's
+ * transaction holds the bases' and the rows' locks for those decisions and
+ * writes only, a few statements (the review's C-02: a live claim waits at most
+ * 5 s for a base's lock). After its commit, on the pool, each step tried again
+ * on a transient failure: the marked rows' contacts followed once more (a
+ * contact written meanwhile), the marked rows relisted (never listed: the
+ * passing ones with their outcome as base, any other whose contacts moved),
+ * then the other rows that lost contacts, then the own rows that gained
+ * contacts or waited on a listing key a duplicate gave up, then each freed key
+ * (relistFreedKey). A run stopped among those leaves listings that
+ * repairListing puts right. checkRoom, when given, is asked between pages and
+ * stops the writes while it answers false (the database grew past its bulk
+ * write limit).
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {ReturnType<typeof planClient>} plan
@@ -1466,7 +1703,7 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
       const res = {
         marked: 0, outcomes: 0, unlisted: 0, changed: 0, busy: 0, freed: /** @type {Array<{ key: string, except: string }>} */ ([]),
         owns: /** @type {Set<string>} */ (new Set()), moved: { moved: 0, general: 0, people: 0, usableNew: 0, left: /** @type {string[]} */ ([]), reached: /** @type {string[]} */ ([]) },
-        ids: /** @type {string[]} */ ([]),
+        ids: /** @type {string[]} */ ([]), relists: /** @type {Array<{ id: string, base: string | null }>} */ ([]),
       };
       const ids = page.map((m) => m.row.id);
       // The page's bases first, in the order every claim takes them, then its rows.
@@ -1539,22 +1776,34 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
       if (!ok.length) return res;
       /** @type {any[]} */
       const cells = [];
-      /** @type {Array<{ id: string, base: string | null }>} */
-      const relists = [];
       for (const { m, s, holder, why } of ok) {
         const outcome = s.run_status === "done" && s.passes && !s.never_contact;
-        cells.push({
-          row_id: s.id, column_key: DUPLICATE_COLUMN, table_id: s.table_id, status: "done",
-          value: { row_id: Number(holder), key: m.key, rule: m.rule, was: s.own_outcome ?? null, marked: day },
-          display: `Duplicate of row ${holder}`,
-          note: `${BACKFILL_NOTE}${day} with today's duplicates: same company as row ${holder} (${why}).` +
-            `${s.outcome ? ` Its outcome before was '${s.outcome}'.` : ""} This row makes no paid step; nothing on it is deleted.`,
-        });
+        // "was", the Outcome before the check (--undo puts it back): the Outcome cell's answer, or on a row marked before
+        // (its Outcome already "Duplicate of another row") the was its "Duplicate of" cell kept. With none kept (the live
+        // step marked it first) it is not known: the cell is then not this script's own mark, so --undo queues the row.
+        const before = s.own_outcome === DUPLICATE_ROW_OUTCOME;
+        const was = before ? (typeof s.dup_was === "string" && s.dup_was ? s.dup_was : null) : s.own_outcome ?? null;
+        const shown = s.outcome === DUPLICATE_ROW_OUTCOME ? was : s.outcome;
+        cells.push(!before || was !== null
+          ? {
+              row_id: s.id, column_key: DUPLICATE_COLUMN, table_id: s.table_id, status: "done",
+              value: { row_id: Number(holder), key: m.key, rule: m.rule, was, marked: day },
+              display: `Duplicate of row ${holder}`,
+              note: `${BACKFILL_NOTE}${day} with today's duplicates: same company as row ${holder} (${why}).` +
+                `${shown ? ` Its outcome before was '${shown}'.` : ""} This row makes no paid step; nothing on it is deleted.`,
+            }
+          : {
+              row_id: s.id, column_key: DUPLICATE_COLUMN, table_id: s.table_id, status: "done",
+              value: { row_id: Number(holder), key: m.key, rule: m.rule },
+              display: `Duplicate of row ${holder}`,
+              note: `Same company as row ${holder} (${why}): marked again with today's duplicates on ${day}. Its outcome before the duplicate ` +
+                "check is not known, so --undo queues it. This row makes no paid step; nothing on it is deleted.",
+            });
         if (outcome) {
           cells.push({ row_id: s.id, column_key: "company_outcome", table_id: s.table_id, status: "done", value: DUPLICATE_ROW_OUTCOME, display: DUPLICATE_ROW_OUTCOME, note: null });
           res.outcomes++;
         }
-        if (s.passes) relists.push({ id: s.id, base: outcome ? DUPLICATE_ROW_OUTCOME : null });
+        if (s.passes) res.relists.push({ id: String(s.id), base: outcome ? DUPLICATE_ROW_OUTCOME : null });
         if (s.listed) {
           res.unlisted++;
           if (s.listing_key) res.freed.push({ key: s.listing_key, except: s.id });
@@ -1570,24 +1819,16 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
            FROM jsonb_to_recordset($1::jsonb) AS x(row_id bigint, holder bigint) WHERE e.row_id = x.row_id`,
         [JSON.stringify(ok.map((o) => ({ row_id: o.s.id, holder: o.holder })))]
       );
-      // Their contacts follow the company's own row (build stage 10), in this transaction.
+      // Their contacts follow the company's own row (build stage 10), in this transaction. The relists come after the
+      // commit: one statement a row, they would hold the locks for seconds.
       res.ids = ok.map((o) => String(o.s.id));
       res.moved = await followOwnRows(c, res.ids);
-      // A duplicate is never wanted, so these only ever unlist (no listing key is taken here): the passing ones with
-      // their outcome as base, then any other marked row whose contacts moved, so its counts drop to 0.
-      const marked = new Set(res.ids);
-      const relisted = new Set();
-      for (const x of relists) {
-        await relist(c, x.id, { base: x.base });
-        relisted.add(String(x.id));
-      }
-      for (const id of res.moved.left) if (marked.has(id) && !relisted.has(id)) await relist(c, id);
-      res.moved.left = res.moved.left.filter((id) => !marked.has(id));
       return res;
     }, { retryMs });
-    // The marked rows' contacts followed once more after the commit (only what changes is written): a contact the worker
-    // wrote while its row's mark was being written here waited for the row's lock and may have gone under the row it was
-    // found under (projectContact reads the marks again after its write too; this narrows it from this side).
+    // After the commit, on the pool. The marked rows' contacts followed once more (only what changes is written): a
+    // contact the worker wrote while its row's mark was being written here waited for the row's lock and may have gone
+    // under the row it was found under (projectContact reads the marks again after its write too; this narrows it from
+    // this side).
     const late = r.ids.length ? await inTransaction(pool, (c) => followOwnRows(c, r.ids), { retryMs }) : null;
     out.marked += r.marked;
     out.outcomes += r.outcomes;
@@ -1598,18 +1839,32 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
     out.general += r.moved.general + (late?.general ?? 0);
     out.people += r.moved.people + (late?.people ?? 0);
     out.usableNew += r.moved.usableNew + (late?.usableNew ?? 0);
+    const marked = new Set(r.ids);
     const left = [...new Set([...r.moved.left, ...(late?.left ?? [])])];
     const reached = [...new Set([...r.moved.reached, ...(late?.reached ?? [])])];
-    // Any other row that lost contacts first (a listing key it gives up is free), then the company's own rows that gained
-    // contacts or waited on a freed listing key, then anyone else waiting on a freed key.
-    const freedLeft = await relistLeft(pool, left);
+    // The marked rows first: a duplicate is never wanted, so these only ever unlist (no listing key is taken here, and a
+    // listed one's key is free once it is unlisted): the passing ones with their outcome as base, then any other marked
+    // row whose contacts moved, so its counts drop to 0.
+    const relisted = new Set();
+    for (const x of r.relists) {
+      await again(() => relist(pool, x.id, { base: x.base }), retryMs);
+      relisted.add(x.id);
+    }
+    for (const id of left) {
+      if (!marked.has(id) || relisted.has(id)) continue;
+      await again(() => relist(pool, id), retryMs);
+      relisted.add(id);
+    }
+    // Then any other row that lost contacts (a listing key it gives up is free), the company's own rows that gained
+    // contacts or waited on a freed listing key, and anyone else waiting on a freed key.
+    const freedLeft = await again(() => relistLeft(pool, left.filter((id) => !marked.has(id))), retryMs);
     for (const id of new Set([...r.owns, ...reached])) {
       if (!reached.includes(id) && ownById.get(id)?.outcome !== LISTED_WORDS.taken) continue;
-      const x = await relist(pool, id);
+      const x = await again(() => relist(pool, id), retryMs);
       if (x.listed && !x.wasListed) out.relisted++;
     }
-    for (const f of r.freed) out.freedListed += await relistFreedKey(pool, { clientTag: plan.tag, key: f.key, except: f.except });
-    for (const f of freedLeft) out.freedListed += await relistFreedKey(pool, f);
+    for (const f of r.freed) out.freedListed += await again(() => relistFreedKey(pool, { clientTag: plan.tag, key: f.key, except: f.except }), retryMs);
+    for (const f of freedLeft) out.freedListed += await again(() => relistFreedKey(pool, f), retryMs);
     if (i + pageRows < plan.marks.length) log(`  ${plan.tag}: ${Math.min(i + pageRows, plan.marks.length)} of ${plan.marks.length} marks looked at`);
   }
   return out;
@@ -1632,29 +1887,120 @@ export async function requeueStale(pool, rows) {
   return r.rowCount ?? 0;
 }
 
+// The clients' Companies rows, a page by row id ($3 the clients, all when null).
+const LISTING_PAGE_SQL = `
+  SELECT row_id::text AS id FROM enrich_companies
+   WHERE row_id > $1::bigint AND template = 'companies_v2' AND ($3::text[] IS NULL OR client_tag = ANY($3::text[]))
+   ORDER BY row_id LIMIT $2`;
+
+// The rows of a page ($1) whose listing no longer matches their contacts or their mark: a duplicate still listed; counts
+// that are not its contacts' (as relist counts them, project-contacts.mjs RELIST); a done row whose Outcome cell and
+// shown outcome disagree, one of them "Duplicate of another row" ($3), the shown one not a listing word ($2): a mark's
+// relist, or --undo's, that never ran. base: the Outcome cell's answer for such a row (relist's base), else null. A row
+// queued or being worked is left: its pass ends with its own relist.
+const LISTING_STALE_SQL = `
+  SELECT e.row_id::text AS id, (e.duplicate_of IS NOT NULL AND e.listed) AS unlist,
+         CASE WHEN r.run_status = 'done' AND NOT e.listed AND NOT (coalesce(e.outcome, '') = ANY($2::text[])) AND oc.v IS NOT NULL
+                   AND oc.v IS DISTINCT FROM e.outcome AND (oc.v = $3::text OR e.outcome = $3::text)
+              THEN oc.v END AS base
+    FROM enrich_companies e
+    JOIN enrich_rows r ON r.id = e.row_id
+    LEFT JOIN LATERAL (SELECT c.value #>> '{}' AS v FROM enrich_cells c
+                        WHERE c.row_id = e.row_id AND c.column_key = 'company_outcome' AND c.status = 'done') oc ON true
+    CROSS JOIN LATERAL (
+      SELECT count(*) FILTER (WHERE n.kind = 'general' AND n.usable)::int                AS general_emails,
+             count(*) FILTER (WHERE n.kind = 'general' AND n.verdict = 'enrichley')::int AS general_waiting,
+             count(*) FILTER (WHERE n.kind = 'person' AND n.usable AND NOT n.held)::int   AS people_emails,
+             count(*) FILTER (WHERE n.kind = 'person' AND n.usable AND n.held)::int       AS people_held,
+             count(*) FILTER (WHERE n.kind = 'person')::int                               AS people_total
+        FROM enrich_contacts n WHERE n.company_row_id = e.row_id
+    ) k
+   WHERE e.row_id = ANY($1::bigint[]) AND r.run_status NOT IN ('queued', 'running')
+     AND ((e.duplicate_of IS NOT NULL AND e.listed)
+          OR e.general_emails <> k.general_emails OR e.general_waiting <> k.general_waiting OR e.people_emails <> k.people_emails
+          OR e.people_held <> k.people_held OR e.people_total <> k.people_total
+          OR (r.run_status = 'done' AND NOT e.listed AND NOT (coalesce(e.outcome, '') = ANY($2::text[])) AND oc.v IS NOT NULL
+              AND oc.v IS DISTINCT FROM e.outcome AND (oc.v = $3::text OR e.outcome = $3::text)))`;
+
+// The listing keys of the clients ($1, all when null) that rows wait on ("Listed under another row", $2) while no row
+// lists them (through the (client_tag, outcome) index, then the listed key's).
+const FREE_KEYS_SQL = `
+  SELECT DISTINCT w.client_tag, w.company_key AS key
+    FROM enrich_companies w
+   WHERE w.outcome = $2::text AND w.company_key IS NOT NULL AND ($1::text[] IS NULL OR w.client_tag = ANY($1::text[]))
+     AND NOT EXISTS (SELECT 1 FROM enrich_companies l WHERE l.client_tag = w.client_tag AND l.company_key = w.company_key AND l.listed)
+   ORDER BY 1, 2`;
+
+/**
+ * The listings put right (the review's C-04), after --apply's passes and after --undo: a run stopped between a page's
+ * commit and its relists (Ctrl-C, a crash, a lost connection) leaves rows listed or counted as before, and the next run
+ * finds them marked already (or, for --undo, no longer marked), so nothing else would relist them. Every Companies row
+ * of the clients (all when tags is null) whose listing no longer matches its contacts or its mark is relisted (the
+ * duplicates still listed first; a done row whose Outcome cell and shown outcome disagree about "Duplicate of another
+ * row" with its Outcome cell as base; never a row queued or being worked, whose pass ends with its own relist), then
+ * each listing key rows wait on while no row lists it is offered to them (relistFreedKey). A row that agrees is not
+ * written. Read a page at a time in read-only transactions; each relist on the pool, tried again on a transient failure.
+ *
+ * @param {Db & { connect: () => Promise<any> }} pool
+ * @param {{ tags?: string[] | null, pageRows?: number, retryMs?: number }} [opts]
+ * @returns {Promise<{ looked: number, relisted: number, freedListed: number }>}
+ *   looked: the rows read; relisted: the rows out of step, relisted; freedListed: rows listed on a key no row held
+ */
+export async function repairListing(pool, { tags = null, pageRows = SCAN_PAGE, retryMs } = {}) {
+  const scope = tags?.length ? tags : null;
+  const words = [LISTED_WORDS.both, LISTED_WORDS.general, LISTED_WORDS.people, LISTED_WORDS.held, LISTED_WORDS.taken];
+  /** @type {Array<{ id: string, unlist: boolean, base: string | null }>} */
+  const stale = [];
+  let looked = 0;
+  for (let after = "0"; ;) {
+    const page = await readOnly(pool, async (c) => {
+      const ids = (await c.query(LISTING_PAGE_SQL, [after, pageRows, scope])).rows.map((x) => x.id);
+      const rows = ids.length ? (await c.query(LISTING_STALE_SQL, [ids, words, DUPLICATE_ROW_OUTCOME])).rows : [];
+      return { ids, rows };
+    });
+    looked += page.ids.length;
+    stale.push(...page.rows.map((x) => ({ id: String(x.id), unlist: x.unlist === true, base: x.base ?? null })));
+    if (page.ids.length < pageRows) break;
+    after = page.ids[page.ids.length - 1];
+  }
+  stale.sort((a, b) => Number(b.unlist) - Number(a.unlist) || a.id.length - b.id.length || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (const x of stale) await again(() => relist(pool, x.id, { base: x.base }), retryMs);
+  let freedListed = 0;
+  const free = await readOnly(pool, (c) => c.query(FREE_KEYS_SQL, [scope, LISTED_WORDS.taken]).then((r) => r.rows));
+  for (const f of free) freedListed += await again(() => relistFreedKey(pool, { clientTag: f.client_tag, key: f.key }), retryMs);
+  return { looked, relisted: stale.length, freedListed };
+}
+
 /**
  * The --apply steps after the checks: refresh the shared sites, write the
- * reviewer's splits, scan and plan, claim, switch on and wait, mark (each
- * marked row's contacts moved under its own row), and one catch-up pass over
- * what changed meanwhile (the same steps again: rows already marked are not
- * written twice). Returns each step's counts.
+ * reviewer's splits (those of the clients in tags only, and only while each
+ * still fits its row: checkVerdicts), scan and plan, claim, switch on and
+ * wait, mark (each marked row's contacts moved under its own row), and one
+ * catch-up pass over what changed meanwhile (the same steps again: rows
+ * already marked are not written twice), then the listings put right
+ * (repairListing). Returns each step's counts.
  * switchTags: the clients the check is switched on for (every client with a
  * Companies table in scope); left out, the clients scanned.
  *
  * @param {Db & { connect: () => Promise<any> }} pool
- * @param {{ tags: string[] | null, switchTags?: string[] | null, verdicts?: ReturnType<typeof parseVerdicts>["splits"], settleMs?: number,
+ * @param {{ tags: string[] | null, switchTags?: string[] | null, verdicts?: Verdict[], settleMs?: number,
  *           retryMs?: number, checkRoom?: () => Promise<boolean>, log?: (line: string) => void, now?: () => Date }} opts
  */
 export async function applyBackfill(pool, { tags, switchTags = null, verdicts = [], settleMs = 35_000, retryMs = 5_000, checkRoom, log = () => {},
   now = () => new Date() }) {
-  const result = { shared: 0, verdicts: /** @type {any} */ (null), passes: /** @type {any[]} */ ([]), switched: /** @type {any} */ (null), stopped: false };
+  const result = {
+    shared: 0, verdicts: /** @type {any} */ (null), passes: /** @type {any[]} */ ([]), switched: /** @type {any} */ (null), stopped: false,
+    listings: /** @type {Awaited<ReturnType<typeof repairListing>> | null} */ (null),
+  };
   const refreshed = await refreshSharedSites(pool);
   result.shared = refreshed.domains;
   log(`Shared websites refreshed: ${refreshed.domains.toLocaleString("en-US")} domains used by more than 3 names.`);
   resetKeyListsCache();
-  if (verdicts.length) {
-    result.verdicts = await writeVerdicts(pool, verdicts, { lists: await keyLists(pool) });
+  const mine = verdictsOf(verdicts, tags).splits;
+  if (mine.length) {
+    result.verdicts = await writeVerdicts(pool, mine, { lists: await keyLists(pool) });
     log(`The review's verdicts: ${result.verdicts.added} split(s) written, ${result.verdicts.kept} already there, ${result.verdicts.skipped.length} left out.`);
+    for (const s of result.verdicts.skipped.slice(0, 20)) log(`  line ${s.line}: ${s.why}`);
     resetKeyListsCache();
   }
   const day = now().toISOString().slice(0, 10);
@@ -1664,10 +2010,14 @@ export async function applyBackfill(pool, { tags, switchTags = null, verdicts = 
     const records = await readRecords(pool, { tags });
     const claimAt = now().getTime();
     const plans = [...scanned.entries()].map(([tag, rows]) => planClient({ tag, rows, records: records.get(tag) ?? null, lists, claimAt }));
-    const claims = await writeClaims(pool, plans, { claimAt, tags, retryMs });
+    const claims = await writeClaims(pool, plans, { claimAt, retryMs });
     log(`${pass === "first" ? "Company records" : "Catch-up: company records"}: ${claims.claimed.toLocaleString("en-US")} claimed, ` +
       `${claims.replaced.toLocaleString("en-US")} replaced, ${claims.released.toLocaleString("en-US")} dropped; ${claims.skipped.toLocaleString("en-US")} bases ` +
       "changed since the scan, left to the live step.");
+    if (claims.fromGone) {
+      log(`  ${claims.fromGone.toLocaleString("en-US")} of the records replaced were held by deleted rows; their general email answers went to the ` +
+        `new holders (${claims.answersMoved.toLocaleString("en-US")} search records).`);
+    }
     if (pass === "first") {
       const scope = switchTags?.length ? switchTags : tags?.length ? tags : [...scanned.keys()];
       result.switched = await setDuplicateSwitch(pool, { on: true, tags: scope, why: "mark-duplicate-companies --apply" });
@@ -1692,6 +2042,12 @@ export async function applyBackfill(pool, { tags, switchTags = null, verdicts = 
       `${marks.relisted + marks.freedListed} relisted; ${marks.contacts} contact(s) moved to their company's own row; ` +
       `${marks.busy} busy and ${marks.changed} changed since the scan, left to the live step.`);
     if (result.stopped) break;
+  }
+  // Stopped for the bulk write limit, it writes nothing more: the next run puts the listings right.
+  if (!result.stopped) {
+    result.listings = await repairListing(pool, { tags, retryMs });
+    log(`Listings checked: ${result.listings.relisted.toLocaleString("en-US")} rows relisted (out of step with their contacts or their mark), ` +
+      `${result.listings.freedListed.toLocaleString("en-US")} listed on a key no row held.`);
   }
   return result;
 }
@@ -1738,8 +2094,11 @@ export async function copiedAnswerRows(pool, { tags = null } = {}) {
  * another row's answer (copied: they search for themselves), and drops the
  * clients' records. Last, any contact of the clients still under another row
  * than the one it was found under, whose row is no longer marked, goes back
- * too, so every moved contact is where it was found. Rows being worked are
- * left, their contacts under their own row (run it again).
+ * too, so every moved contact is where it was found, and the listings are put
+ * right (repairListing: a run stopped before a page's relists left its rows
+ * as they were). Each relist on the pool is tried again on a transient
+ * failure. Rows being worked are left, their contacts under their own row
+ * (run it again).
  *
  * @param {Db & { connect: () => Promise<any> }} pool
  * @param {{ tags: string[] | null, settleMs?: number, retryMs?: number, log?: (line: string) => void }} opts
@@ -1751,7 +2110,10 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
     await new Promise((r) => setTimeout(r, settleMs));
   }
   const scope = tags?.length ? tags : null;
-  const out = { switched, restored: 0, cleared: 0, queued: 0, copied: 0, busy: 0, records: 0, marksDropped: 0, contacts: 0, general: 0, people: 0 };
+  const out = {
+    switched, restored: 0, cleared: 0, queued: 0, copied: 0, busy: 0, records: 0, marksDropped: 0, contacts: 0, general: 0, people: 0,
+    listings: /** @type {Awaited<ReturnType<typeof repairListing>> | null} */ (null),
+  };
   /**
    * The contacts a move put back: counted; the rows they left relisted first (a listing key one gives up is free), then
    * `between` (the restored rows), then the rows they reached, then the freed keys offered to rows waiting on them.
@@ -1763,10 +2125,10 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
     out.contacts += m.moved;
     out.general += m.general;
     out.people += m.people;
-    const freed = await relistLeft(pool, m.left.filter((id) => !m.reached.includes(id)));
+    const freed = await again(() => relistLeft(pool, m.left.filter((id) => !m.reached.includes(id))), retryMs);
     await between();
     for (const id of m.reached) await reached(id);
-    for (const f of freed) await relistFreedKey(pool, f);
+    for (const f of freed) await again(() => relistFreedKey(pool, f), retryMs);
   };
   let after = "0";
   for (;;) {
@@ -1840,10 +2202,10 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
     const queued = new Set(r.queue.map(String));
     await afterMove(r.moved, {
       between: async () => {
-        for (const x of r.relists) await relist(pool, x.id, { base: x.base });
+        for (const x of r.relists) await again(() => relist(pool, x.id, { base: x.base }), retryMs);
       },
       reached: async (id) => {
-        if (!restored.has(id) && !queued.has(id)) await relist(pool, id);
+        if (!restored.has(id) && !queued.has(id)) await again(() => relist(pool, id), retryMs);
       },
     });
   }
@@ -1862,7 +2224,7 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
     const m = await inTransaction(pool, (c) => followOwnRows(c, found.map((x) => String(x.id))), { retryMs });
     await afterMove(m, {
       reached: async (id) => {
-        await relist(pool, id);
+        await again(() => relist(pool, id), retryMs);
       },
     });
   }
@@ -1889,6 +2251,8 @@ export async function undoBackfill(pool, { tags, settleMs = 35_000, retryMs = 5_
       c.query(`DELETE FROM enrich_company_records WHERE $1::text[] IS NULL OR client_tag = ANY($1::text[])`, [scope]), { retryMs });
     out.records = recs.rowCount ?? 0;
   }
+  // The listings put right (an --undo stopped before a page's relists left its rows as the marks had them).
+  out.listings = await repairListing(pool, { tags: scope, retryMs });
   return out;
 }
 

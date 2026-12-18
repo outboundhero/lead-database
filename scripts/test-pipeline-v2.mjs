@@ -3308,7 +3308,10 @@ async function partH3(h) {
   const listingsBefore = { a1: await listingOf(a1.rowId), a2: await listingOf(a2.rowId), x: await listingOf(x.rowId), y: await listingOf(y.rowId) };
   const yRecord = await one(`SELECT claimed_at::text AS at FROM enrich_company_records WHERE client_tag = $1 AND key = $2`, [H, k2]);
   await heartbeat(ALL_CAPS);
+  // The day the command stamps is its own (UTC): a run across midnight stamps either side of it.
+  const day0 = TODAY();
   const applied = backfill("--apply", `--verdicts=${h.verdicts}`);
+  const days = [day0, TODAY()];
   check("--apply: the verdict written, the shared sites refreshed, the records claimed (the 4 street records and the split row's), the check switched on, 5 rows marked " +
     "in 2 companies, 2 unlisted, the own row relisted",
     applied.code === 0 && /The review's verdicts: 1 split\(s\) written/.test(applied.out) && /^Shared websites refreshed: /m.test(applied.out) &&
@@ -3333,10 +3336,11 @@ async function partH3(h) {
   const a2c = await cellsOfRow(a2.rowId);
   const a2s = await summaryOf(a2.rowId);
   const was2 = valueOf(a2.cells, "company_outcome");
+  const stamped = a2c.duplicate_of?.value?.marked;
   check("a listed duplicate: 'Duplicate of row <own>' under its street's record with the outcome it had, its note naming both and the street rule's reason; its Outcome " +
     "'Duplicate of another row'; marked and unlisted",
-    a2c.duplicate_of?.status === "done" && sameJson(a2c.duplicate_of.value, { row_id: a1.rowId, key: k1, rule: "n1", was: was2, marked: TODAY() }) &&
-      a2c.duplicate_of.note === `Marked on ${TODAY()} with today's duplicates: same company as row ${a1.rowId} (same name, city and state, at the same street). Its outcome before was 'Has a general email'. This row makes no paid step; nothing on it is deleted.` &&
+    a2c.duplicate_of?.status === "done" && days.includes(stamped) && sameJson(a2c.duplicate_of.value, { row_id: a1.rowId, key: k1, rule: "n1", was: was2, marked: stamped }) &&
+      a2c.duplicate_of.note === `Marked on ${stamped} with today's duplicates: same company as row ${a1.rowId} (same name, city and state, at the same street). Its outcome before was 'Has a general email'. This row makes no paid step; nothing on it is deleted.` &&
       valueOf(a2c, "company_outcome") === DUPLICATE_ROW_OUTCOME && Number(a2s.duplicate_of) === a1.rowId && a2s.listed === false && a2s.outcome === DUPLICATE_ROW_OUTCOME &&
       sameJson(await markOf(a2.rowId), { client_tag: H, key: k1, holder: String(a1.rowId), passes: true, recheck_at: null }),
     JSON.stringify({ cell: a2c.duplicate_of, outcome: a2s.outcome }));
@@ -3379,7 +3383,7 @@ async function partH3(h) {
   await requeueIds([a3.rowId]);
   const a3w = await work(a3.rowId, { settings: SH });
   check("worked again with the check on, a marked row stays the own row's duplicate under the same record, keeps 'was' and 'marked', and pays nothing",
-    a3w.values.duplicate_of?.row_id === a1.rowId && a3w.values.duplicate_of.key === k1 && a3w.values.duplicate_of.marked === TODAY() && "was" in a3w.values.duplicate_of &&
+    a3w.values.duplicate_of?.row_id === a1.rowId && a3w.values.duplicate_of.key === k1 && a3w.values.duplicate_of.marked === stamped && "was" in a3w.values.duplicate_of &&
       paidCalls(a3w) === 0 && (await markOf(a3.rowId))?.key === k1,
     JSON.stringify({ v: a3w.values.duplicate_of, paid: a3w.paid }));
 
