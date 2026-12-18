@@ -12,8 +12,12 @@ import { cityKey } from "../../../scripts/lib/aiark/geo.mjs";
 // exclusion parse of its own. terms_rule names that rule (TERMS_RULES), so
 // gmaps-ui can ship the client term rule (migration 163) before the feed asks
 // for it: "contains" until the flip setting says otherwise (feedTermsRule).
-// Read only: the flip setting, one read of client_targeting and one lookup in
-// the geo reference, in a READ ONLY transaction. Nothing here writes.
+// And the categories each client asked for on the onboarding sheet (its target
+// answer as the taxonomy's families, migration 168; feedCategories), from the
+// targeting sync's parse, with their own categories_version.
+// Read only: the flip setting, one read of client_targeting, one of
+// lead_categories and one lookup in the geo reference, in a READ ONLY
+// transaction. Nothing here writes.
 
 /**
  * One place as the feed sends it: state null is the whole country, city null
@@ -95,10 +99,33 @@ export function feedTermsRule(value: unknown): { rule: TermsRule; known: boolean
 }
 
 /**
+ * A client's categories_status (FeedClient.categories_status):
+ *
+ * - "ok": categories is the list the targeting sync's last successful include
+ *   pass made from the client's target answer (categories_text). A later
+ *   failed pass keeps it, and so does a target cell that later gives no answer
+ *   ("no answer, no change").
+ * - "no_answer": the target cell has never held a real answer (blank, or a
+ *   non-answer such as "N/A") since the include pass first ran for the client.
+ * - "not_parsed": no list. No include pass has succeeded for the client
+ *   (nothing stored, or the sync's "pending": tried and failed with nothing
+ *   stored before), it has no onboarding-sheet row, or its stored value is not
+ *   one the sync writes. And every client is not_parsed while no
+ *   lead_categories row is marked as a family (the taxonomy sync has not
+ *   marked one yet, or migration 168 is not applied).
+ *
+ * categories is [] and categories_text null unless the status is "ok".
+ */
+export const CATEGORIES_STATUSES = ["ok", "no_answer", "not_parsed"] as const;
+export type CategoriesStatus = (typeof CATEGORIES_STATUSES)[number];
+
+/**
  * One client_targeting row. version changes whenever its countries or places
  * do, and only then; terms_version whenever its terms or the terms rule do,
- * and only then. So a terms edit moves terms_version alone, and a places edit
- * version alone.
+ * and only then; categories_version whenever its categories or their status
+ * do, and only then (an edited answer that gives the same list moves
+ * categories_text alone). So a terms edit moves terms_version alone, and a
+ * places edit version alone.
  */
 export type FeedClient = {
   tag: string;
@@ -119,6 +146,14 @@ export type FeedClient = {
   exclude_terms: string[];
   /** client_targeting.include_terms, read the same way: client_inclusions' list (with none, every company passes). */
   include_terms: string[];
+  /** The first 16 hex of the sha256 of JSON {categories, categories_status}, exactly as sent (categoriesVersion). No text in it. */
+  categories_version: string;
+  /** "ok", "no_answer" or "not_parsed" (CATEGORIES_STATUSES). */
+  categories_status: CategoriesStatus;
+  /** The client's target categories as the taxonomy's families, in lead_categories' current spelling, once each, in code-unit order (feedCategories); [] unless "ok". */
+  categories: string[];
+  /** The target answer (the trimmed sheet cell) the list was made from, when "ok"; null otherwise. */
+  categories_text: string | null;
 };
 
 export type PlacesFeed = { generated_at: string; clients: FeedClient[] };
@@ -135,7 +170,12 @@ type TargetingRow = {
   sheet_synced_at: Date | string | null;
   exclude_terms: unknown;
   include_terms: unknown;
+  /** client_targeting.target_categories (168), null when there is none or no such column. */
+  target_categories: unknown;
 };
+
+/** One lead_categories row as CATEGORIES_SQL reads it: family is its on_category_tab (168), false before 168. */
+type CategoryRow = { name: unknown; family: unknown };
 
 const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 
@@ -208,6 +248,113 @@ export function termsVersion(t: Pick<FeedClient, "exclude_terms" | "include_term
   return createHash("sha256").update(json).digest("hex").slice(0, 16);
 }
 
+/**
+ * The families the feed may send, from CATEGORIES_SQL's rows: each
+ * lead_categories row marked on_category_tab (migration 168: a family on a
+ * "Category:" tab of the taxonomy sheet at the taxonomy sync's last good
+ * read), by its name in lower case, to its name as lead_categories spells it
+ * now. An unmarked row is no family, and its name is never sent. Should two
+ * marked names ever read the same in lower case here (168's unique index on
+ * lower(name) keeps the database from holding two, but JavaScript's lower
+ * case differs from the database's on a few characters), the first in the
+ * read's order wins, the same on every read.
+ */
+export function categoryFamilies(rows: readonly CategoryRow[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const r of rows) {
+    if (r.family !== true || typeof r.name !== "string" || !r.name.trim()) continue;
+    const key = r.name.toLowerCase();
+    if (!out.has(key)) out.set(key, r.name);
+  }
+  return out;
+}
+
+/** A client's categories as sent, with what the read's log line counts (dropped, malformed: never sent). */
+export type FeedCategories = {
+  status: CategoriesStatus;
+  categories: string[];
+  text: string | null;
+  /** Stored names left out of an "ok" list: no family by that name now, or no name at all (blank, not a string). */
+  dropped: number;
+  /** The stored value is not one the targeting sync writes, so it went out as "not_parsed". */
+  malformed: boolean;
+};
+
+/**
+ * A client's categories as the feed sends them, from its stored
+ * client_targeting.target_categories (the targeting sync's include pass,
+ * migration 168: {status, categories, text, exclusion, at, model}, or null)
+ * and the families (categoryFamilies):
+ *
+ * - "ok": each stored name trimmed and matched to a family, case ignored, and
+ *   sent in the family's current spelling, so a family the taxonomy sync
+ *   respells goes out respelled with no new parse. A name that is no family
+ *   now (unmarked, gone, never one) is left out and counted. Each once, in
+ *   code-unit order (as feedTerms), so the stored order never moves
+ *   categories_version. text is the stored answer the list was made from
+ *   (null if the value holds none).
+ * - "no_answer": [] and null, whatever is stored with it.
+ * - "not_parsed": [] and null for nothing stored, the sync's "pending", and
+ *   for every client while there is no family at all (no lead_categories row
+ *   marked yet). A value the sync never writes (not an object, another status,
+ *   an "ok" with no categories list) is not_parsed too, and counted as
+ *   malformed; 168's check keeps such values out of the column.
+ */
+export function feedCategories(stored: unknown, families: ReadonlyMap<string, string>): FeedCategories {
+  const none = (malformed: boolean): FeedCategories => ({ status: "not_parsed", categories: [], text: null, dropped: 0, malformed });
+  if (stored === null || stored === undefined) return none(false);
+  if (typeof stored !== "object" || Array.isArray(stored)) return none(true);
+  const v = stored as Record<string, unknown>;
+  const known = v.status === "pending" || v.status === "no_answer" || (v.status === "ok" && Array.isArray(v.categories));
+  if (!known) return none(true);
+  if (families.size === 0 || v.status === "pending") return none(false);
+  if (v.status === "no_answer") return { status: "no_answer", categories: [], text: null, dropped: 0, malformed: false };
+  const sent = new Set<string>();
+  let dropped = 0;
+  for (const n of v.categories as unknown[]) {
+    const family = typeof n === "string" ? families.get(n.trim().toLowerCase()) : undefined;
+    if (family === undefined) dropped++;
+    else sent.add(family);
+  }
+  return { status: "ok", categories: [...sent].sort(), text: typeof v.text === "string" ? v.text : null, dropped, malformed: false };
+}
+
+/**
+ * A client's categories_version: the first 16 hex of the sha256 of JSON
+ * {categories, categories_status} as sent, keys in that order. categories_text
+ * is in no version, so an edited answer that gives the same list moves the text
+ * alone. With no list: not_parsed 722d712ef5dd681b, no_answer f9b88b95832648cd,
+ * ok with [] 1095bca31c3cc766.
+ */
+export function categoriesVersion(c: Pick<FeedClient, "categories" | "categories_status">): string {
+  const json = JSON.stringify({ categories: c.categories, categories_status: c.categories_status });
+  return createHash("sha256").update(json).digest("hex").slice(0, 16);
+}
+
+/**
+ * The read's one log line about the categories, counts only (never a name or a
+ * text), or null when there is nothing to say: no family at all (so every
+ * client went out not_parsed), or stored names left out and values not as the
+ * sync writes them.
+ */
+function categoriesNote(cats: readonly FeedCategories[], stored: readonly unknown[], categoryRows: number, families: number): string | null {
+  if (families === 0) {
+    const held = stored.filter((v) => v !== null && v !== undefined).length;
+    return (
+      `[places feed] categories: no lead_categories row is marked as a family on a "Category:" tab (${categoryRows} row(s) read; ` +
+      `the taxonomy sync has not marked one yet, or migration 168 is not applied): every client's categories are sent as not_parsed, ` +
+      `${held} client(s) with a stored value among them`
+    );
+  }
+  const dropped = cats.reduce((n, c) => n + c.dropped, 0);
+  const malformed = cats.filter((c) => c.malformed).length;
+  if (!dropped && !malformed) return null;
+  return (
+    `[places feed] categories: ${dropped} stored name(s) of ${cats.filter((c) => c.dropped > 0).length} client(s) left out ` +
+    `(no family on a "Category:" tab by that name now); ${malformed} stored value(s) not as the targeting sync writes them, sent as not_parsed`
+  );
+}
+
 /** What the geo lookup asks for a city place (its country, state and name key), or null for a place that is no city. */
 function lookupOf(p: Place): { id: string; ask: [string, string, string] } | null {
   if (!p.state || !p.city) return null;
@@ -224,12 +371,20 @@ function iso(v: Date | string | null | undefined): string | null {
 // The flip setting (FEED_SETTING_KEY): no row as shipped.
 const SETTING_SQL = `SELECT value FROM enrich_settings WHERE key = $1`;
 
-// Every client_targeting row, in tag order (byte order, the same everywhere).
+// Every client_targeting row, in tag order (byte order, the same everywhere). target_categories (168) through
+// to_jsonb, so a database without 168 reads every client's as none (not_parsed) instead of failing.
 const TARGETING_SQL = `
   SELECT client_tag, countries, include_locations, exclude_locations, locations_locked, updated_at, sheet_synced_at,
-         exclude_terms, include_terms
-    FROM client_targeting
+         exclude_terms, include_terms, to_jsonb(t) -> 'target_categories' AS target_categories
+    FROM client_targeting t
    ORDER BY client_tag COLLATE "C"`;
+
+// Every lead_categories row (a tiny table) and whether it is a family (on_category_tab, 168), read in the same
+// snapshot as the stored lists; through to_jsonb too, so before 168 no row is a family (every client not_parsed).
+const CATEGORIES_SQL = `
+  SELECT name, coalesce((to_jsonb(lc) ->> 'on_category_tab')::boolean, false) AS family
+    FROM lead_categories lc
+   ORDER BY name COLLATE "C"`;
 
 // All the cities at once, each through fn_location_entry_condition's own
 // lookup (fn_city_ids, migration 162: the state's alias for the key, else the
@@ -243,9 +398,10 @@ const GEO_SQL = `
 
 /**
  * The feed: every client_targeting row (a client with no places too), its
- * places with their ref_id, its version, and its terms with the terms rule and
- * their terms_version. Three SELECTs (the flip setting, client_targeting, the
- * geo lookup) in one READ ONLY transaction with its own statement timeout (SET
+ * places with their ref_id, its version, its terms with the terms rule and
+ * their terms_version, and its categories with their categories_version. Four
+ * SELECTs (the flip setting, client_targeting, lead_categories, the geo
+ * lookup) in one READ ONLY transaction with its own statement timeout (SET
  * LOCAL only: a session SET over the transaction pooler leaks onto the next
  * client of the backend).
  */
@@ -268,6 +424,8 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
       );
     }
     const { rows } = await client.query<TargetingRow>(TARGETING_SQL);
+    const { rows: categoryRows } = await client.query<CategoryRow>(CATEGORIES_SQL);
+    const families = categoryFamilies(categoryRows);
     const read = rows.map((r) => ({
       row: r,
       countries: feedCountries(r.countries),
@@ -275,7 +433,15 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
       exclude: feedEntries(r.exclude_locations),
       exclude_terms: feedTerms(r.exclude_terms),
       include_terms: feedTerms(r.include_terms),
+      cats: feedCategories(r.target_categories, families),
     }));
+    const note = categoriesNote(
+      read.map((c) => c.cats),
+      rows.map((r) => r.target_categories),
+      categoryRows.length,
+      families.size
+    );
+    if (note) console.error(note);
 
     const wanted = new Map<string, [string, string, string]>();
     for (const c of read) {
@@ -298,7 +464,7 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
       const ref = l ? refOf.get(l.id) : undefined;
       return { country: p.country, state: p.state, city: p.city, ref_id: ref ?? null, lat: null, lng: null };
     };
-    const clients = read.map(({ row, countries, include, exclude, exclude_terms, include_terms }): FeedClient => {
+    const clients = read.map(({ row, countries, include, exclude, exclude_terms, include_terms, cats }): FeedClient => {
       const places = include.map(toFeed);
       const exclude_places = exclude.map(toFeed);
       return {
@@ -314,6 +480,11 @@ export async function readPlacesFeed(pool: Pool, now: Date = new Date()): Promis
         terms_rule,
         exclude_terms,
         include_terms,
+        // After every key the feed sent before 168, so each client's JSON up to include_terms is as it was.
+        categories_version: categoriesVersion({ categories: cats.categories, categories_status: cats.status }),
+        categories_status: cats.status,
+        categories: cats.categories,
+        categories_text: cats.text,
       };
     });
     return { generated_at: now.toISOString(), clients };
