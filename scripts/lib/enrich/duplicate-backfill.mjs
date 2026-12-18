@@ -17,7 +17,8 @@
 // with the lists the worker uses (keyLists: the shared sites, a reviewer's
 // splits) and its street by streetKey, so there is no SQL copy of either rule.
 // Rows not worked yet are left to the live step, and so is a row whose office
-// cell is not done (its street is not known). A row in its first pass has no
+// cell is not done (its street is not known; for a row with no city or state,
+// whether it has a place: its summary may be a failed pass's). A row in its first pass has no
 // summary until the pass ends (the worker writes it then), so the scan never
 // sees it, though its live claim may already hold a record: see "bases".
 //
@@ -66,8 +67,10 @@
 //             for this row, never a holder in error, among the first 200 records,
 //             over the records as the claims will leave them. It is marked under
 //             the base's bare key K when the record's holder holds K, else under
-//             the record's own key. Else it groups with the other no-place rows
-//             on its ns1 key, as before.
+//             the record's own key, and only while its office cell is done with
+//             no city or no state (the base's reads tell a rule-4 row's mark by
+//             that cell: company-records.mjs BASE_ROW_MARK). Else it groups with
+//             the other no-place rows on its ns1 key, as before.
 //   marks     every other row of a company with an own row, when it is done,
 //             waiting or in error. Queued, running and held rows are left to the
 //             live step (they run it when they are worked). A row already marked
@@ -100,7 +103,8 @@
 // a street mark is written only when the row's decision on its base as it is
 // now, decideBase, is that very duplicate and changes nothing, so a row or a
 // base that changed since the scan is left to the live step; the marks of rows
-// with no city or state as before):
+// with no city or state as before, a mark under a base's record only while the
+// row's office cell is still done with no city or no state):
 //   - the "Duplicate of" cell: done, { row_id, key, rule, was, marked } (key: the
 //     record key), "Duplicate of row N", its note naming the own row, why they
 //     are one company (the street rule's words) and the outcome it had before
@@ -182,7 +186,7 @@
 
 import { companyKeyOf, isSplit, keyName, noPlaceRange, parseCompanyKey, siteProblem } from "./company-key.mjs";
 import { countSharedSites, keyLists, refreshSharedSites, resetKeyListsCache } from "./company-key-lists.mjs";
-import { addCompanySplit, BASE_LOCK_SPACE, BASE_ROW_MARK, DUPLICATE_COLUMN, moveGoneRowAnswers, savedRowId } from "./company-records.mjs";
+import { addCompanySplit, BASE_LOCK_SPACE, BASE_ROW_MARK, DUPLICATE_COLUMN, moveGoneRowAnswers, noPlaceOffice, savedRowId } from "./company-records.mjs";
 import { baseSnapshot, checkPlan, decideBase, markShort, parseRecordKey, planBase, streetKey } from "./company-street.mjs";
 import { DUPLICATE_ROW_OUTCOME } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
@@ -457,8 +461,13 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
   const noPlace = [];
   for (const r of rows) {
     if (!r.key) noKey++;
-    else if (r.rule === "ns1") noPlace.push(r);
-    else if (r.split) add(r);
+    // A row with no city or state whose office cell is not done is left to the live step too: whether it has a place is
+    // not known (its summary may be a failed pass's), and its mark must stand beside the done office cell the base's
+    // reads tell a rule-4 row by (company-records.mjs BASE_ROW_MARK, the review's NF1).
+    else if (r.rule === "ns1") {
+      if (r.st === null) noOffice++;
+      else noPlace.push(r);
+    } else if (r.split) add(r);
     else if (r.st === null) noOffice++;
     else {
       const list = byBase.get(r.key);
@@ -1611,7 +1620,7 @@ const MARK_STATE_SQL = `
          (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'domain' AND c.status = 'done') AS domain_input,
          (SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = 'company_outcome' AND c.status = 'done') AS own_outcome,
          (SELECT c.value ->> 'was' FROM enrich_cells c WHERE c.row_id = e.row_id AND c.column_key = '${DUPLICATE_COLUMN}' AND jsonb_typeof(c.value) = 'object') AS dup_was,
-         o.status AS office_status, o.value #>> '{office,street}' AS office_street
+         o.status AS office_status, o.value #>> '{office,street}' AS office_street, ${noPlaceOffice("e.row_id")} AS no_place_office
     FROM enrich_companies e JOIN enrich_rows r ON r.id = e.row_id
     LEFT JOIN enrich_cells o ON o.row_id = e.row_id AND o.column_key = 'office'
    WHERE e.row_id = ANY($1::bigint[])`;
@@ -1744,7 +1753,9 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
           continue;
         }
         const holder = holderOf.get(m.key);
-        if (!holder || holder === m.row.id) {
+        // A rule-4 mark under a base's record only beside the row's office cell done with no city or no state, as the
+        // base's reads tell a rule-4 row (BASE_ROW_MARK; the row's lock keeps the cell as it is until the commit).
+        if (!holder || holder === m.row.id || (m.matched === "name_and_site" && s.no_place_office !== true)) {
           res.changed++;
           continue;
         }

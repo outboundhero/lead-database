@@ -25,9 +25,10 @@
 //         adopter in error not marked under a street it lost, an unsure row keeping its street's record, K's holder
 //         parked in error with its office cell not done), the look after a claim, the sweep's look, the cell's words
 //         and each refusal's message; random interleaved passes (the model's property test, ported: 20,000 scenarios
-//         in each read, harsher settings, office steps failing, rows with no city or state, a street paid twice
-//         counted; a claim that changed nothing queues no marks of K's holder, as the claim does since the review's
-//         B3); the backfill's plan as a fixed point (20,000 bases; a done own row first); the review sample's
+//         in each read, harsher settings, office steps failing, rows with no city or state, both together, a street
+//         paid twice counted; a claim that changed nothing queues no marks of K's holder, as the claim does since the
+//         review's B3; the read as BASE_ROW_MARK computes it, with the worker's two rules of the re-review's NF1, and
+//         without them a duplicate paying); the backfill's plan as a fixed point (20,000 bases; a done own row first); the review sample's
 //         shapes, made up (43 of 50, the 7 differences pinned, replayed through the claim's decision)
 //   S     (no database) the settings: defaults, kept values, out of range, the switch, the sheet's sentences
 //   R1-R2 (no database) the recompile's rules: C8's paid columns added only behind their switch; an input of the
@@ -497,13 +498,16 @@ function partStreetC7() {
  * running, done, error or gone; cellSt, the street key its office cell gave at its last pass, read only when cellOk),
  * records and marks. exact: the read gives passingMarks (up to two marked rows' ids) rather than passingMark (one
  * other than the reading row). Rows with no city or state (ns1: rule 4) join a record by name and website and are no
- * rows of the base: the read leaves their marks out (as BASE_READ must), unless ns1Count (the read before the C6
- * review's CC5, to show what it cost).
+ * rows of the base: the read leaves out the mark of a row whose office cell is done with no city or state (an ns1 row
+ * with cellOk), as BASE_READ does (BASE_ROW_MARK), and counts every other; unless ns1Count (every mark counted: the read
+ * before the C6 review's CC5, to show what it cost). A claim step writes the row's office cell first, and a failed
+ * office step gives a rule-4 row's mark up before its cell is written (the worker's two rules: the review's NF1), so a
+ * rule-4 row's mark is never counted; before: without them (the build before NF1, to show what it cost).
  *
  * @param {string} base
- * @param {{ exact?: boolean, ns1Count?: boolean }} [opts]
+ * @param {{ exact?: boolean, ns1Count?: boolean, before?: boolean }} [opts]
  */
-function streetSim(base, { exact = false, ns1Count = false } = {}) {
+function streetSim(base, { exact = false, ns1Count = false, before = false } = {}) {
   /** The rule from scratch (rule.mjs): each row's company, "st:<street>", "nost" or "free:<id>". */
   const truePartition = (/** @type {any[]} */ rows) => {
     const S = new Set(rows.filter((r) => r.st && r.pass).map((r) => r.st));
@@ -521,7 +525,8 @@ function streetSim(base, { exact = false, ns1Count = false } = {}) {
     records: [...W.recs].map(([key, rec]) => {
       const x = W.rows.get(rec.holder);
       const gone = !x || x.status === "gone";
-      const marked = [...W.marks].filter(([id, m]) => m.key === key && m.passes && live(W, id) && (ns1Count || !W.rows.get(id).ns1)).map(([id]) => id);
+      const marked = [...W.marks].filter(([id, m]) => m.key === key && m.passes && live(W, id) && (ns1Count || !(W.rows.get(id).ns1 && W.rows.get(id).cellOk)))
+        .map(([id]) => id);
       return {
         key, holder: rec.holder, passes: rec.passes, holderGone: gone, holderStatus: gone ? null : x.status, holderRunning: !gone && x.status === "running",
         holderSt: !gone && x.cellOk ? x.cellSt : null, ...(exact ? { passingMarks: marked.sort().slice(0, 2) } : { passingMark: marked.some((id) => id !== meId) }),
@@ -668,9 +673,10 @@ function streetSim(base, { exact = false, ns1Count = false } = {}) {
   /**
    * One random step (run-lib.mjs): start, claim or finish a pass (a pass that pays may end in error; with pOfficeErr a
    * claim step finds the row's office step failed instead: no claim, its office cell not done, parked in error or
-   * queued for a retry), an event (a row added, with pNs1 one with no city or state; changed; deleted; retried), or the
-   * sweep. A row paying at a street where another row already paid, still passes there, never moved and never went
-   * into error since is a second payment (W.second), with that earlier row's decisions since it paid.
+   * queued for a retry, a rule-4 row's mark given up first; a claim step writes the row's office cell first), an event
+   * (a row added, with pNs1 one with no city or state; changed; deleted; retried), or the sweep. A row paying at a
+   * street where another row already paid, still passes there, never moved and never went into error since is a second
+   * payment (W.second), with that earlier row's decisions since it paid.
    */
   const step = (/** @type {World} */ W, /** @type {() => number} */ rng, /** @type {any} */ o, /** @type {string[]} */ streets) => {
     const rows = [...W.rows.values()];
@@ -693,10 +699,14 @@ function streetSim(base, { exact = false, ns1Count = false } = {}) {
     } else if (a === "claim") {
       const x = pick(unclaimed);
       if (o.pOfficeErr > 0 && rng() < o.pOfficeErr) {
+        // The worker gives a rule-4 row's mark up before it writes the failed office cell (giveUpNoPlaceMark).
+        if (!before && x.ns1 && x.cellOk) W.marks.delete(x.id);
         Object.assign(x, { cellOk: false, cellSt: null, status: rng() < 0.5 ? "error" : "queued" });
         if (x.status === "error") x.clean = false;
         return true;
       }
+      // The worker writes the pass's cells before the claim (engine.mjs hooks.flush): the row's office cell is this pass's.
+      if (!before) Object.assign(x, { cellSt: x.st, cellOk: true });
       claim(W, x.id);
       x.claimed = true;
     } else if (a === "finish") {
@@ -1081,14 +1091,14 @@ function partStreetRuns() {
    * passing there, never moved, never in error) by the earlier payer's decisions since it paid: through the yield
    * (it handed its street to the company with no street, which later split again: an open owner decision, counted)
    * or otherwise (none expected: an unsure row keeps its own street's record).
-   * @param {{ exact?: boolean, ns1Count?: boolean }} mode
+   * @param {{ exact?: boolean, ns1Count?: boolean, before?: boolean }} mode
    * @param {number} seeds
    * @param {{ events: number, pErr: number, pPass: number, pOfficeErr?: number, pNs1?: number }} opts
    */
   const runMany = (mode, seeds, opts) => {
     const sim = streetSim(KB, mode);
     const t = Date.now();
-    const out = { fails: 0, pays: 0, second: 0, secondYield: 0, maxClaims: 0, maxRounds: 0, merges: 0, quiet: 0, examples: /** @type {any[]} */ ([]), secs: "" };
+    const out = { fails: 0, pays: 0, outside: 0, second: 0, secondYield: 0, maxClaims: 0, maxRounds: 0, merges: 0, quiet: 0, examples: /** @type {any[]} */ ([]), secs: "" };
     for (let seed = 1; seed <= seeds; seed++) {
       try {
         const res = sim.runSeed(seed, opts, streets);
@@ -1097,6 +1107,7 @@ function partStreetRuns() {
         out.merges += res.W.merges;
         out.quiet += res.W.quiet;
         if (res.W.viol.length) out.pays++;
+        if (res.bad.length) out.outside++;
         if (res.W.second.length) {
           if (res.W.second.every((x) => x.yielded)) out.secondYield++;
           else out.second++;
@@ -1124,6 +1135,10 @@ function partStreetRuns() {
       { events: 30, pErr: 0.15, pPass: 0.8, pOfficeErr: 0.1 }],
     ["a fifth of the new rows have no city or state (rule 4: joined by name and website, marked under a record of the base; the read leaves their marks out)",
       { exact: false }, 20_000, { events: 30, pErr: 0.15, pPass: 0.8, pNs1: 0.2 }],
+    ["rows with no city or state and failed office steps together (a rule-4 row's mark given up before its failed office cell is written: the review's NF1)",
+      { exact: false }, 20_000, { events: 30, pErr: 0.15, pPass: 0.8, pOfficeErr: 0.1, pNs1: 0.2 }],
+    ["harsher: 30% of the paid steps error, 30% of the claims find the office step failed, 30% of the new rows have no city or state",
+      { exact: true }, 10_000, { events: 30, pErr: 0.3, pPass: 0.8, pOfficeErr: 0.3, pNs1: 0.3 }],
   ];
   for (const [what, mode, seeds, opts] of runs) {
     const r = runMany(mode, seeds, opts);
@@ -1136,6 +1151,16 @@ function partStreetRuns() {
   const counted = runMany({ exact: false, ns1Count: true }, 5_000, { events: 30, pErr: 0.15, pPass: 0.8, pNs1: 0.2 });
   check(`... and why the read must leave them out: counted, as the read before the review's CC5 did, a rule-4 row's passing mark keeps a street live that no row of the base keeps, and a duplicate pays (${counted.pays} of 5,000 scenarios)`,
     counted.pays > 0, JSON.stringify({ pays: counted.pays, fails: counted.fails }));
+  // NF1: the read tells a rule-4 row's mark by its office cell (BASE_ROW_MARK). Without the worker's two rules (the
+  // pass's cells written before the claim; a rule-4 row's mark given up before its office cell is written again) the
+  // mark counts while the cell is not there yet (a first pass) or not done (a failed office step, parked).
+  const firstPass = runMany({ exact: false, before: true }, 20_000, { events: 12, pErr: 0.15, pPass: 0.8, pNs1: 0.2 });
+  const parked = runMany({ exact: false, before: true }, 20_000, { events: 30, pErr: 0.15, pPass: 0.8, pOfficeErr: 0.1, pNs1: 0.2 });
+  check(`... and why the worker keeps its two rules: without them (the build before the review's NF1) a rule-4 row's mark counts in its first pass ` +
+    `and while its office step has failed: a duplicate pays (${firstPass.pays} of 20,000 scenarios of up to 12 events, no office step failing; ` +
+    `${parked.pays} of 20,000 of up to 30 with a tenth failing, and ${parked.outside} ending outside the rule)`,
+    firstPass.pays > 0 && parked.pays > 0 && parked.outside > 0,
+    JSON.stringify({ firstPass: { pays: firstPass.pays, outside: firstPass.outside }, parked: { pays: parked.pays, outside: parked.outside } }));
 
   section("B6. The backfill's plan is a fixed point of the decision (planBase, checkPlan), with and without records as they are");
   let plans = 0;

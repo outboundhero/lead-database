@@ -29,7 +29,8 @@
 //       answers with it) or dropped, a moved holder's record dropped, rule 4 over the planned records (claim time,
 //       holder id, key; under K when the holder holds it); a base or key left whole while a row the scan can't judge
 //       holds its record (a row in its first pass, queued or being worked) or would get it (being worked), its marked
-//       rows not queued; the no-place rows' own row a done one
+//       rows not queued; the no-place rows' own row a done one; a row with no city or state whose office cell is not
+//       done left to the live step (the review's NF1)
 //   F2  the dry run: the street rule's new lines on the made-up shapes, nothing written; the review file's new columns,
 //       never written inside the repository
 //   F3  the refusals, each writing nothing: a review file drawn before the street rule (exit 2), the worker without
@@ -53,7 +54,9 @@
 //   F9  a run stopped after a page's commit, before its relists: the next run finds the rows marked already, and its
 //       listing check puts them right (the duplicate unlisted, its own row listed, a freed key's waiting row listed);
 //       a deleted own row's record taken over with its general email answers (a base's street record and an ns1 key);
-//       the verdicts against the rows as they are now (a row's street changed, its office cell not done)
+//       the base read leaving a rule-4 row's mark out (CC5), and a rule-4 mark not written once the row's office step
+//       has failed since the scan (NF1); the verdicts against the rows as they are now (a row's street changed, its
+//       office cell not done)
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -271,6 +274,16 @@ function partPlan() {
   const m2 = p2.marks.find((m) => m.row.id === nx.id);
   check("... with two records of its website, the older claim wins (Springfield's, claimed before the backfill's time), under its street's record (its own row holds no K)",
     m2?.key === homeKeyOf(N1, sk("1 First St")) && m2?.holder === n1b.id, JSON.stringify(m2));
+  // A row with no city or state whose office cell is not done (its last pass failed there; its summary has no place either
+  // way): whether it has a place is not known, and a rule-4 mark must stand beside the done office cell the base's read
+  // tells it by (the review's NF1). Left to the live step: not joined, not grouped on its ns1 key, counted.
+  const nz = scanned("Plan Nook Cafe", { slug: "pn2", city: null, state: null, office: "error", status: "error" });
+  const pz = planClient({ tag: T, rows: [n2, n3, nx, nz].map((r) => rowOf(r, NO_LISTS)), records: null, lists: NO_LISTS, claimAt });
+  check("a row with no city or state whose office cell is not done is left to the live step (neither joined by name and website nor grouped on its ns1 key, " +
+    "counted with the rows whose office cell is not done); the same row with its office cell done is joined as before",
+    !pz.marks.some((m) => m.row.id === nz.id) && !pz.claims.some((c) => c.row === nz.id) && !pz.matched.some((m) => m.row.id === nz.id) &&
+      pz.stats.noOffice === 1 && pz.marks.find((m) => m.row.id === nx.id)?.matched === "name_and_site",
+    JSON.stringify({ stats: pz.stats, marks: pz.marks.map((m) => [m.row.id, m.key]) }));
   check("the self-check left nothing (the plan is the live decision's fixed point)", p.stats.selfCheck === 0 && p2.stats.selfCheck === 0);
   // A reviewer's row splits, as the dry run reads the verdicts (withSplits): each row its own company on its split key.
   const v1 = scanned("Plan Vale Bindery", { street: "3 Ink St", slug: "pv1" });
@@ -1306,6 +1319,27 @@ async function partRepairs() {
     "live, and the row with no street the company with no street's own row)",
     oMark?.key === OB && oMark.holder === M.o1 && wo.marked === 1 && wo.changed === 0 && same(await markOf(M.o2), { key: OB, holder: M.o1, passes: true }),
     JSON.stringify({ oMark, wo }));
+
+  // A rule-4 mark stands only beside the row's office cell done with no city or state, the cell the base's read tells it by
+  // (the review's NF1): one whose office step failed since the scan is left to the live step, and the next scan leaves it.
+  M.k1 = await addRow(RV, "Dapple Kiln", { street: "6 Ember St", slug: "dk1" });
+  M.k2 = await addRow(RV, "Dapple Kiln", { street: "6 Ember St", slug: "dk1", city: null, state: null });
+  const DKB = baseOf("Dapple Kiln");
+  const dkRec = homeKeyOf(DKB, sk("6 Ember St"));
+  await pool.query(`INSERT INTO enrich_company_records (client_tag, key, row_id, passes) VALUES ($1, $2, $3, true)`, [RV, dkRec, M.k1]);
+  const dk = await scanRV();
+  const dkMark = dk.plan.marks.find((m) => m.row.id === M.k2);
+  // Its next pass's office step failed (the cell in error, the row parked), after the scan and before the marks are written.
+  await pool.query(`UPDATE enrich_cells SET status = 'error', value = NULL, note = 'made-up outage' WHERE row_id = $1 AND column_key = 'office'`, [M.k2]);
+  await pool.query(`UPDATE enrich_rows SET run_status = 'error' WHERE id = $1`, [M.k2]);
+  const wk = await writeMarks(pool, { ...dk.plan, marks: dk.plan.marks.filter((m) => m.row.id === M.k2) }, { lists: dk.lists, day: TODAY(), retryMs: 10 });
+  const dk2 = await scanRV();
+  check("a row with no city or state the plan joins by name and website (its office cell done with no city or state) whose office step fails before its mark " +
+    "is written: left to the live step (counted changed, no mark), and the next scan leaves it too (its place is not known: counted with the rows whose " +
+    "office cell is not done), so no rule-4 mark stands beside an office cell that is not done, which the base's read would count",
+    dkMark?.matched === "name_and_site" && dkMark.key === dkRec && dkMark.holder === M.k1 && wk.marked === 0 && wk.changed === 1 && !(await markOf(M.k2)) &&
+      !dk2.plan.marks.some((m) => m.row.id === M.k2) && !dk2.plan.matched.some((m) => m.row.id === M.k2) && dk2.plan.stats.noOffice === dk.plan.stats.noOffice + 1,
+    JSON.stringify({ dkMark, wk, noOffice: [dk.plan.stats.noOffice, dk2.plan.stats.noOffice] }));
 
   // The verdicts against the rows as they are now (the review's C-03).
   M.t5 = await addRow(RV, "Thimble Works", { office: "error", slug: "tw5", status: "error" });

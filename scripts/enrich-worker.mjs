@@ -149,7 +149,10 @@
 // Duplicate rows (C6, migration 164, scripts/lib/enrich/company-records.mjs): a Companies (pipeline) row's "Duplicate
 // of" step claims its company; a later row of the company makes no paid step (engine.mjs). Under the street rule
 // (option B) rows at two or more different streets are different companies: the claim reads the row's office street
-// and runs under its base's lock. In the 60-second block, every 5 minutes, the sweep queues the marked rows whose
+// and runs under its base's lock. Before the claim, the row's cells so far are written (engine.mjs hooks.flush), and a
+// batch that writes a Companies row's office cell again first gives up that row's mark when the row has no city or
+// state (giveUpNoPlaceMark): other rows' claims tell a rule-4 row's mark by its office cell (the C6 review's NF1).
+// In the 60-second block, every 5 minutes, the sweep queues the marked rows whose
 // company's own row changed (stopped passing, gave the company up, was deleted or parked in error, or a reviewer split
 // it), and the own row of a base whose streets changed with no claim running, and drops the marks of deleted rows,
 // for the clients on the duplicate check. The heartbeat lists company_records and company_records_street; the
@@ -220,7 +223,9 @@ import { readSettings } from "./lib/enrich/settings.mjs";
 import { projectCompanyV2 } from "./lib/enrich/project-company.mjs";
 import { projectContact } from "./lib/enrich/project-contacts.mjs";
 import { reoonBalanceInfo, requeueRowsForHeldKeys, requeueWaitingTemplateRows } from "./lib/enrich/company-actions.mjs";
-import { COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATES_SWEEP_MS, sweepCompanyDuplicates } from "./lib/enrich/company-records.mjs";
+import {
+  COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATES_SWEEP_MS, giveUpNoPlaceMark, OFFICE_COLUMN, sweepCompanyDuplicates,
+} from "./lib/enrich/company-records.mjs";
 import { refreshSharedSites, SHARED_SITE_NAMES, SHARED_SITES_STAMP_KEY } from "./lib/enrich/company-key-lists.mjs";
 import { GENERAL_SEARCH_CAPABILITY, pruneAnswers, setLedgerLog } from "./lib/enrich/search-ledger.mjs";
 import { absentKeyNote, OPTIONAL_KEYS } from "./lib/enrich/pipeline-actions.mjs";
@@ -614,12 +619,18 @@ async function processRow(r) {
   const pending = new Map();
   const runs = [];
   let held = true;
+  const companies = def.table.template === PIPELINE_TEMPLATES.companies.template;
+  /** Writes the cells and run records so far; false once the row is no longer this worker's. */
   const flush = async () => {
-    if (!held) return;
+    if (!held) return false;
     const batch = [...pending].map(([column_key, c]) => ({ column_key, ...c }));
     const hist = runs.splice(0);
     pending.clear();
+    // C6: a row with no city or state gives its mark up before its office cell is written again (company-records.mjs
+    // BASE_ROW_MARK: other rows' claims tell its mark by that cell).
+    if (companies && batch.some((c) => c.column_key === OFFICE_COLUMN)) await giveUpNoPlaceMark(pool, { rowId: r.id, claimToken: r.claim_token });
     held = await writeCells(r, batch, hist);
+    return held;
   };
 
   const settings = await readSettings(pool);
@@ -644,6 +655,8 @@ async function processRow(r) {
         runs.push(run);
         await flush();
       },
+      // Before the "Duplicate of" claim (engine.mjs): its mark is read beside this pass's office cell.
+      flush,
     },
   });
   await flush();

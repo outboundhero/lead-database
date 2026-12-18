@@ -92,7 +92,10 @@
 // else under the record it found (a street's); only with none does it claim
 // its ns1 key. It never takes a placed row's key, and it is no row of that
 // base: its mark never makes a street live (the base's reads leave out the
-// mark of a row whose office cell is done with no city or no state). A placed row
+// mark of a row whose office cell is done with no city or no state; the
+// worker writes a pass's cells before the claim, and gives a rule-4 row's
+// mark up before it writes that row's office cell again, so the cell read is
+// always the one the mark was made with: BASE_ROW_MARK). A placed row
 // that newly holds its company queues the no-place row holding
 // ns1|<name>|<site>, so that row marks itself: inside the street rule's
 // transaction, so a failed queue fails the claim, which is tried again whole
@@ -523,19 +526,73 @@ const ROW_READ = `
   UNION ALL
   SELECT d.client_tag, d.key FROM enrich_company_duplicates d WHERE d.row_id = $1::bigint`;
 
+/** The office cell's column (the chosen office: its city, state and street), which the base's reads read for every row. */
+export const OFFICE_COLUMN = "office";
+
 /**
  * The condition on a mark (d) that leaves out a rule-4 row's (the C6 review's CC5): a row with no city or state, joined by
  * name and website, is marked under the record it matched, a street's record too, but is no row of K at that street:
  * counted, its mark would keep a street live that no row of the base keeps. A rule-4 row is one whose office cell is
  * done with no city or no state, as companyKeyOf reads them (a letter in the city, a letter or a digit in the state).
- * Every other mark counts, a row in its first pass included (it has no office cell yet: the worker writes it after the
- * claim): leaving those out made a street that only a new row keeps live (an adopted street's new duplicate) read as
- * not live to every claim and look in that pass. So only a rule-4 row in its first pass is counted, a mark the claim
- * writes under a holder that exists, is not in error and is at that street (its street live through it anyway). The
- * backfill's base read uses the same condition.
+ * Every other mark counts: a row of the base whose office step failed after its claim (its cell in error) counts as its
+ * last claim left it, and a row in its first pass counts (the cell it claimed with is there: below).
+ *
+ * The condition is exact, never a row's mark read by a cell its claim did not read (the review's NF1), because the
+ * worker keeps two rules for every row on the check (enrich-worker.mjs, and the tests' workRow): it writes the cells a
+ * pass worked out before the "Duplicate of" claim runs (engine.mjs hooks.flush), so a mark is never written beside an
+ * office cell of an earlier pass or none; and before it writes a row's office cell again (a new place, a failed office
+ * step) it gives that row's rule-4 mark up (giveUpNoPlaceMark), so a rule-4 row's mark never outlives the cell that made
+ * it one. Before them a rule-4 row's mark counted until the pass's cells were written (a new row, or one that lost its
+ * place), and for as long as it stayed parked after a failed office step: the model (BEFORE=1) found a duplicate paying
+ * in 19 of 20,000 runs at '20000 12 0.15 0.8 0 0.2' and bases ending outside the rule. The backfill writes a rule-4 mark
+ * only while the row's office cell is done with no city or no state (duplicate-backfill.mjs), and its base read uses
+ * this condition too.
  */
-export const BASE_ROW_MARK = `NOT EXISTS (SELECT 1 FROM enrich_cells oc WHERE oc.row_id = d.row_id AND oc.column_key = 'office' AND oc.status = 'done'
+export const BASE_ROW_MARK = `NOT ${noPlaceOffice("d.row_id")}`;
+
+/**
+ * SQL: the row whose id is the expression `rowId` has an office cell done with no city or no state (a row with no city
+ * or state, rule 4, as companyKeyOf reads them). BASE_ROW_MARK, the mark given up below and the backfill's rule-4 marks
+ * read it.
+ *
+ * @param {string} rowId  a column or parameter, e.g. "d.row_id"
+ */
+export function noPlaceOffice(rowId) {
+  return `EXISTS (SELECT 1 FROM enrich_cells oc WHERE oc.row_id = ${rowId} AND oc.column_key = '${OFFICE_COLUMN}' AND oc.status = 'done'
                     AND NOT (coalesce(oc.value #>> '{office,city}', '') ~* '[a-z]' AND coalesce(oc.value #>> '{office,state}', '') ~* '[a-z0-9]'))`;
+}
+
+// A rule-4 row's mark given up before the worker writes the row's office cell again (BASE_ROW_MARK's second rule): only
+// while the cell, as the database holds it, is done with no city or no state (a mark the base's reads leave out), and
+// only while the worker still holds the row ($2 its claim token).
+const NO_PLACE_MARK_GONE = `
+  DELETE FROM enrich_company_duplicates d
+   WHERE d.row_id = $1::bigint AND EXISTS (SELECT 1 FROM enrich_rows x WHERE x.id = d.row_id AND x.claim_token = $2)
+     AND ${noPlaceOffice("d.row_id")}`;
+
+/**
+ * Gives a row's rule-4 mark up before the worker writes its office cell again (a new place, a failed office step): the
+ * base's reads tell a rule-4 row's mark by that cell (BASE_ROW_MARK), so the mark must never stand beside a cell that is
+ * not the one its claim read. The row's claim, when it runs in this pass, marks it again (the cell written first). A row
+ * parked after a failed office step is no one's duplicate until it is retried (its "Duplicate of" cell is an error, so
+ * the gate keeps every paid step from running all the same). Returns how many marks were given up (0 or 1); 0 while
+ * migration 164 is not applied.
+ *
+ * @param {Db} db
+ * @param {{ rowId: unknown, claimToken: unknown }} p  the row the worker holds, and its claim token
+ * @returns {Promise<number>}
+ */
+export async function giveUpNoPlaceMark(db, { rowId, claimToken }) {
+  const id = savedRowId(rowId);
+  if (!id || claimToken == null) return 0;
+  try {
+    const r = await db.query(NO_PLACE_MARK_GONE, [id, String(claimToken)]);
+    return r.rowCount ?? 0;
+  } catch (e) {
+    if (/** @type {any} */ (e)?.code === "42P01") return 0; // enrich_company_duplicates is missing: migration 164 is not applied
+    throw e;
+  }
+}
 
 // A base's records (the bare key K, and [K|a, K|b): its street records), each with its holder's row, the holder's office
 // cell and up to two rows of the base marked under it that pass and still exist (the reading row among them or not: two

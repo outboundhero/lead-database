@@ -9375,8 +9375,21 @@ write limit and the deploy order" below.
     under a street's record keeps that street live. A row with no city or state that rule 4
     joined is marked under the record it matched, a street's record too, but it is no row of
     the base: the base's reads leave its mark out (`BASE_ROW_MARK`: a mark whose row's office
-    cell is done with no city or no state; every other mark counts, a row in its first pass
-    included, whose office cell is written after its claim). "a" sorts before "r" (`COLLATE
+    cell is done with no city or no state; every other mark counts, a row of the base parked
+    after a failed office step as its last claim left it). The read is exact because the
+    worker keeps a row's office cell and its mark in step (the review's NF1): it writes the
+    cells a pass worked out before the claim runs (`engine.mjs` `hooks.flush`), so a mark is
+    never written beside an earlier pass's office cell, or none; and before it writes a
+    Companies row's office cell again (a new place, a failed office step) it gives that
+    row's rule-4 mark up (`giveUpNoPlaceMark`, only while the cell as stored is done with no
+    city or no state), so a rule-4 row's mark never outlives the cell that made it one (a
+    parked row with no city is no one's duplicate until retried; its "Duplicate of" is an
+    error, so nothing paid runs). The backfill writes a rule-4 mark only while the row's
+    office cell is done with no city or no state, and leaves a row with no city or state
+    whose office cell is not done to the live step. Before, such a mark counted for the rest
+    of a new row's pass and for as long as the row stayed parked: the model found a
+    duplicate paying (19 of 20,000 runs at '20000 12 0.15 0.8 0 0.2') and bases ending
+    outside the rule. "a" sorts before "r" (`COLLATE
     "C"`), so `[K|a, K|b)` holds exactly a base's street records and never a split key, and a
     name's range never takes in a longer name's ("spring" against "springfield"). The longest
     keys (n1 447 characters, s1 500) fit 164's 600 and its `^(n1|s1|ns1)\|.` check, and the
@@ -9891,7 +9904,9 @@ write limit and the deploy order" below.
   holder parked in error with its office cell not done) and each refusal's message, the
   look after a claim and the sweep's, the model's random interleaved passes ported (20,000
   scenarios in each read; harsher settings, office steps failing, rows with no city or
-  state, a street paid twice counted), the backfill's plan as a fixed point on 20,000 bases
+  state, both together, a street paid twice counted; the read as `BASE_ROW_MARK` computes
+  it, and the worker's two rules of NF1 left out to show a duplicate paying without them),
+  the backfill's plan as a fixed point on 20,000 bases
   (a done own row first), and the review sample's 50 shapes, made up: 43 of 50, the 7
   differences pinned, each replayed through the claim's decision in the model's simulator;
   C12t the street claim's error paths on a made-up pool: a base that keeps changing read
@@ -9907,7 +9922,11 @@ write limit and the deploy order" below.
   own row, a second street splitting the company with no street off and one street merging
   it back, a yield, a row unsure while K's holder is worked, checked again through
   `recheck_at` and the sweep; C12n to C12r the review's: a rule-4 row's passing mark under a
-  street's record never keeping that street live, a claim that changed nothing queueing no
+  street's record never keeping that street live (C12n2, NF1: its mark written beside its
+  office cell in its first pass and never counted, given up when its office step fails so
+  that a parked row with no city keeps no street live, given up before its new office
+  cell is written when it gets a place; a placed row's mark kept when its office step
+  fails), a claim that changed nothing queueing no
   other duplicate while its own row is worked (a new duplicate's fresh mark counted), the
   sweep's base look moving on through the bases on a client of its own and a failed look
   stopping none of the other repairs, a failed nudge undoing the claim, a marked duplicate
@@ -9919,7 +9938,8 @@ write limit and the deploy order" below.
   the review file and verdicts under the street rule (a client's lines only, each with its
   line's company and street key), the plan's own cases (a deleted holder's record taken over
   with its answers, a base or key left whole while a row the scan can't judge holds its
-  record or would get it, the no-place rows' own row a done one), the review sample's shapes
+  record or would get it, the no-place rows' own row a done one, a row with no city or
+  state whose office cell is not done left to the live step), the review sample's shapes
   made up (one street joined by a row with no street, the company with no street at two
   streets, a failing row at another street, one suite of one website's two pages, eight rows
   behind a building's name, a row with no city or state; 3 risky merges), the dry run's
@@ -9932,7 +9952,8 @@ write limit and the deploy order" below.
   on purpose), marks decided again (12-16's marks re-marked keeping their `was`, or queued; a
   row the live step marked first), F9 (a stopped run put right by the listing check, a
   deleted own row's answers taken over with its street record and its ns1 key, the base
-  read leaving a rule-4 row's mark out, the verdicts against the rows as they are now) and
+  read leaving a rule-4 row's mark out, a rule-4 mark not written once the row's office
+  step has failed since the scan, the verdicts against the rows as they are now) and
   `--undo`); `test-companies.mjs` (the listing key, the settings read-only and kept by a
   save, the chip and its hover), `test-people.mjs`, `test-clay.mjs` (P9b, P9g), `test-fit.mjs`
   (the pickers) and `test-client-runs.mjs` (the outcome's group). The worker's 60-second
@@ -10168,7 +10189,10 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
     general email answers to the new holder, in the claim's transaction), and it queues the
     rows a change concerns in `enrich_rows` (never a held or running row: a running one gets
     `recheck_at`; a takeover never queues one in error).
-  - *The worker*: the projection writes `enrich_companies.duplicate_of`, moves contacts to and
+  - *The worker*: the cells a pass worked out are written before the "Duplicate of" claim
+    (`hooks.flush`), and a write of a Companies row's office cell first deletes that row's
+    mark when the row has no city or state (`enrich_company_duplicates`,
+    `giveUpNoPlaceMark`); the projection writes `enrich_companies.duplicate_of`, moves contacts to and
     from the company's own row (`enrich_contacts.company_row_id` and `moved_from`:
     `projectContact`, `followOwnRows`, stage 10) and relists (`relist`, `relistFreedKey`);
     the 60-second block's sweep queues rows (the street rule's base look among them, at most

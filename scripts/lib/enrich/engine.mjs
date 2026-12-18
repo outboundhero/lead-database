@@ -6,6 +6,9 @@
 //   changed(key, cell)  a cell's new state (the worker batches these)
 //   running(key, prev)  an external call is about to start (the grid shows a spinner)
 //   ran(run)            an external call finished (kept in enrich_cell_runs)
+//   flush()             the cells reported so far are wanted in the database now: before the
+//                       "Duplicate of" claim (C6, below); false when the row is no longer this
+//                       worker's (the claim is then not made)
 // Its writes are the shared memory of paid answers (enrich_memory, below) and,
 // for the two email searches of a Companies (pipeline) row, the company's
 // search record (enrich_search_ledger, C7: see the end of these notes).
@@ -76,7 +79,13 @@
 // no saved answer is an error and the row is tried again. The free checks
 // still run. A table without the column has no gate; the switch off, the
 // column is skipped and gates nothing. The actions also get the cell as it
-// was saved (prev), which the "Duplicate of" step reads.
+// was saved (prev), which the "Duplicate of" step reads. Before its claim runs
+// the cells this pass worked out so far are written (hooks.flush): other rows'
+// claims read this row's office cell beside its mark (a row with no city or
+// state is no row of a base, company-records.mjs BASE_ROW_MARK), so the mark is
+// never written beside an office cell of an earlier pass, or none (the C6
+// review's NF1). A row the worker no longer holds is not claimed: its cell is
+// an error, so no paid step runs on it either.
 //
 // The 3-month general email rule (C7, migration 164, search-ledger.mjs): on a
 // Companies (pipeline) row the two email searches (C#31, C#32) are recorded
@@ -110,6 +119,8 @@ const DISPLAY_MAX = 300;
 const isNaAnswer = (col, res) => col.config?.keep_na === true && res.status === "done" && /^n\/?a\.?$/i.test(text(res.display));
 /** The note suffix of a failed on_error "empty" cell (G#19): the steps after it read it as empty, as in Clay. */
 export const READ_AS_EMPTY = " (read as empty, as in Clay: the steps after it go on)";
+/** The "Duplicate of" cell of a row the worker no longer holds (its cells could not be written first): never claimed. */
+export const ROW_LOST_NOTE = "Not checked: another worker has this row now (its cells could not be written before the check)";
 const msg = (e) => String(e?.message ?? e).slice(0, 300);
 const text = (v) => (v == null ? "" : String(v).trim());
 
@@ -501,6 +512,11 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
       continue;
     }
 
+    // C6: the "Duplicate of" claim runs with this pass's cells written (the office cell its mark is read by: see the top).
+    if (dupKey && col.key === dupKey && hooks.flush && (await hooks.flush()) === false) {
+      put(col, { status: "error", note: ROW_LOST_NOTE });
+      continue;
+    }
     const local = impl.cache === false; // free lookups: no spinner, no run history
     if (!local) await hooks.running?.(col.key, prev);
     const started = new Date();

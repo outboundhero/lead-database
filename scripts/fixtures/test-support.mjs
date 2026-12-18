@@ -14,6 +14,7 @@ import { seedOriginals } from "../lib/enrich/seed-originals.mjs";
 import { PIPELINE_TEMPLATES, variantName, variantOfNote } from "../lib/enrich/templates.mjs";
 import { CLAIM_SQL } from "../lib/enrich/claim.mjs";
 import { runRow } from "../lib/enrich/engine.mjs";
+import { giveUpNoPlaceMark, OFFICE_COLUMN } from "../lib/enrich/company-records.mjs";
 import { order } from "../lib/enrich/formula.mjs";
 import { projectCompanyV2 } from "../lib/enrich/project-company.mjs";
 import { projectContact } from "../lib/enrich/project-contacts.mjs";
@@ -293,11 +294,15 @@ export async function tableDef(pool, id) {
  * One pass of the worker's row loop (processRow in scripts/enrich-worker.mjs):
  * claim, work every column, write the cells and run records, then queue a
  * retryable row again, or write its summary (company, inbox or People row, by
- * its table's template) and finish it.
+ * its table's template) and finish it. As the worker, the cells so far are
+ * written before the "Duplicate of" claim (engine.mjs hooks.flush), and a
+ * write of a Companies row's office cell first gives up the row's rule-4 mark
+ * (company-records.mjs giveUpNoPlaceMark). db: the database the engine's steps
+ * use (the pool unless a test wraps it); the cells and summary go on the pool.
  *
  * @returns the engine's answer with status, projected, runs, paid (net calls made) and cell(key)
  */
-export async function workRow(pool, net, rowId, { env, settings }) {
+export async function workRow(pool, net, rowId, { env, settings, db = pool }) {
   const { rows: [r] } = await pool.query(
     `UPDATE enrich_rows SET run_status = 'running', claim_token = gen_random_uuid(), claimed_at = now(), attempts = attempts + 1, updated_at = now()
       WHERE id = $1 RETURNING id, table_id, run_force, attempts, created_at, claim_token, next_run_at`,
@@ -307,10 +312,22 @@ export async function workRow(pool, net, rowId, { env, settings }) {
   const { rows: stored } = await pool.query(`SELECT column_key, status, value, display, note, input_hash FROM enrich_cells WHERE row_id = $1`, [r.id]);
   const cells = new Map(stored.map((c) => [c.column_key, c]));
   const pending = new Map();
+  const written = new Map(); // the cells this pass wrote before its end (cell(key) reads them too)
   const runs = [];
+  let runsWritten = 0;
+  const companies = table.template === PIPELINE_TEMPLATES.companies.template;
+  const flush = async () => {
+    if (companies && pending.has(OFFICE_COLUMN)) await giveUpNoPlaceMark(pool, { rowId: r.id, claimToken: r.claim_token });
+    const { rows: [w] } = await pool.query(WORKER_SQL.writeCells, [r.id, r.table_id, r.claim_token,
+      JSON.stringify([...pending].map(([column_key, c]) => ({ column_key, ...c }))), JSON.stringify(runs.slice(runsWritten))]);
+    runsWritten = runs.length;
+    for (const [k, c] of pending) written.set(k, c);
+    pending.clear();
+    return Number(w?.held ?? 0) > 0;
+  };
   const before = { ...net.calls };
-  const result = await runRow({ row: r, table, columns, cells, env, db: pool, settings, hooks: { changed: (k, c) => pending.set(k, c), ran: (x) => runs.push(x) } });
-  await pool.query(WORKER_SQL.writeCells, [r.id, r.table_id, r.claim_token, JSON.stringify([...pending].map(([column_key, c]) => ({ column_key, ...c }))), JSON.stringify(runs)]);
+  const result = await runRow({ row: r, table, columns, cells, env, db, settings, hooks: { changed: (k, c) => pending.set(k, c), ran: (x) => runs.push(x), flush } });
+  await flush();
   const project = (status) => {
     const opts = { rowId: r.id, claimToken: r.claim_token, tableId: r.table_id, clientTag: table.client_tag, values: result.values, waiting: status === "waiting", failed: status === "error" };
     if (table.template === PIPELINE_TEMPLATES.companies.template) return projectCompanyV2(pool, opts);
@@ -333,7 +350,7 @@ export async function workRow(pool, net, rowId, { env, settings }) {
     await pool.query(WORKER_SQL.finish, [r.id, r.claim_token, status, null, null, null]);
   }
   const paid = Object.fromEntries(Object.keys(net.calls).map((k) => [k, net.calls[k] - before[k]]));
-  return { ...result, status, projected, runs, paid, table, cell: (k) => pending.get(k) ?? cells.get(k) };
+  return { ...result, status, projected, runs, paid, table, cell: (k) => pending.get(k) ?? written.get(k) ?? cells.get(k) };
 }
 
 // ── The routes' TypeScript, compiled as it is imported ──────────────────────

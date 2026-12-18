@@ -50,7 +50,9 @@
 //      in the Clay section); C12k-C12m the street rule's own cases (adoption, K added for the street's own row, a
 //      second street splitting the company with no street off, one street again merging it back, a yield, a row
 //      unsure while K's holder is worked, checked again through recheck_at and the sweep); C12n-C12r the 2026-12-19
-//      review's: a rule-4 row's passing mark under a street's record never keeps that street live; a claim that changed
+//      review's: a rule-4 row's passing mark under a street's record never keeps that street live (C12n2, NF1: in its
+//      first pass, parked after a failed office step, or once it gets a place, the worker keeping its office cell and its
+//      mark in step; a placed row's mark kept when its office step fails); a claim that changed
 //      nothing queues no other duplicate while its own row is worked (a new duplicate's fresh mark counted); the sweep's
 //      base look moving on through the bases on a client of its own (PVTEST_F), a failed look stopping none of the
 //      other repairs; a failed nudge undoing the claim, the retry nudging; a marked duplicate moved to another street of
@@ -118,7 +120,7 @@ import { ACTIONS } from "./lib/enrich/actions.mjs";
 import { companyKeyOf, keyName } from "./lib/enrich/company-key.mjs";
 import { resetKeyListsCache, SHARED_SITES_STAMP_KEY } from "./lib/enrich/company-key-lists.mjs";
 import {
-  addCompanySplit, BASE_LOCK_SPACE, DUPLICATE_CHECK_UNFINISHED, duplicateGate, removeCompanySplit, resetSweepBasesState, STREET_INPUT_MISSING,
+  addCompanySplit, BASE_LOCK_SPACE, BASE_ROW_MARK, DUPLICATE_CHECK_UNFINISHED, duplicateGate, removeCompanySplit, resetSweepBasesState, STREET_INPUT_MISSING,
   sweepBasesState, sweepCompanyDuplicates,
 } from "./lib/enrich/company-records.mjs";
 import { homeKeyOf, streetKey } from "./lib/enrich/company-street.mjs";
@@ -2101,18 +2103,103 @@ async function partC12() {
       paidCalls(NL.w) === 0 && (await markOf(NL.rowId))?.key === nk,
     JSON.stringify({ cell: NL.cells.duplicate_of, paid: NL.w.paid, k: await recordOf(E, nk) }));
 
+  section("C12n2. The read tells a rule-4 row's mark by the row's office cell, so the worker keeps the two in step: the pass's cells are written before the claim, and a rule-4 row's mark is given up before its office cell is written again (the review's NF1)");
+  const n2Co = company("dpnf1a", "Acme Rulefour Two Dental"); // 100 Main Street
+  plan("C31", n2Co, { company_emails_found: "N/A" });
+  const N2A = await runCompany(E, n2Co, { settings: SDUP }); // street A's own row
+  const N2B = await runCompany(E, company("dpnf1b", "Acme Rulefour Two Dental", { hq: OAK }), { settings: SDUP }); // street B's own row
+  const n2k = keyOf(n2Co);
+  // A new row with no city and street A's own row's website, worked with a database that looks, when the claim writes
+  // the row's mark (SETTLE), at its office cell then, and at whether the base's read (BASE_ROW_MARK) counts the mark.
+  const n2Row = await addCompanyRow(E, company("dpnf1a", "Acme Rulefour Two Dental", { hq: NO_CITY }));
+  /** @type {Array<{ office: any, counted?: number }>} */
+  const atMark = [];
+  const markWatch = wrappedDb((q) => async (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) => {
+    const settling = /INSERT INTO enrich_company_duplicates/.test(sql) && String(params?.[0]) === String(n2Row);
+    if (settling) {
+      atMark.push({ office: await one(`SELECT status, value #>> '{office,city}' AS city FROM enrich_cells WHERE row_id = $1 AND column_key = 'office'`, [n2Row]) ?? null });
+    }
+    const res = await q(sql, params);
+    if (settling) atMark[atMark.length - 1].counted = (await one(`SELECT count(*)::int AS n FROM enrich_company_duplicates d WHERE d.row_id = $1 AND ${BASE_ROW_MARK}`, [n2Row])).n;
+    return res;
+  });
+  const n2w = await workRow(pool, net, n2Row, { env: KEYS, settings: SDUP, db: markWatch });
+  check("a new row with no city (rule 4): its claim writes its mark (under street A's record, its own row's) with the pass's office cell already written, " +
+    "done with no city, so from the moment the mark is there the base's read leaves it out (before, the cell came after the claim and the mark counted for the rest of the pass)",
+    n2w.values.duplicate_of?.row_id === N2A.rowId && n2w.values.duplicate_of?.rule === "ns1" && (await markOf(n2Row))?.key === recKey(n2Co) &&
+      atMark.length === 1 && atMark[0].office?.status === "done" && !atMark[0].office.city && atMark[0].counted === 0 && paidCalls(n2w) === 0,
+    JSON.stringify({ atMark, cell: n2w.cell("duplicate_of"), mark: await markOf(n2Row) }));
+  // Its next pass finds the office step failed (the client's rules can't be read), on its last try: parked in error.
+  resetClientChecks();
+  const officeFails = wrappedDb((q) => (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) =>
+    /client_targeting/.test(sql) ? Promise.reject(Object.assign(new Error("made-up outage"), { code: "57P01" })) : q(sql, params));
+  await requeueIds([n2Row]);
+  await pool.query(`UPDATE enrich_rows SET attempts = 2 WHERE id = $1`, [n2Row]);
+  const n2f = await workRow(pool, net, n2Row, { env: KEYS, settings: SDUP, db: officeFails });
+  resetClientChecks();
+  const n2Cells = await cellsOf(n2Row);
+  check("... its next pass finds the office step failed and the row is parked in error: the worker gave its mark up before writing the failed office cell " +
+    "(no rule-4 mark beside an office cell that is not done); its 'Duplicate of' is an error, so nothing paid runs",
+    n2f.status === "error" && n2Cells.office?.status === "error" && n2Cells.duplicate_of?.status === "error" && !(await markOf(n2Row)) && paidCalls(n2f) === 0,
+    JSON.stringify({ status: n2f.status, office: n2Cells.office?.status, dup: n2Cells.duplicate_of, mark: await markOf(n2Row) }));
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [N2A.rowId]); // street A's only row of the base deleted (its record stays, no claim runs)
+  const N2L = await runCompany(E, company("dpnf1l", "Acme Rulefour Two Dental", { hq: NO_STREET }), { settings: SDUP });
+  check("a passing row with no street then: the parked row with no city keeps no street live (it holds no mark), so one street is live (B) and the row joins B's company " +
+    "(K added for B's own row), paying nothing (before, its mark stayed, read as a row of the base while its office cell was not done: street A live, and this row the company with no street, paying)",
+    N2L.cells.duplicate_of?.value?.row_id === N2B.rowId && N2L.cells.duplicate_of.value.key === n2k && (await recordOf(E, n2k))?.row_id === String(N2B.rowId) &&
+      paidCalls(N2L.w) === 0,
+    JSON.stringify({ cell: N2L.cells.duplicate_of, paid: N2L.w.paid, k: await recordOf(E, n2k) }));
+  // A placed row's mark stays when its office step fails: it counts as its last claim left it (only a rule-4 row's goes).
+  const n3Co = company("dpnf3a", "Acme Rulefour Three Dental");
+  plan("C31", n3Co, { company_emails_found: "N/A" });
+  const N3A = await runCompany(E, n3Co, { settings: SDUP });
+  const N3D = await runCompany(E, company("dpnf3d", "Acme Rulefour Three Dental", { hq: MAIN2 }), { settings: SDUP });
+  const n3Before = await markOf(N3D.rowId);
+  resetClientChecks();
+  await requeueIds([N3D.rowId]);
+  await pool.query(`UPDATE enrich_rows SET attempts = 2 WHERE id = $1`, [N3D.rowId]);
+  const n3f = await workRow(pool, net, N3D.rowId, { env: KEYS, settings: SDUP, db: officeFails });
+  resetClientChecks();
+  check("a placed duplicate whose office step fails (parked in error) keeps its mark under its street's record: a row of the base counts as its last claim left it",
+    n3Before?.key === recKey(n3Co) && n3Before.holder === String(N3A.rowId) && n3f.status === "error" && (await cellsOf(N3D.rowId)).office?.status === "error" &&
+      JSON.stringify(await markOf(N3D.rowId)) === JSON.stringify(n3Before),
+    JSON.stringify({ before: n3Before, after: await markOf(N3D.rowId), status: n3f.status }));
+  // A row with no city that gets a place (its office now at street A's address): its rule-4 mark is given up before its new
+  // office cell is written, so its street claim starts with no mark (an old rule-4 mark never stands beside a placed cell).
+  const n3Row = await addCompanyRow(E, company("dpnf3a", "Acme Rulefour Three Dental", { hq: NO_CITY }));
+  const n3r = await work(n3Row, { settings: SDUP });
+  const n3Mark = await markOf(n3Row);
+  await setInput(n3Row, "offices", /** @type {string} */ (companyInputs(n3Co, { source: SOURCE_BOUGHT }).offices));
+  await requeueIds([n3Row]);
+  /** @type {Array<{ mark: any, office: any }>} */
+  const atClaim = [];
+  const claimWatch = wrappedDb((q) => async (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) => {
+    if (/FROM enrich_company_duplicates d WHERE d\.row_id = \$1::bigint/.test(sql) && String(params?.[0]) === String(n3Row) && !atClaim.length) {
+      atClaim.push({ mark: (await markOf(n3Row)) ?? null,
+        office: await one(`SELECT status, value #>> '{office,city}' AS city FROM enrich_cells WHERE row_id = $1 AND column_key = 'office'`, [n3Row]) ?? null });
+    }
+    return q(sql, params);
+  });
+  const n3p = await workRow(pool, net, n3Row, { env: KEYS, settings: SDUP, db: claimWatch });
+  check("a row with no city (rule 4, marked under the company's record) that gets a place at its own row's street: the worker gave its rule-4 mark up before writing its new office cell, " +
+    "so its street claim starts with the placed office cell written and no mark; it is then that street's duplicate, paying nothing",
+    n3r.values.duplicate_of?.rule === "ns1" && n3Mark?.holder === String(N3A.rowId) && atClaim.length === 1 && atClaim[0].mark === null &&
+      atClaim[0].office?.status === "done" && atClaim[0].office.city === "Springfield" && n3p.values.duplicate_of?.row_id === N3A.rowId &&
+      (await markOf(n3Row))?.key === recKey(n3Co) && paidCalls(n3p) === 0,
+    JSON.stringify({ n3Mark, atClaim, cell: n3p.cell("duplicate_of"), mark: await markOf(n3Row) }));
+
   section("C12o. A claim that changed nothing queues no other duplicate while the company's own row is worked; one that changed something queues them once (the review's B3)");
   const qCo = company("dpquiet1", "Acme Quiet Dental", { hq: NO_STREET });
   plan("C31", qCo, { company_emails_found: "N/A" });
   const QL = await runCompany(D, qCo, { settings: SDUP }); // no street, the first of its name: K
   const Q1 = await runCompany(D, company("dpquiet2", "Acme Quiet Dental"), { settings: SDUP }); // 100 Main Street: adopted
   const Q2 = await runCompany(D, company("dpquiet3", "Acme Quiet Dental", { hq: MAIN2 }), { settings: SDUP }); // the same street
-  // A new row's office cell is written after its claim (the worker writes the pass's cells together): its fresh mark must
-  // count all the same, else the adopted street (live only through it) reads as not live to its own claim's look at the
-  // base, which then queues the row with no street and rechecks the new row, on every new duplicate (the read counts
-  // every mark but a rule-4 row's: BASE_ROW_MARK).
+  // A new duplicate's fresh mark must count in its own claim's look at the base, else the adopted street (live only
+  // through it) reads as not live there, which then queues the row with no street and rechecks the new row, on every new
+  // duplicate (the read counts every mark but a rule-4 row's: BASE_ROW_MARK; the worker writes the pass's cells, its
+  // office cell with them, before the claim).
   check("(setup) the row with no street holds K and the street's record (it adopted the street); two rows at the street are its duplicates under the street's record, " +
-    "neither rechecked (a new duplicate's fresh mark counts in its own claim's look at the base, though its office cell is not written yet)",
+    "neither rechecked (a new duplicate's fresh mark counts in its own claim's look at the base)",
     (await recordOf(D, keyOf(qCo)))?.row_id === String(QL.rowId) && (await recordOf(D, recKey(qCo)))?.row_id === String(QL.rowId) &&
       (await markOf(Q1.rowId))?.holder === String(QL.rowId) && (await markOf(Q2.rowId))?.holder === String(QL.rowId) &&
       (await statusOf(Q1.rowId)) === "done" && (await statusOf(Q2.rowId)) === "done" &&
