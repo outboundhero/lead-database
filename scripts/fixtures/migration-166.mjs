@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Migration 166 (C10 step 2: what a clay_runs row is for, its size by that,
-// the one-open rules, the counted records' index; a placeholder number) on the
-// shared LOCAL test database (127.0.0.1 only), until 166 is on main. Other
+// the one-open rules, the counted records' index) on the shared LOCAL test
+// database (127.0.0.1 only), until the shared database keeps 166 applied. Other
 // sessions share the database and run main's tests, so 166 is applied only
 // for this branch's runs and backed out after, under the same lock:
 //

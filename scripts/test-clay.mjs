@@ -9,8 +9,8 @@
 // routes and the worker's Clay loop.
 //
 // LOCAL DATABASE ONLY, under the shared local-database lock. It applies 158
-// and 161 (each idempotent) and leaves them applied; it checks 166 (C10 step 2,
-// a placeholder number) only inside transactions it rolls back, so it leaves
+// and 161 (each idempotent) and leaves them applied; it checks 166 (C10 step 2)
+// only inside transactions it rolls back, so it leaves
 // 166 as it found it (this branch's gate applies 166 for the whole run and
 // backs it out after: scripts/fixtures/migration-166.mjs; part K, C10 step 3's
 // counts, and part L, step 5's adds, need 166 applied; K fails its first check
@@ -1534,7 +1534,7 @@ async function partM() {
   await partM6();
 }
 
-/** Migration 166 (C10 step 2, a placeholder number), every check inside one transaction that is rolled back. */
+/** Migration 166 (C10 step 2), every check inside one transaction that is rolled back. */
 async function partM6() {
   section("M6. 166: what a clay_runs row is for, the size by it, the one-open rules, the counted records' index (all in a transaction rolled back)");
   const m166 = source("supabase/migrations/166_clay_count_add.sql");

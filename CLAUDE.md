@@ -584,7 +584,7 @@ scripts/test-clay.mjs                      - Local checks for all of it (the sta
 supabase/migrations/158_clay_search.sql    - The Clay tables, the two widened checks, the setting seeded off
 supabase/migrations/159_linkedin_sources_off.sql - LinkedIn (AI Ark data) switched off, run after the pilot
 supabase/migrations/161_pull_trigger_clay_company_asks.sql - Run 2's clay_company_asks; the 'pull' trigger and maps_runs (the one pull and the Maps pull use them since 2026-12-17)
-supabase/migrations/166_clay_count_add.sql - C10 step 2 (a placeholder number): clay_runs.purpose (pull, count, add), the size by it, the one-open rules, the counted records' index; inert
+supabase/migrations/166_clay_count_add.sql - C10 step 2: clay_runs.purpose (pull, count, add), the size by it, the one-open rules, the counted records' index; inert
 scripts/fixtures/migration-166.mjs         - apply / back-out / status of 166 on the shared local database, until 166 is on main
 
 ── New York, the Bronx and accents (162, 2026-12-16; see the section of that name) ──
@@ -7468,10 +7468,7 @@ changes: the Pulls list and the one pull's history hold pulls only (a count is o
 a pull's Start names a count going (they share the slot, as step 3 made them), and Cancel
 words its audit line for a count.
 
-- **Migration 166** (`supabase/migrations/166_clay_count_add.sql`). 166 is a placeholder
-  number (164 and 165 are held by other work): at the push, renumber the file, its messages,
-  `scripts/fixtures/migration-166.mjs` (its name too), test-clay M6 and every "166" here to
-  the next free number on main. Apply after 158. One transaction (`lock_timeout` 5 s: the
+- **Migration 166** (`supabase/migrations/166_clay_count_add.sql`). Apply after 158. One transaction (`lock_timeout` 5 s: the
   worker writes both tables), safe to run twice, ending with a check of the end state that
   rolls everything back unless it holds:
   - `clay_runs.purpose`: text, not null, default `pull`. `pull` is today's Find Companies or
@@ -7805,7 +7802,7 @@ words its audit line for a count.
     is left in the list (none once nothing is left; every record the count found new while
     that is not read).
 - **Deploy order** (each step with a go):
-  1. **Migration 166** (renumbered first) in the SQL editor, before the push. If it times out
+  1. **Migration 166** in the SQL editor, before the push. If it times out
      on the 5 s lock wait, run it again at a quiet moment: it is idempotent. Then check:
 
      ```sql
