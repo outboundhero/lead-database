@@ -53,7 +53,8 @@
 //      shared sites' stamp is written for the run when there is none, and put back
 //   H. the C6 scripts (build stages 6 and 7), run as commands on a made-up client (PVTEST_H): H1 the recompile
 //      (scripts/recompile-pipeline-tables.mjs: the dry run on an older compile, its refusals, the worker's capabilities
-//      (the street rule's too) and the bulk write limit, --apply adding the column and the Outcome's line with every
+//      (C8's facebook_emails and the street rule's too, each refused while the worker lists all the others) and the
+//      bulk write limit, --apply adding the column and the Outcome's line with every
 //      saved cell kept, the next pass paying nothing, a second run writing nothing, a 'Duplicate of' compiled before
 //      the street rule given its street input as a free change); H2 and H3 today's duplicates under the street rule
 //      (scripts/mark-duplicate-companies.mjs) on rows worked end to end, each company's rows at one street written
@@ -2776,13 +2777,13 @@ async function partH1() {
   await pool.query(`DELETE FROM enrich_columns WHERE table_id = $1 AND key = 'pvtest_extra'`, [ht]);
   await pool.query(`UPDATE enrich_columns SET formula = $2 WHERE table_id = $1 AND key = 'use_city'`, [ht, useCity.formula]);
 
-  await heartbeat(["company_runs", "pipeline_v2"]);
+  await heartbeat(["company_runs", "pipeline_v2", ...recompileCapsBut(COMPANY_RECORDS_CAPABILITY)]);
   const noCap = recompile("--apply");
-  check("--apply refuses while the worker running doesn't list company_records, and writes nothing",
-    noCap.code === 2 && /^Stopped: the enrichment worker running now \(.*pvtest-worker.*\) does not list company_records/m.test(noCap.out) && !(await column("duplicate_of")), noCap.out);
-  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  check("--apply refuses while the worker running doesn't list company_records (it lists the others), and writes nothing",
+    noCap.code === 2 && /^Stopped: the enrichment worker running now \(.*pvtest-worker.*\) does not list company_records,/m.test(noCap.out) && !(await column("duplicate_of")), noCap.out);
+  await heartbeat(recompileCapsBut(GENERAL_SEARCH_CAPABILITY));
   const noRule = recompile("--apply");
-  check("... and while it lists company_records but not general_search (the 3-month rule, whose taken answers the Outcome's new line reads)",
+  check("... and while it lists the others but not general_search (the 3-month rule, whose taken answers the Outcome's new line reads)",
     noRule.code === 2 && /does not list general_search/.test(noRule.out) && !(await column("duplicate_of")), noRule.out);
   await heartbeat(recompileCapsBut(FACEBOOK_CAPABILITY));
   const noFacebook = recompile("--apply");
@@ -3328,7 +3329,7 @@ async function partH5() {
       bad.code === 1 && /^--kinds: unknown kind general \(known: companies, inboxes, people; inboxes is the General table\)$/m.test(bad.out) &&
       none.code === 1 && /^--kinds: no kind chosen/m.test(none.out) && (await untouched()), `${people.out}\n${bad.out}\n${none.out}`);
 
-  await heartbeat([COMPANY_RECORDS_CAPABILITY]);
+  await heartbeat(recompileCapsBut(GENERAL_SEARCH_CAPABILITY));
   const noRule = run("--kinds=companies", "--apply");
   await heartbeat(recompileCapsBut(FACEBOOK_CAPABILITY));
   const noFacebook = run("--kinds=companies", "--apply");

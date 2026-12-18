@@ -2120,6 +2120,17 @@ function partDocs() {
   check("... and the scripts ask for them as the worker check says (the recompile and the backfill all three, the seed general_search alone)",
     [0, 1].every((i) => scripts[i].includes("COMPANY_RECORDS_CAPABILITY") && scripts[i].includes("GENERAL_SEARCH_CAPABILITY") && scripts[i].includes("COMPANY_STREET_CAPABILITY")) &&
       scripts[2].includes("GENERAL_SEARCH_CAPABILITY") && !scripts[2].includes("COMPANY_RECORDS_CAPABILITY") && !scripts[2].includes("COMPANY_STREET_CAPABILITY"));
+  // C8 (on main before the street rule): the recompile adds the Facebook steps, so it asks for facebook_emails too, third
+  // in its order, before the street rule; the backfill and the seed never do. The worker check bullet names the order.
+  const requiredOf = (/** @type {string} */ src) =>
+    [...(/const REQUIRED = Object\.freeze\(\[([\s\S]*?)\]\);/.exec(src)?.[1] ?? "").matchAll(/capability: ([A-Z_]+)/g)].map((m) => m[1]);
+  check("... the recompile also facebook_emails (C8: the Facebook steps it adds), asked third, before the street rule; the backfill and the seed never; " +
+    "the worker check names it and the order, and the worker pushes it",
+    same(requiredOf(scripts[0]), ["COMPANY_RECORDS_CAPABILITY", "GENERAL_SEARCH_CAPABILITY", "FACEBOOK_CAPABILITY", "COMPANY_STREET_CAPABILITY"]) &&
+      !scripts[1].includes("FACEBOOK_CAPABILITY") && !scripts[2].includes("FACEBOOK_CAPABILITY") && /CAPABILITIES\.push\(FACEBOOK_CAPABILITY\);/.test(worker) &&
+      workerCheck.replace(/\s+/g, " ").includes("and `facebook_emails` too for the recompile") &&
+      workerCheck.replace(/\s+/g, " ").includes("in the order `company_records`, `general_search`, `facebook_emails`, `company_records_street`"),
+    JSON.stringify({ recompile: requiredOf(scripts[0]), workerCheck }));
 
   const D = SETTINGS_DEFAULTS.company_pipeline;
   const mig = docBullet(parts.deploy, "Migration 164");

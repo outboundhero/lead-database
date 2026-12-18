@@ -10006,22 +10006,26 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
 - **The worker check** (`scripts/lib/enrich/worker-check.mjs`): the scripts' writes refuse
   until every worker seen in the last 2 minutes (and not stopping) lists the capability they
   need (`company_records`, `general_search` and `company_records_street`, the street rule,
-  for the recompile and the backfill, `general_search` for the seed); a worker that can't be
-  seen counts as no.
+  for the recompile and the backfill, and `facebook_emails` too for the recompile, which adds
+  C8's Facebook steps; `general_search` for the seed); a worker that can't be seen counts as
+  no. The recompile asks in the order `company_records`, `general_search`, `facebook_emails`,
+  `company_records_street` and names only the first one missing.
 - **The recompile** (`scripts/recompile-pipeline-tables.mjs`, its rules in
   `scripts/lib/enrich/recompile.mjs`; exit 0 done, 2 refused or stopped, 1 failed): a table
   is recompiled only when a pull brings it up to date (a Maps delivery never recompiles a
   table that is ready), so most Companies tables (235 of 239 on 2026-12-16) would never get
-  the "Duplicate of" column or the Outcome's two lines without it. `node
+  the "Duplicate of" column or the Outcome's two lines without it, nor, since C8
+  (2026-12-18), its six Facebook columns and the Outcome's four Facebook lines. `node
   --env-file=.env.local scripts/recompile-pipeline-tables.mjs [--kinds=companies]
   [--client=ABC,XYZ] [--except=ABC] [--verbose]` is the dry run: each client's three pipeline
   tables compiled in memory (`compilePipelineTables`, `ensurePipelineTables`' read-only half)
   and every column compared as the upsert compares them (`diffTemplateColumns`), in read-only
   transactions. It stops, writing nothing, when a column that is not free would change its
   action, config, inputs, kind, run condition or phase (its hash: saved answers would be paid
-  for again), when a new paid column would be added, when a column would be removed with its
-  cells, or when a formula other than the Outcome's would change; free steps' changes and
-  cosmetic ones are listed. `--apply` plans the same, then one transaction a client under its
+  for again), when a new paid column would be added (but C8's three Facebook paid columns,
+  each added behind `facebook_emails`: `RECOMPILE_NEW_PAID`), when a column would be removed
+  with its cells, or when a formula other than the Outcome's would change; free steps' changes
+  and cosmetic ones are listed. `--apply` plans the same, then one transaction a client under its
   pipeline-tables lock, planned again under the lock, then `ensurePipelineTables()`. Rows are
   not worked again and no cell is touched: each row's next pass reuses its saved answers. A
   client already current is not written. `--kinds=companies[,inboxes,people]` (`inboxes` is the
@@ -10060,7 +10064,9 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
 - **Deploy order** (each step with a go; nothing in it pays for anything by itself). The
   street rule (option B, 2026-12-18) is folded into 12-17's gos: it adds no migration and
   keeps C7's keys, so 164 and the seed are not run again for it, and what is left runs in
-  this order, the worker before the push and the push before the recompile.
+  this order, the worker before the push and the push before the recompile. It sits on main
+  after C10, C8 and G4 (2026-12-18, all three deployed): its worker upload ships their worker
+  code again, and its recompile adds C8's Facebook columns wherever they are missing (go 4).
   1. **Read-only checks, before any go** (a database session; the statements below). No
      company record, mark, split, `duplicate_of` or moved contact may exist, and the switch
      must read `{enabled: false, tags: []}`: only the backfill's `--apply` and `--verdicts`
@@ -10080,8 +10086,12 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
      `enrich_contacts` times out, nothing changed: run it again at a quiet moment (it is
      idempotent). The street rule needs nothing more: its records use 164's tables as they are.
   4. **Go 2: the enrich-worker upload**, from a clean clone of the final commit (`railway up
-     --service enrich-worker`, see "Clay tab and AI Ark tab"). Its heartbeat must list
-     `company_records`, `general_search` and `company_records_street` (the statement below).
+     --service enrich-worker`, see "Clay tab and AI Ark tab"), once no Clay pull, count or add
+     is mid-page (`SELECT count(*) FROM clay_runs WHERE claim_token IS NOT NULL AND
+     claimed_at > now() - interval '10 minutes';` reads 0, as for C10's uploads). Its
+     heartbeat must list `company_records`, `general_search` and `company_records_street`
+     (the statement below), and still C8's `facebook_emails` (go 4's recompile waits for it
+     too) and C10's `clay_count` and `clay_add`.
      From then every paid general email search is recorded, and for 90 days a row takes its
      own recorded answer instead of searching again (its inputs changed); nothing is copied
      between rows and no row is marked while the duplicate check is off (the column is
@@ -10107,13 +10117,20 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
      column added in a table that never had it, or as `companies.duplicate_of (inputs,
      description)` among the free steps' changes in one that has it from the first run (its
      street input and the street rule's description); its People line shows the lag, which
-     this go leaves as it is. Then `--apply --kinds=companies`: about 240 clients, minutes, one
-     transaction a client. It adds the "Duplicate of" column (switched off) or its street
-     input, the Outcome's two lines and the Companies tables' free changes (the `clay_id` and
-     `clay_run` columns, the `office` and `rule_match` definitions); the General and People
-     tables are not written. No cell is touched and no row is queued: each row reads its
-     street on its next pass. Then the read-only count again: `with_street` must equal
-     `tables`.
+     this go leaves as it is. A Companies table compiled before C8 and not recompiled since
+     (C8's go 5 recompiles only its pilot's; a pull, a table it brings up to date) also lists
+     C8's six Facebook columns as added (`facebook_link`, `facebook_search`, `facebook_page`,
+     `facebook_page_contact`, `facebook_email`, `facebook_email_write_to`: the three paid ones
+     behind `facebook_emails`, so nothing is refused) and the Outcome's four Facebook lines in
+     its formula change. Then `--apply --kinds=companies` (it waits for every worker to list
+     `facebook_emails` too): about 240 clients, minutes, one transaction a client. It adds the
+     "Duplicate of" column (switched off) or its street input, the Outcome's two lines and the
+     Companies tables' free changes (the `clay_id` and `clay_run` columns, the `office` and
+     `rule_match` definitions), and in those tables C8's six columns and four lines, switched
+     off for every client not on `facebook_emails` (no AnyAPI call: "Switched off:
+     facebook_emails" on a row's next pass); the General and People tables are not written. No
+     cell is touched and no row is queued: each row reads its street on its next pass. Then
+     the read-only count again: `with_street` must equal `tables`.
   8. **Go 5: the seed,** the dry run, then `--apply` off-peak. Run once, before the street
      rule; not run again for it (C7's keys are unchanged, so the seeded records stay valid).
   9. **The backfill's dry run** with `--review-out=<a path outside the repo>` and no
@@ -10156,8 +10173,8 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   SELECT (SELECT count(*) FROM enrich_company_records) AS records, (SELECT count(*) FROM enrich_company_duplicates) AS marks, (SELECT count(*) FROM enrich_company_splits) AS splits, (SELECT count(*) FROM enrich_companies WHERE duplicate_of IS NOT NULL) AS dup_of, (SELECT count(*) FROM enrich_contacts WHERE moved_from IS NOT NULL) AS moved, (SELECT value->'duplicates' FROM enrich_settings WHERE key = 'company_pipeline') AS switch;
   -- The Companies tables, those with the "Duplicate of" column (go 4 ran for them) and those whose column has the street input (after go 4 for the street rule, with_street = tables):
   SELECT count(*) AS tables, count(c.table_id) AS with_column, count(*) FILTER (WHERE c.inputs ? 'street') AS with_street FROM enrich_tables t LEFT JOIN enrich_columns c ON c.table_id = t.id AND c.key = 'duplicate_of' WHERE t.template = 'companies_v2';
-  -- The workers seen in the last 2 minutes, and whether each lists the three capabilities (the scripts refuse until every one does):
-  SELECT id, last_seen, info->'capabilities' ? 'company_records' AS company_records, info->'capabilities' ? 'general_search' AS general_search, info->'capabilities' ? 'company_records_street' AS company_records_street FROM enrich_worker_state WHERE last_seen > now() - interval '2 minutes' ORDER BY last_seen DESC;
+  -- The workers seen in the last 2 minutes, and whether each lists the four capabilities (the recompile refuses until every one lists all four, the backfill all but facebook_emails, the seed general_search):
+  SELECT id, last_seen, info->'capabilities' ? 'company_records' AS company_records, info->'capabilities' ? 'general_search' AS general_search, info->'capabilities' ? 'company_records_street' AS company_records_street, info->'capabilities' ? 'facebook_emails' AS facebook_emails FROM enrich_worker_state WHERE last_seen > now() - interval '2 minutes' ORDER BY last_seen DESC;
   -- What the bulk write limit compares, in GiB:
   SELECT round(pg_database_size(current_database()) / 1024.0 ^ 3, 2) AS db_gib, (SELECT round(coalesce(sum(size), 0) / 1024.0 ^ 3, 2) FROM pg_ls_waldir()) AS wal_gib;
   -- The bulk write limit, in GiB (118 as seeded, the line agreed for the 135 GB disk; another line only with its own go):
@@ -10312,7 +10329,10 @@ and changes no outcome.
      run (the six columns added, nothing refused; it also proves C#36's instance compiles on the real originals), then
      `--apply --kinds=companies --client=<TAG>` (it waits for a worker listing `facebook_emails`). The six columns are
      all in the Companies table; a run of all three is refused while the client's People table lags (C6/C7's "The
-     People tables' lag").
+     People tables' lag"). Run it from main as it is then: once the street rule (C6, option B) is pushed, `--apply`
+     also waits for `company_records_street` and gives the client's "Duplicate of" its street input (a free step's
+     change); never from an older clone, whose template has no street input and would take it away (a client on the
+     duplicate check fails closed without it: "Duplicate rows").
   7. **Go 6: the cap:** "AnyAPI" in the sheet's paid calls a day, 20 for the first day, then a working number.
      Rows waiting for the cap count as rows still to work for C10's adds: once 2,000 of them wait in the client's
      Companies table, its Clay adds (companies and people) wait too and move only as fast as the cap clears them
