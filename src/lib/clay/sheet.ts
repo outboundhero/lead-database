@@ -28,12 +28,19 @@
 // clay_count, the pause, the plan, a pull or count going, the disk line, the reserve), the allowance and the check-in
 // under the button, the live progress (by search and job type), the result (exact or at least N, each record by where
 // it landed), what came back twice, a search Clay dropped, the results used and left, the examples read free from the
-// list, the Add estimate (marked as one: adding is step 5's), Keep counting / Stop here at the check-in, Continue
-// counting, the waits and the confirms. On Find People at its companies (run 2) the card is run 2's free count, read
-// from the client's own tables.
+// list, the Add estimate (marked as one, for what is left in the list), Keep counting / Stop here at the check-in,
+// Continue counting, the waits and the confirms. On Find People at its companies (run 2) the card is run 2's free
+// count, read from the client's own tables.
+//
+// And Add from the count (C10 step 5): Add all (and on Find Companies Add 1,000 now) writes the records still in the
+// newest count's list as rows, asking Clay nothing. Its words are here: why Add can't go now (the switches, 166, the
+// worker and clay_add, the count or an add going, the disk line, nothing left, what is left not read for this count),
+// the buttons, the confirm, the add's progress while it goes (added of the records it takes, those through their first
+// steps, those that reached the client's tables after the count), why it waits (its tables have no room, the disk
+// line) or its last failed try, how it ended and Stop adding's confirm.
 
 import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";
-import type { ClayAtCompaniesView, ClayCountView, ClayMode, ClayQuotaView, ClayRunView, ClaySearchSetup, ClayWho } from "./types";
+import type { ClayAddView, ClayAtCompaniesView, ClayCountView, ClayMode, ClayQuotaView, ClayRunView, ClaySearchSetup, ClayWho } from "./types";
 
 const fmt = (n: number | null | undefined) => (n ?? 0).toLocaleString("en-US");
 const plural = (n: number, one: string, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
@@ -438,8 +445,8 @@ const nounOf = (kind: ClayCountView["kind"], n: number) => (kind === "people" ? 
 export function countIntro(tag: string): string {
   return (
     `Clay can't count without reading. Counting reads every match into our own list, and Clay counts each one as one of this period's search ` +
-    `results, the same as a pull, even ones ${tag} already has. Nothing goes into ${tag}'s tables and nothing else is paid for: adding what was ` +
-    `counted comes in a later step, and will use no more Clay search results.`
+    `results, the same as a pull, even ones ${tag} already has. Nothing goes into ${tag}'s tables and nothing else is paid for until you press ` +
+    `Add. Adding uses no more Clay search results.`
   );
 }
 
@@ -775,28 +782,32 @@ const aboutTime = (hours: number) => {
 };
 
 /**
- * The Add estimate for what a count found new, marked as an estimate (C10 step 4: adding itself is step 5's): what each
- * new company or person would then go through, and about how much OpenAI, how many paid finder and checker calls, how
- * much database space and how long of the worker that is (ADD_ESTIMATE); for people, the companies they work at that the
- * client doesn't have yet, which would be added too. Null with nothing new.
+ * The Add estimate for what a count found new and is still in its list, marked as an estimate: what each new company or
+ * person would then go through, and about how much OpenAI, how many paid finder and checker calls, how much database
+ * space and how long of the worker that is (ADD_ESTIMATE); for people, the companies they work at that the client
+ * doesn't have yet (read from what is left in the list), which would be added too. Since step 5 an add takes records
+ * out of the list, so it prices `left`, what is left in the list (addLeftOf: read for this count), and every record the
+ * count found new only while that is not read. Null with nothing new, or nothing left.
  */
-export function countAddEstimateWords(v: ClayCountView, tag: string): string | null {
-  const n = v.card.counted;
+export function countAddEstimateWords(v: ClayCountView, tag: string, left: number | null = null): string | null {
+  const n = left ?? v.card.counted;
   if (!n) return null;
+  // Fewer left than the count found new: some were added (or taken by a pull since), and the words say which these are.
+  const what = n < v.card.counted ? " left in the count's list" : "";
   const e = ADD_ESTIMATE[v.kind];
   const costs = `${aboutUsd(n * e.openaiUsd)} of OpenAI, about ${fmt(aboutNumber(n * e.paidCalls))} paid email-finder and checker calls, ${aboutSpace(n * e.kb)} of database space and ${aboutTime((n * e.hoursPer1000) / 1000)} of the worker`;
-  const later = "Adding them comes in a later step and uses no more Clay search results.";
+  const later = "Adding them uses no more Clay search results.";
   if (v.kind === "people") {
     const cos = v.companies?.new
       ? ` They work at about ${fmt(v.companies.new)} ${v.companies.new === 1 ? "company" : "companies"} ${tag} doesn't have yet, which would be added too.`
       : "";
     return (
-      `If the ${plural(n, "new person", "new people")} were added:${cos} Each new person gets the free database check first, then the email finders: ` +
+      `If the ${plural(n, "new person", "new people")}${what} were added:${cos} Each new person gets the free database check first, then the email finders: ` +
       `from one client's December rows that is ${costs}. On those rows ${e.leftOut}. These are estimates. ${later}`
     );
   }
   return (
-    `If the ${plural(n, "new company", "new companies")} were added, each would go through the usual steps: website, general emails and decision ` +
+    `If the ${plural(n, "new company", "new companies")}${what} were added, each would go through the usual steps: website, general emails and decision ` +
     `makers. From one client's December rows that is ${costs}. On those rows ${e.leftOut}. These are estimates. ${later}`
   );
 }
@@ -810,4 +821,128 @@ export function atFreeCountWords(at: Pick<ClayAtCompaniesView, "counts" | "asked
     `result for every four companies (the pilot client's). One pull asks about at most ${fmt(at.askedMost)} of them. This number is free: it is read from ` +
     `${tag}'s own tables, with no Clay search result used.`
   );
+}
+
+// ── Add from the count (C10 step 5) ─────────────────────────────────────────
+
+/** Is an add going (queued or running)? */
+export const isAddOpen = (a: Pick<ClayAddView, "status"> | null | undefined) => Boolean(a) && (a?.status === "queued" || a?.status === "running");
+
+/** The add's tries before it ends in error (runs.mjs PULL_ATTEMPTS: an add backs off as a pull does). */
+export const ADD_TRIES = 6;
+
+/** The add buttons for what is left in the count's list: Add all, and on Find Companies Add N now when more than N is left. */
+export function addButtons(kind: ClayCountView["kind"], left: number | null, some: number): Array<{ size: number | null; label: string }> {
+  if (!left || left < 1) return [];
+  const out: Array<{ size: number | null; label: string }> = [{ size: null, label: `Add all ${fmt(left)}` }];
+  if (kind === "companies" && left > some) out.push({ size: some, label: `Add ${fmt(some)} now` });
+  return out;
+}
+
+/**
+ * What is left in a count's list as the sheet's setup read it (what Add all takes now), or null when it was not read
+ * for this count: not in time, while the count was going, or for another count. The poll can show a newer count than
+ * the one the setup read, and the setup is read again only when an add ends or nothing is going, so a number read for
+ * one count never names another's.
+ */
+export function addLeftOf(setup: ClaySearchSetup, count: Pick<ClayCountView, "id"> | null): number | null {
+  const c = setup.count;
+  return c?.latest && count && c.latest.id === count.id ? c.add.left : null;
+}
+
+/**
+ * Why Add can't go now, in plain words (the first reason), or null: the count card not read; the switches and the
+ * counts' own; migration 166; the worker and its heartbeat listing clay_add; the count still going; an add of this kind
+ * going (one a client and kind); the disk line; nothing left in the count's list (or not read in time, or not read for
+ * this count: addLeftOf).
+ */
+export function addRefusal({
+  setup,
+  count,
+  add,
+}: {
+  setup: ClaySearchSetup;
+  count: Pick<ClayCountView, "id" | "status"> | null;
+  add: Pick<ClayAddView, "status"> | null;
+}): string | null {
+  const c = setup.count;
+  if (!c) return setup.countError ? `The count could not be read: ${setup.countError}` : "The count could not be read.";
+  const left = addLeftOf(setup, count);
+  return (
+    c.blocked?.error ??
+    (!c.migrated ? "Adding needs migration 166, which is not applied yet." : null) ??
+    c.add.why ??
+    (!count ? "Nothing is counted yet: count first, then add." : null) ??
+    (isCountOpen(count) ? "This count is still going. Add what it counted once it stops." : null) ??
+    (isAddOpen(add) ? "An add for this client is going. Stop it or let it finish first." : null) ??
+    c.add.disk ??
+    (left === null
+      ? "What is left in the count's list could not be read in time. Read the sheet again in a minute."
+      : left < 1
+        ? "Nothing is left in this count's list: every record it counted has a row now."
+        : null)
+  );
+}
+
+/** The question Add asks first: how many, into which table, what it uses and what it starts. */
+export function addConfirm({ tag, kind, size, left }: { tag: string; kind: ClayCountView["kind"]; size: number | null; left: number }): string {
+  const n = size === null ? left : Math.min(size, left);
+  const head = size === null ? `all ${fmt(n)}` : fmt(n);
+  if (kind === "people") {
+    return (
+      `Add ${head} new ${n === 1 ? "person" : "people"} to ${tag}'s People table? This uses no Clay search results. A person's company is added ` +
+      `too when ${tag} doesn't have it yet. Each new person gets the free database check first, then the email finders, which cost OpenAI and ` +
+      `paid finder and checker calls (see the estimate). People are added 500 at a time while the People and Companies tables have fewer than ` +
+      `2,000 rows still to work, and adding pauses if the database is nearly full.`
+    );
+  }
+  return (
+    `Add ${head} new ${n === 1 ? "company" : "companies"} to ${tag}'s Companies table? This uses no Clay search results. Each one then goes ` +
+    `through the usual steps (website, general emails and decision makers), which cost OpenAI and paid finder and checker calls (see the ` +
+    `estimate). Companies are added 500 at a time while the table has fewer than 2,000 rows still to work, and adding pauses if the database ` +
+    `is nearly full.`
+  );
+}
+
+/** Stop adding's question. */
+export const ADD_STOP_CONFIRM =
+  "Stop adding? Nothing more is added. What was added stays in the table and is worked, and the rest stays counted: Add takes it later.";
+
+/** The records an add takes, as its words count them: Add all, what was left when it started; Add N, its size. */
+export const addTarget = (a: Pick<ClayAddView, "all" | "left" | "size_requested">) => (a.all ? a.left : a.size_requested);
+
+/**
+ * An add's progress in words: "Adding: 2,000 of 5,982 added · 1,210 through their first steps · 12 skipped (they
+ * reached ABC's tables after the count)", with people past the room at their company now, records with nothing kept,
+ * and for people the company rows built for them.
+ */
+export function addLiveWords(a: ClayAddView, tag: string): string {
+  const c = a.card;
+  const parts = [`Adding: ${fmt(c.written)} of ${fmt(addTarget(a))} added`];
+  if (a.worked !== null && c.written > 0) parts.push(`${fmt(a.worked)} through their first steps`);
+  if (c.held) parts.push(`${fmt(c.held)} skipped (they reached ${tag}'s tables after the count)`);
+  if (c.over_room) parts.push(`${fmt(c.over_room)} past the people a company holds now`);
+  if (c.skipped) parts.push(`${fmt(c.skipped)} with no record kept`);
+  if (a.kind === "people" && c.companies_made) parts.push(`${plural(c.companies_made, "company row")} built for them`);
+  return parts.join(" · ");
+}
+
+/** Why an add waits (its tables have no room yet, the disk line), or its last failed try, in words; null when neither. */
+export function addWaitWords(a: ClayAddView): string | null {
+  if (!isAddOpen(a)) return null;
+  if (a.waiting?.why) return a.waiting.why;
+  if (a.attempts > 0 && a.last_error) return `The last try failed (${a.last_error}). It tries again by itself (try ${a.attempts} of ${ADD_TRIES}).`;
+  return null;
+}
+
+/** How an add ended, in words: its stop words (done or its size), stopped by you, a switch turned off, or failed. */
+export function addResultWords(a: ClayAddView): string {
+  const c = a.card;
+  if (a.status === "cancelled") {
+    return `You stopped adding: ${fmt(c.written)} added of ${fmt(c.taken)} taken from the count's list. The rest stays counted, and Add takes it later.`;
+  }
+  if (a.status === "error") {
+    return `Adding failed${a.last_error ? ` (${a.last_error})` : ""}: ${fmt(c.written)} added. The rest stays counted, and Add takes it later.`;
+  }
+  return a.stop_reason ?? `${fmt(c.written)} added.`;
 }

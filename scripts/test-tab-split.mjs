@@ -72,6 +72,12 @@
 //      refused while a count holds the slot; the sheet wired to the routes and the
 //      poll; the routes manager and up; and the settings sheet's count fields (the
 //      switch, its clients, the check-in, the ceiling, the page size; nothing else)
+//   N. Add from the count (C10 step 5, src/lib/clay/sheet.ts run for real, and the
+//      sheet's use of it): the buttons, every refusal in order (what is left in the
+//      list only as read for the count shown), the confirm, the progress, waits and
+//      ends, Stop adding, the estimate pricing what is left, the sheet's wiring (Add
+//      drawn while an add goes whatever the count's state, the setup read again
+//      when an add ends, the spinner on the button pressed) and the route
 //
 // Placeholder tags and made-up numbers only: the repo is public.
 //
@@ -542,7 +548,7 @@ check("the last pull at its companies in a line beside the Start, with its finis
     "Last pull at its companies (16 December 2026): asked about 8 companies, 11 people found, 6 written, 4 at another company (not written), 1 past the people a company, 2 skipped, 2 web addresses Clay refused. Every role asked.");
 check("src/lib/clay/sheet.ts imports nothing but types and the Clay labels (constants), so the sheet and the tests read it",
   same(sheetWords.match(/^import .*$/gm), ['import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";',
-    'import type { ClayAtCompaniesView, ClayCountView, ClayMode, ClayQuotaView, ClayRunView, ClaySearchSetup, ClayWho } from "./types";']));
+    'import type { ClayAddView, ClayAtCompaniesView, ClayCountView, ClayMode, ClayQuotaView, ClayRunView, ClaySearchSetup, ClayWho } from "./types";']));
 
 // The sheet itself draws the choice and uses these words.
 check("the sheet: the choice only for Find People (radios, today's pull the default each time it opens), the Pull card keyed by it",
@@ -1129,7 +1135,7 @@ const NUMS = { check_in: 25000, ceiling: 200000, page_size: 500, search_max: 500
 const quotaYear = { ...quotaOk, limit: 1000000, used: 26217, remaining: 973783, resetsAt: "2027-01-01T00:00:00.000Z", largest: 823783 };
 const countSetupOf = (over = {}) => ({
   migrated: true, numbers: NUMS, blocked: null, modes: { live: { ready: true, why: null }, demo: { ready: false, why: "Demo Clay counts are off on the worker (CLAY_DEMO=1 turns them on)." } },
-  disk: { gib: 80.2, line: 118, why: null }, latest: null, ...over,
+  disk: { gib: 80.2, line: 118, why: null }, latest: null, add: { why: null, disk: null, left: 5982, latest: null, some: 1000 }, ...over,
 });
 const cardOf = (over = {}) => ({
   matches: 0, counted: 0, in_tables: 0, same_record: 0, web: 0, person: 0, seen_before: 0, over_room: 0, no_company: 0, no_id: 0, twice: 0, fetched: 0, lost: 0, used: 0,
@@ -1142,9 +1148,9 @@ const cntOf = (over = {}, card = {}) => ({
   stop_reason: null, last_error: null, created_at: "2026-12-16T22:42:04.000Z", started_at: "2026-12-16T22:42:04.000Z", finished_at: "2026-12-16T22:45:17.000Z",
   queries: 1, query_at: 1, waiting: null, read: null, ended: null, query_roles: null, created_by_name: null, examples: null, companies: null, ...over, card: cardOf(card),
 });
-check("the card's title and lead: Clay can't count without reading; a count spends search results as a pull does, adds nothing and pays for nothing else; adding comes later",
+check("the card's title and lead: Clay can't count without reading; a count spends search results as a pull does, adds nothing and pays for nothing else until Add, which uses no more",
   S.COUNT_TITLE === "How many match?" &&
-    S.countIntro(TG) === `Clay can't count without reading. Counting reads every match into our own list, and Clay counts each one as one of this period's search results, the same as a pull, even ones ${TG} already has. Nothing goes into ${TG}'s tables and nothing else is paid for: adding what was counted comes in a later step, and will use no more Clay search results.`);
+    S.countIntro(TG) === `Clay can't count without reading. Counting reads every match into our own list, and Clay counts each one as one of this period's search results, the same as a pull, even ones ${TG} already has. Nothing goes into ${TG}'s tables and nothing else is paid for until you press Add. Adding uses no more Clay search results.`);
 check("the button says when a count asks (its check-in), or the most it reads when the check-in is the ceiling",
   S.countButtonWords(NUMS) === "Count matches (asks you after 25,000 Clay search results)" &&
     S.countButtonWords({ check_in: 5000, ceiling: 5000 }) === "Count matches (reads at most 5,000 Clay search results)");
@@ -1273,14 +1279,21 @@ check("the examples, read free from the list, and their columns (a company as it
     same(S.COUNT_EXAMPLE_COLUMNS.people.map((c) => c.label), ["Name", "Job title", "Company", "Lives in"]));
 check("an estimate's numbers: whole under 100, else to two figures",
   S.aboutNumber(6939) === 6900 && S.aboutNumber(42939) === 43000 && S.aboutNumber(239.9) === 240 && S.aboutNumber(468.4) === 470 && S.aboutNumber(57.4) === 57 && S.aboutNumber(-3) === 0);
-check("the Add estimate, marked as an estimate: what each new company goes through and about what it costs (OpenAI, paid calls, space, the worker), how many never became leads; adding comes later",
+check("the Add estimate, marked as an estimate: what each new company goes through and about what it costs (OpenAI, paid calls, space, the worker), how many never became leads; adding uses no Clay search result",
   S.countAddEstimateWords(coDone, TG) ===
-    "If the 5,982 new companies were added, each would go through the usual steps: website, general emails and decision makers. From one client's December rows that is about $240 of OpenAI, about 6,900 paid email-finder and checker calls, about 0.4 GB of database space and about 2 hours of the worker. On those rows about 1 in 6 new companies was left out by the client's rules or had no working website. These are estimates. Adding them comes in a later step and uses no more Clay search results." &&
+    "If the 5,982 new companies were added, each would go through the usual steps: website, general emails and decision makers. From one client's December rows that is about $240 of OpenAI, about 6,900 paid email-finder and checker calls, about 0.4 GB of database space and about 2 hours of the worker. On those rows about 1 in 6 new companies was left out by the client's rules or had no working website. These are estimates. Adding them uses no more Clay search results." &&
     S.countAddEstimateWords({ ...pDone, companies: { companies: 7400, new: 6700 } }, TG) ===
-      `If the 16,972 new people were added: They work at about 6,700 companies ${TG} doesn't have yet, which would be added too. Each new person gets the free database check first, then the email finders: from one client's December rows that is about $470 of OpenAI, about 43,000 paid email-finder and checker calls, about 1.1 GB of database space and about 5 hours of the worker. On those rows about 1 in 3 new people was left out by the client's rules or was already in the database. These are estimates. Adding them comes in a later step and uses no more Clay search results.` &&
+      `If the 16,972 new people were added: They work at about 6,700 companies ${TG} doesn't have yet, which would be added too. Each new person gets the free database check first, then the email finders: from one client's December rows that is about $470 of OpenAI, about 43,000 paid email-finder and checker calls, about 1.1 GB of database space and about 5 hours of the worker. On those rows about 1 in 3 new people was left out by the client's rules or was already in the database. These are estimates. Adding them uses no more Clay search results.` &&
     S.countAddEstimateWords(cntOf({}, { counted: 0 }), TG) === null &&
     /under \$1 of OpenAI, about 1 paid .* about 1 MB of database space and about 1 minute of the worker/.test(S.countAddEstimateWords(cntOf({}, { counted: 1 }), TG) ?? ""),
   S.countAddEstimateWords(coDone, TG));
+check("since step 5 the estimate prices what is left in the count's list (an add takes records out of it), saying so when fewer are left; none once nothing is left; every record the count found new while that is not read",
+  S.countAddEstimateWords(coDone, TG, 4982) ===
+    "If the 4,982 new companies left in the count's list were added, each would go through the usual steps: website, general emails and decision makers. From one client's December rows that is about $200 of OpenAI, about 5,800 paid email-finder and checker calls, about 0.4 GB of database space and about 2 hours of the worker. On those rows about 1 in 6 new companies was left out by the client's rules or had no working website. These are estimates. Adding them uses no more Clay search results." &&
+    S.countAddEstimateWords(coDone, TG, 0) === null && S.countAddEstimateWords(coDone, TG, null) === S.countAddEstimateWords(coDone, TG) &&
+    S.countAddEstimateWords(coDone, TG, 5982) === S.countAddEstimateWords(coDone, TG) &&
+    (S.countAddEstimateWords(pDone, TG, 12000) ?? "").startsWith("If the 12,000 new people left in the count's list were added: Each new person gets the free database check first"),
+  S.countAddEstimateWords(coDone, TG, 4982));
 check("run 2's free count (at its companies): the companies that qualify, what asking costs, the most one pull asks, read free from the client's own tables",
   S.atFreeCountWords(atView, TG) ===
     `2 of ${TG}'s companies have no good lead yet and qualify now. Asking Clay about them uses about one result for every four companies (the pilot client's). One pull asks about at most 2 of them. This number is free: it is read from ${TG}'s own tables, with no Clay search result used.` &&
@@ -1291,16 +1304,16 @@ check("a pull's Start while a count of the kind is going: refused in words (they
     S.startRefusal({ setup: setupOf(), who: "places", mode: "live", size: 25, quota: quotaOk, runs: [], count: { status: "done" } }) === null &&
     S.COUNT_GOING_FOR_PULL === "A count for this client is going, and a pull shares its one slot. Cancel the count or let it finish first.");
 check("the sheet: the count card above the Pull card (run 2's free count at its companies), Count matches refused by countRefusal, the routes, the poll every 5 s while a count goes, its examples kept between polls",
-  claySheet.includes("<CountCard setup={setup} quota={quota ?? setup.quota} runs={runs} count={count} onCount={setCount} onReload={load} />") &&
-    claySheet.includes("<AtFreeCountCard setup={setup} />") && claySheet.indexOf("<CountCard setup={setup}") < claySheet.indexOf("<PullCard") &&
+  /<CountCard\s+setup=\{setup\}\s+quota=\{quota \?\? setup\.quota\}\s+runs=\{runs\}\s+count=\{count\}\s+add=\{add\}\s+onCount=\{setCount\}/.test(claySheet) &&
+    claySheet.includes("<AtFreeCountCard setup={setup} />") && claySheet.indexOf("<CountCard") < claySheet.indexOf("<PullCard") &&
     claySheet.includes("const why = countRefusal({ setup, mode, quota: q, runs, count });") && claySheet.includes("disabled={Boolean(why) || busy !== null} onClick={start}") &&
     claySheet.includes('"/api/clay/search/count", { tag: setup.tag, kind: setup.kind, mode, version: setup.plan?.version }') &&
     claySheet.includes('"/api/clay/search/count/stop", { id: count.id }') && claySheet.includes('"/api/clay/search/runs/continue", { id: count.id, keep: true }') &&
     claySheet.includes('"/api/clay/search/runs/continue", { id: count.id }') && claySheet.includes('"/api/clay/search/runs/cancel", { id: count.id }') &&
-    claySheet.includes("const going = runs.some(isOpen) || isCountOpen(count);") && claySheet.includes("? { ...polled, examples: prev.examples, companies: prev.companies }") &&
+    claySheet.includes("const going = runs.some(isOpen) || isCountOpen(count) || isAddOpen(add);") && claySheet.includes("? { ...polled, examples: prev.examples, companies: prev.companies }") &&
     claySheet.includes("setCount(r.body.count?.latest ?? null);") && claySheet.includes("const why = startRefusal({ setup, who, mode, size, quota: q, runs, count });") &&
     claySheet.includes("{countButtonWords(c.numbers)}") && claySheet.includes("{countAllowanceWords(q, c.numbers)}") &&
-    claySheet.includes("const estimate = open ? null : countAddEstimateWords(v, tag);") && claySheet.includes("window.confirm(countConfirm({ tag: setup.tag, kind: setup.kind, mode, numbers: c.numbers }))"));
+    claySheet.includes("const estimate = open ? null : countAddEstimateWords(v, tag, left);") && claySheet.includes("window.confirm(countConfirm({ tag: setup.tag, kind: setup.kind, mode, numbers: c.numbers }))"));
 const countRouteSrc = source("src/app/api/clay/search/count/route.ts");
 const stopRouteSrc = source("src/app/api/clay/search/count/stop/route.ts");
 const contRouteSrc = source("src/app/api/clay/search/runs/continue/route.ts");
@@ -1319,6 +1332,105 @@ check("the settings sheet: the counts' switch and clients, the check-in (1 to 50
     !sheet.includes('setClayCount("disk_line_gib"') && !sheet.includes('setClayCount("keep_days"') && !sheet.includes('setClayCount("remake_max"') &&
     sheet.includes("count: { ...v.clay_search.count, tags: [...v.clay_search.count.tags] },") &&
     companiesServer.includes("count: { ...v.clay_search.count, tags: [...v.clay_search.count.tags] },"));
+}
+
+
+{
+section("N. Add from the count (C10 step 5): its buttons, every refusal in order, its confirm, its progress, waits and ends, Stop adding, the sheet's wiring and the route");
+const NUMS5 = { check_in: 25000, ceiling: 200000, page_size: 500, search_max: 50000 };
+/** The setup as the sheet read it: its newest count count-1, with 5,982 left in its list. */
+const addSetupOf = (over = {}, add = {}) => setupOf({
+  count: {
+    migrated: true, numbers: NUMS5, blocked: null, modes: { live: { ready: true, why: null }, demo: { ready: false, why: null } }, disk: { gib: 80.2, line: 118, why: null },
+    latest: { id: "count-1", status: "done" }, add: { why: null, disk: null, left: 5982, latest: null, some: 1000, ...add }, ...over,
+  },
+});
+const addCard = (over = {}) => ({ size: 5982, taken: 0, written: 0, held: 0, over_room: 0, skipped: 0, companies_made: 0, stop_code: null, count_id: "count-1", ...over });
+/** An add as the poll lists it (Add all: its size what was left at its Start). */
+const addOf = (over = {}, card = {}) => ({
+  id: "add-1", client_tag: TG, kind: "companies", mode: "live", status: "running", size_requested: 5982, attempts: 0, next_try_at: "2026-12-18T10:00:00.000Z",
+  stop_reason: null, last_error: null, created_at: "2026-12-18T09:00:00.000Z", started_at: "2026-12-18T09:00:05.000Z", finished_at: null, all: true, left: 5982,
+  waiting: null, worked: 1210, created_by_name: null, ...over, card: addCard(card),
+});
+/** The count shown: the setup's newest, stopped. */
+const stopped = { id: "count-1", status: "done" };
+check("the buttons: Add all what is left, and on Find Companies Add 1,000 now when more is left; nothing when nothing is left or it was not read",
+  same(S.addButtons("companies", 5982, 1000), [{ size: null, label: "Add all 5,982" }, { size: 1000, label: "Add 1,000 now" }]) &&
+    same(S.addButtons("companies", 800, 1000), [{ size: null, label: "Add all 800" }]) && same(S.addButtons("people", 16972, 1000), [{ size: null, label: "Add all 16,972" }]) &&
+    same(S.addButtons("companies", 0, 1000), []) && same(S.addButtons("companies", null, 1000), []));
+check("what is left in the list is the setup's only for the count it was read for: a newer count from the poll (or none read) reads as not read, so no button, refusal or confirm names another count's number",
+  S.addLeftOf(addSetupOf(), stopped) === 5982 && S.addLeftOf(addSetupOf(), { id: "count-2" }) === null && S.addLeftOf(addSetupOf(), null) === null &&
+    S.addLeftOf(addSetupOf({ latest: null }), stopped) === null && S.addLeftOf(addSetupOf({}, { left: 0 }), stopped) === 0 &&
+    S.addLeftOf(setupOf({ count: null, countError: "boom" }), stopped) === null &&
+    S.addRefusal({ setup: addSetupOf(), count: { id: "count-2", status: "done" }, add: null }) ===
+      "What is left in the count's list could not be read in time. Read the sheet again in a minute.");
+check("why Add can't go, in order: the switches, 166, the worker and clay_add, nothing counted, the count going, an add going, the disk line, what is left (not read in time, none); else nothing",
+  S.addRefusal({ setup: addSetupOf({ blocked: { code: "count_off", error: "Clay counts are off. An admin can switch them on in the settings." } }), count: stopped, add: null }) ===
+      "Clay counts are off. An admin can switch them on in the settings." &&
+    S.addRefusal({ setup: addSetupOf({ migrated: false }), count: stopped, add: null }) === "Adding needs migration 166, which is not applied yet." &&
+    S.addRefusal({ setup: addSetupOf({}, { why: "The worker that is running can't add counted Clay records yet. Deploy the latest worker first." }), count: stopped, add: null }) ===
+      "The worker that is running can't add counted Clay records yet. Deploy the latest worker first." &&
+    S.addRefusal({ setup: addSetupOf(), count: null, add: null }) === "Nothing is counted yet: count first, then add." &&
+    S.addRefusal({ setup: addSetupOf(), count: { status: "running" }, add: null }) === "This count is still going. Add what it counted once it stops." &&
+    S.addRefusal({ setup: addSetupOf(), count: stopped, add: { status: "queued" } }) === "An add for this client is going. Stop it or let it finish first." &&
+    S.addRefusal({ setup: addSetupOf({}, { disk: "The database is nearly full (118.2 GiB with its WAL, at or over the 118 GiB line)." }), count: stopped, add: null }) ===
+      "The database is nearly full (118.2 GiB with its WAL, at or over the 118 GiB line)." &&
+    S.addRefusal({ setup: addSetupOf({}, { left: null }), count: stopped, add: null }) === "What is left in the count's list could not be read in time. Read the sheet again in a minute." &&
+    S.addRefusal({ setup: addSetupOf({}, { left: 0 }), count: stopped, add: null }) === "Nothing is left in this count's list: every record it counted has a row now." &&
+    S.addRefusal({ setup: addSetupOf(), count: stopped, add: { status: "done" } }) === null &&
+    S.addRefusal({ setup: setupOf({ count: null, countError: "boom" }), count: stopped, add: null }) === "The count could not be read: boom");
+check("Add's question: how many, into which table, no Clay search result, what each row then goes through and costs, 500 at a time while the tables have room, paused when the database is nearly full",
+  S.addConfirm({ tag: TG, kind: "companies", size: null, left: 5982 }) ===
+    `Add all 5,982 new companies to ${TG}'s Companies table? This uses no Clay search results. Each one then goes through the usual steps (website, general emails and decision makers), which cost OpenAI and paid finder and checker calls (see the estimate). Companies are added 500 at a time while the table has fewer than 2,000 rows still to work, and adding pauses if the database is nearly full.` &&
+    S.addConfirm({ tag: TG, kind: "companies", size: 1000, left: 5982 }).startsWith(`Add 1,000 new companies to ${TG}'s Companies table?`) &&
+    S.addConfirm({ tag: TG, kind: "companies", size: 1000, left: 1 }).startsWith(`Add 1 new company to ${TG}'s Companies table?`) &&
+    S.addConfirm({ tag: TG, kind: "people", size: null, left: 16972 }) ===
+      `Add all 16,972 new people to ${TG}'s People table? This uses no Clay search results. A person's company is added too when ${TG} doesn't have it yet. Each new person gets the free database check first, then the email finders, which cost OpenAI and paid finder and checker calls (see the estimate). People are added 500 at a time while the People and Companies tables have fewer than 2,000 rows still to work, and adding pauses if the database is nearly full.`,
+  S.addConfirm({ tag: TG, kind: "companies", size: null, left: 5982 }));
+check("its progress: added of what it takes (Add all: what was left when it started; Add N: N), those through their first steps, those that reached the tables after the count, past the room, with no record kept, a people add's company rows",
+  S.addLiveWords(addOf({}, { taken: 2012, written: 2000, held: 12 }), TG) === `Adding: 2,000 of 5,982 added · 1,210 through their first steps · 12 skipped (they reached ${TG}'s tables after the count)` &&
+    S.addLiveWords(addOf({ all: false, size_requested: 1000, worked: null }, { taken: 0 }), TG) === "Adding: 0 of 1,000 added" &&
+    S.addLiveWords(addOf({ kind: "people", worked: 0 }, { taken: 520, written: 500, over_room: 15, skipped: 5, companies_made: 1 }), TG) ===
+      "Adding: 500 of 5,982 added · 0 through their first steps · 15 past the people a company holds now · 5 with no record kept · 1 company row built for them" &&
+    S.addTarget(addOf()) === 5982 && S.addTarget(addOf({ all: false, size_requested: 1000 })) === 1000);
+check("why it waits (its tables have no room, the disk line: the worker's words), or its last failed try; nothing once it has ended",
+  S.addWaitWords(addOf({ waiting: { why: `Adding waits while ${TG}'s Companies table has 2,000 or more rows still to work (49,782 now). Nothing is lost.`, code: "rows" } })) ===
+      `Adding waits while ${TG}'s Companies table has 2,000 or more rows still to work (49,782 now). Nothing is lost.` &&
+    S.addWaitWords(addOf({ attempts: 2, last_error: "deadlock detected" })) === "The last try failed (deadlock detected). It tries again by itself (try 2 of 6)." &&
+    S.addWaitWords(addOf()) === null && S.addWaitWords(addOf({ status: "done", waiting: { why: "x" } })) === null && S.ADD_TRIES === 6);
+check("how it ended: its stop words when done, stopped by you (the rest stays counted), failed (the rest stays counted), a switch's words; Stop adding's question",
+  S.addResultWords(addOf({ status: "done", stop_reason: "Every record left in the count's list was taken (5,982): 5,970 added." })) === "Every record left in the count's list was taken (5,982): 5,970 added." &&
+    S.addResultWords(addOf({ status: "cancelled" }, { taken: 1500, written: 1490 })) ===
+      "You stopped adding: 1,490 added of 1,500 taken from the count's list. The rest stays counted, and Add takes it later." &&
+    S.addResultWords(addOf({ status: "error", last_error: "Gave up after 6 tries: boom" }, { written: 500 })) ===
+      "Adding failed (Gave up after 6 tries: boom): 500 added. The rest stays counted, and Add takes it later." &&
+    S.addResultWords(addOf({ status: "stopped", stop_reason: "Stopped: Company pulls are off, so nothing was added after that." })) === "Stopped: Company pulls are off, so nothing was added after that." &&
+    S.ADD_STOP_CONFIRM === "Stop adding? Nothing more is added. What was added stays in the table and is worked, and the rest stays counted: Add takes it later." &&
+    S.isAddOpen({ status: "queued" }) && S.isAddOpen({ status: "running" }) && !S.isAddOpen({ status: "done" }) && !S.isAddOpen(null));
+const addRouteSrc = source("src/app/api/clay/search/add/route.ts");
+const cancelRouteSrc = source("src/app/api/clay/search/runs/cancel/route.ts");
+check("the sheet: Add under a count that has stopped and while an add goes whatever the count's state (its progress and Stop adding stay in view when a count goes again), refused by addRefusal, Add all or Add N through the add route after its question, Stop adding through cancel, the add kept from the setup and the poll, polled while it goes",
+  claySheet.includes("{count && (!isCountOpen(count) || isAddOpen(add)) && (") && !claySheet.includes("{count && !isCountOpen(count) && (") &&
+    claySheet.includes("const why = addRefusal({ setup, count, add });") &&
+    claySheet.includes("const buttons = open ? [] : addButtons(count.kind, left, c.add.some);") &&
+    claySheet.includes("if (!window.confirm(addConfirm({ tag: setup.tag, kind: setup.kind, size, left: left ?? 0 }))) return;") &&
+    claySheet.includes('post("add", "/api/clay/search/add", { id: count.id, size: size ?? "all" },') &&
+    claySheet.includes('if (window.confirm(ADD_STOP_CONFIRM)) post("stop adding", "/api/clay/search/runs/cancel", { id: a.id },') &&
+    claySheet.includes("setAdd(r.body.count?.add.latest ?? null);") && claySheet.includes("setAdd(r.body.add ?? null);") &&
+    /disabled=\{Boolean\(why\) \|\| busy !== null\}\s*title=\{why \?\? undefined\}\s*onClick=\{\(\) => \{\s*setPressed\(b\.label\);\s*onAdd\(b\.size\);/.test(claySheet));
+check("... what is left only as read for the count shown (the buttons, the confirm and the estimate), read again when an add ends whatever else goes (once: the effect for everything ending reads it when nothing else goes)",
+  claySheet.includes("const left = addLeftOf(setup, count);") && !claySheet.includes("c.add.left") &&
+    claySheet.includes("const addOpen = isAddOpen(add);") && claySheet.includes("if (wasAdding.current && !addOpen && going) {") &&
+    claySheet.includes("wasAdding.current = addOpen;") && claySheet.includes("}, [addOpen, going, onChanged, load]);") &&
+    claySheet.includes("if (was.current && !going) {"));
+check("... the spinner on the button pressed (both post as add), not always on Add all",
+  /onClick=\{\(\) => \{\s*setPressed\(b\.label\);\s*onAdd\(b\.size\);\s*\}\}/.test(claySheet) &&
+    claySheet.includes('{busy === "add" && pressed === b.label ? <Loader2 className="animate-spin" /> : <Play />} {b.label}') && !claySheet.includes('busy === "add" && i === 0'));
+check("the route: manager and up, all or a whole number, through startClayAdd with the worker's heartbeat, the add read back, audited; Stop adding is the cancel route's, worded for an add",
+  addRouteSrc.includes('requireRole("manager")') && addRouteSrc.includes('export const dynamic = "force-dynamic";') &&
+    addRouteSrc.includes("startClayAdd(c, { id, size, createdBy: auth.user.id, worker: () => clayWorker(c) })") && addRouteSrc.includes("clayAddById(c, started.run.id)") &&
+    addRouteSrc.includes('action: "clay_search_add"') && addRouteSrc.includes('body.size === "all"') &&
+    cancelRouteSrc.includes('r.purpose === "add"') && cancelRouteSrc.includes("That Clay pull, count or add is not queued or running"));
 }
 
 console.log(`\n${count.passed} passed, ${count.failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);

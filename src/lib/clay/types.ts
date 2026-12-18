@@ -8,7 +8,9 @@
 // pull listed with its own label and counts (src/lib/clay/sheet.ts). Since
 // C10 step 4 (migration 166) the panel also has the count card ("How many
 // match?"): a count reads every match into our own list and writes no row
-// (ClayCountSetup, ClayCountView); the pulls list holds pulls only.
+// (ClayCountSetup, ClayCountView); the pulls list holds pulls only. Since
+// step 5, Add from the count writes what a count kept as rows, asking Clay
+// nothing (ClayAddSetup, ClayAddView).
 
 export type ClayKind = "companies" | "people";
 export type ClayMode = "live" | "demo";
@@ -349,6 +351,67 @@ export interface ClayCountView {
   companies: { companies: number; new: number } | null;
 }
 
+/**
+ * An add's numbers as the count card shows them (scripts/lib/clay/add.mjs addCardOf; C10 step 5): the most it takes
+ * (its size: Add N, at most N; Add all, what was left in its count's list at its Start), the records taken from the
+ * list so far, those written as rows, those already in the client's tables now (they reached them after the count),
+ * people past the room at their company now, those skipped (no record kept), the company rows a people add built, how
+ * it ended and the count it takes from.
+ */
+export interface ClayAddCard {
+  size: number;
+  taken: number;
+  written: number;
+  held: number;
+  over_room: number;
+  skipped: number;
+  companies_made: number;
+  /** done (the count's list had no more), size (it took its size), switch, cancelled or error; null while it goes. */
+  stop_code: string | null;
+  count_id: string | null;
+}
+
+/** One Clay add as the count card shows it (clay_runs purpose 'add', migration 166; C10 step 5: Add from the count). */
+export interface ClayAddView {
+  id: string;
+  client_tag: string;
+  kind: ClayKind;
+  mode: ClayMode;
+  status: ClayRunStatus;
+  size_requested: number;
+  attempts: number;
+  next_try_at: string;
+  stop_reason: string | null;
+  last_error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  /** Add all (what was left in its count's list at its Start; what the count lists later waits for the next Add), else Add N. */
+  all: boolean;
+  /** The records left in its count's list when it started. */
+  left: number;
+  /** Why it waits (its tables have no room yet: rows; the database at its disk line: disk), or null. */
+  waiting: { why?: string; code?: string; since?: string } | null;
+  /** Its rows through their first steps (done, waiting or error), or null when not read. */
+  worked: number | null;
+  created_by_name: string | null;
+  card: ClayAddCard;
+}
+
+/** Add from the count on the count card (C10 step 5). */
+export interface ClayAddSetup {
+  /** Why an add can't start before a click (the worker, and its heartbeat listing clay_add), or null. The switches are the count's. */
+  why: string | null;
+  /** The database and its WAL at or over the disk line (or its size unread), in an add's words; null under it, or not read (the switches keep counts off). */
+  disk: string | null;
+  /** The records still in the newest count's list (what Add all takes now); null while it goes, with none, or not read in time. */
+  left: number | null;
+  /** The newest add of this kind, or null. */
+  latest: ClayAddView | null;
+  /** The Add N offered beside Add all on Find Companies. */
+  some: number;
+}
+
 /** What the count card needs beside the count itself (GET /api/clay/search/setup; C10 step 4). */
 export interface ClayCountSetup {
   /** Migration 166 applied (a count needs it). */
@@ -363,6 +426,8 @@ export interface ClayCountSetup {
   disk: { gib: number | null; line: number; why: string | null };
   /** The newest count of this kind, with its examples (and a people count's companies) once it has stopped. */
   latest: ClayCountView | null;
+  /** Add from the count (C10 step 5): why not, what is left in the newest count's list, the newest add. */
+  add: ClayAddSetup;
 }
 
 /** GET /api/clay/search/setup: everything the panel shows for a client and kind. */
@@ -382,6 +447,8 @@ export interface ClaySearchSetup {
     atCompanies: boolean;
     /** It counts (its heartbeat lists clay_count, C10 step 3). */
     count: boolean;
+    /** It adds counted records as rows (its heartbeat lists clay_add, C10 step 5). */
+    add: boolean;
     key: boolean;
     demo: boolean;
     workspace: { id: string; name: string | null } | null;
@@ -410,4 +477,6 @@ export interface ClayRunsPoll {
   quota: { live: ClayQuotaView | null; demo: ClayQuotaView | null };
   /** The newest count of this kind (C10 step 4), without its examples; null when there is none. */
   count: ClayCountView | null;
+  /** The newest add of this kind (C10 step 5); null when there is none. */
+  add: ClayAddView | null;
 }

@@ -2,20 +2,22 @@ import type { PoolClient } from "pg";
 import { workerState } from "@/lib/enrich/queries";
 import { hasPermission, type UserRole } from "@/types/auth";
 import type {
-  ClayAtCompaniesView, ClayCountCard, ClayCountSetup, ClayCountView, ClayKind, ClayModeView, ClayPeoplePlanView, ClayPlanView, ClayQueryView, ClayQuotaView,
-  ClayRunView, ClaySearchSetup,
+  ClayAddCard, ClayAddSetup, ClayAddView, ClayAtCompaniesView, ClayCountCard, ClayCountSetup, ClayCountView, ClayKind, ClayModeView, ClayPeoplePlanView,
+  ClayPlanView, ClayQueryView, ClayQuotaView, ClayRunView, ClaySearchSetup,
 } from "@/lib/clay/types";
 import { placeText } from "../../../scripts/lib/aiark/linkedin-settings.mjs";
 import { geoFor } from "../../../scripts/lib/enrich/client-checks.mjs";
 import { settingsFrom } from "../../../scripts/lib/enrich/settings.mjs";
 import { CLAY_LABELS } from "../../../scripts/lib/clay/labels.mjs";
 import { COUNT_SEARCH_MAX, countCardOf } from "../../../scripts/lib/clay/count.mjs";
+import { addCardOf } from "../../../scripts/lib/clay/add.mjs";
 import {
-  atCompaniesLeftOut, atCompaniesWorkerRefusal, claySwitchRefusal, countDiskRefusal, countSwitchRefusal, countWorkerRefusal,
+  addDiskRefusal, atCompaniesLeftOut, atCompaniesWorkerRefusal, claySwitchRefusal, countDiskRefusal, countSwitchRefusal, countWorkerRefusal,
 } from "../../../scripts/lib/clay/refusals.mjs";
 import {
-  atCompaniesFirst, atCompaniesPlan, CLAY_KINDS_BUILT, CLAY_SIZE_MAX, CLAY_SIZE_PRESETS, clayCountCompanies, clayCountExamples, clayCountsFor, clayPlan,
-  clayQuotaView, clayRunsFor, clayTableOf, clayWorkerView, databaseSize, hasPurposeColumn, modeRefusal, workspaceFor, type AtCompaniesPlan, type WorkerNow,
+  addModeRefusal, atCompaniesFirst, atCompaniesPlan, CLAY_ADD_SOME, CLAY_KINDS_BUILT, CLAY_SIZE_MAX, CLAY_SIZE_PRESETS, clayAddsFor, clayAddWorked,
+  clayCountCompanies, clayCountExamples, clayCountLeft, clayCountsFor, clayPlan, clayQuotaView, clayRunsFor, clayTableOf, clayWorkerView,
+  COUNT_LEFT_TIMEOUT_MS, databaseSize, hasPurposeColumn, modeRefusal, workspaceFor, type AtCompaniesPlan, type WorkerNow,
 } from "../../../scripts/lib/clay/start.mjs";
 
 // The Clay tab's Clay searches panel, server side (migration 158): what its
@@ -33,6 +35,10 @@ import {
 // the newest count of the kind (count.mjs countCardOf's numbers), with a few
 // of the records it counted and, for people, the companies they work at, read
 // free from its own list once it has stopped; the pulls list holds pulls only.
+// Add from the count (C10 step 5): why an add can't start (the worker and
+// clay_add), what is left in the newest count's list (what Add all takes,
+// read within its own time limit) and the newest add of the kind, with its
+// rows through their first steps.
 
 export const isClayKind = (v: unknown): v is ClayKind => v === "companies" || v === "people";
 
@@ -131,6 +137,71 @@ export async function latestCount(c: PoolClient, tag: string, kind: ClayKind): P
   return row ? countView(row) : null;
 }
 
+/** An add's refusal in the words shown before anything is asked (C10 step 5): nothing was added, so that part goes. */
+export const beforeAdd = (s: string) => s.replace(/, so nothing was added(?=[.:])/g, "").replace(/^Not added: (.)/, (_m, c: string) => c.toUpperCase());
+
+/** An add as the count card lists it (start.mjs CLAY_ADD_FIELDS' row): its fields, and add.mjs addCardOf's numbers. */
+export function addView(row: Record<string, unknown>, worked: number | null = null): ClayAddView {
+  const p = (row.progress && typeof row.progress === "object" ? row.progress : {}) as Record<string, unknown>;
+  const a = (row.add && typeof row.add === "object" ? row.add : {}) as Record<string, unknown>;
+  const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : ((v as string | null) ?? null));
+  const waiting = p.waiting && typeof p.waiting === "object" && !Array.isArray(p.waiting) ? (p.waiting as ClayAddView["waiting"]) : null;
+  return {
+    id: String(row.id),
+    client_tag: String(row.client_tag),
+    kind: row.kind === "people" ? "people" : "companies",
+    mode: row.mode === "demo" ? "demo" : "live",
+    status: row.status as ClayAddView["status"],
+    size_requested: Number(row.size_requested),
+    attempts: Number(row.attempts ?? 0),
+    next_try_at: String(iso(row.next_try_at)),
+    stop_reason: (row.stop_reason as string | null) ?? null,
+    last_error: (row.last_error as string | null) ?? null,
+    created_at: String(iso(row.created_at)),
+    started_at: iso(row.started_at),
+    finished_at: iso(row.finished_at),
+    all: a.all === true,
+    left: Math.max(0, Math.floor(Number(a.left) || 0)),
+    waiting: row.status === "queued" || row.status === "running" ? waiting : null,
+    worked,
+    created_by_name: (row.created_by_name as string | null) ?? null,
+    card: addCardOf({ ...row, filters: { add: a } }) as ClayAddCard,
+  };
+}
+
+/** An add with its rows through their first steps (its delivery's rows done, waiting or error). */
+export async function addViewFull(c: PoolClient, row: Record<string, unknown>): Promise<ClayAddView> {
+  return addView(row, await clayAddWorked(c, (row.source_id as string | null) ?? null));
+}
+
+/** The newest add of a kind as the poll lists it, with its rows through their first steps, or null. */
+export async function latestAdd(c: PoolClient, tag: string, kind: ClayKind): Promise<ClayAddView | null> {
+  const [row] = await clayAddsFor(c, { tag, kind, limit: 1 });
+  return row ? addViewFull(c, row) : null;
+}
+
+/**
+ * Add from the count on the count card (C10 step 5): why an add can't start before a click (the worker and clay_add;
+ * the card adds the switches from the count's), the disk line in an add's words (from the size the count's setup read:
+ * none while the switches keep counts off), what is left in the newest count's list once it has stopped (what Add all
+ * takes now; read within its own time limit, null when not read in time) and the newest add.
+ */
+async function addSetup(
+  c: PoolClient,
+  { tag, kind, view, count, size, line }: {
+    tag: string; kind: ClayKind; view: ReturnType<typeof clayWorkerView>; count: ClayCountView | null;
+    size: { bytes: number | null; walBytes?: number | null } | null; line: number;
+  }
+): Promise<ClayAddSetup> {
+  const r = addModeRefusal(view);
+  const full = size ? addDiskRefusal(size, line) : null;
+  const left =
+    count && !isOpenCount(count)
+      ? await clayCountLeft(c, { id: count.id, tag, kind, demo: count.mode === "demo", timeoutMs: COUNT_LEFT_TIMEOUT_MS })
+      : null;
+  return { why: r ? beforeAdd(r.error) : null, disk: full ? beforeAdd(full.error) : null, left, latest: await latestAdd(c, tag, kind), some: CLAY_ADD_SOME };
+}
+
 /**
  * The count card's setup (C10 step 4): the count settings now, why a count can't start before a click (the switches
  * and the counts' own, each mode's worker with clay_count, the disk line; the rest, from the plan, the pause, a pull or
@@ -152,13 +223,17 @@ async function countSetup(
   const size = sw ? null : await databaseSize(c);
   const full = size ? countDiskRefusal(size, n.disk_line_gib) : null;
   const [row] = migrated ? await clayCountsFor(c, { tag, kind, limit: 1 }) : [];
+  const latest = row ? await countViewFull(c, row) : null;
   return {
     migrated,
     numbers: { check_in: n.check_in, ceiling: n.ceiling, page_size: n.page_size, search_max: COUNT_SEARCH_MAX },
     blocked: sw ? { code: sw.code, error: beforeCount(sw.error) } : null,
     modes: { live: modeOf("live"), demo: modeOf("demo") },
     disk: { gib: size && size.bytes !== null ? (size.bytes + (size.walBytes ?? 0)) / GIB : null, line: n.disk_line_gib, why: full ? beforeCount(full.error) : null },
-    latest: row ? await countViewFull(c, row) : null,
+    latest,
+    add: migrated
+      ? await addSetup(c, { tag, kind, view, count: latest, size, line: n.disk_line_gib })
+      : { why: null, disk: null, left: null, latest: null, some: CLAY_ADD_SOME },
   };
 }
 
@@ -296,7 +371,7 @@ export async function claySetup(c: PoolClient, { tag, kind, role }: { tag: strin
   };
 }
 
-/** What the panel polls: the newest pulls, the allowance, and the newest count (its numbers only, C10 step 4). */
+/** What the panel polls: the newest pulls, the allowance, the newest count (its numbers only, C10 step 4) and the newest add (step 5). */
 export async function clayPoll(c: PoolClient, tag: string, kind: ClayKind) {
   const settings = await readSettings(c);
   const view = clayWorkerView(await clayWorker(c));
@@ -304,5 +379,6 @@ export async function clayPoll(c: PoolClient, tag: string, kind: ClayKind) {
     runs: await clayRuns(c, tag, kind),
     quota: await quotaViews(c, view, settings.clay_search.reserve_pct),
     count: await latestCount(c, tag, kind),
+    add: await latestAdd(c, tag, kind),
   };
 }
