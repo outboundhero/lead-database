@@ -3,6 +3,7 @@ import { normalizeRow, type FieldMapping } from "./normalize-row";
 import { normalizeStateValue, countryForStateCode } from "./geography";
 import { domainOfEmail, lookupEspForDomains } from "./esp-lookup";
 import { LEAD_FIELDS, BLANKISH_VALUES, isBlankish } from "./constants";
+import { zipChangeSql } from "../../../scripts/lib/city-aliases.mjs";
 
 // Bulk CSV import core (2026-09-18). Replaces the per-row PostgREST loop that
 // the Uploads page used to drive — 2–3 sequential round trips per row from
@@ -527,12 +528,20 @@ async function processChunk(
           if ("state" in row) row.state = dec.state ?? undefined;
           return row;
         });
+        // A ZIP this write changes moves a "New York", NY lead on Manhattan or
+        // New York City to the place the lead rule gives the new ZIP, in this
+        // statement (zipChangeSql): the location job never reads a placed lead
+        // again, and a ZIP added to one with none would leave it on Manhattan.
+        const sets = chosen.map((c) => `${q(c)} = ${expr(c)}`);
+        if (chosen.includes("postal_code") && !chosen.includes("location_id")) {
+          sets.push(`location_id = ${zipChangeSql("l", chosen.includes("city") ? expr("city") : "l.city", expr("postal_code"))}`);
+        }
         // Only rows where at least one chosen column would actually change are
         // rewritten — no updated_at bump, no history row, no index churn
         // otherwise; the history rows come from the same statement.
         const sql =
           `with changed as (
-             update leads l set ${chosen.map((c) => `${q(c)} = ${expr(c)}`).join(", ")}
+             update leads l set ${sets.join(", ")}
                from jsonb_populate_recordset(null::leads, $1::jsonb) r
               where l.email = r.email
                 and (${chosen.map((c) => `${expr(c)} is distinct from l.${q(c)}`).join(" or ")})

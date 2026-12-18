@@ -3,6 +3,7 @@ import { getPool } from "@/lib/db/pool";
 import { validateApiToken } from "@/lib/api/validate-token";
 import { logApiRequest } from "@/lib/api/log-request";
 import { detectEmailType } from "@/lib/uploads/detect-email-type";
+import { zipChangeSql } from "../../../../../scripts/lib/city-aliases.mjs";
 
 const ENDPOINT = "/api/v1/leads";
 
@@ -92,13 +93,22 @@ export async function POST(request: NextRequest) {
                               else leads.tags || ',' || ${v} end`;
         }
         return `${col} = coalesce(${v}, leads.${col})`;
-      }).join(", ");
+      });
+      // A ZIP this upsert changes moves a "New York", NY lead on Manhattan or
+      // New York City to the place the lead rule gives the new ZIP
+      // (zipChangeSql): the location job never reads a placed lead again.
+      const zipAt = cols.indexOf("postal_code");
+      if (zipAt >= 0) {
+        const cityAt = cols.indexOf("city");
+        const city = cityAt >= 0 ? `coalesce($${cityAt + 4}, leads.city)` : "leads.city";
+        setPairs.push(`location_id = ${zipChangeSql("leads", city, `coalesce($${zipAt + 4}, leads.postal_code)`)}`);
+      }
       const insertCols = ["email", "source", "email_type", ...cols];
       const placeholders = insertCols.map((_, i) => `$${i + 1}`).join(", ");
       const { rows } = await pool.query(
         `insert into leads (${insertCols.join(", ")}, created_at, updated_at)
          values (${placeholders}, now(), now())
-         on conflict (email) do update set ${setPairs.length ? setPairs + "," : ""} updated_at = now()
+         on conflict (email) do update set ${setPairs.length ? `${setPairs.join(", ")},` : ""} updated_at = now()
          returning (xmax = 0) as inserted`,
         [c.email, `api:${auth.tokenName}`, emailType, ...vals]
       );

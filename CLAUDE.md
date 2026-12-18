@@ -3518,7 +3518,8 @@ The rules:
   whatever its ZIP. `zipPlace` (city-aliases.mjs) is the one rule: the location
   job (cron and promotion), a lead's edit, the inference (`leadRuleId` in
   lead-places.mjs, `cityIdOf`, `validateCity`), the resolver and the Unresolved
-  queue (`leadPlaceSql`, MANHATTAN_ZIPS as a parameter). No SQL function holds
+  queue (`leadPlaceSql`, MANHATTAN_ZIPS as a parameter), and the writes that
+  change a placed lead's ZIP (`zipChangeSql`, below). No SQL function holds
   it; only the backfill below embeds it. What the pipeline judges has no ZIP
   (promotion writes a person's city and state only): `leadKeyIn` (geo.mjs)
   reads "New York" in NY as "manhattan" for `judgePlace` (client_area,
@@ -3563,6 +3564,19 @@ The rules:
   only a "New York", NY lead, within its state, by the lead rule: clearing its
   ZIP puts it on Manhattan, a ZIP outside Manhattan on New York City; its codes,
   its texts and its `location_source` stay (a company-inferred lead stays one).
+- **A write that changes a placed lead's ZIP** moves a "New York", NY lead on
+  Manhattan or New York City in the same statement (`zipChangeSql` in
+  city-aliases.mjs, the location_id the lead rule gives the ZIP after the
+  write; only the place moves, as on a ZIP edit): an upload's merge or
+  replace (`importRows`: the Uploads page, found emails, the folder import),
+  the leads API's upsert (`POST /api/v1/leads`) and the Bison import
+  (`import-bison-drive.mjs`). Why: the location job reads only leads with no
+  state code, so a ZIP outside Manhattan merged into a "New York" lead with
+  none left it on Manhattan, where a Manhattan-only client takes it. A lead
+  the job has not placed yet is left to it. Still not re-placed (a gap older
+  than the lead rule): a placed lead whose city or state text such a write
+  changes. The older `import-bison-csv.mjs` (PostgREST) moves no lead for a
+  ZIP either.
 - **The company inference** (`infer-company-locations.mjs`) writes a lead
   'resolved' only with an id: a city it found with none (propagated from partial
   leads, or cached so) is looked up as a lead with no ZIP is placed (`cityIdOf`:
@@ -3731,7 +3745,9 @@ The rules:
   Island, an excluded Manhattan; a Manhattan client takes "New York" people);
   test-auto-push L4 (no ZIP and spaces only: Manhattan; 11201: New York City);
   test-lead-places (the edit, the inference with its AI pass from a stub, the
-  queue's save, the resolver from a stub, the backfill's leads and cache parts);
+  queue's save, the resolver from a stub, the backfill's leads and cache parts;
+  W: `zipChangeSql` against `zipPlace`, an upload's merge and replace, the leads
+  API and the Bison import changing a ZIP);
   test-client-targeting (the chip and the pairs for NYC, Manhattan and excluded
   boroughs); test-places-feed R and P (the parts with their ref_ids);
   test-companies A1c, A6 (office keys, `placeKeysOf`, `companyMatch`) and R1

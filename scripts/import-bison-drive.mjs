@@ -10,7 +10,9 @@ import "dotenv/config";
  * Geo-era additions over the original merge rules:
  *   - rows already normalized by the location system (location_status
  *     resolved/partial) KEEP their city/state — a raw re-import never
- *     clobbers normalized display values or desyncs location_id
+ *     clobbers normalized display values or desyncs location_id; a ZIP it
+ *     changes on a "New York", NY lead on Manhattan or New York City moves
+ *     the lead by the lead rule (zipChangeSql, scripts/lib/city-aliases.mjs)
  *   - Clay-enriched categories are protected like manual ones (the paid
  *     enrichment outranks a re-imported Bison custom variable)
  * New/unlocated rows take the CSV location (state normalized to a code) and
@@ -22,6 +24,7 @@ import "dotenv/config";
 
 import fs from "fs";
 import pg from "pg";
+import { zipChangeSql } from "./lib/city-aliases.mjs";
 
 const args = process.argv.slice(2);
 const file = args.find((a) => !a.startsWith("--"));
@@ -210,11 +213,15 @@ const CASTS = {
   emails_sent: "int", opens: "int", replies: "int", bounces: "int",
   unique_replies: "int", unique_opens: "int", is_bounced: "boolean",
 };
+// A ZIP the import changes moves a "New York", NY lead on Manhattan or New
+// York City to the place the lead rule gives the new ZIP (zipChangeSql): the
+// location job never reads a placed lead again.
 const UPSERT_SQL = `
   INSERT INTO leads (${COLS.join(", ")})
   SELECT ${COLS.map((c, i) => `unnest($${i + 1}::${CASTS[c] ?? "text"}[])`).join(", ")}
   ON CONFLICT (email) DO UPDATE SET
-    ${COLS.filter((c) => c !== "email").map((c) => `${c} = EXCLUDED.${c}`).join(", ")}`;
+    ${COLS.filter((c) => c !== "email").map((c) => `${c} = EXCLUDED.${c}`).join(", ")},
+    location_id = ${zipChangeSql("leads", "EXCLUDED.city", "EXCLUDED.postal_code")}`;
 
 async function fetchExisting(emails) {
   const { rows } = await q(`

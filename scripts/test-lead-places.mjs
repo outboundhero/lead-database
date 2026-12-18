@@ -4,10 +4,12 @@
 // (PATCH /api/leads/edit), the company inference
 // (scripts/infer-company-locations.mjs), the Unresolved queue's save (POST
 // /api/locations/unresolved) and its AI resolver
-// (scripts/resolve-unresolved-locations.mjs), and the backfill of the stored
-// rows (scripts/backfill-nyc-manhattan.mjs). LOCAL DATABASE ONLY: made-up
-// leads under lpt162.example, made-up company_locations rows (company keys
-// "lpt162 ..."), removed at the end and before the start (a cut-off run's);
+// (scripts/resolve-unresolved-locations.mjs), the backfill of the stored
+// rows (scripts/backfill-nyc-manhattan.mjs), and the writes that change a
+// placed lead's ZIP (an upload's merge and replace, the leads API, the Bison
+// import). LOCAL DATABASE ONLY: made-up leads under lpt162.example, made-up
+// company_locations rows (company keys "lpt162 ..."), made-up upload batches
+// (files "lpt162-zip-..."), removed at the end and before the start (a cut-off run's);
 // the location_aliases row the queue and the resolver write for "newyork" is
 // put back as it was. The inference and the resolver run once each over every
 // lead of the local database they take, as their crons would, with OpenAI's
@@ -47,16 +49,25 @@
 //      file that exists; in batches, only the expected leads, the undo file
 //      first), undo (only the leads still as it left them); the cache part's
 //      dry run, apply and undo
+//   W. a write that changes a placed "New York", NY lead's ZIP moves it by
+//      the lead rule in the same statement (zipChangeSql): an upload's merge
+//      (a ZIP filled where there was none or a placeholder; a stored ZIP kept)
+//      and replace (the ZIP chosen, or not), the leads API's upsert
+//      (POST /api/v1/leads, its city too) and the Bison import
+//      (scripts/import-bison-drive.mjs, run on a made-up export); New York
+//      City written out, Texas' New York, a lead the location job has not
+//      placed and a write that leaves the ZIP stay where they are
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader } from "./fixtures/test-support.mjs";
-import { CITY_ALIASES, MANHATTAN_ID } from "./lib/city-aliases.mjs";
+import { CITY_ALIASES, MANHATTAN_ID, zipChangeSql, zipPlace } from "./lib/city-aliases.mjs";
+import { cityKey } from "./lib/aiark/geo.mjs";
 import {
   applyRegistry, applyRows, dryRunCache, dryRunLeads, preconditions, readUndo, undoRows,
 } from "./backfill-nyc-manhattan.mjs";
@@ -87,7 +98,10 @@ ROUTE_STUBS["@/lib/supabase/server"] = `export async function createClient() {
 }`;
 ROUTE_STUBS["@/lib/supabase/admin"] = `export function createAdminClient() { return globalThis.__routeTest.admin; }`;
 ROUTE_STUBS["@/lib/db/pool"] = `export function getPool() { return globalThis.__routeTest.pool; }`;
-const { T, route, call } = routeLoader(randomUUID());
+// The leads API (part W): any token is a made-up one, and its request log is not kept.
+ROUTE_STUBS["@/lib/api/validate-token"] = `export async function validateApiToken() { return { valid: true, tokenId: "lpt162-token", tokenName: "lpt162" }; }`;
+ROUTE_STUBS["@/lib/api/log-request"] = `export async function logApiRequest() {}`;
+const { T, route, call, srcModule } = routeLoader(randomUUID());
 const history = [];
 // The four calls the edit route makes through the service client, on the local database.
 T.pool = pool;
@@ -142,9 +156,11 @@ const idIn = async (country, state, city) =>
   (await one(`SELECT (SELECT g.geoname_id FROM geo_locations g WHERE g.geoname_id = ANY(fn_city_ids($1, $2, $3))
                        ORDER BY g.population DESC NULLS LAST, g.geoname_id LIMIT 1)::int AS id`, [country, state, city])).id;
 
+const BATCH_FILES = "lpt162-zip-%";
 async function cleanup() {
   await pool.query(`DELETE FROM leads WHERE email LIKE $1`, [`%@${DOMAIN}`]);
   await pool.query(`DELETE FROM company_locations WHERE company_key LIKE $1`, [KEYS]);
+  await pool.query(`DELETE FROM upload_batches WHERE filename LIKE $1`, [BATCH_FILES]);
 }
 
 // ── E. The edit ─────────────────────────────────────────────────────────────
@@ -534,6 +550,175 @@ async function partB(ids) {
   }
 }
 
+// ── W. Writes that change a ZIP ─────────────────────────────────────────────
+
+async function partW(ids) {
+  section('W. A write that changes a placed "New York", NY lead\'s ZIP moves it by the lead rule: an upload\'s merge and replace, the leads API, the Bison import');
+  // What only the place may change around: as on a ZIP edit, the codes, texts, status and source of a place are the write's.
+  const KEPT = ["city", "state", "country", "state_code", "country_code", "location_status", "location_source"];
+  const kept = (a, b) => KEPT.every((k) => a[k] === b[k]);
+  const ny = (fields) => lead({ city: "New York", state: "New York", country: "USA", state_code: "NY", country_code: "US",
+    location_status: "resolved", location_source: "source", company: "lpt162 zip", ...fields });
+  const texas = () => lead({ city: "New York", state: "Texas", country: "USA", state_code: "TX", country_code: "US", location_id: ids.txNewYork,
+    location_status: "resolved", location_source: "source", company: "lpt162 zip" });
+  const emailOf = async (id) => (await one(`SELECT email FROM leads WHERE id = $1`, [id])).email;
+  const places = (list) => Promise.all(list.map(placeOf));
+
+  // zipChangeSql against zipPlace, row by row: the stored row (codes, place, city, ZIP) and the city and ZIP after a write.
+  const at = (location_id, city, postal_code, new_city, new_zip, country_code = "US", state_code = "NY") =>
+    ({ country_code, state_code, location_id, city, postal_code, new_city, new_zip });
+  const cases = [
+    ...[null, "", "   ", " 10013 ", "10013-1234", "100131", "10279", "1001", "11201", "10301", "N/A"].map((z) => at(MANHATTAN_ID, "New York", null, "New York", z)),
+    at(NYC, "New York", "11201", "New York", "10279"), at(NYC, "New York", "11201", "New York", null), at(NYC, "NEW YORK", "11201", "new york", "10013"),
+    at(NYC, "New York", "11201", "New York", "11201"), at(NYC, "New York City", null, "New York City", "10013"),
+    at(ids.txNewYork, "New York", null, "New York", "11201", "US", "TX"), at(null, "New York", null, "New York", "11201"),
+    at(5110302, "New York", null, "New York", "11201"), at(MANHATTAN_ID, "New York", null, "Brooklyn", "11201"),
+  ];
+  const want = (c) => (c.country_code === "US" && c.state_code === "NY" && [MANHATTAN_ID, NYC].includes(c.location_id) &&
+    cityKey(c.new_city ?? "") === "newyork" && c.new_zip !== c.postal_code ? zipPlace("US", "NY", "newyork", c.new_zip) ?? NYC : c.location_id);
+  const got = (await pool.query(
+    `SELECT x.i, (${zipChangeSql("x", "x.new_city", "x.new_zip")})::int AS id
+       FROM jsonb_to_recordset($1::jsonb) AS x(i int, country_code text, state_code text, location_id bigint, city text, postal_code text, new_city text, new_zip text)
+      ORDER BY x.i`, [JSON.stringify(cases.map((c, i) => ({ i, ...c })))])).rows;
+  const disagree = cases.flatMap((c, i) => (got[i]?.id ?? null) === want(c) ? [] : [`${JSON.stringify(c)}: sql ${got[i]?.id} js ${want(c)}`]);
+  check(`zipChangeSql gives zipPlace's place in ${cases.length} cases (no ZIP, spaces, +4, six digits, a placeholder, Staten Island; New York City written out, Texas, no place, Brooklyn, a city changed)`,
+    got.length === cases.length && disagree.length === 0, disagree.slice(0, 3).join("; "));
+
+  // The upload: the real import (src/lib/uploads/import-rows.ts) of a file with an email and a ZIP column, its batch made up.
+  const importer = await srcModule("lib/uploads/import-rows.ts");
+  let files = 0;
+  const upload = async (strategy, rows, override = []) => {
+    const filename = `lpt162-zip-${++files}-${strategy}.csv`;
+    const { id } = await one(`INSERT INTO upload_batches (filename, total_rows, status, duplicate_strategy, batch_type)
+                              VALUES ($1, $2, 'processing', $3, 'leads') RETURNING id::text AS id`, [filename, rows.length, strategy]);
+    return importer.importRows(pool, rows, {
+      batchId: id, filename, headers: ["Email", "Zip"], fieldMapping: { 0: "email", 1: "postal_code" },
+      duplicateStrategy: strategy, overrideFields: override, detectEsp: false,
+    });
+  };
+
+  // Merge: a ZIP is filled only where there is none (or a placeholder).
+  const m = {
+    blankToOther: await ny({ location_id: MANHATTAN_ID }),
+    blankToManhattan: await ny({ location_id: MANHATTAN_ID }),
+    placeholder: await ny({ location_id: NYC, postal_code: "N/A" }),
+    stored: await ny({ location_id: MANHATTAN_ID, postal_code: "10013" }),
+    written: await ny({ city: "New York City", location_id: NYC }),
+    texas: await texas(),
+    inferred: await ny({ location_id: MANHATTAN_ID, location_source: "company-propagation" }),
+    unplaced: await lead({ city: "New York", state: "NY", company: "lpt162 zip" }),
+    noZip: await ny({ location_id: MANHATTAN_ID }),
+  };
+  const zips = { blankToOther: "11201", blankToManhattan: "10013", placeholder: "10013", stored: "11201", written: "10013", texas: "75770",
+    inferred: "11201", unplaced: "11201", noZip: "" };
+  const keys = Object.keys(m);
+  const before = await places(keys.map((k) => m[k]));
+  const merged = await upload("merge", await Promise.all(keys.map(async (k) => [await emailOf(m[k]), zips[k]])));
+  const after = Object.fromEntries((await places(keys.map((k) => m[k]))).map((p, i) => [keys[i], p]));
+  const was = Object.fromEntries(before.map((p, i) => [keys[i], p]));
+  check("the merge ran with no error", merged.errors === 0 && merged.merged > 0, JSON.stringify({ errors: merged.error_log, merged: merged.merged }));
+  check('merge: a "New York", NY lead on Manhattan with no ZIP given one outside Manhattan (11201) moves to New York City, everything else of its place kept',
+    after.blankToOther.location_id === NYC && after.blankToOther.postal_code === "11201" && kept(after.blankToOther, was.blankToOther), JSON.stringify(after.blankToOther));
+  check("... given a Manhattan ZIP (10013), it stays on Manhattan with the ZIP",
+    after.blankToManhattan.location_id === MANHATTAN_ID && after.blankToManhattan.postal_code === "10013" && kept(after.blankToManhattan, was.blankToManhattan),
+    JSON.stringify(after.blankToManhattan));
+  check("... one on New York City whose ZIP was a placeholder (N/A) given a Manhattan ZIP moves to Manhattan",
+    after.placeholder.location_id === MANHATTAN_ID && after.placeholder.postal_code === "10013" && kept(after.placeholder, was.placeholder), JSON.stringify(after.placeholder));
+  check("... a stored ZIP is kept by a merge, and so is the place",
+    after.stored.location_id === MANHATTAN_ID && after.stored.postal_code === "10013", JSON.stringify(after.stored));
+  check('... a company-inferred lead moves as well and stays company-propagation',
+    after.inferred.location_id === NYC && after.inferred.location_source === "company-propagation" && kept(after.inferred, was.inferred), JSON.stringify(after.inferred));
+  check('... "New York City" written out keeps New York City whatever its new ZIP, and Texas\' New York its own place',
+    after.written.location_id === NYC && after.written.postal_code === "10013" && after.texas.location_id === ids.txNewYork && after.texas.postal_code === "75770",
+    JSON.stringify({ written: after.written, texas: after.texas }));
+  check("... a lead the location job has not placed yet is left to it (its ZIP filled, no place)",
+    after.unplaced.location_id === null && after.unplaced.state_code === null && after.unplaced.postal_code === "11201", JSON.stringify(after.unplaced));
+  check("... and a row with no ZIP leaves the place as it was", after.noZip.location_id === MANHATTAN_ID && after.noZip.postal_code === null, JSON.stringify(after.noZip));
+  const hist = await one(`SELECT count(*)::int AS n FROM lead_history WHERE lead_id = $1 AND event_type = 'updated' AND notes LIKE 'Merged from upload: lpt162-zip-%'`,
+    [m.blankToOther]);
+  check("... the lead's history says the upload merged it", hist.n === 1, JSON.stringify(hist));
+
+  // Replace: the chosen fields take the file's values.
+  const r = {
+    toOther: await ny({ location_id: MANHATTAN_ID, postal_code: "10013" }),
+    toManhattan: await ny({ location_id: NYC, postal_code: "11201" }),
+  };
+  const replaced = await upload("replace", [[await emailOf(r.toOther), "11201"], [await emailOf(r.toManhattan), "10001-2345"]], ["postal_code"]);
+  const [ro, rm] = await places([r.toOther, r.toManhattan]);
+  check("replace (the ZIP chosen): Manhattan with 10013 given 11201 moves to New York City; New York City with 11201 given 10001-2345 to Manhattan",
+    replaced.errors === 0 && replaced.replaced === 2 && ro.location_id === NYC && ro.postal_code === "11201" && rm.location_id === MANHATTAN_ID && rm.postal_code === "10001-2345",
+    JSON.stringify({ errors: replaced.error_log, ro, rm }));
+  const untouched = await ny({ location_id: MANHATTAN_ID, postal_code: "10013" });
+  const other = await upload("replace", [[await emailOf(untouched), "11201"]], ["email_type"]);
+  const u = await placeOf(untouched);
+  check("... a replace whose chosen fields leave the ZIP keeps the ZIP and the place",
+    other.errors === 0 && u.location_id === MANHATTAN_ID && u.postal_code === "10013", JSON.stringify({ errors: other.error_log, u }));
+
+  // The leads API: an existing lead's non-empty fields are overwritten.
+  const R = await route("v1/leads");
+  const api = async (body) => call(R.POST, { body, headers: { Authorization: "Bearer lpt162-made-up" } });
+  const a = {
+    toOther: await ny({ location_id: MANHATTAN_ID }),
+    toManhattan: await ny({ location_id: NYC, postal_code: "11201" }),
+    noZip: await ny({ location_id: MANHATTAN_ID }),
+    texas: await texas(),
+    withCity: await ny({ city: "NEW YORK", location_id: MANHATTAN_ID }),
+  };
+  const aBefore = Object.fromEntries(await Promise.all(Object.entries(a).map(async ([k, id]) => [k, await placeOf(id)])));
+  const res = await api({ leads: [
+    { email: await emailOf(a.toOther), postal_code: "11201" },
+    { email: await emailOf(a.toManhattan), postal_code: "10013" },
+    { email: await emailOf(a.noZip), first_name: "Made" },
+    { email: await emailOf(a.texas), postal_code: "75770" },
+    { email: await emailOf(a.withCity), city: "New York", postal_code: "11201" },
+    { email: `api-new@${DOMAIN}`, city: "New York", state: "NY", postal_code: "11201" },
+  ] });
+  const aAfter = Object.fromEntries(await Promise.all(Object.entries(a).map(async ([k, id]) => [k, await placeOf(id)])));
+  check("the leads API took the six (five updated, one created)", res.status === 200 && res.body?.updated === 5 && res.body?.created === 1 && !res.body?.failed,
+    JSON.stringify(res.body));
+  check("leads API: a ZIP outside Manhattan moves a Manhattan lead to New York City, a Manhattan ZIP a New York City one to Manhattan, the rest of the place kept",
+    aAfter.toOther.location_id === NYC && aAfter.toManhattan.location_id === MANHATTAN_ID && kept(aAfter.toOther, aBefore.toOther) && kept(aAfter.toManhattan, aBefore.toManhattan),
+    JSON.stringify({ toOther: aAfter.toOther, toManhattan: aAfter.toManhattan }));
+  check("... a call with no ZIP and Texas' New York leave the place as it was",
+    aAfter.noZip.location_id === MANHATTAN_ID && aAfter.texas.location_id === ids.txNewYork && aAfter.texas.postal_code === "75770", JSON.stringify({ noZip: aAfter.noZip, texas: aAfter.texas }));
+  check('... a city sent with the ZIP is read as written after the call ("New York" with 11201: New York City)',
+    aAfter.withCity.location_id === NYC && aAfter.withCity.city === "New York" && aAfter.withCity.postal_code === "11201", JSON.stringify(aAfter.withCity));
+  const created = await one(`SELECT location_id, state_code, postal_code FROM leads WHERE email = $1`, [`api-new@${DOMAIN}`]);
+  check("... and a new lead is left to the location job, as before", created?.location_id === null && created?.state_code === null && created?.postal_code === "11201",
+    JSON.stringify(created));
+
+  // The Bison import, run on a made-up export: a normalized lead keeps its city and state, its ZIP comes from the address.
+  const b = {
+    toOther: await ny({ location_id: MANHATTAN_ID }),
+    toManhattan: await ny({ location_id: NYC, postal_code: "11201" }),
+    texas: await texas(),
+  };
+  const bBefore = Object.fromEntries(await Promise.all(Object.entries(b).map(async ([k, id]) => [k, await placeOf(id)])));
+  const cv = (address) => `"${JSON.stringify([{ name: "city", value: "Brooklyn" }, { name: "state", value: "NY" }, { name: "address", value: address }]).replace(/"/g, '""')}"`;
+  const dir = mkdtempSync(join(tmpdir(), "lpt162-bison-"));
+  const csv = join(dir, "export.csv");
+  try {
+    writeFileSync(csv, [
+      "email,first_name,custom_variables",
+      `${await emailOf(b.toOther)},Made,${cv("1 Made Up St, Brooklyn, NY 11201")}`,
+      `${await emailOf(b.toManhattan)},Made,${cv("2 Made Up Ave, New York, NY 10013")}`,
+      `${await emailOf(b.texas)},Made,${cv("3 Made Up Rd, New York, TX 75770")}`,
+    ].join("\n") + "\n");
+    const run = spawnSync(process.execPath, [fileURLToPath(new URL("./import-bison-drive.mjs", import.meta.url)), csv, "--instance=lpt162.example"], {
+      env: { ...process.env, DATABASE_URL: url }, encoding: "utf8", timeout: 120_000,
+    });
+    const bAfter = Object.fromEntries(await Promise.all(Object.entries(b).map(async ([k, id]) => [k, await placeOf(id)])));
+    check("the Bison import ran over the three", run.status === 0 && /updated=3 inserted=0/.test(run.stdout), `${run.stdout}\n${run.stderr}`.slice(-600));
+    check('Bison import: a Manhattan lead whose address gives 11201 moves to New York City, a New York City one given 10013 to Manhattan; city, state and the rest kept',
+      bAfter.toOther.location_id === NYC && bAfter.toOther.postal_code === "11201" && bAfter.toManhattan.location_id === MANHATTAN_ID &&
+        bAfter.toManhattan.postal_code === "10013" && kept(bAfter.toOther, bBefore.toOther) && kept(bAfter.toManhattan, bBefore.toManhattan),
+      JSON.stringify({ toOther: bAfter.toOther, toManhattan: bAfter.toManhattan }));
+    check("... and Texas' New York keeps its place", bAfter.texas.location_id === ids.txNewYork && bAfter.texas.postal_code === "75770", JSON.stringify(bAfter.texas));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 let failedHard = false;
@@ -556,6 +741,7 @@ try {
   await partU();
   await partR();
   await partB(ids);
+  await partW(ids);
   section("N. The network");
   check("nothing reached a network", refused === 0, String(refused));
 } catch (e) {
@@ -563,9 +749,10 @@ try {
   console.error(e);
 } finally {
   await cleanup().catch((e) => console.error("cleanup failed:", e.message));
-  const left = await one(`SELECT (SELECT count(*)::int FROM leads WHERE email LIKE $1) AS leads, (SELECT count(*)::int FROM company_locations WHERE company_key LIKE $2) AS cache`,
-    [`%@${DOMAIN}`, KEYS]).catch(() => null);
-  check("everything made up was removed", left?.leads === 0 && left?.cache === 0, JSON.stringify(left));
+  const left = await one(`SELECT (SELECT count(*)::int FROM leads WHERE email LIKE $1) AS leads, (SELECT count(*)::int FROM company_locations WHERE company_key LIKE $2) AS cache,
+                                (SELECT count(*)::int FROM upload_batches WHERE filename LIKE $3) AS batches`,
+    [`%@${DOMAIN}`, KEYS, BATCH_FILES]).catch(() => null);
+  check("everything made up was removed", left?.leads === 0 && left?.cache === 0 && left?.batches === 0, JSON.stringify(left));
   await pool.end();
 }
 console.log(`\n${count.passed} passed, ${count.failed} failed`);

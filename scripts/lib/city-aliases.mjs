@@ -131,10 +131,46 @@ export function zipPlace(country, state, key, postal) {
  * @param {string} zipsParam  the parameter, e.g. "$9"
  */
 export function leadPlaceSql(postal, zipsParam) {
-  const nyc = CITY_ALIASES.find((a) => zipDecides(a.country, a.state, a.alias))?.id;
-  if (!Number.isInteger(nyc) || !/^[a-z_][a-z0-9_.]*$/i.test(postal) || !/^\$\d+$/.test(zipsParam)) throw new Error("leadPlaceSql: a column and a $n parameter");
-  const zip = `left(btrim(${postal}), 5)`;
-  return `CASE WHEN coalesce(${zip}, '') = '' OR ${zip} = ANY(${zipsParam}::text[]) THEN ${MANHATTAN_ID} ELSE ${nyc} END`;
+  if (!/^[a-z_][a-z0-9_.]*$/i.test(postal) || !/^\$\d+$/.test(zipsParam)) throw new Error("leadPlaceSql: a column and a $n parameter");
+  return ruleSql(`left(btrim(${postal}), 5)`, `${zipsParam}::text[]`);
+}
+
+/** New York City's id: the place of the alias the lead rule reads. */
+const RULE_CITY_ID = CITY_ALIASES.find((a) => zipDecides(a.country, a.state, a.alias))?.id;
+if (!Number.isInteger(RULE_CITY_ID)) throw new Error("city-aliases: the lead rule reads no alias");
+
+/** The lead rule's CASE over `zip` (SQL for a ZIP's first five characters, spaces around it removed) and `zips` (a text[]). */
+const ruleSql = (zip, zips) => `CASE WHEN coalesce(${zip}, '') = '' OR ${zip} = ANY(${zips}) THEN ${MANHATTAN_ID} ELSE ${RULE_CITY_ID} END`;
+
+/** MANHATTAN_ZIPS as a SQL literal (five digits each, checked). */
+const ZIPS_SQL = (() => {
+  if (!MANHATTAN_ZIPS.every((z) => /^\d{5}$/.test(z))) throw new Error("city-aliases: a Manhattan ZIP that is not five digits");
+  return `'{${MANHATTAN_ZIPS.join(",")}}'::text[]`;
+})();
+
+/**
+ * The lead rule for a write that changes a stored lead's ZIP outside the
+ * location job, which places only leads with no state code (an upload's merge
+ * or replace, the leads API's upsert, the Bison import): the location_id to
+ * set in that same statement. A lead on Manhattan or New York City (its codes
+ * US and NY) whose city after the write keys "newyork" and whose ZIP the write
+ * changes goes on the place zipPlace gives the new ZIP; any other lead keeps
+ * its location_id. Only the place moves, as on a lead's ZIP edit (PATCH
+ * /api/leads/edit): the codes, the texts, the status and location_source are
+ * the write's. A lead the location job has not placed yet is left to it (it
+ * reads the ZIP), and a write that changes a city or a state does not move a
+ * lead here (no writer of these re-places a lead for that).
+ *
+ * @param {string} row  the stored row's alias, its columns as before the write: "l"; "leads" in INSERT ... ON CONFLICT DO UPDATE
+ * @param {string} city  SQL for the city after the write, built in code, never from input ("l.city" when the write leaves it)
+ * @param {string} postal  SQL for the ZIP after the write, built in code, never from input
+ * @returns {string}
+ */
+export function zipChangeSql(row, city, postal) {
+  if (!/^[a-z_][a-z0-9_]*$/i.test(row) || !city || !postal) throw new Error("zipChangeSql: a table alias and two expressions");
+  return `CASE WHEN ${row}.country_code = 'US' AND ${row}.state_code = 'NY' AND ${row}.location_id IN (${MANHATTAN_ID}, ${RULE_CITY_ID})
+                 AND public.fn_city_key(${city}) = 'newyork' AND (${postal}) IS DISTINCT FROM ${row}.postal_code
+            THEN ${ruleSql(`left(btrim(${postal}), 5)`, ZIPS_SQL)} ELSE ${row}.location_id END`;
 }
 
 /**
