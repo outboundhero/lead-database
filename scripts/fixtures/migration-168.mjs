@@ -22,9 +22,10 @@
 // anon and authenticated can use client_targeting (on production it refuses).
 // Each apply and back-out leaves three dropped columns in the catalogue, which
 // PostgreSQL counts against a table's 1,600 (one on client_targeting, two on
-// lead_categories): hundreds of cycles are fine, not thousands. Once 168 is on
-// main, the local database keeps it like any other migration and this file
-// can go.
+// lead_categories): hundreds of cycles are fine, not thousands.
+// test-target-categories.mjs reads 168's body, its back-out and status168 from
+// this file. Once 168 is on main, the local database keeps it like any other
+// migration; those checks keep using this file, so it stays.
 
 import pg from "pg";
 import { readFileSync } from "node:fs";

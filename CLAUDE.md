@@ -640,7 +640,7 @@ scripts/test-facebook.mjs                  - Checks with no database: the helper
 ```
 ── Onboarding categories in the places feed (G4, Gmaps' C12; migration 168, 2026-12-18; see the section of that name) ──
 supabase/migrations/168_target_categories.sql - client_targeting.target_categories, lead_categories' family marker
-scripts/fixtures/migration-168.mjs         - apply, back-out and status of 168 on the shared local test database
+scripts/fixtures/migration-168.mjs         - apply, back-out and status of 168 on the shared local test database; test-target-categories.mjs reads 168 through it
 scripts/lib/target-categories.mjs          - The categories' pure rules: a reply's list, each client's plan, the stored value, a target-only edit
 scripts/sync-taxonomy-from-sheet.mjs       - The "Category:" families into lead_categories, marked, in one transaction (nothing deleted by default)
 scripts/client-sync-cron.mjs               - client-sync's firing: the taxonomy sync, then the client and targeting syncs and the refreshes
