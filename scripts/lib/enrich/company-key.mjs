@@ -112,6 +112,7 @@ function capped(s, max) {
   const h = hash14(s);
   return `${points.slice(0, max - h.length - 1).join("")}~${h}`;
 }
+export { capped as capKeyPart };
 
 /**
  * A company name cleaned for the key: NFC, lower case, then only letters,
