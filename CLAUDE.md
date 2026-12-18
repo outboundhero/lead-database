@@ -6375,7 +6375,8 @@ client list read off with no client until an admin switches counts on).
     Clay has more (2026-12-16, "The pull rows' words" under the panel below). C10 builds
     a count that reads every match into our own list and writes no row until a person
     presses Add ("Count first, then add"; steps 3 and 4, the count engine, its routes and
-    the count card, are built and ship off; step 5, Add, not yet).
+    the count card, are built and ship off; step 5, Add, is built and is refused until the
+    worker that adds is uploaded).
   - *No emails or phones.* Every Clay person goes to the email finders.
   - *No filter on a company's name or on an industry's wording.* The pull's whole
     excluded-keyword list is checked after the pull, as whole words in the name, industry
@@ -7416,7 +7417,7 @@ lead runs and the Clay searches are off, and 159 is run only after the Clay pilo
   words read `CLAY_LABELS`) and H (off the screens, the editor on the Clay tab, 159);
   `scripts/test-clay.mjs` M4 (159, rolled back).
 
-#### Count first, then add (C10; step 2, migration 166 and the count settings, step 3, the count engine, and step 4, the count routes and the count card, 2026-12-18)
+#### Count first, then add (C10; step 2, migration 166 and the count settings, step 3, the count engine, step 4, the count routes and the count card, and step 5, Add from the count, 2026-12-18)
 
 C10's plan (2026-12-16): Clay can't count a search without reading it, and every result it
 returns counts against the workspace's search results for the year, so a count costs what a
@@ -7438,7 +7439,9 @@ own go:
    /api/clay/search/count`, Stop here and Continue; the card "How many match?" on Find
    Companies and Find People; the counts' own switch and client list; the settings sheet's
    check-in, ceiling and page size);
-5. Add from the count (worker and web), refused until the heartbeat lists adds;
+5. **Add from the count (worker and web), refused until the heartbeat lists adds** (this
+   part: `POST /api/clay/search/add`, the add engine, Add all and Add 1,000 now on the count
+   card, Stop adding);
 
 then, each when its trigger comes: 6, repeat pulls take from the list first; 7, the count in
 the one pull's section ("The one pull on the Clay tab", below; AI Ark's Count matches and
@@ -7513,7 +7516,7 @@ words its audit line for a count.
 
   | Field | Default | Range | What it is for (read by step 3's engine and Start; the switch by step 4's routes) |
   |---|---|---|---|
-  | `enabled`, `tags` | off, no client | a client tag each | the counts' own switch and client list (step 4): a count's Start, Keep counting and Continue counting need it on for the client, on top of the Clay searches' switch and the pipelines its kind needs (`flagOn` `clay_count`; refused `count_off`, `count_not_listed`); a count already going reads on to its check-in or its end when it is switched off (Cancel stops it) |
+  | `enabled`, `tags` | off, no client | a client tag each | the counts' own switch and client list (step 4): a count's Start, Keep counting and Continue counting need it on for the client, on top of the Clay searches' switch and the pipelines its kind needs (`flagOn` `clay_count`; refused `count_off`, `count_not_listed`); a count already going reads on to its check-in or its end when it is switched off (Cancel stops it). Since step 5 an Add's Start needs it too, and in the same way an add already going reads on when it is switched off: the pipelines' or the Clay searches' switch, or Stop adding, stops an add going, not this one |
   | `check_in` | 25,000 | 1 to 50,000 | results a count reads before it stops, at the end of the search it is on, to ask "Keep counting" or "Stop here"; inside one search it reads at most what one pull reads (`CLAY_SIZE_MAX`) before it asks |
   | `ceiling` | 200,000 | 1 to 1,000,000, and at least the check-in | the most one count reads in all ("Keep counting" raises its size to this); a stored check-in over it reads as the ceiling |
   | `page_size` | 500 | 1 to 500 | results a call asks Clay for in a count; pulls keep `clay_search.page_size` (100) |
@@ -7587,8 +7590,8 @@ words its audit line for a count.
   - *Its tables* are only read: a client with none yet holds nothing, and the count looks them
     up again each slice while it has none. *Demo:* a demo count (`CLAY_DEMO=1` on the worker)
     reads the stand-in's made-up matches.
-  - The claim and the due check never take an add (step 5's), and read `purpose` through
-    `to_jsonb`, so the worker runs before 166 too.
+  - The claim and the due check take pulls, counts and (since step 5) adds, and read `purpose`
+    through `to_jsonb`, so the worker runs before 166 too (every row a pull).
   - What step 4's card reads (all in the row): the counters above, `size_requested` (the
     check-in, then the ceiling), `filters.count`, `stop_code`, `stop_reason`, `attempts` and
     `next_try_at` ("try 3 of 12"), and in `progress`: `counted`, `dupes`, `read` and `ended` by
@@ -7706,6 +7709,101 @@ words its audit line for a count.
     used), cancelled, failed, at the reserve or on lost answers, Continue counting; after
     Clay dropped a search past `remake_max`, Continue counting anyway (its confirm names the
     results read again). Nothing once every search was read to its end.
+- **Add from the count** (step 5; the engine in `scripts/lib/clay/runs.mjs` `advanceAdd`, an
+  add's numbers and words in `scripts/lib/clay/add.mjs`, the Start in `scripts/lib/clay/start.mjs`
+  `startClayAdd`). An add is a `clay_runs` row of purpose `add`: it writes the records a count
+  kept in our own list (outcome `counted`, no row, the count the last run to see them) as rows,
+  and asks Clay nothing, so it uses no Clay search result.
+  - *Add all* takes as many records as are left in the count's list at its Start: its size is
+    that number (`createClayAdd`), never more, so the manager gets no more rows than the "Add
+    all N" they confirmed. It takes the oldest sightings first, so the records its count lists
+    later (Keep counting, Continue) mostly wait for the next Add; if some of those left at its
+    Start leave the list another way meanwhile (a pull takes them), a later-listed record can
+    take their place, within the same number. *Add N* takes at most N (1 to `CLAY_ADD_SIZE_MAX`, 1,000,000), its size the
+    smaller of N and what is left; the rest stays counted for the next Add. The card offers Add
+    all, and on Find Companies Add 1,000 now (`CLAY_ADD_SOME`) when more is left. Its filters
+    are its count's (the keyword union every row's rule check reads by the row's `clay_run`, a
+    people count's tracks and room), less `count`, with `add`: `count_id`, `all` and `left`
+    (what was in the list at its Start: the card's "of N"). No query; its count's workspace;
+    its delivery (`Find Companies from LinkedIn (Clay)` or `Find People ...`, a people add's
+    second one for the company rows it builds), the client's tables made or compiled as a
+    pull's Start makes them.
+  - *Its Start* (`startClayAdd`, each refusal in words with nothing written): the size (400);
+    166 (`not_migrated`); the count there (404) and stopped (`going`); under the client's Clay
+    lock a count's switches (the pipelines its kind needs, the Clay searches, the counts' own
+    switch and client list); one open add a client and kind (166's `clay_runs_one_open_add`:
+    `add_active`); the worker (`addModeRefusal`: online, the pipeline, the Clay searches and its
+    heartbeat listing `clay_add`, `worker_add`; no Clay key and no `CLAY_DEMO`); no phase 1
+    table, the originals, the client; the disk line (`addDiskRefusal`: `disk_line`, or
+    `disk_unknown` when the size can't be read); something left in the list (`nothing_left`).
+    An add has its own slot: a pull or count of the kind going doesn't hold it, and an add going
+    holds no pull or count (`openClayRun`, the lead run's `clayOpen` in
+    `scripts/lib/client-runs/pull.mjs` and `startClayPull` read pulls and counts only).
+  - *Its slices* (`advanceAdd`, the Clay loop's claim, no Clay client): the switches (the
+    pipelines its kind needs and the Clay searches; off: it stops, code `switch`, "Stopped: ...
+    so nothing was added after that." The counts' own switch is not one of them: as a count
+    going reads on, an add going reads on when counts are switched off, and Stop adding ends
+    it); the disk line (the database and its WAL at or over `disk_line_gib`, or its size
+    unread: it waits, code `disk`, looking again every 5 minutes); the rows its tables still
+    have to work (held, queued, running or waiting: 2,000 or more in the table it writes, or
+    for people in the Companies table too, and it waits, code `rows`, looking again every
+    minute: `addRoom`). Either wait first looks whether anything is left in the list
+    (`ADD_LEFT_SQL`): with nothing left (its last slice took the rest, or a later pull or count
+    took it meanwhile) it ends `done` instead, so its slot and its delivery's counts never wait
+    for room it no longer needs. Then the next 500 records still in the list (`ADD_LIST_SQL`,
+    by 166's counted index, oldest sighting first), at most its size and the room (so a slice
+    may take fewer than 500, and an Add N over 500 takes several), sorted again as a pull sorts
+    a page against the tables as they are now (`sortCompanies`, `sortPeople`: one that reached
+    the client's tables after the count is held, people past the room at their company now are
+    over room, a record the sort can't place is skipped) and written by a pull's one statement
+    in its add form
+    (`writeSql`/`writePeopleSql` with `add`): rows and cells (companies queued; people held,
+    each under a company row built free from their job, queued, in the second delivery), each
+    record taken leaving the list in the same statement (written with its row, or what it is
+    now; its times seen kept: an add is no sighting; no registry write), the counters
+    (`fetched` stays 0) and `progress.taken`, counted once by a page id, and written only while
+    the add is running and its claim is still this slice's (`addParts`' `live`: `status =
+    'running' AND coalesce(claim_token = $2, false)`). So a Stop adding before the write, or a
+    claim another worker took over after the 10-minute lease (or took and let go), leaves the
+    rest counted: no row, no record off the list, no counter, no cursor, and the slice ends
+    on its lost claim. A pull writes its page even then (Clay charged for it); an add loses
+    nothing by not writing. Why it waits is kept in `progress.waiting` (`why`, `code`, `since`)
+    and cleared when it writes. A failing slice backs off as a pull's (6 tries) and drops its
+    wait, so the card shows the failure ("The last try failed (...)"), not the old wait.
+  - *How it ends* (`addStopWords`): `done` when the list had no more ("Every record left in
+    the count's list was taken (30): 29 added, 1 already in the client's tables now (they
+    reached them after the count)."; a people add adds "N company rows were built for
+    them."), `size` when it took its size and the list still holds more ("10 taken from the
+    count's list, as asked: 10 added. The rest stays counted, and Add takes it later."; an Add
+    all whose count listed more since: "50 taken from the count's list, as many as were left when
+    adding started: 50 added. The count has listed more since: they stay counted, and Add
+    takes them later."; one that took its size and emptied the list is `done`). With nothing
+    left at all: "Nothing was left in the count's list to add." Its delivery received what it
+    took and created what it wrote; a people add's second delivery the company rows it built. **Stop
+    adding** is the cancel route (`cancelClayRun` gives an add's deliveries their counts now):
+    what was added stays and is worked, the rest stays counted. An add is never continued
+    (`not_continued`): Add takes what is left.
+  - *On the card* (`src/lib/clay/server.ts` `addSetup`, `addView`, `latestAdd`; the words in
+    `src/lib/clay/sheet.ts`; `AddNow` in the sheet): under the newest count once it has
+    stopped, and while an add goes whatever the count's state (a count can go again beside it:
+    Keep counting, Continue or a new count; its progress and Stop adding stay in view), the
+    newest add while it goes ("Adding: 2,000 of 5,982 added · 1,210 through their first steps ·
+    12 skipped (they reached ABC's tables after the count)", the rows through their first
+    steps being its delivery's rows done, waiting or error, by `enrich_rows_source_status_idx`),
+    why it waits or its last failed try, Stop adding, or how this count's last add ended; then
+    Add all / Add 1,000 now with its question (how many, into which table, no Clay search
+    result, what each row then costs, 500 at a time while the tables have room), the spinner on
+    the button pressed, refused in words first (`addRefusal`: the switches, 166, the worker and
+    `clay_add`, nothing counted, the count going, an add going, the disk line, what is left not
+    read in time (`clayCountLeft` within 3 s) or none). What is left in the list is the setup's
+    read, and only for the count it was read for (`addLeftOf`: the poll can show a newer count
+    than the setup read; for another count it reads as not read). The poll lists the newest
+    add, so the sheet polls every 5 s while it goes; the setup is read again when the add ends,
+    whatever else goes (a pull of its kind can run beside it), so the buttons, the refusal, the
+    confirm and the estimate never name what was left before it. The count card's lead and the
+    Add estimate now say adding uses no more Clay search results, and the estimate prices what
+    is left in the list (none once nothing is left; every record the count found new while
+    that is not read).
 - **Deploy order** (each step with a go):
   1. **Migration 166** (renumbered first) in the SQL editor, before the push. If it times out
      on the 5 s lock wait, run it again at a quiet moment: it is idempotent. Then check:
@@ -7762,8 +7860,27 @@ words its audit line for a count.
      match one of the period's, whether or not it is ever added), up to the check-in before it
      asks and the ceiling in all. Before any count larger than one client's usual pull, the
      disk line is confirmed with the database session; any live count names its spend.
-  7. **Later steps**, each with its own go: step 5's push and upload (Add), with the same
-     mid-page check. Before any Add, the disk line is confirmed with the database session.
+  7. **Step 5's push** to main (after step 4's; no migration: 166 already allows adds). The
+     web deploys by itself: Add shows under a stopped count, refused in words ("The worker
+     that is running can't add counted Clay records yet. Deploy the latest worker first.")
+     until the upload. A pull's Start and a lead run's Clay stage no longer wait for an add
+     (there is none yet).
+  8. **Step 5's enrich-worker upload**, its own go, from a clean clone, with the same
+     mid-page check as step 3's. Then its heartbeat lists `clay_add`
+     (`SELECT info -> 'capabilities' ? 'clay_add' FROM enrich_worker_state ORDER BY last_seen DESC LIMIT 1;`).
+     From then a manager's Add writes rows that the pipeline works (OpenAI and paid finder
+     calls); an Add starts only for a client whose counts are switched on. Once going, an add
+     is stopped by the pipelines' or the Clay searches' switch, or by Stop adding, not by the
+     counts' own switch (as a count going reads on when counts are switched off). Before any
+     Add, the disk line is confirmed with the database session.
+     **Rolling the worker back past step 5:** an older worker never claims an add, and its
+     Starts and lead runs' Clay stages take an open add for a pull going (`pull_active`, looked
+     at again every 5 minutes), so stop every open add first. Find them with
+     `SELECT id, client_tag, kind FROM clay_runs WHERE purpose = 'add' AND status IN ('queued', 'running');`
+     and stop each with Stop adding on its card, or the cancel route
+     (`POST /api/clay/search/runs/cancel` with `{"id": ...}`): what was added stays, the rest
+     stays counted. The web then refuses a new Add (`worker_add`) until the worker that adds is
+     back.
 - **Files:** step 2's: `supabase/migrations/166_clay_count_add.sql`;
   `scripts/fixtures/migration-166.mjs` (apply, back-out and status of 166 on the shared local
   test database, until 166 is on main); `scripts/lib/enrich/settings.mjs`
@@ -7800,7 +7917,25 @@ words its audit line for a count.
   `scripts/lib/clay/companies.mjs` (`rowsWithin` exported); `scripts/lib/enrich/settings.mjs`
   (`count.enabled` and `.tags`, `flagOn` `clay_count`); `src/lib/companies/types.ts`,
   `server.ts` and `src/app/api/companies/settings/route.ts` (the switch's copies, audit
-  lines and comment).
+  lines and comment). Step 5's: `scripts/lib/clay/add.mjs` (new: `addRoom`, `addDiskWait`,
+  `diskGibOf`, `addCardOf`, `addStopWords` with Add all's own words at its size, the slice and
+  the waits); `scripts/lib/clay/runs.mjs` (`advanceAdd`, the add forms of the write statements
+  fenced on the add running and its claim, `addWaits` ending an add with nothing left, `endAdd`,
+  a failing slice dropping its wait, the claim taking adds, `finish` giving an add's delivery
+  what it took); `scripts/lib/clay/start.mjs` (`startClayAdd`, `createClayAdd` with Add all's
+  size what is left, `addModeRefusal`, `clayCountLeft`, `CLAY_ADD_FIELDS`, `clayAddsFor`,
+  `clayAddById`, `clayAddWorked`, `openClayAdd`, `openClayRun` reading pulls and counts only,
+  `cancelClayRun` for an add, `clayWorkerView`'s `add`);
+  `scripts/lib/clay/refusals.mjs` (`CLAY_ADD_CAPABILITY`, `addWorkerRefusal`,
+  `addDiskRefusal`); `scripts/enrich-worker.mjs` (the heartbeat lists `clay_add`);
+  `scripts/lib/client-runs/pull.mjs` (`clayOpen` without adds);
+  `src/app/api/clay/search/add/route.ts` (new); `src/app/api/clay/search/runs/cancel/route.ts`
+  (an add's words); `src/lib/clay/server.ts` (`addView`, `addViewFull`, `latestAdd`, `addSetup`,
+  `beforeAdd`, the poll's `add`); `src/lib/clay/types.ts` (`ClayAddCard`, `ClayAddView`,
+  `ClayAddSetup`); `src/lib/clay/sheet.ts` (the add's words, `addLeftOf`, the lead, the
+  estimate's last sentence and what it prices); `src/components/clay/clay-search-sheet.tsx`
+  (`AddNow` while an add goes whatever the count's state, the button pressed, the add kept and
+  polled, the setup read again when an add ends).
 - **Tests** (local database only, under the shared lock; this branch applies 166 for each
   suite's run and backs it out after with the fixture, comparing the two tables' state
   before and after): `scripts/test-clay.mjs` A1 and A3 (the count settings read and checked),
@@ -7834,7 +7969,39 @@ words its audit line for a count.
   dropped search, the results used and left, the check-in, the waits, what it offers next
   and its confirms, the examples, the Add estimate, run 2's free count, a pull's Start
   refused while a count holds the slot), the sheet wired to the routes and the poll, the
-  routes manager and up, and the settings sheet's count fields.
+  routes manager and up, and the settings sheet's count fields. Step 5's: `test-clay.mjs`
+  part L (made-up clients `CLTEST_L...`): L0 an add's numbers and words with no database (the
+  room, the disk, its refusals, the worker it needs, its card, its stop words, Add all's at its
+  size); L1 its Start's refusals in words with nothing written, the add (Add all's size what
+  is left at its Start, its filters, its delivery, no query, one open add, a pull starting
+  beside it), a lead run's Clay Find Companies stage (`planPull`) running beside an open add
+  and waiting (`pull_active`) beside an open count; L2 Stop adding (queued: nothing taken, the
+  delivery's counts, everything left counted, never continued; landing mid-slice through the
+  disk hook: nothing written; after 1,990 rows still to work let a slice take exactly 10 and
+  the next wait, and one row worked let the next take 1 more, already in the table (no row):
+  the delivery received 11 and created 10);
+  L3 a slice whose claim was taken over, or taken and let go, before its write (no row, nothing
+  off the list, no counter, the lost claim logged), then Add all (queued rows in one slice, a
+  record that reached the table after the count held, each record leaving the list, its times
+  seen and the registry untouched, the rows' Clay run the add, nothing left after); L4 Add N
+  then Add 99 with 20 left (done), the card's reads; L5 the waits (2,000 rows still to work, a
+  failing slice after it dropping the wait, the disk line, its size unread, counts switched off
+  reading on, a pipeline switched off stopping it) and Add again; L6 a people add (held rows
+  under company rows built in the second delivery, the room weighed again now, no registry
+  write and the times seen kept); L7 the routes (roles, bad bodies, `worker_add` before a click
+  and after, Add all, the poll, Stop adding, the setup after); L8 Keep counting beside a queued
+  Add all (the add takes the 50 left at its Start and ends at its size in Add all's words, the
+  50 listed since waiting), and an add whose list a later count took while it waited at the
+  disk line or for room (it ends done at its next look); L9 Add 600 over 610 records (two
+  slices, 500 then 100, ending at its size); L10 a people add's room (2,000 held People rows,
+  2,000 rows still to work in its Companies table, the room left taken) and its Stop adding
+  (each delivery's counts). K15 now checks the claim takes an add (one naming no count ends in
+  error), and H2 that the worker lists `clay_add`. `test-tab-split.mjs` M: the estimate pricing
+  what is left in the list; N: the add's buttons, every refusal in order (what is left only as
+  read for the count shown, `addLeftOf`), its question, its progress, waits and ends, Stop
+  adding's question, the sheet's wiring (Add drawn while an add goes whatever the count's
+  state, the setup read again when an add ends, the spinner on the button pressed) and the
+  route.
 
 ### The one pull on the Clay tab, and the Maps pull (C2 and C5, 2026-12-17; no migration)
 
