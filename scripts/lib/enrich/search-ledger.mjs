@@ -51,7 +51,14 @@
 //     owner reviewed the company key, nothing is copied between rows, though
 //     every search is still recorded. It never takes the answer of a row a
 //     reviewer took out of the company (enrich_company_splits, fix d): that is
-//     another company's. A row always takes its own.
+//     another company's. Under C6's street rule (option B) the key here is
+//     unchanged, so one record holds the answers of every street of a name,
+//     city and state: another row's answer is taken only when both rows have
+//     the same C6 own row (the row itself when it holds a company record, else
+//     the row its mark names; one statement, OWN_ROWS, read once a pass, only
+//     when the record holds another row's answer). A row deleted since it
+//     answered has none, so its answers are no longer taken. A row always
+//     takes its own.
 //   - A taken answer keeps its status, value and display; its value gains
 //     reused_search { on, again_from, row, found, from, at, key, input_hash,
 //     memory? }, it is saved with runs 0 and input_hash NULL, and its note
@@ -63,8 +70,9 @@
 //     are unchanged (its input_hash) counts as the row's own (should-fix b),
 //     while it is still the row's to keep: its own answer always, another
 //     row's only while the duplicate check is on, under the same key (a whole
-//     company split by a reviewer, or a moved office, gives the row another)
-//     and not from a row a reviewer took out of the company. Otherwise it is
+//     company split by a reviewer, or a moved office, gives the row another),
+//     with the same C6 own row, and not from a row a reviewer took out of the
+//     company. Otherwise it is
 //     dropped and the column goes on as if the cell were empty: it takes what
 //     the record still gives, or searches. The record's reuses rises once each
 //     time a taken answer changes, not once a pass.
@@ -498,11 +506,21 @@ export async function ledgerKeyForRow(db, { rowId, tag, values, rowKey = null })
   return k ? { key: k.key, rule: k.rule, splitOut: () => false } : null;
 }
 
+// Each row's C6 own row (the street rule): the row itself when it holds a company record, else the row its mark names,
+// else none (no record and no mark: free, no key, or deleted). $1 the rows.
+const OWN_ROWS = `
+  SELECT x.id::text AS id,
+         coalesce((SELECT x.id WHERE EXISTS (SELECT 1 FROM enrich_company_records c WHERE c.row_id = x.id)),
+                  (SELECT d.holder_row_id FROM enrich_company_duplicates d WHERE d.row_id = x.id))::text AS own
+    FROM unnest($1::bigint[]) AS x(id)`;
+
 /**
  * The rule for one pass of one row (engine.mjs runRow), or null when it does
  * not apply: not a Companies (pipeline) table, or a row in memory (id 0).
  * The key and the record are read at most once a pass, the first time an
- * email search needs them.
+ * email search needs them; the rows' C6 own rows (OWN_ROWS) at most once a
+ * pass for each row, only with the duplicate check on and another row's
+ * answer to weigh.
  *
  * @param {{ db: Db | null, row: { id?: unknown, run_force?: string[] | null } | null, table: { template?: string, client_tag?: string } | null,
  *           values: Record<string, any>, settings: any, now?: number }} p
@@ -533,13 +551,38 @@ export function generalSearchPass({ db, row, table, values, settings, now = Date
       return r;
     }));
   /**
+   * The rows' C6 own rows read so far this pass (row id -> own row id, or null for none).
+   * @type {Map<string, string | null>}
+   */
+  const owns = new Map();
+  /**
+   * Reads the C6 own rows of this row and of these rows (OWN_ROWS, one statement), those not read yet this pass.
+   *
+   * @param {unknown[]} ids
+   */
+  const readOwns = async (ids) => {
+    const want = [...new Set([rowId, ...ids.map((x) => savedRowId(x)).filter((x) => x !== null)])].filter((x) => !owns.has(x));
+    if (!want.length) return;
+    const { rows } = await db.query(OWN_ROWS, [want]);
+    for (const x of want) owns.set(x, null);
+    for (const r of rows) owns.set(String(r.id), r.own == null ? null : String(r.own));
+  };
+  /** Is another row's answer this row's company's (C6's street rule): both rows have one own row, the same (read first)? */
+  const sameCompany = (/** @type {unknown} */ other) => {
+    const mine = owns.get(rowId) ?? null;
+    const theirs = owns.get(String(savedRowId(other) ?? "")) ?? null;
+    return mine !== null && theirs !== null && mine === theirs;
+  };
+  /**
    * Is a kept marker (a taken answer, or a first search that stepped aside)
    * still this row's to keep? Its own answer always. Another row's only while
    * the duplicate check is on for the client (should-fix c), under the key it
    * was taken under (a reviewer's whole-company split, or a moved office,
-   * gives this row another key), and never one of a row a reviewer took out of
-   * the company (fix d): with the check switched off (the backfill's --undo
-   * too) or after such a verdict, a copied answer is dropped.
+   * gives this row another key), with the same C6 own row as this row (the
+   * street rule: one record holds every street's answers), and never one of a
+   * row a reviewer took out of the company (fix d): with the check switched
+   * off (the backfill's --undo too) or after such a verdict, a copied answer
+   * is dropped.
    *
    * @param {any} m
    */
@@ -547,7 +590,9 @@ export function generalSearchPass({ db, row, table, values, settings, now = Date
     if (String(m?.row ?? "") === rowId) return true;
     if (!crossRow || typeof m?.key !== "string" || !m.key) return false;
     const k = await keyOf();
-    return Boolean(k) && k?.key === m.key && !k?.splitOut(m.row);
+    if (!k || k.key !== m.key || k.splitOut(m.row)) return false;
+    await readOwns([m.row]);
+    return sameCompany(m.row);
   };
 
   /**
@@ -623,7 +668,22 @@ export function generalSearchPass({ db, row, table, values, settings, now = Date
       }
       // Resolved: the record was read under it.
       const k = await keyOf();
-      const d = decide({ column: col.key, record: rec, rowId, crossRow, days, now, splitOut: k?.splitOut ?? null });
+      let splitOut = k?.splitOut ?? null;
+      // C6's street rule: another row's answer only from a row of this row's company (the same own row). Read only with
+      // the check on and another row's answer in the record; a failed read is an error, retried, unless the saved
+      // answer stands (as a record that can't be read).
+      const others = crossRow && rec?.answers ? Object.values(rec.answers).map((a) => a?.row_id).filter((x) => x != null && String(x) !== rowId) : [];
+      if (others.length) {
+        try {
+          await readOwns(others);
+        } catch (e) {
+          if (await keepSame()) return { kind: "keep" };
+          return { kind: "put", cell: { status: "error", note: readErrorNote(msg(e)) }, retryable: `${col.name ?? col.key}: the search record could not be read` };
+        }
+        const split = splitOut;
+        splitOut = (/** @type {unknown} */ o) => Boolean(split?.(o)) || !sameCompany(o);
+      }
+      const d = decide({ column: col.key, record: rec, rowId, crossRow, days, now, splitOut });
       if (d.kind === "take") {
         const cell = takenCell({ column: col.key, answer: d.answer, from: d.from, rowId, days, hash, key: k?.key ?? null });
         if (k && identity(marker) !== identity(cell.value.reused_search)) {

@@ -29,9 +29,11 @@ export function duplicatesSentence(cp) {
   const d = cp?.duplicates;
   if (!d || typeof d !== "object") return null;
   const tags = Array.isArray(d.tags) ? d.tags.filter((t) => typeof t === "string" && t) : [];
+  // The street rule (option B, 2026-12-18): rows at different streets are different companies.
   const what =
-    "Duplicate rows: a later row with the same name, city and state as an earlier row of the same client is marked " +
-    '"Duplicate of row N" and makes no paid step; nothing on it is deleted.';
+    "Duplicate rows: a later row with the same name, city and state at the same street as an earlier row of the same client " +
+    "(a row with no street joins while the name has one street there; rows at two or more streets are different companies) " +
+    'is marked "Duplicate of row N" and makes no paid step; nothing on it is deleted.';
   if (d.enabled !== true) return `${what} Now: off: rows are not checked for duplicates.`;
   if (!tags.length) return `${what} Now: on, but for no client yet: rows are not checked for duplicates.`;
   return `${what} Now: on for ${tags.length === 1 ? "1 client" : `${tags.length.toLocaleString("en-US")} clients`}: ${tags.join(", ")}.`;
@@ -41,7 +43,8 @@ export function duplicatesSentence(cp) {
  * The 3-month rule (company_pipeline.general_search_days, C7). After the
  * days, a row's saved answer still counts: only a search asked for on
  * purpose, or a row with no answer yet, searches again (should-fix b).
- * Another row of the company takes a recorded answer only for clients on the
+ * Another row takes a recorded answer only when it is the same company (the
+ * street rule: the same own row, so the same street) and its client is on the
  * duplicate check (should-fix c). Null when the setting is not there to read.
  *
  * @param {CompanyRecordSettings | null | undefined} cp
@@ -55,7 +58,7 @@ export function generalSearchSentence(cp) {
     `A company's general email is not searched again for ${days(n)} after a search, even when nothing was found: ` +
     "kept per company (name, city and state) inside each client. After that, a row's own saved answer still counts: " +
     "the company is searched again when its email search is re-run on purpose, or for a row with no answer yet. " +
-    "Another row of the same company takes the recorded answer only for the clients on the duplicate check."
+    "Another row takes the recorded answer only when it is the same company (the same street) and the client is on the duplicate check."
   );
 }
 

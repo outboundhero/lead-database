@@ -38,10 +38,13 @@
 //           tables written as ensurePipelineTables() writes them
 //           (ensurePipelineKinds(), which ensurePipelineTables() is with all
 //           three). It refuses (exit 2), whatever the kinds, until the
-//           enrichment worker running lists company_records, general_search
-//           and facebook_emails (the new worker is uploaded first: it runs the
-//           "Duplicate of" step, reads the Outcome's "Searched before,
-//           nothing found" and knows the Facebook steps, C8, which the
+//           enrichment worker running lists company_records, general_search,
+//           facebook_emails and company_records_street, checked in that order
+//           (a refusal names the first one missing; the new worker is uploaded
+//           first: it runs the "Duplicate of" step with the street rule, whose
+//           street input the recompile adds, where an older worker would run
+//           the rule of 12-16; it reads the Outcome's "Searched before,
+//           nothing found"; and it knows the Facebook steps, C8, which the
 //           recompile adds switched off), and while the database and its WAL take
 //           company_pipeline.bulk_write_limit_gib (118 GiB) or more. Rows are
 //           not worked again and no cell is touched: the next pass of each
@@ -56,7 +59,7 @@
 
 import pg from "pg";
 import { checkHeadroom } from "./lib/enrich/headroom.mjs";
-import { COMPANY_RECORDS_CAPABILITY } from "./lib/enrich/company-records.mjs";
+import { COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY } from "./lib/enrich/company-records.mjs";
 import { FACEBOOK_CAPABILITY } from "./lib/enrich/facebook.mjs";
 import { applyRecompile, chosenKinds, describePlan, KINDS, kindTables, planRecompile, refusalLines, TABLE_WORDS } from "./lib/enrich/recompile.mjs";
 import { GENERAL_SEARCH_CAPABILITY } from "./lib/enrich/search-ledger.mjs";
@@ -65,12 +68,14 @@ import { workerHasCapability } from "./lib/enrich/worker-check.mjs";
 
 /**
  * What the worker must list before --apply: it runs the "Duplicate of" step the recompile adds, the 3-month general
- * email rule whose taken answers the Outcome's new line reads, and the Facebook steps (C8) the recompile adds.
+ * email rule whose taken answers the Outcome's new line reads, the Facebook steps (C8) the recompile adds, and the street
+ * rule the step's street input is for (C6, option B). Checked in this order; a refusal names the first one missing.
  */
 const REQUIRED = Object.freeze([
   { capability: COMPANY_RECORDS_CAPABILITY, what: 'the "Duplicate of" step' },
   { capability: GENERAL_SEARCH_CAPABILITY, what: "the 3-month general email rule" },
   { capability: FACEBOOK_CAPABILITY, what: "the Facebook steps" },
+  { capability: COMPANY_STREET_CAPABILITY, what: "the street rule" },
 ]);
 
 const argv = process.argv.slice(2);

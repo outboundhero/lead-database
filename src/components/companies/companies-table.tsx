@@ -50,10 +50,12 @@ const NOT_LISTED: { outcome: string; label: string; status?: "waiting" | "error"
   { outcome: "Stopped by the client's filters", label: "Stopped by the filters" },
   { outcome: "On the never-contact list", label: "Never contact" },
   // C6 (migration 164): a later row of the same company (the "Duplicate of" column); its company's own row is worked.
+  // The street rule (option B): rows at different streets are different companies.
   {
     outcome: "Duplicate of another row",
-    label: "Duplicate (same name and town)",
-    title: "Another row of this client has the same name, city and state. It makes no paid step. Opens these rows in the Clay section.",
+    label: "Duplicate (same name, town and street)",
+    title:
+      "Another row of this client is the same company: the same name, city and state at the same street (a row with no street counts with the name's only street there). It makes no paid step. Opens these rows in the Clay section.",
   },
   { outcome: "General inbox already in the database", label: "Inbox already in the database" },
   { outcome: "People already in the database", label: "People already in the database" },

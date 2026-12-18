@@ -147,10 +147,13 @@
 // is open, and none can be made while lead runs are off (156 ships them off).
 //
 // Duplicate rows (C6, migration 164, scripts/lib/enrich/company-records.mjs): a Companies (pipeline) row's "Duplicate
-// of" step claims its company; a later row of the company makes no paid step (engine.mjs). In the 60-second block,
-// every 5 minutes, the sweep queues the marked rows whose company's own row changed (stopped passing, gave the company
-// up, was deleted or parked in error, or a reviewer split it) and drops the marks of deleted rows, for the clients on
-// the duplicate check. The heartbeat lists company_records; the recompile and the backfill wait for it.
+// of" step claims its company; a later row of the company makes no paid step (engine.mjs). Under the street rule
+// (option B) rows at two or more different streets are different companies: the claim reads the row's office street
+// and runs under its base's lock. In the 60-second block, every 5 minutes, the sweep queues the marked rows whose
+// company's own row changed (stopped passing, gave the company up, was deleted or parked in error, or a reviewer split
+// it), and the own row of a base whose streets changed with no claim running, and drops the marks of deleted rows,
+// for the clients on the duplicate check. The heartbeat lists company_records and company_records_street; the
+// recompile and the backfill wait for them.
 //
 // The 3-month general email rule (C7, migration 164, scripts/lib/enrich/search-ledger.mjs): the engine records every
 // paid general email search of a Companies (pipeline) row against the company (enrich_search_ledger), and within
@@ -217,7 +220,7 @@ import { readSettings } from "./lib/enrich/settings.mjs";
 import { projectCompanyV2 } from "./lib/enrich/project-company.mjs";
 import { projectContact } from "./lib/enrich/project-contacts.mjs";
 import { reoonBalanceInfo, requeueRowsForHeldKeys, requeueWaitingTemplateRows } from "./lib/enrich/company-actions.mjs";
-import { COMPANY_RECORDS_CAPABILITY, DUPLICATES_SWEEP_MS, sweepCompanyDuplicates } from "./lib/enrich/company-records.mjs";
+import { COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATES_SWEEP_MS, sweepCompanyDuplicates } from "./lib/enrich/company-records.mjs";
 import { refreshSharedSites, SHARED_SITE_NAMES, SHARED_SITES_STAMP_KEY } from "./lib/enrich/company-key-lists.mjs";
 import { GENERAL_SEARCH_CAPABILITY, pruneAnswers, setLedgerLog } from "./lib/enrich/search-ledger.mjs";
 import { absentKeyNote, OPTIONAL_KEYS } from "./lib/enrich/pipeline-actions.mjs";
@@ -296,6 +299,10 @@ CAPABILITIES.push("company_parts");
 // company_records (C6, migration 164): this worker runs the "Duplicate of" step (company_record) and its gate, and
 // sweeps the marks; the recompile and the backfill refuse while the worker running lacks it.
 CAPABILITIES.push(COMPANY_RECORDS_CAPABILITY);
+// company_records_street (C6, the street rule, option B): its "Duplicate of" step keeps rows at different streets apart
+// (the column's street input, under the base locks) and its sweep looks at the bases; the recompile (which adds the
+// street input) and the backfill (which plans by street) refuse while the worker running lacks it.
+CAPABILITIES.push(COMPANY_STREET_CAPABILITY);
 // general_search (C7, migration 164): this worker records every general email search against the company and applies
 // the 3-month rule; the recompile, the backfill and the seed refuse while the worker running lacks it.
 CAPABILITIES.push(GENERAL_SEARCH_CAPABILITY);
