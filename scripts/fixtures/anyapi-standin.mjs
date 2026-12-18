@@ -27,10 +27,13 @@
 // Faults, set per call (the nth call of an API, `times` in a row) or per
 // page (pages[key].fault): any status with AnyAPI's code (400
 // provider_rejected_request, 401, 402 insufficient_balance, 403, 409, 429
-// lane_capacity_full with Retry-After, 502 provider_failure, 502 with
+// lane_capacity_full with Retry-After, or with its own code and words, as
+// for a spend limit, 502 provider_failure, 502 with
 // payment.settlementState charged_undelivered), drop (ECONNRESET), timeout (a
-// TimeoutError, as fetch throws one), costUsd (a lane above the cap that
-// answers anyway), and noSource (the refusal for no source within the cap).
+// TimeoutError, as fetch throws one), each before the call runs or, with
+// ran, after it ran and was billed (its answer kept for the key's replay),
+// costUsd (a lane above the cap that answers anyway), and noSource (the
+// refusal for no source within the cap).
 //
 // What it keeps (state): every request (api, query string, body, headers
 // without the key, the idempotency key), the calls per API, what it billed,
@@ -127,7 +130,7 @@ export function madeUpWorld() {
  * The stand-in. fetch(input, init) answers a request to api.getanyapi.com (a Response, or a thrown fetch error for a
  * dropped connection or a timeout); any other host is not its business (null). prices: each lane's price (a search
  * $0.00044, a page read $0.0008 unless given). faults: [{ api: "search" | "page", nth, times = 1, status, code,
- * retryAfter, payment, costUsd, drop, timeout, noSource, echoKey }].
+ * message, retryAfter, payment, costUsd, drop, timeout, ran, noSource, echoKey }].
  *
  * @param {{ key?: string, world?: { searches?: Record<string, any[]>, pages?: Record<string, any> }, prices?: { search?: number, page?: number },
  *           faults?: Array<Record<string, any>>, echoKey?: boolean }} [cfg]
@@ -215,6 +218,13 @@ export function createAnyApiStandin(cfg = {}) {
     }
     const pageFault = which === "page" ? world.pages[standinPageKey(body?.page)]?.fault ?? null : null;
     const f = faultFor(which, n) ?? pageFault;
+    if ((f?.drop || f?.timeout) && f.ran) {
+      // The call ran and was billed; its answer is lost on the way back. The same key is replayed from now on.
+      const ran = which === "search" ? { output: searchOutput(body?.query), cost: prices.search } : pageOutput(body?.page);
+      const response = envelope(which, ran.output, ran.cost, requestId);
+      if (idem) state.idem.set(idem, { status: "done", response, charged: response.costUsd, replays: 0 });
+      state.billed = round6(state.billed + response.costUsd);
+    }
     if (f?.drop) {
       req.status = "dropped";
       throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
@@ -250,7 +260,10 @@ export function createAnyApiStandin(cfg = {}) {
         state.billed = round6(state.billed + cost);
         return json(409, { error: "A request with this Idempotency-Key is still running", code: "idempotency_in_progress", requestId });
       }
-      if (f.status === 429) return json(429, { error: "this API is at capacity right now and nothing was charged; it is safe to retry after a short wait", code: f.code ?? "lane_capacity_full", requestId }, { "retry-after": String(f.retryAfter ?? 1) });
+      if (f.status === 429) {
+        const words = f.message ?? "this API is at capacity right now and nothing was charged; it is safe to retry after a short wait";
+        return json(429, { error: words, code: f.code ?? "lane_capacity_full", requestId }, { "retry-after": String(f.retryAfter ?? 1) });
+      }
       if (f.status === 402) return json(402, { error: `This API key has reached its spend limit${keyEcho}`, code: f.code ?? "insufficient_balance", requestId });
       if (f.status === 401) return json(401, { error: `Invalid API key${keyEcho}`, code: "unauthorized", requestId });
       if (f.status === 403) return json(403, { error: `This key's access level does not allow this call${keyEcho}`, code: "forbidden", requestId });

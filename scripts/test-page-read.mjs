@@ -19,7 +19,9 @@
 //   P5. the engine: the page-reading memory kind and input hash, "N/A"
 //       remembered for the nothing-found days, a website waterfall skipping "N/A"
 //   P6. the Facebook links (C8): readSite lists them only when asked (share,
-//       group and post links handled, at most 5); ai_web keeps them in its run
+//       group and post links handled, at most 5; none for a site whose only
+//       Facebook text is the xmlns:fb namespace, a share.php button, the page
+//       plugin, developers' docs and the like); ai_web keeps them in its run
 //       record only for a client on the facebook_emails switch, and for any
 //       other the record and the request are exactly as before
 
@@ -360,6 +362,16 @@ check("readSite, asked: the Facebook page links of the pages read, each page onc
   JSON.stringify(fbRead.facebook));
 check("... not asked: no facebook key at all, everything else the same", !("facebook" in plainRead) && same({ ...fbRead, facebook: undefined }, { ...plainRead, facebook: undefined }) &&
   same(Object.keys(plainRead), ["start", "pages", "emails"]));
+web = fakeWeb({
+  "https://plugins.example/": `<html xmlns:fb="http://www.facebook.com/2008/fbml"><p>Zqxfb Plugins</p><a href="/contact">Contact</a>
+    <a href="http://www.facebook.com/share.php?u=https://plugins.example/">Share</a>
+    <div class="fb-page" data-href="https://www.facebook.com/v2.12/plugins/page.php?href=x"></div>
+    <a href="https://developers.facebook.com/docs/plugins/">Docs</a><a href="https://www.facebook.com/policy.php">Policy</a></html>`,
+  "https://plugins.example/contact": `<a href="mailto:hi@plugins.example">hi</a><a href="https://www.facebook.com/about/privacy">Privacy</a>`,
+});
+const noPageRead = await readSite("https://plugins.example/", { facebook: true });
+check("... a site whose only Facebook text is the xmlns:fb namespace, a share.php button, the page plugin, developers' docs, policy.php and about: no page link (so its only 'link' never skips the search)",
+  same(noPageRead.facebook, []), JSON.stringify(noPageRead.facebook));
 setPageReadDeps({ lookup: testLookup }); // back to installNet's web for ai_web
 const fbSettings = (on) => settingsFrom([
   { key: "models", value: { email_extraction_claygent: { model: "gpt-test", max_searches: 2 } } },

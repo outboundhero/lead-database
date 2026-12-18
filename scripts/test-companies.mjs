@@ -52,8 +52,13 @@
 //      the General table and the company listed "Found by Facebook page"; the
 //      rejected, no-email and no-page rows with their words; switched off, a
 //      cap of 0, another client's rows reusing the answers; four addresses
-//      that come out of the General checks exactly as C#36's would; the chips,
-//      the found-by filter, and the settings sheet's switch and cap (E4)
+//      that come out of the General checks exactly as C#36's would; the
+//      Facebook link step's choice between two page reads' records and the
+//      brand-address check reading a General row not yet finished, on this
+//      database's own statements; the chips, the found-by filter, and the
+//      settings sheet's switch and cap (E4), refused while migration 167 is
+//      not applied, and 167 run again from the states a cut-off run leaves
+//      (its check not validated)
 //   A11, B15 (P3, 2026-12-12). One list order for company searches: a save
 //      first, the client's company Clay lists second (only while it is on the
 //      "Clay lists in AI Ark searches" switch), the standard lists third; the
@@ -104,8 +109,10 @@ import { cityKey } from "./lib/aiark/geo.mjs";
 import { fixtureSeedExports } from "./fixtures/clay-originals/fixtures.mjs";
 import { reoonAnswer, seedFixtureVariant, WORKER_PRELOAD, workRow } from "./fixtures/test-support.mjs";
 import { ANYAPI_TEST_KEY, createAnyApiStandin, madeUpWorld } from "./fixtures/anyapi-standin.mjs";
+import { apply167, CHECK_125, CHECK_167, status167 } from "./fixtures/migration-167.mjs";
 import { FACEBOOK_COLUMN_KEYS, FACEBOOK_OUTCOMES } from "./lib/enrich/company-template-v2.mjs";
 import { resetAnyApi } from "./lib/enrich/anyapi.mjs";
+import { FACEBOOK_ACTIONS, setFacebookDeps } from "./lib/enrich/facebook-actions.mjs";
 
 const url = process.env.DATABASE_URL;
 if (!url || !["127.0.0.1", "localhost"].includes(new URL(url).hostname)) {
@@ -1935,6 +1942,88 @@ async function facebookRows({ stored, HIGH, add, rows }) {
     results.every((x) => x.fb === x.want && x.c36 === x.want && x.found_in === "facebook" && x.listed === x.twinListed) &&
       results.map((x) => x.listed).join() === "false,false,true,false",
     JSON.stringify(results));
+
+  // The free link step on this database's own statement: a row's two page reads of its site, C#31's finding the
+  // location's link, C#32's (newer) finding none, as a failed second read records it.
+  const made = [];
+  setFacebookDeps({ keyLists: async () => ({ freemail: new Set(), excluded: new Set(), shared: new Set(), splits: new Map() }) });
+  try {
+    const { rows: [two] } = await pool.query(
+      `INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) VALUES ($1, $2, '', 'done') RETURNING id`,
+      [pipelineTables[FBC].companies, `aiark:cptest-${RUN}-fb-two-reads`]
+    );
+    made.push(two.id);
+    const site = dom("fbtwo");
+    const link = fbLink("zqxfb.tworeads.springfield");
+    await pool.query(
+      `INSERT INTO enrich_cell_runs (row_id, column_key, status, request, started_at)
+       VALUES ($1, 'email_extraction_claygent', 'done', $2::jsonb, now()), ($1, 'email_extraction_claygent_2', 'done', $3::jsonb, now())`,
+      [two.id, JSON.stringify({ pages: { start: `https://${site}/`, facebook: [link] } }), JSON.stringify({ pages: { start: `https://${site}/`, facebook: [] } })]
+    );
+    const linkIn = { company: "Zqxfb Tworeads Cleaning", website: `https://${site}/`, domain: site, source: "AI Ark pull" };
+    const both = await FACEBOOK_ACTIONS.facebook_link.run({ inputs: linkIn, row: { id: Number(two.id) }, db: pool });
+    await pool.query(`DELETE FROM enrich_cell_runs WHERE row_id = $1 AND column_key = 'email_extraction_claygent'`, [two.id]);
+    const newerOnly = await FACEBOOK_ACTIONS.facebook_link.run({ inputs: linkIn, row: { id: Number(two.id) }, db: pool });
+    check("the free link step reads the page read that found the site's link, not a newer one that found none; with only that one, its site holds no link",
+      both.status === "done" && both.value?.source === "site" && both.value?.url === link &&
+        newerOnly.status === "empty" && /its site's pages hold no Facebook page link/.test(newerOnly.note ?? ""),
+      JSON.stringify({ both, newerOnly }));
+
+    // The brand-address check on this database's own statements: an address a write-to already put in the General
+    // table for another company row, in Peoria, not finished yet (no contact).
+    const brand = fbMail("info_desk", "brandpending");
+    const inboxes = pipelineTables[FBC].inboxes;
+    const { rows: [g] } = await pool.query(
+      `INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) VALUES ($1, $2, $3, 'done') RETURNING id`,
+      [inboxes, `w:${harbor.rowId}:${brand}`, `${brand} zqxfb brand pending peoria il`]
+    );
+    made.push(g.id);
+    await pool.query(
+      `INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display)
+       SELECT $1, kv.key, $2, 'done', to_jsonb(kv.value), left(kv.value, 300) FROM jsonb_each_text($3::jsonb) AS kv`,
+      [g.id, inboxes, JSON.stringify({ general_email: brand, company_row: String(harbor.rowId), city: "Peoria", state: "IL", found_in: "facebook" })]
+    );
+    const brandCheck = (rowId, city, address, db = pool) =>
+      FACEBOOK_ACTIONS.facebook_email_check.run({
+        inputs: {
+          company: "Zqxfb Shine Cleaning", city, state: "IL", phone: "", page: { url: fbLink("zqxfb.shine.springfield"), source: "search", position: 2 },
+          contact: { found: true, title: "Zqxfb Shine Cleaning", email: brand.toUpperCase(), address },
+        },
+        row: { id: rowId }, db,
+      });
+    // The check's own statement, also explained with sequential scans set aside (as the planner weighs them on the
+    // live table, millions of rows): it must reach the unfinished General rows through 122's trigram index.
+    const plans = [];
+    const explaining = {
+      async query(sql, params) {
+        if (/FROM enrich_contacts/.test(sql)) {
+          const c = await pool.connect();
+          try {
+            await c.query("BEGIN");
+            await c.query("SET LOCAL enable_seqscan = off");
+            plans.push((await c.query(`EXPLAIN ${sql}`, params)).rows.map((x) => x["QUERY PLAN"]).join("\n"));
+          } finally {
+            await c.query("ROLLBACK").catch(() => {});
+            c.release();
+          }
+        }
+        return pool.query(sql, params);
+      },
+    };
+    const taken = await brandCheck(searched.rowId, "Springfield", "100 Main St, Springfield, IL 62701", explaining);
+    const ownRow = await brandCheck(harbor.rowId, "Springfield", "100 Main St, Springfield, IL 62701");
+    const samePlace = await brandCheck(searched.rowId, "Peoria", "1 Oak Ave, Peoria, IL 61602");
+    check("an address another company row in another city already wrote to the General table, not finished yet: rejected as a brand or head-office address; the row that wrote it, and a row in the same city, keep it",
+      taken.value?.verdict === "rejected" && taken.value?.why === `${brand} is already the general email of a company in Peoria, IL: a brand or head-office address` &&
+        ownRow.value?.verdict === "email" && samePlace.value?.verdict === "email",
+      JSON.stringify({ taken: taken.value, ownRow: ownRow.value?.verdict, samePlace: samePlace.value?.verdict }));
+    check("... its lookup of those rows goes through 122's trigram index on enrich_rows.search_text, never a scan of enrich_rows or enrich_cells",
+      plans.length === 1 && /enrich_rows_search_trgm/.test(plans[0]) && !/Seq Scan on enrich_(rows|cells)/.test(plans[0]),
+      plans[0]);
+  } finally {
+    setFacebookDeps({});
+    if (made.length) await pool.query(`DELETE FROM enrich_rows WHERE id = ANY($1::bigint[])`, [made]);
+  }
 }
 
 async function realWorker() {
@@ -2315,6 +2404,11 @@ async function partE(routes, c) {
     fb0.body.value?.facebook_emails?.enabled === false && JSON.stringify(fb0.body.value.facebook_emails.tags) === "[]" && fb0.body.value.spend_caps.vendor_calls_per_day.anyapi === 0 &&
       JSON.stringify(fbIn.facebook_emails) === JSON.stringify({ enabled: false, tags: [] }) && fbIn.spend_caps.vendor_calls_per_day?.anyapi === 0,
     JSON.stringify({ fb: fb0.body.value?.facebook_emails, caps: fb0.body.value?.spend_caps?.vendor_calls_per_day }));
+
+  // Migration 167 on this database (the suite runs with it applied): enrich_companies' found-by check set to the
+  // states a cut-off run leaves (its VALIDATE never ran: not validated), then 167 run as the file is
+  // (scripts/fixtures/migration-167.mjs), ending with 167's check validated, as before.
+  await fbFoundByChecks(settings, fb0, fbIn);
   T.audits.length = 0;
   const fbSaved = await call(settings.PUT, {
     body: { version: fb0.body.version, ...fbIn, facebook_emails: { enabled: true, tags: [J.toLowerCase()] },
@@ -2328,10 +2422,93 @@ async function partE(routes, c) {
       fbRow?.value?.enabled === true && JSON.stringify(fbRow.value.tags) === JSON.stringify([J]) && fbRead.spend_caps.vendor_calls_per_day.anyapi === 7 &&
       fbRead.flagOn("facebook_emails", J) && !fbRead.flagOn("facebook_emails", G),
     JSON.stringify(fbSaved.body.changes ?? fbSaved.body));
+  // 167 not applied (125's check, not validated) while the switch is on: a client added is refused; a client taken
+  // off is not. 167 is run again after, to its validated check.
+  await setFoundByCheck(FOUND_BY_125);
+  try {
+    const on = await call(settings.GET);
+    const onIn = settingsInputOf(on.body.value);
+    const added = await call(settings.PUT, { body: { version: on.body.version, ...onIn, facebook_emails: { enabled: true, tags: [J, G] } } });
+    const unchanged = (await call(settings.GET)).body.version === on.body.version;
+    const takenOff = await call(settings.PUT, { body: { version: on.body.version, ...onIn, facebook_emails: { enabled: true, tags: [] } } });
+    check("... 167 not applied: a save adding a client is refused (400, naming migration 167), nothing written; a save taking the client off is not",
+      added.status === 400 && /migration 167/.test(added.body?.error ?? "") && unchanged &&
+        takenOff.status === 200 && takenOff.body.changes.includes(`Facebook emails' clients ${J} to no client`),
+      JSON.stringify({ added: added.body, takenOff: takenOff.body?.changes ?? takenOff.body }));
+  } finally {
+    await run167();
+  }
+  check("... and 167 is applied again (validated)", (await status167(pool)).applied === true, JSON.stringify(await status167(pool)));
   const fb1 = await call(settings.GET);
   const fbAgain = await call(settings.PUT, { body: { version: fb1.body.version, ...settingsInputOf(fb1.body.value) } });
   check("... a save that leaves them alone writes nothing", fbAgain.status === 200 && fbAgain.body.changes.length === 0, JSON.stringify(fbAgain.body.changes));
   T.role = "manager";
+}
+
+/** 125's found-by values, and the check as 167 rebuilds it from them with 'facebook'. */
+const FOUND_BY_125 = ["database", "aiark", "search_1", "search_2", "claygent_1", "claygent_2"];
+
+/** enrich_companies' found-by check set to these values, not validated (the state a run cut off before its VALIDATE leaves). */
+async function setFoundByCheck(values) {
+  await pool.query(`ALTER TABLE enrich_companies DROP CONSTRAINT IF EXISTS enrich_companies_found_by_check`);
+  await pool.query(
+    `ALTER TABLE enrich_companies ADD CONSTRAINT enrich_companies_found_by_check CHECK (found_by IN (${values.map((v) => `'${v}'`).join(", ")})) NOT VALID`
+  );
+}
+
+/** Migration 167 run as the file is (scripts/fixtures/migration-167.mjs apply167), on a connection of its own: its error, or null. */
+async function run167() {
+  const c = await pool.connect();
+  try {
+    await apply167(c);
+    return null;
+  } catch (e) {
+    await c.query("ROLLBACK").catch(() => {});
+    return /** @type {Error} */ (e);
+  } finally {
+    c.release();
+  }
+}
+
+/**
+ * E4 (C8): the switch refused while 167 is not applied (F2), and 167 run again from the states a cut-off run leaves
+ * (F1): after a back-out stopped before its VALIDATE (125's check, not validated) and after 167's own VALIDATE was cut
+ * off (167's, not validated) it completes; a check of any other shape still stops it, with nothing changed. Ends with
+ * 167 applied and validated, whatever happens.
+ */
+async function fbFoundByChecks(settings, fb0, fbIn) {
+  const { settingsInputOf } = await srcModule("lib/companies/server.ts");
+  try {
+    await setFoundByCheck(FOUND_BY_125);
+    const notApplied = await status167(pool);
+    const refused = await call(settings.PUT, { body: { version: fb0.body.version, ...fbIn, facebook_emails: { enabled: true, tags: [J] } } });
+    const after = await call(settings.GET);
+    check("167 not applied: a save switching Facebook emails on is refused (400, naming migration 167), and nothing is written",
+      refused.status === 400 && /^Facebook emails need migration 167 /.test(refused.body?.error ?? "") && after.body.version === fb0.body.version &&
+        JSON.stringify(settingsInputOf(after.body.value).facebook_emails) === JSON.stringify({ enabled: false, tags: [] }),
+      JSON.stringify(refused.body));
+    const fromBackOut = await run167();
+    const afterBackOut = await status167(pool);
+    check("167 run again after a back-out cut off before its VALIDATE (125's check, not validated): it completes, 167's check validated",
+      notApplied.def === `${CHECK_125} NOT VALID` && notApplied.validated === false && fromBackOut === null && afterBackOut.applied === true,
+      JSON.stringify({ notApplied, error: fromBackOut?.message, afterBackOut }));
+    await setFoundByCheck([...FOUND_BY_125, "facebook"]);
+    const cutOff = await status167(pool);
+    const fromCutOff = await run167();
+    const afterCutOff = await status167(pool);
+    check("167 run again after its own VALIDATE was cut off (167's check, not validated): it completes it, instead of refusing",
+      cutOff.def === `${CHECK_167} NOT VALID` && cutOff.validated === false && fromCutOff === null && afterCutOff.applied === true,
+      JSON.stringify({ cutOff, error: fromCutOff?.message, afterCutOff }));
+    await setFoundByCheck([...FOUND_BY_125, "facebook", "zqxfb_other"]);
+    const otherShape = await run167();
+    const left = await status167(pool);
+    check("... a check of any other shape, not validated, still stops it with nothing changed",
+      /is not 125's \(nor 167's\), so nothing was changed/.test(otherShape?.message ?? "") && /'zqxfb_other'::text/.test(left.def ?? "") && left.validated === false,
+      JSON.stringify({ error: otherShape?.message, left }));
+  } finally {
+    await setFoundByCheck([...FOUND_BY_125, "facebook"]);
+    await run167();
+  }
 }
 
 // ── Run ─────────────────────────────────────────────────────────────────────

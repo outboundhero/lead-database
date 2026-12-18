@@ -10,7 +10,17 @@
 // changes the build design makes: a page already seen in an earlier result is
 // not looked at again, and the harness's list of national brand domains is
 // left out (it names real companies; the company key's lists, siteProblem,
-// do its job for the site links).
+// do its job for the site links). The review of 2026-12-18 tightened it
+// where it took another business or another town for the row's: a name's
+// word counts inside a word written together only where that word starts or
+// right after another of the name's words (never "rose" in "Primrose"); a
+// page found by a search or linked from the company's site must also carry
+// the company's trade word when its name has one ("Johnson Roofing" is not
+// "Johnson Plumbing"); "West Springfield" or "South Portland" is never the
+// row's Springfield or Portland; a state outside the US is matched as
+// written ("Vancouver, BC" is not "Vancouver, WA"); "West Virginia" is never
+// read as Virginia; and only facebook.com's page hosts and names that can be
+// a page are links to a page.
 
 /** The per-client switch every Facebook column carries (settings.mjs FLAGS, flagOn). */
 export const FACEBOOK_FLAG = "facebook_emails";
@@ -25,10 +35,14 @@ const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 
 /** First path parts that never name a page: shares, dialogs, posts' own viewers, search, login, groups and the like. */
 const NOT_A_PAGE = new Set([
-  "share", "sharer", "sharer.php", "dialog", "plugins", "tr", "hashtag", "watch", "events", "photo.php", "photo", "story.php",
-  "permalink.php", "login", "login.php", "home.php", "search", "marketplace", "business", "help", "privacy", "policies",
-  "legal", "fb-answers", "notes", "media", "reel", "stories", "places", "pages_reaction_units", "ads", "l.php", "gaming",
+  "share", "sharer", "sharer.php", "share.php", "dialog", "plugins", "tr", "hashtag", "watch", "events", "photo.php", "photo",
+  "story.php", "permalink.php", "login", "login.php", "home.php", "search", "marketplace", "business", "help", "privacy",
+  "policies", "policy.php", "legal", "fb-answers", "notes", "media", "reel", "stories", "places", "pages_reaction_units",
+  "ads", "l.php", "gaming", "about", "docs", "settings", "messages",
 ]);
+
+/** The hosts a page is read on: facebook.com and its www., m., web. and mbasic. hosts (never developers., graph., business. ...). */
+const PAGE_HOST = /^(?:www\.|m\.|web\.|mbasic\.)?facebook\.com$/;
 
 /** A path segment decoded, or as written when its escapes are broken (a bare %, a Latin-1 %E9, a %XX cut in half). */
 function decodeSegment(p) {
@@ -55,10 +69,13 @@ export function onFacebook(raw) {
 /**
  * A Facebook page link as { keys, canonical }, or { skip } when it is not a page that can be named. keys:
  * "slug:<lower-case name>" and/or "id:<digits>"; canonical: the address sent to AnyAPI (https://www.facebook.com/...,
- * ASCII as the URL parser writes it). The www., m. and web. hosts are read; /pg/<name>, /pages/<name>/<id>, /p/,
- * /people/ and profile.php?id=<digits> are pages; a post or a section under a page names that page. Share links,
- * groups, events, photos, watch, login, search, marketplace, hashtags, fb.me short links and l.facebook.com
- * redirects are never pages. Nothing here throws on a badly written link.
+ * ASCII as the URL parser writes it). Only facebook.com and its www., m., web. and mbasic. hosts are read (never
+ * developers., graph. or business.); /pg/<name>, /pages/<name>/<id>, /p/, /people/ and profile.php?id=<digits> are
+ * pages; a post or a section under a page names that page. Share links (share.php, sharer), groups, events, photos,
+ * watch, login, search, marketplace, hashtags, about, docs, settings, messages, any other .php script, an API version
+ * ("/v2.12/plugins/page.php"), a name shorter than a page's (5 characters; a number shorter than a page's 6 digits:
+ * the "2008" of the xmlns:fb namespace), fb.me short links and l.facebook.com redirects are never pages. Nothing here
+ * throws on a badly written link.
  *
  * @param {unknown} raw
  * @returns {{ keys: string[], canonical: string } | { skip: string }}
@@ -77,6 +94,7 @@ export function normFb(raw) {
   if (host === "fb.me" || host === "fb.com" || host === "www.fb.com") return { skip: "a short link (fb.me), not resolved" };
   if (host === "l.facebook.com" || host === "lm.facebook.com") return { skip: "a Facebook redirect, not a page" };
   if (!/(^|\.)facebook\.com$/.test(host)) return { skip: "not a Facebook link" };
+  if (!PAGE_HOST.test(host)) return { skip: `a link on ${host}, not a page` };
   const rawParts = u.pathname.split("/").filter(Boolean); // percent-encoded, as the URL parser wrote them
   const parts = rawParts.map(decodeSegment);
   if (!parts.length) return { skip: "Facebook's home page, no page" };
@@ -100,11 +118,17 @@ export function normFb(raw) {
     return { keys: [`id:${id}`], canonical: `https://www.facebook.com/${rawParts.slice(0, end).join("/")}/` };
   }
   const slug = parts[0];
+  // A script (share.php, policy.php; profile.php is read above) or an API version (/v2.12/plugins/page.php, a graph
+  // link's /v2.8/) names no page.
+  if (/\.php$/i.test(slug)) return { skip: `a Facebook ${slug.toLowerCase()} link, not a page` };
+  if (/^v\d+(?:\.\d+)*$/i.test(slug)) return { skip: "a Facebook API version, not a page" };
   // A name ending in the page's number (older pages: Name-123456789012) is that page, whatever the name's letters.
   const tailId = /(?:^|-)(\d{6,})$/.exec(slug)?.[1];
-  // A page name is letters, digits, "." and "-": a "%" left after decoding is a broken escape or a template's
-  // placeholder ("%%FACEBOOK%%"), not a page.
-  if (!tailId && (!/^[\p{L}\p{N}._-]+$/u.test(slug) || slug.length < 2)) return { skip: "not a page name" };
+  // A page name is letters, digits, "." and "-", 5 characters or more (a page's number, 6 digits or more): a "%" left
+  // after decoding is a broken escape or a template's placeholder ("%%FACEBOOK%%"), and "home" or the "2008" of the
+  // xmlns:fb namespace (http://www.facebook.com/2008/fbml) is not a page.
+  const shortest = /^\d+$/.test(slug) ? 6 : 5;
+  if (!tailId && (!/^[\p{L}\p{N}._-]+$/u.test(slug) || slug.length < shortest)) return { skip: "not a page name" };
   const keys = [`slug:${slug.toLowerCase()}`];
   if (tailId) keys.push(`id:${tailId}`);
   if (/^\d{6,}$/.test(slug)) keys.push(`id:${slug}`);
@@ -199,16 +223,55 @@ export function distinctive(company) {
   return own.length ? own : all;
 }
 
-/** The share of the company name's distinctive words found in the other text, 0 to 1 (a word of 4 letters or more also inside a run of words written together). */
+/**
+ * Which of `want` (words of the company's name) the other text holds: as one of its words; or, a word of 4 letters or
+ * more, in its words written together where one of them starts, or right after another of the company's words (`all`)
+ * found that way ("ZqxfbShine" holds "zqxfb", then "shine"), or anywhere in a text that is a single word (a link's name
+ * written together). Never inside another word of a longer text: "Primrose Florist" does not hold "rose".
+ *
+ * @param {string[]} want
+ * @param {string[]} all
+ * @param {unknown} other
+ * @returns {Set<string>}
+ */
+function wordsIn(want, all, other) {
+  const toks = tokens(other);
+  const joined = toks.join("");
+  const found = new Set(want.filter((w) => toks.includes(w)));
+  if (toks.length === 1) for (const w of want) if (w.length >= 4 && joined.includes(w)) found.add(w);
+  // Where a word may start in the joined text: where one of the text's words does, then after each of the company's
+  // words met at such a place.
+  const starts = new Set();
+  let at = 0;
+  for (const t of toks) {
+    starts.add(at);
+    at += t.length;
+  }
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const w of all) {
+      for (let i = joined.indexOf(w); i >= 0; i = joined.indexOf(w, i + 1)) {
+        if (!starts.has(i)) continue;
+        if (w.length >= 4 && want.includes(w) && !found.has(w)) found.add(w);
+        if (!starts.has(i + w.length)) {
+          starts.add(i + w.length);
+          grew = true;
+        }
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * The share of the company name's distinctive words found in the other text, 0 to 1 (wordsIn: a word of 4 letters or
+ * more also where a word written together starts, or right after another of the name's words, "ZqxfbShine").
+ */
 export function nameScore(company, other) {
   const a = distinctive(company);
   if (!a.length) return 0;
-  const otherToks = tokens(other);
-  const b = new Set(otherToks);
-  const joined = otherToks.join("");
-  let hit = 0;
-  for (const t of a) if (b.has(t) || (t.length >= 4 && joined.includes(t))) hit++;
-  return hit / a.length;
+  const found = wordsIn(a, [...new Set(tokens(company))], other);
+  return a.filter((t) => found.has(t)).length / a.length;
 }
 
 /** Does the other text name the company: at least 60% of its distinctive words? */
@@ -220,6 +283,61 @@ export const nameMatches = (company, other) => nameScore(company, other) >= 0.6;
  * person's.
  */
 export const sharesName = (company, other) => nameScore(company, other) > 0;
+
+/**
+ * Generic words that never name a trade (namesTrade): Facebook's own words in a page's name, and the words that only
+ * describe how a business is set up or who it serves ("Services", "Group", "Solutions", "Associates", "Commercial",
+ * "Home"...). "Zqxfb Services LLC" names no trade, so its page "Zqxfb Cleaning Co." still names it; "Johnson Plumbing"
+ * names one, so "Johnson Roofing" does not.
+ */
+const NOT_TRADE = new Set([
+  "official", "page", "facebook",
+  "service", "services", "solution", "solutions", "group", "enterprise", "enterprises", "management", "commercial",
+  "residential", "home", "homes", "agency", "center", "centre", "studio", "studios", "shop", "store", "office", "firm",
+  "associates", "partners", "team", "international", "national", "america", "american", "pro", "pros", "professional",
+  "professionals", "system", "systems", "control",
+]);
+
+/** A word without its ending (-ing, -er, -or, -al with or without -s, -es, -s, -e; -ies read as -y): "cleaners" gives "clean". */
+const stem = (w) => w.replace(/ies$/, "y").replace(/(?:ings?|ers?|ors?|als?|es|s|e)$/, "");
+
+/** Are two words of one family: the same stem, or one stem starting the other, the shorter of 4 letters or more ("cleaning" and "cleaners", "dental" and "dentist")? */
+function sameFamily(a, b) {
+  const x = stem(a);
+  const y = stem(b);
+  if (x === y) return true;
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  return short.length >= 4 && long.startsWith(short);
+}
+
+/**
+ * Does one of the texts (a page's name, its link's name) carry the company's trade: when the company's name has generic
+ * words ("Plumbing", "Cleaning Services"), one of them or a word of its family ("Cleaners" for "Cleaning") as a word
+ * of the text, or anywhere in a text that is a single word ("johnsonplumbing")? Always yes for a name with none.
+ *
+ * @param {unknown} company
+ * @param {...unknown} texts
+ */
+export function namesTrade(company, ...texts) {
+  const trades = [...new Set(tokens(company))].filter((t) => GENERIC.has(t) && !NOT_TRADE.has(t));
+  if (!trades.length) return true;
+  return texts.some((txt) => {
+    const toks = tokens(txt);
+    return trades.some((w) => toks.some((t) => sameFamily(w, t)) || (toks.length === 1 && stem(w).length >= 4 && toks[0].includes(stem(w))));
+  });
+}
+
+/**
+ * Does a page a search found, or the company's site links, name this company: its name names the company
+ * (nameMatches), and its name or its link's name carries the company's trade word when its name has one (namesTrade).
+ * A shared word alone is not enough: "Johnson Roofing" does not name "Johnson Plumbing", nor "Elite Fitness" "Elite
+ * Cleaning".
+ *
+ * @param {unknown} company
+ * @param {unknown} title  the page's name (a search result's title, the page's own title)
+ * @param {unknown} [slug]  its link's name (pageName)
+ */
+export const namesCompany = (company, title, slug = "") => nameMatches(company, title) && namesTrade(company, title, slug);
 
 // ── Places ──────────────────────────────────────────────────────────────────
 
@@ -234,6 +352,40 @@ const STATES = Object.freeze({
   WA: "washington", WV: "west virginia", WI: "wisconsin", WY: "wyoming", PR: "puerto rico",
 });
 const STATE_BY_NAME = Object.freeze(Object.fromEntries(Object.entries(STATES).map(([k, v]) => [v.replace(/\s+/g, ""), k])));
+
+/**
+ * The provinces and territories of Canada and the states of Australia, by code, with the names Facebook and Google
+ * spell them out with ("Vancouver, British Columbia"). NT is both Canada's Northwest Territories and Australia's
+ * Northern Territory (the row's country is not known here).
+ */
+const NON_US_STATES = Object.freeze({
+  AB: ["alberta"], BC: ["british columbia"], MB: ["manitoba"], NB: ["new brunswick"], NL: ["newfoundland and labrador", "newfoundland"],
+  NS: ["nova scotia"], NT: ["northwest territories", "northern territory"], NU: ["nunavut"], ON: ["ontario"], PE: ["prince edward island"],
+  QC: ["quebec"], SK: ["saskatchewan"], YT: ["yukon"],
+  NSW: ["new south wales"], VIC: ["victoria"], QLD: ["queensland"], SA: ["south australia"], TAS: ["tasmania"], ACT: ["australian capital territory"],
+});
+
+/**
+ * The ways a state outside the US is written, each joined into one string: as the row writes it, and for a Canadian
+ * province or territory or an Australian state its code and its names ("BC" gives "bc" and "britishcolumbia";
+ * "British Columbia" the same). Null with no state.
+ *
+ * @param {unknown} state
+ * @returns {string[] | null}
+ */
+function otherStateForms(state) {
+  const written = placeTokens(state).join("");
+  if (!written) return null;
+  const forms = new Set([written]);
+  for (const [code, names] of Object.entries(NON_US_STATES)) {
+    const joined = names.map((n) => n.replace(/\s+/g, ""));
+    if (code.toLowerCase() === written || joined.includes(written)) {
+      forms.add(code.toLowerCase());
+      for (const j of joined) forms.add(j);
+    }
+  }
+  return [...forms];
+}
 
 /** All words of a place or an address, none dropped ("in" and "co" are states here). */
 function placeTokens(s) {
@@ -274,10 +426,35 @@ function spellsAt(toks, i, forms) {
   return -1;
 }
 
+/** Words that start another town's name built on a city's ("West Springfield", "South Portland", "New Brunswick", "Fort Myers"). */
+const PLACE_PREFIXES = new Set(["north", "south", "east", "west", "n", "s", "e", "w", "new", "port", "fort", "ft", "mount", "mt", "lake", "upper", "lower", "old"]);
+
+/**
+ * A text's place words (placeTokens), and the indexes of those that start one of its parts: the text cut at commas,
+ * semicolons, bars, slashes, brackets, colons, bullets, dashes and a hyphen between spaces. So in "100 Main St S,
+ * Springfield" the "s" ends the street and does not start the city's name.
+ */
+function placeParts(txt) {
+  /** @type {string[]} */
+  const toks = [];
+  const starts = new Set();
+  for (const part of String(txt ?? "").split(/[,;|/()[\]{}:·•–—]|\s-\s/)) {
+    const t = placeTokens(part);
+    if (t.length) starts.add(toks.length);
+    toks.push(...t);
+  }
+  return { toks, starts };
+}
+
 /**
  * Does the text name this city as the business's city: the city with its state right after it ("Springfield, IL",
  * "Saint Paul, Minnesota")? A street ("Springfield Ave"), another city's name or the same name in another state
- * ("Springfield, MO") does not count. With no state given, the city alone is enough.
+ * ("Springfield, MO") does not count, nor another town built on the city's name: the word right before it, in the same
+ * part of the text, starts a place's name ("West Springfield, MA", "South Portland, ME", "North Las Vegas"), unless the
+ * row's own city starts with that word. A US state is matched as its code or its name; any other state or province as
+ * written, and a Canadian province or territory or an Australian state also as its code or its name ("Vancouver, BC"
+ * and "Vancouver, British Columbia" are a BC row's city; "Vancouver, WA" is not). With no state given, the city alone is
+ * enough.
  *
  * @param {unknown} city
  * @param {unknown} txt
@@ -286,12 +463,15 @@ function spellsAt(toks, i, forms) {
 export function cityIn(city, txt, state = null) {
   const forms = cityForms(city);
   if (!forms.length) return false;
-  const toks = placeTokens(txt);
+  const { toks, starts } = placeParts(txt);
   const code = state ? stateCode(state) : null;
-  const stateForms = code ? [code.toLowerCase(), STATES[/** @type {keyof typeof STATES} */ (code)].replace(/\s+/g, "")] : null;
+  const stateForms = code ? [code.toLowerCase(), STATES[/** @type {keyof typeof STATES} */ (code)].replace(/\s+/g, "")] : state ? otherStateForms(state) : null;
+  const first = placeTokens(city)[0] ?? "";
+  const ownStart = new Set([first, ...(SWAP[/** @type {keyof typeof SWAP} */ (first)] ?? [])]);
   for (let i = 0; i < toks.length; i++) {
     const end = spellsAt(toks, i, forms);
     if (end < 0) continue;
+    if (i > 0 && !starts.has(i) && PLACE_PREFIXES.has(toks[i - 1]) && !ownStart.has(toks[i - 1])) continue;
     if (!stateForms) return true;
     if (spellsAt(toks, end, stateForms) > 0) return true;
   }
@@ -300,8 +480,9 @@ export function cityIn(city, txt, state = null) {
 
 /**
  * The US state an address names, as its code, or null: the code written in capitals before a ZIP ("..., IL 62701")
- * or at the end ("..., IL"), else the last full state name in it. A two-letter word in lower case is never read as a
- * state ("in", "or", "me").
+ * or at the end ("..., IL"), else the full state name that ends last in it, and of two that end together the longer
+ * ("West Virginia", never the "Virginia" in it). A two-letter word in lower case is never read as a state ("in",
+ * "or", "me").
  *
  * @param {unknown} address
  * @returns {string | null}
@@ -314,11 +495,15 @@ export function addressState(address) {
   if (codes.length) return codes.at(-1) ?? null;
   const lower = ` ${placeTokens(s).join(" ")} `;
   let best = null;
-  let at = -1;
+  let end = -1;
+  let size = 0;
   for (const [code, name] of Object.entries(STATES)) {
     const i = lower.lastIndexOf(` ${name} `);
-    if (i > at) {
-      at = i;
+    if (i < 0) continue;
+    const e = i + name.length;
+    if (e > end || (e === end && name.length > size)) {
+      end = e;
+      size = name.length;
       best = code;
     }
   }
@@ -359,9 +544,10 @@ export const placeText = (city, state) => [text(city), stateCode(state) ?? text(
 
 /**
  * The free rule over a google.search answer: the first result, in the search's order, that is a Facebook page link
- * whose title names the company (nameMatches) and whose title or snippet names the row's city followed by its state
- * (cityIn). A page already seen in an earlier result is not looked at again. The test's M3rule
- * (2026-12-16: 20 right pages and 5 wrong on 43 clean known rows), unchanged but for that.
+ * whose title names the company (namesCompany: nameMatches, and the company's trade word in the title or the link's
+ * name when its name has one) and whose title or snippet names the row's city followed by its state (cityIn). A page
+ * already seen in an earlier result is not looked at again. The test's M3rule (2026-12-16: 20 right pages and 5 wrong
+ * on 43 clean known rows), but for that and the review's tightening (2026-12-18, the file's header).
  *
  * @param {{ company: unknown, city: unknown, state: unknown, results: Array<{ position?: number, title?: string, link?: string, snippet?: string }> }} p
  * @returns {{ url: string, link: string, page_key: string, position: number, title: string, why: string } | { url: null, why: string }}
@@ -384,7 +570,7 @@ export function rulePick({ company, city, state, results }) {
     seen.add(key);
     n.pages++;
     const title = text(r?.title);
-    if (!nameMatches(company, title)) {
+    if (!namesCompany(company, title, pageName(f))) {
       n.noName++;
       continue;
     }
@@ -416,7 +602,10 @@ export const OWN_SOURCES = Object.freeze(["listing", "redirect"]);
 /**
  * The location check of one page (3.6, steps 1 to 4): no page, no email, not this business, or another place's
  * page; else the address it shows. Step 5 (the address already another city's company's) reads the database and is
- * the action's (facebook-actions.mjs). Phones match on their last 10 digits and pass steps 3 and 4.
+ * the action's (facebook-actions.mjs). Phones match on their last 10 digits and pass steps 3 and 4. A page the row
+ * itself links (OWN_SOURCES) need only share a word of the name and be in the row's state; a search's or a site's
+ * page must name the company (namesCompany, its link's name too) and its address or name must name the row's city
+ * followed by its state (cityIn).
  *
  * @param {{ company: unknown, city: unknown, state: unknown, phone?: unknown,
  *           page: { url?: string | null, source?: string, why?: string } | null | undefined,
@@ -434,7 +623,7 @@ export function checkPage({ company, city, state, phone, page, contact }) {
   const address = text(contact.address);
   const phoneOk = samePhone(phone, contact.phone);
   const own = OWN_SOURCES.includes(text(page.source));
-  const named = own ? sharesName(company, title) : nameMatches(company, title);
+  const named = own ? sharesName(company, title) : namesCompany(company, title, pageName(normFb(page.url)));
   if (!named && !phoneOk) {
     return { verdict: "rejected", why: `The page's name ('${title || "none"}') does not name the company ('${text(company)}')` };
   }

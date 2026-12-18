@@ -468,7 +468,7 @@ const step = (action, settings, { env = VENDOR_KEYS, inputs = STEP_INPUTS()[acti
 const vendorCalls = () => Object.fromEntries(VENDOR_CAP_KEYS.map((k) => [k, net.calls[NET_NAME[k]]]));
 /** AnyAPI's two steps (C8, facebook-actions.mjs) and what they send by default: a made-up company's search and page. */
 const FB_INPUTS = () => ({
-  anyapi_google_search: { query: "Zqxfb Shine Cleaning Northfield IL facebook" },
+  anyapi_google_search: { query: "Zqxfb Shine Cleaning Northfield IL facebook", company: "Zqxfb Shine Cleaning" },
   anyapi_page_contact: { page: "https://www.facebook.com/zqxfb.shine.northfield/" },
 });
 const fbStep = (action, settings, { env = ANYAPI_KEYS, inputs = FB_INPUTS()[action], row = { id: 0 }, column = null } = {}) =>
@@ -524,7 +524,7 @@ async function partV5() {
   const realNow = Date.now();
   setAnyApiDeps({ now: () => realNow });
   net.anyapi.fault({ api: "search", nth: net.anyapi.state.calls.search + 1, status: 401 });
-  const refused = await fbStep("anyapi_google_search", room, { inputs: { query: `Zqxfb Pause Check ${RUN} Springfield IL facebook` } });
+  const refused = await fbStep("anyapi_google_search", room, { inputs: { query: `Zqxfb Pause Check ${RUN} Springfield IL facebook`, company: `Zqxfb Pause Check ${RUN}` } });
   await wait(refused.note);
   const paused = await requeueWaitingTemplateRows(pool, KEYS, { settings: room });
   setAnyApiDeps({ now: () => realNow + 61 * 60_000 });
@@ -616,7 +616,7 @@ async function partV(m) {
   );
   const lost = await step("prospeo_find_work_email", roomy, { row: { id: lostRow }, column: { key: "zz_lost" } });
   const fbNoKey = await fbStep("anyapi_google_search", roomy, { env: {} });
-  const fbNoQuery = await fbStep("anyapi_google_search", roomy, { inputs: { query: "" } });
+  const fbNoQuery = await fbStep("anyapi_google_search", roomy, { inputs: { query: "", company: "Zqxfb Shine Cleaning" } });
   const fbNoPage = await fbStep("anyapi_page_contact", roomy, { inputs: { page: "https://www.facebook.com/groups/zqxfbgroup/" } });
   const fbLost = await fbStep("anyapi_page_contact", roomy, { row: { id: lostRow }, column: { key: "zz_lost" } });
   check("... AnyAPI's (C8) the same: no key (skipped), no query, a link that is not a page, two sends already lost",

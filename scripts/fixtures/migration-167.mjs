@@ -8,15 +8,20 @@
 //   lockf -k <the local-db lock> sh -c 'node scripts/fixtures/migration-167.mjs apply &&
 //     node scripts/test-companies.mjs; node scripts/fixtures/migration-167.mjs back-out'
 //
-//   apply      167 as the file is (idempotent: a second run changes nothing)
+//   apply      167 as the file is (idempotent: a second run changes nothing;
+//              from a check left not validated, by a cut-off VALIDATE of 167
+//              or of its back-out, it completes 167)
 //   back-out   the back-out in 167's own comment, its statements as written
 //              there; it refuses while a company says found by facebook, and
 //              ends with 125's check, validated (status absent). Nothing else
 //              is touched.
 //   status     applied, absent or partly there
 //
-// Once 167 is on main, the local database keeps it like any other migration
-// and this file can go.
+// test-companies.mjs (E4) runs 167 through apply167 and reads status167, from
+// the states a cut-off run leaves (each check not validated), and refuses the
+// Facebook switch on the settings route while the check lacks 'facebook'.
+// Once 167 is on main, the local database keeps it like any other migration;
+// those checks keep using this file, so it stays (renamed with 167).
 
 import pg from "pg";
 import { readFileSync } from "node:fs";

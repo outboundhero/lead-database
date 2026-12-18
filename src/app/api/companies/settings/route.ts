@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireRole } from "@/lib/enrich/auth";
 import { withTx } from "@/lib/enrich/db";
 import { logAudit } from "@/lib/api/log-audit";
-import { cleanSettingsInput, readPipelineSettings, storedSettings } from "@/lib/companies/server";
+import { cleanSettingsInput, facebookFoundByReady, facebookSwitchGrows, readPipelineSettings, storedSettings } from "@/lib/companies/server";
 import type { SettingsState } from "@/lib/companies/types";
 import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push.mjs";
 
@@ -68,7 +68,11 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     listed client whose company pulls are on has a company the email chain
 //     found no address for looked up on its own location's Facebook page,
 //     through AnyAPI. Written only when it changes. Never on the new-client
-//     sweep's lists. The AnyAPI key is never read or sent here.
+//     sweep's lists. The AnyAPI key is never read or sent here. A save that
+//     switches it on or adds a client to it is refused (400) while migration
+//     167 is not applied here (enrich_companies_found_by_check without
+//     'facebook': the first approved Facebook address would fail its
+//     company's relist); switching it off or taking clients off never is.
 //     Also optional, left out = kept as stored: clay_search (migration 158,
 //     seeded off; checked by scripts/lib/enrich/settings.mjs cleanClaySearch):
 //     the Clay searches' switch ("Find Companies / Find People from LinkedIn
@@ -139,6 +143,12 @@ export async function PUT(req: NextRequest) {
         // The push into campaigns keeps its state in enrich_contacts' push columns (140): never on without them.
         if (value.promotion?.auto_push === true && !current.value.promotion.auto_push && !(await pushColumnsReady(c))) {
           const error = "Pushing promoted leads into campaigns needs migration 140 (enrich_contacts' push columns): apply it first, then switch it on.";
+          return { status: 400, error, errors: [error] };
+        }
+        // Facebook emails list a company found by facebook (C8): never switched on, nor a client added, without 167.
+        if (facebookSwitchGrows(current.value.facebook_emails, value.facebook_emails) && !(await facebookFoundByReady(c))) {
+          const error =
+            "Facebook emails need migration 167 (enrich_companies' found-by check must allow facebook): apply it first, then switch them on or add the client.";
           return { status: 400, error, errors: [error] };
         }
         if (!changes.length) return { saved: current, changes };

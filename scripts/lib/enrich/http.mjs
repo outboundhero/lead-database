@@ -247,21 +247,38 @@ export async function lostSends(db, row, column) {
 export const forcedFor = (row, column) => Array.isArray(row?.run_force) && row.run_force.some((k) => k === "*" || k === column?.key);
 
 /**
- * Refuses a paid send when this cell was already sent twice with no answer,
- * unless a person forced it again. Returns the cell to write, or null to go on.
+ * The lost-send guard's reading of one cell: lost, its sends with no answer
+ * since its last answered run, and stop, the cell to write when it may not
+ * send again (MAX_LOST_SENDS of them and not forced), else null. The count is
+ * read on a forced re-run too: AnyAPI (anyapi.mjs) counts the charge of a lost
+ * send when the retry's answer is a replay of it.
+ *
+ * @param {{ db?: any, row?: any, column?: any }} cell
+ * @returns {Promise<{ lost: number, stop: { status: "error", note: string, retryable: false } | null }>}
  */
-export async function lostSendGuard({ db, row, column }) {
-  if (forcedFor(row, column)) return null;
+export async function lostSendCheck({ db, row, column }) {
   let n = 0;
   try {
     n = await lostSends(db, row, column);
   } catch {
     n = 0; // a test or a fake db without the table: no history to read
   }
-  if (n < MAX_LOST_SENDS) return null;
+  if (n < MAX_LOST_SENDS || forcedFor(row, column)) return { lost: n, stop: null };
   return {
-    status: "error",
-    note: `Sent ${n} times with no answer, so it is not sent again: a request that timed out may still be billed. Re-run the cell to send it once more.`,
-    retryable: false,
+    lost: n,
+    stop: {
+      status: "error",
+      note: `Sent ${n} times with no answer, so it is not sent again: a request that timed out may still be billed. Re-run the cell to send it once more.`,
+      retryable: false,
+    },
   };
+}
+
+/**
+ * Refuses a paid send when this cell was already sent twice with no answer,
+ * unless a person forced it again. Returns the cell to write, or null to go on.
+ */
+export async function lostSendGuard({ db, row, column }) {
+  if (forcedFor(row, column)) return null;
+  return (await lostSendCheck({ db, row, column })).stop;
 }

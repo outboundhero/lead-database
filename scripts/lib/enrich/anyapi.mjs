@@ -21,16 +21,24 @@
 //
 // Right before each request one of the day's AnyAPI calls is taken
 // (spend.mjs takeVendorCall "anyapi", one cap for both APIs; 0, the default,
-// allows no call and the cell waits). A 429 is waited out in place
-// (http.mjs paidHttpJson: AnyAPI's rate_limited, lane_capacity_full and
-// provider_rate_limited, or a 429 with no billing word in it) and takes no
-// second call. What AnyAPI says it charged (costUsd; $0 when replayed; the
-// cap when it gives none; a 5xx's charged_undelivered amount) is added to
-// the day's anyapi_usd, which has no cap.
+// allows no call and the cell waits). A 429 that is a rate limit is waited
+// out in place (http.mjs paidHttpJson: AnyAPI's rate_limited,
+// lane_capacity_full and provider_rate_limited, or a 429 with no billing
+// word in it) and takes no second call. What AnyAPI says it charged
+// (costUsd; the cap when it gives none; a 5xx's charged_undelivered amount)
+// is added to the day's anyapi_usd, which has no cap. A replay is $0, unless
+// it answers this cell's own send whose answer was lost (a timeout or a
+// reset after AnyAPI ran it: the step passes lostSends, http.mjs
+// lostSendCheck): AnyAPI billed that send, nothing counted it then, and its
+// costUsd is counted now. Not counted: a 5xx with no payment block (a
+// proxy's 502 or 504) whose call AnyAPI did run, as its retry's replay is
+// $0; and a lost send whose request another row sent next (that row's
+// replay is $0, and this row's retry then reads the shared memory).
 //
 // Pauses, in this worker's memory (a restart clears them): a 401 or 403 (the
-// key refused) pauses every AnyAPI call for 60 minutes; a 402 (the balance,
-// the key's spend limit) until the next UTC day; a refusal that no source is
+// key refused) pauses every AnyAPI call for 60 minutes; a 402, or a 429 that
+// is not a rate limit (the balance, the key's spend limit, a quota: a
+// billing word in it), until the next UTC day; a refusal that no source is
 // within the call's cap pauses that API for 15 minutes; an answer that cost
 // more than its cap (the cap not applied) is used, and every AnyAPI call then
 // pauses until the next UTC day. A paused call is never sent: its cell waits,
@@ -210,16 +218,18 @@ function lift(probing) {
 
 /**
  * @typedef {{ status: string, value?: any, display?: string, note?: string, retryable?: boolean, run?: any }} Cell
- * @typedef {{ ok: true, json: any, costUsd: number | null, lane: string | null, replayed: boolean, resultId: string | null, run: any }} Answer
+ * @typedef {{ ok: true, json: any, costUsd: number | null, lane: string | null, replayed: boolean, lostPaid: boolean, resultId: string | null, run: any }} Answer
+ *   lostPaid: a replay of this cell's own lost send, whose charge was counted now
  * @typedef {{ refused: true, code: string, message: string, run: any }} Refused
  */
 
 /**
  * One AnyAPI request for a step: the pause, then one of the day's calls, then the request with its retries for a
  * rate limit, its answer read. Returns the answer, a page's refusal (400 provider_rejected_request), or the cell to
- * write (a wait, an error). Never throws for an HTTP status; never puts the key anywhere.
+ * write (a wait, an error). Never throws for an HTTP status; never puts the key anywhere. ctx.lostSends: this cell's
+ * sends with no answer since its last answer (keyedAnyApi); with any, a replayed answer is their charge, counted.
  *
- * @param {{ env?: Record<string, string | undefined>, db?: any, settings?: any }} ctx
+ * @param {{ env?: Record<string, string | undefined>, db?: any, settings?: any, lostSends?: number }} ctx
  * @param {"search" | "page"} which
  * @param {Record<string, unknown>} body
  * @returns {Promise<Answer | Refused | { cell: Cell }>}
@@ -227,6 +237,7 @@ function lift(probing) {
 export async function anyApiRun(ctx, which, body) {
   const spec = ANYAPI_APIS[which];
   const key = text(ctx?.env?.[ANYAPI_KEY_ENV]);
+  const lostBefore = Number(ctx?.lostSends ?? 0) > 0;
   const now = deps.now();
   const g = gate(spec.api, now);
   if ("wait" in g) return { cell: { status: "needs_key", note: pauseNote(g.wait) } };
@@ -248,10 +259,13 @@ export async function anyApiRun(ctx, which, body) {
   const { code, message } = errorOf(json);
   const costUsd = typeof json?.costUsd === "number" && Number.isFinite(json.costUsd) ? json.costUsd : null;
   const replayed = json?.replayed === true;
+  // A replay that answers this cell's own lost send (no answer came, then this retry with the same Idempotency-Key):
+  // AnyAPI billed that send and nothing counted it, so its cost is counted now.
+  const lostPaid = replayed && lostBefore;
   const lane = text(json?.source?.name ?? json?.source?.id) || null;
   const resultId = text(json?.resultId ?? json?.requestId) || null;
   const extra = {
-    ...(r.status === 200 ? { cost_usd: replayed ? 0 : costUsd, lane, replayed, result_id: resultId } : {}),
+    ...(r.status === 200 ? { cost_usd: replayed && !lostPaid ? 0 : costUsd, lane, replayed, ...(lostPaid ? { lost_send_counted: true } : {}), result_id: resultId } : {}),
     ...(r.rate_limited ? { rate_limited: r.rate_limited } : {}),
   };
   const run = { request, response: capped(answerWith(json, extra)), http_status: r.status || null, error };
@@ -260,8 +274,9 @@ export async function anyApiRun(ctx, which, body) {
   const words = message ? `: ${message.slice(0, 160)}` : "";
 
   if (r.status === 0) {
-    // No answer (a timeout, a reset): it may have run. The row's retry sends the same Idempotency-Key, so a lookup that
-    // did run is replayed, not billed again; the lost-send guard stops it after two such sends.
+    // No answer (a timeout, a reset): it may have run. Nothing is counted now. The row's retry sends the same
+    // Idempotency-Key, so a lookup that did run is replayed, not billed again, and its charge is counted then
+    // (lostPaid); the lost-send guard stops it after two such sends.
     return { cell: { status: "error", note: `AnyAPI: no answer (${String(error ?? "no answer").slice(0, 120)})`, retryable: true, run } };
   }
   if (r.status === 401 || r.status === 403) {
@@ -275,22 +290,24 @@ export async function anyApiRun(ctx, which, body) {
     lift(g.probing.filter((k) => k === "*"));
     return { cell: { status: "needs_key", note: pauseNote({ ...p, since: after, api: spec.api }), run } };
   }
-  if (r.status === 402) {
-    const p = { kind: /** @type {const} */ ("balance"), why: `the balance or the key's spend limit is used up (HTTP 402${code ? ` ${code}` : ""})`, until: nextUtcDay(after) };
+  // A 402, or a 429 that is not a rate limit (a balance, spend-limit, quota or billing word: anyApiRateLimited, never
+  // waited out in place): every AnyAPI call pauses until the next UTC day, before any pause this call tried lifts.
+  if (r.status === 402 || (r.status === 429 && !anyApiRateLimited(r))) {
+    const p = { kind: /** @type {const} */ ("balance"), why: `the balance or the key's spend limit is used up (HTTP ${r.status}${code ? ` ${code}` : ""})`, until: nextUtcDay(after) };
     setPause("*", p.kind, p.why, p.until, after);
     return { cell: { status: "needs_key", note: pauseNote({ ...p, since: after, api: "*" }), run } };
   }
   // Any other answer: the key was taken, so a pause this call tried again lifts.
   lift(g.probing);
   if (r.status === 200) {
-    const charged = replayed ? 0 : costUsd ?? spec.maxCostUsd;
+    const charged = replayed && !lostPaid ? 0 : costUsd ?? spec.maxCostUsd;
     if (charged > 0) await addVendorUsd(ctx.db, ANYAPI_USD_KIND, charged).catch(() => {});
     if (costUsd != null && costUsd > spec.maxCostUsd + 1e-9) {
       // The cap was not applied: the answer is used, and every AnyAPI call stops for the day.
       setPause("*", "over_cap", `AnyAPI charged $${costUsd} for a call capped at ${cap} (max_cost_usd was not applied)`, nextUtcDay(after), after);
     }
     if (!json || typeof json !== "object") return { cell: { status: "error", note: "AnyAPI's answer was not JSON", retryable: true, run } };
-    return { ok: true, json, costUsd, lane, replayed, resultId, run };
+    return { ok: true, json, costUsd, lane, replayed, lostPaid, resultId, run };
   }
   if (r.status === 400 && code === "provider_rejected_request" && which === "page") {
     return { refused: true, code, message, run };

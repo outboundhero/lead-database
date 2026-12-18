@@ -25,8 +25,8 @@
 //       pool of their own, a free slot claimed at once, the drain and the stop,
 //       promotion every 2 minutes, the waiting sweep every 5 minutes
 //   R6. AnyAPI (C8, the Facebook steps): a 429 waited out in place with one
-//       of the day's calls taken; a 402 and a 401 never sent again in place
-//       (the calls paused); the lost-send guard
+//       of the day's calls taken; a 402, a 429 that is a spend limit and a
+//       401 never sent again in place (the calls paused); the lost-send guard
 
 import { readFileSync } from "node:fs";
 import { checker } from "./fixtures/test-support.mjs";
@@ -577,7 +577,10 @@ check("the heartbeat carries OpenAI's latest rate-limit headers and the waits",
 section("R6. AnyAPI (C8, the Facebook steps)");
 const ANYAPI = "api.getanyapi.com";
 const SEARCH_OK = { output: { found: true, data: { results: [] } }, costUsd: 0.00044, replayed: false, source: { name: "Search Lane A" }, resultId: "r1" };
-const fbCtx = (db, extra = {}) => ({ inputs: { query: "Zqxfb Shine Cleaning Northfield IL facebook" }, config: {}, env: KEYS, db, settings, row: { id: 9, run_force: [] }, column: { key: "facebook_search" }, ...extra });
+const fbCtx = (db, extra = {}) => ({
+  inputs: { query: "Zqxfb Shine Cleaning Northfield IL facebook", company: "Zqxfb Shine Cleaning" }, config: {}, env: KEYS, db, settings, row: { id: 9, run_force: [] },
+  column: { key: "facebook_search" }, ...extra,
+});
 const search = (c) => FACEBOOK_ACTIONS.anyapi_google_search.run(c);
 
 fresh();
@@ -595,11 +598,23 @@ resetAnyApi();
 db = fakeDb();
 plan(ANYAPI, { status: 402, body: { error: "This API key has reached its spend limit", code: "insufficient_balance" } }, { status: 200, body: SEARCH_OK }, { status: 200, body: SEARCH_OK });
 const s402 = await search(fbCtx(db));
-const s402b = await search(fbCtx(db, { inputs: { query: "another made-up query" } }));
+const s402b = await search(fbCtx(db, { inputs: { query: "another made-up query", company: "Zqxfb Another Cleaning" } }));
 check("a 402: one send, never sent again in place; the cell waits and every AnyAPI call pauses (the next one sends nothing, takes no call)",
   sentTo(ANYAPI).length === 1 && slept.length === 0 && s402.status === "needs_key" && /^AnyAPI calls are paused until 00:00 UTC/.test(s402.note ?? "") &&
     s402b.status === "needs_key" && same(db.vendorCalls, ["anyapi_calls"]),
   JSON.stringify({ s402, s402b, calls: db.vendorCalls }));
+
+fresh();
+resetAnyApi();
+db = fakeDb();
+plan(ANYAPI, { status: 429, body: { error: "This API key has reached its daily spend limit", code: "spend_limit_reached" }, headers: { "retry-after": "2" } }, { status: 200, body: SEARCH_OK });
+const sSpend = await search(fbCtx(db));
+const sSpendNext = await search(fbCtx(db, { inputs: { query: "another made-up query", company: "Zqxfb Another Cleaning" } }));
+check("a 429 that is the key's spend limit, not a rate limit: one send, never waited out in place (its Retry-After ignored); the cell waits and every AnyAPI call pauses until the next UTC day, as for a 402",
+  sentTo(ANYAPI).length === 1 && slept.length === 0 && sSpend.status === "needs_key" &&
+    /^AnyAPI calls are paused until 00:00 UTC: the balance or the key's spend limit is used up \(HTTP 429 spend_limit_reached\)$/.test(sSpend.note ?? "") &&
+    sSpendNext.status === "needs_key" && same(db.vendorCalls, ["anyapi_calls"]),
+  JSON.stringify({ sSpend, sSpendNext, calls: db.vendorCalls }));
 
 fresh();
 resetAnyApi();

@@ -3,8 +3,10 @@
 --
 -- 167 is a placeholder number (165 and 166 are held by other work). At the
 -- push, renumber the file, its messages, scripts/fixtures/migration-167.mjs
--- (its name too) and every "167" in comments and CLAUDE.md to the next free
--- number on main.
+-- (its name too), the settings route's refusal that names it
+-- (src/app/api/companies/settings/route.ts), the tests that check for that
+-- refusal and every "167" in comments and CLAUDE.md to the next free number
+-- on main.
 --
 -- Why. enrich_companies.found_by is relist()'s first usable general
 -- contact's found_by (scripts/lib/enrich/project-contacts.mjs); the Facebook
@@ -19,9 +21,14 @@
 -- validated outside that transaction (a scan that does not block writes, as
 -- 140), then checked. Idempotent: a second run gives the same end state.
 -- The check is rebuilt from the list here, so it first makes sure the live
--- one is 125's (or already 167's): a check of any other shape (a value added
--- since, by a hotfix or another migration) stops the file with nothing
--- changed, rather than dropping that value.
+-- one is 125's (or already 167's), validated or not: a check of any other
+-- shape (a value added since, by a hotfix or another migration) stops the
+-- file with nothing changed, rather than dropping that value. "Not
+-- validated" is the state a run leaves when its VALIDATE was cut off (a
+-- timeout, a dropped session, a cancel), and the one a back-out leaves when
+-- its own VALIDATE was: Postgres then writes the check with " NOT VALID" at
+-- its end, which the guard ignores (as 161's does), so running the file
+-- again completes it.
 --
 -- Apply in the SQL editor BEFORE the push and before any client is switched
 -- on (with a go). The push alone writes no 'facebook': the step ships off.
@@ -32,7 +39,7 @@ DO $$
 DECLARE live text := (SELECT pg_get_constraintdef(oid) FROM pg_constraint
                        WHERE conrelid = 'public.enrich_companies'::regclass AND conname = 'enrich_companies_found_by_check');
 BEGIN
-  IF live IS NOT NULL AND live NOT IN (
+  IF live IS NOT NULL AND regexp_replace(live, ' NOT VALID$', '') NOT IN (
     'CHECK ((found_by = ANY (ARRAY[''database''::text, ''aiark''::text, ''search_1''::text, ''search_2''::text, ''claygent_1''::text, ''claygent_2''::text])))',
     'CHECK ((found_by = ANY (ARRAY[''database''::text, ''aiark''::text, ''search_1''::text, ''search_2''::text, ''claygent_1''::text, ''claygent_2''::text, ''facebook''::text])))'
   ) THEN

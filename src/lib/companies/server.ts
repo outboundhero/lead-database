@@ -957,6 +957,30 @@ export function cleanSettingsInput(
   };
 }
 
+/**
+ * May enrich_companies say a company was found by its Facebook page (C8, migration 167): its found-by check allows
+ * 'facebook', or it has no such check? Without it, the first approved Facebook address fails its company's relist
+ * (project-contacts.mjs writes found_by 'facebook').
+ */
+export async function facebookFoundByReady(c: PoolClient): Promise<boolean> {
+  const { rows } = await c.query<{ def: string | null }>(
+    `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+      WHERE conrelid = to_regclass('public.enrich_companies') AND conname = 'enrich_companies_found_by_check'`
+  );
+  return !rows.length || String(rows[0].def ?? "").includes("'facebook'");
+}
+
+/**
+ * Does a save turn the Facebook emails switch on, or add a client to it (C8): what needs migration 167 first? A save
+ * that leaves it alone, switches it off or only takes clients off does not.
+ */
+export function facebookSwitchGrows(before: PipelineSettings["facebook_emails"], after: { enabled?: unknown; tags?: unknown } | undefined): boolean {
+  if (!after) return false;
+  const was = new Set(before.tags);
+  const tags = Array.isArray(after.tags) ? after.tags.map(String) : [];
+  return (after.enabled === true && !before.enabled) || tags.some((t) => !was.has(t));
+}
+
 /** The settings rows as stored (raw), for a save that keeps what the sheet doesn't edit. */
 export async function storedSettings(c: PoolClient): Promise<Partial<SettingsRows>> {
   const { rows } = await c.query<{ key: string; value: Record<string, unknown> }>(

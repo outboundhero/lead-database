@@ -12,10 +12,12 @@
 //                                 listing's), the page its website redirects
 //                                 to (C#27), or a link the email searches' page
 //                                 read found on the company's own site
-//   anyapi_google_search  AnyAPI  only with no free link: "<company> <city>
-//                                 <ST> facebook", at most $0.0009
+//   anyapi_google_search  AnyAPI  only with no free link and a usable company
+//                                 name: "<company> <city> <ST> facebook", at
+//                                 most $0.0009
 //   facebook_page_pick    free    the free link, else the first result that is
 //                                 a Facebook page whose title names the company
+//                                 (and its trade word, when its name has one)
 //                                 and the city followed by its state
 //   anyapi_page_contact   AnyAPI  that one page's contact details, at most
 //                                 $0.0012; Facebook's "no such page" and
@@ -24,20 +26,23 @@
 //   facebook_email_check  free    the location check (facebook.mjs checkPage),
 //                                 then whether a company in another city
 //                                 already has the address as its general email
+//                                 (a finished General row's, or one a write-to
+//                                 made and not yet finished)
 //
 // The two AnyAPI steps run only with ANYAPI_API_KEY on the worker (without it
 // they are skipped, "Needs ANYAPI_API_KEY (not held)", read as empty, and the
 // row never waits), after the lost-send guard, through anyapi.mjs (pauses,
-// the day's calls, the price caps, the Idempotency-Key). Each run() resolves
-// to { status, value, display, note, retryable, run } as in actions.mjs; no
+// the day's calls, the price caps, the Idempotency-Key, and the charge of a
+// lost send counted when its retry is replayed). Each run() resolves to
+// { status, value, display, note, retryable, run } as in actions.mjs; no
 // note or record ever carries the key.
 
 import { ANYAPI_KEY_ENV, anyApiRun } from "./anyapi.mjs";
-import { siteProblem } from "./company-key.mjs";
+import { keyName, siteProblem } from "./company-key.mjs";
 import { keyLists } from "./company-key-lists.mjs";
 import { bareDomain } from "./domain.mjs";
-import { checkPage, FACEBOOK_FOUND_IN, normFb, onFacebook, pageKey, pageName, placeText, rulePick, sharesName } from "./facebook.mjs";
-import { lostSendGuard } from "./http.mjs";
+import { checkPage, distinctive, FACEBOOK_FOUND_IN, normFb, onFacebook, pageKey, pageName, placeText, rulePick, sharesName } from "./facebook.mjs";
+import { lostSendCheck } from "./http.mjs";
 import { PAGE_READ_COLUMNS } from "./page-read.mjs";
 import { absentKeyNote } from "./pipeline-actions.mjs";
 
@@ -92,8 +97,11 @@ function siteWords(problem, site) {
 // ── facebook_link (free) ────────────────────────────────────────────────────
 
 /**
- * The newest page read of the email searches (C#31, C#32) that recorded Facebook links for this row (aiWeb's run
- * record, request.pages.facebook: only for a client on the switch), or null. By enrich_cell_runs_cell_idx.
+ * The Facebook links the email searches' page reads (C#31, C#32) recorded for this row (aiWeb's run record,
+ * request.pages.facebook: only for a client on the switch): the newest read that found any, else the newest that
+ * found none ([]), or null when no read recorded them. A read that failed (a timeout, a 403 challenge on C#32's second
+ * read of the same site seconds after C#31's) records [] too, so it never hides the links an earlier read found. By
+ * enrich_cell_runs_cell_idx (a row's few run records of the two columns).
  */
 async function siteLinksOf(db, rowId) {
   const id = Number(rowId);
@@ -102,7 +110,7 @@ async function siteLinksOf(db, rowId) {
     `SELECT column_key, request -> 'pages' -> 'facebook' AS links
        FROM enrich_cell_runs
       WHERE row_id = $1 AND column_key = ANY($2::text[]) AND jsonb_typeof(request -> 'pages' -> 'facebook') = 'array'
-      ORDER BY id DESC
+      ORDER BY jsonb_array_length(request -> 'pages' -> 'facebook') > 0 DESC, id DESC
       LIMIT 1`,
     [id, SITE_COLUMNS]
   );
@@ -191,15 +199,38 @@ function facebookPagesIn(results) {
   return keys.size;
 }
 
+/**
+ * What one paid answer cost, in dollars, as counted in anyapi_usd: a replay costs nothing, unless it answers this
+ * cell's own send whose answer was lost (anyapi.mjs lostPaid: AnyAPI billed that send, and it is counted now).
+ */
+const costOf = (a) => (a.replayed && !a.lostPaid ? 0 : a.costUsd);
 /** What one paid answer cost, for a cell's note. */
-const costWords = (a) => (a.replayed ? "replayed, no charge" : a.costUsd != null ? `$${a.costUsd}` : "cost not given");
+const costWords = (a) =>
+  a.replayed
+    ? a.lostPaid
+      ? `replayed: the lost send's ${a.costUsd != null ? `$${a.costUsd}` : "charge"} counted now`
+      : "replayed, no charge"
+    : a.costUsd != null
+      ? `$${a.costUsd}`
+      : "cost not given";
+
+/**
+ * Can a search result name this company: its name is not a placeholder ("N/A", "Unknown": company-key.mjs keyName)
+ * and has a word of its own (distinctive), not only legal and filler words ("The Company LLC", "Inc.")?
+ */
+const searchableName = (company) => Boolean(keyName(company)) && distinctive(company).length > 0;
 
 /**
  * The page search: AnyAPI google.search for "<company> <city> <ST> facebook" (the template builds the query), the
- * first 10 results kept. No results is an answer too: { results: [] }.
+ * first 10 results kept. No results is an answer too: { results: [] }. Never sent for a row with no usable name
+ * (searchableName): the rule over the results could not pick a page for it.
  */
 async function googleSearch(ctx) {
   const query = text(ctx.inputs?.query);
+  if (!searchableName(ctx.inputs?.company)) {
+    const name = cut(ctx.inputs?.company, 80);
+    return { status: "empty", note: `${name ? `No usable company name ('${name}')` : "No company name"} to search with, so nothing was sent: no result could name it` };
+  }
   if (!query) return { status: "empty", note: "No company, city and state to search with, so nothing was sent" };
   const r = await anyApiRun(ctx, "search", { query });
   if ("cell" in r) return r.cell;
@@ -209,7 +240,7 @@ async function googleSearch(ctx) {
   const fb = facebookPagesIn(results);
   return {
     status: "done",
-    value: { query, results, facebook_pages: fb, cost_usd: r.replayed ? 0 : r.costUsd, lane: r.lane },
+    value: { query, results, facebook_pages: fb, cost_usd: costOf(r), lane: r.lane },
     display: `${plural(results.length, "result")}, ${plural(fb, "Facebook page")}`,
     note: `Searched (${costWords(r)}${r.lane ? `, ${r.lane}` : ""})`,
     run: r.run,
@@ -256,7 +287,7 @@ async function pageContact(ctx) {
     return { status: "done", value: { found: false, refused: true, reason, cost_usd: 0 }, display: "Refused", note: "AnyAPI refused the link: not a business page (no charge)", run: r.run };
   }
   const out = r.json?.output;
-  const cost = r.replayed ? 0 : r.costUsd;
+  const cost = costOf(r);
   if (out?.found === false) {
     const value = { found: false, reason: text(out.reason) || "not_found", cost_usd: cost, lane: r.lane, replayed: r.replayed };
     return { status: "done", value, display: "Not found", note: `Facebook has no such page (${cost ? `$${cost}` : "no charge"})`, run: r.run };
@@ -297,19 +328,40 @@ function sourceWords(page) {
 }
 
 /**
- * Whether a general contact of another company, in another city or state, already has this address (any client),
- * through enrich_contacts_email_idx; never when this row already has it as its own general contact (the first
- * location to find it keeps it).
+ * Whether another company, in another city or state, already has this address as its general email (any client):
+ * a finished General row's contact (enrich_contacts, through enrich_contacts_email_idx), or a General row a write-to
+ * already made for another company row and not yet finished (its row_key "w:<company row>:<email>"; its search text
+ * starts with the address, pipeline-actions.mjs SEARCH_CELLS, so 122's trigram index enrich_rows_search_trgm finds it;
+ * its city and state cells, the ones its contact will hold). Never when this row already has it, as its own contact
+ * or a General row of its own: the first location to find it keeps it.
+ *
+ * Known gap: a write-to makes its General row right after this check, in the same pass (the next column, tens of
+ * milliseconds). Two locations of one brand whose checks both fall inside that moment (worked side by side, as in a
+ * backlog batch) both accept the address, as they did before the unfinished rows were read.
  */
 async function sharedElsewhere(db, email, rowId, city, state) {
   const id = Number(rowId);
+  const own = Number.isInteger(id) && id > 0 ? id : 0;
+  const like = `%${email.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
   const { rows: [r] } = await db.query(
-    `SELECT EXISTS (SELECT 1 FROM enrich_contacts WHERE email = $1 AND kind = 'general' AND company_row_id = $2) AS own,
-            (SELECT jsonb_build_object('city', c.city, 'state', c.state) FROM enrich_contacts c
-              WHERE c.email = $1 AND c.kind = 'general' AND c.company_row_id <> $2
-                AND NOT (lower(btrim(coalesce(c.city, ''))) = lower(btrim($3)) AND upper(btrim(coalesce(c.state, ''))) = upper(btrim($4)))
-              LIMIT 1) AS other`,
-    [email, Number.isInteger(id) && id > 0 ? id : 0, text(city), text(state)]
+    `WITH g AS (
+       SELECT g.id, g.row_key FROM enrich_rows g
+        WHERE g.search_text LIKE $5 AND starts_with(g.row_key, 'w:') AND right(g.row_key, length($1::text) + 1) = ':' || $1::text
+     )
+     SELECT EXISTS (SELECT 1 FROM enrich_contacts WHERE email = $1 AND kind = 'general' AND company_row_id = $2)
+              OR EXISTS (SELECT 1 FROM g WHERE g.row_key = $6) AS own,
+            coalesce(
+              (SELECT jsonb_build_object('city', c.city, 'state', c.state) FROM enrich_contacts c
+                WHERE c.email = $1 AND c.kind = 'general' AND c.company_row_id <> $2
+                  AND NOT (lower(btrim(coalesce(c.city, ''))) = lower(btrim($3)) AND upper(btrim(coalesce(c.state, ''))) = upper(btrim($4)))
+                LIMIT 1),
+              (SELECT jsonb_build_object('city', gc.value #>> '{}', 'state', gs.value #>> '{}') FROM g
+                 LEFT JOIN enrich_cells gc ON gc.row_id = g.id AND gc.column_key = 'city'
+                 LEFT JOIN enrich_cells gs ON gs.row_id = g.id AND gs.column_key = 'state'
+                WHERE g.row_key <> $6
+                  AND NOT (lower(btrim(coalesce(gc.value #>> '{}', ''))) = lower(btrim($3)) AND upper(btrim(coalesce(gs.value #>> '{}', ''))) = upper(btrim($4)))
+                LIMIT 1)) AS other`,
+    [email, own, text(city), text(state), like, `w:${own}:${email}`]
   );
   return r?.own ? null : r?.other ?? null;
 }
@@ -354,13 +406,17 @@ async function facebookEmailCheck({ inputs, row, db }) {
 
 // ── The keyed wrapper and the registry ──────────────────────────────────────
 
-/** A paid AnyAPI step: skipped without its key, refused after two sends with no answer, else the step (anyapi.mjs makes one call an attempt). */
+/**
+ * A paid AnyAPI step: skipped without its key, refused after two sends with no answer (unless forced), else the step
+ * (anyapi.mjs makes one call an attempt), told how many of this cell's sends got no answer since its last answer
+ * (lostSends): a replay of such a send is the charge AnyAPI made for it, which anyapi.mjs then counts.
+ */
 function keyedAnyApi(step) {
   return async (/** @type {any} */ ctx) => {
     if (!text(ctx?.env?.[ANYAPI_KEY_ENV])) return { status: "skipped", note: absentKeyNote(ANYAPI_KEY_ENV) };
-    const stop = await lostSendGuard(ctx);
+    const { stop, lost } = await lostSendCheck(ctx);
     if (stop) return stop;
-    return step(ctx);
+    return step({ ...ctx, lostSends: lost });
   };
 }
 

@@ -178,6 +178,13 @@ export const FACEBOOK_ELIGIBLE = [
 /** The page search's query, as the 12-16 test sent it: "<company> <city> <ST> facebook", single spaces. */
 export const FACEBOOK_QUERY = `[{{company}}, {{use_city}}, {{use_state}}, "facebook"].map((x) => String(x ?? "").trim()).filter(Boolean).join(" ").replace(/\\s+/g, " ")`;
 
+/**
+ * The page search runs only for a row with a company name: with none, the query would be "<city> <ST> facebook", and
+ * no result can name the company. The step itself sends nothing for a name no result could name either (a
+ * placeholder, "N/A"; only legal words, "The Company LLC": facebook-actions.mjs).
+ */
+export const FACEBOOK_SEARCH_NAMED = `!!String({{company}} ?? "").trim()`;
+
 /** C#36's references for its second compile: C#34's place read from facebook_email, every other one as C#36 reads it. */
 export const FACEBOOK_WRITE_REFS = Object.freeze({ 34: "facebook_email" });
 
@@ -262,8 +269,8 @@ export const COMPANY_COLUMNS_V2 = Object.freeze([
   },
   {
     key: "facebook_search", from: null, kind: "action", action: "anyapi_google_search", flag: [FACEBOOK_FLAG], key_env: FACEBOOK_KEY_ENV,
-    run_if: `${FACEBOOK_ELIGIBLE} && !{{facebook_link}}?.url`,
-    inputs: { query: FACEBOOK_QUERY, memory_key: `(${FACEBOOK_QUERY}).toLowerCase()` },
+    run_if: `${FACEBOOK_ELIGIBLE} && ${FACEBOOK_SEARCH_NAMED} && !{{facebook_link}}?.url`,
+    inputs: { query: FACEBOOK_QUERY, memory_key: `(${FACEBOOK_QUERY}).toLowerCase()`, company: "{{company}}" },
     config: { ...FACEBOOK_MEMORY.search },
   },
   {
@@ -579,12 +586,12 @@ const OURS = {
   facebook_search: {
     name: "Facebook page search", data_type: "json", provider: "AnyAPI",
     description:
-      "C8. Only with no free link: AnyAPI's google.search for \"<company> <city> <ST> facebook\", at most $0.0009 a call, the first 10 results kept. Needs ANYAPI_API_KEY (without it, skipped and read as empty), and one of the day's AnyAPI calls (none while the cap is 0: it waits). Remembered 90 days for every row and client with the same name, city and state.",
+      "C8. Only with no free link and a usable company name (never for no name, a placeholder such as \"N/A\", or only legal words such as \"The Company LLC\": nothing is sent): AnyAPI's google.search for \"<company> <city> <ST> facebook\", at most $0.0009 a call, the first 10 results kept. Needs ANYAPI_API_KEY (without it, skipped and read as empty), and one of the day's AnyAPI calls (none while the cap is 0: it waits). Remembered 90 days for every row and client with the same name, city and state.",
   },
   facebook_page: {
     name: "Facebook page", data_type: "json", provider: "Free",
     description:
-      "C8. The page to read: the free link, else the first search result that is a Facebook page whose title names the company and the city followed by its state (\"Springfield, IL\", never \"Springfield Ave\" or another state's). No page, with why, when no result passes.",
+      "C8. The page to read: the free link, else the first search result that is a Facebook page whose title names the company (and its trade word, when its name has one: \"Johnson Roofing\" is not \"Johnson Plumbing\") and the city followed by its state (\"Springfield, IL\", never \"Springfield Ave\", \"West Springfield\" or another state's). No page, with why, when no result passes.",
   },
   facebook_page_contact: {
     name: "Facebook page contact", data_type: "json", provider: "AnyAPI",
@@ -594,7 +601,7 @@ const OURS = {
   facebook_email: {
     name: "Facebook email check", data_type: "json", provider: "Free",
     description:
-      "C8. The location check: rejected when the page's name does not name the company, when its address is another place's (a matching phone passes both), or when a company in another city already has the address as its general email (a brand or head-office address). Else the address, for the General table, found in facebook.",
+      "C8. The location check: rejected when the page's name does not name the company (a searched or site-linked page: its trade word too, when the name has one), when its address is another place's (a matching phone passes both), or when a company in another city already has the address as its general email, finished or still in the General checks (a brand or head-office address). Else the address, for the General table, found in facebook.",
   },
   people_at_company: { name: "People at the company", data_type: "json", provider: "AI Ark" },
   company_outcome: { name: "Outcome", data_type: "text", formula: COMPANY_OUTCOME_FORMULA, description: "The company's own result. The Companies tab shows what its inboxes and people found when it is listed." },

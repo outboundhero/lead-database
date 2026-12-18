@@ -632,7 +632,7 @@ scripts/lib/enrich/company-template-v2.mjs - Also: the six Facebook columns afte
 scripts/lib/enrich/page-read.mjs           - Also: readSite lists the Facebook page links of the pages it read, when asked (a client on the switch)
 scripts/lib/enrich/recompile.mjs           - Also: RECOMPILE_NEW_PAID, the Facebook paid columns a recompile may add behind their switch
 scripts/fixtures/anyapi-standin.mjs        - AnyAPI's stand-in for the tests (a made-up world, faults, idempotency)
-scripts/fixtures/migration-167.mjs         - apply / back-out / status of 167 on the shared local database, until 167 is on main
+scripts/fixtures/migration-167.mjs         - apply / back-out / status of 167 on the shared local database; test-companies.mjs (E4) runs 167 again through it
 scripts/test-facebook.mjs                  - Checks with no database: the helpers, the adapter against the stand-in, the six columns through runRow
 ```
 
@@ -9700,20 +9700,55 @@ and changes no outcome.
      listing's), the page its website redirects to (C#27's final address), or a link the email searches' page read
      found on the company's own site (recorded in C#31's or C#32's run record as `request.pages.facebook`, only for a
      client on the switch; used only when `siteProblem` finds the site is the business's own and the link names a
-     word of the company, or is its only one). Empty, with what was looked at, when there is none.
-  2. `facebook_search` (Facebook page search, AnyAPI `google.search`, at most $0.0009): only with no free link;
-     `"<company> <city> <ST> facebook"`, the first 10 results kept. Remembered 90 days (`facebook_search_v1`, the
-     query in lower case) for every row and client.
+     word of the company, or is its only one). Of the two reads, the newest that found links counts, else the newest
+     that found none: a later read that failed (a timeout, a 403 on C#32's second read of the site) records `[]` and
+     never hides the link an earlier read found. Empty, with what was looked at, when there is none.
+     **A page link** (`normFb`): only facebook.com and its `www.`, `m.`, `web.` and `mbasic.` hosts (never
+     `developers.`, `graph.`, `business.`); never a share, group, event, photo, login or search link, `about`, `docs`,
+     `settings`, `messages`, any `.php` script but `profile.php?id=`, an API version (`/v2.12/plugins/page.php`), a
+     name under 5 characters or a number under 6 digits (the `2008` of the `xmlns:fb` namespace). So a site whose only
+     Facebook text is a share button or the namespace holds no link, and its search still runs.
+  2. `facebook_search` (Facebook page search, AnyAPI `google.search`, at most $0.0009): only with no free link and a
+     usable company name; `"<company> <city> <ST> facebook"`, the first 10 results kept. Remembered 90 days
+     (`facebook_search_v1`, the query in lower case) for every row and client. No name: its run condition is not met;
+     a placeholder ("N/A", "Unknown": `keyName`) or only legal words ("The Company LLC"): the step answers empty and
+     sends nothing ("No usable company name ... nothing was sent"), as no result could name it.
   3. `facebook_page` (Facebook page, free): the free link, else the first result that is a Facebook page whose title
-     names the company (60% of its distinctive words) and the city followed by its state ("Springfield, IL"; never
-     "Springfield Ave" or "Springfield, MO"); `{url: null, why}` when none passes.
+     names the company and the city followed by its state; `{url: null, why}` when none passes. **Names the
+     company** (`namesCompany`): 60% of its distinctive words, a word counting inside a word written together only
+     where that word starts or right after another of the name's words ("ZqxfbShine"), or anywhere in a link's name
+     written as one word (never "rose" in "Primrose Zqxfb Florist"); and, when the name has words that name a trade
+     (generic words, less those that only say how a business is set up: "Services", "Group", "Solutions",
+     "Associates", "Commercial", "Home" and the like, so "Zqxfb Services LLC" still names "Zqxfb Cleaning Co."),
+     one of them or a word of its family ("Cleaners" for "Cleaning", "Moving" for "Movers") in the title or the
+     link's name: "Johnson Roofing" does not name "Johnson Plumbing", nor "Elite Fitness" "Elite Cleaning", nor
+     "Starzqxfb Coffee" "Star Cleaning Services". A page whose name drops the trade word ("Zqxfb Shine" for "Zqxfb
+     Shine Cleaning") is passed over unless its link's name carries it. **The city followed by its state**
+     (`cityIn`): "Springfield, IL"; never "Springfield Ave", "Springfield, MO", or another town built on the name,
+     the word before it in the same part of the text being north, south, east, west, n, s, e, w, new, port, fort, ft,
+     mount, mt, lake, upper, lower or old ("West Springfield, MA", "South Portland, ME", "North Las Vegas"), unless the
+     row's own city starts with it ("100 Main St S, Springfield" still counts: the comma ends the street). A state
+     outside the US is matched as written, and a Canadian province or territory or an Australian state also as its
+     code or its name ("Vancouver, BC" and "Vancouver, British Columbia" are a BC row's city; "Vancouver, WA" is not).
   4. `facebook_page_contact` (Facebook page contact, AnyAPI `facebook.page_contact`, at most $0.0012): that one
      page's email, phone, website, address and category. Facebook's "no such page" and AnyAPI's refusal of a link
      (400 `provider_rejected_request`) cost nothing and are kept like a found page. Remembered a year
      (`facebook_page_contact_v1`, the page key) for every row and client.
   5. `facebook_email` (Facebook email check, free): `no_page`, `no_email`, `rejected` (the page's name does not name
-     the company; its address is another place's; a matching phone passes both; or a company in another city already
-     has the address as its general email, a brand or head-office address) or `email`, with the why.
+     the company: a listing's or redirect's page need only share a word, a searched or site-linked page must name it
+     as step 3 does, trade word included; its address is another place's: a listing's or redirect's page by its
+     state, "West Virginia" read as WV, never VA, a searched or site-linked page by its city followed by its state;
+     a matching phone passes both; or a company in another city already has the address as its general email, a brand
+     or head-office address) or `email`, with the why. **The brand check** reads the finished General rows' contacts
+     (`enrich_contacts`) and the General rows a write-to already made for another company row and not yet finished
+     (their `row_key` `w:<company row>:<email>`, found through 122's trigram index `enrich_rows_search_trgm`, as their
+     search text starts with the address; their city and state cells). A row that already holds the address (its
+     contact or its own General row) keeps it. **Known gap:** a write-to makes its General row right after this check,
+     in the same pass (the next column, tens of milliseconds). Two locations of one brand whose checks both fall inside
+     that moment, worked side by side as in a backlog batch, both accept the address, as they did before. That needs
+     both rows to reach this step within those milliseconds of each other, after page reads that take seconds: about
+     1 in 100 pairs of a brand's locations in flight at once, far fewer for rows worked minutes apart. A person
+     opening the accepted pages (Go 7) sees it.
   6. `facebook_email_write_to` (Facebook email to General): C#36 compiled a second time, reading `facebook_email`
      where C#36 reads C#34, its mapping and inboxes cap C#36's own. One General row, found in `facebook`.
 - **The same checks as every general email.** The General row runs the client's own General columns unchanged
@@ -9730,11 +9765,20 @@ and changes no outcome.
   409 while it runs, then replayed, for 24 hours), the C6 gate on duplicates, and the run conditions.
 - **The switch:** `enrich_settings.facebook_emails` `{enabled, tags}`; no migration, a missing row reads as off. On
   for a client only while its company pulls are on (`flagOn`). Set on the Companies tab's settings sheet ("Facebook
-  emails", admin), with audit lines. Never one of the new-client sweep's lists: every client is added by hand.
+  emails", admin), with audit lines. A save that switches it on or adds a client is refused (400, "Facebook emails
+  need migration 167 ...") while `enrich_companies_found_by_check` does not allow `'facebook'` (`facebookFoundByReady`,
+  `src/lib/companies/server.ts`); switching it off or taking clients off never is. Never one of the new-client
+  sweep's lists: every client is added by hand.
 - **The cap:** AnyAPI in `spend_caps.vendor_calls_per_day.anyapi` (the sheet's "AnyAPI" beside the email finders),
   one cap for both APIs, 0 by default: no call, and the rows wait ("No daily cap is set for AnyAPI yet"). One call is
   taken right before each request (a 429 waited out in place takes no second; a row's retry does). What AnyAPI said
-  it charged goes to `enrich_spend_daily.anyapi_usd` (no cap; the heartbeat's `spend_today`). The per-call caps
+  it charged goes to `enrich_spend_daily.anyapi_usd` (no cap; the heartbeat's `spend_today`): its `costUsd` (the cap
+  when it gives none), a 5xx's charged amount, nothing for a replay, but for a replay that answers the cell's own
+  lost send (a timeout or a reset after AnyAPI ran it, counted by the lost-send guard): AnyAPI billed that send and
+  nothing counted it then, so the replay's `costUsd` is counted (the cell's note: "replayed: the lost send's $...
+  counted now"; the run record: `lost_send_counted`). Still not counted: a call AnyAPI ran whose answer a proxy's 5xx
+  with no payment block replaced (its retry's replay counts $0), and a lost send whose request another row sent next
+  (that row's replay counts $0; this row then reads the shared memory). The per-call caps
   (`max_cost_usd` 0.0009 and 0.0012) are constants in `scripts/lib/enrich/anyapi.mjs`, never settings: the worst
   case is the cap times $0.0012 a day.
 - **The key:** `ANYAPI_API_KEY`, on the enrich-worker only (an optional key: the heartbeat says whether it is held,
@@ -9742,7 +9786,8 @@ and changes no outcome.
   waits; the waiting sweep queues them again once it is set. AnyAPI receives the company name, city and state, and
   the page link, never a client tag or a row id.
 - **Refusals and pauses** (in the worker's memory; a restart clears them; the heartbeat's `anyapi.paused`): a 401 or
-  403 pauses every AnyAPI call 60 minutes; a 402 (the balance, the key's spend limit) until the next UTC day; a
+  403 pauses every AnyAPI call 60 minutes; a 402, or a 429 that is not a rate limit (a balance, spend-limit, quota,
+  credit or billing word in it: never waited out in place), until the next UTC day, the why naming its HTTP status; a
   refusal that no source is within the call's cap pauses that API 15 minutes; an answer that cost more than its cap
   is used and pauses every call until the next UTC day. A paused cell waits with a note that starts "AnyAPI calls are
   paused until HH:MM UTC"; the waiting sweep queues it again only once no pause is in force, and then one call tries
@@ -9751,9 +9796,13 @@ and changes no outcome.
   looks at.
 - **Migration 167** (`supabase/migrations/167_facebook_found_by.sql`; a placeholder number, renumbered to the next free
   one at the push): `enrich_companies_found_by_check` takes `'facebook'`, NOT VALID under a 3 s lock wait, then
-  validated and checked. Widening only, idempotent. Its header has the back-out, which refuses while any company
-  says found by facebook. On the shared local database it is applied only for this branch's runs and backed out after
-  (`scripts/fixtures/migration-167.mjs`).
+  validated and checked. Widening only, idempotent. It stops with nothing changed unless the live check is 125's or
+  already 167's, validated or not: its guard ignores the " NOT VALID" Postgres writes on a check whose VALIDATE never
+  ran (as 161's does), so running the file again after a cut-off VALIDATE (a timeout, a dropped session, a cancel), its
+  own or its back-out's, completes it. Its header has the back-out, which refuses while any company says found by
+  facebook. On the shared local database it is applied only for this branch's runs and backed out after
+  (`scripts/fixtures/migration-167.mjs`); `test-companies.mjs` (E4) runs it again through that file from both
+  not-validated states and checks the settings route's refusal without it.
 - **What the push alone changes:** nothing a client sees but the sheet's switch (off, no client) and AnyAPI's row
   (0), the found-by filter's Facebook page (0 companies) and four chips that show only at 1 or more. Tables compiled
   after it (a pull's `ensurePipelineTables`, the recompile) carry the six columns, switched off: "Switched off:
@@ -9764,7 +9813,8 @@ and changes no outcome.
      --noEmit`, eslint on the changed files, `next build`, a scan of the added lines for client tags, names, emails,
      keys and local paths), and the owner's go on the design.
   2. **Go 1: migration 167** (its real number then) in the SQL editor; check that the constraint shows `'facebook'`
-     (the statement below). Pure widening: safe before the code.
+     and is validated (the statement below). Pure widening: safe before the code. If it is not validated, run the
+     file again: it completes it. Until 167 is in, the sheet refuses to switch the step on.
   3. **Go 2: the push to main.** The web deploys by itself.
   4. **Go 3: the enrich-worker upload**, from a clean clone of the pushed commit (`railway up --service
      enrich-worker`, when no Clay pull is mid-page). Its heartbeat must list `facebook_emails`, say
@@ -9788,8 +9838,8 @@ and changes no outcome.
   deleted); setting AnyAPI's cap to 0 stops every call at once (the rows wait).
 
   ```sql
-  -- 167 applied (true once it is):
-  SELECT position('''facebook''' IN pg_get_constraintdef(oid)) > 0 AS facebook_allowed FROM pg_constraint WHERE conrelid = 'public.enrich_companies'::regclass AND conname = 'enrich_companies_found_by_check';
+  -- 167 applied (both true once it is; validated false: run the file again):
+  SELECT position('''facebook''' IN pg_get_constraintdef(oid)) > 0 AS facebook_allowed, convalidated AS validated FROM pg_constraint WHERE conrelid = 'public.enrich_companies'::regclass AND conname = 'enrich_companies_found_by_check';
   -- The switch and AnyAPI's cap as stored (no facebook_emails row: off, no client):
   SELECT (SELECT value FROM enrich_settings WHERE key = 'facebook_emails') AS facebook_emails, (SELECT value #> '{vendor_calls_per_day,anyapi}' FROM enrich_settings WHERE key = 'spend_caps') AS anyapi_cap;
   -- Today's AnyAPI calls and dollars:

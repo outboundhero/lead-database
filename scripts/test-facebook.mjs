@@ -12,24 +12,32 @@
 //
 //   F1. the helpers (facebook.mjs): link rules, name words, the city followed
 //       by its state, the rule over a search's results, the Facebook links in
-//       a page's HTML, the location check for each source and each why
+//       a page's HTML, the location check for each source and each why; and
+//       the review's tightening (2026-12-18): links that are no page (other
+//       hosts, scripts, API versions, names too short), a name's word inside
+//       another word, another business sharing a word but not the trade,
+//       another town built on the city's name, a state outside the US, West
+//       Virginia read as Virginia
 //   F2. the adapter (anyapi.mjs) against the stand-in: the request, the price
 //       caps, the Idempotency-Key, a 429 waited out with one call taken, a 409
-//       then a replay, a refused link, the key refused and the balance (paused,
-//       never sent again in place), no source within the cap, a charge above
-//       the cap, a charged 5xx, the day's calls, the lost-send guard, and the
-//       key never kept anywhere
+//       then a replay, a refused link, the key refused and the balance (a 402
+//       or a 429 that is a spend limit: paused, never sent again in place), no
+//       source within the cap, a charge above the cap, a charged 5xx, a lost
+//       send AnyAPI billed (counted when its retry is replayed), the day's
+//       calls, the lost-send guard, and the key never kept anywhere
 //   F3. the six columns through runRow: switched off, cap 0, no key, rows not
-//       eligible, a listing link, a site link on a shared site and on the
-//       company's own, the search path to a written address, each rejection's
-//       outcome, the shared memory across clients and queries, an unknown
-//       switch read as off, and C#36's instance
+//       eligible, rows with no usable name, a listing link, a site link on a
+//       shared site and on the company's own, the page read that found the
+//       site's link preferred to a later one that found none, the search path
+//       to a written address, each rejection's outcome, the shared memory
+//       across clients and queries, an unknown switch read as off, and C#36's
+//       instance
 
 import { checker } from "./fixtures/test-support.mjs";
 import { ANYAPI_TEST_KEY, createAnyApiStandin, madeUpWorld } from "./fixtures/anyapi-standin.mjs";
 import {
-  addressPlace, addressState, checkPage, cityIn, distinctive, facebookLinksIn, nameMatches, nameScore, normFb, pageKey, rulePick, samePhone,
-  sharesName, stateCode, tokens,
+  addressPlace, addressState, checkPage, cityIn, distinctive, facebookLinksIn, nameMatches, nameScore, namesCompany, namesTrade, normFb, pageKey,
+  rulePick, samePhone, sharesName, stateCode, tokens,
 } from "./lib/enrich/facebook.mjs";
 import {
   ANYAPI_APIS, ANYAPI_PAUSE_MS, anyApiInfo, anyApiPauseNow, anyApiRateLimited, anyApiRun, idempotencyKey, isAnyApiPauseNote, resetAnyApi,
@@ -109,7 +117,9 @@ function fakeDb({ room = 1000, lost = 0, contact = null } = {}) {
       }
       if (/count\(\*\)::int AS n FROM enrich_cell_runs/.test(sql)) return { rows: [{ n: lost }] };
       if (/request -> 'pages' -> 'facebook'/.test(sql)) {
-        const r = [...db.runs].reverse().find((x) => x.row_id === params[0] && params[1].includes(x.column_key) && Array.isArray(x.request?.pages?.facebook));
+        // As the statement orders them: a read that found links first, then the newest (the last pushed).
+        const mine = db.runs.filter((x) => x.row_id === params[0] && params[1].includes(x.column_key) && Array.isArray(x.request?.pages?.facebook));
+        const r = [...mine].reverse().sort((a, b) => Number(b.request.pages.facebook.length > 0) - Number(a.request.pages.facebook.length > 0))[0];
         return { rows: r ? [{ column_key: r.column_key, links: r.request.pages.facebook }] : [] };
       }
       if (/FROM enrich_contacts/.test(sql)) return { rows: [contact ? contact(params) : { own: false, other: null }] };
@@ -232,6 +242,112 @@ check("... another place's page: a search's page whose address and title don't n
     verdict(page("search"), { ...good, address: "" }).verdict === "email" && verdict(page("search"), { ...good, address: "9 Elm St, Southfield, IL" }, "2175550142").verdict === "email",
   JSON.stringify({ elsewhere, listingElsewhere, listingOtherState }));
 
+// The review's tightening (2026-12-18). Links that are no page: other hosts, scripts, API versions, names too short.
+const notPages = [
+  "http://www.facebook.com/share.php?u=https%3A%2F%2Fzqxfb.example%2F", "http://www.facebook.com/2008/fbml",
+  "https://www.facebook.com/v2.12/plugins/page.php?href=https%3A%2F%2Fwww.facebook.com%2Fzqxfb.shine", "https://www.facebook.com/about/privacy",
+  "https://www.facebook.com/policy.php", "https://developers.facebook.com/docs/plugins/like-button", "https://graph.facebook.com/v2.8/zqxfb.shine",
+  "https://business.facebook.com/zqxfb.shine.northfield", "https://www.facebook.com/settings", "https://www.facebook.com/messages/t/1",
+  "https://www.facebook.com/home", "https://www.facebook.com/12345", "https://www.facebook.com/zqx",
+].map((u) => [u, normFb(u)]);
+check("never pages: share.php, the xmlns:fb namespace (2008/fbml), an API version, about, policy.php, developers. and graph. and business. hosts, settings, messages, a name under 5 characters, a number under 6 digits",
+  notPages.every(([, x]) => "skip" in x), JSON.stringify(notPages.filter(([, x]) => !("skip" in x))));
+const mbasic = normFb("https://mbasic.facebook.com/zqxfb.shine.northfield");
+const fiveChars = normFb("https://www.facebook.com/zqxfb");
+check("... still pages: the mbasic. host, a name of 5 characters, a page's number of 6 digits or more",
+  "keys" in mbasic && mbasic.canonical === fb("zqxfb.shine.northfield") && "keys" in fiveChars && same(fiveChars.keys, ["slug:zqxfb"]) &&
+    same(/** @type {any} */ (normFb("https://www.facebook.com/123456789")).keys, ["slug:123456789", "id:123456789"]),
+  JSON.stringify({ mbasic, fiveChars }));
+const namespaceOnly = facebookLinksIn(`<html xmlns:fb="http://www.facebook.com/2008/fbml"><head></head><body>
+  <a href="http://www.facebook.com/share.php?u=https://zqxfb-shine.example/">Share</a>
+  <script src="https://connect.facebook.net/en_US/sdk.js"></script><div class="fb-page" data-href="https://www.facebook.com/v2.12/plugins/page.php"></div></body></html>`);
+check("... so a page whose only Facebook text is the namespace, a share button and the page plugin holds no page link (the search is not skipped for it)",
+  same(namespaceOnly, []), JSON.stringify(namespaceOnly));
+
+// A name's words: never inside another word of a longer text; a business sharing a word, not the trade, is another one.
+check("a name's word inside another word of a longer text does not count ('rose' in 'Primrose Zqxfb Florist'); where a word written together starts or goes on with the name's words it does ('ZqxfbShine Cleaning'), and anywhere in a link's name written as one word",
+  nameScore("Rose Cleaning", "Primrose Zqxfb Florist of Springfield") === 0 && nameScore("Zqxfb Rose", "Zqxfb Primrose Bakery") === 0.5 &&
+    nameMatches("Zqxfb Shine Cleaning", "ZqxfbShine Cleaning - Northfield, IL | Facebook") && nameMatches("Zqxfb Shine", "ShineZqxfb | Facebook") &&
+    nameMatches("Zqxfbshine Cleaning", "Zqxfb Shine Cleaning") && !sharesName("Rose Cleaning", "Primrose Zqxfb Florist") && sharesName("Zqxfb Shine", "springfieldzqxfb"),
+  JSON.stringify([nameScore("Rose Cleaning", "Primrose Zqxfb Florist of Springfield"), nameScore("Zqxfb Shine Cleaning", "ZqxfbShine Cleaning - Northfield, IL | Facebook")]));
+const otherBusinesses = [
+  ["Johnson Plumbing", "Johnson Roofing"], ["Springfield Plumbing", "Springfield Roofing & Gutters - Springfield, IL | Facebook"],
+  ["Rose Cleaning", "Primrose Zqxfb Florist of Springfield"], ["Star Cleaning Services", "Starzqxfb Coffee - Springfield, IL"], ["Elite Cleaning", "Elite Fitness Springfield"],
+];
+check("another business sharing a word: Johnson Roofing, Springfield Roofing & Gutters, Primrose Zqxfb Florist, Starzqxfb Coffee and Elite Fitness never name Johnson Plumbing, Springfield Plumbing, Rose Cleaning, Star Cleaning Services or Elite Cleaning",
+  otherBusinesses.every(([c, t]) => !namesCompany(c, t, "")), JSON.stringify(otherBusinesses.filter(([c, t]) => namesCompany(c, t, ""))));
+check("... the trade word (or one of its family) in the page's name or its link's name: the right business still names it",
+  namesCompany("Johnson Plumbing", "Johnson Plumbing & Heating - Springfield, IL | Facebook") && namesCompany("Johnson Plumbing", "Johnson | Facebook", "johnsonplumbing") &&
+    namesCompany("Zqxfb Cleaners", "Zqxfb Cleaning Services") && namesCompany("Zqxfb Movers", "Zqxfb Moving Co") && namesCompany("Zqxfb Dental", "Zqxfb Dentistry") &&
+    namesCompany("Zqxfb Maple Maids", "Zqxfb Maple Maids - Lakeview") && namesTrade("Zqxfb Official Page", "Zqxfb") && !namesTrade("Zqxfb Plumbing", "Zqxfb Shine", "zqxfb.shine"),
+  "");
+check("... words that only say how a business is set up are no trade: Zqxfb Services LLC, Zqxfb Group, Zqxfb Enterprises Inc, Zqxfb Solutions and Zqxfb & Associates still name their own pages",
+  namesCompany("Zqxfb Services LLC", "Zqxfb Cleaning Co. - Springfield, IL") && namesCompany("Zqxfb Group", "Zqxfb Realty - Springfield, IL") &&
+    namesCompany("Zqxfb Enterprises Inc", "Zqxfb Cleaning - Springfield, IL") && namesCompany("Zqxfb Solutions", "Zqxfb Janitorial | Springfield, IL") &&
+    namesCompany("Zqxfb & Associates", "Zqxfb Law Office - Springfield, IL") && namesCompany("Zqxfb Commercial Cleaning", "Zqxfb Cleaning - Springfield, IL") &&
+    !namesCompany("Zqxfb Commercial Cleaning", "Zqxfb Commercial Roofing - Springfield, IL") &&
+    rulePick({ company: "Zqxfb Services LLC", city: "Springfield", state: "IL", results: [
+      { position: 1, title: "Zqxfb Cleaning Co. - Springfield, IL | Facebook", link: fb("zqxfb.cleaning.co"), snippet: "Springfield, IL." },
+    ] }).url === fb("zqxfb.cleaning.co"),
+  "");
+const roofer = { position: 1, title: "Springfield Roofing & Gutters - Springfield, IL | Facebook", link: fb("springfieldroofing.zqxfb"), snippet: "Roofs and gutters in Springfield, IL." };
+const plumber = { position: 2, title: "Springfield Plumbing Co. | Facebook", link: fb("springfieldplumbing.zqxfb"), snippet: "Springfield Plumbing Co., Springfield, IL. Plumbing since 1990." };
+const plumberPick = rulePick({ company: "Springfield Plumbing", city: "Springfield", state: "IL", results: [roofer, plumber] });
+const rooferPage = checkPage({
+  company: "Springfield Plumbing", city: "Springfield", state: "IL", phone: "", page: { url: roofer.link, source: "search" },
+  contact: { found: true, title: "Springfield Roofing & Gutters", email: "office@springfieldroofing.example", address: "800 Elm St, Springfield, IL 62701" },
+});
+check("... the rule passes over the roofer (result 1) for the plumber (result 2); the roofer's page, read, is rejected as not naming the company",
+  plumberPick.url === fb("springfieldplumbing.zqxfb") && rooferPage.verdict === "rejected" && /does not name the company \('Springfield Plumbing'\)/.test(rooferPage.why),
+  JSON.stringify({ plumberPick, rooferPage }));
+
+// Another town built on the city's name; a state outside the US; West Virginia.
+check("another town built on the city's name never counts: West Springfield, MA; South Portland, ME; North Las Vegas, NV; New Brunswick, NJ",
+  !cityIn("Springfield", "Zqxfb Cleaning - West Springfield, MA", "MA") && !cityIn("Portland", "9 Elm St, South Portland, ME 04106", "ME") &&
+    !cityIn("Las Vegas", "North Las Vegas, NV 89030", "NV") && !cityIn("Brunswick", "New Brunswick, NJ", "NJ") && !cityIn("Vernon", "Mt. Vernon, WA", "WA"));
+check("... a row whose city starts with that word, and a street's direction before the city's own part of the text, do",
+  cityIn("West Springfield", "Zqxfb Cleaning - West Springfield, MA", "MA") && cityIn("New Brunswick", "Zqxfb Cleaning, New Brunswick, NJ", "NJ") &&
+    cityIn("South Portland", "9 Elm St, South Portland, ME 04106", "ME") && cityIn("Springfield", "100 Main St S, Springfield, IL 62701", "IL") &&
+    cityIn("Springfield", "Zqxfb Cleaning West - Springfield, IL", "IL") && cityIn("Springfield", "Springfield, MA", "MA"));
+const westPage = { position: 1, title: "Zqxfb Cleaning - West Springfield, MA | Facebook", link: fb("zqxfb.cleaning.westspringfield"), snippet: "Zqxfb Cleaning, West Springfield, MA." };
+const ownPage = { position: 2, title: "Zqxfb Cleaning - Springfield, MA | Facebook", link: fb("zqxfb.cleaning.springfield"), snippet: "Zqxfb Cleaning, Springfield, MA." };
+const springPick = rulePick({ company: "Zqxfb Cleaning", city: "Springfield", state: "MA", results: [westPage, ownPage] });
+const westRead = checkPage({
+  company: "Zqxfb Cleaning", city: "Springfield", state: "MA", phone: "", page: { url: westPage.link, source: "search" },
+  contact: { found: true, title: "Zqxfb Cleaning - West Springfield", email: "westspringfield@zqxfb-cleaning.example", address: "100 Elm St, West Springfield, MA 01089" },
+});
+check("... the rule takes Springfield's page (result 2), not West Springfield's (result 1); West Springfield's page, read, is another location's",
+  springPick.url === fb("zqxfb.cleaning.springfield") && westRead.verdict === "rejected" && /another location's page/.test(westRead.why),
+  JSON.stringify({ springPick, westRead }));
+check("a state outside the US is matched as written: Vancouver, BC is not Vancouver, WA; London, ON is not a London Rd in Sarnia, ON",
+  !cityIn("Vancouver", "Zqxfb Plumbing - Vancouver, WA | Facebook", "BC") && cityIn("Vancouver", "Zqxfb Plumbing - Vancouver, BC | Facebook", "BC") &&
+    !cityIn("London", "123 London Rd, Sarnia, ON", "ON") && cityIn("London", "45 King St, London, ON N6A 1A1", "ON") &&
+    rulePick({ company: "Zqxfb Plumbing", city: "Vancouver", state: "BC", results: [
+      { position: 1, title: "Zqxfb Plumbing - Vancouver, WA | Facebook", link: fb("zqxfb.plumbing.wa"), snippet: "Vancouver, WA." },
+      { position: 2, title: "Zqxfb Plumbing - Vancouver, BC | Facebook", link: fb("zqxfb.plumbing.bc"), snippet: "Vancouver, BC." },
+    ] }).url === fb("zqxfb.plumbing.bc"));
+check("... a Canadian province or territory or an Australian state is also matched as its name, both ways: a BC row takes 'Vancouver, British Columbia' and still never 'Vancouver, WA'",
+  cityIn("Vancouver", "Zqxfb Plumbing | Vancouver, British Columbia", "BC") && cityIn("Vancouver", "Zqxfb Plumbing | Vancouver, BC", "British Columbia") &&
+    !cityIn("Vancouver", "Zqxfb Plumbing | Vancouver, Washington", "BC") && cityIn("Montreal", "Zqxfb Nettoyage, Montréal, Québec", "QC") &&
+    cityIn("Sydney", "Zqxfb Cleaning - Sydney, New South Wales", "NSW") && !cityIn("Sydney", "Zqxfb Cleaning - Sydney, Nova Scotia", "NSW") &&
+    rulePick({ company: "Zqxfb Plumbing", city: "Vancouver", state: "BC", results: [
+      { position: 1, title: "Zqxfb Plumbing - Vancouver, WA | Facebook", link: fb("zqxfb.plumbing.wa"), snippet: "Vancouver, WA." },
+      { position: 2, title: "Zqxfb Plumbing | Facebook", link: fb("zqxfb.plumbing.bc"), snippet: "Zqxfb Plumbing, Vancouver, British Columbia. 120 likes." },
+    ] }).url === fb("zqxfb.plumbing.bc"),
+  "");
+const wvOwn = checkPage({
+  company: "Zqxfb Shine Cleaning", city: "Charleston", state: "WV", phone: "", page: { url: fb("zqxfb.shine.charleston"), source: "listing" },
+  contact: { found: true, title: "Zqxfb Shine Cleaning", email: "hi@zqxfb-shine.example", address: "123 Main St, Charleston, West Virginia 25301" },
+});
+const vaRow = checkPage({
+  company: "Zqxfb Shine Cleaning", city: "Richmond", state: "VA", phone: "", page: { url: fb("zqxfb.shine.charleston"), source: "listing" },
+  contact: { found: true, title: "Zqxfb Shine Cleaning", email: "hi@zqxfb-shine.example", address: "123 Main St, Charleston, West Virginia 25301" },
+});
+check("West Virginia is WV, never VA, either way: a WV row's own page spelling it out passes; a VA row's page in West Virginia is another state's",
+  addressState("123 Main St, Charleston, West Virginia 25301") === "WV" && addressState("900 E Main St, Richmond, Virginia 23219") === "VA" &&
+    wvOwn.verdict === "email" && vaRow.verdict === "rejected" && vaRow.why === "The page's address is in WV, not Richmond, VA",
+  JSON.stringify({ wvOwn, vaRow }));
+
 // ── F2. The adapter against the stand-in ────────────────────────────────────
 section("F2. The adapter (anyapi.mjs) against the stand-in");
 const ENV = { ANYAPI_API_KEY: KEY };
@@ -307,6 +423,26 @@ check("a 402 (the balance or the key's limit): paused until the next UTC day, no
     "cell" in (await run("search", q)) && standin.state.requests.length === 1,
   JSON.stringify(r402));
 
+fresh({
+  faults: [
+    { api: "page", nth: 1, status: 429, code: "spend_limit_reached", message: "This API key has reached its daily spend limit" },
+    { api: "search", nth: 1, status: 429, code: "quota_exceeded", message: "Monthly quota exceeded for this key" },
+  ],
+});
+const bill429 = await run("page", { page: fb("zqxfb.shine.northfield") });
+const after429 = await run("search", q);
+check("a 429 that is a spend limit, not a rate limit: never waited out in place; every AnyAPI call paused until the next UTC day as for a 402 (HTTP 429 in its why); the next call sends nothing",
+  "cell" in bill429 && bill429.cell.status === "needs_key" &&
+    /^AnyAPI calls are paused until 00:00 UTC: the balance or the key's spend limit is used up \(HTTP 429 spend_limit_reached\)$/.test(bill429.cell.note ?? "") &&
+    same(slept, []) && "cell" in after429 && isAnyApiPauseNote(after429.cell.note) && standin.state.requests.length === 1 && anyApiPauseNow()?.kind === "balance",
+  JSON.stringify({ bill429, after429, pause: anyApiPauseNow() }));
+NOW = Date.parse("2026-12-19T00:00:30Z");
+const probe429 = await run("search", q);
+check("... the next day's first call meets a quota 429: paused again until the day after, never lifted",
+  "cell" in probe429 && /^AnyAPI calls are paused until 00:00 UTC: .*\(HTTP 429 quota_exceeded\)$/.test(probe429.cell.note ?? "") &&
+    standin.state.requests.length === 2 && anyApiPauseNow()?.until === Date.parse("2026-12-20T00:00:00Z") && same(slept, []),
+  JSON.stringify({ probe429, pause: anyApiPauseNow() }));
+
 fresh({ prices: { page: 0.00248 } });
 const rDear = await run("page", { page: fb("zqxfb.shine.northfield") });
 const rSearchMeanwhile = await run("search", q);
@@ -340,9 +476,35 @@ check("no answer (a reset, a timeout): an error the row tries again, with no HTT
   "cell" in rDrop && rDrop.cell.status === "error" && rDrop.cell.retryable === true && rDrop.cell.run.http_status === null && "cell" in rTimeout && rTimeout.cell.run.http_status === null,
   JSON.stringify({ rDrop, rTimeout }));
 const guarded = await FACEBOOK_ACTIONS.anyapi_google_search.run({
-  inputs: { query: q.query }, env: ENV, db: fakeDb({ lost: 2 }), settings: settings(), row: { id: 7 }, column: { key: "facebook_search" },
+  inputs: { query: q.query, company: "Zqxfb Shine Cleaning" }, env: ENV, db: fakeDb({ lost: 2 }), settings: settings(), row: { id: 7 }, column: { key: "facebook_search" },
 });
 check("... and after 2 such sends the cell is not sent again until a person re-runs it", guarded.status === "error" && /Sent 2 times with no answer/.test(guarded.note ?? "") && standin.state.requests.length === 2);
+
+fresh({ faults: [{ api: "page", nth: 1, timeout: true, ran: true }] });
+const pageIn = { page: fb("zqxfb.shine.northfield") };
+const lostDb = fakeDb();
+const lostRun = await run("page", pageIn, { db: lostDb });
+const retryDb = fakeDb({ lost: 1 });
+const replayCell = await FACEBOOK_ACTIONS.anyapi_page_contact.run({ inputs: pageIn, env: ENV, db: retryDb, settings: settings(), row: { id: 7 }, column: { key: "facebook_page_contact" } });
+check("a send AnyAPI ran and billed whose answer was lost (a timeout): nothing counted then; the row's retry, replayed, counts that send's charge, once",
+  "cell" in lostRun && lostRun.cell.run.http_status === null && same(lostDb.usd, []) && standin.state.billed === 0.0008 &&
+    replayCell.status === "done" && replayCell.value?.replayed === true && replayCell.value?.cost_usd === 0.0008 && same(retryDb.usd, [0.0008]) &&
+    /replayed: the lost send's \$0\.0008 counted now/.test(replayCell.note ?? "") && replayCell.run?.response?.lost_send_counted === true,
+  JSON.stringify({ lostRun: "cell" in lostRun ? lostRun.cell.note : lostRun, note: replayCell.note, value: replayCell.value, usd: retryDb.usd }));
+const otherRowDb = fakeDb();
+const otherRow = await FACEBOOK_ACTIONS.anyapi_page_contact.run({ inputs: pageIn, env: ENV, db: otherRowDb, settings: settings(), row: { id: 8 }, column: { key: "facebook_page_contact" } });
+check("... a replay with no lost send before it (another row's read of the same page) counts nothing",
+  otherRow.value?.replayed === true && otherRow.value?.cost_usd === 0 && same(otherRowDb.usd, []) && standin.state.billed === 0.0008 && otherRow.run?.response?.lost_send_counted === undefined,
+  JSON.stringify({ value: otherRow.value, usd: otherRowDb.usd }));
+fresh({ faults: [{ api: "search", nth: 1, timeout: true }] });
+const neverRan = await run("search", q);
+const sentAgainDb = fakeDb({ lost: 1 });
+const sentAgain = await FACEBOOK_ACTIONS.anyapi_google_search.run({
+  inputs: { query: q.query, company: "Zqxfb Shine Cleaning" }, env: ENV, db: sentAgainDb, settings: settings(), row: { id: 7 }, column: { key: "facebook_search" },
+});
+check("... a lost send AnyAPI never ran: the retry is a new call, counted once as any answer is",
+  "cell" in neverRan && sentAgain.status === "done" && sentAgain.value?.cost_usd === 0.00044 && same(sentAgainDb.usd, [0.00044]) && standin.state.billed === 0.00044,
+  JSON.stringify({ sentAgain: sentAgain.value, usd: sentAgainDb.usd }));
 
 fresh();
 const dbZero = fakeDb();
@@ -425,6 +587,15 @@ for (const v of notEligible) ne.push(await pass(v));
 check("rows not eligible (rules, never contact or people held, a held inbox, a first general email, a duplicate, no city, C#36 wrote an address): every step skipped, no request",
   ne.every((p) => FACEBOOK_COLUMN_KEYS.every((k) => p.cell(k)?.status === "skipped" && p.cell(k)?.note === "Run condition not met") && p.sent.length === 0),
   JSON.stringify(ne.map((p) => p.cell("facebook_link")?.note)));
+const nameless = [];
+for (const v of [base({ company: undefined }), base({ company: "   " })]) nameless.push(await pass(v));
+const legalOnly = await pass(base({ company: "The Company LLC" }));
+const placeholder = await pass(base({ company: "N/A" }));
+check("rows with no usable name never send a search: no name (the search's run condition), only legal words or a placeholder (the step sends nothing); the outcome what it was",
+  nameless.every((p) => p.cell("facebook_search")?.status === "skipped" && p.cell("facebook_search")?.note === "Run condition not met") &&
+    [legalOnly, placeholder].every((p) => p.cell("facebook_search")?.status === "empty" && /^No usable company name \('.+'\) to search with, so nothing was sent/.test(p.cell("facebook_search")?.note ?? "")) &&
+    [...nameless, legalOnly, placeholder].every((p) => p.sent.length === 0 && p.cell("facebook_page")?.status === "skipped" && outcomeOf(p) === "No general email found"),
+  JSON.stringify([...nameless, legalOnly, placeholder].map((p) => [p.cell("facebook_search")?.status, p.cell("facebook_search")?.note, outcomeOf(p), p.sent.length])));
 
 fresh();
 const listingRow = base({ company: "Zqxfb Listing Cleaners", website: fb("zqxfb.listing.page"), use_website: undefined, use_domain: undefined, check_if_url_is_valid: undefined, source: "Google Maps", phone: "+1 217-555-0100" });
@@ -493,6 +664,27 @@ check("... on the business's own site: the link naming the company is used, no s
   onOwn.cell("facebook_link")?.value?.source === "site" && onOwn.cell("facebook_link")?.value?.url === fb("zqxfb.shine.northfield") &&
     onOwn.sent.map((r) => r.api).join() === "facebook.page_contact",
   JSON.stringify({ link: onOwn.cell("facebook_link"), sent: onOwn.sent.map((r) => r.api) }));
+fresh();
+/** Row 52's two page reads of its site: C#31's found the location's link; C#32's, seconds later, found none (its read failed: a timeout, a 403). */
+const twoReads = () => {
+  const d = fakeDb();
+  d.runs.push({ row_id: 52, column_key: "email_extraction_claygent", request: { pages: { start: "https://zqxfb-shine.example/", facebook: [fb("zqxfb.shine.northfield")] } } });
+  d.runs.push({ row_id: 52, column_key: "email_extraction_claygent_2", request: { pages: { start: "https://zqxfb-shine.example/", facebook: [] } } });
+  return d;
+};
+const failedSecond = await pass(base(), { db: twoReads(), rowId: 52 });
+check("two page reads, the newer finding no Facebook link: the older read's link is used, and no search is paid for",
+  failedSecond.cell("facebook_link")?.value?.source === "site" && failedSecond.cell("facebook_link")?.value?.url === fb("zqxfb.shine.northfield") &&
+    failedSecond.sent.map((r) => r.api).join() === "facebook.page_contact",
+  JSON.stringify({ link: failedSecond.cell("facebook_link"), sent: failedSecond.sent.map((r) => r.api) }));
+fresh();
+const foundNoneDb = fakeDb();
+foundNoneDb.runs.push({ row_id: 53, column_key: "email_extraction_claygent_2", request: { pages: { start: "https://zqxfb-shine.example/", facebook: [] } } });
+const foundNone = await pass(base(), { db: foundNoneDb, rowId: 53 });
+check("... a read that found none and no other: its site's pages hold no Facebook page link, and the search runs",
+  foundNone.cell("facebook_link")?.status === "empty" && /its site's pages hold no Facebook page link/.test(foundNone.cell("facebook_link")?.note ?? "") &&
+    foundNone.sent[0]?.api === "google.search",
+  foundNone.cell("facebook_link")?.note);
 setFacebookDeps({});
 
 fresh();
