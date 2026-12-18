@@ -9822,9 +9822,11 @@ and changes no outcome.
   5. **Go 4: the AnyAPI key**, by the account holder (we never see or type it): the old key deleted, a new "Run APIs"
      key with a daily spend limit (about $1 a day for a pilot) and response retention set to none, saved as
      `ANYAPI_API_KEY` on the enrich-worker. Check `keys.ANYAPI_API_KEY` true; still no call (switch off, cap 0).
-  6. **Go 5: the pilot client's tables:** `scripts/recompile-pipeline-tables.mjs --client=<TAG>` dry run (the six
-     columns added, nothing refused; it also proves C#36's instance compiles on the real originals), then `--apply`
-     (it waits for a worker listing `facebook_emails`).
+  6. **Go 5: the pilot client's tables:** `scripts/recompile-pipeline-tables.mjs --kinds=companies --client=<TAG>` dry
+     run (the six columns added, nothing refused; it also proves C#36's instance compiles on the real originals), then
+     `--apply --kinds=companies --client=<TAG>` (it waits for a worker listing `facebook_emails`). The six columns are
+     all in the Companies table; a run of all three is refused while the client's People table lags (C6/C7's "The
+     People tables' lag").
   7. **Go 6: the cap:** "AnyAPI" in the sheet's paid calls a day, 20 for the first day, then a working number.
   8. **Go 7: the switch for that client**, after the owner's written yes on the Facebook terms question: "Facebook
      emails" on, the client listed. On the first day read the first run records (HTTP status and lane); before the

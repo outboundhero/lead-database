@@ -2959,7 +2959,7 @@ async function partH5() {
   const { companies: kc, inboxes: ki, people: kp } = tables[KINDS_CLIENT];
   const run = (...args) => cli("recompile-pipeline-tables.mjs", [`--client=${KINDS_CLIENT}`, ...args]);
   const column = (tableId, key) => one(`SELECT key, formula, inputs, run_if, description FROM enrich_columns WHERE table_id = $1 AND key = $2`, [tableId, key]);
-  await heartbeat(BOTH_CAPS);
+  await heartbeat(RECOMPILE_CAPS);
   const setup = run("--apply"); // the tables as the command compiles them (its settings read from the database)
   const fresh = run();
   const lagging = ["reoon_validation", "find_work_email_findymail"];
@@ -3025,6 +3025,8 @@ async function partH5() {
   await heartbeat([COMPANY_RECORDS_CAPABILITY]);
   const noRule = run("--kinds=companies", "--apply");
   await heartbeat(BOTH_CAPS);
+  const noFacebook = run("--kinds=companies", "--apply");
+  await heartbeat(RECOMPILE_CAPS);
   const cpBefore = await storedCompanyPipeline();
   await storeCompanyPipeline({ bulk_write_limit_gib: 1 });
   const tight = run("--kinds=companies", "--apply");
@@ -3032,8 +3034,11 @@ async function partH5() {
   check("--kinds=companies --apply keeps the guards: it refuses while the worker running doesn't list general_search, and at or over the bulk write limit, writing nothing",
     noRule.code === 2 && /does not list general_search/.test(noRule.out) && tight.code === 2 && /at or over the limit of 1 GiB/.test(tight.out) &&
       !(await column(kc, "duplicate_of")) && (await untouched()), `${noRule.out}\n${tight.out}`);
+  check("... and while it lists both but not facebook_emails (C8: the Facebook steps the recompile adds), whatever the kinds",
+    noFacebook.code === 2 && /does not list facebook_emails, so it would not run the Facebook steps/.test(noFacebook.out) &&
+      !(await column(kc, "duplicate_of")) && (await untouched()), noFacebook.out);
 
-  await heartbeat(BOTH_CAPS);
+  await heartbeat(RECOMPILE_CAPS);
   const applied = run("--kinds=companies", "--apply");
   const after = await tableState(kc);
   check("--kinds=companies --apply: the Companies table gets the 'Duplicate of' column, the Clay inputs, the Outcome's line and the free step's inputs",
