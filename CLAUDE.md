@@ -3556,29 +3556,40 @@ matched nobody. Since 162 every path reads a city in its state the same way:
     bytes and 300 values each; a place's two names may fall in two groups, each
     its own search). The places left out are cut whole, in the rules' order, at
     300 names (both names or neither), and `excludeLocations.sent` and the "Only
-    the first N of M excluded places are sent" note count places. The LinkedIn
-    excluded-places blocker measures every name and says so ("(N names: a place
-    AI Ark is sent under two names counts twice)"). Clay's query length is measured
-    on the text with both names, and a city's names stay in one query when the
-    places are split.
+    the first N of M excluded places are sent" note count places (the Companies
+    pull panel's "Places left out" row gives the limit as 300 names, a place sent
+    under two names counting twice). The LinkedIn excluded-places blocker
+    measures every name and says so ("(N names: a place AI Ark is sent under two
+    names counts twice)"). Clay's query length is measured on the text with both
+    names, and a city's names stay in one query when the places are split.
   - *What people see:* places are counted and listed by entry (`report.locations`,
     `placeLists`, the Clay plan's places), and a note says it in plain words
     (`bothNamesNote`): `"New York City, New York" also goes out as "New York, New
     York", the way AI Ark often writes it: one place, searched or left out under
-    both names` (Clay's names the bare city). Report shapes are unchanged, and a
-    client with no such place gets the same answer as before (test-companies A2's
-    hashes).
+    both names` (Clay's names the bare city). Report shapes are unchanged. A
+    client with no such place sends byte for byte the same requests as before
+    (test-companies A2's hashes); only the "Only the first N of M excluded places
+    are sent" note changed, and is more accurate: M counts distinct places
+    (before, the entries placed, repeats included), and the note shows only when a
+    place is really cut (before, whenever those entries passed 300).
+    `excludeLocations.total` still counts repeats.
   - *Unchanged:* the matching. `cityKeyIn`, `placeKeyOf`, `resolveOffice`,
     `judgePlace` (client_area, client_office) and the registry copy
     (`companyMatch`) already read both names as one place. `companyMatch` still
-    keys the first 300 places left out, so with more than 299 of them and New
-    York City among the first 300 the free copy may leave out one place more than
-    the search did.
+    keys the first 300 places left out, while a search cut at 300 names takes one
+    place fewer for each place among them that goes out under two names, so the
+    free copy may leave out one place more than the search did, or two with both
+    New York City and The Bronx among them.
   - *Spend:* a search may match more people or companies; a pull still buys at
     most its size under its brake (AI Ark: `brakeFor`, `companySpendCeiling`;
     Clay: the pull's size and the allowance), and a count costs one AI Ark credit
     a search, where a second name can add a search by pushing a group past 950
-    bytes. A Clay count reads every match up to its check-in and ceiling.
+    bytes. A LinkedIn people run's Look reads paid Preview pages (1 credit a page)
+    up to `pages_per_search` a search, so more matches can buy more Look pages,
+    and the searches a second name can add are read the same way
+    (`peopleSpendCeiling` rises by `pages_per_search` for each; a client run's
+    step stays inside its budget by buying fewer people). A Clay count reads every
+    match up to its check-in and ceiling.
   - *Tests:* test-aiark A1c, test-companies A1c and A6, test-linkedin A6,
     test-clay Q5a (these checks read no database).
 - **Existing leads** are not re-read (the cron takes only leads with no state

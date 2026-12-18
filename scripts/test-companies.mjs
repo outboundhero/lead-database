@@ -603,6 +603,9 @@ async function partA(geo) {
     nyOutSent.length === 300 && nyOutSent.slice(0, 2).join("|") === "New York City, New York|New York, New York" &&
       JSON.stringify(nyOut.report.excludeLocations) === JSON.stringify({ total: 450, sent: 299 }) &&
       nyOut.notes.includes("Only the first 299 of 450 excluded places are sent; all are re-checked after the pull."), JSON.stringify(nyOut.report.excludeLocations));
+  check("  … the pull panel's \"Places left out\" row gives AI Ark's limit in names (300), not the places sent",
+    pullSrc.includes("const EXCLUDE_NAMES_MAX = 300;") && !pullSrc.includes("(a search takes at most ${fmt(sentOut)})") &&
+      pullSrc.includes("sent (a search takes at most ${fmt(EXCLUDE_NAMES_MAX)} names: a place AI Ark is sent under two names counts twice)`"));
 
   section("A2. People requests send the same bytes as before the refactor (cleaning ones with the competitors list since 2026-11-21)");
   for (const [i, f] of A2_FIXTURES.entries()) {

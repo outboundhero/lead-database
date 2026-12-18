@@ -46,6 +46,7 @@ const usd = (n: number) => n.toLocaleString("en-US", { style: "currency", curren
 const bandText = (b: EmployeeBand) => (b.end ? `${fmt(b.start ?? 1)} to ${fmt(b.end)}` : `${fmt(b.start ?? 1)}+`);
 
 const PER_COMPANY = 0.1; // AI Ark credits per company returned
+const EXCLUDE_NAMES_MAX = 300; // names one AI Ark search can leave out (ARRAY_MAX); a place sent under two names takes two
 // The worst case of a company's paid steps, from the settings: the website
 // search and the two email searches, each at its model's prices and its most
 // tool calls, and the Reoon checks (AI Ark's own email, then each general
@@ -404,7 +405,9 @@ export function PlanCard({ tag, setup }: { tag: string; setup: CompaniesSetup })
           <Row label="Places left out">
             {out.length ? (
               <>
-                {sentOut < out.length ? `${fmt(sentOut)} of ${fmt(out.length)} sent (a search takes at most ${fmt(sentOut)})` : fmt(out.length)}
+                {sentOut < out.length
+                  ? `${fmt(sentOut)} of ${fmt(out.length)} sent (a search takes at most ${fmt(EXCLUDE_NAMES_MAX)} names: a place AI Ark is sent under two names counts twice)`
+                  : fmt(out.length)}
                 <FullList items={out} />
               </>
             ) : (
