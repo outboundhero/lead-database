@@ -30,10 +30,16 @@
 //     counts' own switch and client list on top (countSwitchRefusal:
 //     clay_search.count.enabled and .tags, off with no client until an admin
 //     switches counts on).
+//   A Clay add (C10 step 5, start.mjs startClayAdd: Add from the count): a
+//     worker whose heartbeat doesn't list clay_add (addWorkerRefusal), and the
+//     disk line in an add's words (addDiskRefusal). The switches are a
+//     count's (a pull's and the counts' own); Clay's pause and reserve don't
+//     apply, since an add asks Clay nothing.
 //
 // Plain JavaScript: the routes, the worker and the tests share it.
 
 import { normTag } from "../enrich/settings.mjs";
+import { diskGibOf } from "./add.mjs";
 import { pauseText, RESERVE_PCT, startRoom } from "./quota.mjs";
 
 /** The enrich-worker's capability for Clay searches (its heartbeat lists it once the Clay loop is in, phase 2). */
@@ -53,6 +59,14 @@ export const CLAY_AT_COMPANIES_CAPABILITY = "clay_at_companies";
  * are refused until then (start.mjs), so no older worker ever reads a count.
  */
 export const CLAY_COUNT_CAPABILITY = "clay_count";
+
+/**
+ * The enrich-worker's capability for Clay adds (C10 step 5, 166's clay_runs purpose 'add'): its heartbeat lists it once
+ * its Clay loop claims an add and writes a count's records as rows (no Clay call), paced by the rows its tables still
+ * have to work and paused at the disk line. An Add is refused until then (start.mjs startClayAdd), so no older worker
+ * ever reads an add (step 3's never claims one).
+ */
+export const CLAY_ADD_CAPABILITY = "clay_add";
 
 const fmt = (/** @type {number} */ n) => Number(n).toLocaleString("en-US");
 
@@ -185,6 +199,45 @@ export function countDiskRefusal(size, lineGib, what = "counted") {
   return {
     code: "disk_line",
     error: `Not ${what}: the database is nearly full (${total.toFixed(1)} GiB with its WAL, at or over the ${fmt(lineGib)} GiB line). A count keeps about 1.5 KB for each match (about 0.3 GB for 200,000), so counting waits until room is made.`,
+  };
+}
+
+/**
+ * Why the worker can't run a Clay add (C10 step 5), or null: its heartbeat must list clay_add. Checked after the
+ * worker's other checks (start.mjs addModeRefusal), so a worker that is off, or can't do Clay searches at all, is named
+ * as such first.
+ *
+ * @param {boolean} capable  the heartbeat lists CLAY_ADD_CAPABILITY (start.mjs clayWorkerView's add)
+ * @returns {{ code: "worker_add", error: string } | null}
+ */
+export function addWorkerRefusal(capable) {
+  if (capable === true) return null;
+  return {
+    code: "worker_add",
+    error: "The worker that is running can't add counted Clay records yet, so nothing was added. Deploy the latest worker first.",
+  };
+}
+
+/**
+ * Why a Clay add can't start for the disk, or null (C10 step 5): the database's size and its WAL, as a count's Start
+ * reads them, at or over clay_search.count.disk_line_gib. Every record added becomes a row with its cells, then its
+ * enrichment (about 75 kB a company, 67 kB a person, from one client's rows), so an add never starts past the line,
+ * nor when the size could not be read (never blind); the worker pauses an add going at the same line (add.mjs
+ * addDiskWait).
+ *
+ * @param {{ bytes: number | null, walBytes?: number | null } | null} size  start.mjs databaseSize's
+ * @param {number} lineGib  clay_search.count.disk_line_gib
+ * @returns {{ code: "disk_line" | "disk_unknown", error: string } | null}
+ */
+export function addDiskRefusal(size, lineGib) {
+  const gib = diskGibOf(size);
+  if (gib === null) {
+    return { code: "disk_unknown", error: "The database's size could not be read, so nothing was added: adding never starts blind to the disk. Try again in a minute." };
+  }
+  if (gib < lineGib) return null;
+  return {
+    code: "disk_line",
+    error: `Not added: the database is nearly full (${gib.toFixed(1)} GiB with its WAL, at or over the ${fmt(lineGib)} GiB line). Each record added becomes a row and then its enrichment, so adding waits until room is made.`,
   };
 }
 

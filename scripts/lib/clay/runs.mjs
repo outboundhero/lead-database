@@ -151,7 +151,40 @@
 // than clay_search.count.remake_max is not read again from the top (code
 // remake) unless a person continues. Continue (start.mjs continueClayRun) puts
 // a stopped count or pull back in the queue: this engine reads on from its
-// cursor. An add (step 5) is never claimed here.
+// cursor.
+//
+// Adds (C10 step 5; 166's purpose 'add', made by start.mjs startClayAdd: Add
+// from the count; add.mjs holds an add's numbers and words). The claim takes
+// an add as it takes a pull or a count, and its slice (advanceAdd) asks Clay
+// nothing: no client, no allowance, no pause. In this order: the switches
+// (the pipelines its kind needs and the Clay searches; off: it stops, saying
+// why. The counts' own switch is not one: as a count going reads on, an add
+// going reads on when counts are switched off, and Stop adding ends it); the
+// disk line (the database and its WAL at or over
+// clay_search.count.disk_line_gib, or a size it can't read: it waits, looking
+// again every 5 minutes); the rows its tables still have to work (held,
+// queued, running or waiting: 2,000 or more in the table it writes, or for
+// people in the Companies table, and it waits, looking again every minute);
+// either wait ends it done instead when nothing is left in its count's list
+// (its last slice took the rest, or a later pull or count took it); then the
+// next 500 records still in its count's list (counted, no row, its count the
+// last to see them), at most its size and the room, sorted again as a pull
+// sorts a page against the tables as they are now (a record a count only
+// listed is weighed again: already held, past the room, else written), and
+// written with a pull's one statement and no result read: rows and their
+// cells (companies queued, people held with the company row built free from
+// their job), which client got which record (each record taken leaves the
+// list: written with its row, or what it is now; not a sighting, so its times
+// seen are kept), the counters (fetched stays 0) and the cursor
+// (progress.taken), counted once by a page id, and written only while the add
+// is running and its claim is this slice's, so a Stop adding (a cancel), or a
+// claim another worker took over, before the write leaves the rest counted.
+// It ends done when its count's list has no more or it has taken its size
+// (Add N: N; Add all: what was left in the list at its Start, so records its
+// count lists later, by Keep counting or Continue, mostly wait for the next Add).
+// Its rows' clay_run is the add, whose filters keep its count's (the keyword
+// union every row's rule check reads). A failing slice backs off as a pull's
+// (6 tries), its wait dropped so the card shows the failure.
 //
 // Plain JavaScript: the worker and the tests share it.
 
@@ -171,8 +204,11 @@ import {
 } from "./query.mjs";
 import { lostPageStreak, pageAsk, pauseAfter402, pauseText, readClayQuota, recordPeriodQuota } from "./quota.mjs";
 import { claySwitchRefusal } from "./refusals.mjs";
-import { atCompaniesHeld, CLAY_LEASE_MIN, clayTableOf, companiesTableOf, heldDomains, heldPeople, heldPeopleAt } from "./start.mjs";
+import { atCompaniesHeld, CLAY_LEASE_MIN, clayTableOf, companiesTableOf, databaseSize, heldDomains, heldPeople, heldPeopleAt } from "./start.mjs";
 import { COUNT_ATTEMPTS, countAhead, countMost, countNumbersOf, countStopWords, isClayCount } from "./count.mjs";
+import {
+  ADD_DISK_LOOK_MS, ADD_LOOK_MS, ADD_OPEN_COUNT_MAX, ADD_OPEN_STATUSES, ADD_SLICE, addDiskWait, addRoom, addStopWords, isClayAdd,
+} from "./add.mjs";
 import { bareDomain } from "../enrich/domain.mjs";
 
 /** A slice holds its pull this long; a pull claimed longer ago is taken again (start.mjs keeps it, for Continue too). */
@@ -204,10 +240,10 @@ const backoffMs = (attempts) => Math.min(30_000 * 2 ** Math.max(0, attempts - 1)
 const text = (v) => (v == null ? "" : String(v).trim());
 const HAS_WORK = `q.status IN ('queued', 'running')`;
 /**
- * The rows this worker works (C10 step 3): pulls and counts. An add (step 5) is left for a worker that does adds. Read
+ * The rows this worker works: pulls, counts (C10 step 3) and adds (step 5; a worker before it never claimed one). Read
  * through to_jsonb, so before 166 (no purpose column) every row is a pull.
  */
-const WORKED = `coalesce(to_jsonb(q) ->> 'purpose', 'pull') IN ('pull', 'count')`;
+const WORKED = `coalesce(to_jsonb(q) ->> 'purpose', 'pull') IN ('pull', 'count', 'add')`;
 
 /**
  * A record a count only listed (C10 step 3): counted (new to the client), or a duplicate of one it counted (another
@@ -219,8 +255,8 @@ const LISTED_ONLY = (t) => `(${t}.outcome IN ('counted', 'duplicate') AND ${t}.r
 /** The same, as a prior record reads in a page's sort. */
 const listedOnly = (p) => (p?.outcome === "counted" || p?.outcome === "duplicate") && (p.row_id === null || p.row_id === undefined);
 
-/** "count" or "pull", in a log line. */
-const nounOf = (run) => (isClayCount(run) ? "count" : "pull");
+/** "count", "add" or "pull", in a log line. */
+const nounOf = (run) => (isClayCount(run) ? "count" : isClayAdd(run) ? "add" : "pull");
 
 /** A count as it stands in this slice (its counters and progress as written so far), for its numbers and words. */
 const countRow = (ctx) => ({ ...ctx.run, fetched: ctx.fetched, lost_results: ctx.lost, progress: ctx.progress, queries: ctx.queries });
@@ -415,7 +451,8 @@ async function release(ctx, { inMs = 0, attempts = 0, lastError = null } = {}) {
  * progress.stop_code: `code` for a stop (reserve: Clay's reserve; switch: a switch turned off; lost: answers lost in a
  * row; expired: its search expired too often), else its status (done, error, cancelled; a pull cancelled meanwhile:
  * cancelled). A manager's pull's people step reads it (client-runs/pull.mjs clayEndCode): run 2 never follows a run 1
- * that stopped at the reserve or on a switch, and never needs the words to tell.
+ * that stopped at the reserve or on a switch, and never needs the words to tell. An add's delivery (C10 step 5)
+ * received the records it took from its count's list (it reads no Clay result).
  */
 async function finish(ctx, { status, stopReason = null, lastError = null, code = null }) {
   const { rows: [r] } = await ctx.pool.query(
@@ -426,10 +463,12 @@ async function finish(ctx, { status, stopReason = null, lastError = null, code =
             progress = $6::jsonb || jsonb_build_object('stop_code', CASE WHEN status = 'running' THEN $7::text ELSE status END),
             finished_at = coalesce(finished_at, now()), claim_token = NULL, claimed_at = NULL
       WHERE id = $1 AND claim_token = $2
-      RETURNING status, fetched, written, source_id, company_source_id, coalesce((progress ->> 'companies_made')::int, 0) AS companies_made`,
+      RETURNING status, fetched, written, source_id, company_source_id, coalesce((progress ->> 'companies_made')::int, 0) AS companies_made,
+                coalesce((progress ->> 'taken')::int, 0) AS taken`,
     [ctx.run.id, ctx.run.claim_token, status, stopReason, lastError, ctx.progress, code ?? status]
   );
-  if (r?.source_id) await ctx.pool.query(`UPDATE enrich_sources SET received = $2, created = $3 WHERE id = $1`, [r.source_id, r.fetched, r.written]);
+  const received = isClayAdd(ctx.run) ? r?.taken : r?.fetched;
+  if (r?.source_id) await ctx.pool.query(`UPDATE enrich_sources SET received = $2, created = $3 WHERE id = $1`, [r.source_id, received, r.written]);
   if (r?.company_source_id) await ctx.pool.query(`UPDATE enrich_sources SET received = $2, created = $2 WHERE id = $1`, [r.company_source_id, r.companies_made]);
   ctx.log?.(`${labelOf(ctx.run)} ${nounOf(ctx.run)} ${ctx.run.id.slice(0, 8)} (${ctx.run.client_tag}): ${r?.status ?? "?"}${stopReason ? `: ${stopReason}` : ""}${lastError ? ` (${lastError})` : ""}`);
   return r?.status;
@@ -505,24 +544,30 @@ function atEndReason(ctx, why) {
 // lead run started) it writes the run's id on the rows it inserts. A record a
 // count only listed (LISTED_ONLY: counted or a duplicate, no row), weighed again, takes what
 // this pull did with it (written, with its row; or already held).
-const writeSql = (stamp) => `
-  WITH st AS (
-    SELECT status, claim_token = $2 AS held, (progress->>'last_page') IS NOT DISTINCT FROM $7::text AS repeat
-      FROM clay_runs WHERE id = $1 FOR UPDATE
-  ), x AS (
-    SELECT * FROM jsonb_to_recordset($5::jsonb)
-           AS x(clay_id text, row_key text, search text, cells jsonb, record jsonb, name text, domain text, linkedin_key text,
-                company_key text, outcome text)
-  ), r AS (
-    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text${stamp ? ", client_run_id" : ""})
-    SELECT $3::uuid, $4::uuid, x.row_key, x.search${stamp ? ", $16::uuid" : ""} FROM x WHERE x.outcome = 'written'
-    ON CONFLICT (table_id, row_key) DO NOTHING
-    RETURNING id, row_key
-  ), c AS (
-    INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display)
-    SELECT r.id, kv.key, $3::uuid, 'done', to_jsonb(kv.value), left(kv.value, 300)
-      FROM r JOIN x ON x.row_key = r.row_key CROSS JOIN LATERAL jsonb_each_text(x.cells) AS kv
-    RETURNING 1
+//
+// An add's (C10 step 5, `add`): the same statement, writing only while the add
+// is running and its claim is still this slice's (st.live: a Stop adding that
+// lands before it, or a claim another worker took over or took and let go
+// meanwhile, leaves the rest counted: no row, no record off the list, no
+// counter, no cursor; a pull writes a page even then, since Clay charged for
+// it, but an add loses nothing by not writing), with no registry write (its
+// count registered the records) and a record it takes kept as seen as it was
+// (an add is no sighting: its times seen and when last seen unchanged). Its
+// fetched and lost are 0 (no Clay result is read), a page written before
+// (repeat) keeps the progress it wrote then, and it answers the progress kept
+// (unchanged when it wrote nothing).
+const addParts = (add) => ({
+  live: add ? ", status = 'running' AND coalesce(claim_token = $2, false) AS live" : "",
+  only: add ? " AND (SELECT live FROM st)" : "",
+  none: add ? "(SELECT repeat FROM st) OR NOT (SELECT live FROM st)" : "(SELECT repeat FROM st)",
+  seen: add ? "seen_count = clay_client_records.seen_count, last_seen_at = clay_client_records.last_seen_at" : "seen_count = clay_client_records.seen_count + 1, last_seen_at = now()",
+  progressOk: add ? " AND (SELECT live FROM st) AND NOT (SELECT repeat FROM st)" : "",
+});
+const writeSql = (stamp, { add = false } = {}) => {
+  const a = addParts(add);
+  const g = add
+    ? ""
+    : `
   ), g AS (
     INSERT INTO clay_records (kind, clay_id, demo, name, domain, linkedin_key, record, first_run_id)
     SELECT $13, x.clay_id, $6::boolean, x.name, x.domain, x.linkedin_key, x.record, $1::uuid FROM x
@@ -531,16 +576,34 @@ const writeSql = (stamp) => `
       SET seen_count = clay_records.seen_count + 1, last_seen_at = now(), record = EXCLUDED.record,
           name = coalesce(EXCLUDED.name, clay_records.name), domain = coalesce(EXCLUDED.domain, clay_records.domain),
           linkedin_key = coalesce(EXCLUDED.linkedin_key, clay_records.linkedin_key)
-    RETURNING 1
+    RETURNING 1`;
+  return `
+  WITH st AS (
+    SELECT status, claim_token = $2 AS held, (progress->>'last_page') IS NOT DISTINCT FROM $7::text AS repeat${a.live}
+      FROM clay_runs WHERE id = $1 FOR UPDATE
+  ), x AS (
+    SELECT * FROM jsonb_to_recordset($5::jsonb)
+           AS x(clay_id text, row_key text, search text, cells jsonb, record jsonb, name text, domain text, linkedin_key text,
+                company_key text, outcome text)
+  ), r AS (
+    INSERT INTO enrich_rows (table_id, source_id, row_key, search_text${stamp ? ", client_run_id" : ""})
+    SELECT $3::uuid, $4::uuid, x.row_key, x.search${stamp ? ", $16::uuid" : ""} FROM x WHERE x.outcome = 'written'${a.only}
+    ON CONFLICT (table_id, row_key) DO NOTHING
+    RETURNING id, row_key
+  ), c AS (
+    INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display)
+    SELECT r.id, kv.key, $3::uuid, 'done', to_jsonb(kv.value), left(kv.value, 300)
+      FROM r JOIN x ON x.row_key = r.row_key CROSS JOIN LATERAL jsonb_each_text(x.cells) AS kv
+    RETURNING 1${g}
   ), k AS (
     INSERT INTO clay_client_records (client_tag, kind, clay_id, demo, first_run_id, last_run_id, row_id, outcome, domain, linkedin_key, company_key)
     SELECT $14, $13, x.clay_id, $6::boolean, $1::uuid, $1::uuid, r.id,
            CASE WHEN r.id IS NOT NULL THEN 'written' WHEN x.outcome = 'written' THEN 'already_held' ELSE x.outcome END,
            x.domain, x.linkedin_key, x.company_key
       FROM x LEFT JOIN r ON r.row_key = x.row_key
-     WHERE NOT (SELECT repeat FROM st)
+     WHERE NOT (SELECT repeat FROM st)${a.only}
     ON CONFLICT (client_tag, kind, clay_id, demo) DO UPDATE
-      SET last_run_id = EXCLUDED.last_run_id, seen_count = clay_client_records.seen_count + 1, last_seen_at = now(),
+      SET last_run_id = EXCLUDED.last_run_id, ${a.seen},
           row_id = coalesce(clay_client_records.row_id, EXCLUDED.row_id),
           outcome = CASE WHEN ${LISTED_ONLY("clay_client_records")} THEN EXCLUDED.outcome ELSE clay_client_records.outcome END,
           domain = coalesce(clay_client_records.domain, EXCLUDED.domain),
@@ -549,23 +612,26 @@ const writeSql = (stamp) => `
     RETURNING 1
   ), u AS (
     UPDATE clay_runs q
-       SET fetched = q.fetched + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $8::int END,
+       SET fetched = q.fetched + CASE WHEN ${a.none} THEN 0 ELSE $8::int END,
            written = q.written + (SELECT count(*) FROM r)::int,
-           already_held = q.already_held + CASE WHEN (SELECT repeat FROM st) THEN 0
+           already_held = q.already_held + CASE WHEN ${a.none} THEN 0
                             ELSE $9::int + ((SELECT count(*) FROM x WHERE x.outcome = 'written') - (SELECT count(*) FROM r))::int END,
-           seen_before = q.seen_before + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $10::int END,
-           skipped = q.skipped + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $11::int END,
-           lost_results = q.lost_results + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $12::int END,
-           progress = CASE WHEN (SELECT held FROM st) THEN $15::jsonb ELSE q.progress END,
+           seen_before = q.seen_before + CASE WHEN ${a.none} THEN 0 ELSE $10::int END,
+           skipped = q.skipped + CASE WHEN ${a.none} THEN 0 ELSE $11::int END,
+           lost_results = q.lost_results + CASE WHEN ${a.none} THEN 0 ELSE $12::int END,
+           progress = CASE WHEN (SELECT held FROM st)${a.progressOk} THEN $15::jsonb ELSE q.progress END,
            claimed_at = CASE WHEN q.claim_token = $2 THEN now() ELSE q.claimed_at END
      WHERE q.id = $1
-    RETURNING q.fetched, q.written, q.lost_results
+    RETURNING q.fetched, q.written, q.lost_results${add ? ", q.progress" : ""}
   )
   SELECT (SELECT held FROM st) AS held, (SELECT status FROM st) AS status, (SELECT repeat FROM st) AS repeat,
-         (SELECT count(*) FROM r)::int AS inserted, (SELECT count(*) FROM g)::int AS registered,
-         (SELECT fetched FROM u) AS fetched, (SELECT written FROM u) AS written, (SELECT lost_results FROM u) AS lost`;
+         (SELECT count(*) FROM r)::int AS inserted, ${add ? "0" : "(SELECT count(*) FROM g)::int"} AS registered,
+         (SELECT fetched FROM u) AS fetched, (SELECT written FROM u) AS written, (SELECT lost_results FROM u) AS lost${add ? ",\n         (SELECT progress FROM u) AS progress" : ""}`;
+};
 const WRITE_SQL = writeSql(false);
 const WRITE_SQL_STAMPED = writeSql(true);
+/** An add's companies (C10 step 5): never stamped (no lead run makes an add). */
+const WRITE_ADD_SQL = writeSql(false, { add: true });
 
 // A people page, one statement: the company rows the page's people need and the
 // client lacks (built from their jobs; co), each person's company row (theirs
@@ -588,7 +654,14 @@ const WRITE_SQL_STAMPED = writeSql(true);
 // is), and nothing on a page written before (repeat). How many were marked,
 // found and settled is added to progress.at; a page written before keeps the
 // progress it wrote then.
-const writePeopleSql = (stamp, at = false) => {
+//
+// An add's people (C10 step 5, `add`): run 1's statement with the changes the
+// companies' one makes for an add (writeSql): written only while the add is
+// running and its claim is this slice's (its company rows too), no registry
+// write, the records' times seen kept, and a page written before keeping the
+// progress it wrote then.
+const writePeopleSql = (stamp, at = false, { add = false } = {}) => {
+  const a = addParts(add);
   const weighed = `(clay_client_records.outcome IN (${REWEIGHED_SQL}) OR ${LISTED_ONLY("clay_client_records")})`;
   const rekeyed = (col) =>
     `CASE WHEN ${weighed} AND EXCLUDED.outcome = 'written'
@@ -631,19 +704,19 @@ const writePeopleSql = (stamp, at = false) => {
                                           ${counted("asked", "SELECT count(*) FROM ak WHERE ak.marked")}),
                                           ${counted("found", "SELECT count(*) FROM ak WHERE ak.found")}),
                                           ${counted("settled", "SELECT count(*) FROM ak WHERE ak.settled")}) END`
-    : `CASE WHEN (SELECT held FROM st)
+    : `CASE WHEN (SELECT held FROM st)${a.progressOk}
                            THEN jsonb_set($15::jsonb, '{companies_made}',
                                           to_jsonb(coalesce(($15::jsonb ->> 'companies_made')::int, 0) + (SELECT count(*) FROM rc)::int))
                            ELSE q.progress END`;
   return `
   WITH st AS (
-    SELECT status, claim_token = $2 AS held, (progress->>'last_page') IS NOT DISTINCT FROM $7::text AS repeat
+    SELECT status, claim_token = $2 AS held, (progress->>'last_page') IS NOT DISTINCT FROM $7::text AS repeat${a.live}
       FROM clay_runs WHERE id = $1 FOR UPDATE
   ), co AS (
     SELECT * FROM jsonb_to_recordset($16::jsonb) AS co(row_key text, search text, cells jsonb)
   ), rc AS (
     INSERT INTO enrich_rows (table_id, source_id, row_key, search_text${stamp ? ", client_run_id" : ""})
-    SELECT $17::uuid, $18::uuid, co.row_key, co.search${stamp ? ", $20::uuid" : ""} FROM co
+    SELECT $17::uuid, $18::uuid, co.row_key, co.search${stamp ? ", $20::uuid" : ""} FROM co${add ? " WHERE (SELECT live FROM st)" : ""}
     ON CONFLICT (table_id, row_key) DO NOTHING
     RETURNING id, row_key
   ), cc AS (
@@ -661,7 +734,7 @@ const writePeopleSql = (stamp, at = false) => {
                 company_key text, name_key text, company_row_id bigint, company_row_key text, outcome text)
   ), r AS (
     INSERT INTO enrich_rows (table_id, source_id, row_key, search_text, run_status${stamp ? ", client_run_id" : ""})
-    SELECT $3::uuid, $4::uuid, x.row_key, x.search, 'held'${stamp ? ", $20::uuid" : ""} FROM x WHERE x.outcome = 'written' AND x.co_id IS NOT NULL
+    SELECT $3::uuid, $4::uuid, x.row_key, x.search, 'held'${stamp ? ", $20::uuid" : ""} FROM x WHERE x.outcome = 'written' AND x.co_id IS NOT NULL${a.only}
     ON CONFLICT (table_id, row_key) DO NOTHING
     RETURNING id, row_key
   ), c AS (
@@ -670,7 +743,7 @@ const writePeopleSql = (stamp, at = false) => {
            left(CASE WHEN jsonb_typeof(kv.value) = 'string' THEN kv.value #>> '{}' ELSE coalesce(kv.value ->> 'name', kv.value::text) END, 300)
       FROM r JOIN x ON x.row_key = r.row_key
       CROSS JOIN LATERAL jsonb_each(x.cells || jsonb_build_object('company_row', x.co_id::text)) AS kv
-    RETURNING 1
+    RETURNING 1${add ? "" : `
   ), g AS (
     INSERT INTO clay_records (kind, clay_id, demo, name, domain, linkedin_key, record, first_run_id)
     SELECT $13, x.clay_id, $6::boolean, x.name, x.domain, x.linkedin_key, x.record, $1::uuid FROM x
@@ -679,16 +752,16 @@ const writePeopleSql = (stamp, at = false) => {
       SET seen_count = clay_records.seen_count + 1, last_seen_at = now(), record = EXCLUDED.record,
           name = coalesce(EXCLUDED.name, clay_records.name), domain = coalesce(EXCLUDED.domain, clay_records.domain),
           linkedin_key = coalesce(EXCLUDED.linkedin_key, clay_records.linkedin_key)
-    RETURNING 1
+    RETURNING 1`}
   ), k AS (
     INSERT INTO clay_client_records (client_tag, kind, clay_id, demo, first_run_id, last_run_id, row_id, outcome, domain, linkedin_key, company_key, name_key)
     SELECT $14, $13, x.clay_id, $6::boolean, $1::uuid, $1::uuid, r.id,
            CASE WHEN r.id IS NOT NULL THEN 'written' WHEN x.outcome = 'written' THEN 'already_held' ELSE x.outcome END,
            x.domain, x.linkedin_key, x.company_key, x.name_key
       FROM x LEFT JOIN r ON r.row_key = x.row_key
-     WHERE NOT (SELECT repeat FROM st)
+     WHERE NOT (SELECT repeat FROM st)${a.only}
     ON CONFLICT (client_tag, kind, clay_id, demo) DO UPDATE
-      SET last_run_id = EXCLUDED.last_run_id, seen_count = clay_client_records.seen_count + 1, last_seen_at = now(),
+      SET last_run_id = EXCLUDED.last_run_id, ${a.seen},
           row_id = coalesce(clay_client_records.row_id, EXCLUDED.row_id),
           -- Not written before (past the room, at another company than the one asked about, with no company, or only
           -- listed by a count) and weighed again now: what this pull did with it; written now, the keys of the row it
@@ -701,21 +774,21 @@ const writePeopleSql = (stamp, at = false) => {
     RETURNING 1${at ? asks : ""}
   ), u AS (
     UPDATE clay_runs q
-       SET fetched = q.fetched + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $8::int END,
+       SET fetched = q.fetched + CASE WHEN ${a.none} THEN 0 ELSE $8::int END,
            written = q.written + (SELECT count(*) FROM r)::int,
-           already_held = q.already_held + CASE WHEN (SELECT repeat FROM st) THEN 0
+           already_held = q.already_held + CASE WHEN ${a.none} THEN 0
                             ELSE $9::int + ((SELECT count(*) FROM x WHERE x.outcome = 'written') - (SELECT count(*) FROM r))::int END,
-           seen_before = q.seen_before + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $10::int END,
-           over_room = q.over_room + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $19::int END,
-           skipped = q.skipped + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $11::int END,
-           lost_results = q.lost_results + CASE WHEN (SELECT repeat FROM st) THEN 0 ELSE $12::int END,
+           seen_before = q.seen_before + CASE WHEN ${a.none} THEN 0 ELSE $10::int END,
+           over_room = q.over_room + CASE WHEN ${a.none} THEN 0 ELSE $19::int END,
+           skipped = q.skipped + CASE WHEN ${a.none} THEN 0 ELSE $11::int END,
+           lost_results = q.lost_results + CASE WHEN ${a.none} THEN 0 ELSE $12::int END,
            progress = ${progress},
            claimed_at = CASE WHEN q.claim_token = $2 THEN now() ELSE q.claimed_at END
      WHERE q.id = $1
     RETURNING q.fetched, q.written, q.lost_results, q.progress
   )
   SELECT (SELECT held FROM st) AS held, (SELECT status FROM st) AS status, (SELECT repeat FROM st) AS repeat,
-         (SELECT count(*) FROM r)::int AS inserted, (SELECT count(*) FROM g)::int AS registered, (SELECT count(*) FROM rc)::int AS companies,
+         (SELECT count(*) FROM r)::int AS inserted, ${add ? "0" : "(SELECT count(*) FROM g)::int"} AS registered, (SELECT count(*) FROM rc)::int AS companies,
          (SELECT fetched FROM u) AS fetched, (SELECT written FROM u) AS written, (SELECT lost_results FROM u) AS lost,
          (SELECT progress FROM u) AS progress`;
 };
@@ -723,6 +796,8 @@ const WRITE_PEOPLE_SQL = writePeopleSql(false);
 const WRITE_PEOPLE_SQL_STAMPED = writePeopleSql(true);
 const WRITE_PEOPLE_AT_SQL = writePeopleSql(false, true);
 const WRITE_PEOPLE_AT_SQL_STAMPED = writePeopleSql(true, true);
+/** An add's people (C10 step 5): run 1's people, never stamped. */
+const WRITE_PEOPLE_ADD_SQL = writePeopleSql(false, false, { add: true });
 
 // A count's page (C10 step 3), one statement for both kinds: the registry,
 // which client got which record (outcome counted, already_held, duplicate,
@@ -1243,11 +1318,13 @@ async function sortCompanies(ctx, data) {
 
 /**
  * Writes a page (retried; a page id makes a retry of a write that committed count once). Run 2's page also marks its
- * companies' asks rows (`marks`: [{ row_id, role }], writePeopleSql).
+ * companies' asks rows (`marks`: [{ row_id, role }], writePeopleSql). An add's slice (C10 step 5) is written as a
+ * page of a pull with no lead run (its add statements: only while it is running, no registry write).
  */
 async function writePage(ctx, args) {
   const people = ctx.run.kind === "people";
-  const at = people && atCompaniesPull(ctx.run);
+  const add = isClayAdd(ctx.run);
+  const at = people && !add && atCompaniesPull(ctx.run);
   const count = isClayCount(ctx.run);
   // A count's page (COUNT_SQL): its records, counters and cursor, no row (its records without a row's fields).
   const params = count
@@ -1264,20 +1341,23 @@ async function writePage(ctx, args) {
         ctx.run.id, ctx.run.claim_token, ctx.run.table_id, ctx.run.source_id, JSON.stringify(args.rows), ctx.run.mode === "demo", args.pageId,
         args.fetched, args.held, args.seenBefore, args.skipped, args.lost, ctx.run.kind, ctx.run.client_tag, JSON.stringify(args.progress),
         ...(people ? [JSON.stringify(args.companies ?? []), ctx.run.companies_table_id, ctx.run.company_source_id, args.overRoom ?? 0] : []),
-        ...(ctx.clientRunId ? [ctx.clientRunId] : []),
+        ...(ctx.clientRunId && !add ? [ctx.clientRunId] : []),
         ...(at ? [JSON.stringify(args.marks ?? [])] : []),
       ];
   const sql = count
     ? COUNT_SQL
-    : people
-      ? at ? (ctx.clientRunId ? WRITE_PEOPLE_AT_SQL_STAMPED : WRITE_PEOPLE_AT_SQL) : ctx.clientRunId ? WRITE_PEOPLE_SQL_STAMPED : WRITE_PEOPLE_SQL
-      : ctx.clientRunId ? WRITE_SQL_STAMPED : WRITE_SQL;
+    : add
+      ? people ? WRITE_PEOPLE_ADD_SQL : WRITE_ADD_SQL
+      : people
+        ? at ? (ctx.clientRunId ? WRITE_PEOPLE_AT_SQL_STAMPED : WRITE_PEOPLE_AT_SQL) : ctx.clientRunId ? WRITE_PEOPLE_SQL_STAMPED : WRITE_PEOPLE_SQL
+        : ctx.clientRunId ? WRITE_SQL_STAMPED : WRITE_SQL;
   for (let tries = 0; ; tries++) {
     try {
       const { rows: [r] } = await ctx.pool.query(sql, params);
       ctx.fetched = Number(r.fetched);
       ctx.lost = Number(r.lost);
-      if (r.held) ctx.progress = people && r.progress ? r.progress : args.progress;
+      // A people page, and an add's (whose write keeps the progress it had when it wrote nothing), answer the progress kept.
+      if (r.held) ctx.progress = (people || add) && r.progress ? r.progress : args.progress;
       if (!r.held) throw new LostClaim();
       return r;
     } catch (e) {
@@ -1305,17 +1385,22 @@ async function writePage(ctx, args) {
 // ── One slice ───────────────────────────────────────────────────────────────
 
 /**
- * Claims one due Clay pull or count, works one slice of it and lets go. Answers
+ * Claims one due Clay pull, count or add, works one slice of it and lets go. Answers
  * its id when one was worked, null when none was due (or before 158).
  *
  * `clientFor(mode)` replaces clayFor (the tests hand in a client on the
  * stand-in). `shouldStop()` turning true stops every wait and asks nothing new.
+ * `disk(db)` reads the database's size for an add's disk line (start.mjs
+ * databaseSize; the tests hand in their own).
  *
  * @param {{ pool: any, env?: Record<string, string | undefined>, log?: (m: string) => void,
  *           clientFor?: ((mode: string) => Promise<{ client: any, why?: string }> | { client: any, why?: string }) | null,
- *           shouldStop?: () => boolean, now?: () => number }} p
+ *           shouldStop?: () => boolean, now?: () => number,
+ *           disk?: (db: any) => Promise<{ bytes: number | null, walBytes?: number | null }> }} p
  */
-export async function advanceOneClayRun({ pool, env = process.env, log = () => {}, clientFor = null, shouldStop = () => false, now = Date.now }) {
+export async function advanceOneClayRun({
+  pool, env = process.env, log = () => {}, clientFor = null, shouldStop = () => false, now = Date.now, disk = databaseSize,
+}) {
   let run;
   try {
     run = await claimRun(pool);
@@ -1330,6 +1415,8 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
     fetched: Number(run.fetched), lost: Number(run.lost_results), clientRunId: clientRunIdOf(run), client: null,
   };
   const demo = run.mode === "demo";
+  // An add (C10 step 5) asks Clay nothing: its own slice, with no Clay client.
+  if (isClayAdd(run)) return advanceAdd(ctx, { disk });
 
   // A page asked for while the last slice died: Clay may have served and counted it, and it can't be asked again (its
   // records may be missing: a count read past it is "at least").
@@ -1665,6 +1752,192 @@ export async function advanceOneClayRun({ pool, env = process.env, log = () => {
 
 const lostStopText = (n) =>
   `Stopped: Clay's answer was lost ${n} times in a row. Each of those pages may have counted against the allowance, so nothing more was asked.`;
+
+// ── Adds (C10 step 5): Add from the count ───────────────────────────────────
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The next records still in a count's list: counted, no row, and the count the last run to see them (a later pull or
+ * count that saw one took it), by 166's counted index, oldest sighting first, each with the record Clay gave (null when
+ * the registry has none). $1 the client, $2 the kind, $3 demo, $4 the count, $5 how many.
+ */
+const ADD_LIST_SQL = `
+  SELECT k.clay_id, g.record
+    FROM clay_client_records k
+    LEFT JOIN clay_records g ON g.kind = k.kind AND g.clay_id = k.clay_id AND g.demo = k.demo
+   WHERE k.client_tag = $1 AND k.kind = $2 AND k.demo = $3 AND k.outcome = 'counted' AND k.row_id IS NULL AND k.last_run_id = $4::uuid
+   ORDER BY k.last_seen_at, k.clay_id
+   LIMIT $5`;
+
+/** A table's rows still to work (held, queued, running or waiting), by enrich_rows' status index, counted no further than ADD_OPEN_COUNT_MAX. */
+const OPEN_ROWS_SQL = `
+  SELECT count(*)::int AS n
+    FROM (SELECT 1 FROM enrich_rows WHERE table_id = $1 AND run_status = ANY($2::text[]) LIMIT $3) x`;
+
+const openRowsOf = async (pool, tableId) => Number((await pool.query(OPEN_ROWS_SQL, [tableId, [...ADD_OPEN_STATUSES], ADD_OPEN_COUNT_MAX])).rows[0]?.n ?? 0);
+
+/** An add's progress without the page in flight or a wait. */
+const quiet = (p) => {
+  const { waiting, ...rest } = settled(p);
+  void waiting;
+  return rest;
+};
+
+/** Is anything still in an add's count's list (ADD_LIST_SQL's records)? $1 the client, $2 the kind, $3 demo, $4 the count. */
+const ADD_LEFT_SQL = `
+  SELECT EXISTS (SELECT 1 FROM clay_client_records k
+                  WHERE k.client_tag = $1 AND k.kind = $2 AND k.demo = $3 AND k.outcome = 'counted' AND k.row_id IS NULL AND k.last_run_id = $4::uuid) AS more`;
+
+/** Is anything still in the add's count's list (ADD_LEFT_SQL)? */
+const addListHasMore = async (ctx) =>
+  (await ctx.pool.query(ADD_LEFT_SQL, [ctx.run.client_tag, ctx.run.kind, ctx.run.mode === "demo", ctx.run.filters?.add?.count_id])).rows[0]?.more === true;
+
+/**
+ * An add waits (for the disk, or for its tables to have room): why, which (`code`: disk or rows), since when (kept while
+ * it waits for the same thing), and it looks again in `inMs`. Nothing is taken. With nothing left in its count's list
+ * (its last slice took the rest, or a later pull or count took it meanwhile) there is nothing to wait for: it ends done
+ * instead, so its slot and its delivery's counts don't wait for room it no longer needs.
+ */
+async function addWaits(ctx, why, code, inMs) {
+  if (!(await addListHasMore(ctx))) return endAdd(ctx, "done");
+  const was = ctx.progress?.waiting;
+  const since = was?.code === code && typeof was.since === "string" ? was.since : new Date(ctx.now()).toISOString();
+  ctx.progress = { ...quiet(ctx.progress), waiting: { why, code, since } };
+  await release(ctx, { inMs, attempts: ctx.run.attempts });
+  return ctx.run.id;
+}
+
+/**
+ * Ends an add, done, with its words (add.mjs addStopWords): `done` when its count's list had no more, `size` when it
+ * took its size (Add N; Add all, what was left at its Start) and the list still holds more (one that took its size and
+ * emptied the list is done).
+ */
+async function endAdd(ctx, code) {
+  ctx.progress = quiet(ctx.progress);
+  let how = code;
+  if (how === "size" && !(await addListHasMore(ctx))) how = "done";
+  const { rows: [now] } = await ctx.pool.query(`SELECT written, already_held, seen_before, over_room, skipped FROM clay_runs WHERE id = $1`, [ctx.run.id]);
+  await finish(ctx, { status: "done", stopReason: addStopWords({ ...ctx.run, ...now, progress: ctx.progress }, how), code: how });
+  return ctx.run.id;
+}
+
+/**
+ * One slice of an add (C10 step 5; add.mjs): Add from the count, no Clay call. The switches (off: it stops, saying
+ * why; the counts' own switch is not one of them: like a count going, an add going reads on when counts are switched
+ * off, and Stop adding ends it); the disk line (it waits, add.mjs addDiskWait); the rows its tables still have to work
+ * (it waits, addRoom); either wait ends it done instead when nothing is left in its count's list; then the next
+ * ADD_SLICE records still in its count's list, at most its size left and the room, sorted again as a pull sorts a page
+ * (sortCompanies, sortPeople: each a record a count only listed, so weighed again against the tables as they are now:
+ * already held, past the room, else written; a record the sort can't place is skipped) and written with the add's one
+ * statement (writePage: rows queued, or held people with the company rows built free from their jobs; each record
+ * taken leaves the list; fetched 0; written only while the add is running and its claim is this slice's). Done when its
+ * count's list has no more or it has taken its size. A failing slice drops its wait, so the card shows the failure.
+ * Answers its id.
+ *
+ * @param {any} ctx
+ * @param {{ disk: (db: any) => Promise<{ bytes: number | null, walBytes?: number | null }> }} opts
+ */
+async function advanceAdd(ctx, { disk }) {
+  const { run, pool, log } = ctx;
+  const people = run.kind === "people";
+  const demo = run.mode === "demo";
+  const countId = run.filters?.add?.count_id;
+  if (run.kind !== "companies" && !people) {
+    await finish(ctx, { status: "error", lastError: `This worker can't do a Clay add of kind "${String(run.kind).slice(0, 20)}".` });
+    return run.id;
+  }
+  if (typeof countId !== "string" || !UUID_RE.test(countId)) {
+    await finish(ctx, { status: "error", lastError: "This add names no Clay count to take its records from." });
+    return run.id;
+  }
+  if (!run.table_id) {
+    await finish(ctx, { status: "error", lastError: `The client's ${people ? "People" : "Companies"} table was deleted, so the add has nowhere to write.` });
+    return run.id;
+  }
+  if (people && !run.companies_table_id) {
+    await finish(ctx, { status: "error", lastError: "The client's Companies table was deleted, so the people's companies have nowhere to go." });
+    return run.id;
+  }
+  if (ctx.shouldStop()) {
+    await release(ctx, { attempts: run.attempts });
+    return run.id;
+  }
+  try {
+    const settings = settingsFrom((await pool.query(`SELECT key, value FROM enrich_settings`)).rows);
+    const sw = claySwitchRefusal(settings, run.client_tag, run.kind, "added after that");
+    if (sw) {
+      ctx.progress = quiet(ctx.progress);
+      await finish(ctx, { status: "stopped", stopReason: `Stopped: ${sw.error}`, code: "switch" });
+      return run.id;
+    }
+    // The disk line: a size that can't be read pauses it too (never added blind to the disk).
+    const full = addDiskWait(await disk(pool).catch(() => null), settings.clay_search.count.disk_line_gib);
+    if (full) return await addWaits(ctx, full, "disk", ADD_DISK_LOOK_MS);
+    // The rows its tables still have to work: the table it writes, and for people the Companies table (each person may
+    // bring their company's row).
+    const open = { table: await openRowsOf(pool, run.table_id), companies: people ? await openRowsOf(pool, run.companies_table_id) : null };
+    const gate = addRoom({ tag: run.client_tag, kind: run.kind, open });
+    if (gate.why) return await addWaits(ctx, gate.why, "rows", ADD_LOOK_MS);
+    const taken = Math.max(0, Math.floor(Number(ctx.progress.taken) || 0));
+    const want = Math.min(ADD_SLICE, run.size_requested - taken, gate.room);
+    if (want <= 0) return await endAdd(ctx, "size");
+    const { rows: list } = await pool.query(ADD_LIST_SQL, [run.client_tag, run.kind, demo, countId, want]);
+    if (!list.length) return await endAdd(ctx, "done");
+    // Sorted again as a pull sorts a page, against the tables as they are now.
+    const records = list.map((x) => x.record).filter((x) => x && typeof x === "object");
+    const sorted = people ? await sortPeople(ctx, records) : await sortCompanies(ctx, records);
+    // Every record taken leaves the list: one the sort could not place (no record kept, or not the id it is listed
+    // under) is skipped, so no slice ever takes it again.
+    const placed = new Set(sorted.rows.map((x) => x.clay_id));
+    const unplaced = list
+      .filter((x) => !placed.has(String(x.clay_id)))
+      .map((x) => ({
+        clay_id: String(x.clay_id), row_key: `clay:${x.clay_id}`, search: "", cells: {}, name: null, domain: null, linkedin_key: null, company_key: null,
+        ...(people ? { name_key: null, company_row_id: null, company_row_key: null } : {}), outcome: "skipped",
+      }));
+    const pageId = randomUUID();
+    const before = quiet(ctx.progress);
+    const why = before.skipped_why && typeof before.skipped_why === "object" ? before.skipped_why : {};
+    const next = {
+      ...before,
+      taken: taken + list.length,
+      pages: Math.max(0, Math.floor(Number(before.pages) || 0)) + 1,
+      skipped_why: {
+        ...Object.fromEntries(Object.entries(sorted.why).map(([k, n]) => [k, Math.max(0, Math.floor(Number(why[k]) || 0)) + Number(n || 0)])),
+        no_record: Math.max(0, Math.floor(Number(why.no_record) || 0)) + unplaced.length,
+      },
+      last_page: pageId,
+    };
+    const w = await writePage(ctx, {
+      // An add writes no registry: its records' keys, outcomes and cells only.
+      rows: [...sorted.rows.map((x) => ({ ...x, record: null })), ...unplaced], pageId, fetched: 0, held: sorted.counts.already_held,
+      seenBefore: sorted.counts.seen_before, skipped: sorted.skipped + unplaced.length, lost: 0, progress: next,
+      ...(people ? { companies: sorted.companies, overRoom: sorted.counts.over_room } : {}),
+    });
+    if (w.status === "cancelled") throw new Cancelled();
+    if (list.length < want) return await endAdd(ctx, "done");
+    if (taken + list.length >= run.size_requested) return await endAdd(ctx, "size");
+    await release(ctx, { attempts: 0 });
+  } catch (e) {
+    if (e instanceof LostClaim) {
+      log(`${labelOf(run)} add ${run.id.slice(0, 8)}: claim lost mid-slice (reclaimed elsewhere), stopped`);
+    } else if (e instanceof Cancelled) {
+      ctx.progress = quiet(ctx.progress);
+      await finish(ctx, { status: "cancelled" });
+    } else {
+      // The database, mostly: backed off as a pull is (6 tries). A wait from an earlier slice is dropped, so the card
+      // shows this failure, not the old wait.
+      ctx.progress = quiet(ctx.progress);
+      const attempts = run.attempts + 1;
+      const msg = String(e?.message ?? e).slice(0, 300);
+      if (attempts >= PULL_ATTEMPTS) await finish(ctx, { status: "error", lastError: `Gave up after ${attempts} tries: ${msg}` }).catch(() => {});
+      else await release(ctx, { inMs: backoffMs(attempts), attempts, lastError: msg }).catch(() => {});
+      log(`${labelOf(run)} add ${run.id.slice(0, 8)}: ${msg} (try ${attempts} of ${PULL_ATTEMPTS})`);
+    }
+  }
+  return run.id;
+}
 
 // ── Run 2: pieces after a refusal, and the next role ────────────────────────
 

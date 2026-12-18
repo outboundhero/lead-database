@@ -79,6 +79,23 @@
 // below never leave it out of a query, so a later pull or count is given it
 // again and weighs it again.
 //
+// Adds (C10 step 5, 166's purpose 'add'; add.mjs holds an add's numbers and
+// words): startClayAdd makes a clay_runs row of purpose 'add' from a count
+// that has stopped (Add all: as many records as are still in its list at
+// the Start, never more, so what the count lists later mostly waits for the next Add; Add N:
+// that many), after a count's switches, one open add of the client and kind
+// (166's clay_runs_one_open_add: an add runs beside a pull or a count, so the
+// open pull or count checks above leave adds out), the worker (online, the
+// pipeline, the Clay searches, and its heartbeat listing clay_add; no Clay key,
+// since an add asks Clay nothing), the originals, the client, the disk line,
+// and something left in the count's list; with the client's tables made or
+// compiled, its delivery (and a people add's second one for the company rows)
+// and its filters (its count's, so its rows' rule check reads the count's
+// keyword union, and add.count_id). The worker's Clay loop does the writing
+// (runs.mjs advanceAdd). Stop adding is a cancel (cancelClayRun); an add is
+// never continued (Add takes what is left). The count card reads adds with
+// clayAddsFor (CLAY_ADD_FIELDS) and what is left with clayCountLeft.
+//
 // Plain JavaScript: the Next.js routes and the worker share it. Every query
 // runs on the caller's client, inside the caller's transaction.
 
@@ -99,8 +116,8 @@ import {
 } from "./query.mjs";
 import { readClayQuota, roomOf, workspaceIdOf } from "./quota.mjs";
 import {
-  atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal,
-  countDiskRefusal, countSwitchRefusal, countWorkerRefusal,
+  addDiskRefusal, addWorkerRefusal, atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_ADD_CAPABILITY, CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY,
+  CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal, countDiskRefusal, countSwitchRefusal, countWorkerRefusal,
 } from "./refusals.mjs";
 import { COUNT_SEARCH_MAX, countMost, countStopWords, isClayCount } from "./count.mjs";
 
@@ -121,9 +138,9 @@ export const CLAY_WHO = Object.freeze(["places", "companies"]);
 export const CLAY_SIZE_MAX = 50_000;
 /**
  * What a clay_runs row is for (clay_runs.purpose, C10 step 2, migration 166): a pull (reads Clay and writes rows:
- * every row before 166, and every row this file makes), a count (reads every match into our own list and writes no
- * row: step 3) or an add (writes counted records as rows and asks Clay nothing: step 5). Nothing makes a count or an
- * add yet, and nothing here reads purpose, so a Start works the same with or without 166.
+ * every row before 166, and every pull this file makes), a count (reads every match into our own list and writes no
+ * row: step 3, startClayCount) or an add (writes counted records as rows and asks Clay nothing: step 5,
+ * startClayAdd). A pull's Start reads purpose through to_jsonb, so it works the same with or without 166.
  */
 export const CLAY_PURPOSES = Object.freeze(["pull", "count", "add"]);
 /**
@@ -174,8 +191,9 @@ export async function clayWorkerNow(db) {
  * What the worker can do for Clay pulls, read from its heartbeat: online,
  * its capabilities (atCompanies: it works run 2's roles, clay_at_companies;
  * count: it counts, stops at a count's check-in and works a count or a pull put
- * back in the queue, clay_count), whether it holds CLAY_API_KEY (never the
- * key) or runs demo pulls, and the key's workspace (read once, free).
+ * back in the queue, clay_count; add: it writes a count's records as rows,
+ * clay_add), whether it holds CLAY_API_KEY (never the key) or runs demo
+ * pulls, and the key's workspace (read once, free).
  *
  * @param {WorkerNow | null} w
  */
@@ -188,6 +206,7 @@ export function clayWorkerView(w) {
     capable: can(CLAY_SEARCH_CAPABILITY),
     atCompanies: can(CLAY_AT_COMPANIES_CAPABILITY),
     count: can(CLAY_COUNT_CAPABILITY),
+    add: can(CLAY_ADD_CAPABILITY),
     key: w?.clay?.key === true,
     demo: w?.clay?.demo === true,
     workspace: ws && typeof ws.id === "string" && workspaceIdOf(ws.id) ? { id: ws.id, name: typeof ws.name === "string" ? ws.name : null } : null,
@@ -934,7 +953,7 @@ export async function startClayPull(db, opts) {
   const sw = claySwitchRefusal(settings, tag, kind, "started");
   if (sw) return { status: 409, error: sw.error, code: sw.code };
   // One open pull per client and kind: for people, run 1 and run 2 alike, and a count of the kind (C10 step 3) too: they
-  // share the slot (the open one is named).
+  // share the slot (the open one is named). An add (step 5) has its own slot: a pull starts beside it.
   const open = await openClayRun(db, tag, kind);
   if (open) return openRefusal(tag, kind, open, "started");
   const view = clayWorkerView(await worker(db));
@@ -1004,9 +1023,10 @@ export async function startClayPull(db, opts) {
 // ── Counts (C10 step 3): count first, then add ──────────────────────────────
 
 /**
- * The client's open Clay row of a kind (queued or running), if any: its id, run 2's phase and what it is for (166's
- * purpose, read through to_jsonb so this works before 166 too, when every row is a pull). Every open row counts: a pull
- * and a count of a kind share the client's slot (166's clay_runs_one_open), and until step 5 nothing makes an add.
+ * The client's open Clay pull or count of a kind (queued or running), if any: its id, run 2's phase and what it is for
+ * (166's purpose, read through to_jsonb so this works before 166 too, when every row is a pull). A pull and a count of
+ * a kind share the client's slot (166's clay_runs_one_open); an add (C10 step 5) has its own beside them
+ * (clay_runs_one_open_add, openClayAdd), so a long paced add never holds up the next pull or count.
  *
  * @param {Db} db
  * @param {string} tag
@@ -1016,7 +1036,26 @@ export async function startClayPull(db, opts) {
 async function openClayRun(db, tag, kind) {
   const { rows } = await db.query(
     `SELECT r.id, r.filters ->> 'phase' AS phase, coalesce(to_jsonb(r) ->> 'purpose', 'pull') AS purpose
-       FROM clay_runs r WHERE r.client_tag = $1 AND r.kind = $2 AND r.status IN ('queued', 'running') LIMIT 1`,
+       FROM clay_runs r WHERE r.client_tag = $1 AND r.kind = $2 AND r.status IN ('queued', 'running')
+        AND coalesce(to_jsonb(r) ->> 'purpose', 'pull') IN ('pull', 'count') LIMIT 1`,
+    [tag, kind]
+  );
+  return rows[0] ?? null;
+}
+
+/**
+ * The client's open Clay add of a kind (queued or running), if any (C10 step 5): one a client and kind at a time
+ * (166's clay_runs_one_open_add). None before 166.
+ *
+ * @param {Db} db
+ * @param {string} tag
+ * @param {string} kind
+ * @returns {Promise<{ id: string } | null>}
+ */
+async function openClayAdd(db, tag, kind) {
+  const { rows } = await db.query(
+    `SELECT r.id FROM clay_runs r
+      WHERE r.client_tag = $1 AND r.kind = $2 AND r.status IN ('queued', 'running') AND coalesce(to_jsonb(r) ->> 'purpose', 'pull') = 'add' LIMIT 1`,
     [tag, kind]
   );
   return rows[0] ?? null;
@@ -1223,7 +1262,9 @@ export async function continueClayRun(db, { id, worker = clayWorkerNow, keep = f
   const purpose = r.purpose_of;
   const count = purpose === "count";
   const noun = count ? "count" : "pull";
-  if (purpose === "add") return { status: 409, error: "An add is not continued here.", code: "not_continued" };
+  if (purpose === "add") {
+    return { status: 409, error: "An add is not continued: Add from its count again, and it takes what is left in the count's list.", code: "not_continued" };
+  }
   const label = r.kind === "people" && r.filters?.phase === "at_companies" ? CLAY_LABELS.peopleAtCompanies : CLAY_LABELS[/** @type {"companies" | "people"} */ (r.kind)];
   if (r.status === "queued" || r.status === "running") return { status: 409, error: `This ${label} ${noun} is still going.`, code: "going" };
   // Cancelled while a worker was mid-page: its slice writes that page and lets go first (a claim older than the lease is
@@ -1586,11 +1627,267 @@ export async function cancelClayRun(db, { id }) {
   const { rows: [r] } = await db.query(
     `UPDATE clay_runs SET status = 'cancelled', finished_at = coalesce(finished_at, now())
       WHERE id = $1 AND status IN ('queued', 'running')
-      RETURNING id, client_tag, kind, fetched, written, source_id, coalesce(to_jsonb(clay_runs) ->> 'purpose', 'pull') AS purpose,
-                CASE WHEN jsonb_typeof(progress -> 'counted') = 'number' THEN (progress ->> 'counted')::numeric::int ELSE 0 END AS counted`,
+      RETURNING id, client_tag, kind, fetched, written, source_id, company_source_id, coalesce(to_jsonb(clay_runs) ->> 'purpose', 'pull') AS purpose,
+                CASE WHEN jsonb_typeof(progress -> 'counted') = 'number' THEN (progress ->> 'counted')::numeric::int ELSE 0 END AS counted,
+                CASE WHEN jsonb_typeof(progress -> 'taken') = 'number' THEN (progress ->> 'taken')::numeric::int ELSE 0 END AS taken,
+                CASE WHEN jsonb_typeof(progress -> 'companies_made') = 'number' THEN (progress ->> 'companies_made')::numeric::int ELSE 0 END AS companies_made`,
     [id]
   );
   if (!r) return null;
-  if (r.source_id) await db.query(`UPDATE enrich_sources SET received = $2, created = $3 WHERE id = $1`, [r.source_id, r.fetched, r.written]);
+  // An add's (C10 step 5) delivery received the records it took from its count's list (it reads no Clay result), and a
+  // people add's second one the company rows it built; a pull's, the results it read.
+  const add = r.purpose === "add";
+  if (r.source_id) await db.query(`UPDATE enrich_sources SET received = $2, created = $3 WHERE id = $1`, [r.source_id, add ? r.taken : r.fetched, r.written]);
+  if (add && r.company_source_id) {
+    await db.query(`UPDATE enrich_sources SET received = $2, created = $2 WHERE id = $1`, [r.company_source_id, r.companies_made]);
+  }
   return r;
+}
+
+// ── Adds (C10 step 5): Add from the count ───────────────────────────────────
+
+/**
+ * The most records one Add N asks for: a count's most (its size is the smaller of N and what is left). Add all's size is
+ * what is left in its count's list at its Start, never more.
+ */
+export const CLAY_ADD_SIZE_MAX = CLAY_COUNT_SIZE_MAX;
+/** The Add N the count card offers beside Add all on Find Companies (C10's words: "Add 1,000 now"). */
+export const CLAY_ADD_SOME = 1_000;
+/** The most time the count card's read of what is left in a count's list may take (it is never read as none). */
+export const COUNT_LEFT_TIMEOUT_MS = 3_000;
+
+/**
+ * Why the worker can't run a Clay add now, or null (C10 step 5): online, running the pipeline and the Clay searches, and
+ * its heartbeat listing clay_add. No Clay key and no CLAY_DEMO: an add asks Clay nothing, so a demo count's made-up
+ * records are added as a live count's are.
+ *
+ * @param {ReturnType<typeof clayWorkerView>} view
+ * @returns {{ status: 409, error: string, code: string } | null}
+ */
+export function addModeRefusal(view) {
+  if (!view.online) return { status: 409, error: "Adds can't start yet: the service that runs them is off, so nothing was added.", code: "worker_offline" };
+  if (!view.pipeline) {
+    return {
+      status: 409, error: "The worker that is running doesn't run the pipeline's Clay originals yet, so nothing was added. Deploy the latest worker first.", code: "worker_old",
+    };
+  }
+  if (!view.capable) {
+    return { status: 409, error: "The worker that is running can't do Clay searches yet, so nothing was added. Deploy the latest worker first.", code: "worker_clay" };
+  }
+  const w = addWorkerRefusal(view.add);
+  return w ? { status: 409, error: w.error, code: w.code } : null;
+}
+
+/**
+ * The records still in a count's list (C10 step 5): counted (new to the client), no row made for them yet, and the
+ * count the last run to see them (a later pull, count or add that took one has taken it out). By 166's counted index.
+ * $1 the client, $2 the kind, $3 demo, $4 the count.
+ */
+const COUNT_LEFT_SQL = `
+  SELECT count(*)::int AS n FROM clay_client_records
+   WHERE client_tag = $1 AND kind = $2 AND demo = $3 AND outcome = 'counted' AND row_id IS NULL AND last_run_id = $4::uuid`;
+
+/**
+ * How many records are still in a count's list (COUNT_LEFT_SQL): what Add all would take now. With `timeoutMs` it is
+ * read within that limit (companies.mjs rowsWithin: a savepoint in the caller's transaction) and is null when it ran
+ * past it (never read as none); without, it is read whole (an add's Start).
+ *
+ * @param {Db} db
+ * @param {{ id: string, tag: string, kind: "companies" | "people", demo: boolean, timeoutMs?: number | null }} p
+ * @returns {Promise<number | null>}
+ */
+export async function clayCountLeft(db, { id, tag, kind, demo, timeoutMs = null }) {
+  const params = [tag, kind, demo === true, id];
+  if (timeoutMs === null) return Number((await db.query(COUNT_LEFT_SQL, params)).rows[0]?.n ?? 0);
+  const ms = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 1 ? Math.floor(Number(timeoutMs)) : COUNT_LEFT_TIMEOUT_MS;
+  const rows = await rowsWithin(db, COUNT_LEFT_SQL, params, ms);
+  return rows ? Number(rows[0]?.n ?? 0) : null;
+}
+
+/**
+ * Makes a client's queued Clay add from a count (C10 step 5, 166's purpose 'add'): the client's tables made or compiled
+ * (as a pull's Start makes them), its delivery ("Find Companies from LinkedIn (Clay)" or "Find People from LinkedIn
+ * (Clay)", and a people add's second one for the company rows it builds), its size (`size` null, Add all: what is left
+ * in the list now, as a number, so the records its count lists later, by Keep counting or Continue, mostly wait for the next Add, and the
+ * manager gets no more than the "Add all N" asked; Add N: N, at most what is left), no query (it asks Clay nothing) and
+ * in filters its count's (the keyword union every row's rule check reads, a people count's tracks and room), less the
+ * count's own numbers, with `add`: the count it takes from, whether it is Add all (its words say so) and what was left
+ * in the list when it started (its words' "of N"). Its workspace is its count's. Inside the caller's transaction.
+ *
+ * @param {Db} db
+ * @param {{ count: Record<string, any>, size: number | null, left: number, createdBy?: string | null }} p
+ */
+async function createClayAdd(db, { count, size: asked, left, createdBy = null }) {
+  const tag = count.client_tag;
+  const kind = /** @type {"companies" | "people"} */ (count.kind);
+  const mode = count.mode;
+  const all = asked === null;
+  const size = asked === null ? left : Math.min(asked, left);
+  await lockPipelineTables(db, tag);
+  const tables = await ensurePipelineTables(db, tag);
+  const { rows: [{ id }] } = await db.query(`SELECT gen_random_uuid() AS id`);
+  const madeUp = mode === "demo" ? (kind === "people" ? " (made-up people)" : " (made-up companies)") : "";
+  const meta = JSON.stringify({ clay_run_id: id, mode, size, add: { count_id: count.id } });
+  const tableId = kind === "people" ? tables.people : tables.companies;
+  const { rows: [source] } = await db.query(
+    `INSERT INTO enrich_sources (table_id, kind, label, meta, created_by) VALUES ($1, 'clay', $2, $3, $4) RETURNING id`,
+    [tableId, `${CLAY_LABELS[kind]}${madeUp}`, meta, createdBy]
+  );
+  const companySource = kind === "people"
+    ? (await db.query(
+        `INSERT INTO enrich_sources (table_id, kind, label, meta, created_by) VALUES ($1, 'clay', $2, $3, $4) RETURNING id`,
+        [tables.companies, `${CLAY_LABELS.peopleCompanies}${madeUp}`, meta, createdBy]
+      )).rows[0]
+    : null;
+  const kept = count.filters && typeof count.filters === "object" ? { ...count.filters } : {};
+  delete kept.count;
+  const filters = { ...kept, add: { count_id: count.id, all, left } };
+  const { rows: [run] } = await db.query(
+    `INSERT INTO clay_runs (id, client_tag, kind, mode, purpose, size_requested, table_id, companies_table_id, source_id, company_source_id, workspace_id,
+                            queries, filters, created_by)
+     VALUES ($1, $2, $3, $4, 'add', $5, $6, $7, $8, $9, $10, '[]'::jsonb, $11, $12) RETURNING *`,
+    [id, tag, kind, mode, size, tableId, kind === "people" ? tables.companies : null, source.id, companySource?.id ?? null, count.workspace_id ?? null,
+      JSON.stringify(filters), createdBy]
+  );
+  return run;
+}
+
+/**
+ * Starts a Clay add (C10 step 5: Add from the count), or says why not. A count kept every record it read in our own
+ * list and wrote no row; an add writes the records still in that list (counted, no row, the count the last run to see
+ * them) as rows, through the worker's Clay loop (runs.mjs advanceAdd), asking Clay nothing: it uses no Clay search
+ * result. `size` null is Add all (as many as are left in the count's list now: what the count lists later, by Keep
+ * counting or Continue, mostly waits for the next Add), else Add N (at most N; the rest stays counted for the next Add). `db` is
+ * a client inside the caller's transaction; nothing is written unless the add is queued. The checks, in order:
+ *   - the size: a whole number from 1 to 1,000,000, or all (400 size); 166 applied (not_migrated);
+ *   - the count: there and a count (404 not_found), and stopped: one still going is refused (going);
+ *   - under the client's Clay lock, the switches: a count's (the pipelines its kind needs, the Clay searches, and the
+ *     counts' own switch and client list);
+ *   - one open add of the client and kind (166's clay_runs_one_open_add: add_active); a pull or count going doesn't
+ *     hold it back, since an add asks Clay nothing;
+ *   - the worker (addModeRefusal: online, the pipeline, the Clay searches, and its heartbeat listing clay_add);
+ *   - no phase 1 table, the originals loaded (they work the rows an add writes), the client;
+ *   - the disk line (refusals.mjs addDiskRefusal: the database and its WAL under clay_search.count.disk_line_gib, and
+ *     its size read: never added blind);
+ *   - something left in the count's list (nothing_left).
+ * Then createClayAdd. The route (POST /api/clay/search/add) calls this. Answers the add and what was left in the list.
+ *
+ * @param {Db} db
+ * @param {{ id: string, size?: number | null, createdBy?: string | null, worker?: (db: Db) => Promise<WorkerNow | null>,
+ *           disk?: (db: Db) => Promise<{ bytes: number | null, walBytes?: number | null }> }} opts
+ *   disk: the database's size (databaseSize; the tests hand in their own)
+ * @returns {Promise<{ run: Record<string, any>, left: number } | { status: number, error: string, code: string }>}
+ */
+export async function startClayAdd(db, { id, size = null, createdBy = null, worker = clayWorkerNow, disk = databaseSize }) {
+  if (size !== null && (!Number.isInteger(size) || size < 1 || size > CLAY_ADD_SIZE_MAX)) {
+    return { status: 400, error: `size must be a whole number from 1 to ${fmt(CLAY_ADD_SIZE_MAX)}, or all`, code: "size" };
+  }
+  if (!(await hasPurposeColumn(db))) {
+    return { status: 409, error: "Adding needs migration 166, which is not applied yet, so nothing was added.", code: "not_migrated" };
+  }
+  const r = await lockedClayRun(db, id);
+  if (!r || r.purpose_of !== "count") return { status: 404, error: "That Clay count is not there.", code: "not_found" };
+  const tag = r.client_tag;
+  const kind = /** @type {"companies" | "people"} */ (r.kind);
+  const label = CLAY_LABELS[kind];
+  if (r.status === "queued" || r.status === "running") {
+    return { status: 409, error: `This ${label} count is still going, so nothing was added. Add what it counted once it stops.`, code: "going" };
+  }
+  const settings = settingsFrom((await db.query(`SELECT key, value FROM enrich_settings`)).rows);
+  const sw = claySwitchRefusal(settings, tag, kind, "added") ?? countSwitchRefusal(settings, tag, "added");
+  if (sw) return { status: 409, error: sw.error, code: sw.code };
+  if (await openClayAdd(db, tag, kind)) {
+    return { status: 409, error: `${tag} already has a ${label} add going, so nothing was added. Stop it or let it finish first.`, code: "add_active" };
+  }
+  const m = addModeRefusal(clayWorkerView(await worker(db)));
+  if (m) return m;
+  if (await hasRetiredV1(db, tag)) {
+    return {
+      status: 409,
+      error: `${tag} still has a phase 1 (companies_v1) table, so nothing was added: its adds wait until the owner decides what happens to it.`,
+      code: "retired_v1",
+    };
+  }
+  const variant = await variantFor(db, tag);
+  const loaded = await originalsSummary(db, variant === "default" ? null : variant);
+  if (!(variant === "default" ? loaded.default.complete : loaded.client?.complete)) {
+    return {
+      status: 409,
+      error: "The Clay originals are not loaded, so nothing was added (they work the rows an add writes). They are loaded with scripts/enrich-seed-originals.mjs.",
+      code: "originals_missing",
+    };
+  }
+  if (!(await clientInfo(db, tag))) return { status: 404, error: `${tag} is not a client`, code: "not_client" };
+  const full = addDiskRefusal(await disk(db), settings.clay_search.count.disk_line_gib);
+  if (full) return { status: 409, error: full.error, code: full.code };
+  const left = await clayCountLeft(db, { id: r.id, tag, kind, demo: r.mode === "demo" });
+  if (!left) {
+    return {
+      status: 409,
+      error: "Nothing is left in this count's list, so nothing was added: every record it counted has a row now (added, or taken by a pull since).",
+      code: "nothing_left",
+    };
+  }
+  const run = await createClayAdd(db, { count: r, size, left, createdBy });
+  return { run, left };
+}
+
+/**
+ * The fields an add is listed with on the count card (clay_runs r, user_profiles up; C10 step 5): its counters, its
+ * progress whole (small: what it took, its pages, why it skipped, the company rows it built, why it waits, how it
+ * ended), its filters' `add` (the count it takes from, Add all, what was left when it started) and its delivery (its
+ * rows' source). Only the web lists adds with these.
+ */
+export const CLAY_ADD_FIELDS = `r.id, r.client_tag, r.kind, r.mode, r.status, r.size_requested, r.table_id, r.source_id,
+  r.written, r.already_held, r.seen_before, r.over_room, r.skipped, r.attempts, r.next_try_at,
+  r.stop_reason, r.last_error, r.created_at, r.started_at, r.finished_at, r.progress, r.filters -> 'add' AS add,
+  up.full_name AS created_by_name`;
+
+/**
+ * A client's newest adds of a kind (C10 step 5), newest first; only one count's when `countId` is given; none before 166.
+ *
+ * @param {Db} db
+ * @param {{ tag: string, kind: string, countId?: string | null, limit?: number }} p
+ */
+export async function clayAddsFor(db, { tag, kind, countId = null, limit = 1 }) {
+  if (!(await hasPurposeColumn(db))) return [];
+  const { rows } = await db.query(
+    `SELECT ${CLAY_ADD_FIELDS} FROM clay_runs r LEFT JOIN user_profiles up ON up.id = r.created_by
+      WHERE r.client_tag = $1 AND r.kind = $2 AND r.purpose = 'add' AND ($3::text IS NULL OR r.filters -> 'add' ->> 'count_id' = $3::text)
+      ORDER BY r.created_at DESC LIMIT $4`,
+    [tag, kind, countId, Math.max(1, Math.min(10, limit))]
+  );
+  return rows;
+}
+
+/**
+ * One add as the count card lists it, by its id, or null (none, or not an add; none before 166).
+ *
+ * @param {Db} db
+ * @param {string} id
+ */
+export async function clayAddById(db, id) {
+  if (typeof id !== "string" || !/^[0-9a-f-]{36}$/i.test(id) || !(await hasPurposeColumn(db))) return null;
+  const { rows } = await db.query(
+    `SELECT ${CLAY_ADD_FIELDS} FROM clay_runs r LEFT JOIN user_profiles up ON up.id = r.created_by WHERE r.id = $1 AND r.purpose = 'add'`,
+    [id]
+  );
+  return rows[0] ?? null;
+}
+
+/**
+ * How far an add's rows have gone (C10 step 5): its delivery's rows (the People rows for people) through their first
+ * steps (done, waiting or error), by enrich_rows' source and status index. Null with no delivery.
+ *
+ * @param {Db} db
+ * @param {string | null} sourceId
+ * @returns {Promise<number | null>}
+ */
+export async function clayAddWorked(db, sourceId) {
+  if (!sourceId) return null;
+  const { rows: [r] } = await db.query(
+    `SELECT count(*)::int AS n FROM enrich_rows WHERE source_id = $1 AND run_status IN ('done', 'waiting', 'error')`,
+    [sourceId]
+  );
+  return Number(r?.n ?? 0);
 }

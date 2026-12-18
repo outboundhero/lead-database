@@ -13,7 +13,8 @@
 // a placeholder number) only inside transactions it rolls back, so it leaves
 // 166 as it found it (this branch's gate applies 166 for the whole run and
 // backs it out after: scripts/fixtures/migration-166.mjs; part K, C10 step 3's
-// counts, needs 166 applied and fails its first check without it); it writes made-up
+// counts, and part L, step 5's adds, need 166 applied; K fails its first check
+// without it); it writes made-up
 // clay_quota rows (workspace ids starting cltest-) and removes them; it saves
 // every enrich_settings row the settings route reads and puts them back as
 // they were.
@@ -222,7 +223,18 @@
 //      for counts and pulls and its refusals, remake_max, a third expiry, a
 //      402, a 429 to a count's twelfth try (a pull's sixth), a cancel and a
 //      row still held; K13 a pull's end words; K14 a demo count; K15 the claim
-//      never taking an add (rolled back)
+//      taking an add since step 5 (one naming no count ends in error; rolled
+//      back)
+//   L. Add from the count (C10 step 5; made-up clients CLTEST_L..., counts on
+//      the stand-in, adds asking Clay nothing): L0 an add's numbers and words;
+//      L1 its Start (Add all's size what is left) and a lead run's Clay stage
+//      beside an add and a count; L2 Stop adding (queued, mid-slice, after some
+//      were taken) and the room a slice takes; L3 Add all, a slice that lost
+//      its claim first writing nothing; L4 Add N; L5 the waits, a failing
+//      slice, counts switched off, a pipeline switched off; L6 a people add;
+//      L7 the routes; L8 Keep counting beside an Add all, and an add whose list
+//      empties while it waits; L9 Add 600 over two slices; L10 a people add's
+//      room and its Stop adding
 //   Z. nothing reached a network, the key in no log line, the settings back,
 //      nothing made left
 
@@ -244,11 +256,15 @@ import {
   QUOTA_FRESH_MS, readClayQuota, recordClayPause, recordPeriodQuota, reserveOf, RESERVE_PCT, reserveStopText, roomOf, searchQuotaOf, startRoom,
 } from "./lib/clay/quota.mjs";
 import {
-  atCompaniesLeftOut, atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal,
-  clayStateRefusal, countDiskRefusal, countSwitchRefusal, countWorkerRefusal,
+  addDiskRefusal, addWorkerRefusal, atCompaniesLeftOut, atCompaniesNoneRefusal, atCompaniesWorkerRefusal, CLAY_ADD_CAPABILITY, CLAY_AT_COMPANIES_CAPABILITY,
+  CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY, claySwitchRefusal, clayStateRefusal, countDiskRefusal, countSwitchRefusal, countWorkerRefusal,
 } from "./lib/clay/refusals.mjs";
+import {
+  ADD_DISK_LOOK_MS, ADD_LOOK_MS, ADD_OPEN_MAX, ADD_SLICE, addCardOf, addDiskWait, addRoom, addStopWords, diskGibOf, isClayAdd,
+} from "./lib/clay/add.mjs";
 import { CLAY_READ_EVERY_MS, createClayHealth } from "./lib/clay/health.mjs";
 import { clientRunsFrom, triggerRefusal } from "./lib/client-runs/settings.mjs";
+import { planPull } from "./lib/client-runs/pull.mjs";
 import {
   CLAY_COUNT_LABELS, CLAY_SEARCH_RANGES, clayCountFrom, claySearchFrom, cleanClaySearch, FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom,
 } from "./lib/enrich/settings.mjs";
@@ -269,6 +285,7 @@ import {
   atCompaniesDefaultSize, atCompaniesFirst, atCompaniesPlan, atCompaniesRunFilters, atCompaniesVersion, cancelClayRun, CLAY_COUNT_SIZE_MAX, CLAY_PURPOSES,
   CLAY_SIZE_MAX, CLAY_WHO, clayCountById, clayCountCompanies, clayCountExamples, clayCountsFor, clayPlan, clayRunsFor, clayWorkerView, continueClayRun,
   COUNT_EXAMPLES, countExampleOf, databaseSize, heldDomains, heldPeople, heldPeopleAt, startClayCount, startClayPull, stopCountHere,
+  addModeRefusal, CLAY_ADD_SIZE_MAX, clayAddById, clayAddsFor, clayAddWorked, clayCountLeft, startClayAdd,
 } from "./lib/clay/start.mjs";
 import {
   CLAY_PURPOSE_KINDS, clayPurposeOf, COUNT_ATTEMPTS, COUNT_SEARCH_MAX, countAhead, countCardOf, countExact, countMatchesOf, countMost, countNumbersOf, countSearchName,
@@ -2011,10 +2028,13 @@ async function partH() {
       w.includes("advanceOneClayRun({ pool: clayPool, env, log, shouldStop: () => shuttingDown })"));
   check("... and that its Clay loop works run 2's roles (clay_at_companies, which a run-2 Start requires), imported from the refusals' one name for it",
     w.includes("CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);\nCAPABILITIES.push(CLAY_AT_COMPANIES_CAPABILITY);") && CLAY_AT_COMPANIES_CAPABILITY === "clay_at_companies" &&
-      w.includes(`import { CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";`));
+      w.includes(`import { CLAY_ADD_CAPABILITY, CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";`));
   check("... and that it counts (clay_count, C10 step 3: a count's Start, Keep counting and Continue are refused until a heartbeat lists it), from the same one name",
     w.includes("CAPABILITIES.push(CLAY_AT_COMPANIES_CAPABILITY);\nCAPABILITIES.push(CLAY_COUNT_CAPABILITY);") && CLAY_COUNT_CAPABILITY === "clay_count" &&
       clayWorkerView({ online: true, capabilities: ["clay_count"] }).count === true && clayWorkerView({ online: true, capabilities: ["clay_search"] }).count === false);
+  check("... and that it adds (clay_add, C10 step 5: an Add is refused until a heartbeat lists it), from the same one name",
+    w.includes("CAPABILITIES.push(CLAY_COUNT_CAPABILITY);\nCAPABILITIES.push(CLAY_ADD_CAPABILITY);") && CLAY_ADD_CAPABILITY === "clay_add" &&
+      clayWorkerView({ online: true, capabilities: ["clay_add"] }).add === true && clayWorkerView({ online: true, capabilities: ["clay_count"] }).add === false);
   check("a stopping worker waits for the Clay slice in flight before the pools close (issue 3)",
     w.indexOf("await clays;") > w.indexOf("while (inFlight > 0 && Date.now() < deadline)") && w.indexOf("await clays;") < w.indexOf("await clayPool.end()") &&
       w.indexOf("await clays;") < w.indexOf("await pool.end();"));
@@ -6442,7 +6462,7 @@ async function partK() {
   if (!demoQuotaBefore) await pool.query(`DELETE FROM clay_quota WHERE workspace_id = $1 AND demo = true`, [DEMO_WORKSPACE.id]);
   await kSwitches();
 
-  section("K15. The worker never claims an add (step 5's), and the due check doesn't count one; a count due is (in a transaction rolled back)");
+  section("K15. Since step 5 the worker claims an add and the due check counts one: an add naming no count ends in error, in words; a count due is (in a transaction rolled back)");
   const c = await pool.connect();
   try {
     await c.query("BEGIN");
@@ -6456,8 +6476,10 @@ async function partK() {
     const { rows: [addAfter] } = await c.query(`SELECT status, claim_token FROM clay_runs WHERE id = $1`, [add.id]);
     await c.query(`INSERT INTO clay_runs (client_tag, kind, mode, purpose, size_requested, next_try_at) VALUES ($1, 'people', 'live', 'count', 10, now() - interval '1 hour')`, [PE]);
     const dueCount = await clayRunDue(c);
-    check("an add that is due is never claimed (nothing worked, the add untouched) nor seen as due; a count due is",
-      dueAdd === false && worked === null && addAfter?.status === "queued" && addAfter.claim_token === null && dueCount === true, JSON.stringify({ dueAdd, worked, addAfter, dueCount }));
+    const { rows: [addErr] } = await c.query(`SELECT last_error FROM clay_runs WHERE id = $1`, [add.id]);
+    check("an add that is due is seen as due and claimed; one naming no count ends in error in words, its claim let go; a count due is",
+      dueAdd === true && worked === add.id && addAfter?.status === "error" && addAfter.claim_token === null && addErr?.last_error === "This add names no Clay count to take its records from." &&
+        dueCount === true, JSON.stringify({ dueAdd, worked, addAfter, addErr, dueCount }));
   } finally {
     await c.query("ROLLBACK").catch(() => {});
     c.release();
@@ -6628,6 +6650,521 @@ async function partK() {
   check("K. nothing of part K's is left open", (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, $1) AND status IN ('queued', 'running')`, [`${CL}K`])).n === 0);
 }
 
+// ── L. Add from the count (C10 step 5) on the stand-in (local database) ─────
+// Made-up clients (tags CLTEST_L...): companies clients as part E makes them
+// and a people client as part P makes it, with company pulls, people runs, the
+// Clay searches and counts on for them only (part K's small count settings).
+// Each counts on its own scripted stand-in search, then adds what it counted:
+// no Clay call is made by an add. The rows still to work an add waits on are
+// made-up filler rows (row keys cltest-l-...), removed as soon as a check is
+// done; a slice's moments are reached through its disk hook, which runs after
+// the claim and before the list is read (a Stop adding, a claim taken over, a
+// failing slice). Every count, add, record, row and delivery made is removed
+// (eCleanup). Needs 166, as part K does.
+
+const L_TAGS = {
+  start: `${CL}LC1`, all: `${CL}LC2`, some: `${CL}LC3`, waits: `${CL}LC4`, people: `${CL}LP1`, routes: `${CL}LC5`, later: `${CL}LC6`, six: `${CL}LC7`, peopleRoom: `${CL}LP2`,
+};
+eMade.tags.push(...Object.values(L_TAGS));
+const L_ALL = Object.values(L_TAGS);
+const lSwitches = (over = {}) => eSwitches({ tags: L_ALL, ...over, extra: { page_size: 25, count: { enabled: true, tags: L_ALL, ...K_COUNT }, ...(over.extra ?? {}) } });
+/** The worker as an add's Start reads it: with clay_count and clay_add (each overridable). */
+const lWorker = (over = {}) => eWorker({ capabilities: ["company_runs", "pipeline_v2", "clay_search", "clay_count", "clay_add"], ...over });
+const lAdd = (id, opts = {}) => inTx(pool, (c) => startClayAdd(c, { id, size: null, createdBy: null, worker: lWorker(), disk: kDisk(1), ...opts }));
+/** A count of `tag` over one scripted search of these pages, driven to its end. */
+async function lCount(tag, pages, kind = "companies") {
+  await kUnknown();
+  const started = await inTx(pool, (c) => startClayCount(c, { tag, kind, mode: "live", createdBy: null, worker: lWorker(), disk: kDisk(1) }));
+  if (!started.run) throw new Error(`part L's count for ${tag} did not start: ${JSON.stringify(started)}`);
+  const rig = kRig({ searches: [pages] });
+  return kDrive(started.run.id, rig.clientFor);
+}
+const lLeft = (cnt) => inTx(pool, (c) => clayCountLeft(c, { id: cnt.id, tag: cnt.client_tag, kind: cnt.kind, demo: false }));
+const lBrief = (r) => ({ st: r?.status, sz: r?.size_requested, w: r?.written, h: r?.already_held, sb: r?.seen_before, o: r?.over_room, s: r?.skipped, f: r?.fetched,
+  sr: r?.stop_reason, e: r?.last_error, a: r?.attempts, code: r?.progress?.stop_code, taken: r?.progress?.taken, pages: r?.progress?.pages, wait: r?.progress?.waiting });
+const noClay = () => ({ client: null, why: "an add asks Clay nothing" });
+/** `n` made-up rows still to work (`status`: held, queued...) in a table, the room an add waits on; lUnfill removes them. */
+const lFill = (tableId, n, status = "queued") =>
+  pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) SELECT $1, 'cltest-l-fill-' || g, '', $3 FROM generate_series(1, $2::int) g`, [tableId, n, status]);
+const lUnfill = (tableId) => pool.query(`DELETE FROM enrich_rows WHERE table_id = $1 AND starts_with(row_key, 'cltest-l-fill-')`, [tableId]);
+/** An add's delivery as it stands (received, created). */
+const lDelivery = (sourceId) => one(`SELECT received, created FROM enrich_sources WHERE id = $1`, [sourceId]);
+/** The rows an add's delivery holds. */
+const lRowsOf = async (sourceId) => (await one(`SELECT count(*)::int AS n FROM enrich_rows WHERE source_id = $1`, [sourceId])).n;
+
+async function partL() {
+  section("L0. An add's numbers and words (add.mjs), its refusals' words, and the worker's checks (no database)");
+  const GIB = 1024 ** 3;
+  check("its slice is a People release's page (500); it writes while its table has fewer than 2,000 rows still to work; it looks again in a minute for room, in 5 minutes for the disk",
+    ADD_SLICE === 500 && ADD_OPEN_MAX === 2000 && ADD_LOOK_MS === 60_000 && ADD_DISK_LOOK_MS === 300_000 && CLAY_ADD_SIZE_MAX === 1_000_000 &&
+      isClayAdd({ purpose: "add" }) && !isClayAdd({ purpose: "count" }) && !isClayAdd({}));
+  const roomCo = addRoom({ tag: "ABC", kind: "companies", open: { table: 49_782 } });
+  const roomP = addRoom({ tag: "ABC", kind: "people", open: { table: 100, companies: 2_000 } });
+  check("the room: the table it writes under 2,000 rows still to work (and for people the Companies table too), else it waits, in words",
+    same(addRoom({ tag: "ABC", kind: "companies", open: { table: 1_500 } }), { room: 500, why: null }) && roomCo.room === 0 &&
+      roomCo.why === "Adding waits while ABC's Companies table has 2,000 or more rows still to work (49,782 now). Nothing is lost." &&
+      roomP.room === 0 && roomP.why === "Adding waits while ABC's Companies table has 2,000 or more rows still to work (2,000 now): each person added may bring their company's row. Nothing is lost." &&
+      addRoom({ tag: "ABC", kind: "people", open: { table: 2_500, companies: 0 } }).why === "Adding waits while ABC's People table has 2,000 or more people still to work (2,500 now: held, queued or being worked). Nothing is lost." &&
+      same(addRoom({ tag: "ABC", kind: "people", open: { table: 1_900, companies: 1_000 } }), { room: 100, why: null }) &&
+      addRoom({ tag: "ABC", kind: "companies", open: { table: 5_000_000 } }).why.includes("(1,000,000 or more now)"), JSON.stringify([roomCo, roomP]));
+  check("the disk: the database and its WAL at or over the line pause an add, in words; under it nothing; its size unread pauses it too (never added blind)",
+    diskGibOf({ bytes: 2 * GIB, walBytes: 1 * GIB }) === 3 && diskGibOf({ bytes: null }) === null && diskGibOf({ bytes: GIB, walBytes: null }) === 1 &&
+      addDiskWait({ bytes: 117 * GIB, walBytes: 1 * GIB }, 118) === "Adding is paused because the database is nearly full (118.0 GiB with its WAL, at or over the 118 GiB line). It carries on once room is made. Nothing is lost." &&
+      addDiskWait({ bytes: 100 * GIB }, 118) === null &&
+      addDiskWait(null, 118) === "Adding waits: the database's size could not be read, and adding never goes on blind to the disk. It looks again in 5 minutes. Nothing is lost.");
+  check("its Start's own refusals: a worker that doesn't add (worker_add), the disk line and its size unread, in words",
+    addWorkerRefusal(true) === null && addWorkerRefusal(false)?.code === "worker_add" &&
+      addWorkerRefusal(false)?.error === "The worker that is running can't add counted Clay records yet, so nothing was added. Deploy the latest worker first." &&
+      addDiskRefusal({ bytes: 118 * GIB }, 118)?.error === "Not added: the database is nearly full (118.0 GiB with its WAL, at or over the 118 GiB line). Each record added becomes a row and then its enrichment, so adding waits until room is made." &&
+      addDiskRefusal({ bytes: 1 * GIB }, 118) === null && addDiskRefusal({ bytes: null }, 118)?.code === "disk_unknown" && CLAY_ADD_CAPABILITY === "clay_add");
+  const view = (caps, over = {}) => clayWorkerView({ online: true, capabilities: caps, ...over });
+  check("the worker an add needs, in order: online, the pipeline, the Clay searches, clay_add; no Clay key and no CLAY_DEMO (an add asks Clay nothing)",
+    addModeRefusal(view(["pipeline_v2", "clay_search", "clay_add"], { online: false }))?.code === "worker_offline" &&
+      addModeRefusal(view(["clay_search", "clay_add"]))?.code === "worker_old" && addModeRefusal(view(["pipeline_v2", "clay_add"]))?.code === "worker_clay" &&
+      addModeRefusal(view(["pipeline_v2", "clay_search"]))?.code === "worker_add" && addModeRefusal(view(["pipeline_v2", "clay_search", "clay_add"])) === null);
+  const row = (over = {}) => ({ size_requested: 1_000_000, written: 0, already_held: 0, seen_before: 0, over_room: 0, skipped: 0, filters: { add: { count_id: "c-1" } }, progress: {}, ...over });
+  check("its numbers: taken from its progress, those in the tables now (held or seen before), past the room, skipped, company rows built, the count it takes from",
+    same(addCardOf(row({ written: 27, already_held: 2, seen_before: 1, over_room: 3, skipped: 1, progress: { taken: 34, companies_made: 5, stop_code: "done" } })),
+      { size: 1_000_000, taken: 34, written: 27, held: 3, over_room: 3, skipped: 1, companies_made: 5, stop_code: "done", count_id: "c-1" }) &&
+      addCardOf({}).count_id === null && addCardOf({}).taken === 0);
+  check("its stop words: every record left taken (with what was left out, and a people add's company rows), or its size taken with the rest counted for later; nothing left",
+    addStopWords(row({ written: 29, already_held: 1, progress: { taken: 30 } }), "done") ===
+      "Every record left in the count's list was taken (30): 29 added, 1 already in the client's tables now (they reached them after the count)." &&
+      addStopWords(row({ written: 4, progress: { taken: 4, companies_made: 3 } }), "done") === "Every record left in the count's list was taken (4): 4 added. 3 company rows were built for them." &&
+      addStopWords(row({ written: 10, progress: { taken: 10 } }), "size") === "10 taken from the count's list, as asked: 10 added. The rest stays counted, and Add takes it later." &&
+      addStopWords(row(), "done") === "Nothing was left in the count's list to add.");
+  check("... an Add all that took its size (what was left at its Start) while its count listed more since (Keep counting, Continue): those wait for the next Add, in its own words",
+    addStopWords(row({ written: 48, already_held: 2, filters: { add: { count_id: "c-1", all: true } }, progress: { taken: 50 } }), "size") ===
+      "50 taken from the count's list, as many as were left when adding started: 48 added, 2 already in the client's tables now (they reached them after the count). The count has listed more since: they stay counted, and Add takes them later." &&
+      addStopWords(row({ written: 3, filters: { add: { count_id: "c-1", all: true } }, progress: { taken: 3 } }), "done") === "Every record left in the count's list was taken (3): 3 added.");
+
+  section("L1. An add's Start: its refusals in words, nothing written; the add: purpose add, its size, its count's filters, its delivery, no query; a lead run's Clay stage beside it");
+  for (const k of ["start", "all", "some", "waits", "routes", "later", "six"]) await eClient(L_TAGS[k]);
+  for (const k of ["people", "peopleRoom"]) await pClient(L_TAGS[k]);
+  await lSwitches();
+  await pPeople({ tags: [L_TAGS.people, L_TAGS.peopleRoom] });
+  const S1 = L_TAGS.start;
+  const c1 = await lCount(S1, [kCompanies(9401, 25), kCompanies(9426, 5)]);
+  check("a count to add from: done, 30 counted, all still in its list", c1.status === "done" && c1.progress.counted === 30 && (await lLeft(c1)) === 30, JSON.stringify(kBrief(c1)));
+  const runsOf = async (tag) => (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE client_tag = $1`, [tag])).n;
+  const before = await runsOf(S1);
+  let r = await lAdd(c1.id, { size: 0 });
+  const rBig = await lAdd(c1.id, { size: CLAY_ADD_SIZE_MAX + 1 });
+  const rNone = await lAdd(randomUUID());
+  check("a size not from 1 to 1,000,000 (400); a count that isn't there (404)",
+    r.code === "size" && r.status === 400 && rBig.code === "size" && rNone.code === "not_found" && rNone.status === 404 && rNone.error === "That Clay count is not there.",
+    JSON.stringify([r, rBig, rNone]));
+  r = await lAdd(c1.id, { worker: eWorker({ capabilities: ["company_runs", "pipeline_v2", "clay_search", "clay_count"] }) });
+  const rOff = await lAdd(c1.id, { worker: lWorker({ online: false }) });
+  check("a worker that doesn't add (worker_add), or is off: refused in words",
+    r.code === "worker_add" && r.error === "The worker that is running can't add counted Clay records yet, so nothing was added. Deploy the latest worker first." &&
+      rOff.code === "worker_offline" && rOff.error === "Adds can't start yet: the service that runs them is off, so nothing was added.", JSON.stringify([r, rOff]));
+  r = await lAdd(c1.id, { disk: kDisk(499, 1) });
+  const rUnknown = await lAdd(c1.id, { disk: async () => ({ bytes: null, walBytes: null }) });
+  check("the database at the disk line (500 GiB here): refused in an add's words; its size unread: refused too",
+    r.code === "disk_line" && r.error === "Not added: the database is nearly full (500.0 GiB with its WAL, at or over the 500 GiB line). Each record added becomes a row and then its enrichment, so adding waits until room is made." &&
+      rUnknown.code === "disk_unknown", JSON.stringify([r, rUnknown]));
+  await lSwitches({ extra: { count: { enabled: false, tags: L_ALL, ...K_COUNT } } });
+  r = await lAdd(c1.id);
+  await lSwitches({ clay: false });
+  const rClay = await lAdd(c1.id);
+  await lSwitches();
+  check("the counts' own switch off, or the Clay searches off: refused in words, nothing added",
+    r.code === "count_off" && r.error === "Clay counts are off, so nothing was added. An admin can switch them on in the settings." &&
+      rClay.code === "clay_off" && rClay.error === "Clay searches are off, so nothing was added. An admin can switch them on in the settings.", JSON.stringify([r, rClay]));
+  const going = await inTx(pool, (c) => startClayCount(c, { tag: L_TAGS.routes, kind: "companies", mode: "live", createdBy: null, worker: lWorker(), disk: kDisk(1) }));
+  r = await lAdd(going.run.id);
+  check("a count still going: refused (going), in words", r.code === "going" && r.error === "This Find Companies from LinkedIn (Clay) count is still going, so nothing was added. Add what it counted once it stops.",
+    JSON.stringify(r));
+  // A lead run's pull (client-runs/pull.mjs planPull, read only; the default split, so Clay's Find Companies has a share):
+  // its Clay stage waits on a pull or a count of the kind (they share the slot), never on an add.
+  const pullWorker = { ...(await lWorker()()), aiark: { key: false, demo: false } };
+  const planOf = (tag) => inTx(pool, (c) => planPull(c, { tag, size: 500, mode: "live", worker: pullWorker, runs: clientRunsFrom({}) }));
+  const besideCount = (await planOf(L_TAGS.routes)).stages.clay_companies;
+  check("a lead run's Clay Find Companies stage while a count of the kind is going: it waits (pull_active), in words",
+    besideCount.will === "wait" && besideCount.code === "pull_active" &&
+      besideCount.reason === `Waits: ${L_TAGS.routes} already has a Clay Find Companies pull going; this stage starts when it ends.`, JSON.stringify(besideCount));
+  await inTx(pool, (c) => cancelClayRun(c, { id: going.run.id }));
+  check("... none of them wrote anything", (await runsOf(S1)) === before);
+  const t1 = await inTx(pool, (c) => ensurePipelineTables(c, S1));
+  const sourcesBefore = (await one(`SELECT count(*)::int AS n FROM enrich_sources WHERE table_id = $1`, [t1.companies])).n;
+  const started = await lAdd(c1.id);
+  const a1 = started.run;
+  check("the add: purpose add, queued, Add all (its size what was left at its Start, 30, never the most an add may take), its count's filters without the count's own numbers, no query, its count's workspace, a delivery in the Companies table",
+    started.left === 30 && a1?.purpose === "add" && a1.status === "queued" && a1.size_requested === 30 && same(a1.filters.add, { count_id: c1.id, all: true, left: 30 }) &&
+      a1.filters.count === undefined && a1.filters.version === c1.filters.version && same(a1.filters.keywords, c1.filters.keywords) && same(a1.queries, []) &&
+      a1.workspace_id === c1.workspace_id && a1.table_id === t1.companies && a1.source_id !== null && a1.company_source_id === null &&
+      (await one(`SELECT count(*)::int AS n FROM enrich_sources WHERE table_id = $1`, [t1.companies])).n === sourcesBefore + 1 &&
+      (await one(`SELECT kind, label FROM enrich_sources WHERE id = $1`, [a1.source_id]))?.label === "Find Companies from LinkedIn (Clay)", JSON.stringify(a1).slice(0, 600));
+  r = await lAdd(c1.id);
+  check("one open add a client and kind: a second refused (add_active), in words", r.code === "add_active" &&
+    r.error === `${S1} already has a Find Companies from LinkedIn (Clay) add going, so nothing was added. Stop it or let it finish first.`, JSON.stringify(r));
+  const besideAdd = (await planOf(S1)).stages.clay_companies;
+  check("an add holds no lead run back: its Clay Find Companies stage runs beside the open add (its own slot)",
+    besideAdd.will === "run" && besideAdd.code === null && besideAdd.reason === null, JSON.stringify(besideAdd));
+  const pullBeside = await eStart(S1);
+  check("an add holds no pull back: a pull starts beside it (its own slot)", Boolean(pullBeside.run) && pullBeside.run.purpose === "pull", JSON.stringify(pullBeside).slice(0, 300));
+  await inTx(pool, (c) => cancelClayRun(c, { id: pullBeside.run.id }));
+
+  section("L2. Stop adding: nothing taken, the delivery's counts, everything left counted; an add is never continued");
+  const stoppedAdd = await inTx(pool, (c) => cancelClayRun(c, { id: a1.id }));
+  const aStopped = await eRun(a1.id);
+  const cont = await kContinue(a1.id);
+  check("a cancel stops it at once (purpose add, 0 taken), the delivery received nothing, its count's 30 still in the list; Continue refused (not_continued)",
+    stoppedAdd?.purpose === "add" && stoppedAdd.taken === 0 && aStopped.status === "cancelled" && (await lLeft(c1)) === 30 &&
+      (await one(`SELECT received, created FROM enrich_sources WHERE id = $1`, [a1.source_id]))?.received === 0 &&
+      cont.code === "not_continued" && cont.error === "An add is not continued: Add from its count again, and it takes what is left in the count's list.", JSON.stringify([stoppedAdd, cont]));
+  check("a cancelled add is never claimed again", (await kSlice(a1.id, noClay)) === null || (await eRun(a1.id)).status === "cancelled");
+  // Stop adding landing mid-slice: the disk hook runs after the claim and before the list is read, so the cancel reaches
+  // the slice's write as one from the card would.
+  const a1b = (await lAdd(c1.id)).run;
+  await kSlice(a1b.id, noClay, { disk: async () => { await inTx(pool, (c) => cancelClayRun(c, { id: a1b.id })); return { bytes: GIB, walBytes: 0 }; } });
+  const mid = await eRun(a1b.id);
+  check("Stop adding landing mid-slice (after the claim, before the write): no row, nothing taken off the list, no counter, stop code cancelled, the delivery received nothing",
+    mid.status === "cancelled" && mid.progress.stop_code === "cancelled" && mid.written === 0 && mid.already_held === 0 && mid.seen_before === 0 && mid.skipped === 0 &&
+      !mid.progress.taken && (await lRowsOf(a1b.source_id)) === 0 && (await lLeft(c1)) === 30 && same(await lDelivery(a1b.source_id), { received: 0, created: 0 }),
+    JSON.stringify(lBrief(mid)));
+  // The room a slice takes, then Stop adding after some were taken: 1,990 rows still to work leave room for 10; the
+  // eleventh record reached the table after the count.
+  await pRow(t1.companies, "aiark:cltest-l-held-9411", { company: "Held L Co", domain: "co9411.cltest.example", client_tag: S1 });
+  await lFill(t1.companies, 1990);
+  const a1c = (await lAdd(c1.id)).run;
+  await kSlice(a1c.id, noClay);
+  let part = await eRun(a1c.id);
+  check("1,990 rows still to work: a slice takes exactly the 10 the room leaves, writes them and lets go, still running, 20 left",
+    part.status === "running" && part.progress.taken === 10 && part.progress.pages === 1 && part.written === 10 && !part.progress.waiting && (await lLeft(c1)) === 20,
+    JSON.stringify(lBrief(part)));
+  await kSlice(a1c.id, noClay);
+  part = await eRun(a1c.id);
+  check("... then its table has 2,000 rows still to work: the next waits (code rows), nothing more taken, in words",
+    part.status === "running" && part.progress.waiting?.code === "rows" && part.progress.taken === 10 && part.written === 10 && (await lLeft(c1)) === 20 &&
+      part.progress.waiting.why === `Adding waits while ${S1}'s Companies table has 2,000 or more rows still to work (2,000 now). Nothing is lost.`, JSON.stringify(lBrief(part)));
+  await pool.query(`DELETE FROM enrich_rows WHERE id = (SELECT id FROM enrich_rows WHERE table_id = $1 AND starts_with(row_key, 'cltest-l-fill-') LIMIT 1)`, [t1.companies]);
+  await kSlice(a1c.id, noClay);
+  part = await eRun(a1c.id);
+  check("... one row worked leaves room for 1: the next takes it (the eleventh, already in the table now: no row), its wait cleared, 19 left",
+    part.status === "running" && part.progress.taken === 11 && part.written === 10 && part.already_held === 1 && !part.progress.waiting && (await lLeft(c1)) === 19,
+    JSON.stringify(lBrief(part)));
+  const stopAfter = await inTx(pool, (c) => cancelClayRun(c, { id: a1c.id }));
+  check("Stop adding after 11 were taken: the delivery received what it took (11) and created what it wrote (10); its rows stay; the 19 left stay counted",
+    stopAfter?.purpose === "add" && stopAfter.taken === 11 && (await eRun(a1c.id)).status === "cancelled" && same(await lDelivery(a1c.source_id), { received: 11, created: 10 }) &&
+      (await lRowsOf(a1c.source_id)) === 10 && (await lLeft(c1)) === 19, JSON.stringify(stopAfter));
+  await lUnfill(t1.companies);
+
+  section("L3. Add all: a slice whose claim was taken over before its write writes nothing; then one slice writes every record left as queued rows, no Clay call and no registry write; one that reached the table after the count is held; done, in words");
+  const A = L_TAGS.all;
+  const cA = await lCount(A, [kCompanies(9501, 25), kCompanies(9526, 5)]);
+  const tA = await inTx(pool, (c) => ensurePipelineTables(c, A));
+  await pRow(tA.companies, "aiark:cltest-l-late", { company: "Late L Co", domain: "co9503.cltest.example", client_tag: A });
+  const regBefore = await one(`SELECT count(*)::int AS n, sum(seen_count)::int AS seen FROM clay_records WHERE clay_id = ANY($1::text[])`,
+    [Array.from({ length: 30 }, (_, i) => String(880_000_000 + 9501 + i))]);
+  const aA = (await lAdd(cA.id)).run;
+  // Its claim moved before the write (the disk hook runs after the claim): as when another worker takes the add over
+  // after the 10-minute lease (a new claim), or takes it and lets it go (no claim).
+  const claimTo = (token) => ({
+    disk: async () => {
+      await pool.query(`UPDATE clay_runs SET claim_token = $2 WHERE id = $1`, [aA.id, token]);
+      return { bytes: GIB, walBytes: 0 };
+    },
+  });
+  const untouched = async () => {
+    const r0 = await eRun(aA.id);
+    return r0.status === "running" && r0.written === 0 && r0.already_held === 0 && r0.seen_before === 0 && r0.skipped === 0 && !r0.progress.taken && !r0.progress.last_page &&
+      (await lRowsOf(aA.source_id)) === 0 && (await lLeft(cA)) === 30;
+  };
+  const lostSaid = (from) => eLogs.slice(from).some((m) => m.includes(`add ${aA.id.slice(0, 8)}: claim lost mid-slice`));
+  let logsFrom = eLogs.length;
+  await kSlice(aA.id, noClay, claimTo(randomUUID()));
+  check("a slice whose claim another worker took over before its write: no row, nothing taken off the list, no counter or cursor, and the slice says it lost its claim",
+    (await untouched()) && lostSaid(logsFrom), JSON.stringify(lBrief(await eRun(aA.id))));
+  await pool.query(`UPDATE clay_runs SET claim_token = NULL, claimed_at = NULL WHERE id = $1`, [aA.id]);
+  logsFrom = eLogs.length;
+  await kSlice(aA.id, noClay, claimTo(null));
+  check("... and one whose claim was taken and let go meanwhile (no claim at all): nothing either", (await untouched()) && lostSaid(logsFrom),
+    JSON.stringify(lBrief(await eRun(aA.id))));
+  const aEnd = await kDrive(aA.id, noClay);
+  check("done: 30 taken in one slice, 29 written, 1 already in the table now (nothing counted twice after the slices that lost their claim); nothing read from Clay (fetched 0); its words",
+    aEnd.status === "done" && aEnd.progress.stop_code === "done" && aEnd.progress.taken === 30 && aEnd.progress.pages === 1 && aEnd.written === 29 && aEnd.already_held === 1 && aEnd.fetched === 0 &&
+      aEnd.stop_reason === "Every record left in the count's list was taken (30): 29 added, 1 already in the client's tables now (they reached them after the count).",
+    JSON.stringify(lBrief(aEnd)));
+  const aRows = await all(`SELECT row_key, run_status FROM enrich_rows WHERE source_id = $1`, [aA.source_id]);
+  const aRec = await kRecords(A);
+  const recA = (n) => aRec.get(String(880_000_000 + n));
+  check("its rows: clay:<id>, queued, in its delivery (received 30, created 29); each record left the list: written with its row, or held; its times seen kept; the registry untouched",
+    aRows.length === 29 && aRows.every((x) => /^clay:88000\d+$/.test(x.row_key) && x.run_status === "queued") &&
+      same(await one(`SELECT received, created FROM enrich_sources WHERE id = $1`, [aA.source_id]), { received: 30, created: 29 }) &&
+      recA(9501)?.outcome === "written" && recA(9501).row_id !== null && recA(9501).last_run_id === aA.id && recA(9501).seen_count === 1 &&
+      recA(9503)?.outcome === "already_held" && recA(9503).row_id === null && recA(9503).last_run_id === aA.id && (await lLeft(cA)) === 0 &&
+      same(await one(`SELECT count(*)::int AS n, sum(seen_count)::int AS seen FROM clay_records WHERE clay_id = ANY($1::text[])`,
+        [Array.from({ length: 30 }, (_, i) => String(880_000_000 + 9501 + i))]), regBefore), JSON.stringify({ rows: aRows.length, r1: recA(9501), r3: recA(9503) }).slice(0, 600));
+  const rowsCell = await one(`SELECT c.value #>> '{}' AS run FROM enrich_cells c JOIN enrich_rows r ON r.id = c.row_id WHERE r.source_id = $1 AND c.column_key = 'clay_run' LIMIT 1`, [aA.source_id]);
+  check("each row's Clay run is the add, whose filters keep the count's keyword union (the rule check reads it)", rowsCell?.run === aA.id && same(aA.filters.keywords, cA.filters.keywords),
+    JSON.stringify(rowsCell));
+  r = await lAdd(cA.id);
+  check("nothing left in the count's list: refused (nothing_left), in words",
+    r.code === "nothing_left" && r.error === "Nothing is left in this count's list, so nothing was added: every record it counted has a row now (added, or taken by a pull since).", JSON.stringify(r));
+
+  section("L4. Add N, then Add all: N taken (the rest stays counted, in words), then the rest");
+  const SM = L_TAGS.some;
+  const cS = await lCount(SM, [kCompanies(9601, 25), kCompanies(9626, 5)]);
+  const s10 = await lAdd(cS.id, { size: 10 });
+  const sEnd = await kDrive(s10.run.id, noClay);
+  check("Add 10: size 10, 10 taken and written, stop code size, the rest stays counted (20 left)",
+    s10.run.size_requested === 10 && same(s10.run.filters.add, { count_id: cS.id, all: false, left: 30 }) && sEnd.status === "done" && sEnd.progress.stop_code === "size" &&
+      sEnd.written === 10 && sEnd.stop_reason === "10 taken from the count's list, as asked: 10 added. The rest stays counted, and Add takes it later." && (await lLeft(cS)) === 20,
+    JSON.stringify(lBrief(sEnd)));
+  const s99 = await lAdd(cS.id, { size: 99 });
+  const s99End = await kDrive(s99.run.id, noClay);
+  check("Add 99 with 20 left: its size is what is left (20), and it ends done (the list is empty)",
+    s99.run.size_requested === 20 && s99End.progress.stop_code === "done" && s99End.written === 20 && (await lLeft(cS)) === 0 &&
+      s99End.stop_reason === "Every record left in the count's list was taken (20): 20 added.", JSON.stringify(lBrief(s99End)));
+  const added = await inTx(pool, (c) => clayAddsFor(c, { tag: SM, kind: "companies", countId: cS.id, limit: 5 }));
+  check("the count card's reads: the count's adds, newest first, by id; its rows through their first steps (none yet: all queued)",
+    added.length === 2 && added[0].id === s99.run.id && added[1].id === s10.run.id && same(added[0].add, { count_id: cS.id, all: false, left: 20 }) &&
+      (await inTx(pool, (c) => clayAddById(c, s10.run.id)))?.id === s10.run.id && (await inTx(pool, (c) => clayAddById(c, cS.id))) === null &&
+      (await inTx(pool, (c) => clayAddWorked(c, s10.run.source_id))) === 0 && (await inTx(pool, (c) => clayAddWorked(c, null))) === null);
+
+  section("L5. The waits: its table has 2,000 rows still to work (it waits, nothing taken, in words); a failing slice after it (the wait dropped); the disk line and its size unread (it waits); counts switched off (it reads on); a pipeline switched off (it stops); then it adds");
+  const W = L_TAGS.waits;
+  const cW = await lCount(W, [kCompanies(9701, 12)]);
+  const tW = await inTx(pool, (c) => ensurePipelineTables(c, W));
+  await pool.query(`INSERT INTO enrich_rows (table_id, row_key, search_text, run_status) SELECT $1, 'cltest-l-open-' || g, '', 'queued' FROM generate_series(1, 2000) g`, [tW.companies]);
+  const aW = (await lAdd(cW.id)).run;
+  await kSlice(aW.id, noClay);
+  let w = await eRun(aW.id);
+  check("2,000 rows still to work in its table: it waits (code rows, in words), nothing taken, and looks again in about a minute",
+    w.status === "running" && w.progress.waiting?.code === "rows" && w.written === 0 && !w.progress.taken &&
+      w.progress.waiting.why === `Adding waits while ${W}'s Companies table has 2,000 or more rows still to work (2,000 now). Nothing is lost.` &&
+      (await one(`SELECT next_try_at > now() + interval '50 seconds' AS later FROM clay_runs WHERE id = $1`, [aW.id])).later === true && (await lLeft(cW)) === 12,
+    JSON.stringify(lBrief(w)));
+  // A slice that fails after that wait (here its disk reader throws; in the worker, mostly the database): the card reads
+  // the failure, not the old wait (sheet.ts addWaitWords puts a wait first).
+  await kSlice(aW.id, noClay, { disk: () => { throw new Error("made-up slice failure"); } });
+  w = await eRun(aW.id);
+  check("a slice that fails after a wait: its wait dropped and its failure kept (try 1 of 6, backed off about 30 s), so the card shows the failure; nothing taken",
+    w.status === "running" && w.progress.waiting === undefined && w.attempts === 1 && w.last_error === "made-up slice failure" && w.written === 0 && !w.progress.taken &&
+      (await one(`SELECT next_try_at > now() + interval '20 seconds' AS later FROM clay_runs WHERE id = $1`, [aW.id])).later === true && (await lLeft(cW)) === 12,
+    JSON.stringify(lBrief(w)));
+  await pool.query(`DELETE FROM enrich_rows WHERE table_id = $1 AND starts_with(row_key, 'cltest-l-open-')`, [tW.companies]);
+  await kSlice(aW.id, noClay, { disk: kDisk(600) });
+  w = await eRun(aW.id);
+  const diskSince = w.progress.waiting?.since;
+  check("the database at its disk line: it waits (code disk, in words), nothing taken",
+    w.progress.waiting?.code === "disk" && w.written === 0 &&
+      w.progress.waiting.why === "Adding is paused because the database is nearly full (600.0 GiB with its WAL, at or over the 500 GiB line). It carries on once room is made. Nothing is lost.",
+    JSON.stringify(lBrief(w)));
+  await kSlice(aW.id, noClay, { disk: async () => { throw new Error("no size here"); } });
+  w = await eRun(aW.id);
+  check("its size unread: it waits too, the same wait kept since it began",
+    w.progress.waiting?.code === "disk" && /could not be read/.test(w.progress.waiting.why) && w.progress.waiting.since === diskSince && w.written === 0, JSON.stringify(lBrief(w)));
+  await lSwitches({ extra: { count: { enabled: false, tags: L_ALL, ...K_COUNT } } });
+  await kSlice(aW.id, noClay, { disk: kDisk(600) });
+  w = await eRun(aW.id);
+  check("counts switched off: an add going reads on, as a count going does (the counts' own switch gates a Start; the pipelines' or the Clay searches' switch, or Stop adding, stops one going): here still waiting at the disk line",
+    w.status === "running" && w.progress.waiting?.code === "disk" && w.progress.waiting.since === diskSince && !w.progress.stop_code && (await lLeft(cW)) === 12,
+    JSON.stringify(lBrief(w)));
+  await lSwitches({ pulls: false });
+  await kSlice(aW.id, noClay);
+  w = await eRun(aW.id);
+  check("company pulls switched off: it stops (code switch), in words, its wait cleared, the rest still counted",
+    w.status === "stopped" && w.progress.stop_code === "switch" && w.progress.waiting === undefined &&
+      w.stop_reason === "Stopped: Company pulls are off, so nothing was added after that. An admin can switch them on in the settings." && (await lLeft(cW)) === 12, JSON.stringify(lBrief(w)));
+  await lSwitches();
+  const aW2 = (await lAdd(cW.id)).run;
+  const w2 = await kDrive(aW2.id, noClay);
+  check("Add again: it takes what is left and writes it", w2.status === "done" && w2.written === 12 && (await lLeft(cW)) === 0, JSON.stringify(lBrief(w2)));
+
+  section("L6. A people add: held People rows with their company rows built free from their jobs (a second delivery), the room at a company weighed again now; no registry write and its records' times seen kept");
+  const P = L_TAGS.people;
+  const cP = await lCount(P, [[fakePerson(6101, { co: 6101 }), fakePerson(6102, { co: 6101 }), fakePerson(6103, { co: 6102 }), fakePerson(6104, { co: 6103 })]], "people");
+  check("a people count to add from: 4 counted", cP.status === "done" && cP.progress.counted === 4 && (await lLeft(cP)) === 4, JSON.stringify(kBrief(cP)));
+  const tP = await inTx(pool, (c) => ensurePipelineTables(c, P));
+  const co6103 = await pRow(tP.companies, "aiark:cltest-l-co6103", { company: "Made-up People Co 6103", domain: "pco6103.cltest.example", client_tag: P });
+  for (const i of [1, 2]) {
+    await pRow(tP.people, `aiark:cltest-l-p6103-${i}`, {
+      find_people_from_linkedin_company_url: { name: `Held L Person ${i}`, url: `https://www.linkedin.example/in/cltest-l-${i}/` }, company_row: String(co6103), client_tag: P, found_by: "aiark",
+    }, { status: "held" });
+  }
+  // What the registry and the client's records say of the four, before the add: an add is no sighting.
+  const pIds = [6101, 6102, 6103, 6104].map((i) => String(770_000_000 + i));
+  const pSeen = async () => ({
+    registry: await one(`SELECT count(*)::int AS n, sum(seen_count)::int AS seen, max(last_seen_at) AS last FROM clay_records WHERE kind = 'people' AND demo = false AND clay_id = ANY($1::text[])`, [pIds]),
+    client: await all(`SELECT clay_id, seen_count, last_seen_at FROM clay_client_records WHERE client_tag = $1 AND kind = 'people' AND clay_id = ANY($2::text[]) ORDER BY clay_id`, [P, pIds]),
+  });
+  const pSeenBefore = await pSeen();
+  const aP = (await lAdd(cP.id)).run;
+  const pEnd = await kDrive(aP.id, noClay);
+  const pSeenAfter = await pSeen();
+  check("no registry write, and each record's times seen and when last seen kept (the registry's and the client's), as a companies add keeps them",
+    pSeenBefore.registry.n === 4 && pSeenBefore.client.length === 4 && same(pSeenAfter, pSeenBefore), JSON.stringify({ pSeenBefore, pSeenAfter }).slice(0, 700));
+  const pRows = await all(`SELECT r.run_status, c.value #>> '{}' AS company_row FROM enrich_rows r LEFT JOIN enrich_cells c ON c.row_id = r.id AND c.column_key = 'company_row' WHERE r.source_id = $1`, [aP.source_id]);
+  const coRows = await all(`SELECT row_key, run_status FROM enrich_rows WHERE source_id = $1`, [aP.company_source_id]);
+  check("done: 3 written held, each under a company row; 1 past the room now (2 already at its company); 2 company rows built in the second delivery; its words",
+    pEnd.status === "done" && pEnd.written === 3 && pEnd.over_room === 1 && pEnd.progress.companies_made === 2 && pRows.length === 3 &&
+      pRows.every((x) => x.run_status === "held" && x.company_row) && coRows.length === 2 && coRows.every((x) => x.row_key.startsWith("clay-co:")) &&
+      same(await one(`SELECT received, created FROM enrich_sources WHERE id = $1`, [aP.company_source_id]), { received: 2, created: 2 }) &&
+      pEnd.stop_reason === "Every record left in the count's list was taken (4): 3 added, 1 past the people a company holds now. 2 company rows were built for them." &&
+      (await lLeft(cP)) === 0, JSON.stringify({ e: lBrief(pEnd), pRows, coRows }));
+
+  section("L7. The routes: Add (POST /api/clay/search/add) and Stop adding (the cancel route); roles, refusals in words; the count card's add in the setup and the poll");
+  const RL3 = loader();
+  const addRoute = await RL3.route("clay/search/add");
+  const setupRoute = await RL3.route("clay/search/setup");
+  const runsRoute = await RL3.route("clay/search/runs");
+  const cancelRoute = await RL3.route("clay/search/runs/cancel");
+  const { T: LT, call: lcall } = RL3;
+  const RTAG = L_TAGS.routes;
+  const cR = await lCount(RTAG, [kCompanies(9801, 8)]);
+  const beat = (caps) => ({ id: "routes-test", online: true, seconds_ago: 2, info: { capabilities: caps, clay: { key: true, demo: false, workspace: { id: E_WS, name: "Made-up workspace" } } } });
+  LT.worker = beat(["company_runs", "pipeline_v2", "clay_search", "clay_count", "clay_add"]);
+  LT.role = "viewer";
+  check("a viewer can't add (403); no session: 401",
+    (await lcall(addRoute.POST, { body: { id: cR.id } })).status === 403 && (LT.role = null, (await lcall(addRoute.POST, { body: { id: cR.id } })).status === 401));
+  LT.role = "manager";
+  let rs = await lcall(setupRoute.GET, { query: { tag: RTAG, kind: "companies" } });
+  check("the setup's count card: its add part (why none, 8 left in the newest count's list, no add yet, Add 1,000 offered)",
+    rs.status === 200 && rs.body.count?.latest?.id === cR.id && same(rs.body.count.add, { why: null, disk: null, left: 8, latest: null, some: 1000 }), JSON.stringify(rs.body.count?.add));
+  check("bad bodies: an id that isn't one, a size that isn't all or a whole number (400)",
+    (await lcall(addRoute.POST, { body: { id: "x" } })).status === 400 && (await lcall(addRoute.POST, { body: { id: cR.id, size: 0 } })).status === 400 &&
+      (await lcall(addRoute.POST, { body: { id: cR.id, size: "some" } })).status === 400 && (await lcall(addRoute.POST, { body: { id: cR.id, size: 2.5 } })).status === 400);
+  LT.worker = beat(["company_runs", "pipeline_v2", "clay_search", "clay_count"]);
+  rs = await lcall(addRoute.POST, { body: { id: cR.id, size: "all" } });
+  const rsSetup = await lcall(setupRoute.GET, { query: { tag: RTAG, kind: "companies" } });
+  check("a worker that doesn't add: 409 worker_add in words, and the setup says why before a click",
+    rs.status === 409 && rs.body.code === "worker_add" && rsSetup.body.count?.add?.why === "The worker that is running can't add counted Clay records yet. Deploy the latest worker first.",
+    JSON.stringify([rs.body, rsSetup.body.count?.add?.why]));
+  LT.worker = beat(["company_runs", "pipeline_v2", "clay_search", "clay_count", "clay_add"]);
+  rs = await lcall(addRoute.POST, { body: { id: cR.id, size: "all" } });
+  const ad = rs.body.add;
+  check("Add all: 201, the add as the card shows it (queued, Add all, 8 left, its count, nothing taken yet)",
+    rs.status === 201 && ad?.status === "queued" && ad.all === true && ad.left === 8 && ad.card.count_id === cR.id && ad.card.taken === 0 && ad.kind === "companies",
+    JSON.stringify(rs.body).slice(0, 500));
+  const poll = await lcall(runsRoute.GET, { query: { tag: RTAG, kind: "companies" } });
+  check("the poll lists the newest add", poll.status === 200 && poll.body.add?.id === ad.id && poll.body.add.status === "queued", JSON.stringify(poll.body.add));
+  rs = await lcall(cancelRoute.POST, { body: { id: ad.id } });
+  const again = await lcall(cancelRoute.POST, { body: { id: ad.id } });
+  check("Stop adding through the cancel route: 200; again: 409 in words", rs.status === 200 && rs.body.cancelled === true && again.status === 409 &&
+    again.body.error === "That Clay pull, count or add is not queued or running", JSON.stringify([rs.body, again.body]));
+  rs = await lcall(setupRoute.GET, { query: { tag: RTAG, kind: "companies" } });
+  check("... the setup: the add stopped, the 8 still left to add", rs.body.count?.add?.latest?.id === ad.id && rs.body.count.add.latest.status === "cancelled" && rs.body.count.add.left === 8,
+    JSON.stringify(rs.body.count?.add));
+  LT.worker = null;
+  LT.role = null;
+
+  section("L8. Add all takes what was left at its Start: what its count lists later (Keep counting) waits for the next Add, in Add all's words; an add whose list empties while it waits (a later count took the rest) ends done at its next look, at the disk line or with no room");
+  const LT8 = L_TAGS.later;
+  await kUnknown();
+  const c8 = (await inTx(pool, (c) => startClayCount(c, { tag: LT8, kind: "companies", mode: "live", createdBy: null, worker: lWorker(), disk: kDisk(1) }))).run;
+  // Its one search reads at most 50 before it asks (as in K4), so it stops at its check-in with Clay having more.
+  await pool.query(`UPDATE clay_runs SET filters = jsonb_set(filters, '{count,search_max}', '50') WHERE id = $1`, [c8.id]);
+  const rig8 = kRig({ searches: [[kCompanies(12001, 25), kCompanies(12026, 25), kCompanies(12051, 40), kCompanies(12091, 40), kCompanies(12131, 40)]] });
+  let k8 = await kDrive(c8.id, rig8.clientFor);
+  check("a count stopped at its check-in: 50 counted, all in its list", k8.status === "stopped" && k8.progress.stop_code === "check_in" && k8.progress.counted === 50 &&
+    (await lLeft(k8)) === 50, JSON.stringify(kBrief(k8)));
+  const all8 = await lAdd(c8.id);
+  check("Add all: its size what is left at its Start (50), Add all in its filters (its words say so)",
+    all8.run?.size_requested === 50 && all8.left === 50 && same(all8.run.filters.add, { count_id: c8.id, all: true, left: 50 }), JSON.stringify(all8).slice(0, 400));
+  const keep8 = await kContinue(c8.id, { keep: true });
+  k8 = await kDrive(c8.id, rig8.clientFor);
+  check("Keep counting with the add still queued (an add holds no count back): the count reads on to its ceiling, 50 more in its list (100)",
+    keep8.run?.id === c8.id && k8.status === "done" && k8.progress.stop_code === "ceiling" && k8.progress.counted === 100 && (await lLeft(k8)) === 100, JSON.stringify(kBrief(k8)));
+  const a8 = await kDrive(all8.run.id, noClay);
+  const rec8 = await kRecords(LT8);
+  check("the add takes the 50 left at its Start (the oldest first) and ends at its size: the 50 its count listed since wait for the next Add, in Add all's words",
+    a8.status === "done" && a8.progress.stop_code === "size" && a8.progress.taken === 50 && a8.written === 50 && (await lLeft(k8)) === 50 &&
+      rec8.get(String(880_000_000 + 12001))?.outcome === "written" && rec8.get(String(880_000_000 + 12100))?.outcome === "counted" &&
+      rec8.get(String(880_000_000 + 12100))?.row_id === null &&
+      a8.stop_reason === "50 taken from the count's list, as many as were left when adding started: 50 added. The count has listed more since: they stay counted, and Add takes them later.",
+    JSON.stringify(lBrief(a8)));
+  const again8 = (await lAdd(c8.id)).run;
+  await kSlice(again8.id, noClay, { disk: kDisk(600) });
+  let w8 = await eRun(again8.id);
+  check("Add all again (its size the 50 left): at the disk line it waits (code disk)",
+    again8.size_requested === 50 && w8.status === "running" && w8.progress.waiting?.code === "disk" && (await lLeft(k8)) === 50, JSON.stringify(lBrief(w8)));
+  const k8b = await lCount(LT8, [kCompanies(12051, 25), kCompanies(12076, 25)]);
+  check("a later count, started beside the add, lists the same 50 again: they are its list now, none is left in the first count's",
+    k8b.status === "done" && k8b.progress.counted === 50 && (await lLeft(k8b)) === 50 && (await lLeft(k8)) === 0, JSON.stringify(kBrief(k8b)));
+  await kSlice(again8.id, noClay, { disk: kDisk(600) });
+  w8 = await eRun(again8.id);
+  check("... the add's next look, still at the disk line, ends it done instead of waiting on (nothing left to wait for): its wait cleared, in words, its delivery's counts given",
+    w8.status === "done" && w8.progress.stop_code === "done" && w8.progress.waiting === undefined && w8.written === 0 &&
+      w8.stop_reason === "Nothing was left in the count's list to add." && same(await lDelivery(again8.source_id), { received: 0, created: 0 }), JSON.stringify(lBrief(w8)));
+  const t8 = await inTx(pool, (c) => ensurePipelineTables(c, LT8));
+  await lFill(t8.companies, 2000);
+  const rows8 = (await lAdd(k8b.id)).run;
+  await kSlice(rows8.id, noClay);
+  let r8 = await eRun(rows8.id);
+  check("Add all from the later count while its table has 2,000 or more rows still to work: it waits (code rows)",
+    r8.status === "running" && r8.progress.waiting?.code === "rows" && (await lLeft(k8b)) === 50, JSON.stringify(lBrief(r8)));
+  const k8c = await lCount(LT8, [kCompanies(12051, 25), kCompanies(12076, 25)]);
+  await kSlice(rows8.id, noClay);
+  r8 = await eRun(rows8.id);
+  check("... a third count lists them again: the add's next look ends it done instead of waiting for room it no longer needs, and frees its slot",
+    (await lLeft(k8c)) === 50 && r8.status === "done" && r8.progress.stop_code === "done" && r8.progress.waiting === undefined &&
+      r8.stop_reason === "Nothing was left in the count's list to add." &&
+      (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE client_tag = $1 AND purpose = 'add' AND status IN ('queued', 'running')`, [LT8])).n === 0, JSON.stringify(lBrief(r8)));
+  await lUnfill(t8.companies);
+
+  section("L9. Add 600 over 610 records: two slices (500, a slice's most; then the 100 left of its size, its own 500 rows to work leaving room for them), then it ends at its size; the 10 left stay counted");
+  const SX = L_TAGS.six;
+  // The count's own settings raised for this one count (pages of 500, a check-in and a ceiling past 610), then put back.
+  await lSwitches({ extra: { count: { enabled: true, tags: L_ALL, ...K_COUNT, check_in: 1000, ceiling: 1000, page_size: 500 } } });
+  const c9 = await lCount(SX, [kCompanies(13001, 25), kCompanies(13026, 500), kCompanies(13526, 85)]);
+  await lSwitches();
+  check("a count of 610 to add from", c9.status === "done" && c9.progress.counted === 610 && (await lLeft(c9)) === 610, JSON.stringify(kBrief(c9)));
+  const s600 = (await lAdd(c9.id, { size: 600 })).run;
+  await kSlice(s600.id, noClay);
+  const x9 = await eRun(s600.id);
+  check("Add 600: its first slice takes 500 (a slice's most), writes them and lets go",
+    s600.size_requested === 600 && x9.status === "running" && x9.progress.taken === 500 && x9.progress.pages === 1 && x9.written === 500 && (await lLeft(c9)) === 110,
+    JSON.stringify(lBrief(x9)));
+  const x9End = await kDrive(s600.id, noClay);
+  check("... its second takes the 100 left of its size and it ends at its size: 600 taken and written, its delivery 600 and 600, 10 still counted, in words",
+    x9End.status === "done" && x9End.progress.stop_code === "size" && x9End.progress.taken === 600 && x9End.progress.pages === 2 && x9End.written === 600 &&
+      (await lLeft(c9)) === 10 && x9End.stop_reason === "600 taken from the count's list, as asked: 600 added. The rest stays counted, and Add takes it later." &&
+      same(await lDelivery(s600.source_id), { received: 600, created: 600 }), JSON.stringify(lBrief(x9End)));
+
+  section("L10. A people add's room: 2,000 held People rows, or 2,000 rows still to work in its Companies table, and it waits; the room left taken, then it waits again; Stop adding then (each delivery's counts)");
+  const PQ = L_TAGS.peopleRoom;
+  const cQ = await lCount(PQ, [[fakePerson(6201, { co: 6201 }), fakePerson(6202, { co: 6202 }), fakePerson(6203, { co: 6203 })]], "people");
+  check("a people count to add from: 3 counted", cQ.status === "done" && cQ.progress.counted === 3 && (await lLeft(cQ)) === 3, JSON.stringify(kBrief(cQ)));
+  const tQ = await inTx(pool, (c) => ensurePipelineTables(c, PQ));
+  await lFill(tQ.people, 2000, "held");
+  const aQ = (await lAdd(cQ.id)).run;
+  await kSlice(aQ.id, noClay);
+  let pq = await eRun(aQ.id);
+  check("2,000 held People rows (held is still to work: an add's own People rows are held until released): it waits (code rows), in words, nothing taken",
+    pq.status === "running" && pq.progress.waiting?.code === "rows" && pq.written === 0 && !pq.progress.taken &&
+      pq.progress.waiting.why === `Adding waits while ${PQ}'s People table has 2,000 or more people still to work (2,000 now: held, queued or being worked). Nothing is lost.`,
+    JSON.stringify(lBrief(pq)));
+  await lUnfill(tQ.people);
+  await lFill(tQ.companies, 2000);
+  await kSlice(aQ.id, noClay);
+  pq = await eRun(aQ.id);
+  check("2,000 rows still to work in its Companies table (each person may bring their company's row): it waits too, in words",
+    pq.status === "running" && pq.progress.waiting?.code === "rows" && pq.written === 0 &&
+      pq.progress.waiting.why === `Adding waits while ${PQ}'s Companies table has 2,000 or more rows still to work (2,000 now): each person added may bring their company's row. Nothing is lost.`,
+    JSON.stringify(lBrief(pq)));
+  await lUnfill(tQ.companies);
+  await lFill(tQ.people, 1999, "held");
+  await kSlice(aQ.id, noClay);
+  pq = await eRun(aQ.id);
+  check("1,999 held People rows leave room for 1: it takes the first person, written held under a company row it built, and lets go (2 left)",
+    pq.status === "running" && pq.progress.taken === 1 && pq.written === 1 && pq.progress.companies_made === 1 && pq.progress.waiting === undefined && (await lLeft(cQ)) === 2,
+    JSON.stringify(lBrief(pq)));
+  await kSlice(aQ.id, noClay);
+  pq = await eRun(aQ.id);
+  check("... its own held row makes 2,000: the next waits again, nothing more taken", pq.status === "running" && pq.progress.waiting?.code === "rows" && pq.progress.taken === 1,
+    JSON.stringify(lBrief(pq)));
+  const qStop = await inTx(pool, (c) => cancelClayRun(c, { id: aQ.id }));
+  check("Stop adding: the People delivery received what it took (1) and created what it wrote (1), the company delivery the company rows it built (1); 2 still counted",
+    qStop?.taken === 1 && qStop.companies_made === 1 && (await eRun(aQ.id)).status === "cancelled" && same(await lDelivery(aQ.source_id), { received: 1, created: 1 }) &&
+      same(await lDelivery(aQ.company_source_id), { received: 1, created: 1 }) && (await lLeft(cQ)) === 2, JSON.stringify(qStop));
+  await lUnfill(tQ.people);
+
+  check("L. nothing of part L's is left open", (await one(`SELECT count(*)::int AS n FROM clay_runs WHERE starts_with(client_tag, $1) AND status IN ('queued', 'running')`, [`${CL}L`])).n === 0);
+}
+
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 const t0 = Date.now();
@@ -6649,6 +7186,7 @@ try {
   await partP9();
   await partP11();
   await partK();
+  await partL();
   await eRestore();
   await partS();
   await partH();

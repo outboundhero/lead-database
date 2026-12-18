@@ -247,9 +247,17 @@ export async function planPull(db, { tag, size, mode, worker = null, geo = null,
     if (m) return skip(b, m.code, asReason(m.error));
     return null;
   };
-  /** Another Clay pull of the kind going for the client (one a client and kind at a time: run 1 and run 2 alike). */
+  /**
+   * Another Clay pull of the kind going for the client (one a client and kind at a time: run 1 and run 2 alike), or a
+   * count (C10: they share the slot). An add (C10 step 5) has its own slot and asks Clay nothing, so it holds no pull
+   * back. 166's purpose is read through to_jsonb, so before 166 every row is a pull.
+   */
   const clayOpen = async (/** @type {"companies" | "people"} */ kind) =>
-    (await db.query(`SELECT 1 FROM clay_runs WHERE client_tag = $1 AND kind = $2 AND status IN ('queued', 'running') LIMIT 1`, [t, kind])).rows.length > 0;
+    (await db.query(
+      `SELECT 1 FROM clay_runs q WHERE q.client_tag = $1 AND q.kind = $2 AND q.status IN ('queued', 'running')
+          AND coalesce(to_jsonb(q) ->> 'purpose', 'pull') IN ('pull', 'count') LIMIT 1`,
+      [t, kind]
+    )).rows.length > 0;
   const waitOn = async (/** @type {StagePlan} */ st, /** @type {"companies" | "people"} */ kind) => {
     if (st.will !== "run") return st;
     if (pause) return { ...st, will: /** @type {const} */ ("wait"), code: "clay_paused", reason: `Waits: ${pauseText(pause)} This stage starts once the pause is over.` };

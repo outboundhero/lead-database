@@ -247,7 +247,7 @@ import {
 import { advanceClientRuns, CLIENT_RUNS_CAPABILITY, PULL_CAPABILITY, releaseLease } from "./lib/client-runs/advance.mjs";
 import { createClayHealth } from "./lib/clay/health.mjs";
 import { advanceOneClayRun, clayRunDue } from "./lib/clay/runs.mjs";
-import { CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";
+import { CLAY_ADD_CAPABILITY, CLAY_AT_COMPANIES_CAPABILITY, CLAY_COUNT_CAPABILITY, CLAY_SEARCH_CAPABILITY } from "./lib/clay/refusals.mjs";
 import { CLAY_ASKS_SETTLE_LIMIT, CLAY_ASKS_SETTLE_MS, settleClayAsks, settleLogLine } from "./lib/clay/asks.mjs";
 import { CLAY_LABELS } from "./lib/clay/labels.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
@@ -1389,11 +1389,20 @@ async function clayHealthStep() {
 // stops at a count's check-in, and works a count or a pull put back in the
 // queue (Continue, Keep counting: start.mjs continueClayRun). A count's Start,
 // Keep counting and Continue are refused until a heartbeat lists it, so no
-// older worker ever reads a count. It never claims an add (step 5).
+// older worker ever reads a count.
+//
+// clay_add (C10 step 5): this loop adds (a clay_runs row of purpose 'add': Add
+// from the count; runs.mjs advanceAdd): a count's records written as rows, 500
+// a slice sorted again against the client's tables as they are now, with no
+// Clay call; only while the table it writes (and for people the Companies
+// table) has fewer than 2,000 rows still to work, and paused at the disk line.
+// An Add is refused until a heartbeat lists it, so no older worker (which never
+// claims an add) is left with one.
 
 CAPABILITIES.push(CLAY_SEARCH_CAPABILITY);
 CAPABILITIES.push(CLAY_AT_COMPANIES_CAPABILITY);
 CAPABILITIES.push(CLAY_COUNT_CAPABILITY);
+CAPABILITIES.push(CLAY_ADD_CAPABILITY);
 const clayPool = new pg.Pool({
   connectionString: env.DATABASE_URL,
   max: 2,
