@@ -59,7 +59,10 @@ import {
   advanceScoringBatch, eligibilitySql, enqueueLeadCompanies, FIT_SKIP, fitCheckOn, gateEnabled, scoringStatusFor,
 } from "./lib/enrich/fit-push.mjs";
 import { advanceBackfill, buildReview, estimateUsd, liveCampaignsFor, reviewCampaignsFor } from "./lib/enrich/fit-backfill.mjs";
-import { fallbackOf, HOLD, inboxLeadRow, personLeadRow, promoteDue, promotionAllowed, REFUSED_BRAND, withoutFallback } from "./lib/enrich/promote.mjs";
+import {
+  fallbackOf, HOLD, inboxLeadRow, personLeadRow, promotable, promoteCounts, promoteDue, promotionAllowed, QUESTION_CLIENT_TYPES, questionRequired, questionRequiredFor,
+  REFUSED_BRAND, withoutFallback,
+} from "./lib/enrich/promote.mjs";
 import { normalizeCompanyName, normalizePhoneNumber, TOOL_STANDIN_ACTIONS } from "./lib/enrich/tool-standins.mjs";
 import { CANNOT_CONFIRM, confirmDryRun, finishRows, heldRows, liveCheck, recordDryRun, rowsSha } from "./lib/bison/fit-removal.mjs";
 import { openAiCost, spentToday } from "./lib/enrich/spend.mjs";
@@ -1055,6 +1058,63 @@ try {
     same(dueNow, [TAG_A]) && rA0.status === 503 && rA1.status === 401 && rA2.status === 202 && rA2.body.adding === 1 &&
       (await one(`SELECT promote_state FROM enrich_contacts WHERE row_id = $1`, [C.i3])).promote_state === "added", JSON.stringify({ dueNow, rA2: rA2.body }));
   check("then nothing is due for the client", same(await promoteDue(pool, await settingsWith()), []));
+
+  // ── E2. The question, for a cleaning client only ──────────────────────────
+  section("E2. A question is needed only from a cleaning client (or one with no type)");
+  const needQ = settingsFrom([{ key: "promotion", value: { require_question: true } }]);
+  const noQ = settingsFrom([{ key: "promotion", value: { require_question: false } }]);
+  check("questionRequired: a cleaning type (trimmed, any case) or no type needs one while require_question is on; Non-Cleaning, OS or any other type never; nothing while it is off",
+    ["Cleaning", "Canada Cleaning", " canada cleaning ", "CLEANING", null, undefined, "", "  "].every((t) => questionRequired(needQ, t)) &&
+      !["Non-Cleaning", "OS", "non-cleaning", "Cleaning Supplies"].some((t) => questionRequired(needQ, t)) &&
+      !["Cleaning", "Canada Cleaning", null, "Non-Cleaning"].some((t) => questionRequired(noQ, t)) && same(QUESTION_CLIENT_TYPES, ["Cleaning", "Canada Cleaning"]));
+  const TAG_N = `${PREFIX}N`; // no client type
+  await pool.query(`INSERT INTO client_tags (tag, name, client_type, b2b_instance, b2c_instance) VALUES ($1, $2, NULL, $3, $4)`, [TAG_N, "Fit test N", B2B, B2C]);
+  const tablesOf = async (tag) => ({
+    companies: (await ensureTable(pool, tag, "companies")).id,
+    inboxes: (await ensureTable(pool, tag, "inboxes")).id,
+    people: (await ensureTable(pool, tag, "people")).id,
+  });
+  const tablesO = await tablesOf(TAG_O);
+  const tablesN = await tablesOf(TAG_N);
+  const oRow = await addCompany(tablesO, TAG_O, { slug: "oqtest", name: "Oqtest Fttest", industry: "Made-up services" });
+  const nRow = await addCompany(tablesN, TAG_N, { slug: "nqtest", name: "Nqtest Fttest" });
+  const Q = {
+    o1: await addContact(tablesO, TAG_O, oRow, { kind: "general", email: `info@${dom("oqtest")}`, cells: inboxCells(`info@${dom("oqtest")}`, { question: null }), question: false }),
+    o2: await addContact(tablesO, TAG_O, oRow, { kind: "person", email: `pat@${dom("oqtest")}`, cells: personCells(`pat@${dom("oqtest")}`, { question: null }), question: false }),
+    o3: await addContact(tablesO, TAG_O, oRow, { kind: "general", email: `office@${dom("oqtest")}`, cells: inboxCells(`office@${dom("oqtest")}`) }),
+    n1: await addContact(tablesN, TAG_N, nRow, { kind: "general", email: `info@${dom("nqtest")}`, cells: inboxCells(`info@${dom("nqtest")}`, { question: null }), question: false }),
+  };
+  const qSet = await settingsWith({ promotion: { ...snapshot.promotion, promote_to_leads: true, tags: [TAG_O, TAG_N], require_question: true } });
+  const takenIds = async (tag, kind, settings = qSet) => (await promotable(pool, { tag, kind, limit: 50, settings })).map((x) => x.row_id).sort((a, b) => a - b);
+  check("a Non-Cleaning client's contacts are taken with no question, as with require_question off; a client with no type's wait for one, as a cleaning client's do",
+    same(await takenIds(TAG_O, "general"), [Q.o1, Q.o3].sort((a, b) => a - b)) && same(await takenIds(TAG_O, "person"), [Q.o2]) && same(await takenIds(TAG_N, "general"), []) &&
+      same(await takenIds(TAG_N, "general", await settingsWith({ promotion: { ...qSet.promotion, require_question: false } })), [Q.n1]) &&
+      await questionRequiredFor(pool, { tag: TAG_A, settings: qSet }) && !(await questionRequiredFor(pool, { tag: TAG_O, settings: qSet })) &&
+      await questionRequiredFor(pool, { tag: TAG_N, settings: qSet }) && await questionRequiredFor(pool, { tag: `${PREFIX}NOROW`, settings: qSet }),
+    JSON.stringify({ o: await takenIds(TAG_O, "general"), n: await takenIds(TAG_N, "general") }));
+  const countsO = await promoteCounts(pool, { tag: TAG_O, settings: qSet });
+  const countsN = await promoteCounts(pool, { tag: TAG_N, settings: qSet });
+  const countsA = await promoteCounts(pool, { tag: TAG_A, settings: qSet });
+  check("the readiness counts follow the same rule: the Non-Cleaning client holds none back for want of a question, the others do",
+    same(countsO, { general: { ready: 2, no_question: 0 }, person: { ready: 1, no_question: 0 } }) && same(countsN, { general: { ready: 0, no_question: 1 }, person: { ready: 0, no_question: 0 } }) &&
+      countsA.general.no_question === 1 && countsA.person.no_question === 0, JSON.stringify({ countsO, countsN, countsA }));
+  check("promoteDue: the Non-Cleaning client is due for its question-less contacts; the client with no type, with only one without a question, is not",
+    same(await promoteDue(pool, qSet), [TAG_O]) && same(await promoteDue(pool, { ...qSet, promotion: { ...qSet.promotion, require_question: false } }), [TAG_O, TAG_N]));
+  as("manager");
+  const panelO = await call(panelGet, { query: { tag: TAG_O } });
+  const panelA = await call(panelGet, { query: { tag: TAG_A } });
+  check("the fit panel says whether the client on screen needs a question (no for the Non-Cleaning client, yes for the cleaning one) and counts as above",
+    panelO.status === 200 && panelO.body.promotion.question_for_client === false && panelO.body.promotion.require_question === true &&
+      same(panelO.body.promotion.counts, countsO) && panelA.body.promotion.question_for_client === true && (await call(panelGet)).body?.promotion?.question_for_client === null,
+    JSON.stringify({ o: panelO.body?.promotion, a: panelA.body?.promotion?.question_for_client }));
+  const panelSrc = readFileSync(new URL("../src/components/companies/fit-panel.tsx", import.meta.url), "utf8");
+  check("... and shows the held-back count only for a client that needs one",
+    panelSrc.includes("{state.promotion.question_for_client &&") && panelSrc.includes('state.promotion.question_for_client === false && ", no question needed'));
+  // The section's clients' tables go (their rows, cells, companies and contacts with them), so the later sections see none of them.
+  await pool.query(`DELETE FROM enrich_tables WHERE client_tag = ANY($1::text[])`, [[TAG_O, TAG_N]]);
+  check("(cleanup) the section's tables, rows and contacts are gone",
+    Number((await one(`SELECT count(*)::int AS n FROM enrich_contacts WHERE client_tag = ANY($1::text[])`, [[TAG_O, TAG_N]])).n) === 0 &&
+      Number((await one(`SELECT count(*)::int AS n FROM enrich_companies WHERE client_tag = ANY($1::text[])`, [[TAG_O, TAG_N]])).n) === 0);
   T.settingsRows = [];
   // Promotion back as it stood; the company with no score left out of the later sections' scoring (as a company with no key is);
   // the gate on for the client, for the alias checks below.

@@ -946,7 +946,9 @@ export function SettingsSheet({
                     No fit score is needed. Addresses approved by Reoon or Enrichley, or found by an email finder, are added, as in Clay; each lead&apos;s
                     validation status and source say which (source &quot;{prView?.source_label ?? "Companies (AI Ark)"}&quot;, with who found or approved the
                     address added).
-                    {prView?.require_question ? " A question is required, so a contact without one waits too." : ""}
+                    {prView?.require_question
+                      ? " A question is required, so a contact without one waits too, unless its client's type is one the question steps are not written for: only a Cleaning or Canada Cleaning client (or one with no type) needs one."
+                      : ""}
                   </p>
                 </Section>
               )}

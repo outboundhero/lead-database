@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { cleanModelSetting, REASONING_EFFORTS, settingsFrom } from "../../../scripts/lib/enrich/settings.mjs";
 import { capFor, spentToday } from "../../../scripts/lib/enrich/spend.mjs";
 import { COPY_TO_COMPANIES_SQL } from "../../../scripts/lib/enrich/fit-keys.mjs";
-import { promoteCounts, promotionAllowed } from "../../../scripts/lib/enrich/promote.mjs";
+import { promoteCounts, promotionAllowed, questionRequiredFor } from "../../../scripts/lib/enrich/promote.mjs";
 import { PROMOTION_PUSH_CAPABILITY, pushColumnsReady, pushWaiting, waitingWhy } from "../../../scripts/lib/enrich/promote-push.mjs";
 import type { WorkerState } from "@/lib/enrich/types";
 import type {
@@ -304,11 +304,13 @@ export async function fitState(c: Db, s: FitSettings, tag: string | null, worker
   const p = s.promotion;
   let blockedWhy: string | null = null;
   let counts: FitState["promotion"]["counts"] = null;
+  let questionForClient: boolean | null = null;
   if (tag) {
     // Only the switch and its client list: promotion needs no fit score, rule, model or gate (kept for v2).
     const allowed = promotionAllowed(s, tag);
     if (!allowed.ok) blockedWhy = allowed.why;
     counts = (await promoteCounts(c, { tag, settings: s })) as FitState["promotion"]["counts"];
+    questionForClient = await questionRequiredFor(c, { tag, settings: s });
   }
   // The automatic push (140): a catalog check first, so a database without its columns reads as not set up.
   const pushReady = await pushColumnsReady(c);
@@ -360,6 +362,7 @@ export async function fitState(c: Db, s: FitSettings, tag: string | null, worker
       tags: [...p.tags],
       on_for_client: tag ? s.flagOn("promotion", tag) : null,
       require_question: p.require_question,
+      question_for_client: questionForClient,
       source_label: p.source_label,
       blocked_why: blockedWhy,
       counts,

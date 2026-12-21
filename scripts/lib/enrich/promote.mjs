@@ -39,7 +39,13 @@
 //     Ark), found by Findymail"). Reoon's approval adds nothing: that lead is
 //     exactly as before;
 //   - while promotion.require_question is on (it ships on), its question is
-//     filled (D19), as Clay's push required.
+//     filled (D19), as Clay's push required, unless the client is of a type
+//     the question steps are not written for (questionRequired): a cleaning
+//     client (client_tags.client_type Cleaning or Canada Cleaning, synced from
+//     the onboarding sheet: QUESTION_CLIENT_TYPES) needs one, and so does a
+//     client with no type (not known to be anything else); a client of any
+//     other type (Non-Cleaning, OS) is promoted without one, and its readiness
+//     counts hold nothing back for want of one.
 // Held back means not added this round: its add_to_database cell says why, and
 // promoted_at marks when. The worker's rounds take it again only once its row
 // has been worked again (enrich_contacts.updated_at after promoted_at), since
@@ -95,6 +101,57 @@ export const QUEUED_SENTENCE = `${PUSH_NOTE.queued} by the automatic push, once 
 export function notePush(note, sentence) {
   const base = String(note ?? "").replace(PUSH_NOTE_TAIL, "").trim();
   return base ? `${base} ${sentence}` : sentence;
+}
+
+/**
+ * The client types (client_tags.client_type, from the onboarding sheet) whose contacts need a question to be promoted
+ * while promotion.require_question is on: the cleaning types, which the question steps are written for (a client with
+ * no type needs one too: questionRequired).
+ */
+export const QUESTION_CLIENT_TYPES = Object.freeze(["Cleaning", "Canada Cleaning"]);
+const QUESTION_TYPES = new Set(QUESTION_CLIENT_TYPES.map((t) => t.toLowerCase()));
+
+/**
+ * Does promotion need a question for a client of this type? Only while promotion.require_question is on, and then for
+ * a cleaning type (QUESTION_CLIENT_TYPES, trimmed and in any case, so a stray space or capital still counts as
+ * cleaning) and for a client with no type (null or blank: not known to be anything else, so it keeps the rule). Any
+ * other type (Non-Cleaning, OS): no question needed.
+ *
+ * @param {{ promotion?: { require_question?: boolean } } | null | undefined} settings  settingsFrom()'s value
+ * @param {string | null | undefined} clientType  client_tags.client_type
+ * @returns {boolean}
+ */
+export function questionRequired(settings, clientType) {
+  if (settings?.promotion?.require_question !== true) return false;
+  const type = typeof clientType === "string" ? clientType.trim().toLowerCase() : "";
+  return !type || QUESTION_TYPES.has(type);
+}
+
+/**
+ * Each client's type (client_tags.client_type), by tag: null for a client with no type or no row.
+ *
+ * @param {Db} db
+ * @param {string[]} tags
+ * @returns {Promise<Map<string, string | null>>}
+ */
+async function clientTypes(db, tags) {
+  const out = new Map(tags.map((t) => [t, null]));
+  if (!tags.length) return out;
+  const { rows } = await db.query(`SELECT tag, client_type FROM client_tags WHERE tag = ANY($1::text[])`, [tags]);
+  for (const r of rows) out.set(r.tag, r.client_type ?? null);
+  return out;
+}
+
+/**
+ * Does promotion need a question for this client now? questionRequired() with its type, read from client_tags.
+ *
+ * @param {Db} db
+ * @param {{ tag: string, settings: PipelineSettings }} p
+ * @returns {Promise<boolean>}
+ */
+export async function questionRequiredFor(db, { tag, settings }) {
+  if (settings?.promotion?.require_question !== true) return false;
+  return questionRequired(settings, (await clientTypes(db, [tag])).get(tag));
 }
 
 /** A promote batch still 'processing' after this long died with the server; its contacts can be taken again. */
@@ -332,9 +389,10 @@ const LIVE_BATCH = `b.status = 'processing' AND b.created_at > now() - make_inte
 /**
  * The SQL that takes a client's contacts that may be promoted ($1 tag, $2
  * kind, $3 limit, $4 the button: also not_added ones, and those held back
- * since their row was last worked, $5 require a question). No fit score is
- * needed: the company's score, when it has one, is read only for its blocked
- * flag and for the aliases (fit_kind and fit_key, null with no score).
+ * since their row was last worked, $5 require a question: questionRequired()
+ * for the client, never the switch alone). No fit score is needed: the
+ * company's score, when it has one, is read only for its blocked flag and for
+ * the aliases (fit_kind and fit_key, null with no score).
  */
 const PROMOTABLE_SQL = `
   SELECT c.row_id, c.company_row_id, c.table_id, c.kind, c.email, c.has_question, c.promote_state,
@@ -385,7 +443,7 @@ export function promotionAllowed(settings, tag) {
 export async function promotable(db, { tag, kind, limit, settings, button = false }) {
   if (!PROMOTE_KINDS.includes(kind)) throw new Error(`Unknown contact kind "${kind}"`);
   const { rows } = await db.query(PROMOTABLE_SQL, [
-    tag, kind, Math.max(1, Math.min(limit, settings.promotion.batch_max)), button, settings.promotion.require_question,
+    tag, kind, Math.max(1, Math.min(limit, settings.promotion.batch_max)), button, await questionRequiredFor(db, { tag, settings }),
   ]);
   if (!rows.length) return [];
   const { rows: cells } = await db.query(
@@ -404,7 +462,8 @@ export async function promotable(db, { tag, kind, limit, settings, button = fals
 
 /**
  * What the fit panel shows for a client: contacts that would be promoted now,
- * and those held back only for want of a question.
+ * and those held back only for want of a question (none for a client that
+ * needs no question: questionRequired).
  *
  * @param {Db} db
  * @param {{ tag: string, settings: PipelineSettings }} p
@@ -416,11 +475,12 @@ export async function promoteCounts(db, { tag, settings }) {
     ]);
     return r.n;
   };
+  const need = await questionRequiredFor(db, { tag, settings });
   const out = {};
   for (const kind of PROMOTE_KINDS) {
-    const withQ = await count(kind, true);
     const all = await count(kind, false);
-    out[kind] = { ready: settings.promotion.require_question ? withQ : all, no_question: all - withQ };
+    const withQ = need ? await count(kind, true) : all;
+    out[kind] = { ready: withQ, no_question: all - withQ };
   }
   return out;
 }
@@ -755,10 +815,12 @@ export async function placeAdded(db, { batchId, contacts }) {
 export async function promoteDue(db, settings) {
   if (!settings?.promotion?.promote_to_leads) return [];
   const out = [];
+  const types = settings.promotion.require_question ? await clientTypes(db, settings.promotion.tags) : new Map();
   for (const tag of settings.promotion.tags) {
     if (!promotionAllowed(settings, tag).ok) continue;
+    const need = questionRequired(settings, types.get(tag));
     for (const kind of PROMOTE_KINDS) {
-      const { rows } = await db.query(PROMOTABLE_SQL, [tag, kind, 1, false, settings.promotion.require_question]);
+      const { rows } = await db.query(PROMOTABLE_SQL, [tag, kind, 1, false, need]);
       if (rows.length) {
         out.push(tag);
         break;

@@ -5859,7 +5859,13 @@ score; `promotion.min_fit_score` is kept as stored and not read).
   `add_to_database` cell saying "No approval this address can be traced to (Reoon,
   Enrichley or an email finder's own answer)". Each contact carries its own source to
   `finishPromote`, which compares it. While `promotion.require_question` is on (it ships
-  on), only contacts with a question. The Uploads page's engine imports them (strategy
+  on), only contacts with a question, from a client that needs one: since 2026-12-21
+  (`questionRequired` in `promote.mjs`) a question is required only from a cleaning client
+  (`client_tags.client_type` Cleaning or Canada Cleaning, trimmed, any case:
+  `QUESTION_CLIENT_TYPES`) and from a client with no type (not known to be anything else); a
+  client of any other type (Non-Cleaning, OS) is promoted without one, the worker's
+  `promoteDue` asks for it, and its readiness counts (`promoteCounts`, the fit panel's
+  `question_for_client`) hold none back for want of one. The Uploads page's engine imports them (strategy
   skip, never merged, `ON CONFLICT (email) DO NOTHING`), source "Companies (AI Ark)"
   (with who found or approved the address added, as above), in
   rounds of two batches (inboxes, then people, at most `batch_max`, 1,000, each), one
