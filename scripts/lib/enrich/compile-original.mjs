@@ -28,6 +28,7 @@
 // config.on_error "empty" (the engine reads a failure as empty, as Clay does).
 
 import { examplesFor } from "./ai-examples.mjs";
+import { refs } from "./formula.mjs";
 import { keysOf, knownPosition, ORIGINAL_COUNTS, ORIGINAL_KINDS, OVERLAY_POSITIONS } from "./original-keys.mjs";
 
 /** {{f_<id>}}: how a Clay formula reads another column. */
@@ -419,7 +420,7 @@ export function urlHost(def) {
  *             waterfall?: string[], run_if?: string | null, inputs?: Record<string, string>,
  *             config?: Record<string, any>, changes?: ColumnChange[], memory_days?: string | number,
  *             data_type?: string, description?: string, note?: string, why?: string, provider?: string,
- *             hidden?: boolean, on_error?: "empty", optional?: boolean, original_label?: string }} ColumnSpec
+ *             hidden?: boolean, on_error?: "empty", optional?: boolean, original_label?: string, when_read?: boolean }} ColumnSpec
  *   A template column as the template modules declare it (company-template-v2.mjs, inbox-template.mjs,
  *   people-template.mjs). from: "C#24", "P#11", "G#39" (compiled from that original), "T#17" (phase 1's
  *   template) or null (ours). A spec's own formula, waterfall, run_if (even null) or inputs replace the
@@ -427,6 +428,8 @@ export function urlHost(def) {
  *   Clay (engine.mjs), kept in config.on_error. optional: the template leaves the column out when the
  *   originals don't hold its original (an extension position). original_label: what the description calls the
  *   original in place of its Clay name (a column we renamed, whose Clay name names a vendor we never call).
+ *   when_read: the template compiles the column only when another of its compiled columns reads it
+ *   (compileWhenRead), so only for the variants whose steps read it (ESP Check, P#59 and G#47).
  * @typedef {{ own: Map<string, string>, targets?: Record<string, Map<string, string>>,
  *             cellFor?: (kind: string, key: string) => string | null, record?: Record<string, string> }} CompileMaps
  *   own: the template's id-to-key map; targets: the write-to targets' maps by kind; cellFor: the cell a
@@ -592,6 +595,46 @@ export function compileColumn(spec, originals, maps) {
     ? [`Clay's ${spec.original_label ?? orig.name} (${spec.from}), ${spec.change || whys.length ? "changed" : "verbatim"}.`, ...whys, own_note].filter(Boolean).join(" ")
     : own_note;
   return row;
+}
+
+/** The keys a compiled column reads ({{key}} in its formula, a waterfall step, its run condition or an input), not its own. */
+function keysRead(row) {
+  const out = new Set();
+  for (const t of [row.formula, row.run_if, ...(Array.isArray(row.waterfall) ? row.waterfall : []), ...Object.values(row.inputs ?? {})]) {
+    for (const k of refs(typeof t === "string" ? t : "")) if (k !== row.key) out.add(k);
+  }
+  return out;
+}
+
+/**
+ * A template's columns with its when_read columns (ColumnSpec.when_read) worked out. Each stands in `rows`, in its
+ * place, as { when_read: <its spec> }, and is compiled (compile) only when another compiled column reads its key
+ * ({{key}} in a formula, a waterfall step, a run condition or an input); otherwise it is left out, never compiled, so
+ * nothing in its original can stop a variant compiling. Such a column is an original no step of the default reads
+ * and a client's own steps may (ESP Check, P#59 and G#47, in the run conditions of some clients' research and question
+ * steps): left out, the template is exactly what it was; kept, the condition that reads it is worked out as in Clay,
+ * where it would otherwise read an empty cell and never hold. A column read only by another when_read column is kept
+ * once that one is.
+ *
+ * @param {Array<Record<string, any>>} rows  the compiled columns in template order, a when_read spec as { when_read: spec }
+ * @param {(spec: any) => Record<string, any>} compile  compiles one spec (compileColumn with the template's maps)
+ * @returns {Array<Record<string, any>>}  the compiled columns, in the same order
+ */
+export function compileWhenRead(rows, compile) {
+  const out = [...rows];
+  const waiting = (r) => r != null && typeof r === "object" && "when_read" in r;
+  for (;;) {
+    const read = new Set();
+    for (const r of out) if (!waiting(r)) for (const k of keysRead(r)) read.add(k);
+    let more = false;
+    out.forEach((r, i) => {
+      if (waiting(r) && read.has(r.when_read.key)) {
+        out[i] = compile(r.when_read);
+        more = true;
+      }
+    });
+    if (!more) return out.filter((r) => !waiting(r));
+  }
 }
 
 /**

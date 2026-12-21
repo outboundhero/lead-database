@@ -23,7 +23,7 @@
 // it (on_error "empty"), so G#20 gives "<Company> Team" and the row finishes,
 // as in Clay.
 
-import { compileColumn, refMap } from "./compile-original.mjs";
+import { compileColumn, compileWhenRead, refMap } from "./compile-original.mjs";
 import { CLAY_TOOL_ACTIONS, toolInputs } from "./clay-tools.mjs";
 import { SERVICE_AREA_COLUMN } from "./people-template.mjs";
 
@@ -106,6 +106,10 @@ export const INBOX_COLUMNS = Object.freeze([
   SERVICE_AREA_COLUMN, // the client's service area (139), before the personalisation steps that read it
   { key: "email_domain", from: "G#45", kind: "formula", flag: ["personalisation"] },
   { key: "email_host_lookup_google_dns", from: "G#46", kind: "action", action: "dns_mx", flag: ["personalisation"] },
+  {
+    key: "esp_check", from: "G#47", kind: "formula", flag: ["personalisation"], when_read: true,
+    note: "A free formula on the MX lookup's answer (G#46), compiled only when another column reads it (a client's own research or question step whose run condition does), so that condition is worked out as in Clay instead of reading an empty cell.",
+  },
   { key: "claygent", from: "G#48", kind: "action", action: "ai_web", model_setting: "inbox_claygent", tool: "web_search", flag: ["personalisation"] },
   { key: "question_ai", from: "G#49", kind: "action", action: "ai_web", model_setting: "inbox_question_ai", tool: "none", flag: ["personalisation"], note: "Its table examples go with every request." },
   { key: "question", from: "G#50", kind: "formula", flag: ["personalisation"] },
@@ -178,7 +182,9 @@ export function inboxColumns(originals) {
     const extra = spec.action && Object.hasOwn(CLAY_TOOL_ACTIONS, spec.action)
       ? { inputs: toolInputs(originals, spec.from, own, spec.action) }
       : {};
-    rows.push(compileColumn({ ...spec, ...extra, description: spec.note }, originals, { own }));
+    const full = { ...spec, ...extra, description: spec.note };
+    rows.push(spec.when_read ? { when_read: full } : compileColumn(full, originals, { own }));
   }
-  return rows.map((r, i) => ({ ...r, position: i + 1 }));
+  // ESP Check (G#47) is compiled only where a step reads it (compileWhenRead).
+  return compileWhenRead(rows, (spec) => compileColumn(spec, originals, { own })).map((r, i) => ({ ...r, position: i + 1 }));
 }

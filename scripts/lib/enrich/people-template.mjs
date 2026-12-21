@@ -51,7 +51,7 @@
 import { TRACKS } from "./settings.mjs";
 import { bareDomain } from "./domain.mjs";
 import { CLAY_FOUND_BY } from "../clay/labels.mjs";
-import { compileColumn, parseFrom, refMap } from "./compile-original.mjs";
+import { compileColumn, compileWhenRead, parseFrom, refMap } from "./compile-original.mjs";
 import { CLAY_TOOL_ACTIONS, toolInputs } from "./clay-tools.mjs";
 import { ORIGINAL_KEYS } from "./original-keys.mjs";
 import { NOT_UPLOAD_ROW, UPLOAD_AREA_GATED, UPLOAD_FOUND_BY, UPLOAD_NEVER, UPLOAD_SPEND_GATE, UPLOAD_STAGE } from "./upload-people.mjs";
@@ -254,6 +254,10 @@ export const PEOPLE_COLUMNS = Object.freeze([
   SERVICE_AREA_COLUMN,
   { key: "email_domain", from: "P#57", kind: "formula", flag: ["personalisation"] },
   { key: "email_provider_check_api", from: "P#58", kind: "action", action: "dns_mx", flag: ["personalisation"] },
+  {
+    key: "esp_check", from: "P#59", kind: "formula", flag: ["personalisation"], when_read: true,
+    note: "A free formula on the MX lookup's answer (P#58), compiled only when another column reads it (a client's own research or question step whose run condition does), so that condition is worked out as in Clay instead of reading an empty cell.",
+  },
   { key: "claygent", from: "P#60", kind: "action", action: "ai_web", model_setting: "people_claygent", tool: "web_search", flag: ["personalisation"] },
   { key: "question_ai", from: "P#61", kind: "action", action: "ai_web", model_setting: "people_question_ai", tool: "none", flag: ["personalisation"], note: "Its table examples go with every request." },
   { key: "question", from: "P#62", kind: "formula", flag: ["personalisation"] },
@@ -441,11 +445,14 @@ export function peopleColumns(originals, tracks = null, { companyKeys = ORIGINAL
     const extra = spec.action && Object.hasOwn(CLAY_TOOL_ACTIONS, spec.action)
       ? { inputs: toolInputs(originals, spec.from, own, spec.action) }
       : spec.key === "current_employer" ? { memory_days: "website" } : {};
-    rows.push(compileColumn({ ...spec, ...extra, description: spec.note }, originals, { own }));
+    const full = { ...spec, ...extra, description: spec.note };
+    rows.push(spec.when_read ? { when_read: full } : compileColumn(full, originals, { own }));
   }
-  const record = companyRecordMap(originals, rows, companyKeys);
-  for (const r of rows) if (r.action === "lookup_company_data") r.config = { ...r.config, record };
-  return rows.map((r, i) => ({ ...r, position: i + 1 }));
+  // ESP Check (P#59) is compiled only where a step reads it (compileWhenRead).
+  const kept = compileWhenRead(rows, (spec) => compileColumn(spec, originals, { own }));
+  const record = companyRecordMap(originals, kept, companyKeys);
+  for (const r of kept) if (r.action === "lookup_company_data") r.config = { ...r.config, record };
+  return kept.map((r, i) => ({ ...r, position: i + 1 }));
 }
 
 /** For checks: the original a People column is compiled from, as { kind, position }, or null. */

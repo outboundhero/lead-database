@@ -17,7 +17,8 @@
 //   node --env-file=.env.local scripts/test-personalisation-originals.mjs
 //
 // Stop the enrichment worker first. Nothing reaches a network: fetch is
-// replaced (OpenAI answers from a stub, every other address is refused). It
+// replaced (OpenAI and, in H, Google's DNS answer from stubs, every other
+// address is refused). It
 // refuses to run while any client is on the company_pipeline, people_pipeline,
 // personalisation or promotion lists, or while a held row exists outside its
 // own tags.
@@ -29,6 +30,7 @@
 //   E. the seed script's --refresh-default, --restore-default and --personalisation
 //   F. G#19 read as empty when it fails; the personalisation switch reads text_variant
 //   G. the Clay grid's find_email (source checks)
+//   H. ESP Check (P#59, G#47) compiled where a client's own research or question step reads it
 
 import pg from "pg";
 import os from "node:os";
@@ -40,12 +42,14 @@ import { fileURLToPath } from "node:url";
 import { FIXTURE_MARKER, fixtureSeedExports, fixtureText } from "./fixtures/clay-originals/fixtures.mjs";
 import { checker, dropPaidKeys, inTx, installNet, localDatabaseUrl } from "./fixtures/test-support.mjs";
 import { keysOf, knownPosition, ORIGINAL_COUNTS, ORIGINAL_EXTENSIONS, ORIGINAL_KINDS, OVERLAY_AI_POSITIONS, OVERLAY_POSITIONS } from "./lib/enrich/original-keys.mjs";
-import { loadOriginals, OriginalsMissing, originalsSummary, shapeOf } from "./lib/enrich/compile-original.mjs";
+import { compileWhenRead, loadOriginals, OriginalsMissing, originalsSummary, shapeOf } from "./lib/enrich/compile-original.mjs";
+import { refs } from "./lib/enrich/formula.mjs";
+import { newColumnAllowed } from "./lib/enrich/recompile.mjs";
 import {
   BACKUP_KIND, mergeVariant, originalRows, originalsMap, personalisationOverlay, REDACTED, redactCredentials, refreshDefault, restoreBackup,
   seedOriginals, seedPersonalisation,
 } from "./lib/enrich/seed-originals.mjs";
-import { compileTemplates, ensurePipelineTables, variantFor, variantOfNote } from "./lib/enrich/templates.mjs";
+import { compileTemplates, diffTemplateColumns, ensurePipelineKinds, ensurePipelineTables, variantFor, variantOfNote } from "./lib/enrich/templates.mjs";
 import { READ_AS_EMPTY, runRow } from "./lib/enrich/engine.mjs";
 import { settingsFrom } from "./lib/enrich/settings.mjs";
 
@@ -756,6 +760,147 @@ function partG() {
       page.includes("state.pipeline ? `${fmt(state.pipeline)} no email${state.sent ? ` (${fmt(state.sent)} sent to the People table)` : \", not sent yet\"}` : \"\""));
 }
 
+// ── H. ESP Check ────────────────────────────────────────────────────────────
+
+/** A made-up word the made-up ESP Checks hold back: an address whose MX host names it fails them. */
+const ESP_WORD = "zqx-held-mx";
+const ESP = `pstest_esp_${RUN}`;
+const ESP_TAG = `PSTEST_ESP_${RUN.toUpperCase()}`; // its variant name (templates.mjs variantName) is ESP
+/** The made-up client's exports: its own research text, ESP Checks on the MX lookups, and (readers) its AI steps reading them. */
+const espExports = ({ readers = true } = {}) => clientExports({
+  edit: (e) => {
+    ownText(e, "people", 60);
+    ownText(e, "inboxes", 48);
+    col(e, "people", 59).settings.formulaText = `![${JSON.stringify(ESP_WORD)}].some(x=>{{f_psP58}}?.Answer?.[0]?.data?.toLowerCase()?.includes(x))`;
+    col(e, "inboxes", 47).settings.formulaText = `![${JSON.stringify(ESP_WORD)}].some(x=>{{f_psG46}}?.Answer?.[0]?.data?.toLowerCase()?.includes(x))`;
+    if (!readers) return;
+    for (const p of [60, 61]) col(e, "people", p).settings.conditionalRunFormulaText += " && {{f_psP59}} === true";
+    for (const p of [48, 49]) col(e, "inboxes", p).settings.conditionalRunFormulaText += " && {{f_psG47}} === true";
+  },
+});
+
+/** One made-up row through runRow (no database: run_force skips the shared answers), its cells by key. */
+async function espRow(columns, { kind, values, settings }) {
+  const cells = new Map();
+  const before = { openai: net.calls.openai, dns: net.calls.dns };
+  await runRow({
+    row: { id: 0, created_at: new Date().toISOString(), run_force: ["*"], next_run_at: new Date() },
+    table: { id: null, client_tag: ESP_TAG, template: kind === "people" ? "people_v1" : "inboxes_v1", variant: ESP, keyCounts: {} },
+    columns, cells: new Map(Object.entries(values).map(([k, v]) => [k, { status: "done", value: v }])), env: { OPENAI_API_KEY: "made-up-pstest-openai" },
+    db: null, settings, hooks: { changed: (k, c) => cells.set(k, c) },
+  });
+  return { cell: (k) => cells.get(k), sent: net.calls.openai - before.openai, dns: net.calls.dns - before.dns };
+}
+
+async function partH() {
+  section("H. ESP Check (P#59, G#47): compiled where a client's own research or question step reads it");
+  const calls = [];
+  const fake = () => (spec) => {
+    calls.push(spec.key);
+    if (spec.key === "boom") throw new Error("never compiled unless read");
+    return { key: spec.key, kind: "formula", formula: spec.formula ?? null, run_if: null, inputs: {} };
+  };
+  const pure = compileWhenRead([
+    { key: "a", kind: "formula", formula: "{{x}} === true", inputs: {} },
+    { when_read: { key: "x", formula: "{{z}}" } },
+    { when_read: { key: "z", formula: "true" } },
+    { when_read: { key: "boom" } },
+    { key: "b", kind: "input", inputs: {} },
+  ], fake());
+  check("compileWhenRead: a waiting column compiled only once another compiled column reads it (z through x), in its place; one nobody reads is never compiled",
+    same(pure.map((r) => r.key), ["a", "x", "z", "b"]) && same(calls, ["x", "z"]));
+  calls.length = 0;
+  const self = compileWhenRead([{ when_read: { key: "x", formula: "{{x}}" } }, { key: "b", kind: "input", inputs: {} }], fake());
+  check("... and one that reads only itself is left out", same(self.map((r) => r.key), ["b"]) && calls.length === 0);
+
+  const o = await inTx(pool, (c) => seedPersonalisation(c, { exports: espExports(), variant: ESP, seededBy: "tests", base: BASE }));
+  check("(setup) the made-up client's overlay is its own in both tables", o.status === "loaded" && statusOf(o) === "own/own", JSON.stringify(o.kinds));
+  const compiled = compileTemplates(await loadOriginals(pool, ESP, { base: BASE }));
+  const onBase = compileTemplates(await loadOriginals(pool, BASE));
+  const keys = (cols) => cols.map((c) => c.key);
+  for (const [kind, mx, from] of [["people", "email_provider_check_api", "P#59"], ["inboxes", "email_host_lookup_google_dns", "G#47"]]) {
+    const cols = compiled[kind];
+    const esp = cols.find((c) => c.key === "esp_check");
+    const at = keys(cols).indexOf("esp_check");
+    check(`${kind}: esp_check compiled from ${from}, right after the MX lookup and before the research step, a free boolean formula reading only the lookup, run as the client's text`,
+      esp?.kind === "formula" && esp.action === null && esp.data_type === "boolean" && keys(cols)[at - 1] === mx && keys(cols)[at + 1] === "claygent" && esp.position === at + 1 &&
+        same([...refs(esp.formula)], [mx]) && esp.formula.includes(ESP_WORD) && !esp.formula.includes("f_") && same(esp.config.flag, ["personalisation"]) &&
+        esp.config.text_variant === ESP && esp.run_if === null && esp.description.startsWith(`Clay's Esp Check (${from}), verbatim.`),
+      JSON.stringify(esp));
+    check(`... the client's research and question steps read it (as Clay's run conditions do)`,
+      ["claygent", "question_ai"].every((k) => String(cols.find((c) => c.key === k)?.run_if ?? "").includes("{{esp_check}} === true")));
+    check(`... the base, where nothing reads it, compiles exactly as before: no esp_check, the same columns in the same order`,
+      !keys(onBase[kind]).includes("esp_check") && same(keys(onBase[kind]), keys(cols).filter((k) => k !== "esp_check")));
+  }
+  const unread = await inTx(pool, async (c) => {
+    await seedPersonalisation(c, { exports: espExports({ readers: false }), variant: `${ESP}_u`, seededBy: "tests", base: BASE });
+    return compileTemplates(await loadOriginals(c, `${ESP}_u`, { base: BASE }));
+  });
+  check("a client whose own ESP Checks no step reads gets none, in either table", !keys(unread.people).includes("esp_check") && !keys(unread.inboxes).includes("esp_check"));
+  const bad = new Map(await loadOriginals(pool, ESP, { base: BASE }));
+  const p59 = bad.get("people:59");
+  bad.set("people:59", { ...p59, definition: { ...p59.definition, settings: { ...p59.definition.settings, formulaText: "!!{{f_pstestNotMapped}}" } } });
+  const p60 = bad.get("people:60");
+  const unreadBad = new Map(bad);
+  unreadBad.set("people:60", { ...p60, definition: { ...p60.definition, settings: { ...p60.definition.settings, conditionalRunFormulaText: "true" } } });
+  const p61 = bad.get("people:61");
+  unreadBad.set("people:61", { ...p61, definition: { ...p61.definition, settings: { ...p61.definition.settings, conditionalRunFormulaText: "true" } } });
+  check("an ESP Check reading a column the template does not map: refused, never guessed, when a step reads it; never compiled (so never in the way) when none does",
+    /^esp_check \(P#59\) reads 1 column\(s\) this template does not map: f_pstestNotMapped/.test(thrown(() => compileTemplates(bad))) &&
+      thrown(() => compileTemplates(unreadBad)) === "" && !keys(compileTemplates(unreadBad).people).includes("esp_check"));
+
+  // The worker: the condition is worked out as in Clay. The MX stub answers "10 mx.<domain>."; the made-up word is in one domain.
+  const on = settingsFrom([{ key: "personalisation", value: { enabled: true, tags: [ESP_TAG], shared_text_ok: false } }]);
+  const input = (key) => ({ key, name: key, kind: "input", phase: 1, config: {} });
+  const pick = (cols, ks) => ks.map((k) => cols.find((c) => c.key === k));
+  const people = [...["use_work_email", "final_validated_email", "safe_to_run", "found_by"].map(input), ...pick(compiled.people, ["email_domain", "email_provider_check_api", "esp_check", "claygent"])];
+  const person = (email) => ({ use_work_email: email, final_validated_email: email, safe_to_run: true, found_by: "aiark" });
+  const passes = await espRow(people, { kind: "people", values: person("lee@widgetco.pstest.example"), settings: on });
+  const held = await espRow(people, { kind: "people", values: person(`pat@${ESP_WORD}.pstest.example`), settings: on });
+  const before = await espRow(people.filter((c) => c.key !== "esp_check"), { kind: "people", values: person("lee@widgetco.pstest.example"), settings: on });
+  const off = await espRow(people, { kind: "people", values: person("lee@widgetco.pstest.example"), settings: settingsFrom([]) });
+  check("People: an MX host the check passes: esp_check true, the research step runs (one OpenAI call)",
+    passes.dns === 1 && passes.cell("esp_check")?.status === "done" && passes.cell("esp_check")?.value === true && passes.cell("claygent")?.status === "done" && passes.sent === 1,
+    JSON.stringify({ esp: passes.cell("esp_check"), claygent: passes.cell("claygent")?.status, sent: passes.sent }));
+  check("... an MX host naming the held word: esp_check false, the research step skipped (run condition not met), nothing sent",
+    held.dns === 1 && held.cell("esp_check")?.value === false && held.cell("claygent")?.status === "skipped" && /Run condition not met/.test(held.cell("claygent")?.note ?? "") && held.sent === 0,
+    JSON.stringify({ esp: held.cell("esp_check"), claygent: held.cell("claygent") }));
+  check("... without the column (a table compiled before this), the step never runs: the condition reads an empty cell",
+    before.cell("claygent")?.status === "skipped" && before.sent === 0);
+  check("... and with personalisation off for the client, esp_check is switched off with the steps, nothing looked up or sent",
+    off.cell("esp_check")?.status === "skipped" && /Switched off: personalisation/.test(off.cell("esp_check")?.note ?? "") && off.dns === 0 && off.sent === 0);
+  const inboxes = [...["general_email", "email_valid", "qualified_general_email", "exclusion_large_company_check"].map(input),
+    ...pick(compiled.inboxes, ["email_domain", "email_host_lookup_google_dns", "esp_check", "claygent"])];
+  const inbox = (email) => ({ general_email: email, email_valid: true, qualified_general_email: true, exclusion_large_company_check: true });
+  const gPasses = await espRow(inboxes, { kind: "inboxes", values: inbox("office@widgetco.pstest.example"), settings: on });
+  const gHeld = await espRow(inboxes, { kind: "inboxes", values: inbox(`office@${ESP_WORD}.pstest.example`), settings: on });
+  check("General: the same (G#47 read by G#48)",
+    gPasses.cell("esp_check")?.value === true && gPasses.cell("claygent")?.status === "done" && gPasses.sent === 1 &&
+      gHeld.cell("esp_check")?.value === false && gHeld.cell("claygent")?.status === "skipped" && gHeld.sent === 0,
+    JSON.stringify({ g: gPasses.cell("claygent")?.status, h: gHeld.cell("claygent")?.status }));
+
+  // A table compiled before this change gains only the new column: the recompile's diff adds it (a free formula, allowed),
+  // moves the columns after it (cosmetic), and changes nothing else.
+  const made = await inTx(pool, (c) => ensurePipelineTables(c, ESP_TAG, { base: BASE }));
+  const diffs = {};
+  for (const kind of ["people", "inboxes"]) {
+    const id = made[kind];
+    const { rows: [e] } = await pool.query(`DELETE FROM enrich_columns WHERE table_id = $1 AND key = 'esp_check' RETURNING position`, [id]);
+    await pool.query(`UPDATE enrich_columns SET position = position - 1 WHERE table_id = $1 AND position > $2`, [id, e.position]);
+    const d = await diffTemplateColumns(pool, id, compiled[kind]);
+    diffs[kind] = d;
+    const espCol = compiled[kind].find((c) => c.key === "esp_check");
+    check(`${kind}: on a table compiled before this, the recompile's diff adds esp_check (a column it allows) and only moves the columns after it`,
+      same(d.added.map((a) => a.key), ["esp_check"]) && d.added[0].kind === "formula" && newColumnAllowed(kind, espCol) && d.pruned.length === 0 &&
+        d.changed.length > 0 && d.changed.every((x) => same(x.fields, ["position"])),
+      JSON.stringify({ added: d.added, changed: d.changed.map((x) => `${x.key}:${x.fields}`), pruned: d.pruned }));
+  }
+  await inTx(pool, (c) => ensurePipelineKinds(c, ESP_TAG, ["people", "inboxes"], { base: BASE }));
+  check("... and the write brings both tables back to the compile, the column in place",
+    (await diffTemplateColumns(pool, made.people, compiled.people)).changed.length === 0 && (await diffTemplateColumns(pool, made.inboxes, compiled.inboxes)).added.length === 0 &&
+      (await tableCols(ESP_TAG, "people")).some((c) => c.key === "esp_check"));
+}
+
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 async function cleanup() {
@@ -791,8 +936,13 @@ try {
   await partE();
   await partF();
   partG();
+  const beforeH = { ...net.calls };
+  await partH();
+  const sendsH = net.calls.openai - beforeH.openai;
   check("the local default originals and people tracks are as they were", same(await variantHash("default"), defaultBefore) && same(await tracksRow(), tracksBefore));
-  check("nothing tried to reach any address but the OpenAI stub (3 sends, all made-up failures)", net.calls.refused === 0 && net.calls.openai === 3 && Object.entries(net.calls).every(([k, n]) => k === "openai" || n === 0), JSON.stringify(net.calls));
+  check("nothing tried to reach any address but the OpenAI stub (3 sends, all made-up failures; H's 2) and, in H only, the MX stub (5 lookups)",
+    net.calls.refused === 0 && net.calls.openai === 3 + sendsH && sendsH === 2 && net.calls.dns === 5 && beforeH.dns === 0 &&
+      Object.entries(net.calls).every(([k, n]) => k === "openai" || k === "dns" || n === 0), JSON.stringify(net.calls));
 } catch (e) {
   count.failed++;
   console.error("\nUNEXPECTED:", e);

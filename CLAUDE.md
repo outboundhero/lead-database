@@ -5270,6 +5270,17 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
   `originalsSummary` gives `client.shape`, and an overlay counts as complete while
   `default` is. An overlay never touches C#, G#19 or any position outside the
   personalisation steps: every client gets the refreshed default's steps.
+- **ESP Check (P#59, G#47), 2026-12-21.** Some clients' own research and question steps
+  (P#60, P#61, G#48, G#49) run only when `{{esp_check}} === true`: Clay's formula on the MX
+  lookup's first record (P#58, G#46, Google's public DNS, free). The template compiles it
+  (`when_read`, `compileWhenRead` in `compile-original.mjs`) only where a compiled column of
+  its table reads it, so the default and every client whose steps don't read it compile
+  exactly as before, and nothing in an unread ESP Check can stop a variant compiling.
+  Before this the column was never compiled, so the condition read an empty cell and those
+  steps never ran. A table compiled before it gains the column at its next compile (a pull,
+  a people run, the prompt editor) or by the recompile (`--kinds=inboxes` adds it as a free
+  column; a People table's recompile is refused for its older lag in ten paid steps' run
+  conditions, as "C6 and C7" below says, so it waits for its next compile).
 - **Whose text a personalisation step runs.** Every compiled personalisation column
   carries `config.text_variant`: the client's variant for a kind it keeps as its own,
   `default` otherwise. The engine's switch reads it, so a step on the default's text
