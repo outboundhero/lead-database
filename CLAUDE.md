@@ -458,7 +458,7 @@ src/components/aiark/linkedin-lists.tsx    - Every list a LinkedIn (AI Ark data)
 src/components/aiark/linkedin-settings-card.tsx - Each client's own places and keywords: the Clay tab's search panel (variant="clay"); the AI Ark tab's card off the screens (LINKEDIN_ON_SCREENS)
 scripts/lib/enrich/email-verdict.mjs       - Who found or approved a promoted address: the lead's validation status and source
 scripts/lib/enrich/pull-no-email.mjs       - AI Ark pulls' people with no email: copied into the People table, found addresses handed back
-scripts/lib/enrich/new-client-lists.mjs    - The worker's sweep: a new Active client joins the five pipeline client lists (2026-12-16)
+scripts/lib/enrich/new-client-lists.mjs    - The worker's sweep: a new Active client joins the five pipeline client lists (2026-12-16; a Non-Cleaning or OS client every one but personalisation)
 scripts/clay-fetch-tables.mjs              - Reads clients' Clay tables, read only, for the originals loads (its files hold keys: 0700/0600)
 scripts/lib/enrich/seed-originals.mjs      - Loads originals: exact layout, by name, the default refresh, personalisation overlays; redacts keys
 src/app/api/uploads/bounces/route.ts       — CSV bounce import (NEW)
@@ -2726,7 +2726,8 @@ sheet":
   group it would change. Tests: `scripts/test-onboarding-roster.mjs` and
   `scripts/test-churn-dates.mjs` (local database, rolled back).
 - A client the sync writes as Active (new, or back from another status) joins the five
-  pipeline client lists within 15 minutes, through the enrich-worker's sweep (2026-12-16),
+  pipeline client lists within 15 minutes (a Non-Cleaning or OS client every one but
+  personalisation), through the enrich-worker's sweep (2026-12-16),
   if the sweep has not handled it before: every client Active at the sweep's first run, and
   every client that joined since, is handled and never added again. Not added either: a
   client whose held rows wait for an admin, a batch too big for one sweep, a tag the sheet
@@ -5146,8 +5147,8 @@ Phases 2 and 3 of the restart run the original Clay tables' columns, compiled fr
 the Clay CLI's exports, instead of steps of our own. Every paid or send switch
 ships **off** and covers no client until its tag is on the switch's list (D46).
 One exception, by the owner's decision of 2026-12-16: new Active clients join the five
-pipeline client lists by themselves (on while its row is missing); see "New clients
-join the pipeline lists".
+pipeline client lists by themselves (on while its row is missing; a Non-Cleaning or OS
+client every one but personalisation); see "New clients join the pipeline lists".
 The Clay build of 2026-11-21 (Clay's two tools as exact copies, G#19 and the table
 examples, promotion of finder-found and Enrichley-approved addresses, AI Ark pulls'
 people with no email to the finders, clients' own originals by name) ships off the
@@ -5871,12 +5872,19 @@ score; `promotion.min_fit_score` is kept as stored and not read).
   Enrichley or an email finder's own answer)". Each contact carries its own source to
   `finishPromote`, which compares it. While `promotion.require_question` is on (it ships
   on), only contacts with a question, from a client that needs one: since 2026-12-21
-  (`questionRequired` in `promote.mjs`) a client whose `client_tags.client_type` is
-  Non-Cleaning or OS (`QUESTION_EXEMPT_CLIENT_TYPES`, letters only, any case) is promoted
-  without one, and every other client needs one: a cleaning type, no type, and any other or
-  misspelt type (fail closed: a new type waits for a question until it is listed); the worker's
-  `promoteDue` asks for it, and its readiness counts (`promoteCounts`, the fit panel's
-  `question_for_client`) hold none back for want of one. The Uploads page's engine imports them (strategy
+  (`questionRequired` in `promote.mjs`, with the client's type and tag) a client whose
+  `client_tags.client_type` is Non-Cleaning or OS (`QUESTION_EXEMPT_CLIENT_TYPES` in
+  `scripts/lib/enrich/client-types.mjs`, letters only, any case) is promoted without one
+  while personalisation does not cover it (personalisation off, or the client not on its
+  list); on that list, with personalisation on, its question steps run (its own text or the
+  shared one), so it needs one as before. Every other client needs one: a cleaning type, no
+  type, and any other or misspelt type (fail closed: a new type waits for a question until it
+  is listed). Only `client_type` counts: a tag ending "-OS" does not (`isOsClient` in
+  `scripts/lib/questions/names.mjs` also counts such a tag as an OS client, for the export
+  popup's question variable; this rule does not). The worker's `promoteDue` asks for it with
+  each client's tag, and the readiness counts (`promoteCounts`, the fit panel's
+  `question_for_client`) hold none back for want of one from a client that needs none.
+  The Uploads page's engine imports them (strategy
   skip, never merged, `ON CONFLICT (email) DO NOTHING`), source "Companies (AI Ark)"
   (with who found or approved the address added, as above), in
   rounds of two batches (inboxes, then people, at most `batch_max`, 1,000, each), one
@@ -9082,10 +9090,10 @@ tags: [], hold_tags: [] }`).
 
 Every new Active client joins the five pipeline client lists by itself: `enrich_settings`
 `company_pipeline`, `people_pipeline`, `personalisation`, `promotion` and `clay_search`, each
-at `value.tags`. These are the settings sheet's "Company pulls: clients", "People runs:
-clients", "Personalisation: clients", "Promotion into leads: clients" and "Clay searches:
-clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mjs`
-`sweepNewClients()`), every 15 minutes.
+at `value.tags` (a Non-Cleaning or OS client every one but personalisation, below). These are
+the settings sheet's "Company pulls: clients", "People runs: clients", "Personalisation:
+clients", "Promotion into leads: clients" and "Clay searches: clients". The enrichment worker
+does it (`scripts/lib/enrich/new-client-lists.mjs` `sweepNewClients()`), every 15 minutes.
 
 - **Why:** a client the roster sync added (the `client-sync` cron,
   `scripts/sync-clients-from-sheet.mjs`, and "Sync with sheet") joined no list, so its pulls
@@ -9110,8 +9118,29 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
   A client whose `client_type` is Non-Cleaning or OS (`scripts/lib/enrich/client-types.mjs`,
   2026-12-21, Spencer's "cleaning-only Question AI") joins every list but personalisation: the
   shared cleaning question text is never written for it, and promotion needs no question from
-  it. An admin can still add it to personalisation by hand, with its own text. Any other type,
-  a misspelt one or none joins all five (fail closed).
+  it while it is off that list. Its tag is kept in `personalisation_skipped` (below). An admin
+  can still add it to personalisation by hand, with its own text; promotion then waits for its
+  question again (`questionRequired`: on the list, with personalisation on, a Non-Cleaning or
+  OS client needs one). Any other type, a misspelt one or none joins all five (fail closed).
+  Only `client_type` counts: a client typed Cleaning whose tag ends "-OS" joins all five
+  (`isOsClient` in `scripts/lib/questions/names.mjs` also counts such a tag as an OS client,
+  for the export popup's question variable; this rule does not).
+
+  A retype (2026-12-21): the sweep reads a client's type when it handles it, and the roster
+  sync may change the type later. Every sweep looks again at the Active clients in
+  `personalisation_skipped`:
+  - one whose type is no longer Non-Cleaning or OS and that is not on personalisation joins
+    personalisation only, as a joiner like any other (the same append, the list's 2,000, the
+    holds, counted toward `max_per_sweep`, named in the audit row and the log line, "X
+    (personalisation)"), and leaves `personalisation_skipped`;
+  - one found on personalisation (an admin added it) just leaves `personalisation_skipped`,
+    no list written;
+  - one that is not Active stays, whatever its type.
+
+  Only while personalisation is one of the sweep's `lists` and usable. A client an admin took
+  off personalisation was never in `personalisation_skipped`, so that removal sticks. A client
+  of a cleaning type when it joined and retyped Non-Cleaning or OS later stays where it is: on
+  personalisation, promotion keeps waiting for its question (an admin takes it off).
 
   A client that is not Active is not marked, so one that becomes Active later (or is
   un-churned on the Clients page, which writes Healthy) joins then, unless its held rows
@@ -9129,14 +9158,15 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
   | `lists` | which lists a new client joins (some of the five, each once; absent: all five) |
   | `max_per_sweep` | 1 to 500 (absent: 20); more clients needing to join at once and none joins |
   | `max_held_rows` | 0 to 10,000,000 (absent: 2,000); a client whose join would set more held rows to work waits for an admin (see Holds) |
-  | `seen` | every client handled (joined, found on every list already, or Active at the first run); never added again. Absent: the next sweep is a first run |
+  | `seen` | every client handled (joined, found on every list it would join already, or Active at the first run); never added again. Absent: the next sweep is a first run |
   | `baseline_at`, `baseline_unlisted` | when the first run counted who was there, and the Active clients then not on every list (left as they were) |
   | `last_joined_at` | the last sweep that added anyone (the audit rows say who and where) |
+  | `personalisation_skipped` | the handled Non-Cleaning or OS clients the sweep left off personalisation (2026-12-21), sorted, once each; a retyped one joins personalisation and leaves it, one an admin added leaves it (see "A retype" above). Written only when it changes, never by the first run. Absent: none |
 
   With a value it can't read (enabled not true or false, lists empty or unknown,
-  max_per_sweep or max_held_rows out of range, seen not a list) the sweep does nothing,
-  logged once. A key it doesn't know is kept. The first run writes `max_per_sweep` and
-  `max_held_rows` into a new row, so both show.
+  max_per_sweep or max_held_rows out of range, seen or personalisation_skipped not a list)
+  the sweep does nothing, logged once. A key it doesn't know is kept. The first run writes
+  `max_per_sweep` and `max_held_rows` into a new row, so both show.
 - **The first run** records every Active client as handled and adds nobody ("from now on").
   One audit row and one log line; `baseline_unlisted` names any Active client then not on
   every list. With no Active client it waits, so an empty roster is never the start.
@@ -9150,18 +9180,19 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
   - each new client appended only where missing, at the end, in SQL from the locked row; the
     statement checks that nothing but `tags` changed and that no list passes 2,000 clients,
     else nothing is written;
-  - marked handled; one audit row (`action` `enrich_settings`, `performed_by` null), "Pipeline
-    settings: new clients joined the pipeline lists automatically: A, B (company pulls,
-    people runs, personalisation, promotion, Clay searches)"; one log line ("new client
-    lists: ...").
+  - marked handled (and `personalisation_skipped` brought up to date); one audit row
+    (`action` `enrich_settings`, `performed_by` null), "Pipeline settings: new clients joined
+    the pipeline lists automatically: A, B (company pulls, people runs, personalisation,
+    promotion, Clay searches)"; one log line ("new client lists: ...").
 
   The list rows' `updated_at` moves, so a settings sheet loaded before a join answers 409 on
   save: reload it and save again (a stale sheet can't drop the client). A lock wait over 5 s
-  gives up quietly and tries again a minute later. A client already on every list is only
-  marked. After a join the worker's 30 s settings cache is cleared, so its own steps see the
-  new lists at once; its held Maps and People rows are released at the next housekeeping
-  minute (the database checks those switches itself), at most `max_held_rows` of them
-  without an admin (below).
+  gives up quietly and tries again a minute later. A client already on every list it would
+  join is only marked, and a sweep that only brings `personalisation_skipped` up to date
+  writes no list (outcome seen, no audit row). After a join the worker's 30 s settings cache
+  is cleared, so its own steps see the new lists at once; its held Maps and People rows are
+  released at the next housekeeping minute (the database checks those switches itself), at
+  most `max_held_rows` of them without an admin (below).
 - **Holds** (nothing is written for those held, logged once, on the heartbeat):
   - more than `max_per_sweep` (20) clients needing to join at once (a broken roster sync
     flipping statuses, a tag re-split): none joins. It ends when the roster is fixed, when
@@ -9170,8 +9201,8 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
     non-Active client (147 in production on 2026-12-16, none of them in `seen`) into the paid
     and send lists, 20 every 15 minutes;
   - a list in `lists` that is missing, not `{tags: [...]}`, or would pass 2,000: nobody joins
-    until it is fixed (never made or repaired here), so a handled client is always on every
-    list;
+    (and `personalisation_skipped` is not changed) until it is fixed (never made or repaired
+    here), so a handled client is always on every list it would join;
   - an unreadable setting: nothing is done;
   - ⚠ **a held backlog** (added after the production review of 2026-12-16): a client whose
     join would set more than `max_held_rows` (2,000) held rows to work waits on its own. It
@@ -9209,7 +9240,7 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
   -- On again (a row the line above made before any sweep has no seen, so its first sweep is a first run):
   UPDATE enrich_settings SET value = value || '{"enabled": true}' WHERE key = 'new_client_lists';
   -- Its state:
-  SELECT value->'enabled' AS enabled, value->'lists' AS lists, value->'max_per_sweep' AS max_per_sweep, value->'max_held_rows' AS max_held_rows, jsonb_array_length(value->'seen') AS seen, value->>'baseline_at' AS baseline_at, value->'baseline_unlisted' AS baseline_unlisted, value->>'last_joined_at' AS last_joined_at, updated_at FROM enrich_settings WHERE key = 'new_client_lists';
+  SELECT value->'enabled' AS enabled, value->'lists' AS lists, value->'max_per_sweep' AS max_per_sweep, value->'max_held_rows' AS max_held_rows, jsonb_array_length(value->'seen') AS seen, value->>'baseline_at' AS baseline_at, value->'baseline_unlisted' AS baseline_unlisted, value->>'last_joined_at' AS last_joined_at, value->'personalisation_skipped' AS personalisation_skipped, updated_at FROM enrich_settings WHERE key = 'new_client_lists';
   -- The worker's side, and whether the deployed worker has the sweep:
   SELECT info->'new_client_lists' AS sweep, info->'capabilities' ? 'new_client_lists' AS deployed FROM enrich_worker_state ORDER BY last_seen DESC LIMIT 1;
   -- Who joined, and where:
@@ -9220,7 +9251,7 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
   SELECT t.template, t.is_paused, count(r.id) AS held FROM enrich_tables t LEFT JOIN enrich_rows r ON r.table_id = t.id AND r.run_status = 'held' WHERE t.client_tag = 'TAG' AND t.template IN ('companies_v2', 'people_v1') GROUP BY t.id, t.template, t.is_paused ORDER BY t.template;
   -- Keep one client off before it joins (after the first run: the row has seen):
   UPDATE enrich_settings SET value = jsonb_set(value, '{seen}', (value->'seen') || '["TAG"]') WHERE key = 'new_client_lists';
-  -- Have a handled client added again, to every list it is missing from (after the first run):
+  -- Have a handled client added again, to every list it is missing from (but personalisation for a Non-Cleaning or OS client; after the first run):
   UPDATE enrich_settings SET value = jsonb_set(value, '{seen}', coalesce((SELECT jsonb_agg(t ORDER BY t) FROM jsonb_array_elements_text(value->'seen') t WHERE t <> 'TAG'), '[]')) WHERE key = 'new_client_lists';
   -- Leave a list out (putting it back covers later clients only):
   UPDATE enrich_settings SET value = value || '{"lists": ["company_pipeline", "people_pipeline", "personalisation", "clay_search"]}' WHERE key = 'new_client_lists';
@@ -9269,7 +9300,11 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
   held backlog waiting (made-up Companies and People tables: only held rows, only for the
   lists a client would join, paused tables counted too, a client whose only held rows are in
   paused tables waiting, the others joining, the limit raised, an admin adding it by hand),
-  the worker's wiring and every SQL statement above.
+  a Non-Cleaning or OS client left off personalisation and kept in `personalisation_skipped`
+  (one with a held row too, so the plan made again with the held rows is checked), a client
+  retyped after it joined (joining personalisation alone, counted toward `max_per_sweep`; one
+  not Active kept; one an admin added only taken out; an admin's removal sticking), the
+  worker's wiring and every SQL statement above.
   `scripts/test-companies.mjs` checks that a draining worker never sweeps.
 
 ### Duplicate rows (C6, migration 164, 2026-12-17)

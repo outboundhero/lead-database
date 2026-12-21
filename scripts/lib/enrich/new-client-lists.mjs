@@ -4,7 +4,8 @@
 // company_pipeline, people_pipeline, personalisation, promotion and
 // clay_search, each at value.tags: the settings sheet's "Company pulls:
 // clients", "People runs: clients", "Personalisation: clients", "Promotion into
-// leads: clients" and "Clay searches: clients".
+// leads: clients" and "Clay searches: clients". A Non-Cleaning or OS client
+// (client-types.mjs, 2026-12-21) joins every list but personalisation.
 //
 // Why: a client the roster sync adds to client_tags (the client-sync cron,
 // scripts/sync-clients-from-sheet.mjs, and "Sync with sheet") joined no list,
@@ -34,22 +35,42 @@
 // question steps are not written for (client-types.mjs: Non-Cleaning or OS,
 // 2026-12-21, Spencer's "cleaning-only Question AI"): the shared cleaning
 // question text is never written for it, and promotion needs no question from
-// it. It joins the other four; an admin can still add it to personalisation by
-// hand (with its own text). A handled client is never added again, so an admin's removal sticks,
-// across churn and back to Active too. A client that is not Active is not
-// marked, so one that becomes Active later (or is un-churned on the Clients
-// page, which writes "Healthy") joins then.
+// it while it is off that list. It joins the other four, and its tag is kept in
+// personalisation_skipped (below). An admin can still add it to personalisation
+// by hand, with its own text: promotion then waits for its question again
+// (promote.mjs questionRequired). A handled client is never added again, so an
+// admin's removal sticks, across churn and back to Active too. A client that is
+// not Active is not marked, so one that becomes Active later (or is un-churned
+// on the Clients page, which writes "Healthy") joins then.
+//
+// A retype (2026-12-21): the sweep reads a client's type when it handles it, and
+// the roster sync may change the type later. So every sweep looks again at the
+// Active clients in personalisation_skipped. One whose type is no longer
+// Non-Cleaning or OS and that is not on personalisation joins personalisation
+// only, as a joiner like any other (the same append, the list's 2,000, the
+// holds, max_per_sweep, the audit row and the log line), and leaves
+// personalisation_skipped. One found on personalisation (an admin added it) just
+// leaves it, no list written. One that is not Active stays. This happens only
+// while personalisation is one of the sweep's lists and usable. A client an
+// admin took off personalisation was never in personalisation_skipped, so that
+// removal sticks. A client of a cleaning type when it joined and retyped
+// Non-Cleaning or OS later stays where it is: on personalisation, promotion
+// keeps waiting for its question (an admin takes it off).
 //
 // The memory, enrich_settings.new_client_lists (not on the settings sheet: it is
 // not in SETTING_KEYS, src/lib/companies/server.ts, so a sheet save never reads
 // or writes it, and its seen writes never make an open sheet stale):
 //   { enabled: true, lists: [the five], max_per_sweep: 20, max_held_rows: 2000,
 //     seen: [tags handled], baseline_at, baseline_unlisted: [tags],
-//     last_joined_at }
+//     last_joined_at, personalisation_skipped: [tags] }
 // newClientListsFrom() reads it. The first run (no seen: the row missing, or
 // made without it) records every Active client as handled and adds nobody
 // ("from now on"); baseline_unlisted names those then not on every list. Writes
 // merge with ||, so a key this module doesn't know is kept.
+// personalisation_skipped (2026-12-21; absent: none): the handled Non-Cleaning
+// or OS clients the sweep left off personalisation, by normTag, once each,
+// sorted, merged as seen is. A sweep writes it only when it changes; the first
+// run never does.
 //
 // A sweep (sweepNewClients) is one transaction on a client of its own:
 //   S1 BEGIN; SET LOCAL lock_timeout (5 s) and statement_timeout (15 s);
@@ -67,8 +88,9 @@
 //   S5 otherwise each list that gains tags appended in SQL from the locked row
 //      (the JS never writes a list's value back), the statement checking that
 //      nothing but tags changed and the list stays within 2,000 clients;
-//   S6 seen merged; S7 one audit row (action enrich_settings, performed_by
-//      NULL, as every worker's audit row); S8 COMMIT.
+//   S6 seen merged (and personalisation_skipped, when it changes); S7 one
+//      audit row when anyone joined (action enrich_settings, performed_by NULL,
+//      as every worker's audit row); S8 COMMIT.
 // Every outcome that writes nothing ends with ROLLBACK, which drops the locks.
 // The list rows' updated_at moves (trg_enrich_settings_updated_at), so a
 // settings sheet loaded before a join answers 409 on save: a stale sheet can't
@@ -222,6 +244,8 @@ const isPool = (/** @type {any} */ db) =>
 const isObject = (/** @type {unknown} */ v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const byTag = (/** @type {string} */ a, /** @type {string} */ b) => (a < b ? -1 : a > b ? 1 : 0);
 const uniqueSorted = (/** @type {string[]} */ xs) => [...new Set(xs)].sort(byTag);
+/** Two tag lists alike, entry by entry. */
+const sameTags = (/** @type {string[]} */ a, /** @type {string[]} */ b) => a.length === b.length && a.every((t, i) => t === b[i]);
 const plural = (/** @type {number} */ n, /** @type {string} */ one, /** @type {string} */ many) => `${n} ${n === 1 ? one : many}`;
 const timeoutOr = (/** @type {unknown} */ v, /** @type {number} */ d) =>
   typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= PG_TIMEOUT_MAX ? v : d;
@@ -233,14 +257,15 @@ const some = (/** @type {string[]} */ xs, most = 20) => xs.slice(0, most).join("
 
 /**
  * @typedef {{ ok: true, missing: boolean, enabled: boolean, lists: string[], max_per_sweep: number, max_held_rows: number,
- *             seen: string[], needsBaseline: boolean }} NewClientsSetting
+ *             seen: string[], personalisation_skipped: string[], needsBaseline: boolean }} NewClientsSetting
  * @typedef {{ ok: false, why: string }} NewClientsBadSetting
  * @typedef {{ key: string, why: string }} UnusableList
  * @typedef {{ tag: string, lists: string[] }} Joiner
  * @typedef {{ tag: string, rows: number, lists: string[] }} Waiting
  *   a client whose join would set more than max_held_rows held rows to work: the rows, and the lists it would join
  * @typedef {{ active: string[], unfit: string[], candidates: string[], joiners: Joiner[], backlog: Waiting[],
- *             already: string[], appends: Record<string, string[]>, unusable: UnusableList[], unlisted: string[] }} NewClientsPlan
+ *             already: string[], appends: Record<string, string[]>, unusable: UnusableList[], unlisted: string[],
+ *             retyped: string[], relisted: string[], skipped: string[] }} NewClientsPlan
  * @typedef {"baseline" | "joined" | "seen" | "nothing" | "no_clients" | "off" | "bad_setting" | "held" | "backlog"
  *           | "lists_unusable" | "locked" | "raced" | "unready"} NewClientsOutcome
  * @typedef {{ outcome: NewClientsOutcome, why: string | null, key: string, added: Joiner[], marked_seen: string[],
@@ -248,10 +273,11 @@ const some = (/** @type {string[]} */ xs, most = 20) => xs.slice(0, most).join("
  *             baseline: { seen: number, unlisted: string[] } | null, audit: string | null, audit_id: string | null,
  *             lists: string[], max_per_sweep: number, max_held_rows: number }} NewClientsSweep
  *   key: the setting row's key (the tests use one of their own); added: each client that joined and the lists it
- *   joined (canonical order), sorted by tag; marked_seen: the tags this sweep recorded as handled (at a first run, every
- *   Active client); held: the clients held back by max_per_sweep, sorted; backlog: the clients waiting for an admin
- *   because of their held rows, sorted; lists, max_per_sweep and max_held_rows: the setting in effect (the defaults when
- *   it could not be read)
+ *   joined (canonical order), sorted by tag, a retyped client with personalisation alone; marked_seen: the tags this
+ *   sweep recorded as handled (at a first run, every Active client); held: the clients held back by max_per_sweep,
+ *   sorted; backlog: the clients waiting for an admin because of their held rows, sorted; lists, max_per_sweep and
+ *   max_held_rows: the setting in effect (the defaults when it could not be read). outcome "seen": only the memory
+ *   written (clients marked handled, or personalisation_skipped brought up to date), no list
  */
 
 /**
@@ -265,7 +291,7 @@ export function newClientListsFrom(value) {
   if (value === undefined) {
     return {
       ok: true, missing: true, enabled: true, lists: [...NEW_CLIENT_LIST_KEYS], max_per_sweep: NEW_CLIENTS_MAX_DEFAULT,
-      max_held_rows: NEW_CLIENTS_HELD_DEFAULT, seen: [], needsBaseline: true,
+      max_held_rows: NEW_CLIENTS_HELD_DEFAULT, seen: [], personalisation_skipped: [], needsBaseline: true,
     };
   }
   if (!isObject(value)) return { ok: false, why: "the setting is not a JSON object" };
@@ -307,7 +333,16 @@ export function newClientListsFrom(value) {
     seen = uniqueSorted(v.seen.filter((t) => typeof t === "string").map(normTag).filter(Boolean));
     needsBaseline = false;
   }
-  return { ok: true, missing: false, enabled, lists, max_per_sweep: max, max_held_rows: maxHeld, seen, needsBaseline };
+  // The handled Non-Cleaning or OS clients left off personalisation (2026-12-21), read as seen is.
+  let skipped = /** @type {string[]} */ ([]);
+  if (has("personalisation_skipped")) {
+    const s = v.personalisation_skipped;
+    if (!Array.isArray(s)) return { ok: false, why: "personalisation_skipped must be a list of client tags" };
+    skipped = uniqueSorted(s.filter((t) => typeof t === "string").map(normTag).filter(Boolean));
+  }
+  return {
+    ok: true, missing: false, enabled, lists, max_per_sweep: max, max_held_rows: maxHeld, seen, personalisation_skipped: skipped, needsBaseline,
+  };
 }
 
 /**
@@ -315,24 +350,36 @@ export function newClientListsFrom(value) {
  *   active      the Active tags (normTag'd) the sheet takes, once each, sorted
  *   unfit       Active, but the sheet would refuse the tag: never added, never seen
  *   candidates  active tags not in seen
- *   joiners     candidates missing from a usable list in setting.lists, each with those lists (canonical order), that
- *               join: their join sets at most setting.max_held_rows held rows to work
+ *   joiners     candidates missing from a usable list in setting.lists they would join, each with those lists
+ *               (canonical order), that join: their join sets at most setting.max_held_rows held rows to work; and
+ *               the retyped, each with personalisation alone; sorted by tag
  *   backlog     the other candidates missing from a usable list: each with the held rows it would set to work (only
  *               for the lists it would join) and those lists; they wait for an admin, not marked
- *   already     candidates on every list in setting.lists (they are only marked handled)
+ *   already     candidates on every list in setting.lists they would join (a question-exempt type, client-types.mjs,
+ *               never joins personalisation, so that list doesn't count for it); they are only marked handled
  *   appends     per list, the joiners it gains, sorted
  *   unusable    lists in setting.lists that can't take a client: "no settings row", "not a setting object",
  *               "no client list (tags)", or "full: <n> + <k> would pass 2,000 clients" (n: the stored array's length,
  *               k: the joiners it gains)
- *   unlisted    active tags missing from a usable list (what a first run reports)
+ *   unlisted    active tags missing from a usable list they would join (what a first run reports)
+ *   retyped     handled tags (in seen) in setting.personalisation_skipped, Active, not on personalisation, whose type
+ *               is no longer question-exempt: they join personalisation only (also in joiners)
+ *   relisted    handled tags in setting.personalisation_skipped, Active and found on personalisation (an admin added
+ *               them): they leave personalisation_skipped, no list written
+ *   skipped     personalisation_skipped as a sweep that writes leaves it, sorted: the retyped and the relisted out;
+ *               each handled candidate (a joiner or already) of a question-exempt type that is not on personalisation
+ *               in, any other handled candidate out; the rest kept (not Active, still exempt, or waiting on its held
+ *               rows). With personalisation not a usable list in setting.lists, or no types, it is
+ *               setting.personalisation_skipped as it is, and nobody is retyped or relisted
  * A list's entries count by normTag; entries that are not text are ignored, as settingsFrom does.
  *
  * @param {{ setting: NewClientsSetting, roster: unknown[], rows: Map<string, unknown>,
  *           held?: Map<string, Record<string, number>> | null, types?: Map<string, unknown> | null }} input
  *   roster: the Active rows' raw tags; rows: each list key's stored value (undefined: no row); held: per client
  *   (normTag'd), the held rows a join of company_pipeline and of people_pipeline would set to work (S3b); absent: none;
- *   types: per client (normTag'd), its client_tags.client_type: a question-exempt type (client-types.mjs) is never
- *   missing from personalisation, so it never joins it; absent: every client counts as cleaning
+ *   types: per client (normTag'd), its client_tags.client_type now: a question-exempt type (client-types.mjs) is never
+ *   missing from personalisation, so it never joins it; absent: every client counts as cleaning (and
+ *   personalisation_skipped is left as it is)
  * @returns {NewClientsPlan}
  */
 export function planNewClients({ setting, roster, rows, held = null, types = null }) {
@@ -390,6 +437,34 @@ export function planNewClients({ setting, roster, rows, held = null, types = nul
     if (n > setting.max_held_rows) backlog.push({ tag: t, rows: n, lists });
     else joiners.push({ tag: t, lists });
   }
+
+  // A retype (personalisation_skipped), only where the plan can tell: personalisation a usable list of the sweep's, and
+  // each client's type now given.
+  const skippedBefore = setting.personalisation_skipped ?? [];
+  const onPers = members.get("personalisation");
+  /** @type {string[]} */
+  const retyped = [];
+  /** @type {string[]} */
+  const relisted = [];
+  let skipped = [...skippedBefore];
+  if (onPers && types instanceof Map) {
+    const activeSet = new Set(active);
+    for (const t of skippedBefore) {
+      // Not Active (or a tag the sheet can't take): it stays. Not handled yet (a candidate): decided with the candidates.
+      if (!activeSet.has(t) || !seen.has(t)) continue;
+      if (onPers.has(t)) relisted.push(t);
+      else if (!exempt(t)) retyped.push(t);
+    }
+    // The candidates this sweep handles: one of an exempt type left off personalisation is kept, any other is not.
+    const handled = [...joiners.map((j) => j.tag), ...already];
+    const leftOff = (/** @type {string} */ t) => exempt(t) && !onPers.has(t);
+    const out = new Set([...retyped, ...relisted, ...handled.filter((t) => !leftOff(t))]);
+    skipped = uniqueSorted([...skippedBefore.filter((t) => !out.has(t)), ...handled.filter(leftOff)]);
+    // A retyped client joins personalisation only (personalisation releases no held rows, so it never waits on them).
+    for (const t of retyped) joiners.push({ tag: t, lists: ["personalisation"] });
+    joiners.sort((a, b) => byTag(a.tag, b.tag));
+  }
+
   /** @type {Record<string, string[]>} */
   const appends = {};
   for (const k of usable) {
@@ -403,7 +478,7 @@ export function planNewClients({ setting, roster, rows, held = null, types = nul
   }
   unusable.sort((a, b) => setting.lists.indexOf(a.key) - setting.lists.indexOf(b.key));
   const unlisted = active.filter((t) => missingFrom(t).length > 0);
-  return { active, unfit, candidates, joiners, backlog, already, appends, unusable, unlisted };
+  return { active, unfit, candidates, joiners, backlog, already, appends, unusable, unlisted, retyped, relisted, skipped };
 }
 
 /** The clients that joined, grouped by the lists they joined: "A, B (company pulls, ...); C (promotion, Clay searches)". */
@@ -460,8 +535,10 @@ export function newClientsLogLines(r) {
   if (r?.outcome === "locked" || r?.outcome === "raced") return lines;
   switch (r?.outcome) {
     case "joined": {
-      const k = (r.marked_seen?.length ?? 0) - added.length;
-      say("joined", `${added.length} joined: ${groupsText(added)}${k > 0 ? `; ${k} already on every list, marked handled` : ""}`, false);
+      // Those only marked: on every list they would join already (a Non-Cleaning or OS client is not on personalisation).
+      const joined = new Set(added.map((a) => a.tag));
+      const k = (r.marked_seen ?? []).filter((t) => !joined.has(t)).length;
+      say("joined", `${added.length} joined: ${groupsText(added)}${k > 0 ? `; ${k} already on every list ${k === 1 ? "it" : "they"} would join, marked handled` : ""}`, false);
       break;
     }
     case "baseline": {
@@ -566,7 +643,7 @@ export async function sweepNewClients(pool, opts = {}) {
     const shape = { lists: [...setting.lists], max_per_sweep: setting.max_per_sweep, max_held_rows: setting.max_held_rows };
     if (!setting.enabled) return keep(result("off", shape));
 
-    /** @type {{ rows: Array<{ tag: unknown }> }} */
+    /** @type {{ rows: Array<{ tag: unknown, client_type: unknown }> }} */
     const { rows: rosterRows } = await c.query(NEW_CLIENTS_ROSTER_SQL);
     const roster = rosterRows.map((x) => x.tag).filter((t) => scope === null || (typeof t === "string" && scope.has(normTag(t))));
     const types = new Map(rosterRows.filter((x) => typeof x.tag === "string").map((x) => [normTag(x.tag), x.client_type ?? null]));
@@ -600,10 +677,12 @@ export async function sweepNewClients(pool, opts = {}) {
       return { r, commit: true, listsChanged: false };
     }
 
-    if (!plan.candidates.length) return keep(result("nothing", base));
+    // No new client, and no retyped or relisted one in personalisation_skipped: nothing to do.
+    if (!plan.candidates.length && !plan.retyped.length && !plan.relisted.length) return keep(result("nothing", base));
     const full = (/** @type {UnusableList} */ u) => u.why.startsWith("full:");
-    // A list that can't take a client (missing, not {tags: [...]}) holds every join, so a handled client is always on
-    // every list in setting.lists; it is named before a hold.
+    // A list that can't take a client (missing, not {tags: [...]}) holds every join (and every change to
+    // personalisation_skipped), so a handled client is always on every list in setting.lists it would join; it is named
+    // before a hold.
     if (plan.unusable.some((u) => !full(u))) return keep(result("lists_unusable", base));
     // S3b, a held backlog: joining company pulls sets the client's held Maps rows to work at the next housekeeping
     // minute (people runs its held upload rows), all of them, and the daily caps are no brake. A client whose join
@@ -627,11 +706,12 @@ export async function sweepNewClients(pool, opts = {}) {
     const after = baseOf(plan);
     // A circuit breaker: more clients to add at once than one sweep adds (a broken roster sync, a tag re-split) and
     // none joins, not even marked handled, until the roster is fixed or max_per_sweep is raised. A client waiting on
-    // its held rows is not counted: it is never added here.
+    // its held rows is not counted: it is never added here. A retyped client joining personalisation is counted.
     if (plan.joiners.length > setting.max_per_sweep) return keep(result("held", { ...after, held: plan.joiners.map((j) => j.tag) }));
     if (plan.unusable.some(full)) return keep(result("lists_unusable", after));
+    const skippedChanged = !sameTags(plan.skipped, setting.personalisation_skipped);
     // Only clients waiting on their held rows: nothing to write.
-    if (!plan.joiners.length && !plan.already.length) return keep(result("backlog", after));
+    if (!plan.joiners.length && !plan.already.length && !skippedChanged) return keep(result("backlog", after));
 
     const at = new Date(now()).toISOString();
     for (const k of NEW_CLIENT_LIST_KEYS) {
@@ -643,8 +723,14 @@ export async function sweepNewClients(pool, opts = {}) {
         Number(check[0].n_after) <= NEW_CLIENTS_LIST_MAX;
       if (!fine) throw new Error(`${k}: changed beyond adding ${add.join(", ")}`);
     }
-    const marked = uniqueSorted([...plan.joiners.map((j) => j.tag), ...plan.already]);
-    const patch = { seen: uniqueSorted([...setting.seen, ...marked]), ...(plan.joiners.length ? { last_joined_at: at } : {}) };
+    // Marked handled: the new clients that joined, and those on every list they would join already (a retyped client
+    // was handled before).
+    const marked = uniqueSorted([...plan.joiners.map((j) => j.tag).filter((t) => !plan.retyped.includes(t)), ...plan.already]);
+    const patch = {
+      seen: uniqueSorted([...setting.seen, ...marked]),
+      ...(skippedChanged ? { personalisation_skipped: plan.skipped } : {}),
+      ...(plan.joiners.length ? { last_joined_at: at } : {}),
+    };
     const merged = await c.query(NEW_CLIENTS_MERGE_SQL, [key, JSON.stringify(patch)]);
     if (merged.rowCount !== 1) throw new Error(`${key}: the setting row was not written`);
     let audit = null;

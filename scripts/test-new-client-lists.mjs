@@ -39,6 +39,8 @@
 //   D16 two sweeps at once                             D17 two first runs at once
 //   D18 a failure before COMMIT                        D19 the settings route
 //   D20 a held backlog waits (made-up Companies and People tables with held rows)
+//   D20b a Non-Cleaning or OS client never joins personalisation (one with a held row: the plan made again with it)
+//   D20c a client retyped after it joined (personalisation_skipped)
 //   D21 only the made-up clients were touched          D22 the SQL in CLAUDE.md
 //   W the worker's wiring and the module's text        Z everything put back
 
@@ -87,9 +89,10 @@ const [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y] =
 // added by an admin by hand.
 const [BK, BJ, BL, BM, BN, BO] = ["BACKLOG_K", "BACKLOG_J", "BACKLOG_L", "BACKLOG_M", "BACKLOG_N", "BACKLOG_O"].map(T);
 const BAD = "NCLTEST BAD"; // Active, but the sheet can't take a tag with a space
-// D20b's clients: Non-Cleaning, " os " and a type not on the exempt list.
-const [TNC, TOS, TCC] = ["TYPE_NC", "TYPE_OS", "TYPE_CC"].map(T);
-const SCOPE = [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y, BK, BJ, BL, BM, BN, BO, TNC, TOS, TCC, BAD];
+// D20b's clients: Non-Cleaning, " os ", a type not on the exempt list, and Non-Cleaning with a held Maps row (D20c retypes
+// them).
+const [TNC, TOS, TCC, TNH] = ["TYPE_NC", "TYPE_OS", "TYPE_CC", "TYPE_NC_HELD"].map(T);
+const SCOPE = [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y, BK, BJ, BL, BM, BN, BO, TNC, TOS, TCC, TNH, BAD];
 const STATUSES = ["Active", " healthy ", "ACTIVE", "Paused", "", null, "Confirmed Churn", "Active\t", "Good terms", "Not Found"];
 const STATUS_TAGS = STATUSES.map((_, i) => T(`ST${String(i + 1).padStart(2, "0")}`));
 
@@ -238,6 +241,12 @@ function partP() {
   check("seen: text only, trimmed, upper case, once each, sorted; a first run is not due", seen.ok && same(seen.seen, [A, B]) && seen.needsBaseline === false, JSON.stringify(seen));
   check("seen as [] is not a first run", newClientListsFrom({ seen: [] }).needsBaseline === false);
   check("seen not a list: not valid", ["x", null, {}].every((v) => { const s = newClientListsFrom({ seen: v }); return !s.ok && s.why === "seen must be a list of client tags"; }));
+  const skippedRead = newClientListsFrom({ seen: [], personalisation_skipped: [" ncltest_b ", 7, "", "NCLTEST_A", "ncltest_b"] });
+  check("personalisation_skipped: text only, trimmed, upper case, once each, sorted, as seen; absent (or no row): none",
+    skippedRead.ok && same(skippedRead.personalisation_skipped, [A, B]) && same(newClientListsFrom({ seen: [] }).personalisation_skipped, []) &&
+      same(none.personalisation_skipped, []), JSON.stringify(skippedRead));
+  check("personalisation_skipped not a list: not valid",
+    ["x", null, {}].every((v) => { const s = newClientListsFrom({ seen: [], personalisation_skipped: v }); return !s.ok && s.why === "personalisation_skipped must be a list of client tags"; }));
   check("a key it doesn't know is ignored", newClientListsFrom({ note: "kept", enabled: true, seen: [] }).ok);
   check("a value that is not an object: not valid",
     ["x", [], null, 3].every((v) => { const s = newClientListsFrom(v); return !s.ok && s.why === "the setting is not a JSON object"; }));
@@ -291,6 +300,37 @@ function partP() {
     JSON.stringify({ already: typed.already, unlisted: typed.unlisted, appends: typed.appends.personalisation }));
   check("... with no types given, every client counts as cleaning (all five)",
     same(planNewClients({ setting: newClientListsFrom({ seen: [] }), roster: [T("TY_NC")], rows: new Map(FIVE.map((k) => [k, { tags: [] }])) }).joiners[0]?.lists, FIVE));
+
+  // A retype: the handled clients in personalisation_skipped are looked at again, with each one's type now.
+  const RT = (s) => T(`RT_${s}`);
+  const rtRows = new Map(FIVE.map((k) => [k, {
+    tags: k === "personalisation" ? [RT("ON"), " ncltest_rt_new_all "] : [RT("CL"), RT("NC"), RT("ON"), RT("RM"), RT("NEW_ON"), RT("NEW_ALL")],
+  }]));
+  const rtSetting = (extra = {}) => newClientListsFrom({
+    seen: [RT("CL"), RT("NC"), RT("ON"), RT("GONE"), RT("RM")], personalisation_skipped: [RT("CL"), RT("NC"), RT("ON"), RT("GONE")], ...extra,
+  });
+  const rtRoster = [RT("CL"), RT("NC"), RT("ON"), RT("RM"), RT("NEW_NC"), RT("NEW_ON"), RT("NEW_ALL")];
+  const rtTypes = new Map([[RT("CL"), "Cleaning"], [RT("NC"), "Non-Cleaning"], [RT("ON"), "OS"], [RT("RM"), "Cleaning"], [RT("NEW_NC"), "Non-Cleaning"],
+    [RT("NEW_ON"), " os "], [RT("NEW_ALL"), "Non-Cleaning"]]);
+  const rt = planNewClients({ setting: rtSetting(), roster: rtRoster, rows: rtRows, types: rtTypes });
+  check("retyped: a handled client in personalisation_skipped, Active, now Cleaning, not on personalisation, joins personalisation alone (sorted with the new joiners)",
+    same(rt.retyped, [RT("CL")]) && same(rt.joiners, [{ tag: RT("CL"), lists: ["personalisation"] }, { tag: RT("NEW_NC"), lists: FOUR }]) &&
+      same(rt.appends.personalisation, [RT("CL")]), JSON.stringify({ retyped: rt.retyped, joiners: rt.joiners }));
+  check("... relisted: one found on personalisation (an admin added it), no joiner; one still Non-Cleaning and one not Active stay, no joiner",
+    same(rt.relisted, [RT("ON")]) && !rt.joiners.some((j) => [RT("ON"), RT("NC"), RT("GONE")].includes(j.tag)), JSON.stringify({ relisted: rt.relisted }));
+  check("... a cleaning client an admin took off personalisation (never in personalisation_skipped) is not added back", !rt.joiners.some((j) => j.tag === RT("RM")));
+  check("... the list after: the retyped and the relisted out, the still exempt and the not Active kept, the new exempt clients left off personalisation " +
+    "in (a joiner, and one already on the other four), one already on all five not",
+    same(rt.skipped, [RT("GONE"), RT("NC"), RT("NEW_NC"), RT("NEW_ON")]) && same(rt.already, [RT("NEW_ALL"), RT("NEW_ON")]),
+    JSON.stringify({ skipped: rt.skipped, already: rt.already }));
+  const rtOff = [
+    planNewClients({ setting: rtSetting({ lists: FOUR }), roster: rtRoster, rows: rtRows, types: rtTypes }),
+    planNewClients({ setting: rtSetting(), roster: rtRoster, rows: rtRows }),
+    planNewClients({ setting: rtSetting(), roster: rtRoster, rows: new Map([...rtRows, ["personalisation", { enabled: true }]]), types: rtTypes }),
+  ];
+  check("... personalisation left out of lists, no types given, or personalisation not usable: nobody retyped or relisted, the list as it was",
+    rtOff.every((x) => same(x.retyped, []) && same(x.relisted, []) && same(x.skipped, [RT("CL"), RT("GONE"), RT("NC"), RT("ON")]) && !x.joiners.some((j) => j.tag === RT("CL"))),
+    JSON.stringify(rtOff.map((x) => ({ retyped: x.retyped, relisted: x.relisted, skipped: x.skipped }))));
   const fill = Array.from({ length: 1999 }, (_, i) => T(`FILL_${i}`));
   const bad = planNewClients({
     setting: newClientListsFrom({ seen: [] }),
@@ -372,8 +412,13 @@ function partP() {
   };
   const linesOf = (r) => newClientsLogLines({ ...base, ...r });
   const joined = linesOf({ outcome: "joined", added: [{ tag: A, lists: FIVE }, { tag: B, lists: ["promotion"] }], marked_seen: [A, B, C] });
-  check("joined: every time, the groups, and those only marked",
-    same(joined, [{ kind: "joined", line: `new client lists: 2 joined: ${A} (${LABELS}); ${B} (promotion); 1 already on every list, marked handled`, once: false }]), JSON.stringify(joined));
+  check("joined: every time, the groups, and those only marked (on every list they would join: a Non-Cleaning or OS client is not on personalisation)",
+    same(joined, [{ kind: "joined", line: `new client lists: 2 joined: ${A} (${LABELS}); ${B} (promotion); 1 already on every list it would join, marked handled`, once: false }]),
+    JSON.stringify(joined));
+  const withRetyped = linesOf({ outcome: "joined", added: [{ tag: A, lists: ["personalisation"] }, { tag: B, lists: FIVE }], marked_seen: [B, C, H] });
+  check("... a retyped client (handled before, so not marked) named with personalisation alone; two only marked",
+    withRetyped[0]?.line === `new client lists: 2 joined: ${A} (personalisation); ${B} (${LABELS}); 2 already on every list they would join, marked handled`,
+    withRetyped[0]?.line);
   const first = linesOf({ outcome: "baseline", baseline: { seen: 2, unlisted: [A] } });
   check("baseline: every time",
     same(first, [{ kind: "baseline", line: `new client lists: first run: 2 Active clients counted as already handled, none added; from now on a new Active client joins ${LABELS}; not on every list, left as they are: ${A}`, once: false }]),
@@ -1016,7 +1061,7 @@ async function partD20() {
 
 async function partD20b() {
   section("D20b. A Non-Cleaning or OS client never joins personalisation (client-types.mjs)");
-  const flushed = await sweep(); // whatever D20 left waiting joins first, so this part's sweep adds only its own three
+  const flushed = await sweep(); // whatever D20 left waiting joins first, so this part's sweep adds only its own four
   check("anything pending joined or did nothing", ["joined", "nothing", "seen"].includes(flushed.outcome), JSON.stringify(flushed));
   const typedClient = (tag, type) => pool.query(
     `INSERT INTO client_tags (tag, status, client_type) VALUES ($1, 'Active', $2) ON CONFLICT (tag) DO UPDATE SET status = EXCLUDED.status, client_type = EXCLUDED.client_type`,
@@ -1025,15 +1070,94 @@ async function partD20b() {
   await typedClient(TNC, "Non-Cleaning");
   await typedClient(TOS, " os ");
   await typedClient(TCC, "Commercial Cleaning");
-  const r = await sweep();
-  const ls = await lists();
+  // TNH has 1 held Maps row: its join is counted (S3b), so the sweep makes its plan again with the held rows (the second
+  // planNewClients call), and the clients' types must reach that plan too.
+  await typedClient(TNH, "Non-Cleaning");
   const FOUR = FIVE.filter((k) => k !== "personalisation");
-  const addedOf = (tag) => r.added?.find((a) => a.tag === tag)?.lists ?? null;
-  check("joined: the Non-Cleaning and the OS client on every list but personalisation; a type not on the exempt list on all five (fail closed)",
-    r.outcome === "joined" && same(addedOf(TNC), FOUR) && same(addedOf(TOS), FOUR) && same(addedOf(TCC), FIVE) && r.added.length === 3, JSON.stringify(r));
-  check("... the lists hold exactly that", onEvery(ls, TNC, FOUR) && onNone(ls, TNC, ["personalisation"]) && onEvery(ls, TOS, FOUR) && onNone(ls, TOS, ["personalisation"]) &&
-    onEvery(ls, TCC, FIVE));
-  check("... all three marked handled, so the next sweep does nothing", (await testRow()).value.seen.includes(TNC) && (await sweep()).outcome === "nothing");
+  try {
+    await tableWith(TNH, NEW_CLIENTS_HELD_TEMPLATES.company_pipeline, { held: 1 });
+    const r = await sweep();
+    const ls = await lists();
+    const addedOf = (tag) => r.added?.find((a) => a.tag === tag)?.lists ?? null;
+    check("joined: the Non-Cleaning and the OS client on every list but personalisation; a type not on the exempt list on all five (fail closed)",
+      r.outcome === "joined" && same(addedOf(TNC), FOUR) && same(addedOf(TOS), FOUR) && same(addedOf(TCC), FIVE) && r.added.length === 4, JSON.stringify(r));
+    check("... the lists hold exactly that", onEvery(ls, TNC, FOUR) && onNone(ls, TNC, ["personalisation"]) && onEvery(ls, TOS, FOUR) && onNone(ls, TOS, ["personalisation"]) &&
+      onEvery(ls, TCC, FIVE));
+    check("... the Non-Cleaning client with a held Maps row went through the plan made again with the held rows: the four lists only, nobody waiting, its row still held",
+      same(addedOf(TNH), FOUR) && onEvery(ls, TNH, FOUR) && onNone(ls, TNH, ["personalisation"]) && same(r.backlog, []) && sameObj(await rowsByStatus(TNH), { held: 1 }),
+      JSON.stringify({ added: addedOf(TNH), backlog: r.backlog }));
+    check("... the three left off personalisation for their type are kept in personalisation_skipped (sorted), the other is not",
+      same((await testRow()).value.personalisation_skipped ?? null, [TNC, TNH, TOS]), JSON.stringify((await testRow()).value.personalisation_skipped ?? null));
+  } finally {
+    await dropTables();
+  }
+  const seenNow = (await testRow()).value.seen;
+  check("... all four marked handled, so the next sweep does nothing (its table dropped)",
+    [TNC, TOS, TCC, TNH].every((t) => seenNow.includes(t)) && (await sweep()).outcome === "nothing" &&
+      (await one(`SELECT count(*)::int AS n FROM enrich_tables WHERE starts_with(client_tag, 'NCLTEST')`)).n === 0);
+}
+
+async function partD20c() {
+  section("D20c. A client retyped after it joined (personalisation_skipped)");
+  const FOUR = FIVE.filter((k) => k !== "personalisation");
+  const skippedNow = async () => (await testRow())?.value?.personalisation_skipped ?? null;
+  const retype = (tag, type) => pool.query(`UPDATE client_tags SET client_type = $2 WHERE tag = $1`, [tag, type]);
+  // Two retyped to cleaning types at once, with max_per_sweep 1: a retyped client counts toward it.
+  await setTest({ max_per_sweep: 1 });
+  await retype(TNC, "Cleaning");
+  await retype(TOS, "Canada Cleaning");
+  const before1 = await state();
+  const r1 = await sweep();
+  check("TNC and TOS retyped to cleaning types, max_per_sweep 1: held (each counts), both named, nothing written",
+    r1.outcome === "held" && same(r1.held, [TNC, TOS]) && unchanged(before1, await state()), JSON.stringify(r1));
+  await dropTest("max_per_sweep");
+  const before2 = await lists();
+  const seen2 = (await testRow()).value.seen;
+  const auditsBefore = (await audits()).length;
+  const r2 = await sweep();
+  const after2 = await lists();
+  check("max_per_sweep back to 20: both join personalisation alone, appended at its end; the other four lists not written",
+    r2.outcome === "joined" && same(r2.added, [{ tag: TNC, lists: ["personalisation"] }, { tag: TOS, lists: ["personalisation"] }]) &&
+      same(after2.personalisation.tags, [...before2.personalisation.tags, TNC, TOS]) &&
+      FOUR.every((k) => sameObj(after2[k].value, before2[k].value) && after2[k].at === before2[k].at), JSON.stringify(r2));
+  check("... both leave personalisation_skipped (TNH stays); seen as it was, nobody newly marked; one audit row and one log line naming them as joiners",
+    same(await skippedNow(), [TNH]) && same((await testRow()).value.seen, seen2) && same(r2.marked_seen, []) && (await audits()).length === auditsBefore + 1 &&
+      r2.audit === `${JOINED}${TNC}, ${TOS} (personalisation)` &&
+      same(newClientsLogLines(r2), [{ kind: "joined", line: `new client lists: 2 joined: ${TNC}, ${TOS} (personalisation)`, once: false }, unfitLine]),
+    JSON.stringify({ skipped: await skippedNow(), audit: r2.audit, lines: newClientsLogLines(r2) }));
+  check("... the next sweep does nothing", (await sweep()).outcome === "nothing");
+
+  // Not Active: it stays in personalisation_skipped, whatever its type.
+  await setStatus(TNH, "Confirmed Churn");
+  await retype(TNH, "Cleaning");
+  const before3 = await state();
+  const r3 = await sweep();
+  check("TNH churned and retyped Cleaning: not Active, so it stays in personalisation_skipped and joins nothing; nothing written",
+    r3.outcome === "nothing" && unchanged(before3, await state()) && same(await skippedNow(), [TNH]) && onNone(await lists(), TNH, ["personalisation"]), JSON.stringify(r3));
+
+  // Active and Non-Cleaning again, and an admin adds it to personalisation by hand: it only leaves the list.
+  await setStatus(TNH, "Active");
+  await retype(TNH, "Non-Cleaning");
+  await appendRaw("personalisation", [TNH]);
+  const before4 = await state();
+  const r4 = await sweep();
+  const after4 = await state();
+  check("Active and Non-Cleaning again, put on personalisation by an admin: it leaves personalisation_skipped (seen), no list written, no audit row, " +
+    "no line of its own",
+    r4.outcome === "seen" && same(r4.added, []) && same(r4.marked_seen, []) && listsSame(before4.lists, after4.lists) && after4.audits === before4.audits &&
+      same(after4.row?.value?.personalisation_skipped ?? null, []) && same(after4.row?.value?.seen, before4.row?.value?.seen) &&
+      after4.row?.value?.last_joined_at === before4.row?.value?.last_joined_at && same(newClientsLogLines(r4), [unfitLine]), JSON.stringify(r4));
+  check("... the next sweep does nothing", (await sweep()).outcome === "nothing");
+
+  // An admin's own removal from personalisation is never undone.
+  await adminRemove("personalisation", TCC);
+  await adminRemove("personalisation", TNC);
+  const r5 = await sweep();
+  const ls5 = await lists();
+  check("an admin takes TCC (a cleaning type, joined all five) and TNC (joined personalisation after its retype) off personalisation: the next sweep " +
+    "does nothing, both stay off",
+    r5.outcome === "nothing" && onNone(ls5, TCC, ["personalisation"]) && onNone(ls5, TNC, ["personalisation"]) && onEvery(ls5, TCC, FOUR) &&
+      same(await skippedNow(), []), JSON.stringify(r5));
 }
 
 async function partD21() {
@@ -1109,7 +1233,8 @@ async function partD22() {
     check("switch off with the row: enabled false, everything else kept; on again: enabled true",
       offOn.off.enabled === false && sameObj({ ...offOn.off, enabled: true }, { ...stored, enabled: true }) && offOn.on.enabled === true && newClientListsFrom(offOn.on).ok);
     const st = await fresh(async () => (await c.query(ours(sql.state))).rows);
-    check("its state: one row, seen counted", st.length === 1 && st[0].seen === stored.seen.length && st[0].enabled === true, JSON.stringify(st));
+    check("its state: one row, seen counted, personalisation_skipped shown", st.length === 1 && st[0].seen === stored.seen.length && st[0].enabled === true &&
+      "personalisation_skipped" in st[0] && same(st[0].personalisation_skipped, stored.personalisation_skipped ?? null), JSON.stringify(st));
     const beat = await fresh(async () => (await c.query(sql.beat)).rows);
     check("the worker's side reads (no worker is running here)", Array.isArray(beat) && beat.length <= 1);
     const who = await fresh(async () => (await c.query(sql.who)).rows);
@@ -1263,6 +1388,7 @@ try {
   await partD19();
   await partD20();
   await partD20b();
+  await partD20c();
   await partD21();
   await partD22();
 } catch (e) {

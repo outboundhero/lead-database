@@ -32,6 +32,7 @@ import type { SharingClient } from "@/lib/sharing/types";
 import { LINKEDIN_ABOUT, LINKEDIN_ON_SCREENS, LINKEDIN_SHOWN } from "@/lib/linkedin/types";
 import { newLeadBudget, nextBatchDay } from "../../../scripts/lib/new-leads/settings.mjs";
 import { companyRecordSentences } from "../../../scripts/lib/enrich/company-records-words.mjs";
+import { QUESTION_EXEMPT_CLIENT_TYPES } from "../../../scripts/lib/enrich/client-types.mjs";
 
 // The pipeline's settings (enrich_settings), admins only: company pulls, people
 // runs, personalisation and promotion into leads (with
@@ -103,6 +104,8 @@ import { companyRecordSentences } from "../../../scripts/lib/enrich/company-reco
 // and a save keeps them as stored.
 
 const NOT_SENT = "__not_sent"; // a Select item can't have an empty value
+/** The client types promotion needs no question from while personalisation does not cover them (client-types.mjs), as words. */
+const EXEMPT_TYPES = QUESTION_EXEMPT_CLIENT_TYPES.join(" or ");
 
 function toInput(v: PipelineSettings): SettingsInput {
   const models = {} as SettingsInput["models"];
@@ -947,7 +950,7 @@ export function SettingsSheet({
                     validation status and source say which (source &quot;{prView?.source_label ?? "Companies (AI Ark)"}&quot;, with who found or approved the
                     address added).
                     {prView?.require_question
-                      ? " A question is required, so a contact without one waits too, except from a Non-Cleaning or OS client (its type on the onboarding sheet), which the question steps are not written for."
+                      ? ` A question is required, so a contact without one waits too, except from a ${EXEMPT_TYPES} client (its type on the onboarding sheet) that Personalisation does not cover: the question steps are written for cleaning clients.`
                       : ""}
                   </p>
                 </Section>

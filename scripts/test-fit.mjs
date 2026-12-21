@@ -1059,8 +1059,8 @@ try {
       (await one(`SELECT promote_state FROM enrich_contacts WHERE row_id = $1`, [C.i3])).promote_state === "added", JSON.stringify({ dueNow, rA2: rA2.body }));
   check("then nothing is due for the client", same(await promoteDue(pool, await settingsWith()), []));
 
-  // ── E2. The question, from every client but a Non-Cleaning or OS one ─────
-  section("E2. A question is needed from every client but a Non-Cleaning or OS one");
+  // ── E2. The question, from every client but a Non-Cleaning or OS one off the personalisation list ─────
+  section("E2. A question is needed from every client but a Non-Cleaning or OS one that personalisation does not cover");
   const needQ = settingsFrom([{ key: "promotion", value: { require_question: true } }]);
   const noQ = settingsFrom([{ key: "promotion", value: { require_question: false } }]);
   check("questionRequired: while require_question is on, a Non-Cleaning or OS client (any case, spacing or hyphen) needs none; a cleaning type, no type and any other or misspelt type need one (fail closed); nothing while it is off",
@@ -1068,6 +1068,19 @@ try {
       .every((t) => questionRequired(needQ, t)) &&
       !["Non-Cleaning", "OS", "non-cleaning", " Non Cleaning ", "NONCLEANING", " os "].some((t) => questionRequired(needQ, t)) &&
       !["Cleaning", "Canada Cleaning", null, "Non-Cleaning"].some((t) => questionRequired(noQ, t)) && same(QUESTION_EXEMPT_CLIENT_TYPES, ["Non-Cleaning", "OS"]));
+  // With the client's tag: the personalisation list. Its question steps run for a listed client, so it waits for one.
+  const TAG_X = `${PREFIX}X`;
+  const persQ = (tags, { enabled = true, requireQuestion = true } = {}) =>
+    settingsFrom([{ key: "promotion", value: { require_question: requireQuestion } }, { key: "personalisation", value: { enabled, tags } }]);
+  check("questionRequired with the tag: a Non-Cleaning or OS client on the personalisation list, personalisation on, needs one (the tag compared by normTag)",
+    ["Non-Cleaning", "OS", " non cleaning "].every((t) => questionRequired(persQ([TAG_X]), t, TAG_X) && questionRequired(persQ([TAG_X]), t, ` ${TAG_X.toLowerCase()} `)));
+  check("... listed with personalisation off, not listed, or no tag given: none; nothing while require_question is off",
+    !questionRequired(persQ([TAG_X], { enabled: false }), "Non-Cleaning", TAG_X) && !questionRequired(persQ([TAG_A]), "OS", TAG_X) &&
+      !questionRequired(persQ([TAG_X]), "OS") && !questionRequired(persQ([TAG_X]), "OS", "") &&
+      !questionRequired(persQ([TAG_X], { requireQuestion: false }), "Non-Cleaning", TAG_X));
+  check("... a cleaning client (or one with no type) not on the list still needs one, personalisation on or off",
+    questionRequired(persQ([TAG_A]), "Cleaning", TAG_X) && questionRequired(persQ([]), null, TAG_X) && questionRequired(persQ([TAG_X], { enabled: false }), "Canada Cleaning", TAG_X) &&
+      questionRequired(persQ([], { enabled: false }), "Cleaning", TAG_X));
   const TAG_N = `${PREFIX}N`; // no client type
   await pool.query(`INSERT INTO client_tags (tag, name, client_type, b2b_instance, b2c_instance) VALUES ($1, $2, NULL, $3, $4)`, [TAG_N, "Fit test N", B2B, B2C]);
   const tablesOf = async (tag) => ({
@@ -1109,8 +1122,43 @@ try {
       same(panelO.body.promotion.counts, countsO) && panelA.body.promotion.question_for_client === true && (await call(panelGet)).body?.promotion?.question_for_client === null,
     JSON.stringify({ o: panelO.body?.promotion, a: panelA.body?.promotion?.question_for_client }));
   const panelSrc = readFileSync(new URL("../src/components/companies/fit-panel.tsx", import.meta.url), "utf8");
-  check("... and shows the held-back count only for a client that needs one",
-    panelSrc.includes("{state.promotion.question_for_client &&") && panelSrc.includes('state.promotion.question_for_client === false && ", no question needed'));
+  const sheetSrc = readFileSync(new URL("../src/components/companies/settings-sheet.tsx", import.meta.url), "utf8");
+  check("... and shows the held-back count only for a client that needs one, else that none is needed",
+    panelSrc.includes("{state.promotion.question_for_client &&") &&
+      panelSrc.includes("state.promotion.question_for_client === false && `, no question needed (a ${EXEMPT_TYPES} client, not on personalisation)`"));
+  check("the panel's and the settings sheet's sentences name the types from QUESTION_EXEMPT_CLIENT_TYPES (client-types.mjs), never as fixed words",
+    QUESTION_EXEMPT_CLIENT_TYPES.join(" or ") === "Non-Cleaning or OS" &&
+      [panelSrc, sheetSrc].every((s) => s.includes('import { QUESTION_EXEMPT_CLIENT_TYPES } from "../../../scripts/lib/enrich/client-types.mjs";') &&
+        s.includes('const EXEMPT_TYPES = QUESTION_EXEMPT_CLIENT_TYPES.join(" or ");') && !s.includes("Non-Cleaning or OS")) &&
+      panelSrc.includes("` (with a question, unless the client is ${EXEMPT_TYPES} and not on personalisation)`") &&
+      sheetSrc.includes("` A question is required, so a contact without one waits too, except from a ${EXEMPT_TYPES} client (its type on the onboarding sheet) that Personalisation does not cover:"));
+
+  // A Non-Cleaning client on the personalisation list, personalisation on: its question steps run, so it needs one again.
+  const persO = { enabled: true, tags: [TAG_O], shared_text_ok: false };
+  const qSetP = await settingsWith({ promotion: qSet.promotion, personalisation: persO });
+  const qSetPOff = await settingsWith({ promotion: qSet.promotion, personalisation: { ...persO, enabled: false } });
+  const countsOP = await promoteCounts(pool, { tag: TAG_O, settings: qSetP });
+  check("the Non-Cleaning client on the personalisation list: its question-less contacts wait (as a cleaning client's), and the counts hold them back",
+    (await questionRequiredFor(pool, { tag: TAG_O, settings: qSetP })) && same(await takenIds(TAG_O, "general", qSetP), [Q.o3]) &&
+      same(await takenIds(TAG_O, "person", qSetP), []) && same(countsOP, { general: { ready: 1, no_question: 1 }, person: { ready: 0, no_question: 1 } }),
+    JSON.stringify({ countsOP, general: await takenIds(TAG_O, "general", qSetP) }));
+  check("... listed with personalisation off: none needed, its contacts taken; a cleaning client off the list still needs one",
+    !(await questionRequiredFor(pool, { tag: TAG_O, settings: qSetPOff })) && same(await takenIds(TAG_O, "general", qSetPOff), [Q.o1, Q.o3].sort((a, b) => a - b)) &&
+      (await questionRequiredFor(pool, { tag: TAG_A, settings: qSetP })));
+  // promoteDue asks with each client's tag: with only question-less contacts, the client is due off the list, not on it.
+  await pool.query(`UPDATE enrich_contacts SET has_question = false WHERE row_id = $1`, [Q.o3]);
+  const dueOff = await promoteDue(pool, qSet);
+  const dueOn = await promoteDue(pool, qSetP);
+  await pool.query(`UPDATE enrich_contacts SET has_question = true WHERE row_id = $1`, [Q.o3]);
+  check("promoteDue: the Non-Cleaning client with only question-less contacts is due off the personalisation list, and not on it",
+    same(dueOff, [TAG_O]) && same(dueOn, []), JSON.stringify({ dueOff, dueOn }));
+  const rowsBefore = T.settingsRows;
+  T.settingsRows = [...rowsBefore.filter((r) => r.key !== "personalisation"), { key: "personalisation", value: persO }];
+  const panelOP = await call(panelGet, { query: { tag: TAG_O } });
+  T.settingsRows = rowsBefore;
+  check("the fit panel: the Non-Cleaning client on the personalisation list needs a question, and its held-back contacts are counted",
+    panelOP.status === 200 && panelOP.body.promotion.question_for_client === true && same(panelOP.body.promotion.counts, countsOP),
+    JSON.stringify(panelOP.body?.promotion));
   // The section's clients' tables go (their rows, cells, companies and contacts with them), so the later sections see none of them.
   await pool.query(`DELETE FROM enrich_tables WHERE client_tag = ANY($1::text[])`, [[TAG_O, TAG_N]]);
   check("(cleanup) the section's tables, rows and contacts are gone",

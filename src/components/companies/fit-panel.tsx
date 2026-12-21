@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useHasPermission } from "@/lib/context/role-context";
 import type { FitGateView, FitKeyKind, FitRun, FitSettingsView, FitState, ScoreEstimate } from "@/lib/companies/fit-types";
+import { QUESTION_EXEMPT_CLIENT_TYPES } from "../../../scripts/lib/enrich/client-types.mjs";
 
 // The fit panel (phase 3): what the scorer is doing and why, the gate, and
 // promotion of the client's approved pipeline emails into leads. Managers see
@@ -20,6 +21,8 @@ import type { FitGateView, FitKeyKind, FitRun, FitSettingsView, FitState, ScoreE
 const fmt = (n: number | null | undefined) => (n ?? 0).toLocaleString("en-US");
 const usd = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const PRIORITY: Record<number, string> = { 1: "pushes waiting", 2: "pipeline companies", 3: "campaigns and re-scores" };
+/** The client types promotion needs no question from while personalisation does not cover them (client-types.mjs), as words. */
+const EXEMPT_TYPES = QUESTION_EXEMPT_CLIENT_TYPES.join(" or ");
 
 async function send(url: string, method: string, body?: unknown) {
   const res = await fetch(url, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -221,7 +224,7 @@ export function FitPanel({ tag }: { tag: string | null }) {
             <span className="flex flex-wrap items-center gap-2">
               <Pill tone={state.promotion.enabled ? "good" : "plain"}>{state.promotion.enabled ? "Promotion on" : "Promotion off"}</Pill>
               <span>
-                approved emails{state.promotion.require_question ? " (with a question, unless the client is Non-Cleaning or OS)" : ""}, no fit score needed, source &quot;{state.promotion.source_label}&quot;;
+                approved emails{state.promotion.require_question ? ` (with a question, unless the client is ${EXEMPT_TYPES} and not on personalisation)` : ""}, no fit score needed, source &quot;{state.promotion.source_label}&quot;;
                 switched on {isAdmin ? "in Settings" : "by an admin"}
               </span>
               {tag && state.promotion.counts && (
@@ -230,7 +233,7 @@ export function FitPanel({ tag }: { tag: string | null }) {
                   {fmt(state.promotion.counts.general.ready)} inboxes, {fmt(state.promotion.counts.person.ready)} people)
                   {state.promotion.question_for_client &&
                     `, ${fmt(state.promotion.counts.general.no_question + state.promotion.counts.person.no_question)} held back for lack of a question`}
-                  {state.promotion.require_question && state.promotion.question_for_client === false && ", no question needed (a Non-Cleaning or OS client)"}
+                  {state.promotion.require_question && state.promotion.question_for_client === false && `, no question needed (a ${EXEMPT_TYPES} client, not on personalisation)`}
                 </span>
               )}
               {tag && state.promotion.blocked_why && <span className="text-muted-foreground">{state.promotion.blocked_why}</span>}

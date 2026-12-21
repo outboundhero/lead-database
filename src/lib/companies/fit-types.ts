@@ -68,7 +68,10 @@ export interface FitState {
     tags: string[];
     on_for_client: boolean | null;
     require_question: boolean;
-    /** require_question for the client on screen: a Non-Cleaning or OS client needs none (promote.mjs questionRequired); null with no client. */
+    /**
+     * require_question for the client on screen: a Non-Cleaning or OS client needs none while personalisation does not
+     * cover it (promote.mjs questionRequired); null with no client.
+     */
     question_for_client: boolean | null;
     source_label: string;
     /** Why promotion can't run for the client now, or null. */

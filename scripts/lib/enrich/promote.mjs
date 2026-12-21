@@ -40,13 +40,16 @@
 //     exactly as before;
 //   - while promotion.require_question is on (it ships on), its question is
 //     filled (D19), as Clay's push required, unless the client is of a type
-//     the question steps are not written for (questionRequired): a client
-//     whose client_tags.client_type (synced from the onboarding sheet) is
-//     Non-Cleaning or OS (QUESTION_EXEMPT_CLIENT_TYPES) is promoted without
-//     one, and its readiness counts hold nothing back for want of one; every
-//     other client needs one: a cleaning type, no type, and any other or
-//     misspelt type (fail closed: a new type waits for a question until it is
-//     added to the list).
+//     the question steps are not written for and they don't run for it
+//     (questionRequired): a client whose client_tags.client_type (synced from
+//     the onboarding sheet) is Non-Cleaning or OS (QUESTION_EXEMPT_CLIENT_TYPES,
+//     client-types.mjs) is promoted without one while the personalisation
+//     list does not cover it (personalisation off, or the client not on its
+//     list), and its readiness counts hold nothing back for want of one; on
+//     that list, with personalisation on, its question steps run, so it needs
+//     one as before. Every other client needs one: a cleaning type, no type,
+//     and any other or misspelt type (fail closed: a new type waits for a
+//     question until it is added to the list).
 // Held back means not added this round: its add_to_database cell says why, and
 // promoted_at marks when. The worker's rounds take it again only once its row
 // has been worked again (enrich_contacts.updated_at after promoted_at), since
@@ -81,6 +84,7 @@ import { addAliases } from "./fit-keys.mjs";
 import { inboxVerdict, personVerdict, VERDICT_CELLS, verdictSource } from "./email-verdict.mjs";
 import { placeLeads } from "../lead-places.mjs";
 import { QUESTION_EXEMPT_CLIENT_TYPES, questionExemptType } from "./client-types.mjs";
+import { normTag } from "./settings.mjs";
 
 // The exempt types live in client-types.mjs (the new-client sweep reads them too); exported here for the callers.
 export { QUESTION_EXEMPT_CLIENT_TYPES };
@@ -109,18 +113,37 @@ export function notePush(note, sentence) {
 }
 
 /**
- * Does promotion need a question for a client of this type? Only while promotion.require_question is on, and then for
- * every client but one of an exempt type (QUESTION_EXEMPT_CLIENT_TYPES: Non-Cleaning or OS, in any case, spacing or
- * hyphenation). A cleaning type, no type (null or blank: not known to be anything else) and any other or misspelt type
- * need one.
+ * Does promotion need a question for this client? Only while promotion.require_question is on. Then a client of a
+ * cleaning type, no type (null or blank: not known to be anything else) or any other or misspelt type needs one. A
+ * client of an exempt type (QUESTION_EXEMPT_CLIENT_TYPES: Non-Cleaning or OS, in any case, spacing or hyphenation)
+ * needs one exactly while the personalisation list covers it (personalisation.enabled and the tag on
+ * personalisation.tags, compared by normTag as flagOn does): its question steps run there, with its own text or the
+ * shared one, so its contacts wait for their question as before. Off that list it needs none.
  *
- * @param {{ promotion?: { require_question?: boolean } } | null | undefined} settings  settingsFrom()'s value
+ * @param {{ promotion?: { require_question?: boolean }, personalisation?: { enabled?: boolean, tags?: unknown } }
+ *   | null | undefined} settings  settingsFrom()'s value
  * @param {string | null | undefined} clientType  client_tags.client_type
+ * @param {string | null | undefined} tag  the client's tag
  * @returns {boolean}
  */
-export function questionRequired(settings, clientType) {
+export function questionRequired(settings, clientType, tag) {
   if (settings?.promotion?.require_question !== true) return false;
-  return !questionExemptType(clientType);
+  if (!questionExemptType(clientType)) return true;
+  return onPersonalisationList(settings, tag);
+}
+
+/**
+ * Is personalisation on and the client on its list? The list as flagOn reads it (by normTag); not the variant or
+ * shared_text_ok: on the list, the client is meant to get questions.
+ *
+ * @param {{ personalisation?: { enabled?: boolean, tags?: unknown } } | null | undefined} settings
+ * @param {string | null | undefined} tag
+ */
+function onPersonalisationList(settings, tag) {
+  const p = settings?.personalisation;
+  const t = normTag(tag);
+  if (!t || p?.enabled !== true || !Array.isArray(p.tags)) return false;
+  return p.tags.some((x) => typeof x === "string" && normTag(x) === t);
 }
 
 /**
@@ -139,7 +162,8 @@ async function clientTypes(db, tags) {
 }
 
 /**
- * Does promotion need a question for this client now? questionRequired() with its type, read from client_tags.
+ * Does promotion need a question for this client now? questionRequired() with its type, read from client_tags, and
+ * its tag (the personalisation list).
  *
  * @param {Db} db
  * @param {{ tag: string, settings: PipelineSettings }} p
@@ -147,7 +171,7 @@ async function clientTypes(db, tags) {
  */
 export async function questionRequiredFor(db, { tag, settings }) {
   if (settings?.promotion?.require_question !== true) return false;
-  return questionRequired(settings, (await clientTypes(db, [tag])).get(tag));
+  return questionRequired(settings, (await clientTypes(db, [tag])).get(tag), tag);
 }
 
 /** A promote batch still 'processing' after this long died with the server; its contacts can be taken again. */
@@ -386,9 +410,9 @@ const LIVE_BATCH = `b.status = 'processing' AND b.created_at > now() - make_inte
  * The SQL that takes a client's contacts that may be promoted ($1 tag, $2
  * kind, $3 limit, $4 the button: also not_added ones, and those held back
  * since their row was last worked, $5 require a question: questionRequired()
- * for the client, never the switch alone). No fit score is needed: the
- * company's score, when it has one, is read only for its blocked flag and for
- * the aliases (fit_kind and fit_key, null with no score).
+ * for the client, with its type and tag, never the switch alone). No fit
+ * score is needed: the company's score, when it has one, is read only for its
+ * blocked flag and for the aliases (fit_kind and fit_key, null with no score).
  */
 const PROMOTABLE_SQL = `
   SELECT c.row_id, c.company_row_id, c.table_id, c.kind, c.email, c.has_question, c.promote_state,
@@ -459,7 +483,7 @@ export async function promotable(db, { tag, kind, limit, settings, button = fals
 /**
  * What the fit panel shows for a client: contacts that would be promoted now,
  * and those held back only for want of a question (none for a client that
- * needs no question: questionRequired).
+ * needs no question: questionRequired, with its type and tag).
  *
  * @param {Db} db
  * @param {{ tag: string, settings: PipelineSettings }} p
@@ -802,7 +826,8 @@ export async function placeAdded(db, { batchId, contacts }) {
 /**
  * The clients whose approved contacts wait to be promoted: on the switch's
  * list, with at least one contact the query would take (the button's
- * not_added ones aside). No fit rule, model, gate or score is needed.
+ * not_added ones aside; a question as questionRequired asks, with each
+ * client's type and tag). No fit rule, model, gate or score is needed.
  *
  * @param {Db} db
  * @param {PipelineSettings} settings
@@ -814,7 +839,7 @@ export async function promoteDue(db, settings) {
   const types = settings.promotion.require_question ? await clientTypes(db, settings.promotion.tags) : new Map();
   for (const tag of settings.promotion.tags) {
     if (!promotionAllowed(settings, tag).ok) continue;
-    const need = questionRequired(settings, types.get(tag));
+    const need = questionRequired(settings, types.get(tag), tag);
     for (const kind of PROMOTE_KINDS) {
       const { rows } = await db.query(PROMOTABLE_SQL, [tag, kind, 1, false, need]);
       if (rows.length) {

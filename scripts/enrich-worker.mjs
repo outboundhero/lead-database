@@ -171,10 +171,11 @@
 // New clients join the pipeline lists (2026-12-16, no migration, scripts/lib/enrich/new-client-lists.mjs): every 15
 // minutes (the first sweep at once, a minute later after a lock wait), not awaited, with a busy flag and on a pool of
 // its own (1 connection), an Active client never handled before joins the five pipeline client lists (company pulls,
-// people runs, personalisation, promotion, Clay searches) in one transaction that locks the settings rows in key order,
-// as the settings sheet's save does. On while enrich_settings.new_client_lists is missing (the owner's decision, D46's
-// one exception); its first sweep only records every Active client, and a client whose join would set more than 2,000
-// held rows to work waits for an admin (max_held_rows). Never in a draining run (ENRICH_ONCE). The heartbeat lists
+// people runs, personalisation, promotion, Clay searches; a Non-Cleaning or OS client every one but personalisation,
+// which it joins only if its type changes later) in one transaction that locks the settings rows in key order, as the
+// settings sheet's save does. On while enrich_settings.new_client_lists is missing (the owner's decision, D46's one
+// exception); its first sweep only records every Active client, and a client whose join would set more than 2,000 held
+// rows to work waits for an admin (max_held_rows). Never in a draining run (ENRICH_ONCE). The heartbeat lists
 // new_client_lists.
 //
 // Facebook emails (C8, scripts/lib/enrich/facebook-actions.mjs and anyapi.mjs): for a client on the facebook_emails
@@ -1139,7 +1140,10 @@ async function cardsStep() {
 // before joins the five pipeline client lists (company pulls, people runs,
 // personalisation, promotion, Clay searches), only where it is missing, in one
 // transaction that locks the settings rows in key order, as the settings
-// sheet's save does. On while enrich_settings.new_client_lists is missing (the
+// sheet's save does. A Non-Cleaning or OS client joins every one but
+// personalisation, and is kept in personalisation_skipped: once its type
+// changes to another, a later sweep adds it to personalisation (that list
+// only). On while enrich_settings.new_client_lists is missing (the
 // owner's decision, D46's one exception); its first sweep only records every
 // Active client. A client whose join would set more than max_held_rows (2,000)
 // held rows to work waits for an admin. Never in a draining run (ENRICH_ONCE):
