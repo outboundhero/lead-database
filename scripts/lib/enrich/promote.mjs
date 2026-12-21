@@ -40,12 +40,13 @@
 //     exactly as before;
 //   - while promotion.require_question is on (it ships on), its question is
 //     filled (D19), as Clay's push required, unless the client is of a type
-//     the question steps are not written for (questionRequired): a cleaning
-//     client (client_tags.client_type Cleaning or Canada Cleaning, synced from
-//     the onboarding sheet: QUESTION_CLIENT_TYPES) needs one, and so does a
-//     client with no type (not known to be anything else); a client of any
-//     other type (Non-Cleaning, OS) is promoted without one, and its readiness
-//     counts hold nothing back for want of one.
+//     the question steps are not written for (questionRequired): a client
+//     whose client_tags.client_type (synced from the onboarding sheet) is
+//     Non-Cleaning or OS (QUESTION_EXEMPT_CLIENT_TYPES) is promoted without
+//     one, and its readiness counts hold nothing back for want of one; every
+//     other client needs one: a cleaning type, no type, and any other or
+//     misspelt type (fail closed: a new type waits for a question until it is
+//     added to the list).
 // Held back means not added this round: its add_to_database cell says why, and
 // promoted_at marks when. The worker's rounds take it again only once its row
 // has been worked again (enrich_contacts.updated_at after promoted_at), since
@@ -79,6 +80,10 @@ import { evaluate, isEmpty, makeContext } from "./formula.mjs";
 import { addAliases } from "./fit-keys.mjs";
 import { inboxVerdict, personVerdict, VERDICT_CELLS, verdictSource } from "./email-verdict.mjs";
 import { placeLeads } from "../lead-places.mjs";
+import { QUESTION_EXEMPT_CLIENT_TYPES, questionExemptType } from "./client-types.mjs";
+
+// The exempt types live in client-types.mjs (the new-client sweep reads them too); exported here for the callers.
+export { QUESTION_EXEMPT_CLIENT_TYPES };
 
 export const PROMOTE_SOURCE = "Companies (AI Ark)";
 export const ADD_COLUMN = "add_to_database";
@@ -104,18 +109,10 @@ export function notePush(note, sentence) {
 }
 
 /**
- * The client types (client_tags.client_type, from the onboarding sheet) whose contacts need a question to be promoted
- * while promotion.require_question is on: the cleaning types, which the question steps are written for (a client with
- * no type needs one too: questionRequired).
- */
-export const QUESTION_CLIENT_TYPES = Object.freeze(["Cleaning", "Canada Cleaning"]);
-const QUESTION_TYPES = new Set(QUESTION_CLIENT_TYPES.map((t) => t.toLowerCase()));
-
-/**
  * Does promotion need a question for a client of this type? Only while promotion.require_question is on, and then for
- * a cleaning type (QUESTION_CLIENT_TYPES, trimmed and in any case, so a stray space or capital still counts as
- * cleaning) and for a client with no type (null or blank: not known to be anything else, so it keeps the rule). Any
- * other type (Non-Cleaning, OS): no question needed.
+ * every client but one of an exempt type (QUESTION_EXEMPT_CLIENT_TYPES: Non-Cleaning or OS, in any case, spacing or
+ * hyphenation). A cleaning type, no type (null or blank: not known to be anything else) and any other or misspelt type
+ * need one.
  *
  * @param {{ promotion?: { require_question?: boolean } } | null | undefined} settings  settingsFrom()'s value
  * @param {string | null | undefined} clientType  client_tags.client_type
@@ -123,8 +120,7 @@ const QUESTION_TYPES = new Set(QUESTION_CLIENT_TYPES.map((t) => t.toLowerCase())
  */
 export function questionRequired(settings, clientType) {
   if (settings?.promotion?.require_question !== true) return false;
-  const type = typeof clientType === "string" ? clientType.trim().toLowerCase() : "";
-  return !type || QUESTION_TYPES.has(type);
+  return !questionExemptType(clientType);
 }
 
 /**

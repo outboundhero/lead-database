@@ -221,7 +221,7 @@ export function FitPanel({ tag }: { tag: string | null }) {
             <span className="flex flex-wrap items-center gap-2">
               <Pill tone={state.promotion.enabled ? "good" : "plain"}>{state.promotion.enabled ? "Promotion on" : "Promotion off"}</Pill>
               <span>
-                approved emails{state.promotion.require_question ? " (with a question, for a cleaning client)" : ""}, no fit score needed, source &quot;{state.promotion.source_label}&quot;;
+                approved emails{state.promotion.require_question ? " (with a question, unless the client is Non-Cleaning or OS)" : ""}, no fit score needed, source &quot;{state.promotion.source_label}&quot;;
                 switched on {isAdmin ? "in Settings" : "by an admin"}
               </span>
               {tag && state.promotion.counts && (
@@ -230,7 +230,7 @@ export function FitPanel({ tag }: { tag: string | null }) {
                   {fmt(state.promotion.counts.general.ready)} inboxes, {fmt(state.promotion.counts.person.ready)} people)
                   {state.promotion.question_for_client &&
                     `, ${fmt(state.promotion.counts.general.no_question + state.promotion.counts.person.no_question)} held back for lack of a question`}
-                  {state.promotion.require_question && state.promotion.question_for_client === false && ", no question needed (its client type is not a cleaning one)"}
+                  {state.promotion.require_question && state.promotion.question_for_client === false && ", no question needed (a Non-Cleaning or OS client)"}
                 </span>
               )}
               {tag && state.promotion.blocked_why && <span className="text-muted-foreground">{state.promotion.blocked_why}</span>}

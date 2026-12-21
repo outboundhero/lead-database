@@ -947,7 +947,7 @@ export function SettingsSheet({
                     validation status and source say which (source &quot;{prView?.source_label ?? "Companies (AI Ark)"}&quot;, with who found or approved the
                     address added).
                     {prView?.require_question
-                      ? " A question is required, so a contact without one waits too, unless its client's type is one the question steps are not written for: only a Cleaning or Canada Cleaning client (or one with no type) needs one."
+                      ? " A question is required, so a contact without one waits too, except from a Non-Cleaning or OS client (its type on the onboarding sheet), which the question steps are not written for."
                       : ""}
                   </p>
                 </Section>

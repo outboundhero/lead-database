@@ -87,7 +87,9 @@ const [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y] =
 // added by an admin by hand.
 const [BK, BJ, BL, BM, BN, BO] = ["BACKLOG_K", "BACKLOG_J", "BACKLOG_L", "BACKLOG_M", "BACKLOG_N", "BACKLOG_O"].map(T);
 const BAD = "NCLTEST BAD"; // Active, but the sheet can't take a tag with a space
-const SCOPE = [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y, BK, BJ, BL, BM, BN, BO, BAD];
+// D20b's clients: Non-Cleaning, " os " and a type not on the exempt list.
+const [TNC, TOS, TCC] = ["TYPE_NC", "TYPE_OS", "TYPE_CC"].map(T);
+const SCOPE = [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y, BK, BJ, BL, BM, BN, BO, TNC, TOS, TCC, BAD];
 const STATUSES = ["Active", " healthy ", "ACTIVE", "Paused", "", null, "Confirmed Churn", "Active\t", "Good terms", "Not Found"];
 const STATUS_TAGS = STATUSES.map((_, i) => T(`ST${String(i + 1).padStart(2, "0")}`));
 
@@ -272,6 +274,23 @@ function partP() {
     JSON.stringify(p.appends));
   check("entries that are not text are ignored; nothing is unusable", same(p.unusable, []));
   check("unlisted: active tags missing from a list (A is seen but only on company pulls)", same(p.unlisted, [A, T("Y"), T("Z")]), JSON.stringify(p.unlisted));
+  const typed = planNewClients({
+    setting: newClientListsFrom({ seen: [] }),
+    roster: [T("TY_NC"), T("TY_OS"), T("TY_SP"), T("TY_CL"), T("TY_CC"), T("TY_NONE"), T("TY_ON")],
+    rows: new Map(FIVE.map((k) => [k, { tags: k === "personalisation" ? [] : [T("TY_ON")] }])),
+    types: new Map([[T("TY_NC"), "Non-Cleaning"], [T("TY_OS"), "OS"], [T("TY_SP"), " non cleaning "], [T("TY_CL"), "Cleaning"], [T("TY_CC"), "Commercial Cleaning"],
+      [T("TY_NONE"), null], [T("TY_ON"), "Non-Cleaning"]]),
+  });
+  const listsOf = (tag) => typed.joiners.find((j) => j.tag === tag)?.lists ?? null;
+  const FOUR = FIVE.filter((k) => k !== "personalisation");
+  check("a Non-Cleaning or OS client (any case, spacing or hyphen) joins every list but personalisation; Cleaning, an unknown type and no type join all five",
+    [T("TY_NC"), T("TY_OS"), T("TY_SP")].every((t) => same(listsOf(t), FOUR)) && [T("TY_CL"), T("TY_CC"), T("TY_NONE")].every((t) => same(listsOf(t), FIVE)),
+    JSON.stringify(typed.joiners));
+  check("... an exempt client already on the other four is only marked handled, and is not reported unlisted",
+    typed.already.includes(T("TY_ON")) && !typed.unlisted.includes(T("TY_ON")) && !typed.appends.personalisation?.some((t) => [T("TY_NC"), T("TY_OS"), T("TY_SP")].includes(t)),
+    JSON.stringify({ already: typed.already, unlisted: typed.unlisted, appends: typed.appends.personalisation }));
+  check("... with no types given, every client counts as cleaning (all five)",
+    same(planNewClients({ setting: newClientListsFrom({ seen: [] }), roster: [T("TY_NC")], rows: new Map(FIVE.map((k) => [k, { tags: [] }])) }).joiners[0]?.lists, FIVE));
   const fill = Array.from({ length: 1999 }, (_, i) => T(`FILL_${i}`));
   const bad = planNewClients({
     setting: newClientListsFrom({ seen: [] }),
@@ -995,6 +1014,28 @@ async function partD20() {
   check("the made-up tables and their rows are gone", (await one(`SELECT count(*)::int AS n FROM enrich_tables WHERE starts_with(client_tag, 'NCLTEST')`)).n === 0);
 }
 
+async function partD20b() {
+  section("D20b. A Non-Cleaning or OS client never joins personalisation (client-types.mjs)");
+  const flushed = await sweep(); // whatever D20 left waiting joins first, so this part's sweep adds only its own three
+  check("anything pending joined or did nothing", ["joined", "nothing", "seen"].includes(flushed.outcome), JSON.stringify(flushed));
+  const typedClient = (tag, type) => pool.query(
+    `INSERT INTO client_tags (tag, status, client_type) VALUES ($1, 'Active', $2) ON CONFLICT (tag) DO UPDATE SET status = EXCLUDED.status, client_type = EXCLUDED.client_type`,
+    [tag, type]
+  );
+  await typedClient(TNC, "Non-Cleaning");
+  await typedClient(TOS, " os ");
+  await typedClient(TCC, "Commercial Cleaning");
+  const r = await sweep();
+  const ls = await lists();
+  const FOUR = FIVE.filter((k) => k !== "personalisation");
+  const addedOf = (tag) => r.added?.find((a) => a.tag === tag)?.lists ?? null;
+  check("joined: the Non-Cleaning and the OS client on every list but personalisation; a type not on the exempt list on all five (fail closed)",
+    r.outcome === "joined" && same(addedOf(TNC), FOUR) && same(addedOf(TOS), FOUR) && same(addedOf(TCC), FIVE) && r.added.length === 3, JSON.stringify(r));
+  check("... the lists hold exactly that", onEvery(ls, TNC, FOUR) && onNone(ls, TNC, ["personalisation"]) && onEvery(ls, TOS, FOUR) && onNone(ls, TOS, ["personalisation"]) &&
+    onEvery(ls, TCC, FIVE));
+  check("... all three marked handled, so the next sweep does nothing", (await testRow()).value.seen.includes(TNC) && (await sweep()).outcome === "nothing");
+}
+
 async function partD21() {
   section("D21. Only the made-up clients were touched");
   const ls = await lists();
@@ -1221,6 +1262,7 @@ try {
   await partD18();
   await partD19();
   await partD20();
+  await partD20b();
   await partD21();
   await partD22();
 } catch (e) {

@@ -60,7 +60,7 @@ import {
 } from "./lib/enrich/fit-push.mjs";
 import { advanceBackfill, buildReview, estimateUsd, liveCampaignsFor, reviewCampaignsFor } from "./lib/enrich/fit-backfill.mjs";
 import {
-  fallbackOf, HOLD, inboxLeadRow, personLeadRow, promotable, promoteCounts, promoteDue, promotionAllowed, QUESTION_CLIENT_TYPES, questionRequired, questionRequiredFor,
+  fallbackOf, HOLD, inboxLeadRow, personLeadRow, promotable, promoteCounts, promoteDue, promotionAllowed, QUESTION_EXEMPT_CLIENT_TYPES, questionRequired, questionRequiredFor,
   REFUSED_BRAND, withoutFallback,
 } from "./lib/enrich/promote.mjs";
 import { normalizeCompanyName, normalizePhoneNumber, TOOL_STANDIN_ACTIONS } from "./lib/enrich/tool-standins.mjs";
@@ -1059,14 +1059,15 @@ try {
       (await one(`SELECT promote_state FROM enrich_contacts WHERE row_id = $1`, [C.i3])).promote_state === "added", JSON.stringify({ dueNow, rA2: rA2.body }));
   check("then nothing is due for the client", same(await promoteDue(pool, await settingsWith()), []));
 
-  // ── E2. The question, for a cleaning client only ──────────────────────────
-  section("E2. A question is needed only from a cleaning client (or one with no type)");
+  // ── E2. The question, from every client but a Non-Cleaning or OS one ─────
+  section("E2. A question is needed from every client but a Non-Cleaning or OS one");
   const needQ = settingsFrom([{ key: "promotion", value: { require_question: true } }]);
   const noQ = settingsFrom([{ key: "promotion", value: { require_question: false } }]);
-  check("questionRequired: a cleaning type (trimmed, any case) or no type needs one while require_question is on; Non-Cleaning, OS or any other type never; nothing while it is off",
-    ["Cleaning", "Canada Cleaning", " canada cleaning ", "CLEANING", null, undefined, "", "  "].every((t) => questionRequired(needQ, t)) &&
-      !["Non-Cleaning", "OS", "non-cleaning", "Cleaning Supplies"].some((t) => questionRequired(needQ, t)) &&
-      !["Cleaning", "Canada Cleaning", null, "Non-Cleaning"].some((t) => questionRequired(noQ, t)) && same(QUESTION_CLIENT_TYPES, ["Cleaning", "Canada Cleaning"]));
+  check("questionRequired: while require_question is on, a Non-Cleaning or OS client (any case, spacing or hyphen) needs none; a cleaning type, no type and any other or misspelt type need one (fail closed); nothing while it is off",
+    ["Cleaning", "Canada Cleaning", " canada cleaning ", "CLEANING", null, undefined, "", "  ", "Cleaning Supplies", "Commercial Cleaning", "Non-Cleanin", "OSS"]
+      .every((t) => questionRequired(needQ, t)) &&
+      !["Non-Cleaning", "OS", "non-cleaning", " Non Cleaning ", "NONCLEANING", " os "].some((t) => questionRequired(needQ, t)) &&
+      !["Cleaning", "Canada Cleaning", null, "Non-Cleaning"].some((t) => questionRequired(noQ, t)) && same(QUESTION_EXEMPT_CLIENT_TYPES, ["Non-Cleaning", "OS"]));
   const TAG_N = `${PREFIX}N`; // no client type
   await pool.query(`INSERT INTO client_tags (tag, name, client_type, b2b_instance, b2c_instance) VALUES ($1, $2, NULL, $3, $4)`, [TAG_N, "Fit test N", B2B, B2C]);
   const tablesOf = async (tag) => ({

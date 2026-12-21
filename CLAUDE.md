@@ -5871,10 +5871,10 @@ score; `promotion.min_fit_score` is kept as stored and not read).
   Enrichley or an email finder's own answer)". Each contact carries its own source to
   `finishPromote`, which compares it. While `promotion.require_question` is on (it ships
   on), only contacts with a question, from a client that needs one: since 2026-12-21
-  (`questionRequired` in `promote.mjs`) a question is required only from a cleaning client
-  (`client_tags.client_type` Cleaning or Canada Cleaning, trimmed, any case:
-  `QUESTION_CLIENT_TYPES`) and from a client with no type (not known to be anything else); a
-  client of any other type (Non-Cleaning, OS) is promoted without one, the worker's
+  (`questionRequired` in `promote.mjs`) a client whose `client_tags.client_type` is
+  Non-Cleaning or OS (`QUESTION_EXEMPT_CLIENT_TYPES`, letters only, any case) is promoted
+  without one, and every other client needs one: a cleaning type, no type, and any other or
+  misspelt type (fail closed: a new type waits for a question until it is listed); the worker's
   `promoteDue` asks for it, and its readiness counts (`promoteCounts`, the fit panel's
   `question_for_client`) hold none back for want of one. The Uploads page's engine imports them (strategy
   skip, never merged, `ON CONFLICT (email) DO NOTHING`), source "Companies (AI Ark)"
@@ -9106,6 +9106,12 @@ clients". The enrichment worker does it (`scripts/lib/enrich/new-client-lists.mj
     case). Any other tag would make every later sheet save fail with "is not a client tag",
     so it is never added, and the log says so once;
   - that the sweep has not handled before.
+
+  A client whose `client_type` is Non-Cleaning or OS (`scripts/lib/enrich/client-types.mjs`,
+  2026-12-21, Spencer's "cleaning-only Question AI") joins every list but personalisation: the
+  shared cleaning question text is never written for it, and promotion needs no question from
+  it. An admin can still add it to personalisation by hand, with its own text. Any other type,
+  a misspelt one or none joins all five (fail closed).
 
   A client that is not Active is not marked, so one that becomes Active later (or is
   un-churned on the Clients page, which writes Healthy) joins then, unless its held rows

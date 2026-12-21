@@ -30,7 +30,12 @@
 // fail with "is not a client tag", so it is never added and is reported), and
 // which the sweep has not handled before. Each joins only the lists it is not on
 // yet (an entry counts by normTag, as settingsFrom reads the lists), appended at
-// the end. A handled client is never added again, so an admin's removal sticks,
+// the end. Personalisation is left out for a client whose client_type is one the
+// question steps are not written for (client-types.mjs: Non-Cleaning or OS,
+// 2026-12-21, Spencer's "cleaning-only Question AI"): the shared cleaning
+// question text is never written for it, and promotion needs no question from
+// it. It joins the other four; an admin can still add it to personalisation by
+// hand (with its own text). A handled client is never added again, so an admin's removal sticks,
 // across churn and back to Active too. A client that is not Active is not
 // marked, so one that becomes Active later (or is un-churned on the Clients
 // page, which writes "Healthy") joins then.
@@ -91,6 +96,7 @@
 //
 // Plain JavaScript with JSDoc, for the worker and the tests: no console, no pg.
 
+import { questionExemptType } from "./client-types.mjs";
 import { COMPANY_TEMPLATE_V2 } from "./company-template-v2.mjs";
 import { PEOPLE_TEMPLATE } from "./people-template.mjs";
 import { normTag, resetSettingsCache } from "./settings.mjs";
@@ -146,7 +152,7 @@ export const NEW_CLIENTS_LOCK_SQL = `SELECT key, value
    FOR UPDATE`;
 
 /** S3: the Active roster, by the code's own test (the Clients page, fn_client_receive_block_of, isActiveStatus). */
-export const NEW_CLIENTS_ROSTER_SQL = `SELECT tag
+export const NEW_CLIENTS_ROSTER_SQL = `SELECT tag, client_type
   FROM client_tags
  WHERE lower(btrim(coalesce(status, ''))) IN ('active', 'healthy')
  ORDER BY tag`;
@@ -322,12 +328,14 @@ export function newClientListsFrom(value) {
  * A list's entries count by normTag; entries that are not text are ignored, as settingsFrom does.
  *
  * @param {{ setting: NewClientsSetting, roster: unknown[], rows: Map<string, unknown>,
- *           held?: Map<string, Record<string, number>> | null }} input
+ *           held?: Map<string, Record<string, number>> | null, types?: Map<string, unknown> | null }} input
  *   roster: the Active rows' raw tags; rows: each list key's stored value (undefined: no row); held: per client
- *   (normTag'd), the held rows a join of company_pipeline and of people_pipeline would set to work (S3b); absent: none
+ *   (normTag'd), the held rows a join of company_pipeline and of people_pipeline would set to work (S3b); absent: none;
+ *   types: per client (normTag'd), its client_tags.client_type: a question-exempt type (client-types.mjs) is never
+ *   missing from personalisation, so it never joins it; absent: every client counts as cleaning
  * @returns {NewClientsPlan}
  */
-export function planNewClients({ setting, roster, rows, held = null }) {
+export function planNewClients({ setting, roster, rows, held = null, types = null }) {
   const fit = new Set();
   const unfitSet = new Set();
   for (const raw of roster ?? []) {
@@ -362,7 +370,9 @@ export function planNewClients({ setting, roster, rows, held = null }) {
     stored.set(key, tags.length);
   }
   const usable = setting.lists.filter((k) => members.has(k));
-  const missingFrom = (/** @type {string} */ t) => usable.filter((k) => !members.get(k)?.has(t));
+  // A client of a question-exempt type (Non-Cleaning, OS) is never missing from personalisation: it doesn't join it.
+  const exempt = (/** @type {string} */ t) => types instanceof Map && questionExemptType(types.get(t));
+  const missingFrom = (/** @type {string} */ t) => usable.filter((k) => !members.get(k)?.has(t) && !(k === "personalisation" && exempt(t)));
 
   /** @type {Joiner[]} */
   const joiners = [];
@@ -559,8 +569,9 @@ export async function sweepNewClients(pool, opts = {}) {
     /** @type {{ rows: Array<{ tag: unknown }> }} */
     const { rows: rosterRows } = await c.query(NEW_CLIENTS_ROSTER_SQL);
     const roster = rosterRows.map((x) => x.tag).filter((t) => scope === null || (typeof t === "string" && scope.has(normTag(t))));
+    const types = new Map(rosterRows.filter((x) => typeof x.tag === "string").map((x) => [normTag(x.tag), x.client_type ?? null]));
     const listRows = new Map(NEW_CLIENT_LIST_KEYS.filter((k) => stored.has(k)).map((k) => [k, stored.get(k)]));
-    let plan = planNewClients({ setting, roster, rows: listRows });
+    let plan = planNewClients({ setting, roster, rows: listRows, types });
     const baseOf = (/** @type {NewClientsPlan} */ p) => ({ ...shape, unfit: p.unfit, unusable: p.unusable, backlog: p.backlog });
     const base = baseOf(plan);
 
@@ -611,7 +622,7 @@ export async function sweepNewClients(pool, opts = {}) {
         per[list] = (per[list] ?? 0) + n;
         held.set(x.tag, per);
       }
-      if (held.size) plan = planNewClients({ setting, roster, rows: listRows, held });
+      if (held.size) plan = planNewClients({ setting, roster, rows: listRows, held, types });
     }
     const after = baseOf(plan);
     // A circuit breaker: more clients to add at once than one sweep adds (a broken roster sync, a tag re-split) and
