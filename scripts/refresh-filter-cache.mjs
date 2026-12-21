@@ -2,12 +2,17 @@
 // refresh-filter-cache.mjs — repopulate filter_options_cache, the table behind
 // the Leads-page dropdowns (source, title, city, state, esp, …).
 //
-//   node scripts/refresh-filter-cache.mjs            refresh if the OLDEST row is > 20h
-//   node scripts/refresh-filter-cache.mjs --force    refresh regardless
+//   node scripts/refresh-filter-cache.mjs            in the daily window, refresh if the OLDEST row is > 20h
+//   node scripts/refresh-filter-cache.mjs --force    refresh regardless (any hour, any age)
 //   node scripts/refresh-filter-cache.mjs --max-age-hours=6
 //
-// Runs as the last step of the 6-hourly `client-sync` cron; the age gate makes
-// that effectively once a day. It exists because the previous refresh path was
+// Runs as the last step of the 6-hourly `client-sync` cron, but only in the
+// daily window (scripts/lib/filter-cache-window.mjs: 06:00-09:00 UTC unless
+// FILTER_CACHE_HOUR_UTC moves it), which holds one firing a day: a failed
+// refresh waits for the next day's window instead of being retried at every
+// firing (2026-12-18: each retry read leads for its full 600 s and rolled
+// back). Outside the window it does nothing and exits 0. Migration 170 made
+// the refresh itself one read of leads instead of eleven. It exists because the previous refresh path was
 // `refreshFilterCache()` inside categorize-worker, which has been parked by its
 // worker_locks lease since 2026-08-17 — so the dropdowns had not refreshed since
 // 2026-07-28 (found by the 2026-09-16 performance audit).
@@ -29,6 +34,7 @@
 
 import pg from "pg";
 import dotenv from "dotenv";
+import { refreshWindow } from "./lib/filter-cache-window.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
 
 const argv = process.argv.slice(2);
@@ -49,6 +55,12 @@ const ts = () => new Date().toISOString().slice(11, 19);
 const log = (...m) => console.log(ts(), ...m);
 
 if (!process.env.DATABASE_URL) { console.error("DATABASE_URL is required"); process.exit(1); }
+
+const win = refreshWindow();
+if (!FORCE && !win.open) {
+  log(`outside the daily window (${win.text}) — nothing to do; --force runs it now`);
+  process.exit(0);
+}
 
 // Watchdog: never outlive the cron slot (the SET LOCAL bounds the SQL at 600 s).
 setTimeout(() => { console.error("WATCHDOG: exceeded 12 min — exiting"); process.exit(0); }, 12 * 60_000).unref();

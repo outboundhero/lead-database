@@ -656,6 +656,15 @@ scripts/test-taxonomy-sync.mjs             - The taxonomy sync and the runner, G
 scripts/fixtures/chat-stub.mjs             - The OpenAI chat completions stand-in the targeting sync's suites share
 ```
 
+```
+── Crash fixes: the filter-cache refresh and the location worker (migration 170, 2026-12-21; see "One read of leads, once a day" below) ──
+supabase/migrations/170_filter_cache_single_scan.sql - fn_refresh_filter_cache in one scan of leads; same eleven lists, row for row
+scripts/lib/filter-cache-window.mjs        - The refresh's daily window: 06:00-09:00 UTC (FILTER_CACHE_HOUR_UTC moves it); pure
+scripts/refresh-filter-cache.mjs           - Refreshes only in that window (--force: any hour); outside it, nothing and exit 0
+scripts/backfill-lead-locations.mjs        - Pass 1 and 1b are one 5,000-lead keyset walk; each lead still goes to the code or the name pass
+scripts/test-filter-cache.mjs              - The window, and 113's body vs 170's on made-up leads in one rolled-back transaction (local only)
+```
+
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
 Renaissance-era importers (`import-leads.mjs`, `import-final.mjs`,
 `merge-*.mjs`, `update-*.mjs`, `upload-to-staging.mjs`, the `clean-*-column.mjs`
@@ -4625,6 +4634,23 @@ Migration 113 guards it with `IS JSON ARRAY` (PG16+), matching what
 `fn_sync_lead_job_titles` already did (parse, catch, fall back to plain text).
 Lesson: a cron whose only failure signal is its own exit code is invisible —
 when a refresh job starts failing, nothing in the UI says the data is stale.
+
+⚠ **One read of leads, once a day (2026-12-21, migration 170).** On
+2026-12-18 21:05 UTC the refresh hit its 600 s `SET LOCAL`: its eleven
+`INSERT`s each scanned leads (title, state and city twice), ~2.77M blocks
+(~22 GB) a call, mean 143 s and max 580 s once the disk sat at its IOPS cap.
+The ≥20 h age gate then retried it at **every** 6-hourly firing, each retry
+reading for ten minutes before it rolled back. Migration 170 builds every
+(column, trimmed value, count) in ONE scan into a temp table and the eleven
+rows from that (one Seq Scan of the 7.4 GB heap; `test-filter-cache.mjs`
+proves the lists identical to 113's), and the script refreshes only in a daily
+06:00–09:00 UTC window (one firing): a failure waits a day instead of
+re-reading every 6 hours. `--force` still runs it at any hour.
+The same day, location-worker's pass 1 (2-letter codes) and pass 1b (full
+names) became one 5,000-lead walk of `idx_leads_location_pending`: ~142k of
+the ~194k open leads hold state text naming no state and stay open by design,
+so a pass whose kind had run out read the whole open set in ONE statement
+looking for its 5,000th match (max 113 s) and hit the 2-minute timeout.
 
 Also fixed from the review: `/api/clients/availability` surfaces PostgREST
 errors as 500 (supabase-js returns `{error}` instead of throwing) and treats a

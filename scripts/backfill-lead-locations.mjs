@@ -98,50 +98,42 @@ async function flush(force = false) {
 }
 const w = placeWhere("l");
 
-// ── pass 1: leads with a state code ──
-console.log("pass 1: leads with state...");
+// ── pass 1: leads with a state, codes and full names in one walk ──
+// One keyset walk, 5,000 leads a statement, over every lead with a state whose
+// state_code is still open (the partial index idx_leads_location_pending,
+// migration 098, holds exactly these, in id order). Each lead goes to the pass
+// it always went to, by the length of btrim(state): 2 -> the state-code pass
+// (placeByStateCode), more -> the full-name pass (placeByStateName, Bison's
+// "Illinois", "Ontario"), shorter -> neither, as before.
+//
+// Until 2026-12-21 these were two walks, each filtering on that length in SQL.
+// About 142k of the ~194k open leads hold state text naming no state, which
+// stays open by design, so a walk whose kind of lead had run out read the
+// whole open set inside ONE statement looking for a 5,000th match (mean 24 s,
+// max 113 s, ~67k blocks) and hit the 2-minute statement timeout when the
+// disk was busy (12-18 20:45 and 21:43 UTC). Now no statement reads more than
+// 5,000 leads, and the open set is read once a run instead of twice.
+console.log("pass 1: leads with state (codes and full names)...");
 {
-  let lastId = "00000000-0000-0000-0000-000000000000"; let seen = 0;
+  /** SQL's length(btrim(state)): btrim drops spaces only; length counts characters. */
+  const stateLength = (state) => [...String(state).replace(/^ +| +$/g, "")].length;
+  let lastId = "00000000-0000-0000-0000-000000000000"; let seen = 0; let byCode = 0; let byName = 0;
   const cond = ALL ? "" : `AND ${w.open}`;
   for (;;) {
     const rs = (await q(`
       SELECT id, city, state, postal_code FROM leads l
-      WHERE ${w.code} ${cond} AND id > $1
+      WHERE l.state IS NOT NULL ${cond} AND id > $1
       ORDER BY id LIMIT 5000`, [lastId])).rows;
     if (!rs.length) break;
     for (const r of rs) {
       lastId = r.id;
-      take(placeByStateCode(ref, r));
+      const n = stateLength(r.state);
+      if (n === 2) { byCode++; take(placeByStateCode(ref, r)); }
+      else if (n > 2) { byName++; take(placeByStateName(ref, r)); }
     }
     seen += rs.length;
     await flush();
-    process.stdout.write(`\r  scanned ${seen}  resolved=${counts.resolved} partial=${counts.partial}`);
-  }
-  await flush(true);
-  console.log("");
-}
-
-// ── pass 1b: leads whose state is a FULL NAME ("Illinois", "Ontario") ──
-// Pass 1 takes 2-letter codes only, so this cohort (Bison's full state names)
-// would refill forever; text naming no state is left exactly as it is (see
-// placeByStateName).
-console.log("pass 1b: full state names...");
-{
-  let lastId = "00000000-0000-0000-0000-000000000000"; let seen = 0;
-  const cond = ALL ? "" : `AND ${w.open}`;
-  for (;;) {
-    const rs = (await q(`
-      SELECT id, city, state, postal_code FROM leads l
-      WHERE ${w.name} ${cond} AND id > $1
-      ORDER BY id LIMIT 5000`, [lastId])).rows;
-    if (!rs.length) break;
-    for (const r of rs) {
-      lastId = r.id;
-      take(placeByStateName(ref, r));
-    }
-    seen += rs.length;
-    await flush();
-    process.stdout.write(`\r  scanned ${seen}  resolved=${counts.resolved} partial=${counts.partial}`);
+    process.stdout.write(`\r  scanned ${seen} (codes ${byCode}, names ${byName})  resolved=${counts.resolved} partial=${counts.partial}`);
   }
   await flush(true);
   console.log("");
