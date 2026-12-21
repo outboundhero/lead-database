@@ -38,24 +38,34 @@
 // it while it is off that list. It joins the other four, and its tag is kept in
 // personalisation_skipped (below). An admin can still add it to personalisation
 // by hand, with its own text: promotion then waits for its question again
-// (promote.mjs questionRequired). A handled client is never added again, so an
-// admin's removal sticks, across churn and back to Active too. A client that is
-// not Active is not marked, so one that becomes Active later (or is un-churned
-// on the Clients page, which writes "Healthy") joins then.
+// (promote.mjs questionRequired). A handled client is never added again (except
+// one in personalisation_skipped whose type is no longer Non-Cleaning or OS: it
+// joins personalisation, "A retype" below), so an admin's removal sticks, across
+// churn and back to Active too. A client that is not Active is not marked, so
+// one that becomes Active later (or is un-churned on the Clients page, which
+// writes "Healthy") joins then.
 //
 // A retype (2026-12-21): the sweep reads a client's type when it handles it, and
 // the roster sync may change the type later. So every sweep looks again at the
-// Active clients in personalisation_skipped. One whose type is no longer
-// Non-Cleaning or OS and that is not on personalisation joins personalisation
-// only, as a joiner like any other (the same append, the list's 2,000, the
-// holds, max_per_sweep, the audit row and the log line), and leaves
-// personalisation_skipped. One found on personalisation (an admin added it) just
-// leaves it, no list written. One that is not Active stays. This happens only
-// while personalisation is one of the sweep's lists and usable. A client an
-// admin took off personalisation was never in personalisation_skipped, so that
-// removal sticks. A client of a cleaning type when it joined and retyped
-// Non-Cleaning or OS later stays where it is: on personalisation, promotion
-// keeps waiting for its question (an admin takes it off).
+// handled clients in personalisation_skipped. One found on personalisation (an
+// admin added it) just leaves it, Active or not, no list written. One not on
+// personalisation, Active, whose type is no longer Non-Cleaning or OS joins
+// personalisation only, as a joiner like any other (the same append, the list's
+// 2,000, the holds, max_per_sweep, the audit row and the log line), and leaves
+// personalisation_skipped. One not on personalisation that is not Active, or is
+// still Non-Cleaning or OS, stays. This happens only while personalisation is
+// one of the sweep's lists and usable. So an admin's removal from
+// personalisation sticks: a handled client is in personalisation_skipped only
+// while it is off personalisation, from the sweep that left it off until a
+// sweep finds it there (an admin added it, the client Active or not) or adds it
+// (a retype). The limit: a sweep sees the lists as they are when it runs, so an
+// admin's add and removal both made between two sweeps (15 minutes; longer while
+// the sweep is off, held or can't use a list, or leaves personalisation out of
+// its lists) are not seen; the client stays in personalisation_skipped and joins
+// personalisation once it is retyped and Active. A client of a cleaning type
+// when it joined and retyped Non-Cleaning or OS later stays where it is: on
+// personalisation, promotion keeps waiting for its question (an admin takes it
+// off).
 //
 // The memory, enrich_settings.new_client_lists (not on the settings sheet: it is
 // not in SETTING_KEYS, src/lib/companies/server.ts, so a sheet save never reads
@@ -364,13 +374,14 @@ export function newClientListsFrom(value) {
  *   unlisted    active tags missing from a usable list they would join (what a first run reports)
  *   retyped     handled tags (in seen) in setting.personalisation_skipped, Active, not on personalisation, whose type
  *               is no longer question-exempt: they join personalisation only (also in joiners)
- *   relisted    handled tags in setting.personalisation_skipped, Active and found on personalisation (an admin added
- *               them): they leave personalisation_skipped, no list written
+ *   relisted    handled tags in setting.personalisation_skipped found on personalisation (an admin added them), Active
+ *               or not: they leave personalisation_skipped, no list written
  *   skipped     personalisation_skipped as a sweep that writes leaves it, sorted: the retyped and the relisted out;
  *               each handled candidate (a joiner or already) of a question-exempt type that is not on personalisation
- *               in, any other handled candidate out; the rest kept (not Active, still exempt, or waiting on its held
- *               rows). With personalisation not a usable list in setting.lists, or no types, it is
- *               setting.personalisation_skipped as it is, and nobody is retyped or relisted
+ *               in, any other handled candidate out; the rest kept (off personalisation and not Active, still exempt,
+ *               not in seen and not Active, or waiting on its held rows). With personalisation not a usable list in
+ *               setting.lists, or no types, it is setting.personalisation_skipped as it is, and nobody is retyped or
+ *               relisted
  * A list's entries count by normTag; entries that are not text are ignored, as settingsFrom does.
  *
  * @param {{ setting: NewClientsSetting, roster: unknown[], rows: Map<string, unknown>,
@@ -450,10 +461,14 @@ export function planNewClients({ setting, roster, rows, held = null, types = nul
   if (onPers && types instanceof Map) {
     const activeSet = new Set(active);
     for (const t of skippedBefore) {
-      // Not Active (or a tag the sheet can't take): it stays. Not handled yet (a candidate): decided with the candidates.
-      if (!activeSet.has(t) || !seen.has(t)) continue;
+      // Not in seen (a candidate, or one taken out of seen by hand while not Active): decided with the candidates, once
+      // Active.
+      if (!seen.has(t)) continue;
+      // Found on personalisation (an admin added it): it leaves, Active or not, so an admin's later removal sticks.
       if (onPers.has(t)) relisted.push(t);
-      else if (!exempt(t)) retyped.push(t);
+      // Off personalisation: Active (the roster reads only the Active clients' types) and of a type no longer exempt,
+      // it joins; otherwise (not Active, a tag the sheet can't take, or still exempt) it stays.
+      else if (activeSet.has(t) && !exempt(t)) retyped.push(t);
     }
     // The candidates this sweep handles: one of an exempt type left off personalisation is kept, any other is not.
     const handled = [...joiners.map((j) => j.tag), ...already];

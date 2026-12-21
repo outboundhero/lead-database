@@ -90,9 +90,9 @@ const [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y] =
 const [BK, BJ, BL, BM, BN, BO] = ["BACKLOG_K", "BACKLOG_J", "BACKLOG_L", "BACKLOG_M", "BACKLOG_N", "BACKLOG_O"].map(T);
 const BAD = "NCLTEST BAD"; // Active, but the sheet can't take a tag with a space
 // D20b's clients: Non-Cleaning, " os ", a type not on the exempt list, and Non-Cleaning with a held Maps row (D20c retypes
-// them).
-const [TNC, TOS, TCC, TNH] = ["TYPE_NC", "TYPE_OS", "TYPE_CC", "TYPE_NC_HELD"].map(T);
-const SCOPE = [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y, BK, BJ, BL, BM, BN, BO, TNC, TOS, TCC, TNH, BAD];
+// them). D20c's own: a Non-Cleaning client an admin puts on personalisation while it is churned, then takes off again.
+const [TNC, TOS, TCC, TNH, TNA] = ["TYPE_NC", "TYPE_OS", "TYPE_CC", "TYPE_NC_HELD", "TYPE_NC_AWAY"].map(T);
+const SCOPE = [A, B, C, H, I, J, K, L, M, N, O, O2, O3, P, Q, R, S, U, V, W, Y, BK, BJ, BL, BM, BN, BO, TNC, TOS, TCC, TNH, TNA, BAD];
 const STATUSES = ["Active", " healthy ", "ACTIVE", "Paused", "", null, "Confirmed Churn", "Active\t", "Good terms", "Not Found"];
 const STATUS_TAGS = STATUSES.map((_, i) => T(`ST${String(i + 1).padStart(2, "0")}`));
 
@@ -316,7 +316,8 @@ function partP() {
   check("retyped: a handled client in personalisation_skipped, Active, now Cleaning, not on personalisation, joins personalisation alone (sorted with the new joiners)",
     same(rt.retyped, [RT("CL")]) && same(rt.joiners, [{ tag: RT("CL"), lists: ["personalisation"] }, { tag: RT("NEW_NC"), lists: FOUR }]) &&
       same(rt.appends.personalisation, [RT("CL")]), JSON.stringify({ retyped: rt.retyped, joiners: rt.joiners }));
-  check("... relisted: one found on personalisation (an admin added it), no joiner; one still Non-Cleaning and one not Active stay, no joiner",
+  check("... relisted: one found on personalisation (an admin added it), no joiner; one still Non-Cleaning and one not Active, both off " +
+    "personalisation, stay, no joiner",
     same(rt.relisted, [RT("ON")]) && !rt.joiners.some((j) => [RT("ON"), RT("NC"), RT("GONE")].includes(j.tag)), JSON.stringify({ relisted: rt.relisted }));
   check("... a cleaning client an admin took off personalisation (never in personalisation_skipped) is not added back", !rt.joiners.some((j) => j.tag === RT("RM")));
   check("... the list after: the retyped and the relisted out, the still exempt and the not Active kept, the new exempt clients left off personalisation " +
@@ -331,6 +332,12 @@ function partP() {
   check("... personalisation left out of lists, no types given, or personalisation not usable: nobody retyped or relisted, the list as it was",
     rtOff.every((x) => same(x.retyped, []) && same(x.relisted, []) && same(x.skipped, [RT("CL"), RT("GONE"), RT("NC"), RT("ON")]) && !x.joiners.some((j) => j.tag === RT("CL"))),
     JSON.stringify(rtOff.map((x) => ({ retyped: x.retyped, relisted: x.relisted, skipped: x.skipped }))));
+  const rtGoneOn = planNewClients({
+    setting: rtSetting(), roster: rtRoster, rows: new Map([...rtRows, ["personalisation", { tags: [...rtRows.get("personalisation").tags, RT("GONE")] }]]), types: rtTypes,
+  });
+  check("... one not Active found on personalisation (an admin added it while it was away) is relisted as well: out of the list, no joiner",
+    same(rtGoneOn.relisted, [RT("GONE"), RT("ON")]) && same(rtGoneOn.retyped, [RT("CL")]) && same(rtGoneOn.skipped, [RT("NC"), RT("NEW_NC"), RT("NEW_ON")]) &&
+      !rtGoneOn.joiners.some((j) => j.tag === RT("GONE")), JSON.stringify({ relisted: rtGoneOn.relisted, skipped: rtGoneOn.skipped }));
   const fill = Array.from({ length: 1999 }, (_, i) => T(`FILL_${i}`));
   const bad = planNewClients({
     setting: newClientListsFrom({ seen: [] }),
@@ -1158,6 +1165,35 @@ async function partD20c() {
     "does nothing, both stay off",
     r5.outcome === "nothing" && onNone(ls5, TCC, ["personalisation"]) && onNone(ls5, TNC, ["personalisation"]) && onEvery(ls5, TCC, FOUR) &&
       same(await skippedNow(), []), JSON.stringify(r5));
+
+  // One an admin put on personalisation while it was not Active leaves personalisation_skipped all the same, so taking it
+  // off again sticks through a later retype.
+  await pool.query(
+    `INSERT INTO client_tags (tag, status, client_type) VALUES ($1, 'Active', 'Non-Cleaning') ON CONFLICT (tag) DO UPDATE SET status = EXCLUDED.status, client_type = EXCLUDED.client_type`,
+    [TNA]
+  );
+  const r6 = await sweep();
+  check("a new Non-Cleaning client (TNA) joins the four lists and is kept in personalisation_skipped",
+    r6.outcome === "joined" && same(r6.added, [{ tag: TNA, lists: FOUR }]) && same(await skippedNow(), [TNA]), JSON.stringify({ r6, skipped: await skippedNow() }));
+  await setStatus(TNA, "Confirmed Churn");
+  await appendRaw("personalisation", [TNA]);
+  const before7 = await state();
+  const r7 = await sweep();
+  const after7 = await state();
+  check("TNA churned, then put on personalisation by an admin: the next sweep takes it out of personalisation_skipped all the same (seen), no list " +
+    "written, no audit row, no line of its own",
+    r7.outcome === "seen" && same(r7.added, []) && same(r7.marked_seen, []) && listsSame(before7.lists, after7.lists) && after7.audits === before7.audits &&
+      same(after7.row?.value?.personalisation_skipped ?? null, []) && same(after7.row?.value?.seen, before7.row?.value?.seen) &&
+      same(newClientsLogLines(r7), [unfitLine]), JSON.stringify({ r7, skipped: after7.row?.value?.personalisation_skipped ?? null }));
+  await adminRemove("personalisation", TNA);
+  await retype(TNA, "Cleaning");
+  await setStatus(TNA, "Active");
+  const before8 = await state();
+  const r8 = await sweep();
+  const ls8 = await lists();
+  check("... the admin takes it off personalisation again, then it is retyped Cleaning and Active: the next sweep does nothing, the removal sticks",
+    r8.outcome === "nothing" && unchanged(before8, await state()) && onNone(ls8, TNA, ["personalisation"]) && onEvery(ls8, TNA, FOUR) &&
+      same(await skippedNow(), []), JSON.stringify(r8));
 }
 
 async function partD21() {

@@ -2729,7 +2729,9 @@ sheet":
   pipeline client lists within 15 minutes (a Non-Cleaning or OS client every one but
   personalisation), through the enrich-worker's sweep (2026-12-16),
   if the sweep has not handled it before: every client Active at the sweep's first run, and
-  every client that joined since, is handled and never added again. Not added either: a
+  every client that joined since, is handled and never added again, except a client in
+  `personalisation_skipped` whose type is no longer Non-Cleaning or OS, which joins
+  personalisation ("A retype" in "New clients join the pipeline lists"). Not added either: a
   client whose held rows wait for an admin, a batch too big for one sweep, a tag the sheet
   would refuse (see "New clients join the pipeline lists"). The sync itself is unchanged.
 
@@ -9127,28 +9129,36 @@ does it (`scripts/lib/enrich/new-client-lists.mjs` `sweepNewClients()`), every 1
   for the export popup's question variable; this rule does not).
 
   A retype (2026-12-21): the sweep reads a client's type when it handles it, and the roster
-  sync may change the type later. Every sweep looks again at the Active clients in
+  sync may change the type later. Every sweep looks again at the handled clients in
   `personalisation_skipped`:
-  - one whose type is no longer Non-Cleaning or OS and that is not on personalisation joins
+  - one found on personalisation (an admin added it) just leaves `personalisation_skipped`,
+    Active or not, no list written;
+  - one not on personalisation, Active, whose type is no longer Non-Cleaning or OS joins
     personalisation only, as a joiner like any other (the same append, the list's 2,000, the
     holds, counted toward `max_per_sweep`, named in the audit row and the log line, "X
     (personalisation)"), and leaves `personalisation_skipped`;
-  - one found on personalisation (an admin added it) just leaves `personalisation_skipped`,
-    no list written;
-  - one that is not Active stays, whatever its type.
+  - one not on personalisation that is not Active stays, whatever its type, and so does one
+    still Non-Cleaning or OS.
 
-  Only while personalisation is one of the sweep's `lists` and usable. A client an admin took
-  off personalisation was never in `personalisation_skipped`, so that removal sticks. A client
+  Only while personalisation is one of the sweep's `lists` and usable. So an admin's removal
+  from personalisation sticks: a handled client is in `personalisation_skipped` only while it
+  is off personalisation, from the sweep that left it off until a sweep finds it there (an
+  admin added it, the client Active or not) or adds it (a retype). The limit: a sweep sees
+  the lists as they are when it runs, so an admin's add and removal both made between two
+  sweeps (15 minutes; longer while the sweep is off, held or can't use a list, or leaves
+  personalisation out of its `lists`) are not seen; the client stays in
+  `personalisation_skipped` and joins personalisation once it is retyped and Active. A client
   of a cleaning type when it joined and retyped Non-Cleaning or OS later stays where it is: on
   personalisation, promotion keeps waiting for its question (an admin takes it off).
 
   A client that is not Active is not marked, so one that becomes Active later (or is
   un-churned on the Clients page, which writes Healthy) joins then, unless its held rows
-  make it wait (Holds). A handled client is never added again, so an admin's removal
-  sticks, across churn and back too. A client is appended at the end of each list it is
-  missing from, and only there: an entry in another case or with spaces counts as present.
-  A client deleted from the roster stays where it is; a tag renamed in the roster is a new
-  client.
+  make it wait (Holds). A handled client is never added again (except a retype, above: one
+  in `personalisation_skipped` whose type is no longer Non-Cleaning or OS joins
+  personalisation), so an admin's removal sticks, across churn and back too. A client is
+  appended at the end of each list it is missing from, and only there: an entry in another
+  case or with spaces counts as present. A client deleted from the roster stays where it is;
+  a tag renamed in the roster is a new client.
 - **The memory**, `enrich_settings.new_client_lists`. It is not on the settings sheet (not in
   `SETTING_KEYS`), so a sheet save never reads or writes it:
 
@@ -9158,10 +9168,10 @@ does it (`scripts/lib/enrich/new-client-lists.mjs` `sweepNewClients()`), every 1
   | `lists` | which lists a new client joins (some of the five, each once; absent: all five) |
   | `max_per_sweep` | 1 to 500 (absent: 20); more clients needing to join at once and none joins |
   | `max_held_rows` | 0 to 10,000,000 (absent: 2,000); a client whose join would set more held rows to work waits for an admin (see Holds) |
-  | `seen` | every client handled (joined, found on every list it would join already, or Active at the first run); never added again. Absent: the next sweep is a first run |
+  | `seen` | every client handled (joined, found on every list it would join already, or Active at the first run); never added again, except to personalisation after a retype (one in `personalisation_skipped`, see "A retype" above). Absent: the next sweep is a first run |
   | `baseline_at`, `baseline_unlisted` | when the first run counted who was there, and the Active clients then not on every list (left as they were) |
   | `last_joined_at` | the last sweep that added anyone (the audit rows say who and where) |
-  | `personalisation_skipped` | the handled Non-Cleaning or OS clients the sweep left off personalisation (2026-12-21), sorted, once each; a retyped one joins personalisation and leaves it, one an admin added leaves it (see "A retype" above). Written only when it changes, never by the first run. Absent: none |
+  | `personalisation_skipped` | the handled Non-Cleaning or OS clients the sweep left off personalisation (2026-12-21), sorted, once each; a retyped one joins personalisation and leaves it, one an admin added leaves it, Active or not (see "A retype" above). Written only when it changes, never by the first run. Absent: none |
 
   With a value it can't read (enabled not true or false, lists empty or unknown,
   max_per_sweep or max_held_rows out of range, seen or personalisation_skipped not a list)
@@ -9303,8 +9313,9 @@ does it (`scripts/lib/enrich/new-client-lists.mjs` `sweepNewClients()`), every 1
   a Non-Cleaning or OS client left off personalisation and kept in `personalisation_skipped`
   (one with a held row too, so the plan made again with the held rows is checked), a client
   retyped after it joined (joining personalisation alone, counted toward `max_per_sweep`; one
-  not Active kept; one an admin added only taken out; an admin's removal sticking), the
-  worker's wiring and every SQL statement above.
+  not Active kept; one an admin added only taken out, Active or churned; an admin's removal
+  sticking, also for a churned client the admin added and took off again, later retyped and
+  Active), the worker's wiring and every SQL statement above.
   `scripts/test-companies.mjs` checks that a draining worker never sweeps.
 
 ### Duplicate rows (C6, migration 164, 2026-12-17)
