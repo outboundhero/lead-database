@@ -235,7 +235,7 @@ import { spentToday } from "./lib/enrich/spend.mjs";
 import { openAiRateLimits } from "./lib/enrich/actions.mjs";
 import { rateLimitWaits } from "./lib/enrich/http.mjs";
 import { anyApiInfo } from "./lib/enrich/anyapi.mjs";
-import { FACEBOOK_CAPABILITY } from "./lib/enrich/facebook.mjs";
+import { FACEBOOK_CAPABILITY, FACEBOOK_RULES_CAPABILITY } from "./lib/enrich/facebook.mjs";
 import { PIPELINE_TEMPLATES, RETIRED_TEMPLATES, variantOfNote } from "./lib/enrich/templates.mjs";
 import { advanceOneRun, runDue } from "./lib/aiark/runs.mjs";
 import { advanceOneCompanyRun, companyRunDue } from "./lib/aiark/company-runs.mjs";
@@ -319,6 +319,10 @@ CAPABILITIES.push(GENERAL_SEARCH_CAPABILITY);
 // facebook_emails (C8): this worker knows the Facebook steps' actions (facebook-actions.mjs) and its waiting sweep
 // AnyAPI's pauses; the recompile's --apply refuses while the worker running lacks it.
 CAPABILITIES.push(FACEBOOK_CAPABILITY);
+// facebook_rules_v2 (the C8 fix): this worker runs the pick's and the check's rules 2, reads the check's new inputs,
+// and takes back a Facebook General row its check no longer accepts; the recompile's and the re-check's --apply refuse
+// while the worker running lacks it.
+CAPABILITIES.push(FACEBOOK_RULES_CAPABILITY);
 // Waiting template rows are looked at again every 5 minutes (it was hourly), so a row waiting on a key or a day's cap
 // runs within minutes of it clearing.
 const SWEEP_WAITING_MS = 5 * 60_000;

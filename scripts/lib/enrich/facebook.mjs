@@ -21,6 +21,47 @@
 // written ("Vancouver, BC" is not "Vancouver, WA"); "West Virginia" is never
 // read as Virginia; and only facebook.com's page hosts and names that can be
 // a page are links to a page.
+//
+// The C8 fix (rules 2, 2026-12-22), after the pilot's page review (14 of 102
+// accepted pages another business's, 24 doubtful; all 14 from the search pick):
+//   - the search pick (rulePick) reads a result's name strictly (strictName):
+//     every word of the company's own (none generic; 4 or more: all but one),
+//     abbreviations read out and plurals folded, a word never found inside
+//     another; a name with at most one own word beside its place may not have
+//     a word added ("Zqxfb Group" is not "Zqxfb Language Institute"); the
+//     title's place label is cut first (stripLabel), and so is Google's
+//     "Missing:" note from the snippet (cleanSnippet); posts and videos are
+//     skipped without hiding their page; results are ranked, exact names
+//     first; the row's phone or own site in a snippet relaxes the name
+//     (relaxedName); a name with no word of its own is never searched;
+//   - the check (checkPage) is a ladder: another state's or country's
+//     address rejects; the location's own street accepts (streetCompare); a
+//     local phone of the row's state accepts, but only a phone that is the
+//     location's (rowPhoneIsLocation: never a head office's on an AI Ark
+//     branch row, a toll-free number or a person-built row's); a search's page
+//     must name the company strictly, and is rejected when it shows another
+//     business's website or another street in the town; a page with no
+//     address needs a local phone of the row's state; an AI Ark branch row, a
+//     brand's location page (locationPage) or a pick placed by its title's
+//     city alone needs the page's own address in the town;
+//   - an address another business or location already holds is rejected
+//     (holderVerdict: its leads, general contacts and pending General rows,
+//     facebook-actions.mjs holdersOf).
+// The review of the fix (2026-12-22): a street a block from the row's in
+// another town is that town's, for the page and for a holder alike (H3); a
+// holder must name the company strictly (namesEachOther), and a holder
+// related to the page's name counts only for a page its street, the
+// location's phone or the row's own link tie to the location (M3); a street's
+// direction and every word of its name count, and a page at the row's street
+// is accepted with no name check only when it shares a word of the company's
+// own, shows the row's own site, or the row is a provider's listing (M4); a
+// searched page with no address needs the location's own area code (M5); a
+// row whose source is not known is judged strictly (L1).
+
+import { parse } from "tldts";
+import { AREA_TO_STATE, TOLL_FREE_AREA_CODES } from "../area-codes.mjs";
+import { hostProblem } from "./domain.mjs";
+import { streetCompare } from "./company-street.mjs";
 
 /** The per-client switch every Facebook column carries (settings.mjs FLAGS, flagOn). */
 export const FACEBOOK_FLAG = "facebook_emails";
@@ -28,17 +69,21 @@ export const FACEBOOK_FLAG = "facebook_emails";
 export const FACEBOOK_CAPABILITY = "facebook_emails";
 /** Where an address the Facebook steps found was found (the General row's found_in, the company's found_by). */
 export const FACEBOOK_FOUND_IN = "facebook";
+/** The version of the pick's and the check's rules: their values carry it (rules: 2). Read by the re-check and a person; no cache reads it. */
+export const FACEBOOK_RULES_VERSION = 2;
+/** The worker's capability once it runs rules 2 (the recompile's and the re-check's --apply wait for it). */
+export const FACEBOOK_RULES_CAPABILITY = "facebook_rules_v2";
 
 const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 
 // ── Links ───────────────────────────────────────────────────────────────────
 
-/** First path parts that never name a page: shares, dialogs, posts' own viewers, search, login, groups and the like. */
+/** First path parts that never name a page: shares, dialogs, posts' own viewers, search, login, groups, Facebook's people directory (public) and the like. */
 const NOT_A_PAGE = new Set([
   "share", "sharer", "sharer.php", "share.php", "dialog", "plugins", "tr", "hashtag", "watch", "events", "photo.php", "photo",
   "story.php", "permalink.php", "login", "login.php", "home.php", "search", "marketplace", "business", "help", "privacy",
   "policies", "policy.php", "legal", "fb-answers", "notes", "media", "reel", "stories", "places", "pages_reaction_units",
-  "ads", "l.php", "gaming", "about", "docs", "settings", "messages",
+  "ads", "l.php", "gaming", "about", "docs", "settings", "messages", "public",
 ]);
 
 /** The hosts a page is read on: facebook.com and its www., m., web. and mbasic. hosts (never developers., graph., business. ...). */
@@ -339,6 +384,264 @@ export function namesTrade(company, ...texts) {
  */
 export const namesCompany = (company, title, slug = "") => nameMatches(company, title) && namesTrade(company, title, slug);
 
+// ── Names, strictly (rules 2: the search's pick and its check) ─────────────
+
+/** Words that join a name's words or say who it is for ("Music with Zqxfb"), and a person's titles ("Dr", "MD", "NP"): never a word of a name. */
+const NAME_FILLER = new Set(["with", "by", "for", "on", "to", "from", "our", "your", "my", "mr", "mrs", "ms", "dr", "md", "phd", "dds", "dmd", "od", "pa", "np", "msn", "rn"]);
+/** Abbreviations read out ("Intl" is "International"); "ac" is two words, air conditioning. */
+const ABBREVIATIONS = new Map([
+  ["dept", ["department"]], ["intl", ["international"]], ["assoc", ["associates"]], ["mgmt", ["management"]], ["svc", ["service"]],
+  ["svcs", ["services"]], ["bros", ["brothers"]], ["ctr", ["center"]], ["natl", ["national"]], ["mfg", ["manufacturing"]],
+  ["univ", ["university"]], ["ac", ["air", "conditioning"]],
+]);
+/** A page's own words that add nothing to its name: Facebook's, and its sections' ("Zqxfb - Photos"), folded as name words are. */
+const PAGE_FILLER = new Set(["official", "page", "facebook", "home", "post", "about", "review", "photo", "video", "event", "mention", "reel"]);
+
+/** A word with its plural folded: a final "ies" reads "y", a final single "s" goes (words of 4 letters or more); "saint" reads "st". */
+const foldWord = (/** @type {string} */ w) =>
+  w === "saint" ? "st" : w.length >= 4 && w.endsWith("ies") ? `${w.slice(0, -3)}y` : w.length >= 4 && /[^s]s$/.test(w) ? w.slice(0, -1) : w;
+/** The generic words, folded as name words are. */
+const GENERIC_WORDS = new Set([...GENERIC].map(foldWord));
+/** The generic words that name no trade (NOT_TRADE), folded as name words are. */
+const NOT_TRADE_WORDS = new Set([...NOT_TRADE].map(foldWord));
+
+/**
+ * A name's words for the strict rules: tokens() (legal words and "the", "and", "of" left out, initials joined), then
+ * the joining words and a person's titles left out (NAME_FILLER), abbreviations read out, plurals folded, "Saint" read
+ * as "St", and a letter written apart from its number joined ("A-1", "A 1" read "a1").
+ *
+ * @param {unknown} s
+ * @returns {string[]}
+ */
+export function nameWords(s) {
+  return tokens(String(s ?? "").replace(/\b([a-z])[\s-]+(\d+)\b/gi, "$1$2"))
+    .filter((t) => !NAME_FILLER.has(t))
+    .flatMap((t) => ABBREVIATIONS.get(t) ?? [t])
+    .map(foldWord);
+}
+
+/** A row's place words (its city's words, its state's code and name), folded as name words are: what a name's own words are told apart from. */
+export function placeWords(city, state) {
+  const code = stateCode(state);
+  const st = code ? [code.toLowerCase(), ...tokens(STATES[/** @type {keyof typeof STATES} */ (code)])] : tokens(state);
+  return new Set([...tokens(city), ...st].map(foldWord));
+}
+
+/**
+ * Is the company's word w in a text's words (toks): one of them; or two or more of them written together
+ * ("Qwert Zqxfb" holds "qwertzqxfb"); or one of them is the name's words (all) written together with w among them
+ * ("ZqxfbShine" holds "zqxfb" and "shine")? Never a word's prefix or a piece of a longer word: "music" is not in
+ * "Musician", nor "rose" in "Primrose".
+ *
+ * @param {string} w
+ * @param {string[]} toks
+ * @param {string[]} all
+ */
+export function hasWord(w, toks, all) {
+  if (toks.includes(w)) return true;
+  for (let i = 0; i < toks.length; i++) {
+    let acc = "";
+    for (let j = i; j < toks.length && acc.length < w.length; j++) {
+      acc += toks[j];
+      if (acc === w && j > i) return true;
+    }
+  }
+  for (const t of toks) {
+    if (t === w || !t.includes(w)) continue;
+    for (let i = 0; i < all.length; i++) {
+      let acc = "";
+      for (let j = i; j < all.length && acc.length < t.length; j++) {
+        acc += all[j];
+        if (acc === t && all.slice(i, j + 1).includes(w)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * A page's name (or the company's) without Google's place label and Facebook's words: "(@handle)" and a final
+ * "- Facebook" or "| Facebook" go; the rest is cut at " | ", " - ", " – ", " — ", " · " and "/", and a part that is a
+ * place label goes: one to four words and a US state's code, in capitals or after a comma, with no other comma
+ * ("Springfield IL", "Palm Beach Gardens, FL"; never "Zqxfb Park, Springfield, IL", a name with its place), or the
+ * row's own city (any way it is written) with or without its state. The only part is never dropped. "Qwerty Ice
+ * Cream | Springfield IL" is "Qwerty Ice Cream"; "Zqxfb Movers/Springfield" is "Zqxfb Movers".
+ *
+ * @param {unknown} title
+ * @param {unknown} city
+ * @param {unknown} state
+ */
+export function stripLabel(title, city, state) {
+  const t = text(title).replace(/\s*\(@[^)]*\)\s*/g, " ").replace(/\s*[|·–—-]\s*facebook\s*$/i, "").trim();
+  const parts = t.split(/\s+[|·–—-]\s+|\s*\/\s*/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length < 2) return t;
+  const own = cityForms(city);
+  const code = stateCode(state);
+  const stateName = code ? placeTokens(STATES[/** @type {keyof typeof STATES} */ (code)]) : placeTokens(state);
+  const isCity = (/** @type {string[]} */ w) => w.length > 0 && own.includes(w.join(""));
+  const kept = parts.filter((p) => {
+    const words = placeTokens(p);
+    if (!words.length) return false;
+    // A place label: one to four words and a US state's code, in capitals or after a comma ("Springfield IL", "Springfield, il"),
+    // with no other comma (a name with its place, "Zqxfb Park, Springfield, IL", is no label).
+    const last = p.split(/\s+/).at(-1) ?? "";
+    const label = Object.hasOwn(STATES, last.toUpperCase()) && (/^[A-Z]{2}$/.test(last) || /,\s*[A-Za-z]{2}$/.test(p)) && !/,.*,/.test(p);
+    if (label && words.length <= 5) return false;
+    // The row's own city, alone or with its state (its code or its name).
+    if (isCity(words)) return false;
+    if (code && words.at(-1) === code.toLowerCase() && isCity(words.slice(0, -1))) return false;
+    const n = stateName.length;
+    if (n && words.length > n && words.slice(-n).join(" ") === stateName.join(" ") && isCity(words.slice(0, -n))) return false;
+    return true;
+  });
+  return kept.length ? kept.join(" ") : t;
+}
+
+/**
+ * The strict name check of a search's page (rules 2): { ok, exact, why }. The company's own words are its name words
+ * (nameWords, its own place label cut) that are not generic; none: refused, "no word of its own". Every one of them
+ * must be in the page's name (its place label cut; hasWord), all but one when there are 4 or more. When the company
+ * has at most one own word beside its place words (the city's, the state's), the page's name may add no word of its
+ * own: a word not among the company's, not written together from them, and not Facebook's ("official", "page",
+ * "home", "photos"...); a generic word counts as added too ("Zqxfb LLC" is not "Zqxfb Plumbing"), but for a company
+ * whose name carries a trade word another trade word does not ("Zqxfb Dental" is "Zqxfb Dental Care"; never "Zqxfb
+ * Family Dental", nor "Zqxfb Dental Group": a word such as group, partners or center tells businesses apart).
+ * Exact: nothing added and every own word found. A place word the title keeps counts as added: "Springfield Zqxfb
+ * Inc." is not "Zqxfb".
+ *
+ * @param {unknown} company
+ * @param {unknown} title
+ * @param {unknown} city
+ * @param {unknown} state
+ * @returns {{ ok: boolean, exact: boolean, why: string }}
+ */
+export function strictName(company, title, city, state) {
+  const all = [...new Set(nameWords(stripLabel(company, city, state)))];
+  const own = all.filter((t) => !GENERIC_WORDS.has(t));
+  if (!own.length) return { ok: false, exact: false, why: "no word of its own" };
+  const toks = nameWords(stripLabel(title, city, state));
+  const found = own.filter((w) => hasWord(w, toks, all));
+  const need = own.length >= 4 ? own.length - 1 : own.length;
+  if (found.length < need) return { ok: false, exact: false, why: `${found.length} of its ${own.length} words` };
+  const place = placeWords(city, state);
+  const joined = all.join("");
+  const extras = [...new Set(toks.filter((t) => !all.includes(t) && !PAGE_FILLER.has(t) && !hasWord(t, all, toks) && !joined.includes(t)))];
+  const tradeWord = (/** @type {string} */ t) => GENERIC_WORDS.has(t) && !NOT_TRADE_WORDS.has(t);
+  const added = all.some(tradeWord) ? extras.filter((t) => !tradeWord(t)) : extras;
+  if (own.filter((t) => !place.has(t)).length <= 1 && added.length) {
+    return { ok: false, exact: false, why: `a one-word name, and the page adds ${added.slice(0, 4).join(", ")}` };
+  }
+  return { ok: true, exact: !extras.length && found.length === own.length, why: "" };
+}
+
+/**
+ * Do two names name each other (the holder check, rules 2 after the C8 fix's review, M3: an address's holder against
+ * the company): either one names the other strictly (strictName, either way, the row's city and state as the place),
+ * or they are one name written together ("ZqxfbQwert" and "Zqxfb Qwert"). A shared word alone is not enough: "The
+ * Collision Co" and "Zqxfb Collision & Auto Care" do not.
+ *
+ * @param {unknown} a
+ * @param {unknown} b
+ * @param {unknown} city
+ * @param {unknown} state
+ */
+export function namesEachOther(a, b, city, state) {
+  if (!text(a) || !text(b)) return false;
+  return strictName(a, b, city, state).ok || strictName(b, a, city, state).ok || sameJoined(a, b, city, state);
+}
+
+/** Are two names one name written together, of 5 letters or more, the row's place words left out ("Zqxfb Qwert" and "ZqxfbQwert")? */
+function sameJoined(a, b, city, state) {
+  const place = placeWords(city, state);
+  const ja = tokens(a).filter((t) => !place.has(foldWord(t))).join("");
+  const jb = tokens(b).filter((t) => !place.has(foldWord(t))).join("");
+  return ja.length >= 5 && ja === jb;
+}
+
+/**
+ * Do two names belong together, loosely (the holder check, for the name of a page the location's own signals tie to
+ * the row: its street, its own phone, the row's own link): they share a word of their own, neither generic nor one of
+ * the row's place words, either way (hasWord), or are one name written together (sameJoined). A provider listing's
+ * practice page and another provider's lead at that practice ("Zqxfb ENT & Allergy" and "Zqxfb ENT: Jane Qwert MD").
+ *
+ * @param {unknown} a
+ * @param {unknown} b
+ * @param {unknown} city
+ * @param {unknown} state
+ */
+export function relatedNames(a, b, city, state) {
+  const place = placeWords(city, state);
+  const own = (/** @type {unknown} */ x) => [...new Set(nameWords(x))].filter((t) => !GENERIC_WORDS.has(t) && !place.has(t));
+  const A = own(a);
+  const B = own(b);
+  if (!A.length || !B.length) return false;
+  return A.some((w) => hasWord(w, nameWords(b), A)) || B.some((w) => hasWord(w, nameWords(a), B)) || sameJoined(a, b, city, state);
+}
+
+/** A provider's credential at the end of a listing's name ("…, MD", "… D.C.", "…, NP-C"; never a bare "PA", a law firm's). */
+const CREDENTIAL_END =
+  /(?:^|[\s,])(?:m\.?d|d\.?o|d\.?c|n\.?p(?:-?c)?|p\.?a-c|o\.?d|d\.?d\.?s|d\.?m\.?d|d\.?p\.?m|m\.?s\.?n|r\.?n|a\.?p\.?r\.?n|c\.?r\.?n\.?p|f\.?n\.?p(?:-?(?:c|bc))?|d\.?n\.?p|d\.?p\.?t|psy\.?d|ph\.?d|faad|facs)\.?\s*$/i;
+
+/**
+ * Is the row a provider's listing (a doctor's or a nurse practitioner's Google Maps place at a practice): a Google
+ * Maps row whose name starts with "Dr" or "Doctor", or ends with a provider's credential, and holds no generic word
+ * (a business named after its place, "Zqxfb Movers D.C.", is none). Its practice's page shares no word of its name,
+ * so the street rule takes the street alone for it (the C8 fix's review, M4).
+ *
+ * @param {unknown} company
+ * @param {unknown} source
+ */
+export function providerListing(company, source) {
+  const name = text(company);
+  if (!/google maps/i.test(text(source)) || !name) return false;
+  if (!(/^(?:dr\.?|doctor)\s+\p{L}/iu.test(name) || CREDENTIAL_END.test(name))) return false;
+  return !nameWords(name).some((t) => GENERIC_WORDS.has(t));
+}
+
+/**
+ * Does a page's name share a word of the company's own (not generic, not one of the row's place words; hasWord)? The
+ * street rule's tie (rules 2 after the C8 fix's review, M4): a page at the location's own street is accepted with no
+ * name check only when it shares one, or shows the row's own site, or the row is a provider's listing; a mall's page
+ * at its tenant's street is none of these.
+ *
+ * @param {unknown} company
+ * @param {unknown} title
+ * @param {unknown} city
+ * @param {unknown} state
+ */
+export function sharesOwnWord(company, title, city, state) {
+  const place = placeWords(city, state);
+  const all = [...new Set(nameWords(company))];
+  const own = all.filter((t) => !GENERIC_WORDS.has(t) && !place.has(t));
+  if (!own.length) return false;
+  const toks = nameWords(title);
+  return own.some((w) => hasWord(w, toks, all));
+}
+
+/**
+ * The relaxed name check, when something else ties the page to the row (the row's phone or own site in a search's
+ * snippet; the page's website or email at the row's own site): the company's own words less its place words, one
+ * found when it has one, more than half when it has more. The city's own word never counts, so "City of Springfield"
+ * is not "Springfield Civic Center".
+ *
+ * @param {unknown} company
+ * @param {unknown} title
+ * @param {unknown} city
+ * @param {unknown} state
+ */
+export function relaxedName(company, title, city, state) {
+  const all = [...new Set(nameWords(stripLabel(company, city, state)))];
+  const place = placeWords(city, state);
+  const own = all.filter((t) => !GENERIC_WORDS.has(t) && !place.has(t));
+  if (!own.length) return false;
+  const toks = nameWords(stripLabel(title, city, state));
+  const found = own.filter((w) => hasWord(w, toks, all)).length;
+  return own.length === 1 ? found === 1 : found / own.length > 0.5;
+}
+
+/** A name's own words (nameWords, not generic): a name with none is never searched (facebook-actions.mjs searchableName). */
+export const ownWords = (/** @type {unknown} */ company) => [...new Set(nameWords(company))].filter((t) => !GENERIC_WORDS.has(t));
+
 // ── Places ──────────────────────────────────────────────────────────────────
 
 const STATES = Object.freeze({
@@ -536,6 +839,117 @@ export function emailOf(v) {
   return /^[^\s@*]+@[^\s@*]+\.[a-z]{2,}$/.test(s) ? s : null;
 }
 
+// ── Phones (rules 2) ────────────────────────────────────────────────────────
+
+/** Toll-free area codes as a set. */
+const TOLL_FREE = new Set(TOLL_FREE_AREA_CODES);
+
+/**
+ * What a phone number says about a place: "none" (fewer than 10 digits), "foreign" ("+" and a country code other
+ * than 1, or 11 digits or more not starting with 1), "tollfree" (800, 833, 844, 855, 866, 877, 888), "us" (a US area
+ * code: its state), "ca" (a Canadian one: its province, or none for a code two provinces share), or "unknown" (no
+ * place's area code). An extension at the end ("ext. 12", "x12") is left out.
+ *
+ * @param {unknown} raw
+ * @returns {{ kind: "none" | "foreign" | "tollfree" | "us" | "ca" | "unknown", state?: string | null }}
+ */
+export function phoneRegion(raw) {
+  const s = text(raw).replace(/\s*(?:ext\.?|extension|x)\s*\d{1,6}\s*$/i, "");
+  const d = s.replace(/\D/g, "");
+  if (d.length < 10) return { kind: "none" };
+  if (/^\+\s*[02-9]/.test(s) || d.length > 11 || (d.length === 11 && d[0] !== "1")) return { kind: "foreign" };
+  const area = d.slice(-10, -7);
+  if (TOLL_FREE.has(area)) return { kind: "tollfree" };
+  const at = AREA_TO_STATE.get(area);
+  if (!at) return { kind: "unknown" };
+  return at.country === "US" ? { kind: "us", state: at.state } : { kind: "ca", state: at.state };
+}
+
+/** Is the phone a local number of this US state? */
+const localTo = (/** @type {unknown} */ phone, /** @type {unknown} */ state) => {
+  const r = phoneRegion(phone);
+  const code = stateCode(state);
+  return Boolean(code) && r.kind === "us" && r.state === code;
+};
+
+/** The sources AI Ark rows carry (its pulls, its copies, its LinkedIn pulls). */
+const AI_ARK_SOURCE = /AI Ark|^Copied from an earlier pull/i;
+/** The source of a company a Clay people pull built from a person's job: its city is a person's. */
+const PERSON_BUILT_SOURCE = "Find People from LinkedIn (Clay): their company";
+
+/** Is this an AI Ark row whose chosen office is a branch (not the head office): its phone and website are the head office's. */
+export const isBranchRow = (/** @type {unknown} */ source, /** @type {unknown} */ hq) => AI_ARK_SOURCE.test(text(source)) && hq === false;
+
+/**
+ * Is the row's phone the location's own (rules 2, the review's causes 4 and 7)? A local number of the row's state,
+ * and: a Google Maps row's always; an AI Ark row's only when its chosen office is the head office (hq true: else it
+ * is the head office's number, not the branch's); a Find Companies from LinkedIn (Clay) row's (Clay gave the head
+ * office); a company a Find People from LinkedIn (Clay) pull built from a person's job never (its city is the
+ * person's). A toll-free number is nobody's place. A row whose source is not known (a table compiled before rules 2
+ * gives the check no source) never: a missing input only makes the check stricter.
+ *
+ * @param {{ phone: unknown, state: unknown, source: unknown, hq: unknown }} row
+ */
+export function rowPhoneIsLocation({ phone, state, source, hq }) {
+  if (!localTo(phone, state)) return false;
+  const src = text(source);
+  if (!src || src.startsWith(PERSON_BUILT_SOURCE)) return false;
+  if (AI_ARK_SOURCE.test(src)) return hq === true;
+  return true;
+}
+
+// ── Sites (rules 2) ─────────────────────────────────────────────────────────
+
+/**
+ * A website's registrable domain when it is a site of its own, else null: not a directory, a booking or review site,
+ * social media, a website builder or a link page (domain.mjs hostProblem; a host under a business's own domain is
+ * still its own), and not C#29's "N/A".
+ *
+ * @param {unknown} url
+ * @returns {string | null}
+ */
+export function ownSite(url) {
+  const s = text(url).toLowerCase();
+  if (!s || /^n\/?a\.?$/.test(s)) return null;
+  const host = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/^[^/@]*@/, "").split(/[/?#\s]/)[0].replace(/:\d+$/, "").replace(/^www\d?\./, "");
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return null;
+  const domain = parse(host).domain;
+  if (!domain) return null;
+  const problem = hostProblem(host);
+  return problem && problem !== "subdomain" ? null : domain;
+}
+
+/** An address's registrable domain ("info@mail.zqxfb.example" gives "zqxfb.example"), or null. */
+export function emailSite(email) {
+  const at = text(email).toLowerCase().split("@")[1];
+  return at ? parse(at).domain ?? null : null;
+}
+
+/** Path parts of a brand's page for one location ("/clubs/...", "/locations/...", "/find-a-store/..."). */
+const LOCATION_PATH = /^(?:locations?|stores?|clubs?|branch(?:es)?|offices?|gyms?|find-an?-[a-z-]+|near-me)$/;
+/** Query keys naming one location of a brand ("?clubid=9017"). */
+const LOCATION_QUERY = new Set(["club_id", "clubid", "store_id", "storeid", "location_id", "locationid", "loc_id", "branch_id", "site_id", "office_id"]);
+
+/**
+ * Is the row's website one location's page under a brand's site (rules 2, the review's cause 8)? A path part
+ * "location(s)", "store(s)", "club(s)", "branch(es)", "office(s)", "gym(s)", "find-a-..." or "near-me", or a query key
+ * naming a club, store, location, branch, site or office id.
+ *
+ * @param {unknown} url
+ */
+export function locationPage(url) {
+  const s = text(url);
+  if (!s) return false;
+  let u;
+  try {
+    u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`);
+  } catch {
+    return false;
+  }
+  if (u.pathname.toLowerCase().split("/").some((p) => LOCATION_PATH.test(p))) return true;
+  return [...u.searchParams.keys()].some((k) => LOCATION_QUERY.has(k.toLowerCase()));
+}
+
 // ── The rule over a search's results ────────────────────────────────────────
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -543,55 +957,140 @@ const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 export const placeText = (city, state) => [text(city), stateCode(state) ?? text(state)].filter(Boolean).join(", ");
 
 /**
- * The free rule over a google.search answer: the first result, in the search's order, that is a Facebook page link
- * whose title names the company (namesCompany: nameMatches, and the company's trade word in the title or the link's
- * name when its name has one) and whose title or snippet names the row's city followed by its state (cityIn). A page
- * already seen in an earlier result is not looked at again. The test's M3rule (2026-12-16: 20 right pages and 5 wrong
- * on 43 clean known rows), but for that and the review's tightening (2026-12-18, the file's header).
+ * A search result's snippet without Google's note of the query's words it lacks ("... Missing: Springfield IL",
+ * "Must include: ..."), which names no place of the result's: cut from the note to the end. Google writes the note
+ * with a capital, so a snippet's own "missing:" ("Dog missing: ... Springfield, IL") is kept.
  *
- * @param {{ company: unknown, city: unknown, state: unknown, results: Array<{ position?: number, title?: string, link?: string, snippet?: string }> }} p
- * @returns {{ url: string, link: string, page_key: string, position: number, title: string, why: string } | { url: null, why: string }}
+ * @param {unknown} snippet
  */
-export function rulePick({ company, city, state, results }) {
+export function cleanSnippet(snippet) {
+  return text(snippet).split(/(?:^|[\s·…|\u200b-\u200f\u2060\ufeff])(?:Missing|Must include)\s*:/)[0].trim();
+}
+
+/** Path parts after a page that make a result a post of it, not the page: its title is the post's text. */
+const POST_PARTS = new Set(["posts", "videos", "video", "reel", "reels", "permalink.php", "permalink", "story.php", "story", "live", "live_videos", "watch"]);
+
+/**
+ * What a search result's link is: "page" (a page, its albums, photos or about included), "post" (a post, a video or
+ * a reel of a page: its title is the post's text) or "notpage".
+ *
+ * @param {unknown} link
+ * @returns {"page" | "post" | "notpage"}
+ */
+export function resultKind(link) {
+  const l = text(link);
+  if (!onFacebook(l) || "skip" in normFb(l)) return "notpage";
+  let u;
+  try {
+    u = new URL(/^https?:\/\//i.test(l) ? l : `https://${l}`);
+  } catch {
+    return "notpage";
+  }
+  const parts = u.pathname.split("/").filter(Boolean).map((p) => p.toLowerCase());
+  if (parts[0] === "pg") parts.shift();
+  let rest;
+  if (["pages", "p", "people"].includes(parts[0])) {
+    const end = parts.findIndex((p) => /(?:^|-)\d{6,}$/.test(p));
+    rest = end >= 0 ? parts.slice(end + 1) : [];
+  } else rest = parts[0] === "profile.php" ? [] : parts.slice(1);
+  return rest.length && POST_PARTS.has(rest[0]) ? "post" : "page";
+}
+
+/** Phone numbers in a text (runs of digits with the usual separators), as their last 10 digits. */
+const phonesIn = (/** @type {string} */ s) => (s.match(/\+?\d[\d\s().-]{8,}\d/g) ?? []).map(phoneDigits).filter(Boolean);
+
+/**
+ * Does a part of the title, cut at "/", "|", brackets and dashes, name the row's city alone ("Zqxfb Movers/
+ * Springfield")? Only an exact name is placed this way, and its page must then show an address in the town.
+ */
+function titleCityPart(title, city) {
+  const forms = cityForms(city);
+  if (!forms.length) return false;
+  return text(title).replace(/\s*[|·–—-]\s*facebook\s*$/i, "").split(/\s*[/|()]\s*|\s+[-–—·]\s+/).some((p) => forms.includes(placeTokens(p).join("")));
+}
+
+/**
+ * The free rule over a google.search answer (rules 2). Every result that is a Facebook page (posts and videos
+ * skipped: their title is a post's text, and they never hide their page's own result) is read once per page:
+ *   - its name: strictName on its title, and the company's trade word in the title or the link's name (namesTrade);
+ *     else, when its snippet holds the row's phone or own site, relaxedName;
+ *   - its place: the row's city followed by its state in the title or the snippet (cityIn), Google's "Missing:" note
+ *     cut (cleanSnippet); else, for an exact name only, a part of the title that is the row's city alone (place
+ *     "city-part": the check then needs the page's own address in the town).
+ * Of those that pass, an exact name first, then the search's order. { url: null, why } when none passes. The value
+ * carries the title, whether the name is exact, the place and rules: 2.
+ *
+ * @param {{ company: unknown, city: unknown, state: unknown, results: Array<{ position?: number, title?: string, link?: string, snippet?: string }>,
+ *           phone?: unknown, website?: unknown, domain?: unknown }} p
+ * @returns {{ url: string, link: string, page_key: string, position: number, title: string, exact: boolean, place: "title" | "city-part",
+ *             why: string, rules: number } | { url: null, why: string, rules: number }}
+ */
+export function rulePick({ company, city, state, results, phone = null, website = null, domain = null }) {
   const list = Array.isArray(results) ? results : [];
   const place = placeText(city, state);
+  if (list.length && !ownWords(stripLabel(company, city, state)).length) {
+    return { url: null, why: `The company's name ('${text(company).slice(0, 80)}') has no word of its own, so no result can name it`, rules: FACEBOOK_RULES_VERSION };
+  }
+  const rowPhone = phoneDigits(phone);
+  const rowSite = ownSite(website) ?? ownSite(domain);
   const seen = new Set();
-  const n = { pages: 0, notPage: 0, noName: 0, noPlace: 0 };
+  const n = { pages: 0, posts: 0, notPage: 0, noName: 0, noPlace: 0 };
+  /** @type {Array<{ url: string, link: string, page_key: string, position: number, title: string, exact: boolean, place: "title" | "city-part", by: string }>} */
+  const passed = [];
   for (const [i, r] of list.entries()) {
     const link = text(r?.link);
     if (!onFacebook(link)) continue;
-    const f = normFb(link);
-    if ("skip" in f) {
+    const kind = resultKind(link);
+    if (kind === "notpage") {
       n.notPage++;
       continue;
     }
+    if (kind === "post") {
+      n.posts++;
+      continue;
+    }
+    const f = /** @type {{ keys: string[], canonical: string }} */ (normFb(link));
     const key = /** @type {string} */ (pageKey(f));
     if (seen.has(key)) continue;
     seen.add(key);
     n.pages++;
     const title = text(r?.title);
-    if (!namesCompany(company, title, pageName(f))) {
+    const snippet = cleanSnippet(r?.snippet);
+    const strict = strictName(company, title, city, state);
+    let by = "";
+    if (strict.ok && namesTrade(company, title, pageName(f))) by = "name";
+    else if (((rowPhone && phonesIn(snippet).includes(rowPhone)) || (rowSite && snippet.toLowerCase().includes(rowSite))) && relaxedName(company, title, city, state)) by = "snippet";
+    if (!by) {
       n.noName++;
       continue;
     }
-    if (!cityIn(city, `${title} ${text(r?.snippet)}`, state)) {
+    const exact = by === "name" && strict.exact;
+    const where = cityIn(city, `${title} ${snippet}`, state) ? "title" : exact && titleCityPart(title, city) ? "city-part" : null;
+    if (!where) {
       n.noPlace++;
       continue;
     }
     const position = Number.isInteger(r?.position) && /** @type {number} */ (r.position) > 0 ? /** @type {number} */ (r.position) : i + 1;
-    return {
-      url: f.canonical, link, page_key: key, position, title,
-      why: `Search result ${position} of ${list.length}: its title names the company and '${place}'`,
-    };
+    passed.push({ url: f.canonical, link, page_key: key, position, title, exact, place: where, by });
   }
-  if (!list.length) return { url: null, why: "The search found nothing" };
-  if (!n.pages && !n.notPage) return { url: null, why: `No Facebook page in the ${plural(list.length, "search result")}` };
+  passed.sort((a, b) => Number(b.exact) - Number(a.exact) || a.position - b.position);
+  const best = passed[0];
+  if (best) {
+    const named = best.by === "snippet" ? "its snippet holds the row's phone or site and its title names the company" : best.exact ? "its title is the company's name" : "its title names the company";
+    const at = best.place === "city-part" ? `its title names '${text(city)}' alone` : `it names '${place}'`;
+    const { by, ...pick } = best;
+    void by;
+    return { ...pick, why: `Search result ${best.position} of ${list.length}: ${named}, and ${at}`, rules: FACEBOOK_RULES_VERSION };
+  }
+  if (!list.length) return { url: null, why: "The search found nothing", rules: FACEBOOK_RULES_VERSION };
+  if (!n.pages && !n.notPage && !n.posts) return { url: null, why: `No Facebook page in the ${plural(list.length, "search result")}`, rules: FACEBOOK_RULES_VERSION };
   const parts = [
     n.noName ? `${n.noName} ${n.noName === 1 ? "does" : "do"} not name the company` : "",
     n.noPlace ? `${n.noPlace} ${n.noPlace === 1 ? "names" : "name"} the company but not '${place}'` : "",
+    n.posts ? `${n.posts} ${n.posts === 1 ? "is a post or a video" : "are posts or videos"}` : "",
     n.notPage ? `${n.notPage} ${n.notPage === 1 ? "is" : "are"} not a page` : "",
   ].filter(Boolean);
-  return { url: null, why: `${plural(n.pages + n.notPage, "Facebook link")} in the results: ${parts.join(", ")}` };
+  return { url: null, why: `${plural(n.pages + n.posts + n.notPage, "Facebook link")} in the results: ${parts.join(", ")}`, rules: FACEBOOK_RULES_VERSION };
 }
 
 // ── The location check of a page's contact details ──────────────────────────
@@ -599,20 +1098,90 @@ export function rulePick({ company, city, state, results }) {
 /** The sources whose page the row itself links: its website on record (a Maps listing's), or the page its website redirects to. */
 export const OWN_SOURCES = Object.freeze(["listing", "redirect"]);
 
+/** Countries (and provinces) an address may name with no US state: a page outside the US. Read with accents dropped. */
+const COUNTRY = /\b(?:mexico|canada|brazil|brasil|colombia|united kingdom|spain|espana|india|philippines|australia|germany|france|italy|peru|chile|argentina|venezuela|dominican republic|guatemala|honduras|el salvador|costa rica|panama|ecuador|jalisco|ontario|quebec|british columbia|alberta)\b/i;
+/** Does an address name a country outside the US (and no US state)? */
+const foreignAddress = (/** @type {string} */ address) => !addressState(address) && COUNTRY.test(address.normalize("NFKD").replace(/[\u0300-\u036f]/g, ""));
+
+/** Does an address name a place: a US state, "City, ST", a country, or "..., town, xx"? */
+const namesPlace = (/** @type {string} */ address) =>
+  Boolean(addressState(address) || addressPlace(address) || foreignAddress(address) || /,\s*[a-z .'-]+,\s*[a-z]{2}\b/i.test(address));
+
 /**
- * The location check of one page (3.6, steps 1 to 4): no page, no email, not this business, or another place's
- * page; else the address it shows. Step 5 (the address already another city's company's) reads the database and is
- * the action's (facebook-actions.mjs). Phones match on their last 10 digits and pass steps 3 and 4. A page the row
- * itself links (OWN_SOURCES) need only share a word of the name and be in the row's state; a search's or a site's
- * page must name the company (namesCompany, its link's name too) and its address or name must name the row's city
- * followed by its state (cityIn).
- *
- * @param {{ company: unknown, city: unknown, state: unknown, phone?: unknown,
- *           page: { url?: string | null, source?: string, why?: string } | null | undefined,
- *           contact: { found?: boolean, refused?: boolean, title?: string, email?: string, phone?: string, address?: string } | null | undefined }} p
- * @returns {{ verdict: "no_page" | "no_email" | "rejected", why: string } | { verdict: "email", email: string, why: string }}
+ * Does an address name a town, not only a street, a state, a ZIP or a country: a part of it (cut at commas) with
+ * letters and no digit that is no state ("IL", "Illinois") and no country ("150 Main St, Peoria, IL" names Peoria;
+ * "150 Main St, IL 62701" names none)?
  */
-export function checkPage({ company, city, state, phone, page, contact }) {
+const namesTown = (/** @type {string} */ address) =>
+  String(address ?? "").split(/[,;]/).map((p) => p.trim()).some((p) =>
+    /\p{L}{2,}/u.test(p) && !/\d/.test(p) && !stateCode(p) && !/^(?:u\.?\s?s\.?(?:\s?a\.?)?|united states(?: of america)?)$/i.test(p) && !COUNTRY.test(p));
+
+/** A phone's area code (the first 3 of its last 10 digits, an extension at the end left out), or "". */
+const areaOf = (/** @type {unknown} */ phone) => {
+  const d = text(phone).replace(/\s*(?:ext\.?|extension|x)\s*\d{1,6}\s*$/i, "").replace(/\D/g, "");
+  return d.length >= 10 ? d.slice(-10, -7) : "";
+};
+
+/** A US state's name, for a why ("a California number"). */
+const stateName = (/** @type {string | null | undefined} */ code) =>
+  code && Object.hasOwn(STATES, code) ? STATES[/** @type {keyof typeof STATES} */ (code)].replace(/\b[a-z]/g, (c) => c.toUpperCase()) : "another place's";
+
+/** Why a page with no address and a phone of this kind is rejected. */
+function phoneWords(reg) {
+  switch (reg.kind) {
+    case "none":
+      return "no phone either";
+    case "tollfree":
+      return "its phone is toll-free";
+    case "foreign":
+      return "its phone is outside the US";
+    case "us":
+      return `its phone is a ${stateName(reg.state)} number`;
+    case "ca":
+      return "its phone is a Canadian number";
+    default:
+      return "its phone's area code is no place's";
+  }
+}
+
+/**
+ * The location check of one page (rules 2, a ladder; the first step that decides, decides):
+ *   1. no page: no_page; not found, refused, no email: no_email (as before);
+ *   2. the row's own link: a listing (its website on record is this page) is rejected only for an address in another
+ *      US state; a redirect also needs to share a word of the name, or the row's street, or the location's phone;
+ *   3. an address in another US state, or in another country: rejected;
+ *   4. the location's own street (streetCompare "same", the address naming the row's town or no town), the page's
+ *      name sharing a word of the company's own, the page showing the row's own site, or the row a provider's
+ *      listing (providerListing): accepted (a provider listing and its practice's page; never a mall's page at its
+ *      tenant's street);
+ *   5. the location's own phone (rowPhoneIsLocation, the same 10 digits): accepted;
+ *   6. the name: a search's page must name the company strictly (strictName on the page's name or the pick's title,
+ *      with the trade word), or relaxedName with the page's website or email at the row's own site; a site-linked
+ *      page namesCompany, or sharesName with that site identity; else rejected;
+ *   7. a search's page showing a website of its own that is not the row's own site (and an email not at it), or at
+ *      another street in the row's town: rejected; a brand's location row: another street rejects too;
+ *   8. an address that names a place must name the row's city followed by its state (cityIn), or, naming no other
+ *      town, be at the row's street or within a block of it: accepted, else rejected (a block away in another town
+ *      is that town's);
+ *   9. an address naming no place (none, or a street alone): the row's own street accepts; an AI Ark branch row, a
+ *      brand's location row, a pick placed by its title's city alone or a row whose source is not known (a table not
+ *      recompiled) is rejected; else a local phone of the row's state accepts, and for a search's page only one of
+ *      the location's own area code (the row's phone being the location's); any other (toll-free, another state's,
+ *      foreign, none) rejects.
+ * Step 10, whether another business or location already holds the address, reads the database: the action's
+ * (facebook-actions.mjs). Missing inputs (a table not yet recompiled) read as empty, which only makes it stricter.
+ * An accepted page's answer says whether a signal other than its name ties it to the location (located: its street,
+ * the location's own phone, the row's own link; the holder check then also reads a holder related to the page's
+ * name as the same location).
+ *
+ * @param {{ company: unknown, city: unknown, state: unknown, phone?: unknown, street?: unknown, website?: unknown, domain?: unknown,
+ *           source?: unknown, hq?: unknown,
+ *           page: { url?: string | null, source?: string, why?: string, title?: string, place?: string } | null | undefined,
+ *           contact: { found?: boolean, refused?: boolean, title?: string, email?: string, phone?: string, address?: string,
+ *                      website?: string } | null | undefined }} p
+ * @returns {{ verdict: "no_page" | "no_email" | "rejected", why: string } | { verdict: "email", email: string, why: string, located: boolean }}
+ */
+export function checkPage({ company, city, state, phone = null, street = null, website = null, domain = null, source = null, hq = null, page, contact }) {
   if (!page?.url) return { verdict: "no_page", why: text(page?.why) || "No Facebook page was chosen" };
   if (!contact || contact.found !== true) {
     return { verdict: "no_email", why: contact?.refused ? "AnyAPI refused the link: not a business page (no charge)" : "Facebook has no such page (no charge)" };
@@ -621,24 +1190,170 @@ export function checkPage({ company, city, state, phone, page, contact }) {
   if (!email) return { verdict: "no_email", why: "No email on the page" };
   const title = text(contact.title);
   const address = text(contact.address);
-  const phoneOk = samePhone(phone, contact.phone);
-  const own = OWN_SOURCES.includes(text(page.source));
-  const named = own ? sharesName(company, title) : namesCompany(company, title, pageName(normFb(page.url)));
-  if (!named && !phoneOk) {
-    return { verdict: "rejected", why: `The page's name ('${title || "none"}') does not name the company ('${text(company)}')` };
-  }
-  if (!phoneOk && address) {
-    const place = placeText(city, state);
-    if (own) {
-      const st = addressState(address);
-      if (st && st !== stateCode(state)) return { verdict: "rejected", why: `The page's address is in ${st}, not ${place}` };
-    } else if (!cityIn(city, `${address} ${title}`, state)) {
-      const there = addressPlace(address);
-      return {
-        verdict: "rejected",
-        why: there ? `The page's address is in ${there}, not ${place}: another location's page` : `The page's address ('${address.slice(0, 120)}') is not in ${place}: another location's page`,
-      };
+  const src = text(page.source);
+  const place = placeText(city, state);
+  const st = stateCode(state);
+  const addrSt = addressState(address);
+  const otherState = Boolean(addrSt) && addrSt !== st;
+  const where = addressPlace(address);
+  const street1 = streetCompare(street, address);
+  const locationPhone = rowPhoneIsLocation({ phone, state, source, hq }) && samePhone(phone, contact.phone);
+  const inCity = Boolean(address) && cityIn(city, address, state);
+  const hasPlace = Boolean(address) && namesPlace(address);
+  // The address names a town that is not the row's: its street, however near, is that town's (the review's H3).
+  const otherTown = hasPlace && !inCity && namesTown(address);
+  const atStreet = street1 === "same" && !otherTown;
+  const nearStreet = street1 === "near" && !otherTown;
+  const rowSite = ownSite(website) ?? ownSite(domain);
+  const pageSite = ownSite(contact.website);
+  const mailSite = emailSite(email);
+  const siteId = Boolean(rowSite && (pageSite === rowSite || mailSite === rowSite));
+  // The page is the location's by a signal that is not its name (its street, the location's own phone, the row's own
+  // link): the holder check may then read the page's name as the location's business (holderVerdict).
+  const located = atStreet || locationPhone || OWN_SOURCES.includes(src);
+  const ok = (/** @type {string} */ why) => ({ verdict: /** @type {const} */ ("email"), email, why, located });
+  const no = (/** @type {string} */ why) => ({ verdict: /** @type {const} */ ("rejected"), why });
+
+  // 2. The row's own link.
+  if (OWN_SOURCES.includes(src)) {
+    if (otherState) return no(`The page's address is in ${addrSt}, not ${place}`);
+    if (src === "redirect" && !sharesName(company, title) && !atStreet && !locationPhone) {
+      return no(`The page's name ('${title || "none"}') does not name the company ('${text(company)}'), nor is it at the location's street or phone`);
     }
+    return ok(src === "listing" ? "the row's own link" : "the page the row's website redirects to");
   }
-  return { verdict: "email", email, why: "" };
+  // 3. Another state or country.
+  if (otherState) return no(`The page's address is in ${addrSt}, not ${place}`);
+  if (st && address && foreignAddress(address)) return no(`The page's address ('${address.slice(0, 120)}') is outside the US, not ${place}`);
+  // 4. The location's own street, the page tied to the company by a word of its own name or by the row's own site, or
+  // the row a provider's listing (its practice's page names the practice).
+  if (atStreet && (siteId || sharesOwnWord(company, title, city, state) || providerListing(company, source))) return ok("at the location's own street");
+  // 5. The location's own phone.
+  if (locationPhone) return ok("its phone is the location's own");
+  // 6. The name.
+  const slug = pageName(normFb(page.url));
+  const pickTitle = text(page.title);
+  if (src === "search") {
+    const strict = strictName(company, title, city, state);
+    const strictPick = pickTitle ? strictName(company, pickTitle, city, state) : null;
+    const named = (strict.ok || Boolean(strictPick?.ok)) && namesTrade(company, title, slug, pickTitle);
+    const relaxed = siteId && (relaxedName(company, title, city, state) || (Boolean(pickTitle) && relaxedName(company, pickTitle, city, state)));
+    if (!named && !relaxed) {
+      return no(`The page's name ('${title || "none"}') does not name the company ('${text(company)}'): ${strict.why || strictPick?.why || "not its trade"}`);
+    }
+    // 7. Another business's website, or another street in the town.
+    if (rowSite && pageSite && pageSite !== rowSite && mailSite !== rowSite) {
+      return no(`The page's website (${pageSite}) is another business's: the company's own site is ${rowSite}`);
+    }
+  } else {
+    const named = (nameMatches(company, title) && namesTrade(company, title, slug)) || (siteId && sharesName(company, title));
+    if (!named) return no(`The page's name ('${title || "none"}') does not name the company ('${text(company)}')`);
+  }
+  const brand = locationPage(website);
+  if (street1 === "conflict" && inCity && (src === "search" || brand)) {
+    return no(`The page is at another street in ${place} ('${address.slice(0, 120)}'), not the location's ('${text(street).slice(0, 80)}'): another office or business`);
+  }
+  // 8. An address naming a place: the row's town, or (naming no other town) the row's street or a block from it.
+  if (hasPlace) {
+    if (inCity) return ok(`its address is in ${place}`);
+    if (atStreet) return ok("at the location's own street");
+    if (nearStreet) return ok("its address is within a block of the location's street");
+    return no(where ? `The page's address is in ${where}, not ${place}: another location's page` : `The page's address ('${address.slice(0, 120)}') is not in ${place}: another location's page`);
+  }
+  // 9. No place in the address (none, or a street alone).
+  if (atStreet) return ok("at the location's own street");
+  const strictPlace = isBranchRow(source, hq)
+    ? "An AI Ark branch row"
+    : brand
+      ? "A brand's location page"
+      : text(page.place) === "city-part"
+        ? "Picked by its title's city alone"
+        : !text(source)
+          ? "The row's source is not known (its table is not recompiled yet)"
+          : "";
+  if (strictPlace) return no(`${strictPlace}: the page gives no address in ${place}`);
+  const reg = phoneRegion(contact.phone);
+  if (!(reg.kind === "us" && reg.state === st)) return no(`No address, and ${phoneWords(reg)}: nothing places the page in ${place}`);
+  // A searched page with no address: a local number of the state is not enough (a franchise of the next town, the
+  // review's M5), nor is the row's own site (a franchise's pages share the brand's domain); its area code must be the
+  // location's own.
+  const rowArea = rowPhoneIsLocation({ phone, state, source, hq }) ? areaOf(phone) : "";
+  if (src === "search" && !(rowArea && areaOf(contact.phone) === rowArea)) {
+    return no(`No address, and its phone's area code (${areaOf(contact.phone)}) is not the location's${rowArea ? ` (${rowArea})` : ""}: nothing places the searched page in ${place}`);
+  }
+  return ok(`no address, and its phone is a local ${st} number`);
+}
+
+// ── Who already holds the address (rules 2, the review's cause 5) ───────────
+
+/**
+ * One holder of an address (facebook-actions.mjs holdersOf): a lead, a general contact (with its company row's name
+ * and address), or a General row a write-to made that has no contact yet.
+ *
+ * @typedef {{ kind: "lead" | "contact" | "general" | "rejudged", id: string, company: string | null, city: string | null,
+ *             state: string | null, street: string | null }} Holder
+ */
+
+const sameCity = (/** @type {unknown} */ a, /** @type {unknown} */ b) => {
+  const x = placeTokens(a).join("");
+  return Boolean(x) && cityForms(b).includes(x);
+};
+const sameState = (/** @type {unknown} */ a, /** @type {unknown} */ b) => {
+  const x = stateCode(a) ?? text(a).toUpperCase();
+  const y = stateCode(b) ?? text(b).toUpperCase();
+  return Boolean(x) && x === y;
+};
+
+/**
+ * Is a holder in the row's town, or in no town it names: its state (when given) the row's, its city (when given) the
+ * row's, and its address naming no other state or town? A street a block from the row's in another town is not the
+ * row's (the C8 fix's review, H3).
+ *
+ * @param {Holder} h
+ * @param {{ city: unknown, state: unknown }} row
+ */
+function holderInTown(h, row) {
+  if (text(h.state) && !sameState(h.state, row.state)) return false;
+  if (text(h.city) && !sameCity(h.city, row.city)) return false;
+  const address = text(h.street);
+  const code = stateCode(row.state);
+  const st = addressState(address);
+  if (st && code && st !== code) return false;
+  return !(address && namesTown(address) && !cityIn(row.city, address, row.state));
+}
+
+/**
+ * Which other holder makes the address not this location's (rules 2), or null when none does. A holder is the same
+ * location when its street (a lead's address, a contact's company row's address, a General row's company address) is
+ * the row's or within a block of it (streetCompare) in the row's town (holderInTown); or when it is in the same place
+ * (for a contact or a General row the same city and state; for a lead the same state, or none: a lead's city is often
+ * missing or another spelling) and its company names the row's company (namesEachOther: strictly, either way) or,
+ * only for a page the location's own signals tie to the row (pageIsLocation: its street, the location's own phone,
+ * the row's own link), is related to the page's name (relatedNames: a shared word of their own; a provider listing's
+ * practice page and another provider's lead at the practice). A page accepted by its name alone names nothing of the
+ * location's, so a holder sharing a word with it, or with a one-word company, is another business (the C8 fix's
+ * review, M3: "The Collision Co" and the lead "Zqxfb Collision & Auto Care"). Any other holder: another business's
+ * address, or another location's.
+ *
+ * @param {{ company: unknown, city: unknown, state: unknown, street?: unknown }} row
+ * @param {unknown} pageTitle
+ * @param {Holder[]} holders
+ * @param {{ pageIsLocation?: boolean }} [opts]
+ * @returns {Holder | null}
+ */
+export function holderVerdict(row, pageTitle, holders, { pageIsLocation = false } = {}) {
+  for (const h of holders ?? []) {
+    const st = h.street ? streetCompare(row.street, h.street) : null;
+    if ((st === "same" || st === "near") && holderInTown(h, row)) continue;
+    const named = namesEachOther(row.company, h.company, row.city, row.state) || (pageIsLocation && relatedNames(pageTitle, h.company, row.city, row.state));
+    const placed = h.kind === "lead" ? !text(h.state) || sameState(h.state, row.state) : sameCity(h.city, row.city) && sameState(h.state, row.state);
+    if (!(named && placed)) return h;
+  }
+  return null;
+}
+
+/** The why of a holder that makes the address not this location's. */
+export function holderWords(email, h) {
+  const where = placeText(h.city, h.state) || "no place given";
+  return `${email} is already the general email of '${text(h.company) || "a company with no name"}' (${where}): another business's or another location's address`;
 }

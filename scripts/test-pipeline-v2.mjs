@@ -143,7 +143,7 @@ import {
   generalSearchLine, generalSearchSummary, LEDGER_BACK_LOG, LEDGER_MISSING_LOG, searchedAgainNote, searchedNote, SEARCHED_ON_REQUEST, takenNote,
 } from "./lib/enrich/search-ledger-words.mjs";
 import { SEARCHED_BEFORE_OUTCOME, FACEBOOK_COLUMN_KEYS, FACEBOOK_ELIGIBLE, FACEBOOK_OUTCOMES } from "./lib/enrich/company-template-v2.mjs";
-import { FACEBOOK_CAPABILITY } from "./lib/enrich/facebook.mjs";
+import { FACEBOOK_CAPABILITY, FACEBOOK_RULES_CAPABILITY } from "./lib/enrich/facebook.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -3267,8 +3267,8 @@ const seedLedger = (...args) => cli("seed-search-ledger.mjs", [`--client=${H}`, 
  * refinement (company_records_site: it plans streets joined by a website as one company). The seed asks for no more.
  */
 const ALL_CAPS = [COMPANY_RECORDS_CAPABILITY, GENERAL_SEARCH_CAPABILITY, COMPANY_STREET_CAPABILITY, COMPANY_SITE_CAPABILITY];
-/** And the recompile's --apply the Facebook steps too (C8): before every recompile --apply that must go through. */
-const RECOMPILE_CAPS = [...ALL_CAPS, FACEBOOK_CAPABILITY];
+/** And the recompile's --apply the Facebook steps too (C8) and their rules 2 (the C8 fix): before every recompile --apply that must go through. */
+const RECOMPILE_CAPS = [...ALL_CAPS, FACEBOOK_CAPABILITY, FACEBOOK_RULES_CAPABILITY];
 /**
  * A recompile refusal check's heartbeat: every capability the recompile asks for but the one under test. The recompile
  * names only the first one missing, in its own order, so a heartbeat lacking two would test that order, not the guard.
@@ -3382,6 +3382,10 @@ async function partH1() {
   const noFacebook = recompile("--apply");
   check("... and while it lists the others but not facebook_emails (C8: the Facebook steps it adds)",
     noFacebook.code === 2 && /does not list facebook_emails, so it would not run the Facebook steps/.test(noFacebook.out) && !(await column("duplicate_of")), noFacebook.out);
+  await heartbeat(recompileCapsBut(FACEBOOK_RULES_CAPABILITY));
+  const noRules2 = recompile("--apply");
+  check("... and while it lists the others but not facebook_rules_v2 (the C8 fix: the Facebook steps' rules 2, whose new inputs it gives the pick and the check)",
+    noRules2.code === 2 && /does not list facebook_rules_v2, so it would not run the Facebook steps' rules 2\./.test(noRules2.out) && !(await column("duplicate_of")), noRules2.out);
   await heartbeat(recompileCapsBut(COMPANY_STREET_CAPABILITY));
   const noStreet = recompile("--apply");
   check("... and while it lists the others but not company_records_street (the street rule the column's street input is for: an older worker would run the rule of 12-16)",

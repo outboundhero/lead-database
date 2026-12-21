@@ -67,8 +67,11 @@
 //      every address its own general contacts carry, not only its summary's:
 //      R1c; every address its own C#34 cell lists, past C#36's cap or not yet
 //      a contact too, and a cell of another shape lists none: R1d),
-//      never_contact the same in every combination, and each failure kept to a
-//      note (through the engine too); then with 171 built in the test and taken
+//      never_contact the same in every combination, a lead made from a
+//      Facebook address taken back (the C8 fix's H1) left out of the two
+//      lookups before the third is decided on and of the third's hits too, and
+//      each failure kept to a note (through the engine too), the read of those
+//      leads among the hits included; then with 171 built in the test and taken
 //      away after (fixtures/migration-171.mjs): the index check (absent, built,
 //      INVALID, kept 5 minutes), end to end through the worker (a row worked
 //      again once another row is held by its find is searched as before, also
@@ -150,6 +153,7 @@ import { FACEBOOK_ACTIONS, setFacebookDeps } from "./lib/enrich/facebook-actions
 import {
   resetSameSiteInboxes, setSameSiteDeps, SITE_INBOX_INDEX, SITE_INBOX_LABEL, SITE_INBOX_ROWS, SITE_INBOX_SQL, SITE_INDEX_CHECK_MS, siteIndexReady,
 } from "./lib/enrich/same-site-inboxes.mjs";
+import { RETRACTED_OUTCOME } from "./lib/enrich/project-contacts.mjs";
 
 const url = process.env.DATABASE_URL;
 if (!url || !["127.0.0.1", "localhost"].includes(new URL(url).hostname)) {
@@ -214,10 +218,11 @@ function companiesWorld() {
     "slug:zqxfb.shine.springfield": page("Zqxfb Shine Cleaning - Springfield", { email: fbMail("hello", "shine"), address: "100 Main St, Springfield, IL 62701" }),
     "slug:zqxfb.cedar.springfield": page("Zqxfb Cedar Care", { email: fbMail("office", "cedar"), address: "40 Oak Ave, Peoria, IL 61602" }),
     "slug:zqxfb.maple.springfield": page("Zqxfb Maple Maids", { email: "", address: "5 Lake Rd, Springfield, IL 62701" }),
-    "slug:zqxfb.never.springfield": page("Zqxfb Never Dental", { email: fbMail("never", "never") }),
-    "slug:zqxfb.invalid.springfield": page("Zqxfb Invalid Dental", { email: fbMail("bad", "invalid") }),
-    "slug:zqxfb.lead.springfield": page("Zqxfb Lead Dental", { email: fbMail("lead", "lead") }),
-    "slug:zqxfb.outlet.springfield": page("Zqxfb Outlet Dental", { email: fbMail("hello", "outlet") }),
+    // Each at the company's own street (rules 2: a page with no address needs a local phone of the row's state).
+    "slug:zqxfb.never.springfield": page("Zqxfb Never Dental", { email: fbMail("never", "never"), address: "100 Main St, Springfield, IL 62701" }),
+    "slug:zqxfb.invalid.springfield": page("Zqxfb Invalid Dental", { email: fbMail("bad", "invalid"), address: "100 Main St, Springfield, IL 62701" }),
+    "slug:zqxfb.lead.springfield": page("Zqxfb Lead Dental", { email: fbMail("lead", "lead"), address: "100 Main St, Springfield, IL 62701" }),
+    "slug:zqxfb.outlet.springfield": page("Zqxfb Outlet Dental", { email: fbMail("hello", "outlet"), address: "100 Main St, Springfield, IL 62701" }),
   });
   return w;
 }
@@ -2027,18 +2032,31 @@ const C34_SPEC = COMPANY_COLUMNS_V2.find((s) => s.from === "C#34");
  * enrich_companies made of `own`, an enrich_contacts made of `contacts` and an enrich_cells made of `cells`, so what
  * they leave out is the statements' own WHERE, never a copy of it here.
  *
+ * takenBack (the C8 fix's H1): the Facebook contacts whose promotion made a lead (lead_id; outcome RETRACTED_OUTCOME
+ * and promote_state 'added' unless they say otherwise), asked about through held_general_email's own statement, run
+ * against them as the module wrote it; seen.takenBack: the lead ids each such read asked about; takenBackFails: it
+ * fails (from the nth read on, takenBackFailsFrom, 1 by default).
+ *
  * @param {{ site?: string[], held?: Record<string, object>, late?: Record<string, object>, company?: object[], index?: boolean,
  *           own?: { email: string, held?: boolean, found_by?: string | null }, indexFails?: string, readFails?: string, ownFails?: string,
  *           contacts?: Array<{ email: string, found_by?: string | null, kind?: string, company_row_id?: number, moved_from?: number | null }>,
  *           contactsFails?: string, cells?: Array<{ value: unknown, row_id?: number, column_key?: string }>, cellsFails?: string,
- *           askFails?: string }} [world]
+ *           askFails?: string, takenBack?: Array<{ lead_id: string, outcome?: string, promote_state?: string }>, takenBackFails?: string,
+ *           takenBackFailsFrom?: number }} [world]
  */
 function heldDb(world = {}) {
   const seen = { index: 0, reads: /** @type {unknown[][]} */ ([]), asked: /** @type {string[][]} */ ([]), own: /** @type {unknown[]} */ ([]),
-    contacts: /** @type {unknown[]} */ ([]), cells: /** @type {unknown[]} */ ([]) };
+    contacts: /** @type {unknown[]} */ ([]), cells: /** @type {unknown[]} */ ([]), takenBack: /** @type {string[][]} */ ([]) };
   return {
     seen,
     query: async (/** @type {string} */ sql, /** @type {any[]} */ params = []) => {
+      if (/\bk\.promote_state = 'added'/.test(sql)) {
+        seen.takenBack.push([...params[0]].sort());
+        if (world.takenBackFails && seen.takenBack.length >= (world.takenBackFailsFrom ?? 1)) throw new Error(world.takenBackFails);
+        const rows = (world.takenBack ?? []).map((k) => ({ lead_id: k.lead_id, outcome: k.outcome ?? RETRACTED_OUTCOME, promote_state: k.promote_state ?? "added" }));
+        const standIn = `(SELECT * FROM jsonb_to_recordset($${params.length + 1}::jsonb) AS x(lead_id uuid, outcome text, promote_state text)) AS k`;
+        return pool.query(sql.replace(/\bFROM enrich_contacts k\b/, `FROM ${standIn}`), [...params, JSON.stringify(rows)]);
+      }
       if (/FROM pg_index/.test(sql)) {
         seen.index++;
         if (world.indexFails) throw new Error(world.indexFails);
@@ -2368,6 +2386,46 @@ async function sameSiteChecks({ add, lead, SETTINGS }) {
     same(cellOwn.seen.cells, ["41"]) && summaryOnly.seen.cells.length === 0 && same(contactsOnly.seen.contacts, ["41"]) && contactsOnly.seen.cells.length === 0 &&
       contactsOnly.r.status === "empty" && nothingRead.seen.cells.length === 0 && onlyKnown.seen.cells.length === 0 && noId.seen.cells.length === 0,
     JSON.stringify({ summaryOnly: summaryOnly.seen, contactsOnly: contactsOnly.seen, cells: [nothingRead.seen.cells, onlyKnown.seen.cells, noId.seen.cells] }));
+
+  // The C8 fix's H1 beside the third lookup: a lead the promotion of a taken-back Facebook contact made holds nothing.
+  const takenAddr = at("site-co", "taken-back");
+  const takenLead = randomUUID();
+  const coLead = leadRow(takenAddr, { lead_id: takenLead });
+  const plainCo = await run({ company: [coLead], site: [A], held: { [A]: lead1 } });
+  const coTaken = await run({ company: [coLead], takenBack: [{ lead_id: takenLead }], site: [takenAddr, A], held: { [takenAddr]: { lead_id: takenLead }, [A]: lead1 } });
+  check("H1 beside the third lookup: a same-company lead made from a Facebook address taken back is left out before the third lookup is decided on, so a row holding nothing else is looked up at its website, where another row's lead holds it (that address never asked about again there); unmarked, the lead holds the row and the website is never read",
+    plainCo.r.value?.email === takenAddr && plainCo.seen.reads.length === 0 && same(plainCo.seen.takenBack, [[takenLead]]) &&
+      coTaken.r.value?.email === A && coTaken.r.value.matched_on === SITE_INBOX_LABEL && coTaken.seen.reads.length === 1 &&
+      same(coTaken.seen.takenBack, [[takenLead], [String(lead1.lead_id)]]) && same(coTaken.seen.asked.at(-1), [A]),
+    JSON.stringify({ plainCo: { r: plainCo.r.value, seen: plainCo.seen }, coTaken: { r: coTaken.r.value ?? coTaken.r, seen: coTaken.seen } }));
+  const siteAddr = at("site", "taken-back-site");
+  const siteLead = randomUUID();
+  const siteTaken = await run({ site: [siteAddr], held: { [siteAddr]: { lead_id: siteLead } }, takenBack: [{ lead_id: siteLead }] });
+  const otherOutcome = await run({ site: [siteAddr], held: { [siteAddr]: { lead_id: siteLead } }, takenBack: [{ lead_id: siteLead, outcome: "Approved" }] });
+  const coNote = await run({ company: [coLead], takenBack: [{ lead_id: takenLead }], index: false });
+  check("... a lead made from a Facebook address taken back among the third lookup's hits holds nothing either (nothing held, the note counting it); a promoted contact not taken back marks nothing; the two lookups' note says what was left out",
+    siteTaken.r.status === "empty" && siteTaken.r.value === undefined && same(siteTaken.seen.takenBack, [[siteLead]]) &&
+      (siteTaken.r.note ?? "").endsWith(`; general inboxes of other rows at ${SITE} in Springfield, IL (a lead made from a Facebook address taken back, not counted)`) &&
+      otherOutcome.r.value?.email === siteAddr && otherOutcome.r.value.matched_on === SITE_INBOX_LABEL &&
+      coNote.r.status === "empty" && (coNote.r.note ?? "").endsWith("; a lead made from a Facebook address taken back left out"),
+    JSON.stringify({ siteTaken: siteTaken.r, otherOutcome: otherOutcome.r.value ?? otherOutcome.r, coNote: coNote.r }));
+  const neverLead = randomUUID();
+  const neverTaken = await run({ company: [leadRow(N, { lead_id: neverLead, listed: true, reason: "made up" })], takenBack: [{ lead_id: neverLead }], site: [A], held: { [A]: lead1 } });
+  check("... a never-contact find is never left out as taken back (not even asked about): the company is left alone, and the website is not read",
+    neverTaken.r.value?.never_contact === true && neverTaken.r.value.email === N && neverTaken.seen.takenBack.length === 0 && neverTaken.seen.reads.length === 0,
+    JSON.stringify({ r: neverTaken.r.value, seen: neverTaken.seen }));
+  const todayNoSite = await run({ site: [A], held: { [A]: lead1 }, index: false });
+  const hitsReadFails = await run({ site: [A], held: { [A]: lead1 }, takenBackFails: "zqx made-up taken-back read failure" });
+  let firstReadFails = null;
+  try {
+    await run({ company: [coLead], takenBackFails: "zqx made-up first read failure" });
+  } catch (e) {
+    firstReadFails = /** @type {Error} */ (e);
+  }
+  check("F1 (H1): the read of the taken-back leads among the third lookup's hits failing gives the other two lookups' answer with \"domain lookup skipped: <why>\" in the note, never an error; the same read over the two lookups' own finds failing is an error, as before the third lookup (the engine tries the row again)",
+    hitsReadFails.r.status === todayNoSite.r.status && hitsReadFails.r.note === `${todayNoSite.r.note}; domain lookup skipped: zqx made-up taken-back read failure` &&
+      !hitsReadFails.r.retryable && firstReadFails?.message === "zqx made-up first read failure",
+    JSON.stringify({ today: todayNoSite.r, hitsReadFails: hitsReadFails.r, first: firstReadFails?.message ?? null }));
 
   // F1: each failure of the lookup leaves the answer of the other two, with a note.
   const failures = [
@@ -2997,8 +3055,9 @@ async function facebookRows({ stored, HIGH, add, rows }) {
         newerOnly.status === "empty" && /its site's pages hold no Facebook page link/.test(newerOnly.note ?? ""),
       JSON.stringify({ both, newerOnly }));
 
-    // The brand-address check on this database's own statements: an address a write-to already put in the General
-    // table for another company row, in Peoria, not finished yet (no contact).
+    // The brand-address check on this database's own statements (rules 2, the C8 fix: holdersOf): an address a write-to
+    // already put in the General table for another company row of the same brand, in Peoria, not finished yet (no
+    // contact).
     const brand = fbMail("info_desk", "brandpending");
     const inboxes = pipelineTables[FBC].inboxes;
     const { rows: [g] } = await pool.query(
@@ -3009,7 +3068,7 @@ async function facebookRows({ stored, HIGH, add, rows }) {
     await pool.query(
       `INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display)
        SELECT $1, kv.key, $2, 'done', to_jsonb(kv.value), left(kv.value, 300) FROM jsonb_each_text($3::jsonb) AS kv`,
-      [g.id, inboxes, JSON.stringify({ general_email: brand, company_row: String(harbor.rowId), city: "Peoria", state: "IL", found_in: "facebook" })]
+      [g.id, inboxes, JSON.stringify({ general_email: brand, company_row: String(harbor.rowId), company: "Zqxfb Shine Cleaning", city: "Peoria", state: "IL", found_in: "facebook" })]
     );
     const brandCheck = (rowId, city, address, db = pool) =>
       FACEBOOK_ACTIONS.facebook_email_check.run({
@@ -3041,8 +3100,8 @@ async function facebookRows({ stored, HIGH, add, rows }) {
     const taken = await brandCheck(searched.rowId, "Springfield", "100 Main St, Springfield, IL 62701", explaining);
     const ownRow = await brandCheck(harbor.rowId, "Springfield", "100 Main St, Springfield, IL 62701");
     const samePlace = await brandCheck(searched.rowId, "Peoria", "1 Oak Ave, Peoria, IL 61602");
-    check("an address another company row in another city already wrote to the General table, not finished yet: rejected as a brand or head-office address; the row that wrote it, and a row in the same city, keep it",
-      taken.value?.verdict === "rejected" && taken.value?.why === `${brand} is already the general email of a company in Peoria, IL: a brand or head-office address` &&
+    check("an address another company row of the brand in another city already wrote to the General table, not finished yet: rejected (another location's address); the row that wrote it, and a row of the brand in the same city, keep it",
+      taken.value?.verdict === "rejected" && taken.value?.why === `${brand} is already the general email of 'Zqxfb Shine Cleaning' (Peoria, IL): another business's or another location's address` &&
         ownRow.value?.verdict === "email" && samePlace.value?.verdict === "email",
       JSON.stringify({ taken: taken.value, ownRow: ownRow.value?.verdict, samePlace: samePlace.value?.verdict }));
     check("... its lookup of those rows goes through 122's trigram index on enrich_rows.search_text, never a scan of enrich_rows or enrich_cells",
@@ -3102,8 +3161,9 @@ async function realWorker() {
       beat.info.keys?.ENRICH_REOON_API_KEY === false && "reoon" in beat.info &&
       beat.info.aiark?.company_slices === 0 && beat.info.optional_keys?.FINDYMAIL_API_KEY === false && typeof beat.info.originals?.default?.total === "number" && typeof beat.info.spend_today?.reoon_checks === "number",
     JSON.stringify(beat?.info ?? null).slice(0, 400));
-  check("... and the Facebook steps (C8): facebook_emails in its capabilities, no AnyAPI key held, AnyAPI's calls and dollars in spend_today, no pause",
-    beat?.info?.capabilities?.includes("facebook_emails") && beat.info.keys?.ANYAPI_API_KEY === false && beat.info.optional_keys?.ANYAPI_API_KEY === false &&
+  check("... and the Facebook steps (C8): facebook_emails and their rules 2 (facebook_rules_v2, the C8 fix) in its capabilities, no AnyAPI key held, AnyAPI's calls and dollars in spend_today, no pause",
+    beat?.info?.capabilities?.includes("facebook_emails") && beat.info.capabilities.includes("facebook_rules_v2") &&
+      beat.info.keys?.ANYAPI_API_KEY === false && beat.info.optional_keys?.ANYAPI_API_KEY === false &&
       typeof beat.info.spend_today?.anyapi_calls === "number" && typeof beat.info.spend_today?.anyapi_usd === "number" && beat.info.anyapi?.paused === null,
     JSON.stringify({ caps: beat?.info?.capabilities, keys: beat?.info?.keys, anyapi: beat?.info?.anyapi }));
   const listsAfter = await listsState();

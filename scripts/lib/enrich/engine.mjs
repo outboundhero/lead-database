@@ -87,6 +87,13 @@
 // review's NF1). A row the worker no longer holds is not claimed: its cell is
 // an error, so no paid step runs on it either.
 //
+// A run condition no longer met: an action may answer instead of the skip
+// (impl.unmet, given the cell as saved, prev, and this pass's values). Only the
+// Facebook write-to does (the C8 fix, pipeline-actions.mjs): when the Facebook
+// check of a row still eligible no longer accepts an address it wrote to the
+// General table, it takes that General row back (facebook-retract.mjs) and its
+// cell reads "Taken back". A switched-off column never gets this far.
+//
 // The 3-month general email rule (C7, migration 164, search-ledger.mjs): on a
 // Companies (pipeline) row the two email searches (C#31, C#32) are recorded
 // against the company (enrich_search_ledger) whenever a provider answers
@@ -130,8 +137,34 @@ export function memoryKey(raw, { model = null } = {}) {
   return key.length > 200 ? `sha256:${createHash("sha256").update(key).digest("hex")}` : key;
 }
 
+/**
+ * An action cell's input hash, as runRow computes it: a column that reads the company's pages (page-read.mjs) hashes
+ * the page reading's version too, so an answer given before the pages were read is asked again; every other column's
+ * hash is its action, config and inputs. Exported for the Facebook re-check (facebook-recheck.mjs), which plans the
+ * very hash the engine would write.
+ *
+ * @param {{ action?: string | null, config?: Record<string, any> | null }} col
+ * @param {Record<string, unknown>} inputs
+ */
+export function cellHash(col, inputs) {
+  return createHash("sha1")
+    .update(stable(readsPages(col) ? [col.action, col.config ?? {}, inputs, PAGE_READ_MEMORY] : [col.action, col.config ?? {}, inputs]))
+    .digest("hex")
+    .slice(0, 24);
+}
+
+/**
+ * The shared memory kind an action column remembers under (its config.memory; a page-reading column's own kind), or
+ * "" for none. Exported for the Facebook re-check, which reads the page reads remembered under it.
+ *
+ * @param {{ action?: string | null, config?: Record<string, any> | null }} col
+ */
+export function memoryKindOf(col) {
+  return text(col.config?.memory) && readsPages(col) ? `${text(col.config?.memory)}_${PAGE_READ_MEMORY}` : text(col.config?.memory);
+}
+
 /** A remembered answer, if one is still fresh (with the client and row that paid for it). */
-async function recall(db, kind, key) {
+export async function recall(db, kind, key) {
   const { rows } = await db.query(
     `SELECT status, value, display, client_tag, row_id, created_at FROM enrich_memory
       WHERE kind = $1 AND key = $2 AND expires_at > now()`,
@@ -397,6 +430,21 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
         continue;
       }
       if (!ok) {
+        // An action may answer for a run condition no longer met instead of the skip (impl.unmet: the Facebook write-to
+        // takes back the General row it wrote when the check no longer accepts its address, pipeline-actions.mjs).
+        let alt = null;
+        if (!err && typeof impl.unmet === "function") {
+          try {
+            alt = await impl.unmet({ inputs: {}, config: col.config ?? {}, row, table, column: col, db, env, settings: config, prev: cells.get(col.key) ?? null, values });
+          } catch (e) {
+            alt = { status: "error", note: msg(e), retryable: true };
+          }
+        }
+        if (alt) {
+          put(col, { ...alt, input_hash: null, runs: 0 });
+          if (alt.status === "error" && alt.retryable && !summary.retryable) summary.retryable = `${col.name ?? col.key}: ${alt.note}`;
+          continue;
+        }
         put(col, { status: "skipped", note: err ? `Run condition could not be evaluated: ${err}` : "Run condition not met" });
         continue;
       }
@@ -442,12 +490,8 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
       continue;
     }
     // A column that reads the company's pages (page-read.mjs) hashes the page reading's version too, so an answer
-    // given before the pages were read is asked again; every other column's hash is what it always was.
-    const pagesRead = readsPages(col);
-    const hash = createHash("sha1")
-      .update(stable(pagesRead ? [col.action, col.config ?? {}, inputs, PAGE_READ_MEMORY] : [col.action, col.config ?? {}, inputs]))
-      .digest("hex")
-      .slice(0, 24);
+    // given before the pages were read is asked again; every other column's hash is what it always was (cellHash).
+    const hash = cellHash(col, inputs);
     const prev = cells.get(col.key);
     // C7: before the cell cache, the email searches keep their saved answer, take the recorded one (or step aside), or
     // search; `searchWhy` is put before the note of a search made on purpose or past the days (search-ledger.mjs).
@@ -471,8 +515,8 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
       continue;
     }
     // Another row, table or client paid for this answer already: reuse it. A page-reading column remembers under
-    // its own kind, so an answer remembered before the pages were read is never reused.
-    const kind = text(col.config?.memory) && pagesRead ? `${text(col.config.memory)}_${PAGE_READ_MEMORY}` : text(col.config?.memory);
+    // its own kind, so an answer remembered before the pages were read is never reused (memoryKindOf).
+    const kind = memoryKindOf(col);
     const rawKey = kind ? text(inputs.memory_key) : "";
     const model = col.action === "ai_web" && col.config?.model_setting ? config.models?.[col.config.model_setting]?.model ?? "" : null;
     const memKey = rawKey ? memoryKey(rawKey, { model }) : "";

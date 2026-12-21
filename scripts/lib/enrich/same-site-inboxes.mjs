@@ -24,7 +24,10 @@
 //   what counts an address that is a lead and not on the never-contact list
 //               (neither is_suppressed nor in suppressed_emails): usable, or
 //               bounced, which held_email searches past and excludes as it
-//               does the other lookups' (option B). A never-contact address
+//               does the other lookups' (option B); never a lead the promotion
+//               of a taken-back Facebook contact made (the C8 fix's review, H1:
+//               company-actions.mjs leaves it out of these hits as it does of
+//               the other two lookups' finds). A never-contact address
 //               found here is left out, so this lookup never sets held_email's
 //               never_contact, which is all the people side reads of it
 //               (safe_to_run, held_people, people_at_company, C#41, C#48,

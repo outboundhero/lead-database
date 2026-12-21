@@ -281,9 +281,13 @@ export const COMPANY_COLUMNS_V2 = Object.freeze([
     config: { ...FACEBOOK_MEMORY.search },
   },
   {
+    // Rules 2 (the C8 fix): the row's phone and own site, which in a result's snippet tie it to the row.
     key: "facebook_page", from: null, kind: "action", action: "facebook_page_pick", flag: [FACEBOOK_FLAG],
     run_if: `${FACEBOOK_ELIGIBLE} && (!!{{facebook_link}}?.url || !!{{facebook_search}})`,
-    inputs: { company: "{{company}}", city: "{{use_city}}", state: "{{use_state}}", link: "{{facebook_link}}", search: "{{facebook_search}}" },
+    inputs: {
+      company: "{{company}}", city: "{{use_city}}", state: "{{use_state}}", link: "{{facebook_link}}", search: "{{facebook_search}}",
+      phone: "{{phone}}", website: "{{website}}", domain: "{{use_domain}}",
+    },
   },
   {
     key: "facebook_page_contact", from: null, kind: "action", action: "anyapi_page_contact", flag: [FACEBOOK_FLAG], key_env: FACEBOOK_KEY_ENV,
@@ -292,9 +296,14 @@ export const COMPANY_COLUMNS_V2 = Object.freeze([
     config: { ...FACEBOOK_MEMORY.page },
   },
   {
+    // Rules 2 (the C8 fix): the chosen office's street (C6 reads it too), the row's website and domain, its source, and
+    // whether its office is the head office (an AI Ark branch row's phone and website are the head office's).
     key: "facebook_email", from: null, kind: "action", action: "facebook_email_check", flag: [FACEBOOK_FLAG],
     run_if: `${FACEBOOK_ELIGIBLE} && (!!{{facebook_page_contact}} || (!!{{facebook_page}} && !{{facebook_page}}?.url))`,
-    inputs: { company: "{{company}}", city: "{{use_city}}", state: "{{use_state}}", phone: "{{phone}}", page: "{{facebook_page}}", contact: "{{facebook_page_contact}}" },
+    inputs: {
+      company: "{{company}}", city: "{{use_city}}", state: "{{use_state}}", phone: "{{phone}}", page: "{{facebook_page}}", contact: "{{facebook_page_contact}}",
+      street: "{{office}}?.office?.street", website: "{{website}}", domain: "{{use_domain}}", source: "{{source}}", hq: "{{office}}?.hq",
+    },
   },
   {
     key: "facebook_email_write_to", from: "C#36", kind: "action", action: "write_to_table", flag: [FACEBOOK_FLAG], name: "Facebook email to General",
@@ -593,12 +602,12 @@ const OURS = {
   facebook_search: {
     name: "Facebook page search", data_type: "json", provider: "AnyAPI",
     description:
-      "C8. Only with no free link and a usable company name (never for no name, a placeholder such as \"N/A\", or only legal words such as \"The Company LLC\": nothing is sent): AnyAPI's google.search for \"<company> <city> <ST> facebook\", at most $0.0009 a call, the first 10 results kept. Needs ANYAPI_API_KEY (without it, skipped and read as empty), and one of the day's AnyAPI calls (none while the cap is 0: it waits). Remembered 90 days for every row and client with the same name, city and state.",
+      "C8. Only with no free link and a usable company name (never for no name, a placeholder such as \"N/A\", or a name with no word of its own: only legal or generic words, such as \"The Company LLC\" or \"The Repair Center\": nothing is sent): AnyAPI's google.search for \"<company> <city> <ST> facebook\", at most $0.0009 a call, the first 10 results kept. Needs ANYAPI_API_KEY (without it, skipped and read as empty), and one of the day's AnyAPI calls (none while the cap is 0: it waits). Remembered 90 days for every row and client with the same name, city and state.",
   },
   facebook_page: {
     name: "Facebook page", data_type: "json", provider: "Free",
     description:
-      "C8. The page to read: the free link, else the first search result that is a Facebook page whose title names the company (and its trade word, when its name has one: \"Johnson Roofing\" is not \"Johnson Plumbing\") and the city followed by its state (\"Springfield, IL\", never \"Springfield Ave\", \"West Springfield\" or another state's). No page, with why, when no result passes.",
+      "C8, rules 2. The page to read: the free link, else the best search result that is a Facebook page (posts and videos skipped) whose title, its place label cut (\"| Springfield IL\"), names the company strictly: every word of its own, abbreviations read out and plurals folded, never inside another word (\"music\" is not in \"Musician\"); a name with one word of its own beside its place may have no word added (\"Zqxfb Group\" is not \"Zqxfb Language Institute\"); its trade word too, when it has one (\"Johnson Roofing\" is not \"Johnson Plumbing\"); or, when the snippet holds the row's phone or own site, most of its words. And the city followed by its state in the title or the snippet, Google's \"Missing:\" note cut (\"Springfield, IL\", never \"Springfield Ave\", \"West Springfield\" or another state's), or for an exact name a part of the title that is the city alone. Exact names first, then the search's order. No page, with why, when no result passes.",
   },
   facebook_page_contact: {
     name: "Facebook page contact", data_type: "json", provider: "AnyAPI",
@@ -608,7 +617,7 @@ const OURS = {
   facebook_email: {
     name: "Facebook email check", data_type: "json", provider: "Free",
     description:
-      "C8. The location check: rejected when the page's name does not name the company (a searched or site-linked page: its trade word too, when the name has one), when its address is another place's (a matching phone passes both), or when a company in another city already has the address as its general email, finished or still in the General checks (a brand or head-office address). Else the address, for the General table, found in facebook.",
+      "C8, rules 2. The location check, in order: a page whose address is in another state or country is rejected; a page at the location's own street in its town (its name sharing a word of the company's own, showing the company's own site, or the row a provider's listing), or with the location's own phone (a local number of the row's state, never a head office's on an AI Ark branch row, a toll-free one or a person-built row's), is accepted; a page whose name does not name the company is rejected (a searched page strictly, as the Facebook page step reads names; a site-linked page by most of its words and its trade word); a searched page showing another business's website, or at another street in the row's town, is rejected; an address must be in the row's city (or, naming no other town, at its street or within a block of it); a page with no address needs a local phone of the row's state, a searched one the location's own area code, and an AI Ark branch row, a brand's location page or a pick placed by its title's city alone needs the page's own address. Then an address another business or location already holds (a lead, a general email, finished or still in the General checks) is rejected unless the holder is at the same street in the town, or names the company in the same place. Else the address, for the General table, found in facebook.",
   },
   people_at_company: { name: "People at the company", data_type: "json", provider: "AI Ark" },
   company_outcome: { name: "Outcome", data_type: "text", formula: COMPANY_OUTCOME_FORMULA, description: "The company's own result. The Companies tab shows what its inboxes and people found when it is listed." },

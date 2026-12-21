@@ -2,7 +2,11 @@
 // (actions.mjs) beside the Clay ones and phase 1's:
 //
 //   write_to_table      free   Clay's "Write to other table": C#36 into General
-//                              inboxes, C#43, C#51, C#58 into People
+//                              inboxes, C#43, C#51, C#58 into People; C#36's
+//                              Facebook instance (C8) also takes back the
+//                              General row it wrote when the check no longer
+//                              accepts its address, and restores one the check
+//                              accepts again (the C8 fix: facebook-retract.mjs)
 //   reoon_verify        Reoon  G#39, P#11 and the AI Ark email check (D8), inside
 //                              the daily-credit rule and the pipeline's daily share
 //   find_emails_in_text free   the named stand-in for C#34's Clay tool (D38)
@@ -50,6 +54,8 @@ import { ensurePipelineTables, PIPELINE_TEMPLATES } from "./templates.mjs";
 import { PEOPLE_WRITERS } from "./people-template.mjs";
 import { anymailFinder, enrichleyVerify, findymailByLinkedin, findymailByName, prospeoByLinkedin, prospeoByName } from "./email-vendors.mjs";
 import { CLAY_TOOL_ACTIONS } from "./clay-tools.mjs";
+import { liveFacebookRowsOf, relistAfterRetraction, restoreFacebookRows, retractFacebookRows } from "./facebook-retract.mjs";
+import { RETRACTED_FOUND_IN } from "./project-contacts.mjs";
 
 const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 
@@ -468,11 +474,75 @@ async function writeToTable({ inputs, config, row, table, column, db, settings }
   const ids = [...new Set([...(w.inserted ?? []), ...(w.existing ?? [])].map(Number))].sort((a, b) => a - b);
   const fresh = (w.inserted ?? []).length;
   const what = kind === "inboxes" ? "inbox row" : "People row";
+  // The Facebook instance (the C8 fix): a General row it took back earlier, whose address the check accepts again, is
+  // restored (its mark back to facebook, the row queued: its projection writes the contact again).
+  let restored = [];
+  if (column?.key === FACEBOOK_WRITE_TO && ids.length) {
+    const inserted = new Set((w.inserted ?? []).map(Number));
+    const old = ids.filter((id) => !inserted.has(id));
+    if (old.length) {
+      const { rows: marked } = await db.query(
+        `SELECT row_id FROM enrich_cells WHERE row_id = ANY($1::bigint[]) AND column_key = 'found_in' AND value #>> '{}' = $2`,
+        [old, RETRACTED_FOUND_IN]
+      );
+      if (marked.length) {
+        const day = new Date().toISOString().slice(0, 10);
+        restored = (await inTx(db, (c) => restoreFacebookRows(c, { generalRowIds: marked.map((r) => r.row_id), day }))).restored;
+      }
+    }
+  }
   return {
     status: "done",
     value: { written: ids.length, rows: ids, capped },
     display: `${ids.length} ${what}${ids.length === 1 ? "" : "s"}`,
-    note: `${fresh} new, ${ids.length - fresh} already written${capped ? `; ${capped} more left out by the cap of ${items.length} a company` : ""}`,
+    note: `${fresh} new, ${ids.length - fresh} already written${restored.length ? ` (${restored.length} taken back before, restored)` : ""}` +
+      `${capped ? `; ${capped} more left out by the cap of ${items.length} a company` : ""}`,
+  };
+}
+
+/** The Facebook write-to's key (C#36's instance, C8: company-template-v2.mjs). */
+export const FACEBOOK_WRITE_TO = "facebook_email_write_to";
+
+/**
+ * The write-to's answer when its run condition is no longer met (engine.mjs impl.unmet), the Facebook instance only
+ * (the C8 fix's live guard): the row's check ran this pass (it is still eligible) and no longer accepts an address,
+ * while this row's Facebook General rows are not taken back. Those rows are found from the General side
+ * (facebook-retract.mjs liveFacebookRowsOf: its Facebook contacts, the rows keyed by this pass's page read and check,
+ * and the cell as saved), never from the cell alone, which a switched-off, errored or waiting pass overwrites (the
+ * C8 fix's review, H2). They are taken back, the listings put right, and the cell reads "Taken back" { written: 0,
+ * rows: [], capped: 0, retracted }. A cell already taken back, with nothing left to take back, is kept as it is.
+ * Anything else (another write-to, a row no longer eligible: a duplicate's General row follows its company's own row,
+ * C6; a switched-off column is never run at all, so switching a client off takes nothing back): null, the engine's
+ * skip. A General row being worked, or a contact a live promotion is importing, leaves the cell in error, tried again.
+ */
+async function writeToUnmet({ column, prev, values, db, row, table }) {
+  if (column?.key !== FACEBOOK_WRITE_TO) return null;
+  const check = values?.facebook_email;
+  if (!check || typeof check !== "object" || check.verdict === "email") return null;
+  const was = prev?.status === "done" && prev.value && typeof prev.value === "object" ? prev.value : null;
+  const saved = Array.isArray(was?.rows) ? was.rows.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];
+  const emails = [values?.facebook_page_contact?.email, check.email].filter((e) => typeof e === "string" && e.includes("@"));
+  const tag = normTag(table?.client_tag);
+  const generalTableId = emails.length && tag ? await targetTable(db, tag, "inboxes") : null;
+  const rows = (await liveFacebookRowsOf(db, { companyRowId: row?.id, generalTableId, emails, ids: saved })).map(Number);
+  if (!rows.length) {
+    return Array.isArray(was?.retracted) && was.retracted.length ? { status: "done", value: was, display: prev.display ?? "Taken back", note: prev.note ?? null } : null;
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  const why = `the Facebook check no longer accepts the address (${text(check.verdict)}: ${text(check.why).slice(0, 300)})`;
+  const r = await inTx(db, (c) => retractFacebookRows(c, { generalRowIds: rows, why, day }));
+  const done = new Set(r.retracted.map(Number));
+  const notFacebook = r.left.filter((x) => /^not a Facebook General row/.test(x.why)).map((x) => Number(x.id));
+  if (r.left.length > notFacebook.length) {
+    return { status: "error", note: `Not taken back yet: ${r.left.map((x) => `row ${x.id} ${x.why}`).join("; ").slice(0, 400)}`, retryable: true };
+  }
+  await relistAfterRetraction(db, { companyRowId: row.id, contacts: r.contacts });
+  const before = Array.isArray(was?.retracted) ? was.retracted.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];
+  return {
+    status: "done",
+    value: { written: 0, rows: [], capped: 0, retracted: [...new Set([...before, ...rows.filter((n) => done.has(n))])].sort((a, b) => a - b) },
+    display: "Taken back",
+    note: `Taken back ${day}: ${why}`,
   };
 }
 
@@ -656,7 +726,7 @@ async function waiting({ config }) {
 }
 
 export const PIPELINE_ACTIONS = {
-  write_to_table: { run: writeToTable, cache: true },
+  write_to_table: { run: writeToTable, cache: true, unmet: writeToUnmet },
   reoon_verify: { run: reoonVerify, cache: true },
   find_emails_in_text: { run: findEmailsInText, cache: false },
   dns_mx: { run: dnsMx, cache: true },

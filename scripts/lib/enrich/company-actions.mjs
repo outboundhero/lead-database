@@ -13,7 +13,9 @@
 //                              already holds: role addresses at its domain, then
 //                              general-inbox leads at the same company and office,
 //                              then (migration 171) a lead another row at the same
-//                              website in the same town found (same-site-inboxes.mjs)
+//                              website in the same town found (same-site-inboxes.mjs);
+//                              never a lead made from a Facebook address taken
+//                              back (C8's fix: facebook-retract.mjs)
 //   company_record      free   the "Duplicate of" step (C6, migration 164,
 //                              company-records.mjs): the company's own row, or
 //                              the row this one is a duplicate of
@@ -34,6 +36,7 @@ import { bareDomain } from "./domain.mjs";
 import { SITE_INBOX_LABEL, sameSiteInboxes } from "./same-site-inboxes.mjs";
 import { CAP_NOT_SET, CAP_REACHED, spendAllowed, VENDOR_SPEND_KINDS } from "./spend.mjs";
 import { anyApiPauseNow, isAnyApiPauseNote, pauseNote } from "./anyapi.mjs";
+import { RETRACTED_OUTCOME } from "./project-contacts.mjs";
 
 const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 const plural = (n, one, many) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
@@ -179,6 +182,41 @@ export const ROLE_ADDRESSES = [
 // copy) ends the search; a bounced one is searched past and never offered again.
 const heldWeight = (r) => (r.listed || r.is_suppressed ? 0 : r.is_bounced ? 3 : r.lead_id ? 1 : 2);
 
+/**
+ * The leads among a lookup's finds that the promotion of a taken-back Facebook contact made (the C8 fix's review, H1:
+ * the contact's outcome RETRACTED_OUTCOME and its promote_state 'added', facebook-retract.mjs), by
+ * enrich_contacts_lead_idx; leads is never written. A never-contact find (on the list, or suppressed) is never asked
+ * about: it still counts. Their lead ids, as text.
+ *
+ * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db
+ * @param {Array<{ lead_id?: unknown, listed?: unknown, is_suppressed?: unknown }>} finds
+ * @returns {Promise<Set<string>>}
+ */
+async function takenBackLeads(db, finds) {
+  const ids = [...new Set(finds.filter((r) => r.lead_id && !r.listed && !r.is_suppressed).map((r) => String(r.lead_id)))];
+  if (!ids.length) return new Set();
+  const { rows } = await db.query(
+    `SELECT DISTINCT k.lead_id::text AS lead_id FROM enrich_contacts k
+      WHERE k.lead_id = ANY($1::uuid[]) AND k.outcome = $2 AND k.promote_state = 'added'`,
+    [ids, RETRACTED_OUTCOME]
+  );
+  return new Set(rows.map((r) => String(r.lead_id)));
+}
+
+/** Takes the finds whose lead is one of `ids` (never a never-contact one) out of `found`; their addresses, lower case. */
+function dropLeads(found, ids) {
+  const out = [];
+  if (!ids.size) return out;
+  for (let i = found.length - 1; i >= 0; i--) {
+    const r = found[i];
+    if (ids.has(String(r.lead_id)) && !r.listed && !r.is_suppressed) {
+      out.push(String(r.email).toLowerCase());
+      found.splice(i, 1);
+    }
+  }
+  return out;
+}
+
 async function heldGeneralEmail({ inputs, row, db }) {
   const domain = bareDomain(inputs.domain);
   const company = companyAsHeld(inputs.company);
@@ -211,17 +249,38 @@ async function heldGeneralEmail({ inputs, row, db }) {
     );
     for (const r of rows) if (!found.some((f) => f.email === r.email)) found.push({ ...r, matched_on: "general inbox at the company" });
   }
+  // A lead the promotion of a taken-back Facebook address made (the C8 fix's review, H1) is left out of the two lookups'
+  // finds before the third is decided on: the address was never this company's, so the lead made under its name holds
+  // nothing for it, and finding it here would list the address again. A row whose only find it was holds nothing, so
+  // its website is looked up next. The never-contact list still counts.
+  const takenBack = await takenBackLeads(db, found);
+  const leftOut = dropLeads(found, takenBack);
+  if (takenBack.size) looked.push(`${takenBack.size === 1 ? "a lead" : `${takenBack.size} leads`} made from a Facebook address taken back left out`);
   // Then a lead another row at the same website in this town found (migration 171, same-site-inboxes.mjs), only while
   // the two lookups above hold nothing usable and nothing never-contact: a row held today keeps its address, and the
-  // read is spared. Its hits come last, so a tie keeps theirs. It never throws: a failure keeps their answer, and the
-  // note says the lookup was skipped and why.
+  // read is spared. Its hits come last, so a tie keeps theirs, and a lead made from a Facebook address taken back is
+  // left out of them too (never asked about again when the two lookups left it out). It never throws: a failure, the
+  // read of the taken-back leads among its hits included, keeps their answer, and the note says the lookup was skipped
+  // and why.
   let skipped = null;
   if (domain && !FREE_MAIL.has(domain) && city && state && found.every((r) => heldWeight(r) === 3)) {
-    const known = new Set(found.map((r) => String(r.email).toLowerCase()));
+    const known = new Set([...found.map((r) => String(r.email).toLowerCase()), ...leftOut]);
     const site = await sameSiteInboxes(db, { domain, city, state, country, rowId: row?.id, known });
-    if (site.looked) looked.push(site.looked);
-    for (const r of site.hits) found.push({ ...r, matched_on: roles.includes(r.email) ? "role address" : SITE_INBOX_LABEL });
+    let { hits, looked: siteLooked } = site;
     skipped = site.skipped;
+    if (hits.length) {
+      try {
+        const ids = await takenBackLeads(db, hits);
+        hits = hits.filter((r) => !ids.has(String(r.lead_id)));
+        if (ids.size && siteLooked) siteLooked += ` (${ids.size === 1 ? "a lead" : `${ids.size} leads`} made from a Facebook address taken back, not counted)`;
+      } catch (e) {
+        hits = [];
+        siteLooked = null;
+        skipped = text(/** @type {any} */ (e)?.message).slice(0, 200) || "an unknown error";
+      }
+    }
+    if (siteLooked) looked.push(siteLooked);
+    for (const r of hits) found.push({ ...r, matched_on: roles.includes(r.email) ? "role address" : SITE_INBOX_LABEL });
   }
   const also = skipped ? `; domain lookup skipped: ${skipped}` : "";
   if (!found.length) {

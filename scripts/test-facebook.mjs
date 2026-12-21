@@ -18,6 +18,20 @@
 //       another word, another business sharing a word but not the trade,
 //       another town built on the city's name, a state outside the US, West
 //       Virginia read as Virginia
+//   F1b. rules 2 (the C8 fix, 2026-12-22): one case per cause of the pilot's
+//       page review, each one the rules before it decided wrongly: the search
+//       pick's name (a one-word name, every word of its own, the place label,
+//       "Musician", "with", ranking, posts, a name with no word of its own,
+//       the snippet's phone, "AC", another business's website), Google's
+//       "Missing:" note, an empty address and its phone's place, a phone match
+//       against another state's address or a toll-free number, the holders, a
+//       practice's street, an AI Ark branch row, a brand's location page, and
+//       the row's own listing; and the review of the fix: a block away in
+//       another town (H3), a holder that must name the company and the page's
+//       name read only for a page the location's signals tie (M3), a street's
+//       direction and name, a mall's page at its tenant's street and a
+//       provider's listing (M4), a franchise's searched page of another area
+//       code (M5), a row whose source is not known (L1), the nits
 //   F2. the adapter (anyapi.mjs) against the stand-in: the request, the price
 //       caps, the Idempotency-Key, a 429 waited out with one call taken, a 409
 //       then a replay, a refused link, the key refused and the balance (a 402
@@ -31,19 +45,35 @@
 //       site's link preferred to a later one that found none, the search path
 //       to a written address, each rejection's outcome, the shared memory
 //       across clients and queries, an unknown switch read as off, and C#36's
-//       instance
+//       instance; rules 2's inputs compiled and read (a row accepted at its
+//       street, another state's page rejected, a local phone with no address),
+//       and a table not yet recompiled judged stricter, never looser
+//   F4. the re-check (facebook-recheck.mjs planRow) on made-up rows: unchanged,
+//       taken back (each kind), a new acceptance and --no-new, a wait with
+//       AnyAPI's cap words, a page from memory, rows left, a row no longer
+//       eligible, the holders and two rows of one address in a pass, a second
+//       run, a row whose Facebook cells a switched-off or errored pass cleared
+//       (read from its General rows, judged from its free link and the memory:
+//       the review's H2), an acceptance applied with --no-new written later
+//       (M2), a table not recompiled, the counts; no vendor call (the guard),
+//       AnyAPI's key refused, and the waiting sweep keeping a row at a cap of 0
 
 import { checker } from "./fixtures/test-support.mjs";
 import { ANYAPI_TEST_KEY, createAnyApiStandin, madeUpWorld } from "./fixtures/anyapi-standin.mjs";
 import {
-  addressPlace, addressState, checkPage, cityIn, distinctive, facebookLinksIn, nameMatches, nameScore, namesCompany, namesTrade, normFb, pageKey,
-  rulePick, samePhone, sharesName, stateCode, tokens,
+  addressPlace, addressState, checkPage, cityIn, cleanSnippet, distinctive, emailSite, facebookLinksIn, hasWord, holderVerdict, holderWords, isBranchRow,
+  locationPage, nameMatches, nameScore, namesCompany, namesEachOther, namesTrade, nameWords, normFb, ownSite, ownWords, pageKey, phoneRegion, providerListing,
+  relatedNames, relaxedName, sharesOwnWord,
+  resultKind, rowPhoneIsLocation, rulePick, samePhone, sharesName, stateCode, strictName, stripLabel, tokens,
 } from "./lib/enrich/facebook.mjs";
+import { streetCompare } from "./lib/enrich/company-street.mjs";
 import {
   ANYAPI_APIS, ANYAPI_PAUSE_MS, anyApiInfo, anyApiPauseNow, anyApiRateLimited, anyApiRun, idempotencyKey, isAnyApiPauseNote, resetAnyApi,
   setAnyApiDeps,
 } from "./lib/enrich/anyapi.mjs";
-import { FACEBOOK_ACTIONS, setFacebookDeps } from "./lib/enrich/facebook-actions.mjs";
+import { FACEBOOK_ACTIONS, searchableName, setFacebookDeps } from "./lib/enrich/facebook-actions.mjs";
+import { countPlans, hasRules2Inputs, installFetchGuard, keyRefusal, planRow } from "./lib/enrich/facebook-recheck.mjs";
+import { requeueWaitingTemplateRows } from "./lib/enrich/company-actions.mjs";
 import { setRateLimitDeps } from "./lib/enrich/http.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
 import { flagOn, settingsFrom } from "./lib/enrich/settings.mjs";
@@ -63,7 +93,22 @@ const KEY = ANYAPI_TEST_KEY;
 
 // ── Stand-ins: the network, the clock, the waits ────────────────────────────
 
-let standin = createAnyApiStandin({ world: madeUpWorld() });
+/** The made-up world, with rules 2's places in Springfield, IL (F3). */
+function fbWorld() {
+  const w = madeUpWorld();
+  const link = (slug) => `https://www.facebook.com/${slug}/`;
+  Object.assign(w.searches, {
+    "zqxfb box co springfield il facebook": [{ title: "Zqxfb Box Co - Springfield, IL | Facebook", link: link("zqxfb.box.co"), snippet: "Zqxfb Box Co, Springfield, IL." }],
+    "zqxfb local bakery springfield il facebook": [{ title: "Zqxfb Local Bakery | Springfield IL", link: link("zqxfb.local.bakery"), snippet: "Zqxfb Local Bakery. Springfield, IL" }],
+  });
+  Object.assign(w.pages, {
+    "slug:zqxfb.ent.springfield": { title: "Zqxfb Ear Clinic", email: "hello@zqxfb-ent.example", phone: "(217) 555-0101", address: "120 Zqxfb Road, Springfield, IL 62701" },
+    "slug:zqxfb.box.co": { title: "Zqxfb Box Co", email: "hi@zqxfb-box.example", phone: "(804) 555-0100", address: "512 Qwert St, Richmond, VA 23219" },
+    "slug:zqxfb.local.bakery": { title: "Zqxfb Local Bakery", email: "hi@zqxfb-local-bakery.example", phone: "(217) 555-0123", address: "" },
+  });
+  return w;
+}
+let standin = createAnyApiStandin({ world: fbWorld() });
 let refused = 0;
 globalThis.fetch = async (input, init = {}) => {
   const r = await standin.fetch(input, init);
@@ -77,7 +122,7 @@ let slept = [];
 setRateLimitDeps({ sleep: async (ms) => { slept.push(ms); }, random: () => 0 });
 /** A fresh stand-in (its world unless given), no pause, no waits. */
 function fresh(cfg = {}) {
-  standin = createAnyApiStandin({ world: madeUpWorld(), ...cfg });
+  standin = createAnyApiStandin({ world: fbWorld(), ...cfg });
   resetAnyApi();
   slept = [];
   NOW = Date.parse("2026-12-18T12:00:00Z");
@@ -85,10 +130,10 @@ function fresh(cfg = {}) {
 
 /**
  * A database that answers the steps' statements: the shared memory, the day's AnyAPI calls (room as given) and
- * dollars, the lost-send count, the run records (the site links), a general contact with the same address, and the
- * write-to's own statements.
+ * dollars, the lost-send count, the run records (the site links), the address's holders (rules 2's holdersOf: rows of
+ * kind own, lead, contact or general, as given), and the write-to's own statements.
  */
-function fakeDb({ room = 1000, lost = 0, contact = null } = {}) {
+function fakeDb({ room = 1000, lost = 0, holders = null } = {}) {
   const db = {
     memory: new Map(),
     runs: [],
@@ -122,7 +167,7 @@ function fakeDb({ room = 1000, lost = 0, contact = null } = {}) {
         const r = [...mine].reverse().sort((a, b) => Number(b.request.pages.facebook.length > 0) - Number(a.request.pages.facebook.length > 0))[0];
         return { rows: r ? [{ column_key: r.column_key, links: r.request.pages.facebook }] : [] };
       }
-      if (/FROM enrich_contacts/.test(sql)) return { rows: [contact ? contact(params) : { own: false, other: null }] };
+      if (/'own'::text AS kind/.test(sql)) return { rows: holders ? holders(params) : [] };
       if (/SELECT id FROM enrich_tables/.test(sql)) return { rows: [{ id: "00000000-0000-4000-8000-00000000c8c8" }] };
       if (/INSERT INTO enrich_sources/.test(sql)) return { rows: [{ id: "00000000-0000-4000-8000-0000000005c8" }] };
       if (/jsonb_to_recordset\(\$3::jsonb\) AS x\(row_key text, search text, cells jsonb\)/.test(sql)) {
@@ -187,11 +232,13 @@ check("an address's state and place: the code before a ZIP or at the end, else a
 check("phones match on their last 10 digits", samePhone("+1 (217) 555-0142", "217.555.0142") && !samePhone("555-0142", "555-0142") && !samePhone("", ""));
 
 const world = madeUpWorld();
-const ctxA = { company: "Zqxfb Shine Cleaning", city: "Northfield", state: "IL" };
+// A Google Maps row (rules 2: a row whose source is not known never passes a page on its phone).
+const ctxA = { company: "Zqxfb Shine Cleaning", city: "Northfield", state: "IL", source: "Google Maps" };
 const resultsA = world.searches["zqxfb shine cleaning northfield il facebook"].map((r, i) => ({ position: i + 1, ...r }));
 const pickA = rulePick({ ...ctxA, results: resultsA });
 check("the rule over the results: the first page that names the company and 'Northfield, IL' (result 3), never the brand page nor another city's",
-  pickA.url === fb("zqxfb.shine.northfield") && "position" in pickA && pickA.position === 3 && /^Search result 3 of 6: its title names the company and 'Northfield, IL'$/.test(pickA.why),
+  pickA.url === fb("zqxfb.shine.northfield") && "position" in pickA && pickA.position === 3 && /^Search result 3 of 6: its title is the company's name, and it names 'Northfield, IL'$/.test(pickA.why) &&
+    "exact" in pickA && pickA.exact === true && pickA.place === "title" && pickA.rules === 2,
   JSON.stringify(pickA));
 const noPick = rulePick({ company: "Zqxfb Harbor Janitorial", city: "Eastport", state: "IL", results: world.searches["zqxfb harbor janitorial eastport il facebook"] });
 check("... none passing: no page, the why counting what it saw",
@@ -200,11 +247,11 @@ const repeated = rulePick({
   ...ctxA,
   results: [
     { position: 1, title: "Zqxfb Shine Cleaning | Facebook", link: fb("zqxfb.shine.northfield"), snippet: "Welcome." },
-    { position: 2, title: "Zqxfb Shine Cleaning - Northfield, IL", link: `${fb("zqxfb.shine.northfield")}posts/1`, snippet: "" },
+    { position: 2, title: "Zqxfb Shine Cleaning - Northfield, IL", link: `${fb("zqxfb.shine.northfield")}photos/`, snippet: "" },
     { position: 3, title: "Share", link: "https://www.facebook.com/sharer/sharer.php?u=x", snippet: "" },
   ],
 });
-check("... a page already seen in an earlier result is not looked at again; a share link is not a page",
+check("... a page already seen in an earlier result is not looked at again (its photos are the page); a share link is not a page",
   repeated.url === null && repeated.why === "2 Facebook links in the results: 1 names the company but not 'Northfield, IL', 1 is not a page", repeated.why);
 check("... no results, and results with no Facebook link",
   rulePick({ ...ctxA, results: [] }).why === "The search found nothing" &&
@@ -230,16 +277,16 @@ check("... a search's page that names the company and its place: the address, lo
 const otherBiz = verdict(page("search"), { ...good, title: "Unrelated Bakery" });
 const otherBizListing = verdict(page("listing"), { ...good, title: "Zqxfb Bakery" });
 check("... not this business: a search's page must name the company (60%); a listing's need only share a word; a matching phone passes",
-  otherBiz.verdict === "rejected" && otherBiz.why === "The page's name ('Unrelated Bakery') does not name the company ('Zqxfb Shine Cleaning')" &&
+  otherBiz.verdict === "rejected" && otherBiz.why.startsWith("The page's name ('Unrelated Bakery') does not name the company ('Zqxfb Shine Cleaning')") &&
     otherBizListing.verdict === "email" && verdict(page("search"), { ...good, title: "Unrelated Bakery" }, "217-555-0142").verdict === "email",
   JSON.stringify({ otherBiz, otherBizListing }));
 const elsewhere = verdict(page("search"), { ...good, address: "9 Elm St, Southfield, IL 60094" });
 const listingElsewhere = verdict(page("listing"), { ...good, address: "9 Elm St, Southfield, IL 60094" });
 const listingOtherState = verdict(page("redirect"), { ...good, address: "9 Elm St, Northfield, MN 55057" });
-check("... another place's page: a search's page whose address and title don't name 'Northfield, IL'; a listing's only for another state; no address passes",
+check("... another place's page: a search's page whose address and title don't name 'Northfield, IL'; a listing's only for another state; no address passes with the location's own area code",
   elsewhere.verdict === "rejected" && elsewhere.why === "The page's address is in Southfield, IL, not Northfield, IL: another location's page" &&
     listingElsewhere.verdict === "email" && listingOtherState.verdict === "rejected" && listingOtherState.why === "The page's address is in MN, not Northfield, IL" &&
-    verdict(page("search"), { ...good, address: "" }).verdict === "email" && verdict(page("search"), { ...good, address: "9 Elm St, Southfield, IL" }, "2175550142").verdict === "email",
+    verdict(page("search"), { ...good, address: "" }, "(217) 555-0100").verdict === "email" && verdict(page("search"), { ...good, address: "9 Elm St, Southfield, IL" }, "2175550142").verdict === "email",
   JSON.stringify({ elsewhere, listingElsewhere, listingOtherState }));
 
 // The review's tightening (2026-12-18). Links that are no page: other hosts, scripts, API versions, names too short.
@@ -285,11 +332,14 @@ check("... words that only say how a business is set up are no trade: Zqxfb Serv
   namesCompany("Zqxfb Services LLC", "Zqxfb Cleaning Co. - Springfield, IL") && namesCompany("Zqxfb Group", "Zqxfb Realty - Springfield, IL") &&
     namesCompany("Zqxfb Enterprises Inc", "Zqxfb Cleaning - Springfield, IL") && namesCompany("Zqxfb Solutions", "Zqxfb Janitorial | Springfield, IL") &&
     namesCompany("Zqxfb & Associates", "Zqxfb Law Office - Springfield, IL") && namesCompany("Zqxfb Commercial Cleaning", "Zqxfb Cleaning - Springfield, IL") &&
-    !namesCompany("Zqxfb Commercial Cleaning", "Zqxfb Commercial Roofing - Springfield, IL") &&
-    rulePick({ company: "Zqxfb Services LLC", city: "Springfield", state: "IL", results: [
-      { position: 1, title: "Zqxfb Cleaning Co. - Springfield, IL | Facebook", link: fb("zqxfb.cleaning.co"), snippet: "Springfield, IL." },
-    ] }).url === fb("zqxfb.cleaning.co"),
+    !namesCompany("Zqxfb Commercial Cleaning", "Zqxfb Commercial Roofing - Springfield, IL"),
   "");
+const servicesPick = rulePick({ company: "Zqxfb Services LLC", city: "Springfield", state: "IL", results: [
+  { position: 1, title: "Zqxfb Cleaning Co. - Springfield, IL | Facebook", link: fb("zqxfb.cleaning.co"), snippet: "Springfield, IL." },
+] });
+check("... but rules 2's search pick no longer takes it (a one-word name may have no word added): a site-linked page still names it (namesCompany), a searched one does not",
+  servicesPick.url === null && /1 does not name the company/.test(servicesPick.why) && namesCompany("Zqxfb Services LLC", "Zqxfb Cleaning Co. - Springfield, IL"),
+  JSON.stringify(servicesPick));
 const roofer = { position: 1, title: "Springfield Roofing & Gutters - Springfield, IL | Facebook", link: fb("springfieldroofing.zqxfb"), snippet: "Roofs and gutters in Springfield, IL." };
 const plumber = { position: 2, title: "Springfield Plumbing Co. | Facebook", link: fb("springfieldplumbing.zqxfb"), snippet: "Springfield Plumbing Co., Springfield, IL. Plumbing since 1990." };
 const plumberPick = rulePick({ company: "Springfield Plumbing", city: "Springfield", state: "IL", results: [roofer, plumber] });
@@ -316,8 +366,8 @@ const westRead = checkPage({
   company: "Zqxfb Cleaning", city: "Springfield", state: "MA", phone: "", page: { url: westPage.link, source: "search" },
   contact: { found: true, title: "Zqxfb Cleaning - West Springfield", email: "westspringfield@zqxfb-cleaning.example", address: "100 Elm St, West Springfield, MA 01089" },
 });
-check("... the rule takes Springfield's page (result 2), not West Springfield's (result 1); West Springfield's page, read, is another location's",
-  springPick.url === fb("zqxfb.cleaning.springfield") && westRead.verdict === "rejected" && /another location's page/.test(westRead.why),
+check("... the rule takes Springfield's page (result 2), not West Springfield's (result 1); West Springfield's page, read, is rejected (rules 2: its name adds the other town to a one-word name)",
+  springPick.url === fb("zqxfb.cleaning.springfield") && westRead.verdict === "rejected" && /West Springfield|another location's page/.test(westRead.why),
   JSON.stringify({ springPick, westRead }));
 check("a state outside the US is matched as written: Vancouver, BC is not Vancouver, WA; London, ON is not a London Rd in Sarnia, ON",
   !cityIn("Vancouver", "Zqxfb Plumbing - Vancouver, WA | Facebook", "BC") && cityIn("Vancouver", "Zqxfb Plumbing - Vancouver, BC | Facebook", "BC") &&
@@ -347,6 +397,256 @@ check("West Virginia is WV, never VA, either way: a WV row's own page spelling i
   addressState("123 Main St, Charleston, West Virginia 25301") === "WV" && addressState("900 E Main St, Richmond, Virginia 23219") === "VA" &&
     wvOwn.verdict === "email" && vaRow.verdict === "rejected" && vaRow.why === "The page's address is in WV, not Richmond, VA",
   JSON.stringify({ wvOwn, vaRow }));
+
+// ── F1b. Rules 2 (the C8 fix): one case per cause of the pilot's page review ──
+section("F1b. Rules 2 (the C8 fix, 2026-12-22): one case per cause of the pilot's page review");
+const SPR = { city: "Springfield", state: "IL" };
+const pickOf = (company, results, extra = {}) => rulePick({ company, ...SPR, results: results.map((r, i) => ({ position: i + 1, snippet: "", ...r })), ...extra });
+const r1 = (title, slug, snippet = "") => ({ title, link: fb(slug), snippet });
+
+// Cause 1: the search pick's name match.
+check("cause 1, name words: connectors and person titles out, abbreviations read out, plurals folded; a word is never found inside another",
+  same(nameWords("Music with Zqxfb, MD"), ["music", "zqxfb"]) && same(nameWords("Zqxfb AC Svcs"), ["zqxfb", "air", "conditioning", "service"]) &&
+    same(nameWords("Zqxfb Bros Blinds & Shades"), ["zqxfb", "brother", "blind", "shade"]) && same(nameWords("Zqxfb Bakeries"), ["zqxfb", "bakery"]) &&
+    hasWord("qwertzqxfb", ["qwert", "zqxfb"], ["qwertzqxfb"]) && hasWord("shine", ["zqxfbshine"], ["zqxfb", "shine"]) &&
+    !hasWord("music", ["qwert", "musician"], ["zqxfb", "music"]) && !hasWord("rose", ["primrose"], ["rose", "florist"]),
+  JSON.stringify([nameWords("Music with Zqxfb, MD"), nameWords("Zqxfb AC Svcs")]));
+check("cause 1, the place label cut: '| City ST', 'City ST - ', '/City', '(@handle)', '- Facebook'; a name with its place in one part is no label; never the only part",
+  stripLabel("Qwerty Ice Cream | Springfield IL", "Springfield", "IL") === "Qwerty Ice Cream" &&
+    stripLabel("Springfield IL - The Zqxfb Experience", "Springfield", "IL") === "The Zqxfb Experience" &&
+    stripLabel("Zqxfb Movers/Springfield", "Springfield", "IL") === "Zqxfb Movers" &&
+    stripLabel("Qwert Zqxfb - Musician (@qz)", "Springfield", "IL") === "Qwert Zqxfb Musician" &&
+    stripLabel("Zqxfb Shine | Facebook", "Springfield", "IL") === "Zqxfb Shine" &&
+    stripLabel("Zqxfb Park, Springfield, Il - Home", "Springfield", "IL") === "Zqxfb Park, Springfield, Il Home" &&
+    stripLabel("Springfield, IL", "Springfield", "IL") === "Springfield, IL",
+  JSON.stringify([stripLabel("Zqxfb Park, Springfield, Il - Home", "Springfield", "IL")]));
+const oneWord = pickOf("Zqxfb Group", [r1("Zqxfb Language Institute | Springfield IL", "zqxfb.language")]);
+const oneWordOk = pickOf("Zqxfb Group", [r1("Zqxfb | Springfield IL", "zqxfb.group")]);
+check("cause 1, a one-word name: another business adding words to it is not taken ('Zqxfb Language Institute' for 'Zqxfb Group'; before: picked on its one word); the exact name is",
+  oneWord.url === null && strictName("Zqxfb Group", "Zqxfb Language Institute | Springfield IL", "Springfield", "IL").why === "a one-word name, and the page adds language, institute" &&
+    oneWordOk.url === fb("zqxfb.group") && "exact" in oneWordOk && oneWordOk.exact === true,
+  JSON.stringify({ oneWord, oneWordOk }));
+const twoOfThree = pickOf("Zqxfb Animal Hospital", [r1("South Qwert Animal Hospital | Springfield IL", "southqwert.animal")]);
+const labelWord = pickOf("Springfield Ice Cream", [r1("Qwerty Corner Ice Cream | Springfield IL", "qwerty.corner")]);
+check("cause 1, every word of its own: 2 of 3 is not the company ('South Qwert Animal Hospital' for 'Zqxfb Animal Hospital'); the title's city label never gives the name its city word ('Qwerty Corner Ice Cream | Springfield IL' for 'Springfield Ice Cream')",
+  twoOfThree.url === null && labelWord.url === null && strictName("Springfield Ice Cream", "Qwerty Corner Ice Cream | Springfield IL", "Springfield", "IL").why === "2 of its 3 words",
+  JSON.stringify({ twoOfThree, labelWord }));
+const musician = pickOf("Zqxfb Music", [r1("Qwert Zqxfb - Musician (@qz)", "qwert.zqxfb", "Qwert Zqxfb. Musician in Springfield, IL.")]);
+const withName = pickOf("Music with Zqxfb", [r1("Zqxfb Music Studio | Springfield IL", "zqxfb.music.studio")]);
+check("cause 1, 'music' is not in 'Musician' (before: picked); 'with' is no word of the name, so 'Music with Zqxfb' takes 'Zqxfb Music Studio'",
+  musician.url === null && withName.url === fb("zqxfb.music.studio") && "exact" in withName && withName.exact === false,
+  JSON.stringify({ musician, withName }));
+const ranked = pickOf("Zqxfb Blinds", [r1("Springfield Zqxfb Blinds | Springfield IL", "springfield.zqxfb.blinds"), r1("Zqxfb Blinds | Springfield IL", "zqxfb.blinds")]);
+check("cause 1, ranking: the exact name (result 2) before an earlier result that adds a word (result 1; before: the first that passed)",
+  ranked.url === fb("zqxfb.blinds") && "position" in ranked && ranked.position === 2, JSON.stringify(ranked));
+const posts = pickOf("Zqxfb Shine", [
+  { title: "Come see our new detailing packages this weekend", link: `${fb("zqxfbshine")}posts/123456789`, snippet: "Springfield, IL" },
+  r1("Zqxfb Shine | Springfield IL", "zqxfbshine"),
+]);
+check("cause 1, a post or a video is skipped and never hides its page's own result (before: the post took the page's key, so no page)",
+  posts.url === fb("zqxfbshine") && "position" in posts && posts.position === 2 && resultKind(`${fb("zqxfbshine")}videos/1`) === "post" &&
+    resultKind(`${fb("zqxfbshine")}photos/`) === "page" && resultKind(`${fb("zqxfbshine")}about/`) === "page" &&
+    resultKind("https://www.facebook.com/public/Zqxfb-Shine") === "notpage" && resultKind("https://www.facebook.com/p/Zqxfb-Shine-100012345678/reels/") === "post",
+  JSON.stringify(posts));
+const center = pickOf("The Repair Center", [r1("Qwert Repair Center | Springfield IL", "qwert.repair.center")]);
+check("cause 1, a name with no word of its own ('The Repair Center', 'Plumbing Services Co') is never searched and no result can name it (before: its generic words did)",
+  center.url === null && /has no word of its own/.test(center.why) && !searchableName("The Repair Center") && !searchableName("Plumbing Services Co") &&
+    searchableName("Zqxfb Plumbing") && same(ownWords("The Repair Center"), []),
+  JSON.stringify(center));
+const bySnippet = pickOf("Zqxfb Color Printing", [r1("Zqxfb Color | Springfield IL", "zqxfb.color", "Zqxfb Color, Springfield, IL. Call (217) 555-0142.")], { phone: "+1 217-555-0142" });
+const noSnippet = pickOf("Zqxfb Color Printing", [r1("Zqxfb Color | Springfield IL", "zqxfb.color", "Zqxfb Color, Springfield, IL.")], { phone: "+1 217-555-0142" });
+const ac = pickOf("Zqxfb AC", [r1("Zqxfb Air Conditioning | Springfield IL", "zqxfb.air")]);
+check("cause 1, the row's own phone in a snippet relaxes the name (most of its words); without it 2 of 3 is not enough; 'AC' reads 'air conditioning' (before: no page)",
+  bySnippet.url === fb("zqxfb.color") && /its snippet holds the row's phone or site/.test(bySnippet.why) && noSnippet.url === null && ac.url === fb("zqxfb.air") &&
+    relaxedName("Zqxfb Color Printing", "Zqxfb Color", "Springfield", "IL") && !relaxedName("Springfield Civic Center", "City of Springfield Government", "Springfield", "IL"),
+  JSON.stringify({ bySnippet, noSnippet, ac }));
+const cityPart = pickOf("Zqxfb Movers", [r1("Zqxfb Movers/Springfield", "zqxfb.movers.springfield")]);
+check("cause 1, an exact name whose title names the row's city alone in a part ('Zqxfb Movers/Springfield') is placed by it, marked city-part",
+  cityPart.url === fb("zqxfb.movers.springfield") && "place" in cityPart && cityPart.place === "city-part", JSON.stringify(cityPart));
+const SITE = { company: "Zqxfb Shine", ...SPR, phone: "", website: "https://zqxfb-shine.example/", domain: "zqxfb-shine.example", source: "Google Maps" };
+const conflictPage = { url: fb("zqxfb.shine.wash"), source: "search", title: "Zqxfb Shine Car Wash | Springfield IL" };
+const conflict = checkPage({ ...SITE, page: conflictPage, contact: { found: true, title: "Zqxfb Shine Car Wash", email: "wash@qwert-wash.example", website: "https://qwert-wash.example/", address: "9 Qwert Ave, Springfield, IL 62701" } });
+const sameSite = checkPage({ ...SITE, page: conflictPage, contact: { found: true, title: "Zqxfb Shine Car Wash", email: "hi@zqxfb-shine.example", website: "https://qwert-wash.example/", address: "9 Qwert Ave, Springfield, IL 62701" } });
+check("cause 1, a searched page showing another business's website (its email not at the row's own site either) is rejected (before: accepted on its name and town); its email at the row's site keeps it",
+  conflict.verdict === "rejected" && conflict.why === "The page's website (qwert-wash.example) is another business's: the company's own site is zqxfb-shine.example" &&
+    sameSite.verdict === "email" && ownSite("https://www.yelp.com/biz/zqxfb") === null && ownSite("N/A") === null && ownSite("https://shop.zqxfb-shine.example/x") === "zqxfb-shine.example" &&
+    emailSite("hi@mail.zqxfb-shine.example") === "zqxfb-shine.example",
+  JSON.stringify({ conflict, sameSite }));
+
+// Cause 2: Google's "Missing:" note.
+check("cause 2, Google's 'Missing:' and 'Must include:' notes are cut from a snippet, invisible marks and all",
+  cleanSnippet("78 followers. We do residential wiring. · Missing: Springfield \u200eIL") === "78 followers. We do residential wiring. ·" &&
+    cleanSnippet("Zqxfb. Must include: Springfield") === "Zqxfb." && cleanSnippet("Missing: Springfield IL") === "" &&
+    cleanSnippet("Zqxfb Shine, Springfield, IL.") === "Zqxfb Shine, Springfield, IL.",
+  cleanSnippet("78 followers. · Missing: Springfield \u200eIL"));
+const missing = pickOf("Zqxfb Electric", [r1("Zqxfb Electric LLC (@zqxfbelectric)", "zqxfbelectric", "78 followers. We do residential wiring. · Missing: Springfield \u200eIL")]);
+check("cause 2, a result placed only by that note is not taken (before: read as Springfield, IL)", missing.url === null && /names the company but not 'Springfield, IL'/.test(missing.why), JSON.stringify(missing));
+
+// Cause 3: an empty address.
+const sitePage = { url: fb("zqxfb.shine"), source: "site" };
+const noAddr = (phone) => checkPage({ ...SITE, page: sitePage, contact: { found: true, title: "Zqxfb Shine", email: "hi@zqxfb-shine.example", phone, address: "" } });
+const local = noAddr("(217) 555-0142");
+const other = noAddr("(209) 555-0100");
+const tollFree = noAddr("(800) 555-0100");
+const none = noAddr("");
+const foreign = noAddr("+52 33 5555 0100");
+check("cause 3, a page with no address needs a local phone of the row's state: an IL number accepted; a California, toll-free, foreign or missing phone rejected (before: all accepted)",
+  local.verdict === "email" && local.why === "no address, and its phone is a local IL number" &&
+    other.verdict === "rejected" && other.why === "No address, and its phone is a California number: nothing places the page in Springfield, IL" &&
+    tollFree.verdict === "rejected" && /its phone is toll-free/.test(tollFree.why) && foreign.verdict === "rejected" && /outside the US/.test(foreign.why) &&
+    none.verdict === "rejected" && /no phone either/.test(none.why),
+  JSON.stringify({ local, other, tollFree, none, foreign }));
+check("cause 3, a phone's place: a state's area code, toll-free, foreign, unknown, none; an extension left out",
+  same(phoneRegion("(217) 555-0142"), { kind: "us", state: "IL" }) && phoneRegion("1-866-555-0100").kind === "tollfree" && phoneRegion("+52 33 5555 0100").kind === "foreign" &&
+    phoneRegion("+44 20 5555 0100").kind === "foreign" && phoneRegion("(555) 555-0100").kind === "unknown" && phoneRegion("555-0100").kind === "none" &&
+    same(phoneRegion("(614) 555-0100 ext. 12"), { kind: "us", state: "OH" }) && phoneRegion("(604) 555-0100").kind === "ca",
+  JSON.stringify([phoneRegion("(217) 555-0142"), phoneRegion("(614) 555-0100 ext. 12")]));
+
+// Cause 4: a phone match overrode the place.
+const AIARK = { company: "Zqxfb Box", ...SPR, source: "AI Ark pull", hq: true, website: "", domain: "" };
+const vaPage = checkPage({ ...AIARK, phone: "(804) 555-0100", page: { url: fb("zqxfb.box"), source: "site" },
+  contact: { found: true, title: "Zqxfb Box", email: "hi@zqxfb-box.example", phone: "(804) 555-0100", address: "512 Qwert St, Richmond, VA 23219" } });
+const tollMatch = checkPage({ ...AIARK, phone: "866-555-0100", page: { url: fb("zqxfb.box"), source: "site" },
+  contact: { found: true, title: "Zqxfb Box", email: "hi@zqxfb-box.example", phone: "(866) 555-0100", address: "" } });
+const nearTown = checkPage({ company: "Zqxfb Wellness", ...SPR, source: "Google Maps", hq: true, phone: "(217) 555-0142", page: { url: fb("qwert.wellness"), source: "site" },
+  contact: { found: true, title: "Qwert Wellness", email: "hi@qwert-wellness.example", phone: "217.555.0142", address: "10 Qwert St, Chatham, IL 62629" } });
+check("cause 4, another state's address rejects whatever the phone (before: the same phone passed it); a toll-free match never counts; the location's own local number still accepts a page in the next town",
+  vaPage.verdict === "rejected" && vaPage.why === "The page's address is in VA, not Springfield, IL" &&
+    tollMatch.verdict === "rejected" && /toll-free/.test(tollMatch.why) && nearTown.verdict === "email" && nearTown.why === "its phone is the location's own",
+  JSON.stringify({ vaPage, tollMatch, nearTown }));
+
+// Cause 5: who already holds the address.
+const ROW = { company: "Zqxfb Collision", city: "Springfield", state: "IL", street: "100 Main St" };
+const lead = (company, city, state, street = null) => ({ kind: "lead", id: "1", company, city, state, street });
+const verdictOf = (row, title, holders, opts) => holderVerdict(row, title, holders, opts);
+check("cause 5, the holders: an unrelated lead in the same town, the same name in another state, the same name in another city reject (before: leads were never read, and a same-city holder always passed); the same name in the town is the same location",
+  verdictOf(ROW, "Zqxfb Collision", [lead("Qwert Body Shop", "Springfield", "IL")])?.company === "Qwert Body Shop" &&
+    verdictOf(ROW, "Zqxfb Collision", [lead("Zqxfb Collision Center", "Springfield", "IL")]) === null &&
+    verdictOf({ ...ROW, company: "Zqxfb Gelato" }, "Zqxfb Gelato", [lead("Zqxfb Gelato", "Plano", "TX")])?.state === "TX" &&
+    verdictOf({ ...ROW, company: "Zqxfb Fitness" }, "Zqxfb Fitness", [{ kind: "contact", id: "2", company: "Zqxfb Fitness", city: "Peoria", state: "IL", street: null }])?.city === "Peoria" &&
+    holderWords("hi@zqxfb.example", lead("Qwert Body Shop", "Springfield", "IL")) === "hi@zqxfb.example is already the general email of 'Qwert Body Shop' (Springfield, IL): another business's or another location's address",
+  "");
+check("cause 5, the holder must name this company (the review's M3): a holder sharing one word of its own is another business ('Qwert Collision' for 'Zqxfb Collision'; a one-word 'The Collision Co' and the lead 'Zqxfb Collision & Auto Care'), whatever the page's name, when the page was found by its name",
+  verdictOf(ROW, "Zqxfb Collision", [lead("Qwert Collision", "Springfield", "IL")])?.company === "Qwert Collision" &&
+    verdictOf({ ...ROW, company: "The Collision Co" }, "Zqxfb Collision And Auto Care", [lead("Zqxfb Collision & Auto Care", "Springfield", "IL")])?.company === "Zqxfb Collision & Auto Care" &&
+    verdictOf({ ...ROW, company: "Zqxfb Lights Depot" }, "Zqxfb Lights Depot", [lead("ZqxfbLightsDepot", "Springfield", "IL")]) === null &&
+    namesEachOther("Zqxfb Shine", "Zqxfb Shine Car Wash", "Springfield", "IL") && !namesEachOther("The Collision Co", "Zqxfb Collision & Auto Care", "Springfield", "IL"),
+  "");
+const PRACTICE_ROW = { company: "Jane Qwert, MD", city: "Springfield", state: "IL", street: "120 Zqxfb Rd # A" };
+check("cause 5, ... a holder related to the page's name counts only for a page the location's own signals tie to the row (its street, the location's phone, its own link): a provider listing's practice lead with no city kept; a lead at the location's own street kept",
+  verdictOf(PRACTICE_ROW, "Zqxfb Ear Clinic Physicians", [lead("Zqxfb Ear Clinic: John Asdf MD", null, null)], { pageIsLocation: true }) === null &&
+    verdictOf(PRACTICE_ROW, "Zqxfb Ear Clinic Physicians", [lead("Zqxfb Ear Clinic: John Asdf MD", null, null)])?.company === "Zqxfb Ear Clinic: John Asdf MD" &&
+    verdictOf(PRACTICE_ROW, "Qwert Clinic", [lead("Another Name", "Springfield", "IL", "120 Zqxfb Road, Springfield, IL")]) === null &&
+    relatedNames("ZqxfbQwert", "Zqxfb Qwert", "Springfield", "IL") && !relatedNames("Springfield Zqxfb", "Springfield Qwert", "Springfield", "IL"),
+  "");
+check("cause 5, ... a holder at the row's street or a block from it is the same location only in the row's town (the review's H3): a lead at '150 Main St, Peoria, IL' or '100 Main St, Plano, TX' is another business's",
+  verdictOf({ ...ROW, company: "Zqxfb Pizza" }, "Zqxfb Pizza", [lead("Asdfg Bank", "Peoria", "IL", "150 Main St, Peoria, IL")])?.company === "Asdfg Bank" &&
+    verdictOf({ ...ROW, company: "Zqxfb Pizza" }, "Zqxfb Pizza", [lead("Asdfg Bank", "Plano", "TX", "100 Main St, Plano, TX")])?.company === "Asdfg Bank" &&
+    verdictOf({ ...ROW, company: "Zqxfb Pizza" }, "Zqxfb Pizza", [lead("Asdfg Bank", "Springfield", "IL", "150 Main St, Springfield, IL")]) === null,
+  "");
+
+// Cause 6: the street of a provider's practice.
+check("cause 6, streets compared: the same street (units, types' spellings and a direction left out read alike), a block away, another street, none",
+  streetCompare("120 Zqxfb Rd # A", "120 Zqxfb Road, Springfield, IL 62701") === "same" && streetCompare("4500 W Qwert Rd", "4526 W Qwert Road, Springfield, IL") === "near" &&
+    streetCompare("120 Zqxfb Rd", "3300 E Qwert St, Springfield, IL") === "conflict" && streetCompare("100 W 43rd St", "100 W 43 St, Springfield, IL") === "same" &&
+    streetCompare("51000 Qwert Rd. Suite 7", "") === null && streetCompare("Springfield, IL", "120 Zqxfb Rd") === null && streetCompare("100 Main St", "200 Main St") === "conflict" &&
+    streetCompare("100 Main St", "100 N Main St") === "same" && streetCompare("210 Qwert Line Rd W B", "210 Qwert Line Rd W, Ste B, Springfield, IL") === "same" &&
+    streetCompare("120 Zqxfb Rd", "120 Zqxfb Springfield IL 62701") === "same" && streetCompare("48 West Rd", "48 West Road, Springfield, IL") === "same",
+  "");
+check("cause 6, ... the review's M4: a direction is part of the street ('100 N Main St' is not '100 S Main St'), so is every word of its name ('100 Oak St' is not '100 Oak Hill Rd', '1200 17th Ave' not '1200 14th Ave'); the type alone is not compared (one road is 'St' in one source, 'Rd' in another)",
+  streetCompare("100 N Main St", "100 S Main St") === "conflict" && streetCompare("100 Oak St", "100 Oak Hill Rd") === "conflict" &&
+    streetCompare("1200 17th Ave", "1200 14th Ave") === "conflict" && streetCompare("48 West Rd", "48 East Rd") === "conflict" && streetCompare("52 Qwert St", "52 Qwert Rd") === "same",
+  "");
+const PROVIDER = { company: "Jane Qwert, MD", ...SPR, street: "120 Zqxfb Rd # A", source: "Google Maps", hq: true, phone: "(217) 555-0199", website: "", domain: "" };
+const practice = checkPage({ ...PROVIDER, page: { url: fb("zqxfb.ent"), source: "site" },
+  contact: { found: true, title: "Zqxfb Ear Clinic", email: "hi@zqxfb-ent.example", phone: "(217) 555-0100", address: "120 Zqxfb Road, Springfield, IL 62701" } });
+const otherOffice = checkPage({ company: "Zqxfb Ear Clinic", ...SPR, street: "120 Zqxfb Rd", source: "Google Maps", hq: true, phone: "(217) 555-0199",
+  page: { url: fb("zqxfb.ent"), source: "search", title: "Zqxfb Ear Clinic | Springfield IL" },
+  contact: { found: true, title: "Zqxfb Ear Clinic", email: "hi@zqxfb-ent.example", phone: "(217) 555-0100", address: "3300 E Qwert St, Springfield, IL 62701" } });
+check("cause 6, a practice's page at the provider listing's own street is accepted though its name is the practice's (before: rejected on its name); a searched page at another street in the town is another office (before: accepted)",
+  practice.verdict === "email" && practice.why === "at the location's own street" && otherOffice.verdict === "rejected" && /another office or business/.test(otherOffice.why),
+  JSON.stringify({ practice, otherOffice }));
+
+// Cause 7: rows whose city is not the company's.
+const branch = checkPage({ company: "Zqxfb Pharmacy", ...SPR, source: "AI Ark pull", hq: false, phone: "(512) 555-0100", page: { url: fb("zqxfb.pharmacy"), source: "site" },
+  contact: { found: true, title: "Zqxfb Pharmacy", email: "rx@zqxfb-pharmacy.example", phone: "(512) 555-0100", address: "" } });
+const branchIl = checkPage({ company: "Zqxfb Pharmacy", ...SPR, source: "AI Ark pull", hq: false, phone: "(217) 555-0100", page: { url: fb("zqxfb.pharmacy"), source: "site" },
+  contact: { found: true, title: "Zqxfb Pharmacy", email: "rx@zqxfb-pharmacy.example", phone: "(217) 555-0100", address: "" } });
+check("cause 7, an AI Ark branch row's phone is the head office's: a phone match never counts and the page needs its own address in the town (before: accepted on the phone); a person-built row's phone never counts",
+  branch.verdict === "rejected" && branch.why === "An AI Ark branch row: the page gives no address in Springfield, IL" && branchIl.verdict === "rejected" &&
+    isBranchRow("AI Ark pull", false) && !isBranchRow("Google Maps", false) &&
+    rowPhoneIsLocation({ phone: "(217) 555-0100", state: "IL", source: "Google Maps", hq: true }) &&
+    !rowPhoneIsLocation({ phone: "(217) 555-0100", state: "IL", source: "AI Ark pull", hq: false }) &&
+    rowPhoneIsLocation({ phone: "(217) 555-0100", state: "IL", source: "AI Ark pull", hq: true }) &&
+    !rowPhoneIsLocation({ phone: "(217) 555-0100", state: "IL", source: "Find People from LinkedIn (Clay): their company", hq: false }) &&
+    rowPhoneIsLocation({ phone: "(217) 555-0100", state: "IL", source: "Find Companies from LinkedIn (Clay)", hq: true }) &&
+    !rowPhoneIsLocation({ phone: "(800) 555-0100", state: "IL", source: "Google Maps", hq: true }),
+  JSON.stringify({ branch, branchIl }));
+
+// Cause 8: a brand's page for a location's row.
+const BRAND = { company: "Zqxfb Fitness", ...SPR, street: "2210 S Qwert Ln", source: "Google Maps", hq: true, phone: "(217) 555-0111",
+  website: "https://www.zqxfb-fitness.example/clubs/club.aspx?clubid=9017", domain: "zqxfb-fitness.example" };
+const brandPage = (address) => checkPage({ ...BRAND, page: { url: fb("zqxfbfitness"), source: "site" },
+  contact: { found: true, title: "Zqxfb Fitness", email: "hq@zqxfb-fitness.example", phone: "(949) 555-0100", address } });
+check("cause 8, a brand's page for a row whose website is one location's page: no address rejected (before: accepted); the row's own street accepted; another street in the town rejected",
+  brandPage("").verdict === "rejected" && brandPage("").why === "A brand's location page: the page gives no address in Springfield, IL" &&
+    brandPage("2210 S Qwert Ln, Springfield, IL 62701").verdict === "email" && brandPage("77 N Qwert Ave, Springfield, IL 62701").verdict === "rejected" &&
+    locationPage(BRAND.website) && locationPage("https://zqxfb.example/locations/springfield") && locationPage("zqxfb.example/find-a-store/il") &&
+    !locationPage("https://zqxfb.example/about-us") && !locationPage("https://zqxfb.example/"),
+  JSON.stringify([brandPage(""), brandPage("77 N Qwert Ave, Springfield, IL 62701")]));
+
+// The row's own links.
+const listingNoWord = checkPage({ company: "Zqxfb Qwert Society - Gamma Chapter", ...SPR, page: { url: fb("qwertygamma"), source: "listing" },
+  contact: { found: true, title: "UZQ Lodge", email: "hi@uzq-lodge.example", address: "" } });
+const redirectOther = checkPage({ company: "Zqxfb Shine", ...SPR, page: { url: fb("qwert.brand"), source: "redirect" },
+  contact: { found: true, title: "Qwert Brand", email: "hi@qwert-brand.example", address: "1 Qwert St, Springfield, IL 62701" } });
+check("the row's own website on record is its page: a listing is taken whatever its name (before: rejected for sharing no word); a redirect to another business's page still needs a word, the street or the phone",
+  listingNoWord.verdict === "email" && redirectOther.verdict === "rejected", JSON.stringify({ listingNoWord, redirectOther }));
+
+// The C8 fix's review (2026-12-22): a block away in another town, a mall's page, a franchise's page, missing inputs, the nits.
+const PIZZA = { company: "Zqxfb Pizza", ...SPR, phone: "(217) 555-0142", street: "100 Main St", website: "https://zqxfbpizza.example/", domain: "zqxfbpizza.example", source: "Google Maps", hq: null };
+const pizzaPage = (source, address, extra = {}) => checkPage({ ...PIZZA, page: { url: fb("zqxfbpizza.elsewhere"), source, title: "Zqxfb Pizza | Springfield IL" },
+  contact: { found: true, title: "Zqxfb Pizza", email: "hello@zqxfbpizza.example", phone: "(309) 555-0199", address, ...extra } });
+check("the review's H3: a page a block from the row's street in another town is that town's (before: accepted 'within a block'); in the town, or naming no town, a block away still counts",
+  pizzaPage("site", "150 Main St, Peoria, IL 61602").verdict === "rejected" && pizzaPage("search", "150 Main St, Peoria, IL 61602").why === "The page's address is in Peoria, IL, not Springfield, IL: another location's page" &&
+    pizzaPage("site", "150 Main St, Springfield, IL 62701").verdict === "email" && pizzaPage("site", "150 Main St, IL 62701").why === "its address is within a block of the location's street",
+  JSON.stringify([pizzaPage("site", "150 Main St, Peoria, IL 61602"), pizzaPage("site", "150 Main St, IL 62701")]));
+const TENANT = { company: "Qwert Nails", ...SPR, phone: "(217) 555-0142", street: "100 Zqxfb Plaza Dr Suite 12", website: "https://qwertnails.example/", domain: "qwertnails.example", source: "Google Maps", hq: null };
+const mall = checkPage({ ...TENANT, page: { url: fb("zqxfbplaza"), source: "site" },
+  contact: { found: true, title: "Zqxfb Plaza", email: "leasing@zqxfbplaza.example", phone: "(217) 555-0100", address: "100 Zqxfb Plaza Dr, Springfield, IL 62701", website: "https://zqxfbplaza.example" } });
+const tenantOwn = checkPage({ ...TENANT, page: { url: fb("qwertnails"), source: "site" },
+  contact: { found: true, title: "Qwert Nail Studio", email: "hi@qwertnails.example", phone: "(217) 555-0100", address: "100 Zqxfb Plaza Dr, Springfield, IL 62701" } });
+const providerNoTie = checkPage({ company: "Jane Qwert, MD", ...SPR, street: "120 Zqxfb Rd # A", source: "Google Maps", hq: true, phone: "(217) 555-0199", website: "", domain: "",
+  page: { url: fb("zqxfb.ent"), source: "site" }, contact: { found: true, title: "Zqxfb Ear Clinic", email: "hi@zqxfb-ent.example", phone: "(217) 555-0100", address: "120 Zqxfb Road, Springfield, IL 62701" } });
+check("the review's M4: a page at the row's street is accepted with no name check only when its name shares a word of the company's own, it shows the row's own site, or the row is a provider's listing: a mall's page at its tenant's street is not (before: accepted)",
+  mall.verdict === "rejected" && /does not name the company/.test(mall.why) && tenantOwn.verdict === "email" && tenantOwn.why === "at the location's own street" &&
+    providerNoTie.verdict === "email" && providerNoTie.why === "at the location's own street" &&
+    providerListing("Jane Qwert, MD", "Google Maps") && providerListing("Dr. Jane Qwert", "Google Maps") && providerListing("Qwert Jane D.C.", "Google Maps") &&
+    !providerListing("Zqxfb Law, P.A.", "Google Maps") && !providerListing("Zqxfb Movers D.C.", "Google Maps") && !providerListing("Jane Qwert, MD", "AI Ark pull") &&
+    sharesOwnWord("Qwert Nails", "Qwert Nail Studio", "Springfield", "IL") && !sharesOwnWord("Qwert Nails", "Zqxfb Plaza", "Springfield", "IL") &&
+    !sharesOwnWord("Springfield Nails", "Springfield Pizza", "Springfield", "IL"),
+  JSON.stringify({ mall, tenantOwn, providerNoTie }));
+const FRANCHISE = { company: "Zqxfb Movers", ...SPR, phone: "(217) 555-0142", website: "https://zqxfbmovers.example/movers/il/springfield", domain: "zqxfbmovers.example", source: "Google Maps", hq: null };
+const franchise = (phone, source = "search") => checkPage({ ...FRANCHISE, page: { url: fb("zqxfbmoverspeoria"), source, title: "Zqxfb Movers Peoria" },
+  contact: { found: true, title: "Zqxfb Movers Peoria", email: "peoria@zqxfbmovers.example", phone, address: "" } });
+check("the review's M5: a searched page with no address needs the location's own area code, not any number of the state, and not the row's own site (a franchise's pages share it): another town's franchise page is rejected (before: accepted); a site-linked page keeps the state's rule",
+  franchise("(309) 555-0177").verdict === "rejected" && /area code \(309\) is not the location's \(217\)/.test(franchise("(309) 555-0177").why) &&
+    franchise("(217) 555-0177").verdict === "email" && franchise("(309) 555-0177", "site").verdict === "email" &&
+    checkPage({ ...FRANCHISE, source: "Find People from LinkedIn (Clay): their company", page: { url: fb("zqxfbmovers"), source: "search", title: "Zqxfb Movers" },
+      contact: { found: true, title: "Zqxfb Movers", email: "hi@zqxfbmovers.example", phone: "(217) 555-0177", address: "" } }).verdict === "rejected",
+  JSON.stringify([franchise("(309) 555-0177"), franchise("(217) 555-0177")]));
+const branchStale = (address) => checkPage({ company: "Zqxfb Pharmacy", ...SPR, phone: "(312) 555-0100", page: { url: fb("zqxfbpharmacy.chicago"), source: "site" },
+  contact: { found: true, title: "Zqxfb Pharmacy", email: "rx@zqxfb-pharmacy.example", phone: "(312) 555-0100", address } });
+check("the review's L1: a row whose source is not known (a table compiled before rules 2) never passes a page on its phone, and a page with no address is rejected: missing inputs only make the check stricter",
+  !rowPhoneIsLocation({ phone: "(217) 555-0142", state: "IL", source: "", hq: null }) && branchStale("9 Qwert Ave, Chicago, IL 60601").verdict === "rejected" &&
+    branchStale("").why === "The row's source is not known (its table is not recompiled yet): the page gives no address in Springfield, IL",
+  JSON.stringify([branchStale("9 Qwert Ave, Chicago, IL 60601"), branchStale("")]));
+check("the review's nits: Google's note is cut only as Google writes it ('Dog missing: ...' kept); a live video is a post; 'Saint' reads 'St'; 'A-1' reads 'A1'; a trade word may be added to a name with one ('Zqxfb Dental Care'), never another word ('Zqxfb Family Dental', 'Zqxfb Dental Group')",
+  cleanSnippet("Dog missing: last seen near Springfield, IL") === "Dog missing: last seen near Springfield, IL" && resultKind(`${fb("zqxfbshine")}live_videos/`) === "post" &&
+    strictName("St. Zqxfb Church", "Saint Zqxfb Church", "Springfield", "IL").exact && strictName("A1 Zqxfb", "A-1 Zqxfb", "Springfield", "IL").exact &&
+    strictName("Zqxfb Dental", "Zqxfb Dental Care", "Springfield", "IL").ok && !strictName("Zqxfb Dental", "Zqxfb Family Dental", "Springfield", "IL").ok &&
+    !strictName("Zqxfb Dental", "Zqxfb Dental Group", "Springfield", "IL").ok && !strictName("Zqxfb LLC", "Zqxfb Plumbing", "Springfield", "IL").ok,
+  "");
 
 // ── F2. The adapter against the stand-in ────────────────────────────────────
 section("F2. The adapter (anyapi.mjs) against the stand-in");
@@ -616,7 +916,8 @@ check("no free link: one search, the rule's page (result 3), one read, the addre
     searchPath.sent.map((r) => r.api).join() === "google.search,facebook.page_contact" && searchPath.cell("facebook_page")?.value?.position === 3 &&
     emailCell?.verdict === "email" && emailCell.email === "hello@zqxfb-shine.example" && emailCell.source === "search" &&
     same(emailCell.urlsAndEmails, [{ type: "email", value: "hello@zqxfb-shine.example", found_in: "facebook" }]) &&
-    /^hello@zqxfb-shine\.example from https:\/\/www\.facebook\.com\/zqxfb\.shine\.northfield\/ \(search result 3\): named 'Zqxfb Shine Cleaning - Northfield', at '100 Main St, Northfield, IL 60093'$/.test(emailCell.why) &&
+    /^hello@zqxfb-shine\.example from https:\/\/www\.facebook\.com\/zqxfb\.shine\.northfield\/ \(search result 3\): named 'Zqxfb Shine Cleaning - Northfield', at '100 Main St, Northfield, IL 60093'; its address is in Northfield, IL$/.test(emailCell.why) &&
+    emailCell.rules === 2 &&
     searchPath.db.writes.length === 1 && outcomeOf(searchPath) === FACEBOOK_OUTCOMES.sent,
   JSON.stringify({ link: searchPath.cell("facebook_link"), page: searchPath.cell("facebook_page")?.value, email: emailCell, outcome: outcomeOf(searchPath) }));
 check("... the search's cell: the query, the results (10 at most, cut), the Facebook pages counted, the cost and the lane",
@@ -695,14 +996,16 @@ const otherBusiness = await pass(base({ company: "Zqxfb Birch Office", use_city:
 check("each verdict's outcome: another place's page, no email on it, no page found, another business's page",
   outcomeOf(rejected) === FACEBOOK_OUTCOMES.rejected && /not Hillsdale, IL: another location's page/.test(rejected.cell("facebook_email")?.value?.why ?? "") &&
     outcomeOf(noEmail) === FACEBOOK_OUTCOMES.no_email && outcomeOf(noPage) === FACEBOOK_OUTCOMES.no_page && noPage.sent.length === 1 &&
-    outcomeOf(otherBusiness) === FACEBOOK_OUTCOMES.rejected && /does not name the company/.test(otherBusiness.cell("facebook_email")?.value?.why ?? "") &&
+    outcomeOf(otherBusiness) === FACEBOOK_OUTCOMES.rejected && /^The page's website \(zqxfb-bakery\.example\) is another business's: the company's own site is zqxfb-shine\.example$/.test(otherBusiness.cell("facebook_email")?.value?.why ?? "") &&
     [rejected, noEmail, noPage, otherBusiness].every((p) => p.db.writes.length === 0 && p.cell("facebook_email_write_to")?.status === "skipped"),
   JSON.stringify([rejected, noEmail, noPage, otherBusiness].map((p) => [outcomeOf(p), p.cell("facebook_email")?.value?.why])));
 fresh();
-const sharedAddress = await pass(base(), { db: fakeDb({ contact: () => ({ own: false, other: { city: "Southfield", state: "IL" } }) }) });
-const ownAddress = await pass(base(), { db: fakeDb({ contact: () => ({ own: true, other: { city: "Southfield", state: "IL" } }) }) });
-check("an address another city's company already has as its general email: rejected (a brand or head-office address); a row's own kept",
-  sharedAddress.cell("facebook_email")?.value?.why === "hello@zqxfb-shine.example is already the general email of a company in Southfield, IL: a brand or head-office address" &&
+/** The holders statement's rows: another city's location of the same company holds the address (a contact). */
+const southfield = { kind: "contact", id: "5", company: "Zqxfb Shine Cleaning", city: "Southfield", state: "IL", street: null, company_row_id: "99", moved_from: null, found: "claygent_1", fb_rows: null };
+const sharedAddress = await pass(base(), { db: fakeDb({ holders: () => [southfield] }) });
+const ownAddress = await pass(base(), { db: fakeDb({ holders: () => [{ kind: "own" }, southfield] }) });
+check("an address another city's location already has as its general email: rejected (another business's or another location's); a row's own kept",
+  sharedAddress.cell("facebook_email")?.value?.why === "hello@zqxfb-shine.example is already the general email of 'Zqxfb Shine Cleaning' (Southfield, IL): another business's or another location's address" &&
     outcomeOf(sharedAddress) === FACEBOOK_OUTCOMES.rejected && ownAddress.cell("facebook_email")?.value?.verdict === "email",
   JSON.stringify(sharedAddress.cell("facebook_email")?.value));
 const billedBefore = standin.state.billed;
@@ -718,6 +1021,304 @@ check("a page Facebook has not, and a link AnyAPI refuses: kept like a found pag
 const unknownCol = { ...FB_COLS[0], key: "facebook_link_old", config: { ...FB_COLS[0].config, flag: ["facebook_emails_not_known"] } };
 const unknown = await pass(base(), { columns: [...COLUMNS.filter((c) => c.kind === "input"), unknownCol] });
 check("an unknown switch reads as off (an older worker meeting the new columns)", unknown.cell("facebook_link_old")?.note === "Switched off: facebook_emails_not_known");
+
+// Rules 2 through runRow: the check's new inputs compiled and read.
+const pageCol = FB_COLS.find((c) => c.key === "facebook_page");
+const checkCol = FB_COLS.find((c) => c.key === "facebook_email");
+check("(setup) rules 2's inputs compiled: the pick reads the row's phone, website and domain; the check the office's street, the website, the domain, the source and the head office",
+  pageCol.inputs.phone === "{{phone}}" && pageCol.inputs.website === "{{website}}" && pageCol.inputs.domain === "{{use_domain}}" &&
+    checkCol.inputs.street === "{{office}}?.office?.street" && checkCol.inputs.website === "{{website}}" && checkCol.inputs.domain === "{{use_domain}}" &&
+    checkCol.inputs.source === "{{source}}" && checkCol.inputs.hq === "{{office}}?.hq" && COLUMNS.some((c) => c.key === "office" && c.kind === "input"),
+  JSON.stringify({ page: pageCol.inputs, check: checkCol.inputs }));
+const SPRINGFIELD = (over = {}) => base({ use_city: "Springfield", office: { hq: true, office: { street: "120 Zqxfb Rd # A", city: "Springfield", state: "IL" } }, source: "Google Maps", ...over });
+fresh();
+setFacebookDeps({ keyLists: async () => ({ freemail: new Set(), excluded: new Set(), shared: new Set(), splits: new Map() }) });
+const entDb = () => {
+  const d = fakeDb();
+  d.runs.push({ row_id: 61, column_key: "email_extraction_claygent", request: { pages: { start: "https://zqxfb-ent.example/", facebook: [fb("zqxfb.ent.springfield")] } } });
+  return d;
+};
+const provider = SPRINGFIELD({ company: "Jane Qwert MD", phone: "(217) 555-0199", website: "https://zqxfb-ent.example/", use_domain: "zqxfb-ent.example" });
+const atStreet = await pass(provider, { db: entDb(), rowId: 61 });
+check("a provider listing's practice page, linked from its own site, at the listing's own street: accepted though its name is the practice's (cause 6)",
+  atStreet.cell("facebook_link")?.value?.source === "site" && atStreet.cell("facebook_email")?.value?.verdict === "email" &&
+    /at the location's own street$/.test(atStreet.cell("facebook_email")?.value?.why ?? "") && outcomeOf(atStreet) === FACEBOOK_OUTCOMES.sent,
+  JSON.stringify(atStreet.cell("facebook_email")?.value));
+const oldCheckCol = { ...checkCol, inputs: Object.fromEntries(Object.entries(checkCol.inputs).filter(([k]) => !["street", "website", "domain", "source", "hq"].includes(k))) };
+const staleCols = COLUMNS.map((c) => (c.key === "facebook_email" ? oldCheckCol : c));
+fresh();
+const staleStreet = await pass(provider, { db: entDb(), rowId: 61, columns: staleCols });
+check("... on a table not recompiled yet (no street, website, source or head-office input) the same page is rejected: missing inputs make the check stricter, never looser",
+  staleStreet.cell("facebook_email")?.value?.verdict === "rejected" && /does not name the company/.test(staleStreet.cell("facebook_email")?.value?.why ?? ""),
+  JSON.stringify(staleStreet.cell("facebook_email")?.value));
+setFacebookDeps({});
+fresh();
+const otherState = await pass(SPRINGFIELD({ company: "Zqxfb Box Co", phone: "(804) 555-0100", source: "AI Ark pull", website: undefined, use_domain: undefined }));
+const localBakery = await pass(SPRINGFIELD({ company: "Zqxfb Local Bakery", phone: "(217) 555-0100", website: undefined, use_domain: undefined }));
+fresh();
+const otherArea = await pass(SPRINGFIELD({ company: "Zqxfb Local Bakery", phone: "(309) 555-0100", website: undefined, use_domain: undefined }));
+check("through runRow: a page in another state at the row's own phone is rejected (cause 4); a searched page with no address and a phone of the location's own area code is accepted (cause 3), one of another area code of the state is not (the review's M5)",
+  otherState.cell("facebook_email")?.value?.why === "The page's address is in VA, not Springfield, IL" && outcomeOf(otherState) === FACEBOOK_OUTCOMES.rejected &&
+    localBakery.cell("facebook_email")?.value?.verdict === "email" && /no address, and its phone is a local IL number$/.test(localBakery.cell("facebook_email")?.value?.why ?? "") &&
+    otherArea.cell("facebook_email")?.value?.verdict === "rejected" && /area code \(217\) is not the location's \(309\)/.test(otherArea.cell("facebook_email")?.value?.why ?? ""),
+  JSON.stringify({ otherState: otherState.cell("facebook_email")?.value, localBakery: localBakery.cell("facebook_email")?.value, otherArea: otherArea.cell("facebook_email")?.value }));
+
+// ── F4. The re-check (facebook-recheck.mjs), no database and no network ──────
+section("F4. The re-check of rows already worked (facebook-recheck.mjs): no database, no network, no paid call");
+const guard = installFetchGuard();
+const CMAP = new Map(COMPILED.map((c) => [c.key, c]));
+const NOCAP = CAP_NOT_SET.anyapi_calls;
+/** A stored cell. */
+const done = (value, extra = {}) => ({ status: "done", value, display: null, note: null, input_hash: null, updated_at: "2026-12-18T22:10:00.000Z", ...extra });
+/** A row the Facebook steps worked under rules 1: its inputs, its six cells as stored, its Facebook General rows. */
+function workedRow(id, { values = {}, link = null, search = null, pick = null, contact = undefined, check: verdict, write = null, general = [], runStatus = "done", clientTag = "FBTEST_A" }) {
+  const v = {
+    passes_filters: true, safe_to_run: true, held_usable: false, in_area: true, rule_match: false, exclusion_large_company_check: true, never_contact: false,
+    held_people: { count: 0 }, use_state: "IL", client_tag: clientTag, source: "Google Maps", ...values,
+  };
+  const cells = new Map(Object.entries(v).filter(([, x]) => x !== undefined).map(([k, x]) => [k, done(x)]));
+  cells.set("facebook_link", link ? done(link) : { status: "empty", value: null, note: "No free Facebook link" });
+  if (search) cells.set("facebook_search", done(search));
+  else cells.set("facebook_search", { status: "skipped", value: null, note: "Run condition not met" });
+  cells.set("facebook_page", done(pick));
+  if (contact !== undefined) cells.set("facebook_page_contact", contact === null ? { status: "skipped", value: null, note: "Run condition not met" } : done(contact));
+  cells.set("facebook_email", done(verdict));
+  if (write) cells.set("facebook_email_write_to", done(write));
+  return { id, tableId: "t-fb", clientTag, runStatus, cells, general };
+}
+/** A Facebook General row as the General side holds it: its key names the address it holds ("w:<company row>:<address>"). */
+const gen = (id, email, contact = {}, found_in = "facebook", run_status = "done") => ({
+  id: String(id), row_key: `w:x:${email}`, run_status, found_in,
+  contact: { verdict: "approved", usable: true, held: false, outcome: "Approved", promote_state: null, lead_id: null, lead_exists: false, auto_push_state: null,
+    auto_push_batch_id: null, company_row_id: null, moved_from: null, promoting: false, ...contact },
+});
+const ctxOf = ({ memory = new Map(), holders = new Map(), kept = new Map(), scope = new Set(), noNew = false, columns = CMAP, capWords = NOCAP, link = null } = {}) => ({
+  columns, day: "2026-12-22", capWords, scope, kept, noNew, link,
+  // The shared memory: page reads by their page key, searches as "search|<query>".
+  memory: async (key, kind = "facebook_page_contact_v1") => memory.get(kind === "facebook_search_v1" ? `search|${key}` : key) ?? null,
+  holders: async (email) => ({ own: false, holders: holders.get(email) ?? [] }),
+});
+const SP = { company: "x", use_city: "Springfield", use_state: "IL", office: { hq: true, office: { street: "1 Qwert St", city: "Springfield", state: "IL" } } };
+const northfieldResults = fbWorld().searches["zqxfb shine cleaning northfield il facebook"].map((r, i) => ({ position: i + 1, ...r }));
+const northfieldPage = { found: true, ...fbWorld().pages["slug:zqxfb.shine.northfield"] };
+const pick1 = (slug, position) => ({ url: fb(slug), link: fb(slug), page_key: `slug:${slug}`, source: "search", position, why: `Search result ${position}` });
+const sitePick = (slug) => ({ url: fb(slug), link: fb(slug), page_key: `slug:${slug}`, source: "site", why: "The company's own site links this page" });
+const accepted = (email, url, source = "search") => ({ verdict: "email", email, page_url: url, source, why: "x", urlsAndEmails: [{ type: "email", value: email, found_in: "facebook" }] });
+
+const rowA = workedRow(1, {
+  values: { company: "Zqxfb Shine Cleaning", use_city: "Northfield", office: { hq: true, office: { street: "100 Main St", city: "Northfield", state: "IL" } }, phone: "(217) 555-0142" },
+  search: { results: northfieldResults }, pick: pick1("zqxfb.shine.northfield", 3), contact: northfieldPage,
+  check: accepted("hello@zqxfb-shine.example", fb("zqxfb.shine.northfield")), write: { written: 1, rows: [9001], capped: 0 }, general: [gen(9001, "hello@zqxfb-shine.example")],
+});
+const planA = await planRow(rowA, ctxOf());
+check("a row the new rules judge as before (the same page, the same address): unchanged, nothing written",
+  planA.action === "unchanged" && planA.from === "email" && planA.to === "email" && Object.keys(planA.cells).length === 0 && planA.retract.length === 0,
+  JSON.stringify(planA));
+
+const rowB = workedRow(2, {
+  values: { ...SP, company: "Zqxfb Toll Shine", phone: "" }, link: sitePick("zqxfb.toll.shine"), pick: sitePick("zqxfb.toll.shine"),
+  contact: { found: true, title: "Zqxfb Toll Shine", email: "hi@zqxfb-toll.example", phone: "(800) 555-0100", address: "" },
+  check: accepted("hi@zqxfb-toll.example", fb("zqxfb.toll.shine"), "site"), write: { written: 1, rows: [9002], capped: 0 },
+  general: [gen(9002, "hi@zqxfb-toll.example", { promote_state: "added", lead_id: "00000000-0000-4000-8000-00000000a001", lead_exists: true, auto_push_state: "pushed" })],
+});
+const planB = await planRow(rowB, ctxOf());
+check("an accepted page the new rules reject (no address, a toll-free phone): its General row taken back, the write-to 'Taken back', the Outcome 'Facebook page not this location's', every cell keeping its old one",
+  planB.action === "retract" && same(planB.retract, ["9002"]) && planB.to === "rejected" && planB.cells.facebook_email?.value?.verdict === "rejected" &&
+    planB.cells.facebook_email.value.was?.value?.verdict === "email" && planB.cells.facebook_email_write_to?.display === "Taken back" &&
+    same(planB.cells.facebook_email_write_to?.value?.retracted, [9002]) && planB.cells.company_outcome?.value === FACEBOOK_OUTCOMES.rejected &&
+    planB.outcome === FACEBOOK_OUTCOMES.rejected && planB.cells.facebook_email.note.startsWith("Re-checked 2026-12-22 (the C8 fix): ") &&
+    planB.cells.facebook_page?.value?.rules === 2,
+  JSON.stringify(planB));
+
+const rowC = workedRow(3, {
+  values: { ...SP, company: "Zqxfb Group" },
+  search: { results: [{ position: 1, title: "Zqxfb Language Institute | Springfield IL", link: fb("zqxfb.language"), snippet: "" }] }, pick: pick1("zqxfb.language", 1),
+  contact: { found: true, title: "Zqxfb Language Institute", email: "hola@zqxfb-language.example", address: "5 Qwert Ave, Springfield, IL 62701" },
+  check: accepted("hola@zqxfb-language.example", fb("zqxfb.language")), write: { written: 1, rows: [9003], capped: 0 }, general: [gen(9003, "hola@zqxfb-language.example")],
+});
+const planC = await planRow(rowC, ctxOf());
+check("an accepted search pick the new name rule refuses: no page, its page read 'Run condition not met', 'No Facebook page found', the address taken back",
+  planC.action === "retract" && planC.to === "no_page" && planC.cells.facebook_page?.value?.url === null && planC.cells.facebook_page_contact?.status === "skipped" &&
+    planC.cells.company_outcome?.value === FACEBOOK_OUTCOMES.no_page && same(planC.retract, ["9003"]),
+  JSON.stringify(planC));
+
+const rowD = workedRow(4, {
+  values: { ...SP, company: "Jane Qwert MD", office: { hq: true, office: { street: "120 Zqxfb Rd # A", city: "Springfield", state: "IL" } }, phone: "(217) 555-0199",
+    use_domain: "zqxfb-ent.example", use_website: "https://zqxfb-ent.example/", use_address: "120 Zqxfb Rd # A, Springfield, IL" },
+  link: sitePick("zqxfb.ent.springfield"), pick: sitePick("zqxfb.ent.springfield"), contact: { found: true, ...fbWorld().pages["slug:zqxfb.ent.springfield"] },
+  check: { verdict: "rejected", page_url: fb("zqxfb.ent.springfield"), source: "site", why: "The page's name ('Zqxfb Ear Clinic') does not name the company ('Jane Qwert MD')" },
+});
+const planD = await planRow(rowD, ctxOf());
+const planDnoNew = await planRow(rowD, ctxOf({ noNew: true }));
+check("a page rejected before at the location's own street, accepted now: written to General at --apply (the write-to's own inputs kept), 'Facebook email sent to checks'; with --no-new, its cells only",
+  planD.action === "new" && planD.write && planD.from === "rejected" && planD.to === "email" && planD.email === "hello@zqxfb-ent.example" &&
+    same(planD.writeInputs?.items, [{ type: "email", value: "hello@zqxfb-ent.example", found_in: "facebook" }]) && planD.cells.company_outcome?.value === FACEBOOK_OUTCOMES.sent &&
+    planDnoNew.action === "change" && !planDnoNew.write && !("facebook_email_write_to" in planDnoNew.cells) && planDnoNew.to === "email",
+  JSON.stringify({ planD: { action: planD.action, outcome: planD.cells.company_outcome }, noNew: { action: planDnoNew.action, cells: Object.keys(planDnoNew.cells) } }));
+
+const blindsResults = [
+  { position: 1, title: "Springfield Zqxfb Blinds | Springfield IL", link: fb("springfield.zqxfb.blinds"), snippet: "" },
+  { position: 2, title: "Zqxfb Blinds | Springfield IL", link: fb("zqxfb.blinds"), snippet: "" },
+];
+const rowE = (id) => workedRow(id, {
+  values: { ...SP, company: "Zqxfb Blinds" }, search: { results: blindsResults }, pick: pick1("springfield.zqxfb.blinds", 1),
+  contact: { found: true, title: "Springfield Zqxfb Blinds", email: "hi@springfield-blinds.example", address: "9 Qwert Rd, Springfield, IL 62701" },
+  check: accepted("hi@springfield-blinds.example", fb("springfield.zqxfb.blinds")), write: { written: 1, rows: [9000 + id], capped: 0 }, general: [gen(9000 + id, "hi@springfield-blinds.example")],
+});
+const planE = await planRow(rowE(5), ctxOf());
+check("a pick that moves to a page never read (the exact name, result 2) and no memory of it: the row waits with AnyAPI's cap words, the check waits for the page read, its old address taken back; nothing is sent",
+  planE.action === "wait" && planE.wait && planE.to === "waits" && planE.cells.facebook_page_contact?.status === "needs_key" && planE.cells.facebook_page_contact.note.endsWith(NOCAP) &&
+    planE.cells.facebook_email?.status === "needs_key" && /Waiting for Facebook page contact$/.test(planE.cells.facebook_email.note ?? "") &&
+    planE.cells.company_outcome?.status === "needs_key" && same(planE.retract, ["9005"]) && planE.outcome === "Waiting for a key",
+  JSON.stringify(planE.cells));
+const mem = new Map([["slug:zqxfb.blinds", { status: "done", value: { found: true, title: "Zqxfb Blinds", email: "hello@zqxfb-blinds.example", address: "12 Qwert Ave, Springfield, IL 62701" }, client_tag: "FBTEST_B", created_at: new Date("2026-12-10T08:00:00Z") }]]);
+const planF = await planRow(rowE(6), ctxOf({ memory: mem }));
+check("... with that page remembered (shared memory, another client's read): reused, no wait, the new address accepted, the old one taken back and the new one written",
+  planF.action === "retract" && planF.reused && !planF.wait && planF.write && planF.email === "hello@zqxfb-blinds.example" && same(planF.retract, ["9006"]) &&
+    /Reused: found for FBTEST_B on 2026-12-10$/.test(planF.cells.facebook_page_contact?.note ?? "") && planF.cells.facebook_page_contact?.input_hash,
+  JSON.stringify({ action: planF.action, note: planF.cells.facebook_page_contact?.note }));
+
+const rowG = workedRow(7, {
+  values: { ...SP, company: "Zqxfb Music" }, search: { results: [{ position: 1, title: "Qwert Zqxfb - Musician (@qz)", link: fb("qwert.zqxfb"), snippet: "Springfield, IL" }] },
+  pick: pick1("qwert.zqxfb", 1), contact: { found: true, title: "Qwert Zqxfb", email: "", address: "" }, check: { verdict: "no_email", page_url: fb("qwert.zqxfb"), source: "search", why: "No email on the page" },
+});
+const planG = await planRow(rowG, ctxOf());
+check("no email on a page the new rule would not pick: 'No Facebook page found' now, cells only (no General row was written)",
+  planG.action === "change" && planG.from === "no_email" && planG.to === "no_page" && planG.cells.company_outcome?.value === FACEBOOK_OUTCOMES.no_page && planG.retract.length === 0,
+  JSON.stringify(planG));
+
+const busy = await planRow({ ...rowB, runStatus: "running" }, ctxOf());
+const genBusy = await planRow({ ...rowB, general: [gen(9002, "hi@zqxfb-toll.example", {}, "facebook", "running")] }, ctxOf());
+const promoting = await planRow({ ...rowB, general: [gen(9002, "hi@zqxfb-toll.example", { promote_state: "running", promoting: true })] }, ctxOf());
+check("rows left: one being worked, one whose General row is being worked, one whose contact a promotion batch is importing",
+  busy.action === "left" && /being worked/.test(busy.left ?? "") && genBusy.action === "left" && promoting.action === "left" && /promotion/.test(promoting.left ?? ""),
+  JSON.stringify([busy.left, genBusy.left, promoting.left]));
+
+const dup = (row) => ({ ...row, cells: new Map([...row.cells, ["duplicate_of", done({ row_id: "77" })]]) });
+const dupB = await planRow(dup(rowB), ctxOf());
+const dupA = await planRow(dup(rowA), ctxOf());
+check("a row no longer eligible (a duplicate since): no cell written; its address taken back only when the new rules no longer accept it",
+  dupB.action === "retract" && !dupB.eligible && Object.keys(dupB.cells).length === 0 && same(dupB.retract, ["9002"]) &&
+    dupA.action === "unchanged" && !dupA.eligible && Object.keys(dupA.cells).length === 0,
+  JSON.stringify({ dupB: { action: dupB.action, why: dupB.why }, dupA: { action: dupA.action, why: dupA.why } }));
+
+const holderLead = new Map([["hello@zqxfb-shine.example", [{ kind: "lead", id: "x1", company: "Qwert Bakery", city: "Northfield", state: "IL", street: "9 Elm St", company_row_id: null, moved_from: null, found: null, fb_rows: [] }]]]);
+const planH = await planRow(rowA, ctxOf({ holders: holderLead }));
+const ownLead = new Map([["hello@zqxfb-shine.example", [{ kind: "lead", id: "x2", company: "Zqxfb Shine Cleaning", city: "Northfield", state: "IL", street: null, company_row_id: null, moved_from: null, found: null, fb_rows: [1] }]]]);
+const planOwn = await planRow(rowA, ctxOf({ holders: ownLead, scope: new Set([1]) }));
+check("an accepted address an unrelated business's lead holds: taken back (cause 5); the lead the row's own Facebook contact made is never a holder",
+  planH.action === "retract" && planH.to === "rejected" && /already the general email of 'Qwert Bakery'/.test(planH.why) && planOwn.action === "unchanged",
+  JSON.stringify({ planH: planH.why, planOwn: planOwn.action }));
+const kept = new Map();
+const scope2 = new Set([1, 8]);
+const firstOfTwo = await planRow(rowA, ctxOf({ kept, scope: scope2 }));
+const twin = workedRow(8, {
+  values: { company: "Zqxfb Shine Cleaning", use_city: "Southfield", office: { hq: true, office: { street: "9 Elm St", city: "Southfield", state: "IL" } } },
+  link: sitePick("zqxfb.shine.northfield"), pick: sitePick("zqxfb.shine.northfield"), contact: { ...northfieldPage, address: "" },
+  check: accepted("hello@zqxfb-shine.example", fb("zqxfb.shine.northfield"), "site"), write: { written: 1, rows: [9008], capped: 0 }, general: [gen(9008, "hello@zqxfb-shine.example")],
+});
+const secondOfTwo = await planRow(twin, ctxOf({ kept, scope: scope2 }));
+check("two rows of one brand with one address, judged in one pass: the first keeps it, the other city's row is rejected for it (the first location keeps a shared address)",
+  firstOfTwo.to === "email" && kept.get("hello@zqxfb-shine.example")?.length === 1 && secondOfTwo.action === "retract" && /\(Northfield, IL\)/.test(secondOfTwo.why),
+  JSON.stringify({ first: firstOfTwo.action, second: secondOfTwo.why }));
+
+/** A ScanRow as --apply leaves it: the planned cells in place, the taken-back General rows marked. */
+const applied = (row, plan) => {
+  const cells = new Map(row.cells);
+  for (const [k, c] of Object.entries(plan.cells)) cells.set(k, { ...c, updated_at: "2026-12-22T03:00:00.000Z" });
+  return { ...row, cells, general: row.general.map((g) => (plan.retract.includes(g.id) ? { ...g, found_in: "facebook_retracted" } : g)) };
+};
+const againB = await planRow(applied(rowB, planB), ctxOf());
+const againC = await planRow(applied(rowC, planC), ctxOf());
+const againG = await planRow(applied(rowG, planG), ctxOf());
+check("a second run over what --apply wrote changes nothing: every row unchanged",
+  [againB, againC, againG].every((p) => p.action === "unchanged" && Object.keys(p.cells).length === 0), JSON.stringify([againB, againC, againG].map((p) => [p.action, p.from, p.to])));
+
+// The review's H2: what a row accepted is read from its General rows, never from its write-to's cell alone.
+const switchedOff = { status: "skipped", value: null, note: "Switched off: facebook_emails", input_hash: null, updated_at: "2026-12-21T10:00:00.000Z" };
+/** A row the pilot accepted, whose six Facebook cells a pass with the switch off cleared since; its General row is live. */
+const clearedRow = (id, email) => {
+  const row = workedRow(id, { values: { ...SP, company: "Zqxfb Cleared Shine", phone: "(217) 555-0142", website: "https://zqxfb-cleared.example/", use_domain: "zqxfb-cleared.example" },
+    pick: null, check: null, general: [gen(id + 9000, email)] });
+  for (const k of ["facebook_link", "facebook_search", "facebook_page", "facebook_page_contact", "facebook_email", "facebook_email_write_to"]) row.cells.set(k, switchedOff);
+  return row;
+};
+const clearedSearch = { query: "zqxfb cleared shine springfield il facebook", results: [{ position: 1, title: "Zqxfb Cleared Shine | Springfield IL", link: fb("zqxfb.cleared.shine"), snippet: "" }], facebook_pages: 1 };
+const clearedMemory = (page) => new Map([
+  ["search|zqxfb cleared shine springfield il facebook", { status: "done", value: clearedSearch, client_tag: "FBTEST_A", created_at: new Date("2026-12-18T22:10:00Z") }],
+  ["slug:zqxfb.cleared.shine", { status: "done", value: { found: true, title: "Zqxfb Cleared Shine", ...page }, client_tag: "FBTEST_A", created_at: new Date("2026-12-18T22:11:00Z") }],
+]);
+const noLink = async () => ({ status: "empty", note: "No free Facebook link" });
+const clearedNo = await planRow(clearedRow(21, "hi@zqxfb-cleared.example"), ctxOf({ link: noLink, memory: clearedMemory({ email: "hi@zqxfb-cleared.example", phone: "(800) 555-0100", address: "" }) }));
+const clearedYes = await planRow(clearedRow(22, "hi@zqxfb-cleared.example"), ctxOf({ link: noLink, memory: clearedMemory({ email: "hi@zqxfb-cleared.example", phone: "(217) 555-0142", address: "12 Qwert Ave, Springfield, IL 62701" }) }));
+const clearedWait = await planRow(clearedRow(23, "hi@zqxfb-cleared.example"), ctxOf({ link: noLink }));
+const clearedHere = await planRow(clearedRow(24, "hi@zqxfb-cleared.example"), ctxOf());
+check("a row the pilot accepted whose Facebook cells a switched-off pass cleared since (its write-to's list of General rows gone) is still read: judged again from its free link (worked out again) and the shared memory, and its live General row taken back when rules 2 reject it (before: never listed by the re-check)",
+  clearedNo.action === "retract" && same(clearedNo.retract, ["9021"]) && clearedNo.from === "email" && clearedNo.to === "rejected" && clearedNo.rebuilt && clearedNo.reused &&
+    /Reused: found for FBTEST_A on 2026-12-18$/.test(clearedNo.cells.facebook_search?.note ?? "") && clearedNo.cells.facebook_email_write_to?.display === "Taken back",
+  JSON.stringify({ action: clearedNo.action, retract: clearedNo.retract, to: clearedNo.to, why: clearedNo.why }));
+check("... accepted again at the same address: nothing to take back or write (its cells stay as the switched-off pass left them); its search not remembered: it waits at AnyAPI's cap, its address taken back meanwhile; with no way to work its free link out, it is left and said so",
+  clearedYes.action === "unchanged" && clearedYes.to === "email" && Object.keys(clearedYes.cells).length === 0 &&
+    clearedWait.action === "wait" && clearedWait.wait && same(clearedWait.retract, ["9023"]) && clearedWait.cells.facebook_search?.status === "needs_key" && clearedWait.cells.facebook_search.note.endsWith(NOCAP) &&
+    clearedHere.action === "left" && /free link can't be worked out here/.test(clearedHere.left ?? ""),
+  JSON.stringify({ yes: clearedYes.action, wait: clearedWait.action, here: clearedHere.left }));
+const erredWrite = { ...rowB, id: 25, cells: new Map([...rowB.cells, ["facebook_email_write_to", { status: "error", value: null, note: "Not worked out: Facebook email check failed", input_hash: null, updated_at: "2026-12-21T10:00:00.000Z" }]]),
+  general: [gen(9025, "hi@zqxfb-toll.example")] };
+const planErred = await planRow(erredWrite, ctxOf());
+check("... a row whose write-to cell an errored pass overwrote: its live General row, read from the General side, is taken back all the same",
+  planErred.action === "retract" && same(planErred.retract, ["9025"]) && planErred.from === "email", JSON.stringify({ action: planErred.action, retract: planErred.retract }));
+
+// The review's M2: an acceptance applied with --no-new is still one to write, and a later run without --no-new writes it.
+const noNewLater = await planRow(applied(rowD, planDnoNew), ctxOf());
+const noNewAgain = await planRow(applied(rowD, planDnoNew), ctxOf({ noNew: true }));
+const noNewCounts = countPlans([planDnoNew]);
+check("an address accepted with --no-new (cells only): counted as a new acceptance by the dry run (before: 0); a later run without --no-new plans it new and writes its General row (before: 'unchanged', never written); with --no-new again, still one to write",
+  noNewCounts.All.new === 1 && noNewCounts.All.written_new === 0 && noNewLater.action === "new" && noNewLater.write && noNewLater.from === "email_unwritten" &&
+    noNewLater.to === "email" && noNewAgain.accept && !noNewAgain.write,
+  JSON.stringify({ later: [noNewLater.action, noNewLater.from, noNewLater.to], again: [noNewAgain.action, noNewAgain.accept], counts: noNewCounts.All.new }));
+
+const staleMap = new Map(CMAP);
+staleMap.set("facebook_email", { ...CMAP.get("facebook_email"), inputs: oldCheckCol.inputs });
+const planStale = await planRow(rowD, ctxOf({ columns: staleMap }));
+check("a table compiled before rules 2: planned with the template's own inputs, said so (fromTemplate), the same answer as a recompiled table's",
+  planStale.fromTemplate && !planD.fromTemplate && planStale.to === planD.to && planStale.action === planD.action && !hasRules2Inputs(staleMap) && hasRules2Inputs(CMAP),
+  JSON.stringify({ stale: planStale.action, fresh: planD.action }));
+
+const counts = countPlans([planA, planB, planC, planD, planE, planG, busy], { classOf: (p) => (p.id === 2 ? "DOUBTFUL" : "GOOD") });
+check("the dry run's counts: per client and in all, each transition, the retractions (usable, promoted and pushed contacts), the new acceptances, the waits, the rows left; by class too",
+  counts.All.rows === 7 && counts.All.unchanged === 1 && counts.All.retract.rows === 3 && counts.All.retract.pushed === 1 && counts.All.retract.promoted_lead_exists === 1 &&
+    counts.All.new === 1 && counts.All.waits === 1 && counts.All.left["busy: being worked"] === 1 && counts.All.transitions["email -> rejected"] === 1 &&
+    counts.All.transitions["rejected -> email"] === 1 && counts["class:DOUBTFUL"].rows === 2 && counts.FBTEST_A.rows === 7,
+  JSON.stringify(counts.All));
+
+// The re-check's own guards: no vendor call, no AnyAPI key, and the waiting sweep keeps a waiting row while the cap is 0.
+let strayThrew = false;
+try {
+  await fetch("https://api.anyapi.example/v1/run");
+} catch {
+  strayThrew = true;
+}
+const stray = guard.calls;
+guard.restore();
+check("no vendor call: the guard counted none through every plan above; a stray call throws and is counted; AnyAPI's key in the environment refuses the run",
+  stray === 1 && strayThrew && keyRefusal({ ANYAPI_API_KEY: "x" })?.startsWith("Refused: ANYAPI_API_KEY") && keyRefusal({}) === null,
+  `calls ${stray}`);
+const sweepDb = (used) => ({
+  updated: [],
+  async query(sql, params) {
+    if (/FROM enrich_rows r/.test(sql)) return { rows: params[0] === 0 ? [{ id: "5", notes: [NOCAP, "Waiting for Facebook page contact"] }] : [] };
+    if (/FROM enrich_spend_daily/.test(sql)) return { rows: used == null ? [] : [{ used }] };
+    if (/UPDATE enrich_rows SET run_status = 'queued'/.test(sql)) {
+      this.updated.push(...params[0]);
+      return { rowCount: params[0].length };
+    }
+    return { rows: [] };
+  },
+});
+const zeroCap = await requeueWaitingTemplateRows(sweepDb(null), {}, { settings: settings({ cap: 0 }) });
+const someCap = await requeueWaitingTemplateRows(sweepDb(0), {}, { settings: settings({ cap: 5 }) });
+check("the worker's waiting sweep keeps a row the re-check left waiting while AnyAPI's cap is 0 (its words), and queues it once the cap has room",
+  zeroCap.queued === 0 && zeroCap.why === NOCAP && someCap.queued === 1, JSON.stringify({ zeroCap, someCap }));
 
 check("nothing tried to reach any other address", refused === 0, `${refused} refused`);
 console.log(`\n${count.passed} passed, ${count.failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);

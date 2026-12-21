@@ -30,8 +30,11 @@ import { SERVICE_AREA_COLUMN } from "./people-template.mjs";
 export const INBOX_TEMPLATE = "inboxes_v1";
 export const INBOX_TABLE_NAME = "General (pipeline)";
 
-/** found_in: where C#34 found the address, or "facebook": the company's own Facebook page (C8, its C#36 instance). */
-export const INBOX_FOUND_IN = Object.freeze(["database", "aiark", "claygent_1", "claygent_2", "facebook"]);
+/**
+ * found_in: where C#34 found the address, or "facebook": the company's own Facebook page (C8, its C#36 instance), or
+ * "facebook_retracted": a Facebook address taken back (the C8 fix: project-contacts.mjs RETRACTED_FOUND_IN).
+ */
+export const INBOX_FOUND_IN = Object.freeze(["database", "aiark", "claygent_1", "claygent_2", "facebook", "facebook_retracted"]);
 
 /** Row key of an inbox row. */
 export const inboxRowKey = (companyRowId, email) => `w:${companyRowId}:${String(email).trim().toLowerCase()}`;

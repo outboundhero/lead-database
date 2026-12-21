@@ -169,8 +169,22 @@ const wordsOf = (/** @type {string} */ part) => part.replace(/#/g, " # ").split(
  * @returns {string}
  */
 export function streetKey(street, { state = null } = {}) {
+  let key = "";
+  for (const x of streetWords(street, { state })) key += key && /\d$/.test(key) && /^\d/.test(x) ? `-${x}` : x;
+  return capKeyPart(key, STREET_KEY_MAX);
+}
+
+/**
+ * A street's words as streetKey folds them (its steps 1 to 6), before they are joined: [] for no street. streetKey
+ * joins them; streetCompare (the Facebook steps, C8) reads the house number and the street's name from them.
+ *
+ * @param {unknown} street
+ * @param {{ state?: unknown }} [opts]
+ * @returns {string[]}
+ */
+export function streetWords(street, { state = null } = {}) {
   let s = (street == null ? "" : String(street)).normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().trim();
-  if (!s) return "";
+  if (!s) return [];
   s = s.replace(/\bp\s*\.?\s*o\s*\.?\s*(?:box|drawer)(?=\d|\b)/g, "po box ").replace(/\bpost office box\b/g, "po box ").replace(/\bpob(?=\s*\d)/g, "po box ");
   const own = String(state ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
   const raws = s.split(/[,;\r\n]+/).map(wordsOf).filter((t) => t.length > 0 && !NO_STREET.has(t.join("")));
@@ -194,7 +208,7 @@ export function streetKey(street, { state = null } = {}) {
     if (kept.length) parts.push(kept);
   }
   const line = parts.find((t) => /^\d/.test(t[0]) && t.slice(1).some(hasLetter)) ?? parts.find((t) => t.some(hasLetter));
-  if (!line) return "";
+  if (!line) return [];
   /** @type {string[]} */
   const words = [];
   for (let i = 0; i < line.length; i++) {
@@ -235,9 +249,84 @@ export function streetKey(street, { state = null } = {}) {
       out.push(x);
     }
   }
-  let key = "";
-  for (const x of out) key += key && /\d$/.test(key) && /^\d/.test(x) ? `-${x}` : x;
-  return capKeyPart(key, STREET_KEY_MAX);
+  return out;
+}
+
+/** The street types as streetWords writes them ("street" is "st", "avenue" "ave"): never a word of a street's name. */
+const TYPE_WORDS = new Set([...STREET_TYPES].map((w) => SUFFIXES.get(w) ?? w));
+
+/**
+ * The house number and the street of an address (a street, or a whole address with its city, state and ZIP): the
+ * words streetWords reads, when they start with a house number. The street ends with its type (the run of type words
+ * after a word of its name, "Zqxfb Center Dr"), and a direction right after it ("Qwert Line Rd W"); the words after
+ * that (a town, a state, a ZIP, a unit's letter) are not the street's. A type word before any word of the name is a
+ * word of the name ("Center St", "Plaza Dr"). The name leaves out directions and types and reads "43rd" as "43"; the
+ * directions are kept apart ("N Main St" is not "S Main St"). With no type word (typed false), every word after the
+ * number is the name's but its directions, less a lone letter at its end (a unit's: "4500 Qwert B"); the name may then
+ * run on into the town ("120 Zqxfb Springfield IL"). Null with no house number or no name.
+ *
+ * @param {unknown} address
+ * @returns {{ number: number, name: string[], dirs: string[], typed: boolean } | null}
+ */
+export function streetParts(address) {
+  const w = streetWords(address);
+  const first = /^(\d+)[a-z]?$/.exec(w[0] ?? "");
+  if (!first) return null;
+  const rest = w.slice(1).map((x) => x.replace(/^(\d+)(?:st|nd|rd|th)$/, "$1"));
+  /** @type {string[]} */
+  const name = [];
+  const dirs = new Set();
+  let typed = false;
+  for (let i = 0; i < rest.length; i++) {
+    const x = rest[i];
+    if (DIRECTION_CODES.has(x)) {
+      dirs.add(x);
+      continue;
+    }
+    if (TYPE_WORDS.has(x) && name.length > 0) {
+      let j = i;
+      while (j + 1 < rest.length && TYPE_WORDS.has(rest[j + 1])) j++;
+      if (j + 1 < rest.length && DIRECTION_CODES.has(rest[j + 1])) dirs.add(rest[j + 1]);
+      typed = true;
+      break;
+    }
+    name.push(x);
+  }
+  if (!typed) while (name.length > 1 && /^\p{L}$/u.test(/** @type {string} */ (name.at(-1)))) name.pop();
+  return name.length ? { number: Number(first[1]), name, dirs: [...dirs], typed } : null;
+}
+
+/**
+ * Two addresses' streets compared (the Facebook steps, C8: a page's address against the row's office street, a
+ * holder's address against it): "same" (the same house number and the same street), "near" (that street, house
+ * numbers less than 100 apart: one block), "conflict" (both have a street, neither of those), or null (either has
+ * none: no house number, or no name). The same street: the same name (a name with no type may run on into its town,
+ * so the other's name need only start it), and no two directions that differ ("100 N Main St" is not "100 S Main
+ * St"; a direction one of them leaves out is no difference). The type is not compared: one road is written "St" in
+ * one source and "Rd" in another, and what it alone would decide is left to the steps that read the name and the town
+ * (the C8 fix's review, M4). Neither is the town: the caller reads it (a block away in another town is another place).
+ *
+ * @param {unknown} a
+ * @param {unknown} b
+ * @returns {"same" | "near" | "conflict" | null}
+ */
+export function streetCompare(a, b) {
+  const x = streetParts(a);
+  const y = streetParts(b);
+  if (!x || !y) return null;
+  const starts = (/** @type {string[]} */ p, /** @type {string[]} */ q) => p.length <= q.length && p.every((t, i) => q[i] === t);
+  const sameName =
+    x.typed && y.typed
+      ? x.name.length === y.name.length && starts(x.name, y.name)
+      : x.typed
+        ? starts(x.name, y.name)
+        : y.typed
+          ? starts(y.name, x.name)
+          : starts(x.name, y.name) || starts(y.name, x.name);
+  const dirsDiffer = x.dirs.length > 0 && y.dirs.length > 0 && !x.dirs.some((d) => y.dirs.includes(d));
+  if (!sameName || dirsDiffer) return "conflict";
+  if (x.number === y.number) return "same";
+  return Math.abs(x.number - y.number) < 100 ? "near" : "conflict";
 }
 
 // ── Record keys ─────────────────────────────────────────────────────────────

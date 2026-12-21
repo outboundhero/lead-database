@@ -32,6 +32,13 @@ import { UPLOAD_FOUND_BY } from "./upload-people.mjs";
 
 export const WAITING_OUTCOME = "Waiting for a key";
 export const ERROR_OUTCOME = "Error";
+/**
+ * A Facebook General row whose address was taken back (the C8 fix, facebook-retract.mjs): its found_in input cell is
+ * this mark, which no pass rewrites, so every later projection of the row writes the contact retracted.
+ */
+export const RETRACTED_FOUND_IN = "facebook_retracted";
+/** A taken-back Facebook address's contact outcome: no verdict, not usable, not held, never promoted or counted. */
+export const RETRACTED_OUTCOME = "Retracted: Facebook page not this location's";
 
 /** enrich_contacts.verdict, as migration 125 allows it. */
 export const CONTACT_VERDICTS = Object.freeze(["approved", "enrichley", "rejected", "unchecked", "held", "never_contact", "bounced"]);
@@ -52,6 +59,7 @@ export const VERDICT_BY_OUTCOME = Object.freeze({
     "Not checked: a large company": "unchecked",
     "Not checked: not a qualified address": "unchecked",
     "Not checked: a role or junk address": "unchecked",
+    [RETRACTED_OUTCOME]: null,
   }),
   person: Object.freeze({
     "Approved email": "approved",
@@ -87,7 +95,9 @@ const str = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
  * What enrich_contacts holds for one inbox or People row, from the values
  * runRow worked out. usable: an approved address, or one already held as a
  * lead (neither bounced nor never contact). A row waiting on a key or in
- * error is never usable.
+ * error is never usable. A Facebook General row taken back (found_in
+ * RETRACTED_FOUND_IN, the C8 fix) is RETRACTED_OUTCOME whatever its checks
+ * said: no verdict, not usable, not held, found by facebook still.
  *
  * @param {"general" | "person"} kind
  * @param {Record<string, any>} values
@@ -96,11 +106,12 @@ const str = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
  */
 export function contactSummary(kind, values, { waiting = false, failed = false } = {}) {
   const v = values ?? {};
+  const retracted = kind === "general" && str(v.found_in) === RETRACTED_FOUND_IN;
   const own = kind === "general" ? str(v.inbox_outcome) : str(v.person_outcome);
-  const outcome = waiting ? WAITING_OUTCOME : failed ? ERROR_OUTCOME : own ?? "Not worked out";
+  const outcome = retracted ? RETRACTED_OUTCOME : waiting ? WAITING_OUTCOME : failed ? ERROR_OUTCOME : own ?? "Not worked out";
   /** @type {Record<string, string | null>} */
   const verdicts = VERDICT_BY_OUTCOME[kind] ?? {};
-  const verdict = waiting || failed ? null : verdicts[outcome] ?? null;
+  const verdict = retracted || waiting || failed ? null : verdicts[outcome] ?? null;
   const held = verdict === "held";
   const leadId = str(v.in_database?.lead_id);
   const companyRow = Number.parseInt(String(v.company_row ?? ""), 10);
@@ -120,7 +131,7 @@ export function contactSummary(kind, values, { waiting = false, failed = false }
     title: kind === "person" ? str(v.title) : null,
     linkedin: kind === "person" ? str(v.person_linkedin_url) : null,
     track: kind === "person" && TRACK_VALUES.has(v.track) ? v.track : null,
-    found_by: kind === "general" ? str(v.found_in) : str(v.found_by),
+    found_by: kind === "general" ? (retracted ? "facebook" : str(v.found_in)) : str(v.found_by),
     stage: kind === "person" && STAGE_VALUES.has(v.stage) ? v.stage : null,
     rank: kind === "person" && Number.isInteger(rank) && rank >= 0 && rank <= 32_767 ? rank : null,
     city: str(v.city),

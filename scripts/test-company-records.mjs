@@ -2898,12 +2898,13 @@ function partDocs() {
   // in its order, before the street rule; the backfill and the seed never do. The worker check bullet names the order.
   const requiredOf = (/** @type {string} */ src) =>
     [...(/const REQUIRED = Object\.freeze\(\[([\s\S]*?)\]\);/.exec(src)?.[1] ?? "").matchAll(/capability: ([A-Z_]+)/g)].map((m) => m[1]);
-  check("... the recompile also facebook_emails (C8: the Facebook steps it adds), asked third, before the street rule; the backfill and the seed never; " +
-    "the worker check names it and the order, and the worker pushes it",
-    same(requiredOf(scripts[0]), ["COMPANY_RECORDS_CAPABILITY", "GENERAL_SEARCH_CAPABILITY", "FACEBOOK_CAPABILITY", "COMPANY_STREET_CAPABILITY"]) &&
+  check("... the recompile also facebook_emails (C8: the Facebook steps it adds) and facebook_rules_v2 (the C8 fix: their rules 2's inputs), asked third and fourth, " +
+    "before the street rule; the backfill and the seed never; the worker check names them and the order, and the worker pushes them",
+    same(requiredOf(scripts[0]), ["COMPANY_RECORDS_CAPABILITY", "GENERAL_SEARCH_CAPABILITY", "FACEBOOK_CAPABILITY", "FACEBOOK_RULES_CAPABILITY", "COMPANY_STREET_CAPABILITY"]) &&
       !scripts[1].includes("FACEBOOK_CAPABILITY") && !scripts[2].includes("FACEBOOK_CAPABILITY") && /CAPABILITIES\.push\(FACEBOOK_CAPABILITY\);/.test(worker) &&
-      workerCheck.replace(/\s+/g, " ").includes("and `facebook_emails` too for the recompile") &&
-      workerCheck.replace(/\s+/g, " ").includes("in the order `company_records`, `general_search`, `facebook_emails`, `company_records_street`"),
+      /CAPABILITIES\.push\(FACEBOOK_RULES_CAPABILITY\);/.test(worker) &&
+      workerCheck.replace(/\s+/g, " ").includes("and `facebook_emails` and `facebook_rules_v2` too for the recompile") &&
+      workerCheck.replace(/\s+/g, " ").includes("in the order `company_records`, `general_search`, `facebook_emails`, `facebook_rules_v2`, `company_records_street`"),
     JSON.stringify({ recompile: requiredOf(scripts[0]), workerCheck }));
 
   const D = SETTINGS_DEFAULTS.company_pipeline;

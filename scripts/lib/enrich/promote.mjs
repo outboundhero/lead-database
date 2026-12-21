@@ -405,6 +405,8 @@ export function personLeadRow(cells, { fallbacks = {}, industry = null, label = 
 // ── What may be promoted ────────────────────────────────────────────────────
 
 const LIVE_BATCH = `b.status = 'processing' AND b.created_at > now() - make_interval(hours => ${PROMOTE_STALE_HOURS})`;
+/** An upload batch b still importing a promotion (not stale): its contacts are never touched by anything else (the C8 fix's retraction too). */
+export const LIVE_BATCH_SQL = LIVE_BATCH;
 
 /**
  * The SQL that takes a client's contacts that may be promoted ($1 tag, $2

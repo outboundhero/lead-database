@@ -117,7 +117,10 @@ export function madeUpWorld() {
     "slug:zqxfb.shine.brand": { title: "Zqxfb Shine Cleaning", email: "brand@zqxfb-shine.example", address: "" },
     "slug:zqxfb.maple.lakeview": { title: "Zqxfb Maple Maids", email: "", phone: "", address: "5 Lake Rd, Lakeview, IL 60095" },
     "slug:zqxfb.cedar.care": { title: "Zqxfb Cedar Care", email: "office@zqxfb-cedar.example", phone: "(217) 555-0177", address: "40 Oak Ave, Rivermouth, IL 60096" },
-    "slug:zqxfb.birch.office": { title: "Zqxfb Unrelated Bakery", email: "bake@zqxfb-bakery.example", phone: "(217) 555-0199", address: "1 Birch St, Birchton, IL 60097" },
+    "slug:zqxfb.birch.office": {
+      title: "Zqxfb Unrelated Bakery", email: "bake@zqxfb-bakery.example", phone: "(217) 555-0199", address: "1 Birch St, Birchton, IL 60097",
+      website: "https://zqxfb-bakery.example/",
+    },
     // A Google Maps listing's own page: the right business, a freemail address, the row's phone.
     "slug:zqxfb.listing.page": { title: "Zqxfb Listing Cleaners", email: "zqxfb.listing@freemail.example", phone: "(217) 555-0100", address: "" },
     "slug:zqxfb.gone.page": { found: false },

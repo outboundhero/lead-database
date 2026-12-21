@@ -15,19 +15,27 @@
 //   anyapi_google_search  AnyAPI  only with no free link and a usable company
 //                                 name: "<company> <city> <ST> facebook", at
 //                                 most $0.0009
-//   facebook_page_pick    free    the free link, else the first result that is
-//                                 a Facebook page whose title names the company
-//                                 (and its trade word, when its name has one)
-//                                 and the city followed by its state
+//   facebook_page_pick    free    the free link, else the best result that is a
+//                                 Facebook page whose title names the company
+//                                 strictly (rules 2, facebook.mjs rulePick: every
+//                                 word of its own, its trade word, nothing added
+//                                 to a one-word name; exact names first) and the
+//                                 city followed by its state
 //   anyapi_page_contact   AnyAPI  that one page's contact details, at most
 //                                 $0.0012; Facebook's "no such page" and
 //                                 AnyAPI's refusal of a link cost nothing and
 //                                 are kept like a found page
-//   facebook_email_check  free    the location check (facebook.mjs checkPage),
-//                                 then whether a company in another city
-//                                 already has the address as its general email
-//                                 (a finished General row's, or one a write-to
-//                                 made and not yet finished)
+//   facebook_email_check  free    the location check (facebook.mjs checkPage, a
+//                                 ladder: another state, the location's street,
+//                                 its phone, the name, the website, the town, a
+//                                 local phone for a page with no address), then
+//                                 whether another business or location already
+//                                 holds the address (holdersOf: a lead, a
+//                                 finished General row's contact, or a General
+//                                 row a write-to made and not yet finished;
+//                                 nothing of an address taken back, neither as
+//                                 a holder nor as the row's own; facebook.mjs
+//                                 holderVerdict)
 //
 // The two AnyAPI steps run only with ANYAPI_API_KEY on the worker (without it
 // they are skipped, "Needs ANYAPI_API_KEY (not held)", read as empty, and the
@@ -41,10 +49,13 @@ import { ANYAPI_KEY_ENV, anyApiRun } from "./anyapi.mjs";
 import { keyName, siteProblem } from "./company-key.mjs";
 import { keyLists } from "./company-key-lists.mjs";
 import { bareDomain } from "./domain.mjs";
-import { checkPage, distinctive, FACEBOOK_FOUND_IN, normFb, onFacebook, pageKey, pageName, placeText, rulePick, sharesName } from "./facebook.mjs";
+import {
+  checkPage, FACEBOOK_FOUND_IN, FACEBOOK_RULES_VERSION, holderVerdict, holderWords, normFb, onFacebook, ownWords, pageKey, pageName, rulePick, sharesName,
+} from "./facebook.mjs";
 import { lostSendCheck } from "./http.mjs";
 import { PAGE_READ_COLUMNS } from "./page-read.mjs";
 import { absentKeyNote } from "./pipeline-actions.mjs";
+import { RETRACTED_FOUND_IN, RETRACTED_OUTCOME } from "./project-contacts.mjs";
 
 const text = (v) => (v == null || typeof v === "object" ? "" : String(v).replace(/\s+/g, " ").trim());
 const cut = (v, n) => text(v).slice(0, n);
@@ -216,9 +227,10 @@ const costWords = (a) =>
 
 /**
  * Can a search result name this company: its name is not a placeholder ("N/A", "Unknown": company-key.mjs keyName)
- * and has a word of its own (distinctive), not only legal and filler words ("The Company LLC", "Inc.")?
+ * and has a word of its own that is not generic (facebook.mjs ownWords), not only legal, filler and generic words
+ * ("The Company LLC", "The Repair Center", "Plumbing Services Co": rules 2, the pick could take no page for them)?
  */
-const searchableName = (company) => Boolean(keyName(company)) && distinctive(company).length > 0;
+export const searchableName = (company) => Boolean(keyName(company)) && ownWords(company).length > 0;
 
 /**
  * The page search: AnyAPI google.search for "<company> <city> <ST> facebook" (the template builds the query), the
@@ -250,20 +262,30 @@ async function googleSearch(ctx) {
 // ── facebook_page_pick (free) ───────────────────────────────────────────────
 
 /**
- * The page to read: the free link, else the rule over the search's results (facebook.mjs rulePick); { url: null,
- * why } when no result passes, so the check can say "No Facebook page found".
+ * The page to read: the free link, else the rule over the search's results (facebook.mjs rulePick, rules 2: the row's
+ * phone and own site in a snippet relax the name); { url: null, why } when no result passes, so the check can say "No
+ * Facebook page found". The value carries rules: 2, and a search's pick its title, whether the name is exact and how
+ * it was placed (a pick placed by its title's city alone needs the page's own address in the town).
  */
 async function facebookPagePick({ inputs }) {
   const link = inputs.link && typeof inputs.link === "object" ? inputs.link : null;
   if (link?.url) {
-    const value = { url: text(link.url), link: text(link.link) || text(link.url), page_key: text(link.page_key), source: text(link.source), why: text(link.why) };
+    const value = {
+      url: text(link.url), link: text(link.link) || text(link.url), page_key: text(link.page_key), source: text(link.source), why: text(link.why),
+      rules: FACEBOOK_RULES_VERSION,
+    };
     return { status: "done", value, display: value.url, note: value.why };
   }
   const search = inputs.search && typeof inputs.search === "object" ? inputs.search : null;
   if (!search) return { status: "empty", note: "No free link and no search" };
-  const pick = rulePick({ company: inputs.company, city: inputs.city, state: inputs.state, results: search.results });
-  if (!pick.url) return { status: "done", value: { url: null, why: pick.why }, display: "No page", note: pick.why };
-  const value = { url: pick.url, link: pick.link, page_key: pick.page_key, source: "search", position: pick.position, why: pick.why };
+  const pick = rulePick({
+    company: inputs.company, city: inputs.city, state: inputs.state, results: search.results, phone: inputs.phone, website: inputs.website, domain: inputs.domain,
+  });
+  if (!pick.url) return { status: "done", value: { url: null, why: pick.why, rules: FACEBOOK_RULES_VERSION }, display: "No page", note: pick.why };
+  const value = {
+    url: pick.url, link: pick.link, page_key: pick.page_key, source: "search", position: pick.position, title: pick.title, exact: pick.exact,
+    place: pick.place, why: pick.why, rules: FACEBOOK_RULES_VERSION,
+  };
   return { status: "done", value, display: pick.url, note: pick.why };
 }
 
@@ -328,77 +350,148 @@ function sourceWords(page) {
 }
 
 /**
- * Whether another company, in another city or state, already has this address as its general email (any client):
- * a finished General row's contact (enrich_contacts, through enrich_contacts_email_idx), or a General row a write-to
- * already made for another company row and not yet finished (its row_key "w:<company row>:<email>"; its search text
- * starts with the address, pipeline-actions.mjs SEARCH_CELLS, so 122's trigram index enrich_rows_search_trgm finds it;
- * its city and state cells, the ones its contact will hold). Never when this row already has it, as its own contact
- * or a General row of its own: the first location to find it keeps it.
+ * Who holds an address now (rules 2, the review's cause 5), in one statement of at most 50 rows: its leads (by the
+ * unique leads_email_key; with the company rows of the Facebook contacts whose lead it is, fb_rows), its general
+ * contacts (enrich_contacts_email_idx; with their company row's name and address), and the General rows a write-to
+ * made that have no contact yet (their row_key "w:<company row>:<email>", found through 122's trigram index
+ * enrich_rows_search_trgm, as their search text starts with the address; their company, city, state and company
+ * address cells). A taken-back address is nobody's: its contact or General row is no holder (RETRACTED_OUTCOME,
+ * RETRACTED_FOUND_IN), and neither is a lead the promotion of a taken-back contact made (promote_state 'added', by
+ * enrich_contacts_lead_idx), so the business it really belongs to can take it.
+ * own: this row already holds it (its contact, found under it or moved from it by C6, or a General row of its own),
+ * never through a contact or General row taken back: an address taken back is judged again like anyone's (the C8
+ * fix's review, M1), never kept as the row's own.
  *
  * Known gap: a write-to makes its General row right after this check, in the same pass (the next column, tens of
  * milliseconds). Two locations of one brand whose checks both fall inside that moment (worked side by side, as in a
  * backlog batch) both accept the address, as they did before the unfinished rows were read.
+ *
+ * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db
+ * @param {string} email
+ * @param {unknown} rowId
+ * @returns {Promise<{ own: boolean, holders: Array<import("./facebook.mjs").Holder & { company_row_id: number | null, moved_from: number | null,
+ *   found: string | null, fb_rows: number[] }> }>}
  */
-async function sharedElsewhere(db, email, rowId, city, state) {
+export async function holdersOf(db, email, rowId) {
   const id = Number(rowId);
   const own = Number.isInteger(id) && id > 0 ? id : 0;
   const like = `%${email.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
-  const { rows: [r] } = await db.query(
+  const { rows } = await db.query(
     `WITH g AS (
-       SELECT g.id, g.row_key FROM enrich_rows g
-        WHERE g.search_text LIKE $5 AND starts_with(g.row_key, 'w:') AND right(g.row_key, length($1::text) + 1) = ':' || $1::text
+       SELECT g.id, g.row_key, gf.value #>> '{}' AS found_in FROM enrich_rows g
+         LEFT JOIN enrich_cells gf ON gf.row_id = g.id AND gf.column_key = 'found_in'
+        WHERE g.search_text LIKE $2 AND starts_with(g.row_key, 'w:') AND right(g.row_key, length($1::text) + 1) = ':' || $1::text
      )
-     SELECT EXISTS (SELECT 1 FROM enrich_contacts WHERE email = $1 AND kind = 'general' AND company_row_id = $2)
-              OR EXISTS (SELECT 1 FROM g WHERE g.row_key = $6) AS own,
-            coalesce(
-              (SELECT jsonb_build_object('city', c.city, 'state', c.state) FROM enrich_contacts c
-                WHERE c.email = $1 AND c.kind = 'general' AND c.company_row_id <> $2
-                  AND NOT (lower(btrim(coalesce(c.city, ''))) = lower(btrim($3)) AND upper(btrim(coalesce(c.state, ''))) = upper(btrim($4)))
-                LIMIT 1),
-              (SELECT jsonb_build_object('city', gc.value #>> '{}', 'state', gs.value #>> '{}') FROM g
-                 LEFT JOIN enrich_cells gc ON gc.row_id = g.id AND gc.column_key = 'city'
-                 LEFT JOIN enrich_cells gs ON gs.row_id = g.id AND gs.column_key = 'state'
-                WHERE g.row_key <> $6
-                  AND NOT (lower(btrim(coalesce(gc.value #>> '{}', ''))) = lower(btrim($3)) AND upper(btrim(coalesce(gs.value #>> '{}', ''))) = upper(btrim($4)))
-                LIMIT 1)) AS other`,
-    [email, own, text(city), text(state), like, `w:${own}:${email}`]
+     (SELECT 'own'::text AS kind, NULL::text AS id, NULL::text AS company, NULL::text AS city, NULL::text AS state, NULL::text AS street,
+             NULL::bigint AS company_row_id, NULL::bigint AS moved_from, NULL::text AS found, NULL::bigint[] AS fb_rows
+       WHERE EXISTS (SELECT 1 FROM enrich_contacts c WHERE c.email = $1 AND c.kind = 'general' AND (c.company_row_id = $3 OR c.moved_from = $3)
+                        AND c.outcome IS DISTINCT FROM $5)
+          OR EXISTS (SELECT 1 FROM g WHERE g.row_key = $4 AND coalesce(g.found_in, '') <> $6))
+     UNION ALL
+     (SELECT 'lead', l.id::text, l.company, l.city, coalesce(l.state_code, l.state), l.address, NULL, NULL, NULL,
+             (SELECT coalesce(array_agg(k.company_row_id), '{}') FROM enrich_contacts k WHERE k.lead_id = l.id AND k.found_by = 'facebook')
+        FROM leads l
+       WHERE l.email = $1
+         AND NOT EXISTS (SELECT 1 FROM enrich_contacts k WHERE k.lead_id = l.id AND k.outcome = $5 AND k.promote_state = 'added')
+       LIMIT 10)
+     UNION ALL
+     (SELECT 'contact', c.row_id::text, x.company, c.city, c.state, x.address, c.company_row_id, c.moved_from, c.found_by, NULL
+        FROM enrich_contacts c LEFT JOIN enrich_companies x ON x.row_id = c.company_row_id
+       WHERE c.email = $1 AND c.kind = 'general' AND c.outcome IS DISTINCT FROM $5 LIMIT 20)
+     UNION ALL
+     (SELECT 'general', g.id::text, gn.value #>> '{}', gc.value #>> '{}', gs.value #>> '{}', ga.value #>> '{}',
+             CASE WHEN split_part(g.row_key, ':', 2) ~ '^[0-9]{1,18}$' THEN split_part(g.row_key, ':', 2)::bigint END, NULL, g.found_in, NULL
+        FROM g
+        LEFT JOIN enrich_cells gn ON gn.row_id = g.id AND gn.column_key = 'company'
+        LEFT JOIN enrich_cells gc ON gc.row_id = g.id AND gc.column_key = 'city'
+        LEFT JOIN enrich_cells gs ON gs.row_id = g.id AND gs.column_key = 'state'
+        LEFT JOIN enrich_cells ga ON ga.row_id = g.id AND ga.column_key = 'company_address'
+       WHERE NOT EXISTS (SELECT 1 FROM enrich_contacts k WHERE k.row_id = g.id) AND coalesce(g.found_in, '') <> $6
+       LIMIT 20)`,
+    [email, like, own, `w:${own}:${email}`, RETRACTED_OUTCOME, RETRACTED_FOUND_IN]
   );
-  return r?.own ? null : r?.other ?? null;
+  const num = (/** @type {unknown} */ v) => (v == null ? null : Number(v));
+  return {
+    own: rows.some((r) => r.kind === "own"),
+    holders: rows.filter((r) => r.kind !== "own").map((r) => ({
+      kind: r.kind, id: String(r.id), company: r.company ?? null, city: r.city ?? null, state: r.state ?? null, street: r.street ?? null,
+      company_row_id: num(r.company_row_id), moved_from: num(r.moved_from), found: r.found ?? null, fb_rows: (r.fb_rows ?? []).map(Number),
+    })),
+  };
+}
+
+/**
+ * The holders that count for this row: never its own (a contact under it or moved from it, a General row of its own);
+ * in a re-check (rejudge), never the Facebook steps' own outputs for the rows being judged again (scope: their
+ * Facebook contacts and General rows, and the leads promotion made from those contacts), and the addresses the
+ * re-check accepted earlier in its pass (kept) in their place.
+ *
+ * @param {Awaited<ReturnType<typeof holdersOf>>["holders"]} holders
+ * @param {{ rowId: number, scope?: Set<number> | null, kept?: import("./facebook.mjs").Holder[] }} opts
+ */
+export function countingHolders(holders, { rowId, scope = null, kept = [] }) {
+  const inScope = (/** @type {number | null} */ r) => r != null && (scope ? scope.has(r) : false);
+  const out = holders.filter((h) => {
+    if (h.kind === "contact" && (h.company_row_id === rowId || h.moved_from === rowId)) return false;
+    if (h.kind === "general" && h.company_row_id === rowId) return false;
+    if (!scope) return true;
+    if (h.kind === "contact" && h.found === FACEBOOK_FOUND_IN && (inScope(h.company_row_id) || inScope(h.moved_from))) return false;
+    if (h.kind === "general" && h.found === FACEBOOK_FOUND_IN && inScope(h.company_row_id)) return false;
+    if (h.kind === "lead" && h.fb_rows.some((r) => inScope(r))) return false;
+    return true;
+  });
+  return [...out, ...kept];
 }
 
 const VERDICT_WORDS = Object.freeze({ email: "Email", no_email: "No email", rejected: "Not this location's", no_page: "No page" });
 
 /**
- * The location check (3.6): no page, no email on it, not this business, another place's page, an address already
- * another city's company's general email; else the address, as C#34 gives one (urlsAndEmails, found_in "facebook"),
- * for the C#36 instance to write. Nothing is judged beyond the syntax and the place: whether the address is usable is
- * the General checks' (Reoon, Enrichley, the database).
+ * The location check (rules 2): checkPage's ladder (no page, no email on it, another state's or country's address,
+ * the location's street or phone, the name, another business's website or street, the town, a local phone for a page
+ * with no address), then whether another business or location already holds the address (holdersOf, holderVerdict;
+ * the first location to find an address keeps it: a row that already holds it is never judged against the others).
+ * Else the address, as C#34 gives one (urlsAndEmails, found_in "facebook"), for the C#36 instance to write. Nothing
+ * is judged beyond the syntax and the place: whether the address is usable is the General checks' (Reoon, Enrichley,
+ * the database). The value carries rules: 2.
+ *
+ * The re-check (facebook-recheck.mjs) runs it with rejudge: { scope, kept } (the rows being judged again, and the
+ * addresses it accepted earlier in its pass) and its own holders reader (holders: email => holdersOf's answer).
  */
-async function facebookEmailCheck({ inputs, row, db }) {
+async function facebookEmailCheck({ inputs, row, db, rejudge = null, holders = null }) {
   const page = inputs.page && typeof inputs.page === "object" ? inputs.page : null;
   const contact = inputs.contact && typeof inputs.contact === "object" ? inputs.contact : null;
-  const c = checkPage({ company: inputs.company, city: inputs.city, state: inputs.state, phone: inputs.phone, page, contact });
+  const c = checkPage({
+    company: inputs.company, city: inputs.city, state: inputs.state, phone: inputs.phone, street: inputs.street, website: inputs.website,
+    domain: inputs.domain, source: inputs.source, hq: inputs.hq, page, contact,
+  });
   const at = page?.url ? { page_url: text(page.url), source: text(page.source) } : {};
   if (c.verdict !== "email") {
-    return { status: "done", value: { verdict: c.verdict, ...at, why: c.why }, display: VERDICT_WORDS[c.verdict], note: c.why };
+    return { status: "done", value: { verdict: c.verdict, ...at, why: c.why, rules: FACEBOOK_RULES_VERSION }, display: VERDICT_WORDS[c.verdict], note: c.why };
   }
+  const rowId = Number(row?.id);
+  /** @type {import("./facebook.mjs").Holder | null} */
   let other = null;
   try {
-    other = db ? await sharedElsewhere(db, c.email, row?.id, inputs.city, inputs.state) : null;
+    const read = holders ? await holders(c.email) : db ? await holdersOf(db, c.email, rowId) : { own: false, holders: [] };
+    if (!read.own || rejudge) {
+      const counting = countingHolders(read.holders, { rowId, scope: rejudge?.scope ?? null, kept: rejudge?.kept?.get(c.email) ?? [] });
+      other = holderVerdict({ company: inputs.company, city: inputs.city, state: inputs.state, street: inputs.street }, contact?.title ?? "", counting, {
+        pageIsLocation: c.located === true,
+      });
+    }
   } catch (e) {
-    return { status: "error", note: `The general emails held could not be read: ${String(/** @type {any} */ (e)?.message ?? e).slice(0, 200)}`, retryable: true };
+    return { status: "error", note: `The address's holders could not be read: ${String(/** @type {any} */ (e)?.message ?? e).slice(0, 200)}`, retryable: true };
   }
   if (other) {
-    const where = placeText(other.city, other.state) || "another place";
-    const why = `${c.email} is already the general email of a company in ${where}: a brand or head-office address`;
-    return { status: "done", value: { verdict: "rejected", email: c.email, ...at, why }, display: VERDICT_WORDS.rejected, note: why };
+    const why = holderWords(c.email, other);
+    return { status: "done", value: { verdict: "rejected", email: c.email, ...at, why, rules: FACEBOOK_RULES_VERSION }, display: VERDICT_WORDS.rejected, note: why };
   }
   const title = text(contact?.title);
   const address = text(contact?.address);
-  const why = `${c.email} from ${text(page?.url)} (${sourceWords(page)}): named '${title || "no name"}'${address ? `, at '${address}'` : ", no address"}`;
+  const why = `${c.email} from ${text(page?.url)} (${sourceWords(page)}): named '${title || "no name"}'${address ? `, at '${address}'` : ", no address"}; ${c.why}`;
   return {
     status: "done",
-    value: { verdict: "email", email: c.email, ...at, why, urlsAndEmails: [{ type: "email", value: c.email, found_in: FACEBOOK_FOUND_IN }] },
+    value: { verdict: "email", email: c.email, ...at, why, urlsAndEmails: [{ type: "email", value: c.email, found_in: FACEBOOK_FOUND_IN }], rules: FACEBOOK_RULES_VERSION },
     display: c.email,
     note: why,
   };

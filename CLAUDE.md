@@ -633,15 +633,22 @@ scripts/test-duplicate-backfill.mjs        - Local checks for today's duplicates
 ```
 ── Facebook emails (C8, 167, 2026-12-18; see "Facebook emails (C8, migration 167, 2026-12-18)") ──
 supabase/migrations/167_facebook_found_by.sql - enrich_companies.found_by may say facebook, with its back-out
-scripts/lib/enrich/facebook.mjs            - Pure: Facebook page links and keys, name words, the city followed by its state, the rule over a search's results, the location check
+scripts/lib/enrich/facebook.mjs            - Pure: Facebook page links and keys, name words (strict, rules 2), the city followed by its state, phones' places, own sites, the rule over a search's results, the location check's ladder, the holder verdict
 scripts/lib/enrich/anyapi.mjs              - The AnyAPI adapter: the two APIs and their price caps, the Idempotency-Key, the day's calls, the dollars, the pauses
-scripts/lib/enrich/facebook-actions.mjs    - The five actions of the Facebook columns (the free link, the search, the pick, the page read, the check)
+scripts/lib/enrich/facebook-actions.mjs    - The five actions of the Facebook columns (the free link, the search, the pick, the page read, the check) and holdersOf (who holds an address)
+scripts/lib/enrich/facebook-recheck.mjs    - The C8 fix's re-check: its scan (a row's Facebook General rows read from the General side), planRow (pure), the counts, --apply and --undo (no paid call)
+scripts/lib/enrich/facebook-retract.mjs    - Taking a Facebook address back (the General row's mark, its contact, the push, a deleted lead's id) and restoring it; liveFacebookRowsOf (the live guard's General side)
+scripts/recheck-facebook-emails.mjs        - The re-check's command: the dry run (the default), --apply, --undo; refuses with ANYAPI_API_KEY set; a fetch guard
+scripts/lib/area-codes.mjs                 - NANP area codes to states (leaf; infer-company-locations.mjs and the Facebook check's phoneRegion)
 scripts/lib/enrich/company-template-v2.mjs - Also: the six Facebook columns after C#36, FACEBOOK_ELIGIBLE, C#36's instance, the four outcomes
+scripts/lib/enrich/company-actions.mjs     - Also: held_general_email leaves out a lead made from a Facebook address taken back (the C8 fix's review), before 171's third lookup is decided on and from its hits
+scripts/lib/enrich/company-street.mjs      - Also: streetParts and streetCompare, the Facebook check's street (its directions and name read apart from the type)
 scripts/lib/enrich/page-read.mjs           - Also: readSite lists the Facebook page links of the pages it read, when asked (a client on the switch)
 scripts/lib/enrich/recompile.mjs           - Also: RECOMPILE_NEW_PAID, the Facebook paid columns a recompile may add behind their switch
 scripts/fixtures/anyapi-standin.mjs        - AnyAPI's stand-in for the tests (a made-up world, faults, idempotency)
 scripts/fixtures/migration-167.mjs         - apply / back-out / status of 167 on the shared local database; test-companies.mjs (E4) runs 167 again through it
-scripts/test-facebook.mjs                  - Checks with no database: the helpers, the adapter against the stand-in, the six columns through runRow
+scripts/test-facebook.mjs                  - Checks with no database: the helpers, one case per cause of the pilot's review (rules 2), the adapter against the stand-in, the six columns through runRow, the re-check's plan (F4)
+scripts/test-facebook-recheck.mjs          - Local checks: the re-check's plan, --apply's retraction and new rows, a second run, the restore, the live guard, --undo, the held lookup and the review's fixes (needs 167)
 ```
 
 ```
@@ -5239,8 +5246,13 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   city and state (trimmed, any case; the state as a code or its name). One that is a
   lead off the never-contact list holds the row (`matched_on` "general inbox at the
   same website in this town": C#31 and C#32 are not paid for), or is searched past and
-  excluded when it bounced. Option B: a never-contact address found this way is not
-  counted, so this lookup never sets `never_contact`, the only part of `held_email`
+  excluded when it bounced. A lead the promotion of a taken-back Facebook contact made
+  (the C8 fix's H1: `promote_state` 'added', the contact retracted) holds nothing: it is
+  left out of the first two lookups' finds before this one is decided on (so a row whose
+  only find it was is looked up here) and out of this one's hits, its note counting it;
+  that read failing over this lookup's hits is caught like the lookup's other failures.
+  Option B: a never-contact address found this way is not counted, so this lookup
+  never sets `never_contact`, the only part of `held_email`
   the people side reads (C#13, `held_people`, `people_at_company`, C#41, C#48, C#56);
   its General row's own check still stops it if C#31 or C#32 find it. An address only
   in the Email Bison copy is not a lead, and does not count. The address the row found
@@ -5296,7 +5308,8 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   `upper(btrim(state))`, where `general_email` is set) and stops at 25 rows, and runs
   only while that index is valid and ready (`pg_index`, asked again every 5 minutes).
   Any failure of the lookup (the lists, the index check, the read, the row's own
-  summary, contacts or C#34 cell, the addresses' lookup) is caught: `held_email` keeps
+  summary, contacts or C#34 cell, the addresses' lookup, the taken-back leads among
+  its hits) is caught: `held_email` keeps
   the other two lookups' answer, with "domain lookup skipped: <why>" in its note,
   never an error (strict mode would carry one into `never_contact` and the people
   side). Deploy: 171 alone in the SQL editor and checked (`indisvalid` and
@@ -10733,10 +10746,11 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
   until every worker seen in the last 2 minutes (and not stopping) lists the capability they
   need (`company_records`, `general_search` and `company_records_street`, the street rule,
   for the recompile and the backfill, `company_records_site` too for the backfill (the
-  website refinement: it plans streets a website joins as one company), and `facebook_emails`
-  too for the recompile, which adds C8's Facebook steps; `general_search` for the seed); a
-  worker that can't be seen counts as no. The recompile asks in the order `company_records`, `general_search`, `facebook_emails`,
-  `company_records_street` and names only the first one missing.
+  website refinement: it plans streets a website joins as one company), and `facebook_emails` and `facebook_rules_v2`
+  too for the recompile, which adds C8's Facebook steps and gives their rules 2 its new inputs (the C8 fix);
+  `general_search` for the seed); a worker that can't be seen counts as no. The recompile asks in the order
+  `company_records`, `general_search`, `facebook_emails`, `facebook_rules_v2`, `company_records_street` and names only
+  the first one missing.
 - **The recompile** (`scripts/recompile-pipeline-tables.mjs`, its rules in
   `scripts/lib/enrich/recompile.mjs`; exit 0 done, 2 refused or stopped, 1 failed): a table
   is recompiled only when a pull brings it up to date (a Maps delivery never recompiles a
@@ -11049,46 +11063,145 @@ and changes no outcome.
   2. `facebook_search` (Facebook page search, AnyAPI `google.search`, at most $0.0009): only with no free link and a
      usable company name; `"<company> <city> <ST> facebook"`, the first 10 results kept. Remembered 90 days
      (`facebook_search_v1`, the query in lower case) for every row and client. No name: its run condition is not met;
-     a placeholder ("N/A", "Unknown": `keyName`) or only legal words ("The Company LLC"): the step answers empty and
-     sends nothing ("No usable company name ... nothing was sent"), as no result could name it.
-  3. `facebook_page` (Facebook page, free): the free link, else the first result that is a Facebook page whose title
-     names the company and the city followed by its state; `{url: null, why}` when none passes. **Names the
-     company** (`namesCompany`): 60% of its distinctive words, a word counting inside a word written together only
-     where that word starts or right after another of the name's words ("ZqxfbShine"), or anywhere in a link's name
-     written as one word (never "rose" in "Primrose Zqxfb Florist"); and, when the name has words that name a trade
-     (generic words, less those that only say how a business is set up: "Services", "Group", "Solutions",
-     "Associates", "Commercial", "Home" and the like, so "Zqxfb Services LLC" still names "Zqxfb Cleaning Co."),
-     one of them or a word of its family ("Cleaners" for "Cleaning", "Moving" for "Movers") in the title or the
-     link's name: "Johnson Roofing" does not name "Johnson Plumbing", nor "Elite Fitness" "Elite Cleaning", nor
-     "Starzqxfb Coffee" "Star Cleaning Services". A page whose name drops the trade word ("Zqxfb Shine" for "Zqxfb
-     Shine Cleaning") is passed over unless its link's name carries it. **The city followed by its state**
-     (`cityIn`): "Springfield, IL"; never "Springfield Ave", "Springfield, MO", or another town built on the name,
-     the word before it in the same part of the text being north, south, east, west, n, s, e, w, new, port, fort, ft,
-     mount, mt, lake, upper, lower or old ("West Springfield, MA", "South Portland, ME", "North Las Vegas"), unless the
-     row's own city starts with it ("100 Main St S, Springfield" still counts: the comma ends the street). A state
-     outside the US is matched as written, and a Canadian province or territory or an Australian state also as its
-     code or its name ("Vancouver, BC" and "Vancouver, British Columbia" are a BC row's city; "Vancouver, WA" is not).
+     a placeholder ("N/A", "Unknown": `keyName`) or a name with no word of its own (only legal, filler or generic
+     words: "The Company LLC", "The Repair Center", "Plumbing Services Co"; rules 2, `searchableName`): the step answers empty
+     and sends nothing ("No usable company name ... nothing was sent"), as no result could name it.
+  3. `facebook_page` (Facebook page, free): the free link, else the best search result by **rules 2** (the C8 fix,
+     2026-12-22, `rulePick`; its inputs also read the row's `phone`, `website` and `use_domain`); `{url: null, why}`
+     when none passes. Every result is read once per page; a post, a video or a reel (a path part after the page:
+     posts, videos, video, reel, reels, permalink(.php), story(.php), live, live_videos, watch) is skipped and never hides its
+     page's own result (albums, photos and about are the page; `/public/` is Facebook's people directory, no page).
+     **The name** (`strictName`), on the title with its place label cut (`stripLabel`: `(@handle)` and a final
+     "- Facebook" go; the title is cut at " | ", " - ", " – ", " — ", " · " and "/", and a part that is one to four
+     words and a US state's code in capitals or after a comma, or the row's own city with or without its state, goes;
+     a part holding a name and its place, "Zqxfb Park, Springfield, IL", is no label; the only part is never dropped):
+     the company's **own words** are its name words (`nameWords`: `tokens`, less the joining words with, by, for, on,
+     to, from, our, your, my and a person's titles mr, mrs, ms, dr, md, phd, dds, dmd, od, pa, np, msn, rn;
+     abbreviations read out, dept, intl, assoc, mgmt, svc(s), bros, ctr, natl, mfg, univ, and "ac" as air
+     conditioning; a final "ies" read "y", a final single "s" dropped from words of 4 letters or more; "Saint" read
+     "St"; a letter written apart from its number joined, "A-1" and "A 1" read "a1") that are not generic; none:
+     refused ("no word of its own"). Every own word must be in the title (all but one when there are 4
+     or more), as one of its words, two or more of them written together, or one of them that is the name's words
+     written together (`hasWord`: never a prefix or a piece of another word: "music" is not in "Musician", "rose" not
+     in "Primrose"). A company with at most one own word beside its place words (the city's, the state's code and
+     name) may have no word added: a title word not among the company's (generic ones included), not written together
+     from them and not Facebook's (official, page, facebook, home, post(s), about, review(s), photo(s), video(s),
+     event(s), mention(s), reel(s)), so "Zqxfb Group" never takes "Zqxfb Language Institute", and "Zqxfb Services LLC"
+     no longer takes "Zqxfb Cleaning Co." by search (a site-linked page still names it). A company whose name carries
+     a trade word (a generic word that is not one of `NOT_TRADE`'s) may have another trade word added: "Zqxfb Dental"
+     takes "Zqxfb Dental Care", never "Zqxfb Family Dental" or "Zqxfb Dental Group" (group, partners, center and the
+     like tell businesses apart). The trade word rule
+     (`namesTrade`) still holds. When the snippet holds the row's own phone (its last 10 digits) or own site, the
+     name is relaxed (`relaxedName`: the own words less the place words, the one when it has one, more than half when
+     more; the city's own word never counts). **The place**: the city followed by its state in the title or the
+     snippet (`cityIn`), Google's "Missing:" and "Must include:" note cut from the snippet first (`cleanSnippet`: it
+     lists the query's words the result lacks, never a place of its own; Google writes it with a capital, so a
+     snippet's own "missing:" stays); else, for an exact name only (nothing added,
+     every own word), a part of the title that is the row's city alone ("Zqxfb Movers/Springfield"), the pick marked
+     `place: "city-part"` (the check then needs the page's own address in the town). **Ranked**: exact names first,
+     then the search's order. The value carries `title`, `exact`, `place` and `rules: 2`. **The city followed by its
+     state** (`cityIn`): "Springfield, IL"; never "Springfield Ave", "Springfield, MO", or another town built on the
+     name, the word before it in the same part of the text being north, south, east, west, n, s, e, w, new, port,
+     fort, ft, mount, mt, lake, upper, lower or old ("West Springfield, MA", "South Portland, ME", "North Las Vegas"),
+     unless the row's own city starts with it ("100 Main St S, Springfield" still counts: the comma ends the street).
+     A state outside the US is matched as written, and a Canadian province or territory or an Australian state also
+     as its code or its name ("Vancouver, BC" and "Vancouver, British Columbia" are a BC row's city; "Vancouver, WA" is
+     not). `namesCompany` (60% of the distinctive words and the trade word) is still the name rule of a site-linked
+     page.
   4. `facebook_page_contact` (Facebook page contact, AnyAPI `facebook.page_contact`, at most $0.0012): that one
      page's email, phone, website, address and category. Facebook's "no such page" and AnyAPI's refusal of a link
      (400 `provider_rejected_request`) cost nothing and are kept like a found page. Remembered a year
      (`facebook_page_contact_v1`, the page key) for every row and client.
-  5. `facebook_email` (Facebook email check, free): `no_page`, `no_email`, `rejected` (the page's name does not name
-     the company: a listing's or redirect's page need only share a word, a searched or site-linked page must name it
-     as step 3 does, trade word included; its address is another place's: a listing's or redirect's page by its
-     state, "West Virginia" read as WV, never VA, a searched or site-linked page by its city followed by its state;
-     a matching phone passes both; or a company in another city already has the address as its general email, a brand
-     or head-office address) or `email`, with the why. **The brand check** reads the finished General rows' contacts
-     (`enrich_contacts`) and the General rows a write-to already made for another company row and not yet finished
-     (their `row_key` `w:<company row>:<email>`, found through 122's trigram index `enrich_rows_search_trgm`, as their
-     search text starts with the address; their city and state cells). A row that already holds the address (its
-     contact or its own General row) keeps it. **Known gap:** a write-to makes its General row right after this check,
-     in the same pass (the next column, tens of milliseconds). Two locations of one brand whose checks both fall inside
-     that moment, worked side by side as in a backlog batch, both accept the address, as they did before. That needs
-     both rows to reach this step within those milliseconds of each other, after page reads that take seconds: about
-     1 in 100 pairs of a brand's locations in flight at once, far fewer for rows worked minutes apart. A person
-     opening the accepted pages (Go 7) sees it.
+  5. `facebook_email` (Facebook email check, free): `no_page`, `no_email`, `rejected` or `email`, with the why, by
+     **rules 2's ladder** (`checkPage`; the first step that decides, decides; its inputs also read the chosen
+     office's street `{{office}}?.office?.street`, the row's `website`, `use_domain`, `source` and
+     `{{office}}?.hq`; a table not yet recompiled reads them as empty, which only makes it stricter):
+     1. no page: `no_page`; Facebook's "no such page", AnyAPI's refusal, no email on the page: `no_email`;
+     2. **the row's own link**: a listing (its website on record is this page) is rejected only for an address in
+        another US state, whatever its name; a redirect also needs to share a word of the name (`sharesName`), or
+        the row's street (in its town), or the location's phone;
+     3. an address in **another US state** (`addressState`: "West Virginia" read as WV, never VA), or naming a
+        **country** outside the US with no US state: rejected, whatever the phone;
+     4. **the location's own street** (`streetCompare` "same", company-street.mjs `streetParts`: the house number
+        and the street's name as `streetKey` folds them, units cut and a type's spellings read alike; the street ends
+        at its type, so a town written after it with no comma is not its name; the name's every word counts, "100 Oak
+        St" is not "100 Oak Hill Rd"; a direction is part of the street, "100 N Main St" is not "100 S Main St", but
+        one a source leaves out is no difference; the type itself is not compared, one road being "St" in one source
+        and "Rd" in another), the address naming the row's town or no town (H3 below), and the page tied to the
+        company: its name shares a word of the company's own (`sharesOwnWord`: not generic, not a place word), or it
+        shows the row's own site, or the row is a provider's listing (`providerListing`: a Google Maps row whose name
+        starts with "Dr" or ends with a provider's credential, MD, DO, DC, NP(-C), PA-C, OD, DDS, DMD, ..., never a
+        bare PA, with no generic word): accepted (a provider listing and its practice's page). A mall's page at its
+        tenant's street is none of these: it goes on down the ladder (the C8 fix's review, M4);
+     5. **the location's own phone** (`rowPhoneIsLocation`: a local number of the row's state, the same 10 digits;
+        a Google Maps row's always, an AI Ark row's only when its chosen office is the head office (`hq` true), a
+        Find Companies from LinkedIn (Clay) row's, never a company a Find People from LinkedIn (Clay) pull built
+        from a person's job, never a row whose source is not known (a table compiled before rules 2: L1), never a
+        toll-free number): accepted, a nearby town included;
+     6. **the name**: a searched page must name the company strictly (`strictName` on the page's own name or the
+        pick's title, with the trade word), or `relaxedName` when the page's website or email domain is the row's own
+        site; a site-linked page `namesCompany`, or `sharesName` with that site identity; else rejected ("The page's
+        name ('…') does not name the company ('…'): <the rule's detail>");
+     7. a searched page showing **a website of its own on another domain** than the row's own site (`ownSite`: no
+        directory, builder, link page or C#29's "N/A"; the first of `website` and `use_domain` that is one), its email
+        not at the row's site either: rejected ("another business's"); a searched page, or any page of a **brand's
+        location row** (the row's website is one location's page: `locationPage`, a path part location(s),
+        store(s), club(s), branch(es), office(s), gym(s), find-a-… or near-me, or a query key naming a club, store,
+        location, branch, site or office id), **at another street in the row's town**: rejected ("another office or
+        business");
+     8. an address that names a place must name the row's city followed by its state (`cityIn`), or, when it names
+        no other town (only a state or a ZIP), be at the row's street or within a block of it (`streetCompare`
+        "near": the same street, numbers less than 100 apart): accepted, else rejected (another location's page). A
+        block away in another town is that town's (the C8 fix's review, H3: "150 Main St, Peoria, IL" is not a
+        Springfield row's "100 Main St");
+     9. **no place in the address** (none, or a street alone): the row's own street accepts; an AI Ark branch row
+        (`hq` false: its phone and website are the head office's), a brand's location row, a city-part pick or a row
+        whose source is not known (a table not recompiled: L1) is rejected ("… the page gives no address in
+        Springfield, IL"); else a local phone of the row's state (`phoneRegion`: the NANP table in
+        `scripts/lib/area-codes.mjs`; toll-free 800, 833, 844, 855, 866, 877, 888; foreign) accepts, any other
+        (toll-free, another state's, foreign, unknown, none) rejects ("No address, and its phone is a California
+        number …"). A searched page needs more: its phone's area code must be the location's own (the row's phone
+        being the location's, step 5), never only the state's or the row's own site, which a franchise's pages share
+        (the C8 fix's review, M5: another town's franchise page);
+     10. **who already holds the address** (`holdersOf`, one statement of at most 50 rows: its leads by
+        `leads_email_key`, its general contacts through `enrich_contacts_email_idx` with their company row's name and
+        address, and the General rows a write-to made with no contact yet, found through 122's trigram index
+        `enrich_rows_search_trgm` as their search text starts with the address, with their company, city, state and
+        company address cells; a taken-back address is nobody's: its contact or General row is no holder, nor is a
+        lead the promotion of a taken-back contact made, `promote_state` 'added', by `enrich_contacts_lead_idx`): a
+        row that already holds it (its contact, found under it or moved from it by C6, or a General row of its own,
+        never one taken back: an address taken back is judged again like anyone's, the C8 fix's review M1) keeps it,
+        the first location to find it; else each holder must be the same location (`holderVerdict`): its street the
+        row's or within a block **in the row's town** (a holder in another town or state at "the same" street is
+        another business: H3), or it is in the same place (a contact's or General row's city and state; a lead's
+        state, or none: a lead's city is often missing) and its company **names the row's company**
+        (`namesEachOther`: either names the other strictly, `strictName` either way, or the two written together are
+        one name, "ZqxfbQwert"), or, only for a page a signal other than its name ties to the location (its
+        street, the location's own phone, the row's own link: `located`), is related to the page's name
+        (`relatedNames`: a shared word of their own; a provider listing's practice page and another provider's lead
+        at the practice). A shared word with a page found by its name, or with a one-word company, names nothing:
+        "The Collision Co" and the lead "Zqxfb Collision & Auto Care" (the C8 fix's review, M3). Any other holder
+        rejects: "<address> is already the general email of '<company>' (<city, ST>): another business's or another
+        location's address". **Known gap:** a write-to makes its General row right after this check, in the same pass
+        (the next column, tens of milliseconds). Two locations of one brand whose checks both fall inside that moment,
+        worked side by side as in a backlog batch, both accept the address. That needs both rows to reach this step
+        within those milliseconds of each other, after page reads that take seconds. A person opening the accepted
+        pages sees it.
+     The value carries `rules: 2`; an accepted address's why ends with the step that accepted it ("at the
+     location's own street", "its phone is the location's own", "its address is in Springfield, IL", "no address,
+     and its phone is a local IL number").
   6. `facebook_email_write_to` (Facebook email to General): C#36 compiled a second time, reading `facebook_email`
-     where C#36 reads C#34, its mapping and inboxes cap C#36's own. One General row, found in `facebook`.
+     where C#36 reads C#34, its mapping and inboxes cap C#36's own. One General row, found in `facebook`. **The live
+     guard** (the C8 fix): when the check of a row still eligible no longer accepts an address (the write-to's run
+     condition no longer met, engine.mjs `impl.unmet`), the row's live Facebook General rows are taken back (below)
+     and the cell reads "Taken back" `{written: 0, rows: [], capped: 0, retracted}`. The rows are found from the
+     General side (`liveFacebookRowsOf`, two index reads: the General rows of the row's Facebook contacts by
+     `enrich_contacts_company_idx`, the row key `w:<row>:<address>` of this pass's page read and check by the
+     General table's `(table_id, row_key)`, and the cell as saved), never from the cell alone, which a switched-off,
+     errored or waiting pass overwrites (the C8 fix's review, H2). A row no longer eligible (a duplicate's General
+     row follows its company's own row, C6) and a switched-off column are never touched. When it writes a row key it
+     took back earlier, the row is restored (its mark back to `facebook`, the row queued: its projection writes the
+     contact again).
 - **The same checks as every general email.** The General row runs the client's own General columns unchanged
   (G#4 the database, G#37 the brand list, G#38, Reoon, Enrichley, the outcome); `projectContact` counts it only when
   Approved or Already in the database, `relist()` lists the company ("Has a general email", found by `facebook`,
@@ -11196,6 +11309,142 @@ and changes no outcome.
   -- What the Facebook steps did for a client's rows (verdicts):
   SELECT c.value ->> 'verdict' AS verdict, count(*) FROM enrich_cells c JOIN enrich_tables t ON t.id = c.table_id WHERE t.client_tag = 'TAG' AND c.column_key = 'facebook_email' AND c.status = 'done' GROUP BY 1;
   ```
+- **Rules 2, the pilot's page review and the re-check (the C8 fix, 2026-12-22).** The pilot (4 clients, 2026-12-18)
+  accepted 102 pages: a review found 14 another business's (all from the search pick) and 24 doubtful, and 3 right
+  pages rejected. The causes: a loose search name match (one common or trade word, 2 of 3 words, words inside words,
+  the title's city label, the first result winning, posts read as pages); Google's "Missing:" note read as a place;
+  an empty address skipping the place check; a phone match overriding it (head-office and toll-free numbers); the
+  holder check reading no leads and passing any holder in the same city; practice pages judged backwards; rows whose
+  city is not the company's (AI Ark branch rows, person-built rows); brand pages for a location's row. Rules 2 (steps
+  3 and 5 above) answers each. `FACEBOOK_RULES_VERSION` 2: the pick's and the check's values carry `rules: 2` (read
+  only by the re-check and a person; no cache reads it). The worker lists `facebook_rules_v2`
+  (`FACEBOOK_RULES_CAPABILITY`); the recompile's `--apply` waits for it after `facebook_emails`. Offline, on the
+  pilot's 1,132 finished rows (the export kept outside the repo): the 14 another business's pages all lose their page
+  at the pick; 23 of the 24 doubtful are rejected and 1 waits for its exact-name page; 62 of the 64 good pages are
+  kept (the 2 lost hold an address the database ties to an unrelated organisation, and to the same name in another
+  state: the holder rule); the 3 wrong rejections are accepted; 7 more rows are accepted (at a practice's own street,
+  and a street with no city with a local phone); 3 rows wait for a page never read. **The review of the fix**
+  (2026-12-22) tightened rules 2 where a made-up case took the wrong page (H3: a block away in another town; M3: a
+  holder sharing one word, or the page's name read for a page found by its name; M4: a street's direction and
+  name, a mall's page at its tenant's street; M5: a franchise's searched page of another area code; L1: a table
+  not recompiled; the nits: "Missing:" as Google writes it, live videos, Saint/St, A-1, a trade word added to a
+  trade name). On the pilot's export the same counts hold, row for row (no verdict changes), in row id order and in
+  the tables' order; out of sample the pick stays 19 right and 2 wrong.
+- **The re-check** (`scripts/recheck-facebook-emails.mjs`, `scripts/lib/enrich/facebook-recheck.mjs`): the rows
+  already worked, judged again by rules 2 with **no paid call**. A script, not an engine pass: the pick and the check
+  are free steps the engine runs on every pass (no hash or version bump re-judges them), a pass of a switched-off
+  client skips all six columns, and a pass reruns every free step of the row. It reads each row's own stored answers
+  (its search's results, its page read) and the shared memory only for a pick that changed, and runs the same code
+  the engine runs (`FACEBOOK_ACTIONS.facebook_page_pick` and `facebook_email_check`, their inputs evaluated from the
+  table's compiled columns, strict as `runRow` is). **What a row accepted before is read from the General side**
+  (the C8 fix's review, H2): the client's Facebook General rows (`facebookGeneralRows`: the rows the Facebook
+  write-to's source wrote, by `enrich_rows_source_status_idx`, with their found-in and contact) by the company row
+  their key names, beside the rows the write-to's cell names. An acceptance counts while one of its General rows
+  is live (found in `facebook`); the scan reads every row whose check is done **and every row holding a live one,
+  whatever its check says now**. A row whose Facebook cells a later pass cleared (switched off, an error, a wait;
+  or, for a row no longer eligible, skipped) is judged again from its free link, worked out again (free: the run
+  records and the site lists), and the shared memory (the search's 90 days, the page read's year), or waits: never
+  a paid call. A check that accepted an address no General row holds (a `--no-new` apply, a write-to in error) is an
+  acceptance still to write (`email_unwritten`), planned new again (M2). A pick that moves to a page never read **waits**: the page read is
+  `needs_key` with AnyAPI's cap words (`CAP_NOT_SET` while the cap is 0), the steps after it wait for it and the row is
+  `waiting`; the worker's waiting sweep queues it only once AnyAPI has calls left (at most $0.0012 each, later, and the
+  switch then decides). The holders are read live, less the Facebook steps' own outputs for the rows being judged
+  again (their contacts and General rows, and the leads promotion made from them), plus the addresses the pass
+  accepted earlier (row id order: the first location keeps a shared address). A row no longer eligible (a duplicate
+  since, C#36 wrote an address since) has no cell written; its address is taken back only when rules 2 no longer
+  accepts it. Each row's plan: unchanged (the same verdict, page and address: nothing written; a second run lands
+  here), retract, new (an address accepted now: the write-to's own code writes its General row; `--no-new`: its
+  cells only), wait, change (cells only) or left (busy, in error, waiting on another step, a promotion importing its
+  contact, the holders unreadable).
+  - **The dry run** (the default) writes nothing, in read-only transactions, and prints per client and in all: the
+    rows read and unchanged, each transition (old verdict -> new), what the retractions touch (usable contacts,
+    companies listed now only through the address, promoted leads still there or deleted, contacts pushed into
+    campaigns, contacts queued or held for the push), new acceptances (with `--no-new` still counted: its cells
+    only, written by a later `--apply` without it; nothing else writes them, as no pass re-runs a done row when
+    the switch goes on), waits, rows left and why, memory reuses, and `vendor calls: 0`; never an address. `--client=A,B`,
+    `--classes=<file>` (row ids by class, outside the repo: the same counts by class), `--rows-out=<file>` (one JSON
+    line per changed row with its page and its contacts' promotion and push states: outside the repo, refused inside
+    it), `--verbose` (addresses masked).
+  - **`--apply`** refuses (exit 2) until every running worker lists `facebook_rules_v2`, while a table in scope lacks
+    rules 2's new inputs (recompile it first), and over `company_pipeline.bulk_write_limit_gib`. It plans again from
+    the live state and writes pages of at most 50 rows, each in a transaction of its own (lock_timeout 5 s, retried):
+    the company rows locked `FOR UPDATE SKIP LOCKED` with `run_status` done, waiting or error (a row being worked is
+    left), their six Facebook cells read again (one that moved since the scan leaves the row), the General rows and
+    contacts a retraction touches locked (one being worked, or a contact a live promotion batch is importing, leaves
+    the row), then the planned cells (`ON CONFLICT (row_id, column_key) DO UPDATE`, each noted "Re-checked <day> (the
+    C8 fix): …" and keeping its old cell as `was` in its value; the Outcome keeps its plain text), the retractions,
+    the new General rows (`ACTIONS.write_to_table`, the cell with the engine's own hash: its next pass writes nothing
+    again; a row taken back and written new in one plan names both, `rows` and `retracted`) and the waits. After each
+    commit the listings are put right, each step tried again on a transient failure: the rows each taken-back contact
+    was listed and found under, the freed listing keys (`relistFreedKey`), then the company row with its new Outcome.
+    A listing that still fails is reported and never stops the run (exit 4); every `--apply` also puts right again
+    the listings of the rows an earlier run re-checked (idempotent: the same answer when they are right), so the
+    next one mends it (L2). It ends with what it wrote and left and the vendor-call counter (exit 3 above 0).
+  - **`--undo [--dry-run]`** (emergencies only): the re-checked cells put back from their `was`, the General rows it
+    took back restored, those it wrote new (named by its cell and not by the cell before it, L3) taken back, the
+    Outcome worked out again, the listings put right.
+  - **No vendor call, ever**: the script refuses to start with `ANYAPI_API_KEY` in its environment and replaces
+    `fetch` with a guard that throws and counts.
+- **Taking an address back** (`scripts/lib/enrich/facebook-retract.mjs`, shared by `--apply` and the live guard):
+  - the General row's **`found_in` input cell becomes `facebook_retracted`** (`RETRACTED_FOUND_IN`, project-contacts.mjs;
+    `INBOX_FOUND_IN` lists it): no pass rewrites an input cell and a write-to never inserts cells for a row that
+    exists, so the mark holds through a forced re-run, a recompile and the write-to running again. `contactSummary`
+    writes such a row's contact as `RETRACTED_OUTCOME` ("Retracted: Facebook page not this location's"), no verdict,
+    not usable, not held, found by `facebook` still. Its `inbox_outcome` cell is set once to that text (display only);
+    a queued, waiting or errored General row is set done, so no Reoon or Enrichley check runs on it;
+  - the **contact**: no verdict, not usable, not held, `held_lead_id` cleared, outcome retracted. Promoted
+    (`promote_state` 'added'): a push still `queued` or `held` is `dropped` (its note says why); a `pushed` one is left
+    as it is and reported. A `lead_id` whose lead no longer exists is cleared and the deleted id noted on
+    `auto_push_note` and the `add_to_database` note; a lead that exists is kept and reported. **`leads` is never
+    written.** The `add_to_database` cell keeps its value (promotion's), its note gains the retraction's sentence.
+    Promotion never takes it again (`PROMOTABLE_SQL` needs `usable` and `approved`). **The held lookup** (T#24,
+    `held_general_email`) leaves out a lead the promotion of a taken-back contact made (`promote_state` 'added', by
+    `enrich_contacts_lead_idx`; its note says so), so the company is never listed or counted again through it as
+    "Already in the database", nor written back to General by C#36 (the C8 fix's review, H1); an address on the
+    never-contact list still counts. Beside 171's third lookup: such a lead is left out of the first two lookups'
+    finds before the third is decided on (a row whose only find it was is looked up at its website), and out of the
+    third's hits too (that read failing there is caught as the lookup's other failures are);
+  - each write is guarded by the state it changes: a second call changes nothing. An address the rules accept again
+    is restored (`restoreFacebookRows`: the mark back to `facebook`, the General row queued; its checks come from the
+    cell cache; a dropped push stays dropped).
+  - **What each screen shows afterwards:** the company's own Outcome (unless something else lists it); no Facebook
+    chip or "Found by Facebook page" (found by comes only from usable contacts); its contact list shows the address
+    "Retracted: …"; the pipeline grid's Facebook cells "Re-checked <day> (the C8 fix)" and the write-to "Taken back";
+    the General grid's Found in `facebook_retracted`; run pages and tallies count usable contacts only. **Not undone,
+    and reported for a person:** taken-back addresses whose leads were already pushed into campaigns (`--rows-out`
+    lists their lead ids and push batches); taking them out of campaigns is the owner's decision. This build never
+    touches `leads` or Email Bison.
+- **Deploy order of the C8 fix** (each step with its own go; nothing here turns C8 on, raises AnyAPI's cap or calls
+  any vendor):
+  0. **From the switch-off until Go 5's `--apply` has finished, the 4 pilot clients' Companies tables stay paused**
+     and none of their rows is run (no backlog, no forced re-run, no "run rows"). A pass with the switch off clears
+     the six Facebook cells ("Switched off: facebook_emails"). The re-check still finds such a row through its General
+     rows and judges it again from its free link and the shared memory (H2), but the plan is checked against the
+     export only while the cells are as the pilot left them.
+  1. **Before the push:** the gate (every touched suite under the shared lock, `npx tsc --noEmit`, eslint on the
+     changed files, `next build`, the added lines scanned for client tags, names, emails, keys and local paths), the
+     offline evaluation on the pilot's export, and the owner's go on the design and its decisions.
+  2. **Go 1: push to main.** No migration (167 already allows `found_by 'facebook'`; the mark needs none); the web needs
+     nothing (it reads the new words as text). Nothing changes for a client while its switch is off. The held lookup's
+     change (H1) runs for every client from the worker upload on; it leaves out only leads of a taken-back Facebook
+     contact, so it changes nothing until Go 5.
+  3. **Go 2: upload the enrich-worker** from a clean clone of the pushed commit, when no Clay pull is mid-page, **right
+     after the push**: from the push on, every recompile (any client, any kind) refuses until the worker running
+     lists `facebook_rules_v2`, so another workstream's recompile waits for this upload. Its heartbeat must list
+     `facebook_rules_v2` beside `facebook_emails`, and `spend_today.anyapi_calls` must be 0.
+  4. **Go 3: recompile the pilot clients' Companies tables:** `scripts/recompile-pipeline-tables.mjs --kinds=companies
+     --client=<the 4 tags>` dry run first (only the two free columns' new inputs and the descriptions; nothing
+     refused), then `--apply` (it waits for `facebook_rules_v2`). Run it from main as it is then.
+  5. **Go 4: the re-check's dry run** (read-only): `node --env-file=.env.local scripts/recheck-facebook-emails.mjs
+     --client=<the 4 tags> --classes=<file outside the repo> --rows-out=<file outside the repo>`; compare its counts
+     with the offline evaluation, and a person opens the newly accepted pages and the waits.
+  6. **Go 5: `--apply`, only on the user's own go**, after the C6 backfill has finished (it works on the same
+     contacts), with or without `--no-new` as the owner decides. Then read: the vendor-call counter (0), the clients'
+     listed counts and Facebook chips, the contacts reported as pushed.
+  7. **A separate go before C8 is ever switched on again or AnyAPI's cap raised** (the rows left waiting read their
+     pages only then).
+
+  **Turning it back:** `--undo` (emergencies only). The push alone changes nothing for a client whose switch is off.
 - **The files:** see "── Facebook emails (C8 ..." in Key Files. Not in this build: a small-model pick of the page (the
   12-16 test found it would add 1 right page in 43), the company's LinkedIn page from the same search, the rows whose
   found addresses were all rejected later, AI Ark's own Facebook link, fb.me short links, a backup source, any direct
