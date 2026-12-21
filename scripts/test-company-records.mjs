@@ -82,7 +82,7 @@ import {
   noPlaceRange, parseCompanyKey, siteProblem,
 } from "./lib/enrich/company-key.mjs";
 import {
-  KEY_LISTS_STAMP_MS, KEY_LISTS_TTL_MS, keyLists, refreshSharedSites, resetKeyListsCache, SHARED_SITE_NAMES, SHARED_SITES_STAMP_KEY,
+  countSharedSites, KEY_LISTS_STAMP_MS, KEY_LISTS_TTL_MS, keyLists, refreshSharedSites, resetKeyListsCache, SHARED_SITE_NAMES, SHARED_SITES_STAMP_KEY,
 } from "./lib/enrich/company-key-lists.mjs";
 import {
   baseCheck, baseRange, baseSnapshot, checkPlan, decideBase, goneAnswerMoves, HYP_CAP, homeKeyOf, markShort, parseRecordKey, planBase, recordKeyOf, siteKeyOf,
@@ -2131,6 +2131,29 @@ async function partLists() {
     companyKeyOf({ company: "", city: "Springfield", state: "IL", domain: dom("three") }, loaded)?.rule === "s1" &&
       companyKeyOf({ company: "", city: "Springfield", state: "IL", domain: dom("four") }, loaded) === null &&
       companyKeyOf({ company: "", city: "Springfield", state: "IL", domain: `shop.${dom("four")}` }, loaded) === null);
+
+  section("L2b. The count pages through every row whatever the length of its id (ORDER BY the table's row_id, not its text)");
+  {
+    // A session's temporary table of the same name is read before the public one, so the count runs on these rows only:
+    // ids 9, 10, 11 and 100 sort "10" < "100" < "11" < "9" as text, which made the keyset paging stop after 10 and 100.
+    const t = await pool.connect();
+    try {
+      await t.query(`CREATE TEMP TABLE enrich_companies (row_id bigint PRIMARY KEY, company text, domain text)`);
+      await t.query(`INSERT INTO enrich_companies (row_id, company, domain) VALUES (9, 'Alpha Dental', $1), (10, 'Beta Dental', $1), (11, 'Gamma Dental', $1), (100, 'Delta Dental', $1)`, [dom("digits")]);
+      const counted = await countSharedSites(t, { pageRows: 1 });
+      const i = counted.domains.indexOf(dom("digits"));
+      check("all 4 rows are read with pages of 1 and the domain's 4 names make it shared",
+        counted.rowsRead === 4 && i >= 0 && counted.counts[i] === 4, JSON.stringify(counted));
+    } finally {
+      await t.query(`DROP TABLE IF EXISTS pg_temp.enrich_companies`).catch(() => {});
+      t.release();
+    }
+    const seedSrc = readFileSync(new URL("./lib/enrich/ledger-seed.mjs", import.meta.url), "utf8");
+    const listsSrc = readFileSync(new URL("./lib/enrich/company-key-lists.mjs", import.meta.url), "utf8");
+    check("the seed's and the shared-site count's keyset pages order by the table's row_id",
+      /ORDER BY enrich_cells\.row_id LIMIT/.test(seedSrc) && /ORDER BY enrich_companies\.row_id LIMIT/.test(listsSrc) &&
+        !/AS row_id[\s\S]{0,200}ORDER BY row_id LIMIT/.test(seedSrc + listsSrc));
+  }
 
   section("L3. Inside a caller's transaction the refresh writes under a savepoint, and the caller decides");
   const c = await pool.connect();

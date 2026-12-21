@@ -218,8 +218,10 @@ export async function countSharedSites(db, { pageRows = PAGE_ROWS } = {}) {
   let rowsRead = 0;
   for (;;) {
     const { rows } = await db.query(
+      // ORDER BY names the table's column: an unqualified "row_id" would be the text output column above, whose
+      // order ("10" < "9") makes the keyset paging skip most rows.
       `SELECT row_id::text AS row_id, company, domain FROM enrich_companies
-        WHERE row_id > $1::bigint AND domain IS NOT NULL ORDER BY row_id LIMIT $2`,
+        WHERE row_id > $1::bigint AND domain IS NOT NULL ORDER BY enrich_companies.row_id LIMIT $2`,
       [after, size]
     );
     for (const r of rows) {

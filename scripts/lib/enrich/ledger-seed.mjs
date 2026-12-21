@@ -45,15 +45,17 @@ const TABLES_SQL = `
    WHERE template = 'companies_v2' AND ($1::text[] IS NULL OR client_tag = ANY($1::text[]))
    ORDER BY client_tag, id`;
 
+// The ORDER BY and DISTINCT ON name the table's column: an unqualified "row_id" would be the text output column,
+// whose order ("10" < "9") makes the keyset paging skip most rows.
 const CELLS_SQL = `
   SELECT row_id::text AS row_id, value, display FROM enrich_cells
    WHERE table_id = $1::uuid AND column_key = $2 AND status = 'done' AND runs > 0 AND row_id > $3::bigint
-   ORDER BY row_id LIMIT $4`;
+   ORDER BY enrich_cells.row_id LIMIT $4`;
 
 const RUNS_SQL = `
-  SELECT DISTINCT ON (row_id) row_id::text AS row_id, started_at FROM enrich_cell_runs
+  SELECT DISTINCT ON (enrich_cell_runs.row_id) row_id::text AS row_id, started_at FROM enrich_cell_runs
    WHERE row_id = ANY($1::bigint[]) AND column_key = $2 AND status = 'done'
-   ORDER BY row_id, id DESC`;
+   ORDER BY enrich_cell_runs.row_id, id DESC`;
 
 const INPUT = (/** @type {string} */ k) => `(SELECT c.value #>> '{}' FROM enrich_cells c WHERE c.row_id = r.id AND c.column_key = '${k}' AND c.status = 'done')`;
 const ROWS_SQL = `
