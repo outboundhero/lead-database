@@ -1,0 +1,57 @@
+-- 171: the held inbox at the same website in the same town (2026-12-21).
+--
+-- WHY. held_general_email (T#24, scripts/lib/enrich/company-actions.mjs) looks
+-- for a company's general inbox in the database before C#31 and C#32 pay to
+-- search for one. Its third lookup (scripts/lib/enrich/same-site-inboxes.mjs)
+-- reads the general emails other Companies rows found, of any client, at this
+-- row's website in this row's city and state:
+--   SELECT general_email FROM enrich_companies
+--    WHERE domain = $1 AND lower(btrim(city)) = lower(btrim($2))
+--      AND upper(btrim(state)) IN (upper($3), upper($4))
+--      AND general_email IS NOT NULL AND row_id <> $5
+--    LIMIT 25
+-- and a lead among them holds the row. No index on enrich_companies has the
+-- domain, so without this one that read scans the table (234 MB on
+-- 2026-12-21) for every row the worker passes. This index holds only the rows
+-- with a general email (about 150,000 of 597,000 on 2026-12-21: under 10 MB), by
+-- domain, city and state as the read compares them, so the read goes straight
+-- to the rows of one website in one town and stops at its LIMIT however many
+-- there are. Keep the read's WHERE and this index the same: if one changes,
+-- change both, or the read scans the table.
+--
+-- The worker reads it only while this index exists, valid and ready (pg_index:
+-- indisvalid and indisready, asked again every 5 minutes), so a worker
+-- uploaded before this index is built, or while a build is INVALID, makes no
+-- read at all: the lookup is skipped and the other two lookups answer as
+-- before.
+--
+-- ⚠ CREATE INDEX CONCURRENTLY CANNOT RUN INSIDE A TRANSACTION BLOCK, and a run
+-- of more than one statement is one. In the Supabase SQL editor, paste ONLY the
+-- CREATE INDEX statement at the end of this file (no BEGIN/COMMIT, no SET,
+-- nothing else in the editor) and run it on its own. It builds without
+-- blocking the worker's writes to enrich_companies. It reads the table twice;
+-- with the database at its IOPS cap that can pass the server's statement
+-- timeout, so run it at a quiet hour.
+--
+-- Verify (each its own query, after the CREATE has finished):
+--   SELECT indexname, indexdef FROM pg_indexes
+--    WHERE tablename = 'enrich_companies' AND indexname = 'enrich_companies_site_town_general_idx';
+--   SELECT indisvalid, indisready FROM pg_index
+--    WHERE indexrelid = 'enrich_companies_site_town_general_idx'::regclass;  -- both true
+-- A build that was stopped (a timeout, a closed tab) leaves the index INVALID
+-- (indisvalid false), and IF NOT EXISTS then skips it: run
+--   DROP INDEX CONCURRENTLY IF EXISTS enrich_companies_site_town_general_idx;
+-- alone, then the CREATE again alone, at a quiet hour.
+--
+-- Deploy order: this index first (built and verified), then the push, then the
+-- enrich-worker upload.
+--
+-- Back-out: the code first (a push without the lookup and the worker
+-- uploaded), then, alone in the SQL editor:
+--   DROP INDEX CONCURRENTLY IF EXISTS enrich_companies_site_town_general_idx;
+-- Dropped while a worker with the lookup runs, that worker reads without the
+-- index for up to 5 minutes, until it asks again.
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS enrich_companies_site_town_general_idx
+  ON public.enrich_companies (domain, lower(btrim(city)), upper(btrim(state)))
+  WHERE general_email IS NOT NULL;

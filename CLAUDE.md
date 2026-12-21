@@ -663,6 +663,10 @@ scripts/lib/filter-cache-window.mjs        - The refresh's daily window: 06:00-0
 scripts/refresh-filter-cache.mjs           - Refreshes only in that window (--force: any hour); outside it, nothing and exit 0
 scripts/backfill-lead-locations.mjs        - Pass 1 and 1b are one 5,000-lead keyset walk; each lead still goes to the code or the name pass
 scripts/test-filter-cache.mjs              - The window, and 113's body vs 170's on made-up leads in one rolled-back transaction (local only)
+── The held inbox at the same website in the same town (171, 2026-12-21; see "Company pipeline", the held-inbox bullet) ──
+supabase/migrations/171_held_inbox_site_town_idx.sql - The index the lookup reads (domain, city, state, where general_email is set); CONCURRENTLY, run alone
+scripts/lib/enrich/same-site-inboxes.mjs   - held_general_email's third lookup: the bounded read, the index check (every 5 minutes), option B, the row's own finds left out, never throws
+scripts/fixtures/migration-171.mjs         - apply / drop / status of 171 on the shared local database; test-companies.mjs (C3b) builds and drops it through it
 ```
 
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
@@ -5217,14 +5221,91 @@ approved emails to `leads`, behind its own switch (no fit score needed since
 - **The template** is `companies_v2` since migration 125 (see "Pipeline v2"): phase 1's
   own office, rules and database checks (`client_office`, `client_exclusions`,
   `held_general_email`: 14 role addresses at the domain, then general-inbox leads at
-  the same company, city and state, through `idx_leads_company_norm`; never contact
-  stops the company, a bounced address is searched past) are kept as they were, and
+  the same company, city and state, through `idx_leads_company_norm`, then since 171 a
+  lead another row at the same website in the same town found (the next bullet); never
+  contact stops the company, a bounced address is searched past) are kept as they were, and
   every other step is an original Clay column. Phase 1's own template (`companies_v1`),
   its prompts, `pick_emails`, `verify_emails` and `email_checks_per_company` are gone; a
   client that still has a `companies_v1` table can't pull (D24) and its rows are never
   worked. A template change reaches a client's tables on its next pull
   (`ensurePipelineTables()` upserts the columns by key and prunes the ones a template no
   longer has); rows already worked are not re-run.
+- **Held inbox at the same website in the same town (migration 171, 2026-12-21,
+  `scripts/lib/enrich/same-site-inboxes.mjs`).** `held_general_email`'s third lookup,
+  last, and only while the role addresses and the same-company leads hold nothing
+  usable and nothing never-contact (nothing, or only bounced addresses), so a row held
+  today keeps its address. It reads the general emails of other Companies rows (any
+  client's, never the row itself) whose summary has this row's domain and the same
+  city and state (trimmed, any case; the state as a code or its name). One that is a
+  lead off the never-contact list holds the row (`matched_on` "general inbox at the
+  same website in this town": C#31 and C#32 are not paid for), or is searched past and
+  excluded when it bounced. Option B: a never-contact address found this way is not
+  counted, so this lookup never sets `never_contact`, the only part of `held_email`
+  the people side reads (C#13, `held_people`, `people_at_company`, C#41, C#48, C#56);
+  its General row's own check still stops it if C#31 or C#32 find it. An address only
+  in the Email Bison copy is not a lead, and does not count. The address the row found
+  itself never counts, however many other rows carry it (reviews R1, R1b, R1c and R1d,
+  2026-12-22): its own summary's general email unless that summary was found by the
+  database, held or not; every address its own general contacts carry
+  (`enrich_contacts`, kind `general`: those listed under it, its duplicates' too, and
+  those found under it but listed under its own row, C6's `moved_from`) unless the
+  database supplied it (`found_by` `database`); and every address its own C#34 cell
+  lists (`enrich_cells`, key `extract_urls_and_emails_from_text`, `{ urlsAndEmails:
+  [{ type, value, found_in }] }`) unless the database supplied it (`found_in`
+  `database`; no cell, or a value of another shape, lists nothing). C#36 copies an
+  item's `found_in` to its General row, a contact's `found_by` is its General row's
+  `found_in`, and `relist()` writes the summary's `general_email` and `found_by` from
+  one of them (the first usable general one): C#34 says `database` only for the
+  address C#30 gave it, `held_email`'s; any other finder (`claygent_1`, `claygent_2`,
+  `aiark`, `facebook`), or none, is the row's own. Held is no sign of the database: a
+  contact, and so a summary, is held too when the row's own search found an address
+  that was already a lead, or in the Email Bison copy, by the time its General row
+  checked it. Nor is the summary's address the only one the row found: a search can
+  find several, and the summary names one. Nor is every address it found a contact:
+  C#36 writes at most `company_pipeline.inboxes_per_company` of C#34's addresses as
+  General rows (the rest are only counted), and a General row has no contact until it
+  is worked; C#34's cell lists them all, and the pass that writes a General row saves
+  that cell with it (the worker before the write), so the row's next pass reads the
+  address whether that row is worked or not. Each is read only while an address is
+  left to ask about (the summary by its primary key, then the contacts through
+  `enrich_contacts_company_idx` and `enrich_contacts_moved_from_idx`, a handful of
+  rows, then the C#34 cell by its primary key), and the addresses are dropped after
+  the read (never in it, which keeps its bound). Without that, row H held this way by
+  row G's find carries the address in its summary (and so does a row that found one
+  of G's other addresses itself), and G's next pass (people runs and Run 2 asks queue
+  done rows again) would be held by its own find through H's copy: C#31 and C#32
+  skipped, the search's cell lost, its outcome rewritten. H's contact and C#34 item
+  for that address were found by the database, so they are kept and H's own passes
+  stay held; the note says "(one is this row's own general email, not counted)" when
+  one is dropped, "(N are this row's own general emails, not counted)" for more. What
+  none of the three names still counts: the address the Facebook steps accepted (C8),
+  from the pass that writes its General row (C#36's second compile, from
+  `facebook_email`, not C#34) until that row is worked; an address only an earlier
+  pass's C#34 listed, once a later pass rewrote the cell (another answer; a held pass,
+  which lists the held address alone; a failed or waiting search, which lists none)
+  and while no contact carries it (one past the cap never does, another once its
+  General row is worked); and the addresses a pass wrote after losing its row to
+  another worker (whose cells it no longer saves), until their General rows are
+  worked or a later pass's C#34 lists them. The domain is the row's input domain,
+  met against the summaries' (`use_domain` first): the step runs before the website
+  chain, which waits on it through `safe_to_run`, so no template input changed. Only
+  a site `siteProblem(domain, keyLists)` passes is looked up (never free mail, a fit
+  exclusion, a shared site, a directory, a builder or a link page; none while the
+  shared sites are not loaded). The read goes through
+  `enrich_companies_site_town_general_idx` (171: `domain`, `lower(btrim(city))`,
+  `upper(btrim(state))`, where `general_email` is set) and stops at 25 rows, and runs
+  only while that index is valid and ready (`pg_index`, asked again every 5 minutes).
+  Any failure of the lookup (the lists, the index check, the read, the row's own
+  summary, contacts or C#34 cell, the addresses' lookup) is caught: `held_email` keeps
+  the other two lookups' answer, with "domain lookup skipped: <why>" in its note,
+  never an error (strict mode would carry one into `never_contact` and the people
+  side). Deploy: 171 alone in the SQL editor and checked (`indisvalid` and
+  `indisready`), then the push, then the enrich-worker upload.
+  Back-out: the code first (a push and an upload), then
+  `DROP INDEX CONCURRENTLY IF EXISTS enrich_companies_site_town_general_idx;` alone (the
+  index dropped first, a worker reads without it for up to 5 minutes).
+  `test-companies.mjs` C3b checks it, with 171 applied in the test and removed after
+  (`scripts/fixtures/migration-171.mjs`).
 - ⚠ **Template tables are strict** (`engine.mjs`): a formula, waterfall step, run
   condition or action input that reads a failed cell errors, and one that reads a
   cell waiting on a key waits, so no paid step runs on a guess (a missing Reoon key

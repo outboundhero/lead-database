@@ -59,6 +59,25 @@
 //      companies whose keys change by 'US|NY|newyorkcity' and
 //      'US|NY|manhattan', guarded by their old keys; any other difference left
 //      alone), the undo file and the undo
+//   C3b (migration 171, 2026-12-21). The held inbox at the same website in the
+//      same town (same-site-inboxes.mjs, option B): the people side's reads of
+//      held_email over the compiled template; on a stand-in database, when the
+//      lookup reads, what it counts, its order and words, the row's own find
+//      left out (R1, 2026-12-22; held or not, by its summary's found_by: R1b;
+//      every address its own general contacts carry, not only its summary's:
+//      R1c; every address its own C#34 cell lists, past C#36's cap or not yet
+//      a contact too, and a cell of another shape lists none: R1d),
+//      never_contact the same in every combination, and each failure kept to a
+//      note (through the engine too); then with 171 built in the test and taken
+//      away after (fixtures/migration-171.mjs): the index check (absent, built,
+//      INVALID, kept 5 minutes), end to end through the worker (a row worked
+//      again once another row is held by its find is searched as before, also
+//      when its own search found an address already a lead, or two addresses of
+//      which another row found the one its summary does not name, or more than
+//      C#36's cap writes (6 at 5, 2 at 1) of which another row found the one
+//      left out, or two whose General rows are not worked yet; and the held row
+//      stays held), and the read's plan (EXPLAIN ANALYZE: the index, stopped at
+//      its bound)
 //   C10 (C8). Facebook emails, end to end on made-up companies with AnyAPI's
 //      stand-in (scripts/fixtures/anyapi-standin.mjs): a Maps listing's page
 //      (one page read, no search) and a searched page, each address checked in
@@ -101,7 +120,7 @@ import { advanceOneCompanyRun, COMPANY_SERIES_MAX, createCompanyRun, ensureTempl
 import { createRun, listsMadeToday } from "./lib/aiark/runs.mjs";
 import { pullsToAdd } from "./lib/aiark/add.mjs";
 import { ACTIONS } from "./lib/enrich/actions.mjs";
-import { CLIENT_ACTIONS, resetClientChecks } from "./lib/enrich/client-checks.mjs";
+import { CLIENT_ACTIONS, FREE_MAIL, resetClientChecks } from "./lib/enrich/client-checks.mjs";
 import { mapReoonStatus, requeueWaitingTemplateRows, resetCompanyActions } from "./lib/enrich/company-actions.mjs";
 import * as companyTemplate from "./lib/enrich/company-template.mjs";
 import { COMPANY_SEARCH_KEYS, companyInputs, DIRECTORY_BLOCKLIST, JUNK_DOMAINS, JUNK_LOCAL_PARTS, ROLE_PREFIX_SOURCE, SOURCE_BOUGHT } from "./lib/enrich/company-template.mjs";
@@ -124,9 +143,13 @@ import { fixtureSeedExports } from "./fixtures/clay-originals/fixtures.mjs";
 import { reoonAnswer, seedFixtureVariant, WORKER_PRELOAD, workRow } from "./fixtures/test-support.mjs";
 import { ANYAPI_TEST_KEY, createAnyApiStandin, madeUpWorld } from "./fixtures/anyapi-standin.mjs";
 import { apply167, CHECK_125, CHECK_167, status167 } from "./fixtures/migration-167.mjs";
+import { apply171, drop171, invalid171, status171 } from "./fixtures/migration-171.mjs";
 import { FACEBOOK_COLUMN_KEYS, FACEBOOK_OUTCOMES } from "./lib/enrich/company-template-v2.mjs";
 import { resetAnyApi } from "./lib/enrich/anyapi.mjs";
 import { FACEBOOK_ACTIONS, setFacebookDeps } from "./lib/enrich/facebook-actions.mjs";
+import {
+  resetSameSiteInboxes, setSameSiteDeps, SITE_INBOX_INDEX, SITE_INBOX_LABEL, SITE_INBOX_ROWS, SITE_INBOX_SQL, SITE_INDEX_CHECK_MS, siteIndexReady,
+} from "./lib/enrich/same-site-inboxes.mjs";
 
 const url = process.env.DATABASE_URL;
 if (!url || !["127.0.0.1", "localhost"].includes(new URL(url).hostname)) {
@@ -1852,6 +1875,8 @@ async function partC() {
   const c9 = await add("s9", company("s9", "Harborview Dental S9"));
   check("never contact: that outcome, with nothing paid", c9.s.outcome === "On the never-contact list" && !c9.s.listed && c9.paid.openai + c9.paid.reoon === 0);
 
+  await sameSiteChecks({ add, lead, SETTINGS });
+
   section("C4. The website and the general email");
   check("AI Ark's site works: no website search, one email search, the site as use_website; G#19 asks once for its inbox", c1.w.cell("companys_website")?.status === "skipped" && c1.paid.openai === 1 + firstNameAsks(c1) && firstNameAsks(c1) === 1 && c1.s.website === dom("s1") && c1.s.found_by === "claygent_1" && c1.s.listed);
   const s11 = company("s11", "Harborview Dental S11", { website: null, domain: null });
@@ -1963,6 +1988,860 @@ async function partC() {
   section("C9. The real worker, draining its queue with no paid keys");
   await realWorker();
   return { tG, tH, rows, s1Found, SETTINGS };
+}
+
+// ── C3b. A lead another row found at the same website in the same town ─────
+// held_general_email's third lookup (migration 171, same-site-inboxes.mjs, option B). No change to the people side:
+// its reads of held_email over the compiled template, and never_contact the same with the lookup as without it. On a
+// stand-in database: when the lookup reads, what it counts, its order and words, the row's own find left out (R1; held
+// or not, by its summary's found_by: R1b; every address its own general contacts carry the database did not supply:
+// R1c; every address its own C#34 cell lists the database did not supply, and nothing for a cell of another shape:
+// R1d), and each of its failures kept to a note, by the action and through the engine. Then on this database, with 171
+// built in the test and taken away after (scripts/fixtures/migration-171.mjs): the index check (absent, built, INVALID,
+// kept 5 minutes), end to end through the worker (with each of two rows holding the same address worked again, a row
+// whose own search found an address already a lead, one whose search found two, the one its summary does not name
+// found by another row too, one whose search found more than C#36's cap writes (6 with the cap at 5, 2 with it at 1),
+// the one left out found by another row too, and one worked again before its General rows are), and the read's plan.
+
+/** Made-up lists a site is checked against (keyLists' shape): the code's free mail and one more, a fit exclusion, a shared site. */
+const SITE_LISTS = Object.freeze({
+  freemail: new Set([...FREE_MAIL, "zqx-freemail.example"]),
+  excluded: new Set(["zqx-excluded.example"]),
+  shared: new Set(["zqx-shared.example"]),
+  splits: new Map(),
+});
+
+/** C#34 in the template (its key, its action): its cell lists every address the row's searches found (find_emails_in_text). */
+const C34_SPEC = COMPANY_COLUMNS_V2.find((s) => s.from === "C#34");
+
+/**
+ * A stand-in database for held_general_email: the addresses it asks about (heldAddresses), the same-company leads,
+ * 171's index check, the same-site read, the row's own summary, its own contacts and its own C#34 cell answer from
+ * `world`; anything else (the geo lists) goes to this database. seen: the index checks, each read's parameters, each
+ * list of addresses asked about and each read of the row's own summary, of its contacts and of its C#34 cell (its id).
+ * late: addresses held only from the second time addresses are asked about (a lead added between the role-address
+ * lookup and this one). own: the row's summary (its general email, held and found_by; none: the row has no summary).
+ * contacts: enrich_contacts rows (kind general and listed under the row unless they say otherwise; moved_from none,
+ * found_by none unless named). cells: enrich_cells rows (the row's own C#34 cell unless they name another row or key;
+ * value as stored). The reads of the three are run by this database as the module wrote them, against a one-row
+ * enrich_companies made of `own`, an enrich_contacts made of `contacts` and an enrich_cells made of `cells`, so what
+ * they leave out is the statements' own WHERE, never a copy of it here.
+ *
+ * @param {{ site?: string[], held?: Record<string, object>, late?: Record<string, object>, company?: object[], index?: boolean,
+ *           own?: { email: string, held?: boolean, found_by?: string | null }, indexFails?: string, readFails?: string, ownFails?: string,
+ *           contacts?: Array<{ email: string, found_by?: string | null, kind?: string, company_row_id?: number, moved_from?: number | null }>,
+ *           contactsFails?: string, cells?: Array<{ value: unknown, row_id?: number, column_key?: string }>, cellsFails?: string,
+ *           askFails?: string }} [world]
+ */
+function heldDb(world = {}) {
+  const seen = { index: 0, reads: /** @type {unknown[][]} */ ([]), asked: /** @type {string[][]} */ ([]), own: /** @type {unknown[]} */ ([]),
+    contacts: /** @type {unknown[]} */ ([]), cells: /** @type {unknown[]} */ ([]) };
+  return {
+    seen,
+    query: async (/** @type {string} */ sql, /** @type {any[]} */ params = []) => {
+      if (/FROM pg_index/.test(sql)) {
+        seen.index++;
+        if (world.indexFails) throw new Error(world.indexFails);
+        return { rows: [{ ready: world.index !== false }] };
+      }
+      if (sql === SITE_INBOX_SQL) {
+        seen.reads.push(params);
+        if (world.readFails) throw new Error(world.readFails);
+        return { rows: (world.site ?? []).map((e) => ({ general_email: e })) };
+      }
+      if (/^SELECT general_email FROM enrich_companies WHERE row_id = \$1::bigint /.test(sql)) {
+        seen.own.push(params[0]);
+        if (world.ownFails) throw new Error(world.ownFails);
+        const summary = world.own ? [{ row_id: params[0], general_email: world.own.email, held: world.own.held ?? false, found_by: world.own.found_by ?? null }] : [];
+        const standIn = `(SELECT * FROM jsonb_to_recordset($${params.length + 1}::jsonb) AS s(row_id bigint, general_email text, held boolean, found_by text)) AS enrich_companies`;
+        return pool.query(sql.replace(/\bFROM enrich_companies\b/, `FROM ${standIn}`), [...params, JSON.stringify(summary)]);
+      }
+      if (/\bFROM enrich_contacts\b/.test(sql)) {
+        seen.contacts.push(params[0]);
+        if (world.contactsFails) throw new Error(world.contactsFails);
+        const contacts = (world.contacts ?? []).map((c, i) => ({
+          row_id: 9_000 + i, company_row_id: c.company_row_id ?? Number(params[0]), moved_from: c.moved_from ?? null, kind: c.kind ?? "general",
+          email: c.email, found_by: c.found_by ?? null,
+        }));
+        const standIn = `(SELECT * FROM jsonb_to_recordset($${params.length + 1}::jsonb) AS c(row_id bigint, company_row_id bigint, moved_from bigint, kind text, email text, found_by text)) AS enrich_contacts`;
+        return pool.query(sql.replace(/\bFROM enrich_contacts\b/g, `FROM ${standIn}`), [...params, JSON.stringify(contacts)]);
+      }
+      if (/\bFROM enrich_cells\b/.test(sql)) {
+        seen.cells.push(params[0]);
+        if (world.cellsFails) throw new Error(world.cellsFails);
+        const cells = (world.cells ?? []).map((c) => ({ row_id: c.row_id ?? Number(params[0]), column_key: c.column_key ?? C34_SPEC?.key, value: c.value ?? null }));
+        const standIn = `(SELECT * FROM jsonb_to_recordset($${params.length + 1}::jsonb) AS c(row_id bigint, column_key text, value jsonb)) AS enrich_cells`;
+        return pool.query(sql.replace(/\bFROM enrich_cells\b/g, `FROM ${standIn}`), [...params, JSON.stringify(cells)]);
+      }
+      if (/FROM unnest\(\$1::text\[\]\) AS e\(email\)/.test(sql)) {
+        seen.asked.push(params[0]);
+        if (world.askFails && params[0].some((/** @type {string} */ e) => (world.site ?? []).includes(e))) throw new Error(world.askFails);
+        const blank = { lead_id: null, is_bounced: false, bounce_type: null, is_suppressed: false, listed: false, reason: null, in_bison: false };
+        const late = seen.asked.length > 1 ? world.late : null;
+        return { rows: params[0].map((/** @type {string} */ e) => ({ email: e, ...blank, ...world.held?.[e], ...late?.[e] })) };
+      }
+      if (/l\.email_type = 'general'/.test(sql)) return { rows: world.company ?? [] };
+      return pool.query(sql, params);
+    },
+  };
+}
+
+/** This database, with 171's index checks and the same-site reads counted. */
+function countingDb() {
+  const seen = { index: 0, reads: 0 };
+  return {
+    seen,
+    query: (/** @type {string} */ sql, /** @type {any[]} */ params) => {
+      if (/FROM pg_index/.test(sql)) seen.index++;
+      if (sql === SITE_INBOX_SQL) seen.reads++;
+      return pool.query(sql, params);
+    },
+  };
+}
+
+async function sameSiteChecks({ add, lead, SETTINGS }) {
+  section("C3b. A lead another row found at the same website in the same town (migration 171, option B)");
+
+  // The people side, over the compiled template: every expression a step reads (run condition, formula, waterfall, inputs).
+  const cols = COMPILED.companies;
+  const reads = new Map(cols.map((c) => [c.key, refs([c.run_if, c.formula, ...(Array.isArray(c.waterfall) ? c.waterfall : []), ...Object.values(c.inputs ?? {})].filter(Boolean).join("\n"))]));
+  const closure = (key) => {
+    const seen = new Set([key]);
+    const queue = [key];
+    while (queue.length) {
+      for (const d of reads.get(queue.shift()) ?? []) {
+        if (!seen.has(d)) {
+          seen.add(d);
+          queue.push(d);
+        }
+      }
+    }
+    return seen;
+  };
+  const PEOPLE_SIDE = {
+    "C#41": "company_decision_maker_facilities_1_claygent", "C#48": "company_decision_maker_facilities_2_claygent",
+    "C#56": "company_decision_maker_ceo_claygent", people_at_company: "people_at_company", held_people: "held_people", "C#13": "safe_to_run",
+  };
+  const sides = Object.entries(PEOPLE_SIDE).map(([label, key]) => {
+    const c = closure(key);
+    return { label, there: reads.has(key), viaHeld: [...c].filter((n) => reads.get(n)?.has("held_email")), held: c.has("held_email"), usable: c.has("held_usable"), first: c.has("first_general_email") };
+  });
+  check("the people side (C#41, C#48, C#56, people_at_company, held_people, C#13) reads held_email only through never_contact, never held_usable or C#30",
+    sides.every((s) => s.there && s.held && same(s.viaHeld, ["never_contact"]) && !s.usable && !s.first), JSON.stringify(sides));
+  check("... and never_contact is held_email's never_contact alone", cols.find((c) => c.key === "never_contact")?.formula === "{{held_email}}?.never_contact === true");
+
+  // ── On a stand-in database ──
+  let listsAsked = 0;
+  const countedLists = {
+    keyLists: async () => {
+      listsAsked++;
+      return SITE_LISTS;
+    },
+  };
+  setSameSiteDeps(countedLists);
+  const SITE = dom("site");
+  const IN = { domain: `https://www.${SITE}/contact`, company: "Zqx Made Up Dental", city: "Springfield", state: "IL", country: "US" };
+  const A = at("site", "bookings");
+  const B = at("site", "frontline");
+  const B2 = at("site", "desk");
+  const N = at("site", "closed");
+  const S = at("site", "optout");
+  const E = at("site", "copyonly");
+  const role = at("site", "info");
+  const C = at("site-co", "desk");
+  const lead1 = { lead_id: randomUUID() };
+  const bounced = (type = "hard") => ({ lead_id: randomUUID(), is_bounced: true, bounce_type: type });
+  const leadRow = (email, extra = {}) => ({ email, lead_id: randomUUID(), is_bounced: false, bounce_type: null, is_suppressed: false, listed: false, reason: null, in_bison: false, ...extra });
+  const run = async (world, inputs = IN, row = { id: 41 }) => {
+    resetSameSiteInboxes();
+    const db = heldDb(world);
+    const r = await ACTIONS.held_general_email.run({ inputs, row, table: { client_tag: G }, db });
+    return { r, seen: db.seen };
+  };
+
+  const usable = await run({ site: [A, A], held: { [A]: lead1 } });
+  check("a lead another row found at the same website in the same town holds the row, in its own words; the read is this row's site, city and state, the row itself left out",
+    usable.r.status === "done" && usable.r.value.email === A && usable.r.value.matched_on === SITE_INBOX_LABEL && usable.r.value.never_contact === false &&
+      usable.r.value.bounced === false && usable.r.display === "In the database" &&
+      usable.r.note === `${A} is already a lead (general inbox at the same website in this town), so nothing is searched for` &&
+      same(usable.seen.reads, [[SITE, "Springfield", "IL", "Illinois", "41"]]) && same(usable.seen.asked.at(-1), [A]) && SITE_INBOX_ROWS === 25,
+    JSON.stringify(usable));
+
+  const asked = listsAsked;
+  const unplaced = [];
+  for (const inputs of [{ ...IN, domain: "" }, { ...IN, city: " " }, { ...IN, state: "" }]) unplaced.push(await run({ site: [A], held: { [A]: lead1 } }, inputs));
+  check("no domain, no city or no state: no domain lookup at all (no list, no index check, no read)",
+    unplaced.every((x) => x.r.status === "empty" && x.seen.index === 0 && x.seen.reads.length === 0) && listsAsked === asked,
+    JSON.stringify(unplaced.map((x) => ({ status: x.r.status, seen: x.seen }))));
+
+  const notOwn = {
+    "the code's free mail": "gmail.com", "the database's free mail": "zqx-freemail.example", "a fit exclusion": "zqx-excluded.example",
+    "a shared site": "zqx-shared.example", "a page under a shared site": "agents.zqx-shared.example", "a directory": "yelp.com",
+    "a website builder": "zqxsite.wixsite.com", "a link page": "linktr.ee",
+  };
+  const looked = [];
+  for (const [what, d] of Object.entries(notOwn)) {
+    const x = await run({ site: [`bookings@${d}`], held: { [`bookings@${d}`]: lead1 } }, { ...IN, domain: d });
+    looked.push({ what, status: x.r.status, matched: x.r.value?.matched_on ?? null, index: x.seen.index, reads: x.seen.reads.length });
+  }
+  check("free mail (the code's or the database's), a fit exclusion, a shared site (or a page under one), a directory, a builder and a link page are never looked up",
+    looked.every((x) => x.reads === 0 && x.index === 0 && x.matched !== SITE_INBOX_LABEL), JSON.stringify(looked));
+  const unloaded = [];
+  for (const lists of [{ ...SITE_LISTS, shared: null }, null]) {
+    setSameSiteDeps({ keyLists: async () => lists });
+    unloaded.push(await run({ site: [A], held: { [A]: lead1 } }));
+  }
+  setSameSiteDeps(countedLists);
+  check("... and no site at all while the shared sites are not loaded (or no list is)",
+    unloaded.every((x) => x.r.status === "empty" && x.seen.index === 0 && x.seen.reads.length === 0), JSON.stringify(unloaded.map((x) => x.seen)));
+
+  const never = await run({ site: [N, S, B2], held: { [N]: { listed: true, reason: "made up" }, [S]: { lead_id: randomUUID(), is_suppressed: true }, [B2]: { ...bounced(), is_suppressed: true } } });
+  check("option B: addresses found there that are never contact (on the list, suppressed, or bounced and suppressed) are not counted: nothing held, never_contact not set",
+    never.r.status === "empty" && never.r.value === undefined && / \(3 on the never-contact list, not counted here\)$/.test(never.r.note ?? ""), never.r.note);
+  const mixed = await run({ site: [N, A], held: { [N]: { listed: true }, [A]: lead1 } });
+  check("... and beside a usable lead there, the lead holds the row and never_contact stays false",
+    mixed.r.value?.email === A && mixed.r.value.never_contact === false && same(mixed.r.value.excluded, []), JSON.stringify(mixed.r.value));
+  const bounce = await run({ site: [B], held: { [B]: bounced() } });
+  check("a bounced lead found there is searched past and excluded, as the other lookups' bounced addresses are",
+    bounce.r.status === "done" && bounce.r.display === "Bounced" && bounce.r.value.bounced === true && bounce.r.value.never_contact === false &&
+      bounce.r.value.matched_on === SITE_INBOX_LABEL && same(bounce.r.value.excluded, [B]) && bounce.r.note === `${B} bounced (hard): the search goes on without it`,
+    JSON.stringify(bounce.r));
+  const copy = await run({ site: [E], held: { [E]: { in_bison: true } } });
+  check("an address only in the Email Bison copy is no lead: not counted there", copy.r.status === "empty", JSON.stringify(copy.r));
+
+  const keepRole = await run({ site: [A], held: { [role]: { lead_id: randomUUID() }, [A]: lead1 } });
+  const keepCompany = await run({ site: [A], held: { [A]: lead1 }, company: [leadRow(C)] });
+  const keepCopy = await run({ site: [A], held: { [role]: { in_bison: true }, [A]: lead1 } });
+  const keepNever = await run({ site: [A], held: { [role]: { listed: true }, [A]: lead1 } });
+  check("a row that has a same-company general lead and a lead found at the same website keeps today's email and matched_on, with no read",
+    keepCompany.r.value?.email === C && keepCompany.r.value.matched_on === "general inbox at the company" && keepCompany.seen.index === 0 && keepCompany.seen.reads.length === 0,
+    JSON.stringify(keepCompany));
+  check("... and so does a usable role address, one only in the Email Bison copy, and a never-contact role address (which still stops the company)",
+    keepRole.r.value?.email === role && keepRole.r.value.matched_on === "role address" && keepCopy.r.value?.email === role && keepCopy.r.display === "In Email Bison" &&
+      keepNever.r.value?.never_contact === true && [keepRole, keepCopy, keepNever].every((x) => x.seen.reads.length === 0 && x.seen.index === 0),
+    JSON.stringify([keepRole.r.value, keepCopy.r.value, keepNever.r.value]));
+  const tie = await run({ site: [B], held: { [role]: bounced(), [B]: bounced("soft") } });
+  check("behind a bounced role address the lookup runs and its hits come last: of two bounced addresses the role address answers, both excluded",
+    tie.seen.reads.length === 1 && tie.r.value?.email === role && tie.r.value.matched_on === "role address" && same(tie.r.value.excluded, [role, B]), JSON.stringify(tie.r.value));
+  const dup = await run({ site: [role, A], held: { [role]: bounced(), [A]: lead1 } });
+  const dupCo = await run({ site: [C], held: { [C]: bounced() }, company: [leadRow(C, { is_bounced: true, bounce_type: "hard" })] });
+  check("... an address the other two lookups found is not asked about again, and keeps their words; a lead there still holds the row",
+    dup.r.value?.email === A && dup.r.value.matched_on === SITE_INBOX_LABEL && same(dup.seen.asked.at(-1), [A]) && same(dup.r.value.excluded, [role]) &&
+      dupCo.r.value?.email === C && dupCo.r.value.matched_on === "general inbox at the company" && dupCo.seen.reads.length === 1 && dupCo.seen.asked.length === 1,
+    JSON.stringify({ dup: dup.r.value, dupCo: dupCo.r.value, asked: dupCo.seen.asked.length }));
+  const raced = await run({ site: [role], late: { [role]: lead1 } });
+  check("... and one of the 14 role addresses that only this lookup finds (a lead since the role addresses were asked about) keeps the words \"role address\"",
+    raced.r.value?.email === role && raced.r.value.matched_on === "role address" && raced.seen.reads.length === 1, JSON.stringify(raced.r.value));
+
+  // R1: the address this row found itself (its summary's general email unless that summary was found by the database,
+  // held or not: R1b) never counts there, however many other rows carry it: a row held through this lookup by it
+  // carries it in its own summary.
+  const L = at("site", "lobby");
+  const mine = await run({ site: [A, A.toUpperCase(), A], held: { [A]: lead1 }, own: { email: ` ${A.toUpperCase()} `, held: false, found_by: "claygent_1" } });
+  check("R1: the row's own general email (its summary's, not held: it found it itself) never counts there, however many other rows carry it: left out before the addresses are asked about, in any case, and the note says so",
+    mine.r.status === "empty" && mine.r.value === undefined && same(mine.seen.own, ["41"]) && mine.seen.asked.length === 1 && !mine.seen.asked.flat().includes(A) &&
+      (mine.r.note ?? "").endsWith(`; general inboxes of other rows at ${SITE} in Springfield, IL (one is this row's own general email, not counted)`),
+    JSON.stringify({ r: mine.r, seen: mine.seen }));
+  const beside = await run({ site: [A, L], held: { [A]: lead1, [L]: { lead_id: randomUUID() } }, own: { email: A, held: false, found_by: "claygent_1" } });
+  const heldOwn = await run({ site: [A], held: { [A]: lead1 }, own: { email: A, held: true, found_by: "database" } });
+  check("... another row's other address there still holds the row; and a row whose summary was found by the database (held through held_email by that address, as H's is) keeps it, so its own passes stay held",
+    beside.r.value?.email === L && beside.r.value.matched_on === SITE_INBOX_LABEL && same(beside.seen.asked.at(-1), [L]) &&
+      heldOwn.r.value?.email === A && heldOwn.r.value.matched_on === SITE_INBOX_LABEL && same(heldOwn.seen.own, ["41"]) && same(heldOwn.seen.asked.at(-1), [A]),
+    JSON.stringify({ beside: beside.r.value, heldOwn: heldOwn.r.value }));
+  // R1b: a held summary is no sign of the database. It is held too when the row's own search found an address that was
+  // already a lead (or in the Email Bison copy) by the time its General row checked it; its found_by is then its finder.
+  const heldMine = [];
+  for (const found_by of ["claygent_1", "claygent_2", "aiark", "facebook", null]) {
+    const x = await run({ site: [A, A], held: { [A]: lead1 }, own: { email: A, held: true, found_by } });
+    heldMine.push({ found_by, status: x.r.status, value: x.r.value ?? null, own: x.seen.own, asked: x.seen.asked, note: x.r.note });
+  }
+  check("R1b: a held summary whose address the row's own search found (already a lead when its General row checked it: found by claygent_1, claygent_2, aiark or facebook, or by none named) is still the row's own: left out, and the note says so",
+    heldMine.length === 5 && heldMine.every((x) => x.status === "empty" && x.value === null && same(x.own, ["41"]) && x.asked.length === 1 && !x.asked.flat().includes(A) &&
+      (x.note ?? "").endsWith(`; general inboxes of other rows at ${SITE} in Springfield, IL (one is this row's own general email, not counted)`)),
+    JSON.stringify(heldMine));
+  const nothingRead = await run({ site: [], own: { email: A, held: false, found_by: "claygent_1" } });
+  const onlyKnown = await run({ site: [role], held: { [role]: bounced() }, own: { email: role, held: false, found_by: "claygent_1" } });
+  const noId = await run({ site: [A], held: { [A]: lead1 }, own: { email: A, held: false, found_by: "claygent_1" } }, IN, { id: null });
+  check("... the row's summary is read only when the read gave an address to ask about, and not for a row with no id (whose read leaves out no row)",
+    nothingRead.seen.reads.length === 1 && nothingRead.seen.own.length === 0 && onlyKnown.seen.reads.length === 1 && onlyKnown.seen.own.length === 0 &&
+      onlyKnown.r.value?.email === role && noId.seen.own.length === 0 && noId.seen.reads[0]?.[4] === "0" && noId.r.value?.email === A,
+    JSON.stringify({ nothingRead: nothingRead.seen, onlyKnown: onlyKnown.seen, noId: noId.seen }));
+  // R1c: a search can find several addresses, and the summary names one. Every address the row's own general contacts
+  // carry (those listed under it, and those found under it but listed under its own row: C6) is its own too, unless the
+  // database supplied it; another row that found one of them itself carries it in its summary.
+  const FINDERS = ["claygent_1", "claygent_2", "aiark", "facebook", null];
+  const finds = FINDERS.map((_, i) => at("site", `found${i + 1}`));
+  const leadsOf = (/** @type {string[]} */ list) => Object.fromEntries(list.map((e) => [e, { lead_id: randomUUID() }]));
+  const several = await run({
+    site: [...finds, finds[0].toUpperCase(), B2], held: leadsOf([...finds, B2]), own: { email: B2, held: false, found_by: "claygent_1" },
+    contacts: [{ email: B2, found_by: "claygent_1" }, ...finds.map((email, i) => ({ email: i === 1 ? ` ${email.toUpperCase()} ` : email, found_by: FINDERS[i] }))],
+  });
+  const movedOff = at("site", "moved-off");
+  const movedIn = at("site", "moved-in");
+  const movedRun = await run({
+    site: [movedOff, movedIn], held: leadsOf([movedOff, movedIn]),
+    contacts: [{ email: movedOff, found_by: "claygent_1", company_row_id: 77, moved_from: 41 }, { email: movedIn, found_by: "claygent_2", moved_from: 78 }],
+  });
+  check("R1c: every address the row's own general contacts carry is its own too, not only its summary's (found by claygent_1, claygent_2, aiark or facebook, or by none named, in any case; found under it but listed under its own row, or found under its duplicate and listed under it): left out before the addresses are asked about, however many other rows carry them, and the note counts them",
+    several.r.status === "empty" && several.r.value === undefined && same(several.seen.own, ["41"]) && same(several.seen.contacts, ["41"]) && several.seen.asked.length === 1 &&
+      (several.r.note ?? "").endsWith(`; general inboxes of other rows at ${SITE} in Springfield, IL (6 are this row's own general emails, not counted)`) &&
+      movedRun.r.status === "empty" && same(movedRun.seen.contacts, ["41"]) && movedRun.seen.asked.length === 1 &&
+      (movedRun.r.note ?? "").endsWith(`; general inboxes of other rows at ${SITE} in Springfield, IL (2 are this row's own general emails, not counted)`),
+    JSON.stringify({ several: { r: several.r, seen: several.seen }, moved: { r: movedRun.r, seen: movedRun.seen } }));
+  const fromDb = at("site", "from-db");
+  const personAddr = at("site", "person");
+  const otherRow = at("site", "other-row");
+  const stillCounted = await run({
+    site: [fromDb, personAddr, otherRow, L], held: leadsOf([fromDb, personAddr, otherRow, L]),
+    contacts: [{ email: fromDb, found_by: "database" }, { email: personAddr, kind: "person", found_by: "aiark" }, { email: otherRow, found_by: "claygent_1", company_row_id: 77 }],
+  });
+  check("... an address the database supplied (held through held_email, as H's is), a person's, and another row's contact are not the row's own: all asked about, and a lead among them holds the row",
+    stillCounted.r.value?.email === fromDb && stillCounted.r.value.matched_on === SITE_INBOX_LABEL && same(stillCounted.seen.contacts, ["41"]) &&
+      same(stillCounted.seen.asked.at(-1), [fromDb, personAddr, otherRow, L].sort()),
+    JSON.stringify({ r: stillCounted.r.value ?? null, seen: stillCounted.seen }));
+  const summaryOnly = await run({ site: [A], held: { [A]: lead1 }, own: { email: A, held: false, found_by: "claygent_1" }, contacts: [{ email: A, found_by: "claygent_1" }] });
+  const leftOver = await run({
+    site: [A, L], held: { [A]: lead1, [L]: { lead_id: randomUUID() } }, own: { email: A, held: false, found_by: "claygent_1" }, contacts: [{ email: A, found_by: "claygent_1" }],
+  });
+  check("... the contacts are read, by the row's id, only while the read leaves an address to ask about: not when the summary's was the only one, nor when nothing or only known addresses were read, nor for a row with no id",
+    same(summaryOnly.seen.own, ["41"]) && summaryOnly.seen.contacts.length === 0 && summaryOnly.r.status === "empty" && same(leftOver.seen.contacts, ["41"]) &&
+      leftOver.r.value?.email === L && nothingRead.seen.contacts.length === 0 && onlyKnown.seen.contacts.length === 0 && noId.seen.contacts.length === 0,
+    JSON.stringify({ summaryOnly: summaryOnly.seen, leftOver: leftOver.seen, contacts: [nothingRead.seen.contacts, onlyKnown.seen.contacts, noId.seen.contacts] }));
+  // R1d: nor is every address a search found a contact. C#36 writes at most company_pipeline.inboxes_per_company of
+  // C#34's addresses as General rows and only counts the rest, and a General row has no contact until it is worked.
+  // Every address the row's own C#34 cell lists is its own too, unless the database supplied it (found_in 'database').
+  const NO_FINDER = "(no found_in)";
+  const item = (/** @type {string} */ value, /** @type {string | null} */ found_in = "claygent_1") =>
+    found_in === NO_FINDER ? { type: "email", value } : { type: "email", value, found_in };
+  const CELL_FINDERS = ["claygent_1", "claygent_2", "aiark", null, NO_FINDER];
+  const pastCap = CELL_FINDERS.map((_, i) => at("site", `past-cap${i + 1}`));
+  const contactOne = at("site", "contact-one");
+  const cellOwn = await run({
+    site: [A, contactOne, ...pastCap, pastCap[2].toUpperCase()], held: leadsOf([A, contactOne, ...pastCap]),
+    own: { email: A, held: false, found_by: "claygent_1" }, contacts: [{ email: contactOne, found_by: "claygent_1" }],
+    cells: [{ value: { urlsAndEmails: [item(A), item(contactOne), ...pastCap.map((e, i) => item(i === 1 ? ` ${e.toUpperCase()} ` : e, CELL_FINDERS[i]))] } }],
+  });
+  check("R1d: every address the row's own C#34 cell lists is its own too, not only those its summary and contacts carry (found by claygent_1, claygent_2 or aiark, or by none named, in any case): left out before the addresses are asked about, however many other rows carry them, and the note counts them with the summary's and the contacts'",
+    C34_SPEC?.key === "extract_urls_and_emails_from_text" && C34_SPEC.action === "find_emails_in_text" &&
+      cellOwn.r.status === "empty" && cellOwn.r.value === undefined && same(cellOwn.seen.own, ["41"]) && same(cellOwn.seen.contacts, ["41"]) &&
+      same(cellOwn.seen.cells, ["41"]) && cellOwn.seen.asked.length === 1 &&
+      (cellOwn.r.note ?? "").endsWith(`; general inboxes of other rows at ${SITE} in Springfield, IL (7 are this row's own general emails, not counted)`),
+    JSON.stringify({ key: C34_SPEC?.key, r: cellOwn.r, seen: cellOwn.seen }));
+  const viaDb = at("site", "via-db");
+  const otherCell = at("site", "other-cell");
+  const otherKey = at("site", "other-key");
+  const cellKept = await run({
+    site: [viaDb, otherCell, otherKey], held: leadsOf([viaDb, otherCell, otherKey]),
+    // The other row's cell and the row's other cell come first: a read that left out either half of the key would take them.
+    cells: [
+      { row_id: 77, value: { urlsAndEmails: [item(otherCell)] } },
+      { column_key: "email_extraction_claygent", value: { urlsAndEmails: [item(otherKey)] } },
+      { value: { urlsAndEmails: [item(viaDb, "database")] } },
+    ],
+  });
+  check("... an address the row's C#34 cell says the database supplied (held_email's, as H's is) is not its own, nor one only another row's C#34 cell or another of the row's cells lists: all asked about, and a lead among them holds the row",
+    cellKept.r.value?.email === otherCell && cellKept.r.value.matched_on === SITE_INBOX_LABEL && same(cellKept.seen.cells, ["41"]) &&
+      same(cellKept.seen.asked.at(-1), [viaDb, otherCell, otherKey].sort()),
+    JSON.stringify({ r: cellKept.r.value ?? null, seen: cellKept.seen }));
+  const SHAPES = {
+    "no cell": null, "no value": [{ value: null }], "a text": [{ value: A }], "a number": [{ value: 7 }], "a list of items": [{ value: [item(A)] }],
+    "urlsAndEmails as text": [{ value: { urlsAndEmails: A } }], "urlsAndEmails as one item": [{ value: { urlsAndEmails: item(A) } }],
+    "another key": [{ value: { emails: [item(A)] } }],
+    "items of other shapes": [{ value: { urlsAndEmails: [null, 7, A, [A], { value: 7 }, { value: [A] }, { found_in: "claygent_1" }, { email: A, found_in: "claygent_1" }] } }],
+  };
+  const shapes = [];
+  for (const [what, cells] of Object.entries(SHAPES)) {
+    const x = await run({ site: [A], held: { [A]: lead1 }, ...(cells ? { cells } : {}) });
+    shapes.push({ what, email: x.r.value?.email ?? null, matched: x.r.value?.matched_on ?? null, note: x.r.note, cells: x.seen.cells, asked: x.seen.asked.at(-1) });
+  }
+  const oneGood = await run({ site: [A, L], held: { [A]: lead1, [L]: { lead_id: randomUUID() } }, cells: [{ value: { urlsAndEmails: [null, { value: 7 }, item(A)] } }] });
+  check("... a C#34 cell of another shape, or none, lists nothing and is no failure: the row is held as without it, the cell read and no lookup skipped; an item of another shape beside a good one leaves out the good one's address alone",
+    shapes.length === 9 && shapes.every((x) => x.email === A && x.matched === SITE_INBOX_LABEL && same(x.cells, ["41"]) && same(x.asked, [A]) && !/skipped/.test(x.note ?? "")) &&
+      oneGood.r.value?.email === L && same(oneGood.seen.cells, ["41"]) && same(oneGood.seen.asked.at(-1), [L]),
+    JSON.stringify({ shapes: shapes.filter((x) => x.email !== A || !same(x.cells, ["41"])), oneGood: { r: oneGood.r.value ?? null, seen: oneGood.seen } }));
+  const lastOne = at("site", "last-one");
+  const contactsOnly = await run({
+    site: [A, lastOne], held: leadsOf([A, lastOne]), own: { email: A, held: false, found_by: "claygent_1" }, contacts: [{ email: lastOne, found_by: "claygent_1" }],
+    cells: [{ value: { urlsAndEmails: [item(A), item(lastOne)] } }],
+  });
+  check("... the C#34 cell is read, by the row's id, last and only while the summary and the contacts leave an address to ask about: not when the summary's or the contacts' were the last ones, nor when nothing or only known addresses were read, nor for a row with no id",
+    same(cellOwn.seen.cells, ["41"]) && summaryOnly.seen.cells.length === 0 && same(contactsOnly.seen.contacts, ["41"]) && contactsOnly.seen.cells.length === 0 &&
+      contactsOnly.r.status === "empty" && nothingRead.seen.cells.length === 0 && onlyKnown.seen.cells.length === 0 && noId.seen.cells.length === 0,
+    JSON.stringify({ summaryOnly: summaryOnly.seen, contactsOnly: contactsOnly.seen, cells: [nothingRead.seen.cells, onlyKnown.seen.cells, noId.seen.cells] }));
+
+  // F1: each failure of the lookup leaves the answer of the other two, with a note.
+  const failures = [
+    ["the lists", "zqx made-up lists failure", { site: [A], held: { [A]: lead1 } }, { keyLists: async () => { throw new Error("zqx made-up lists failure"); } }],
+    ["the index check", "zqx made-up catalogue failure", { site: [A], held: { [A]: lead1 }, indexFails: "zqx made-up catalogue failure" }, null],
+    ["the read", "canceling statement due to statement timeout", { site: [A], held: { [A]: lead1 }, readFails: "canceling statement due to statement timeout" }, null],
+    ["the row's own summary", "zqx made-up summary failure", { site: [A], held: { [A]: lead1 }, ownFails: "zqx made-up summary failure" }, null],
+    ["the addresses' lookup", "zqx made-up lookup failure", { site: [A], held: { [A]: lead1 }, askFails: "zqx made-up lookup failure" }, null],
+  ];
+  const kept = [];
+  const roleBounced = bounced();
+  for (const base of [{}, { held: { [role]: roleBounced } }]) {
+    const today = await run({ ...base, site: [A], held: { ...base.held, [A]: lead1 }, index: false });
+    for (const [what, why, world, deps] of failures) {
+      if (deps) setSameSiteDeps(deps);
+      const x = await run({ ...world, held: { ...world.held, ...base.held } });
+      setSameSiteDeps(countedLists);
+      kept.push({ what, today: today.r.status, ok: x.r.status === today.r.status && same(x.r.value, today.r.value) && x.r.display === today.r.display &&
+        x.r.note === `${today.r.note}; domain lookup skipped: ${why}` && !x.r.retryable });
+    }
+  }
+  check("F1: the lists, the index check, the read, the row's own summary or the addresses' lookup failing gives today's answer (nothing held, or a bounced role address), with \"domain lookup skipped: <why>\" in the note, never an error",
+    kept.length === 10 && kept.every((k) => k.ok), JSON.stringify(kept));
+
+  // ... and through the engine, strict as a template table is: no error cell, nothing retried, the people side as today.
+  const chainKeys = ["held_email", "held_usable", "never_contact", "safe_to_run"];
+  const chain = [
+    ...["domain", "company", "use_city", "use_state", "office", "passes_filters"].map((key) => ({ key, name: key, kind: "input", phase: 1 })),
+    ...chainKeys.map((k) => cols.find((c) => c.key === k)),
+    { key: "people_gate", name: "The people side's shared clause (stand-in)", kind: "formula", phase: 1, formula: "{{passes_filters}} && !{{never_contact}} && {{safe_to_run}}" },
+  ];
+  const chainRun = async (world, deps = null) => {
+    resetSameSiteInboxes();
+    if (deps) setSameSiteDeps(deps);
+    const put = new Map();
+    const cells = new Map(Object.entries({ domain: IN.domain, company: IN.company, use_city: IN.city, use_state: IN.state, office: { office: { country: "US" } }, passes_filters: true })
+      .map(([k, v]) => [k, { status: "done", value: v }]));
+    try {
+      const out = await runRow({ row: { id: 41, created_at: new Date().toISOString(), run_force: [] }, table: { template: "companies_v2", client_tag: G }, columns: chain, cells, env: {}, db: heldDb(world), hooks: { changed: (k, c) => put.set(k, c) } });
+      return { errors: out.errors, retryable: out.retryable ?? null, cells: Object.fromEntries([...chainKeys, "people_gate"].map((k) => [k, { status: put.get(k)?.status, value: put.get(k)?.value ?? null }])), note: put.get("held_email")?.note };
+    } finally {
+      setSameSiteDeps(countedLists);
+    }
+  };
+  const todayChain = await chainRun({ site: [A], held: { [A]: lead1 }, index: false });
+  const engineRuns = [];
+  for (const [what, why, world, deps] of failures) engineRuns.push({ what, why, ...(await chainRun(world, deps)) });
+  check("... and through the engine in strict mode: no error cell, nothing retried, never_contact, C#13 and the people side's clause exactly as without the lookup",
+    todayChain.errors === 0 && todayChain.cells.never_contact.value === false && todayChain.cells.safe_to_run.value === true && todayChain.cells.people_gate.value === true &&
+      engineRuns.every((x) => x.errors === 0 && x.retryable === null && same(x.cells, todayChain.cells) && x.note === `${todayChain.note}; domain lookup skipped: ${x.why}`),
+    JSON.stringify({ todayChain, engineRuns }));
+  // R1c: the read of the row's own contacts failing is kept to a note the same way, by the action and through the engine.
+  const contactsFailure = "zqx made-up contacts failure";
+  const contactsKept = [];
+  for (const base of [{}, { held: { [role]: roleBounced } }]) {
+    const today = await run({ ...base, site: [A], held: { ...base.held, [A]: lead1 }, index: false });
+    const x = await run({ ...base, site: [A], held: { ...base.held, [A]: lead1 }, contactsFails: contactsFailure });
+    contactsKept.push({ today: today.r.status, read: x.seen.contacts.length, ok: x.r.status === today.r.status && same(x.r.value, today.r.value) &&
+      x.r.display === today.r.display && x.r.note === `${today.r.note}; domain lookup skipped: ${contactsFailure}` && !x.r.retryable });
+  }
+  const contactsChain = await chainRun({ site: [A], held: { [A]: lead1 }, contactsFails: contactsFailure });
+  check("F1 (R1c): the read of the row's own contacts failing gives today's answer too (nothing held, or a bounced role address), with \"domain lookup skipped: <why>\" in the note, never an error; and through the engine in strict mode no error cell, nothing retried, the people side's clause as without the lookup",
+    contactsKept.length === 2 && contactsKept.every((k) => k.ok && k.read === 1) && contactsChain.errors === 0 && contactsChain.retryable === null &&
+      same(contactsChain.cells, todayChain.cells) && contactsChain.note === `${todayChain.note}; domain lookup skipped: ${contactsFailure}`,
+    JSON.stringify({ contactsKept, contactsChain }));
+  // R1d: so is the read of the row's own C#34 cell failing.
+  const cellFailure = "zqx made-up cell failure";
+  const cellReadKept = [];
+  for (const base of [{}, { held: { [role]: roleBounced } }]) {
+    const today = await run({ ...base, site: [A], held: { ...base.held, [A]: lead1 }, index: false });
+    const x = await run({ ...base, site: [A], held: { ...base.held, [A]: lead1 }, cellsFails: cellFailure });
+    cellReadKept.push({ today: today.r.status, read: x.seen.cells.length, ok: x.r.status === today.r.status && same(x.r.value, today.r.value) &&
+      x.r.display === today.r.display && x.r.note === `${today.r.note}; domain lookup skipped: ${cellFailure}` && !x.r.retryable });
+  }
+  const cellChain = await chainRun({ site: [A], held: { [A]: lead1 }, cellsFails: cellFailure });
+  check("F1 (R1d): the read of the row's own C#34 cell failing gives today's answer too (nothing held, or a bounced role address), with \"domain lookup skipped: <why>\" in the note, never an error; and through the engine in strict mode no error cell, nothing retried, the people side's clause as without the lookup",
+    cellReadKept.length === 2 && cellReadKept.every((k) => k.ok && k.read === 1) && cellChain.errors === 0 && cellChain.retryable === null &&
+      same(cellChain.cells, todayChain.cells) && cellChain.note === `${todayChain.note}; domain lookup skipped: ${cellFailure}`,
+    JSON.stringify({ cellReadKept, cellChain }));
+
+  // never_contact can't change: every combination of what the role addresses, the same-company leads and the website find,
+  // with the first address found at the website this row's own find (R1: left out there) or not.
+  const ROLE_FINDS = { none: null, lead: { lead_id: randomUUID() }, copy: { in_bison: true }, bounced: bounced(), listed: { listed: true }, suppressed: { lead_id: randomUUID(), is_suppressed: true } };
+  const COMPANY_FINDS = { none: null, lead: {}, bounced: { is_bounced: true, bounce_type: "hard" }, listed: { listed: true } };
+  const SITE_FINDS = {
+    none: [], lead: [[A, lead1]], bounced: [[B, bounced()]], listed: [[N, { listed: true }]], suppressed: [[S, { lead_id: randomUUID(), is_suppressed: true }]],
+    "bounced and suppressed": [[B2, { ...bounced(), is_suppressed: true }]], copy: [[E, { in_bison: true }]], "listed and a lead": [[N, { listed: true }], [A, lead1]],
+  };
+  let combos = 0;
+  const broke = [];
+  let ownDropped = 0;
+  for (const [r, rf] of Object.entries(ROLE_FINDS)) {
+    for (const [c, cf] of Object.entries(COMPANY_FINDS)) {
+      for (const [s, sf] of Object.entries(SITE_FINDS)) {
+        for (const ownFind of [false, true]) {
+          const held = Object.fromEntries([...(rf ? [[role, rf]] : []), ...sf]);
+          const own = ownFind && sf.length ? { own: { email: sf[0][0], held: false, found_by: "claygent_1" } } : {};
+          const world = { site: sf.map(([e]) => e), held, company: cf ? [leadRow(C, cf)] : [], ...own };
+          const on = await run(world);
+          const off = await run({ ...world, index: false });
+          combos++;
+          if (/this row's own general email, not counted/.test(on.r.note ?? "")) ownDropped++;
+          const nc = (x) => x.r.value?.never_contact === true;
+          // A row held (usable) or stopped today keeps its whole answer; only nothing held, or a bounced address, may change.
+          const settled = off.r.status === "done" && off.r.value.bounced !== true;
+          if (nc(on) !== nc(off) || (settled && !(same(on.r.value, off.r.value) && on.r.display === off.r.display && on.seen.reads.length === 0))) {
+            broke.push({ r, c, s, ownFind, on: on.r.value ?? null, off: off.r.value ?? null });
+          }
+        }
+      }
+    }
+  }
+  check(`never_contact is the same with the lookup as without it in all ${combos} combinations of what the three lookups find (the row's own find among them in ${ownDropped}), and a row held or stopped today keeps its whole answer`,
+    combos === 384 && ownDropped > 0 && broke.length === 0, JSON.stringify(broke.slice(0, 3)));
+
+  // ── On this database, with 171 built for these checks and taken away after ──
+  const kept171 = await status171(pool);
+  if (kept171.present) console.log(`  (171's index was here before this run, ${kept171.built ? "built" : "INVALID"}: it is left ${kept171.built ? "built" : "dropped"} after)`);
+  const R = company("r1", "Harborview Dental R1");
+  try {
+    await drop171(pool);
+    resetSameSiteInboxes();
+    const noIndex = countingDb();
+    const without = await ACTIONS.held_general_email.run({ inputs: { ...IN, domain: dom("r1") }, row: { id: 0 }, table: { client_tag: G }, db: noIndex });
+    check("without 171's index the check says so (pg_index), and no read is made: the other two lookups answer as before",
+      without.status === "empty" && noIndex.seen.index === 1 && noIndex.seen.reads === 0 && (await siteIndexReady(pool, { maxAgeMs: 0 })) === false,
+      JSON.stringify({ without, seen: noIndex.seen }));
+
+    await apply171(pool);
+    const built = await status171(pool);
+    const timer = countingDb();
+    resetSameSiteInboxes();
+    const first = await siteIndexReady(timer);
+    const second = await siteIndexReady(timer);
+    const realNow = Date.now;
+    let later = false;
+    try {
+      Date.now = () => realNow() + SITE_INDEX_CHECK_MS + 1_000;
+      later = await siteIndexReady(timer);
+    } finally {
+      Date.now = realNow;
+    }
+    resetSameSiteInboxes();
+    check("171 as the file is builds the index the read is written for, valid and ready; the check says so, keeps that 5 minutes, then asks again",
+      built.built && / USING btree \(domain, lower\(btrim\(city\)\), upper\(btrim\(state\)\)\) WHERE \(general_email IS NOT NULL\)$/.test(built.def ?? "") &&
+        first && second && later && timer.seen.index === 2 && SITE_INDEX_CHECK_MS === 300_000,
+      JSON.stringify({ built, first, second, later, seen: timer.seen }));
+
+    // End to end through the worker. G's row found its general email by search; the address became a lead since.
+    plan(R, { first: at("r1", "bookings") });
+    verdicts({ [at("r1", "bookings")]: "safe" });
+    const g1 = await add("r1", R);
+    check("(set-up) G's row found its general email by search; its summary has its website, Springfield and IL",
+      g1.s.listed && g1.s.general_email === at("r1", "bookings") && g1.s.domain === dom("r1") && g1.s.city === "Springfield" && g1.s.state === "IL" && g1.s.found_by === "claygent_1",
+      JSON.stringify(g1.s));
+    await lead(at("r1", "bookings"));
+    await pool.query(`UPDATE enrich_rows SET run_status = 'queued' WHERE id = $1`, [g1.rowId]);
+    const own = await work(g1.rowId, { settings: SETTINGS });
+    check("the row's own general email never counts: worked again once its address is a lead, G's row reads the other rows, finds none, and is searched as before",
+      own.status === "done" && own.values.held_email === undefined && own.cell("held_email")?.note?.endsWith(`; general inboxes of other rows at ${dom("r1")} in Springfield, IL`) === true,
+      own.cell("held_email")?.note);
+    // H's record names the company another way ("..., LLC"), so no answer G paid for is reused: without this lookup it pays.
+    const h1 = await add("r1h", { ...R, id: `cptest-${RUN}-r1h`, summary: { ...R.summary, name: "Harborview Dental R1, LLC" } }, { t: H });
+    const hv = h1.w.values;
+    check("another client's row for the company at that website in Springfield is held by that lead: C#31 and C#32 are not paid for (not even run)",
+      hv.held_email?.email === at("r1", "bookings") && hv.held_email.matched_on === SITE_INBOX_LABEL && hv.held_usable === true && hv.never_contact === false &&
+        hv.safe_to_run === true && h1.w.cell("email_extraction_claygent")?.status === "skipped" && h1.w.cell("email_extraction_claygent_2")?.status === "skipped" &&
+        h1.paid.openai === 0 && h1.paid.reoon === 0 && h1.s.outcome === "Already in the database" && h1.s.held && h1.s.found_by === "database" && !h1.s.never_contact,
+      JSON.stringify({ held: hv.held_email, c31: h1.w.cell("email_extraction_claygent")?.status, paid: h1.paid, outcome: h1.s?.outcome }));
+    // R1: H's summary now carries G's address, held. G worked again (as people runs and Run 2 asks queue done rows) is
+    // not held by its own find through H's copy; H worked again stays held by it.
+    const STEPS = ["held_email", "email_extraction_claygent", "email_extraction_claygent_2", "company_outcome"];
+    const stepsOf = async (rowId) => Object.fromEntries((await all(
+      `SELECT column_key, status, value, input_hash FROM enrich_cells WHERE row_id = $1 AND column_key = ANY($2::text[]) ORDER BY column_key`, [rowId, STEPS]
+    )).map((x) => [x.column_key, { status: x.status, value: x.value, input_hash: x.input_hash }]));
+    const workAgain = async (rowId, t, settings = SETTINGS) => {
+      const before = { s: await summaryOf(rowId), steps: await stepsOf(rowId) };
+      await pool.query(`UPDATE enrich_rows SET run_status = 'queued' WHERE id = $1`, [rowId]);
+      const w = await work(rowId, { settings });
+      const paid = paidOf(w, await drainTag(t, { settings }));
+      return { w, paid, before, after: { s: await summaryOf(rowId), steps: await stepsOf(rowId) } };
+    };
+    const gAgain = await workAgain(g1.rowId, G);
+    const gKept = ["email_extraction_claygent", "email_extraction_claygent_2", "company_outcome"].filter((k) => same(gAgain.after.steps[k], gAgain.before.steps[k]));
+    check("R1: G worked again once H is held by G's address is searched as before, never held by its own find through H's copy: C#31 still done and kept (C#32 and the outcome too), nothing paid, its summary as it was",
+      gAgain.w.status === "done" && gAgain.w.values.held_email === undefined && gAgain.w.values.never_contact === false && gAgain.w.values.safe_to_run === true &&
+        (gAgain.w.cell("held_email")?.note ?? "").endsWith(`; general inboxes of other rows at ${dom("r1")} in Springfield, IL (one is this row's own general email, not counted)`) &&
+        gKept.length === 3 && gAgain.after.steps.email_extraction_claygent?.status === "done" && gAgain.paid.openai + gAgain.paid.reoon + gAgain.paid.probes === 0 &&
+        gAgain.after.s.general_email === at("r1", "bookings") && gAgain.after.s.held === false && gAgain.after.s.found_by === "claygent_1" &&
+        gAgain.after.s.outcome === gAgain.before.s.outcome && gAgain.after.s.listed,
+      JSON.stringify({ held: gAgain.w.values.held_email ?? null, note: gAgain.w.cell("held_email")?.note, kept: gKept, steps: gAgain.after.steps, paid: gAgain.paid,
+        outcome: [gAgain.before.s?.outcome, gAgain.after.s?.outcome] }));
+    const hAgain = await workAgain(h1.rowId, H);
+    check("... and H worked again stays held by that lead (its summary was found by the database, so its address is kept): C#31 and C#32 still not run, nothing paid, its summary as it was",
+      hAgain.w.status === "done" && hAgain.w.values.held_email?.email === at("r1", "bookings") && hAgain.w.values.held_email.matched_on === SITE_INBOX_LABEL &&
+        hAgain.w.values.held_usable === true && hAgain.w.values.never_contact === false && hAgain.after.steps.email_extraction_claygent?.status === "skipped" &&
+        hAgain.after.steps.email_extraction_claygent_2?.status === "skipped" && hAgain.paid.openai + hAgain.paid.reoon + hAgain.paid.probes === 0 &&
+        hAgain.after.s.held && hAgain.after.s.found_by === "database" && hAgain.after.s.outcome === hAgain.before.s.outcome,
+      JSON.stringify({ held: hAgain.w.values.held_email ?? null, steps: hAgain.after.steps, paid: hAgain.paid, outcome: [hAgain.before.s?.outcome, hAgain.after.s?.outcome] }));
+    // R1b: G's own search finds an address that was already a lead (a lead under another company name, and no role
+    // address, so neither older lookup finds it): its General row is "Already in the database", so G's summary is held,
+    // found by that search. H at the same website and town is held by it through G's summary, and G worked again (as
+    // people runs and Run 2 asks queue done rows) is still searched as before, never held by its own find through H's copy.
+    const V = company("v1", "Harborview Dental V1");
+    const X = at("v1", "bookings");
+    await lead(X);
+    plan(V, { first: X });
+    verdicts({ [X]: "safe" });
+    const gv = await add("v1", V);
+    const gvInbox = await one(`SELECT outcome, found_by, held FROM enrich_contacts WHERE company_row_id = $1 AND email = $2`, [gv.rowId, X]);
+    check("(set-up) R1b: G's own search found an address that was already a lead (no role address, nor a lead of G's company): its General row is Already in the database, so G's summary is held, found by that search",
+      gv.w.values.held_email === undefined && gv.w.cell("email_extraction_claygent")?.status === "done" && gvInbox?.outcome === "Already in the database" &&
+        gvInbox.found_by === "claygent_1" && gvInbox.held === true && gv.s.general_email === X && gv.s.held === true && gv.s.found_by === "claygent_1" && gv.s.listed,
+      JSON.stringify({ held: gv.w.values.held_email ?? null, c31: gv.w.cell("email_extraction_claygent")?.status, inbox: gvInbox,
+        s: gv.s && { general_email: gv.s.general_email, held: gv.s.held, found_by: gv.s.found_by, outcome: gv.s.outcome, listed: gv.s.listed } }));
+    const hv1 = await add("v1h", { ...V, id: `cptest-${RUN}-v1h`, summary: { ...V.summary, name: "Harborview Dental V1, LLC" } }, { t: H });
+    check("R1b: another client's row for the company at that website in Springfield is held by that address through G's held summary: C#31 not run, nothing paid, its summary found by the database",
+      hv1.w.values.held_email?.email === X && hv1.w.values.held_email.matched_on === SITE_INBOX_LABEL && hv1.w.values.held_usable === true &&
+        hv1.w.values.never_contact === false && hv1.w.cell("email_extraction_claygent")?.status === "skipped" && hv1.paid.openai + hv1.paid.reoon === 0 &&
+        hv1.s.held && hv1.s.found_by === "database" && hv1.s.general_email === X,
+      JSON.stringify({ held: hv1.w.values.held_email ?? null, c31: hv1.w.cell("email_extraction_claygent")?.status, paid: hv1.paid,
+        s: hv1.s && { general_email: hv1.s.general_email, held: hv1.s.held, found_by: hv1.s.found_by } }));
+    const gvAgain = await workAgain(gv.rowId, G);
+    const gvKept = ["email_extraction_claygent", "email_extraction_claygent_2", "company_outcome"].filter((k) => same(gvAgain.after.steps[k], gvAgain.before.steps[k]));
+    check("R1b: G worked again is searched as before, never held by its own find through H's copy: C#31 still done with its input hash (C#32 and the outcome kept too), nothing paid, its summary as it was",
+      gvAgain.w.status === "done" && gvAgain.w.values.held_email === undefined && gvAgain.w.values.never_contact === false && gvAgain.w.values.safe_to_run === true &&
+        (gvAgain.w.cell("held_email")?.note ?? "").endsWith(`; general inboxes of other rows at ${dom("v1")} in Springfield, IL (one is this row's own general email, not counted)`) &&
+        gvKept.length === 3 && gvAgain.after.steps.email_extraction_claygent?.status === "done" && Boolean(gvAgain.before.steps.email_extraction_claygent?.input_hash) &&
+        gvAgain.paid.openai + gvAgain.paid.reoon + gvAgain.paid.probes === 0 && gvAgain.after.s.general_email === X && gvAgain.after.s.held === true &&
+        gvAgain.after.s.found_by === "claygent_1" && gvAgain.after.s.outcome === gvAgain.before.s.outcome && gvAgain.after.s.listed,
+      JSON.stringify({ held: gvAgain.w.values.held_email ?? null, note: gvAgain.w.cell("held_email")?.note, kept: gvKept, steps: gvAgain.after.steps, paid: gvAgain.paid,
+        outcome: [gvAgain.before.s?.outcome, gvAgain.after.s?.outcome] }));
+    // R1c: G's own search finds two addresses: desk@, approved, which its summary names, and bookings@, already a lead (no
+    // role address, nor a lead of G's company), so held and after desk@ in the summary's order. Another client's row K at
+    // the same website and town finds bookings@ itself, so K's summary carries it (G's summary held K to nothing: desk@ is
+    // no lead). G worked again (as people runs and Run 2 asks queue done rows) is still searched as before, never held by
+    // bookings@, its own find, through K's copy.
+    const MR = company("m1", "Harborview Dental M1");
+    const mDesk = at("m1", "desk");
+    const mBook = at("m1", "bookings");
+    await lead(mBook);
+    plan(MR, { first: `${mDesk}, ${mBook}` });
+    verdicts({ [mDesk]: "safe", [mBook]: "safe" });
+    const gm = await add("m1", MR);
+    const gmInbox = await all(`SELECT email, found_by, outcome, held FROM enrich_contacts WHERE company_row_id = $1 AND kind = 'general' ORDER BY email`, [gm.rowId]);
+    check("(set-up) R1c: G's own search found two addresses: bookings@, already a lead (its General row Already in the database, held), and desk@, approved, the one its summary names (not held, found by that search)",
+      gm.w.values.held_email === undefined && gm.w.cell("email_extraction_claygent")?.status === "done" && gmInbox.length === 2 &&
+        gmInbox[0].email === mBook && gmInbox[0].outcome === "Already in the database" && gmInbox[0].held === true && gmInbox[0].found_by === "claygent_1" &&
+        gmInbox[1].email === mDesk && gmInbox[1].outcome === "Approved" && gmInbox[1].held === false && gmInbox[1].found_by === "claygent_1" &&
+        gm.s.general_email === mDesk && gm.s.held === false && gm.s.found_by === "claygent_1" && gm.s.listed,
+      JSON.stringify({ held: gm.w.values.held_email ?? null, c31: gm.w.cell("email_extraction_claygent")?.status, inbox: gmInbox,
+        s: gm.s && { general_email: gm.s.general_email, held: gm.s.held, found_by: gm.s.found_by, outcome: gm.s.outcome, listed: gm.s.listed } }));
+    const KR = { ...MR, id: `cptest-${RUN}-m1k`, summary: { ...MR.summary, name: "Harborview Dental M1, LLC" } };
+    plan(KR, { first: mBook });
+    const km = await add("m1k", KR, { t: H });
+    check("(set-up) R1c: another client's row K for the company at that website in Springfield found bookings@ itself (searched: G's summary names desk@, no lead): its summary carries bookings@, held, found by that search",
+      km.w.values.held_email === undefined && km.w.cell("email_extraction_claygent")?.status === "done" && km.s.general_email === mBook && km.s.held === true &&
+        km.s.found_by === "claygent_1" && km.s.domain === dom("m1") && km.s.city === "Springfield" && km.s.state === "IL",
+      JSON.stringify({ held: km.w.values.held_email ?? null, c31: km.w.cell("email_extraction_claygent")?.status,
+        s: km.s && { general_email: km.s.general_email, held: km.s.held, found_by: km.s.found_by, domain: km.s.domain, city: km.s.city, state: km.s.state } }));
+    const gmAgain = await workAgain(gm.rowId, G);
+    const gmKept = ["email_extraction_claygent", "email_extraction_claygent_2", "company_outcome"].filter((k) => same(gmAgain.after.steps[k], gmAgain.before.steps[k]));
+    check("R1c: G worked again is searched as before, never held by bookings@ (its own find, though its summary names desk@) through K's copy: C#31 still done with its input hash (C#32 and the outcome kept too), nothing paid, its summary as it was",
+      gmAgain.w.status === "done" && gmAgain.w.values.held_email === undefined && gmAgain.w.values.never_contact === false && gmAgain.w.values.safe_to_run === true &&
+        (gmAgain.w.cell("held_email")?.note ?? "").endsWith(`; general inboxes of other rows at ${dom("m1")} in Springfield, IL (one is this row's own general email, not counted)`) &&
+        gmKept.length === 3 && gmAgain.after.steps.email_extraction_claygent?.status === "done" && Boolean(gmAgain.before.steps.email_extraction_claygent?.input_hash) &&
+        gmAgain.paid.openai + gmAgain.paid.reoon + gmAgain.paid.probes === 0 && gmAgain.after.s.general_email === mDesk && gmAgain.after.s.held === false &&
+        gmAgain.after.s.found_by === "claygent_1" && gmAgain.after.s.outcome === gmAgain.before.s.outcome && gmAgain.after.s.listed,
+      JSON.stringify({ held: gmAgain.w.values.held_email ?? null, note: gmAgain.w.cell("held_email")?.note, kept: gmKept, steps: gmAgain.after.steps, paid: gmAgain.paid,
+        outcome: [gmAgain.before.s?.outcome, gmAgain.after.s?.outcome] }));
+    // R1d: nor is every address a search found a contact. C#36 writes at most company_pipeline.inboxes_per_company of
+    // C#34's addresses as General rows (5 unless set) and only counts the rest. G's search finds one more than the cap,
+    // bookings@ last (already a lead; no role address, nor a lead of G's company), so no General row, contact or summary
+    // of G's ever carries it. Another client's row K at the same website and town finds bookings@ itself, so K's summary
+    // carries it. G worked again (as people runs and Run 2 asks queue done rows) is still searched as before, never held
+    // by bookings@, its own find, through K's copy: G's own C#34 cell lists it. With the cap at 5 and six found, and at 1
+    // and two found.
+    const pastTheCap = async (slug, name, others, settings) => {
+      const CR = company(slug, name);
+      const book = at(slug, "bookings");
+      const finds = [...others.map((l) => at(slug, l)), book];
+      const cap = settings.company_pipeline.inboxes_per_company;
+      await lead(book);
+      plan(CR, { first: finds.join(", ") });
+      verdicts(Object.fromEntries(finds.map((e) => [e, "safe"])));
+      const g = await add(slug, CR, { settings });
+      const listed = (g.w.cell("extract_urls_and_emails_from_text")?.value?.urlsAndEmails ?? []).map((x) => `${x.value} ${x.found_in}`);
+      const wrote = g.w.cell("general_email_write_to");
+      const inbox = await all(`SELECT email FROM enrich_contacts WHERE (company_row_id = $1 OR moved_from = $1) AND kind = 'general' ORDER BY email`, [g.rowId]);
+      const firstCap = cap === 1 ? "the first as a General row" : `the first ${cap} as General rows`;
+      check(`(set-up) R1d, the cap at ${cap}: G's search found ${finds.length} addresses, bookings@ last (already a lead): its C#34 cell lists them all, found by that search; C#36 wrote ${firstCap} and only counted bookings@, so no contact or summary of G's carries it`,
+        finds.length === cap + 1 && g.w.values.held_email === undefined && g.w.cell("email_extraction_claygent")?.status === "done" &&
+          same(listed, finds.map((e) => `${e} claygent_1`)) && wrote?.value?.written === cap && wrote.value.capped === 1 &&
+          (wrote.note ?? "").endsWith(`1 more left out by the cap of ${cap} a company`) && same(inbox.map((c) => c.email), finds.slice(0, cap).sort()) &&
+          g.s.general_email !== book && finds.includes(g.s.general_email) && g.s.held === false && g.s.found_by === "claygent_1" && g.s.listed,
+        JSON.stringify({ held: g.w.values.held_email ?? null, listed, wrote: wrote && { value: wrote.value, note: wrote.note }, inbox: inbox.map((c) => c.email),
+          s: g.s && { general_email: g.s.general_email, held: g.s.held, found_by: g.s.found_by, listed: g.s.listed } }));
+      const KR = { ...CR, id: `cptest-${RUN}-${slug}k`, summary: { ...CR.summary, name: `${name}, LLC` } };
+      plan(KR, { first: book });
+      const k = await add(`${slug}k`, KR, { t: H, settings });
+      check(`(set-up) R1d, the cap at ${cap}: another client's row K for the company at that website in Springfield found bookings@ itself: its summary carries it, held, found by that search`,
+        k.w.values.held_email === undefined && k.w.cell("email_extraction_claygent")?.status === "done" && k.s.general_email === book && k.s.held === true &&
+          k.s.found_by === "claygent_1" && k.s.domain === dom(slug) && k.s.city === "Springfield" && k.s.state === "IL",
+        JSON.stringify({ held: k.w.values.held_email ?? null, c31: k.w.cell("email_extraction_claygent")?.status,
+          s: k.s && { general_email: k.s.general_email, held: k.s.held, found_by: k.s.found_by, domain: k.s.domain, city: k.s.city, state: k.s.state } }));
+      const again = await workAgain(g.rowId, G, settings);
+      const kept = ["email_extraction_claygent", "email_extraction_claygent_2", "company_outcome"].filter((x) => same(again.after.steps[x], again.before.steps[x]));
+      check(`R1d, the cap at ${cap}: G worked again is searched as before, never held by bookings@ (its own find, past the cap) through K's copy: C#31 still done with its input hash (C#32 and the outcome kept too), nothing paid, its summary as it was`,
+        again.w.status === "done" && again.w.values.held_email === undefined && again.w.values.never_contact === false && again.w.values.safe_to_run === true &&
+          (again.w.cell("held_email")?.note ?? "").endsWith(`; general inboxes of other rows at ${dom(slug)} in Springfield, IL (one is this row's own general email, not counted)`) &&
+          kept.length === 3 && again.after.steps.email_extraction_claygent?.status === "done" && Boolean(again.before.steps.email_extraction_claygent?.input_hash) &&
+          again.paid.openai + again.paid.reoon + again.paid.probes === 0 && again.after.s.general_email === again.before.s.general_email && again.after.s.held === false &&
+          again.after.s.found_by === "claygent_1" && again.after.s.outcome === again.before.s.outcome && again.after.s.listed,
+        JSON.stringify({ held: again.w.values.held_email ?? null, note: again.w.cell("held_email")?.note, kept, steps: again.after.steps, paid: again.paid,
+          outcome: [again.before.s?.outcome, again.after.s?.outcome] }));
+    };
+    await pastTheCap("cap5", "Harborview Dental Cap5", ["frontline", "desk", "care", "smile", "team.dental"], SETTINGS);
+    await pastTheCap("cap1", "Harborview Dental Cap1", ["desk"], { ...SETTINGS, company_pipeline: { ...SETTINGS.company_pipeline, inboxes_per_company: 1 } });
+    // R1d, the other window: a General row has no contact until it is worked, and G's summary names no address until one
+    // is. G's search finds desk@ and bookings@ (already a lead), C#36 writes both, and neither is worked yet when another
+    // client's row K at the same website and town finds bookings@ itself. G worked again meanwhile is still searched as
+    // before: its own C#34 cell lists bookings@.
+    const UR = company("unworked1", "Harborview Dental U1");
+    const uDesk = at("unworked1", "desk");
+    const uBook = at("unworked1", "bookings");
+    await lead(uBook);
+    plan(UR, { first: `${uDesk}, ${uBook}` });
+    verdicts({ [uDesk]: "safe", [uBook]: "safe" });
+    const uRow = await addRow(pipelineTables[G].companies, UR, G);
+    const u1 = await work(uRow, { settings: SETTINGS });
+    const unworked = async () => ({
+      rows: (await all(`SELECT row_key, run_status FROM enrich_rows WHERE table_id = $1 AND starts_with(row_key, $2) ORDER BY row_key`, [pipelineTables[G].inboxes, `w:${uRow}:`]))
+        .map((r) => `${r.row_key.slice(`w:${uRow}:`.length)} ${r.run_status}`),
+      contacts: (await one(`SELECT count(*)::int AS n FROM enrich_contacts WHERE company_row_id = $1 OR moved_from = $1`, [uRow])).n,
+      summary: (await summaryOf(uRow))?.general_email ?? null,
+    });
+    const u1Left = await unworked();
+    check("(set-up) R1d: G's search found desk@ and bookings@ (already a lead), and C#36 wrote both as General rows, not worked yet: no contact, and its summary names no general email",
+      u1.status === "done" && u1.values.held_email === undefined && u1.cell("email_extraction_claygent")?.status === "done" && u1.cell("general_email_write_to")?.value?.written === 2 &&
+        same(u1Left.rows, [`${uBook} queued`, `${uDesk} queued`]) && u1Left.contacts === 0 && u1Left.summary === null,
+      JSON.stringify({ held: u1.values.held_email ?? null, wrote: u1.cell("general_email_write_to")?.value ?? null, left: u1Left }));
+    const KU = { ...UR, id: `cptest-${RUN}-unworked1k`, summary: { ...UR.summary, name: "Harborview Dental U1, LLC" } };
+    plan(KU, { first: uBook });
+    const uk = await add("unworked1k", KU, { t: H });
+    check("(set-up) R1d: meanwhile another client's row K for the company at that website in Springfield found bookings@ itself: its summary carries it, held, found by that search",
+      uk.w.values.held_email === undefined && uk.w.cell("email_extraction_claygent")?.status === "done" && uk.s.general_email === uBook && uk.s.held === true &&
+        uk.s.found_by === "claygent_1" && uk.s.domain === dom("unworked1") && uk.s.city === "Springfield" && uk.s.state === "IL",
+      JSON.stringify({ held: uk.w.values.held_email ?? null, c31: uk.w.cell("email_extraction_claygent")?.status,
+        s: uk.s && { general_email: uk.s.general_email, held: uk.s.held, found_by: uk.s.found_by, domain: uk.s.domain, city: uk.s.city, state: uk.s.state } }));
+    const uBefore = await stepsOf(uRow);
+    await pool.query(`UPDATE enrich_rows SET run_status = 'queued' WHERE id = $1`, [uRow]);
+    const u2 = await work(uRow, { settings: SETTINGS });
+    const uAfter = await stepsOf(uRow);
+    const u2Left = await unworked();
+    const uKept = ["email_extraction_claygent", "email_extraction_claygent_2", "company_outcome"].filter((x) => same(uAfter[x], uBefore[x]));
+    check("R1d: G worked again while its General rows are still not worked (no contact, and its summary names none) is searched as before, never held by bookings@ (its own find) through K's copy: C#31 still done with its input hash (C#32 and the outcome kept too), nothing paid",
+      u2.status === "done" && u2.values.held_email === undefined && u2.values.never_contact === false && u2.values.safe_to_run === true &&
+        (u2.cell("held_email")?.note ?? "").endsWith(`; general inboxes of other rows at ${dom("unworked1")} in Springfield, IL (one is this row's own general email, not counted)`) &&
+        same(u2Left, u1Left) && uKept.length === 3 && uAfter.email_extraction_claygent?.status === "done" && Boolean(uBefore.email_extraction_claygent?.input_hash) &&
+        u2.paid.openai + u2.paid.reoon + u2.paid.probe === 0,
+      JSON.stringify({ held: u2.values.held_email ?? null, note: u2.cell("held_email")?.note, left: u2Left, kept: uKept, steps: uAfter, paid: u2.paid }));
+    await drainTag(G, { settings: SETTINGS });
+    const P = company("r1p", "Harborview Dental R1 Peoria", { hq: PEORIA, website: `https://www.${dom("r1")}`, domain: dom("r1") });
+    const p1 = await add("r1p", P, { t: H });
+    check("the same website in another town (Peoria) does not hold the row: it is searched as before",
+      p1.w.values.held_email === undefined && p1.w.cell("held_email")?.note?.endsWith(`; general inboxes of other rows at ${dom("r1")} in Peoria, IL`) === true &&
+        p1.w.cell("email_extraction_claygent")?.status === "done" && p1.paid.openai >= 1,
+      JSON.stringify({ note: p1.w.cell("held_email")?.note, c31: p1.w.cell("email_extraction_claygent")?.status, paid: p1.paid }));
+    await pool.query(`UPDATE enrich_companies SET city = ' SPRINGFIELD ', state = 'Illinois' WHERE row_id = $1`, [g1.rowId]);
+    const named = await ACTIONS.held_general_email.run({
+      inputs: { domain: `HTTPS://WWW.${dom("r1").toUpperCase()}/`, company: "Zqx Unrelated Name", city: "springfield", state: "il", country: "US" },
+      row: { id: h1.rowId }, table: { client_tag: H }, db: pool,
+    });
+    await pool.query(`UPDATE enrich_companies SET city = 'Springfield', state = 'IL' WHERE row_id = $1`, [g1.rowId]);
+    check("the city and state compare trimmed and in any case, a state written as its name meets its code, and the row's own summary (H's here) is left out",
+      named.value?.email === at("r1", "bookings") && named.value.matched_on === SITE_INBOX_LABEL, JSON.stringify(named));
+
+    // Option B on this database: the address went on the never-contact list after G's row found it.
+    const NR = company("n1", "Harborview Dental N1");
+    plan(NR, { first: at("n1", "frontline") });
+    verdicts({ [at("n1", "frontline")]: "safe" });
+    await add("n1", NR);
+    await pool.query(`INSERT INTO suppressed_emails (email, reason) VALUES ($1, $2)`, [at("n1", "frontline"), SUPPRESS_REASON]);
+    const hn = await add("n1h", { ...NR, id: `cptest-${RUN}-n1h` }, { t: H });
+    const nInbox = await one(`SELECT outcome FROM enrich_contacts WHERE company_row_id = $1 AND email = $2`, [hn.rowId, at("n1", "frontline")]);
+    check("option B: a never-contact address found at the same website and town does not stop the company (never_contact false, C#13 true), and its own General row stops it",
+      hn.w.values.held_email === undefined && / \(1 on the never-contact list, not counted here\)$/.test(hn.w.cell("held_email")?.note ?? "") &&
+        hn.w.values.never_contact === false && hn.w.values.safe_to_run === true && hn.s.never_contact === false && nInbox?.outcome === "On the never-contact list",
+      JSON.stringify({ note: hn.w.cell("held_email")?.note, inbox: nInbox?.outcome, outcome: hn.s?.outcome }));
+    // ... and a lead that bounced since.
+    const BR = company("b1", "Harborview Dental B1");
+    plan(BR, { first: at("b1", "desk") });
+    verdicts({ [at("b1", "desk")]: "safe" });
+    await add("b1", BR);
+    await lead(at("b1", "desk"), { is_bounced: true, bounce_type: "hard" });
+    const checkedBefore = net.verified.length;
+    const hb = await add("b1h", { ...BR, id: `cptest-${RUN}-b1h` }, { t: H });
+    const bInbox = await one(`SELECT outcome FROM enrich_contacts WHERE company_row_id = $1 AND email = $2`, [hb.rowId, at("b1", "desk")]);
+    check("a lead found there that bounced is searched past and excluded: C#31 runs, and the address is Bounced and never checked",
+      hb.w.values.held_email?.bounced === true && hb.w.values.held_email.matched_on === SITE_INBOX_LABEL && same(hb.w.values.held_email.excluded, [at("b1", "desk")]) &&
+        hb.w.values.held_usable === false && hb.w.values.never_contact === false && hb.w.cell("email_extraction_claygent")?.status === "done" &&
+        bInbox?.outcome === "Bounced" && !net.verified.slice(checkedBefore).includes(at("b1", "desk")),
+      JSON.stringify({ held: hb.w.values.held_email, c31: hb.w.cell("email_extraction_claygent")?.status, inbox: bInbox?.outcome }));
+
+    // An INVALID index (a build stopped part way) under 171's name.
+    await drop171(pool);
+    const stopped = await invalid171(pool);
+    const invalid = await status171(pool);
+    resetSameSiteInboxes();
+    const whileInvalid = countingDb();
+    const asToday = await ACTIONS.held_general_email.run({ inputs: { ...IN, domain: dom("r1"), company: "Zqx Unrelated Name" }, row: { id: 0 }, table: { client_tag: H }, db: whileInvalid });
+    check("an INVALID index under 171's name (a build stopped part way): the check says not ready and no read is made, so the row is searched as before",
+      /division by zero/.test(stopped?.message ?? "") && invalid.present && invalid.valid === false && whileInvalid.seen.index === 1 && whileInvalid.seen.reads === 0 && asToday.status === "empty",
+      JSON.stringify({ stopped: stopped?.message, invalid, seen: whileInvalid.seen, asToday }));
+    await apply171(pool);
+    const skipped = await status171(pool);
+    await drop171(pool);
+    await apply171(pool);
+    const rebuilt = await status171(pool);
+    resetSameSiteInboxes();
+    check("... 171 run again over it changes nothing (IF NOT EXISTS), as its note warns; dropped and run again alone, it is built and the check says ready",
+      skipped.present && skipped.valid === false && rebuilt.built && (await siteIndexReady(pool, { maxAgeMs: 0 })), JSON.stringify({ skipped, rebuilt }));
+
+    // F2: the read's plan, on a website with more rows in one town than the read takes (made-up rows, rolled back).
+    const CHAIN = dom("chain");
+    const c = await pool.connect();
+    let matching = 0;
+    let plan171 = null;
+    try {
+      await c.query("BEGIN");
+      await c.query("SET LOCAL statement_timeout = '60s'");
+      await c.query(
+        `WITH r AS (
+           INSERT INTO enrich_rows (table_id, row_key, search_text, run_status)
+           SELECT $1, 'aiark:cptest-chain-' || g, '', 'done' FROM generate_series(1, 2060) g
+           RETURNING id, substring(row_key FROM 'cptest-chain-([0-9]+)')::int AS n)
+         INSERT INTO enrich_companies (row_id, table_id, client_tag, source, outcome, company, domain, city, state, general_email)
+         SELECT r.id, $1, $2, 'AI Ark', 'Has a general email', 'Zqx Chain ' || r.n,
+                CASE WHEN r.n <= 60 THEN $3 ELSE 'site' || (r.n % 1000) || '-' || $4 END,
+                CASE WHEN r.n <= 60 THEN 'Springfield' ELSE 'Town' || (r.n % 40) END, 'IL',
+                CASE WHEN r.n <= 60 OR r.n % 4 = 0 THEN 'desk' || r.n || '@' || $3 END
+           FROM r`,
+        [pipelineTables[G].companies, G, CHAIN, `${RUN}.${TEST_HOST}`]
+      );
+      await c.query("ANALYZE enrich_companies");
+      matching = (await c.query(`SELECT count(*)::int AS n FROM enrich_companies WHERE domain = $1 AND city = 'Springfield' AND general_email IS NOT NULL`, [CHAIN])).rows[0].n;
+      const { rows: [ex] } = await c.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${SITE_INBOX_SQL}`, [CHAIN, "Springfield", "IL", "Illinois", "0"]);
+      plan171 = ex["QUERY PLAN"][0].Plan;
+    } finally {
+      await c.query("ROLLBACK").catch(() => {});
+      c.release();
+    }
+    const scan = plan171?.Plans?.[0];
+    const kinds = [];
+    const walk = (p) => {
+      if (!p) return;
+      kinds.push(p["Node Type"]);
+      for (const x of p.Plans ?? []) walk(x);
+    };
+    walk(plan171);
+    const buffers = (scan?.["Shared Hit Blocks"] ?? 0) + (scan?.["Shared Read Blocks"] ?? 0);
+    check(`F2: EXPLAIN (ANALYZE, BUFFERS) of the read for a website with ${matching} rows in one town: a Limit over an Index Scan of 171's index on all three columns, stopped at ${SITE_INBOX_ROWS} rows (${buffers} buffers)`,
+      matching === 60 && same(kinds, ["Limit", "Index Scan"]) && plan171["Actual Rows"] === SITE_INBOX_ROWS && scan["Index Name"] === SITE_INBOX_INDEX &&
+        scan["Actual Rows"] === SITE_INBOX_ROWS && /\(domain = /.test(scan["Index Cond"]) && /lower\(btrim\(city\)\) = /.test(scan["Index Cond"]) &&
+        /upper\(btrim\(state\)\) = ANY /.test(scan["Index Cond"]) && buffers > 0 && buffers < 20,
+      JSON.stringify({ matching, kinds, limit: plan171?.["Actual Rows"], scan: scan && { index: scan["Index Name"], rows: scan["Actual Rows"], cond: scan["Index Cond"], filter: scan.Filter, buffers } }));
+  } finally {
+    if (kept171.built) await apply171(pool);
+    else await drop171(pool);
+    resetSameSiteInboxes();
+    setSameSiteDeps(null);
+  }
+  const after171 = await status171(pool);
+  check("171's index is left as this run found it (built, or absent)", after171.built === kept171.built && after171.present === kept171.built, JSON.stringify({ kept171, after171 }));
 }
 
 /** C10 (C8): Facebook emails end to end, on made-up companies in Springfield with AnyAPI's stand-in. */

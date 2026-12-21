@@ -568,7 +568,7 @@ const PHASE1 = {
     name: "General inbox in the database", kind: "action", action: "held_general_email", data_type: "json", provider: "Lead database",
     inputs: { domain: "{{domain}}", company: "{{company}}", city: "{{use_city}}", state: "{{use_state}}", country: "{{office}}?.office?.country" },
     run_if: "{{passes_filters}}",
-    description: "Looks for this company's general inbox in the lead database, its copy of Email Bison and the never-contact list: 14 role addresses at its domain (info@, office@ ...), then general-inbox leads at the same company in the same city and state. Never contact stops the company. A bounced address is searched past, and never used.",
+    description: "Looks for this company's general inbox in the lead database, its copy of Email Bison and the never-contact list: 14 role addresses at its domain (info@, office@ ...), then general-inbox leads at the same company in the same city and state. Never contact stops the company. A bounced address is searched past, and never used. When neither finds a usable or never-contact address, a general inbox another row (any client's) at the same website in the same city and state found is used if it is a lead, or searched past if it bounced; one on the never-contact list is not counted there (its General row's own check stops it), nor the address this row found itself. Never for a shared, free-mail or directory website, and only once migration 171's index is built.",
   },
   held_usable: {
     name: "Usable inbox held", kind: "formula", data_type: "boolean",

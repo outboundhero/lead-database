@@ -11,7 +11,9 @@
 //                              itself, its one office, and the notes say so
 //   held_general_email  free   a general inbox for this company the database
 //                              already holds: role addresses at its domain, then
-//                              general-inbox leads at the same company and office
+//                              general-inbox leads at the same company and office,
+//                              then (migration 171) a lead another row at the same
+//                              website in the same town found (same-site-inboxes.mjs)
 //   company_record      free   the "Duplicate of" step (C6, migration 164,
 //                              company-records.mjs): the company's own row, or
 //                              the row this one is a duplicate of
@@ -29,6 +31,7 @@ import { stateHalves } from "../aiark/company-filters.mjs";
 import { companyAsHeld, FREE_MAIL, geoFor, heldAddresses, judgePlace, targetingFor } from "./client-checks.mjs";
 import { COMPANY_RECORD_ACTIONS } from "./company-records.mjs";
 import { bareDomain } from "./domain.mjs";
+import { SITE_INBOX_LABEL, sameSiteInboxes } from "./same-site-inboxes.mjs";
 import { CAP_NOT_SET, CAP_REACHED, spendAllowed, VENDOR_SPEND_KINDS } from "./spend.mjs";
 import { anyApiPauseNow, isAnyApiPauseNote, pauseNote } from "./anyapi.mjs";
 
@@ -176,7 +179,7 @@ export const ROLE_ADDRESSES = [
 // copy) ends the search; a bounced one is searched past and never offered again.
 const heldWeight = (r) => (r.listed || r.is_suppressed ? 0 : r.is_bounced ? 3 : r.lead_id ? 1 : 2);
 
-async function heldGeneralEmail({ inputs, db }) {
+async function heldGeneralEmail({ inputs, row, db }) {
   const domain = bareDomain(inputs.domain);
   const company = companyAsHeld(inputs.company);
   const city = text(inputs.city);
@@ -184,9 +187,10 @@ async function heldGeneralEmail({ inputs, db }) {
   const country = text(inputs.country).toUpperCase();
   const found = [];
   const looked = [];
+  const roles = domain ? ROLE_ADDRESSES.map((l) => `${l}@${domain}`) : [];
   if (domain && !FREE_MAIL.has(domain)) {
     looked.push(`${ROLE_ADDRESSES.length} role addresses at ${domain}`);
-    for (const r of await heldAddresses(db, ROLE_ADDRESSES.map((l) => `${l}@${domain}`))) found.push({ ...r, matched_on: "role address" });
+    for (const r of await heldAddresses(db, roles)) found.push({ ...r, matched_on: "role address" });
   }
   if (company && city && state) {
     const { geo } = await geoFor(db);
@@ -207,8 +211,21 @@ async function heldGeneralEmail({ inputs, db }) {
     );
     for (const r of rows) if (!found.some((f) => f.email === r.email)) found.push({ ...r, matched_on: "general inbox at the company" });
   }
+  // Then a lead another row at the same website in this town found (migration 171, same-site-inboxes.mjs), only while
+  // the two lookups above hold nothing usable and nothing never-contact: a row held today keeps its address, and the
+  // read is spared. Its hits come last, so a tie keeps theirs. It never throws: a failure keeps their answer, and the
+  // note says the lookup was skipped and why.
+  let skipped = null;
+  if (domain && !FREE_MAIL.has(domain) && city && state && found.every((r) => heldWeight(r) === 3)) {
+    const known = new Set(found.map((r) => String(r.email).toLowerCase()));
+    const site = await sameSiteInboxes(db, { domain, city, state, country, rowId: row?.id, known });
+    if (site.looked) looked.push(site.looked);
+    for (const r of site.hits) found.push({ ...r, matched_on: roles.includes(r.email) ? "role address" : SITE_INBOX_LABEL });
+    skipped = site.skipped;
+  }
+  const also = skipped ? `; domain lookup skipped: ${skipped}` : "";
   if (!found.length) {
-    return { status: "empty", note: looked.length ? `Nothing held: ${looked.join("; ")}` : "No domain, and no company with a city and state, to look up" };
+    return { status: "empty", note: `${looked.length ? `Nothing held: ${looked.join("; ")}` : "No domain, and no company with a city and state, to look up"}${also}` };
   }
   const best = found.reduce((a, b) => (heldWeight(b) < heldWeight(a) ? b : a));
   const never = Boolean(best.listed || best.is_suppressed);
@@ -228,7 +245,7 @@ async function heldGeneralEmail({ inputs, db }) {
     : best.is_bounced
       ? `${best.email} bounced${best.bounce_type ? ` (${best.bounce_type})` : ""}: the search goes on without it`
       : `${best.email} is ${best.lead_id ? "already a lead" : "in the copy of Email Bison"} (${best.matched_on}), so nothing is searched for`;
-  return { status: "done", value, display, note };
+  return { status: "done", value, display, note: `${note}${also}` };
 }
 
 // ── Reoon ───────────────────────────────────────────────────────────────────
