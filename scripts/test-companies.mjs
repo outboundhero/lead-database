@@ -66,12 +66,14 @@
 //      left out (R1, 2026-12-22; held or not, by its summary's found_by: R1b;
 //      every address its own general contacts carry, not only its summary's:
 //      R1c; every address its own C#34 cell lists, past C#36's cap or not yet
-//      a contact too, and a cell of another shape lists none: R1d),
-//      never_contact the same in every combination, a lead made from a
-//      Facebook address taken back (the C8 fix's H1) left out of the two
-//      lookups before the third is decided on and of the third's hits too, and
-//      each failure kept to a note (through the engine too), the read of those
-//      leads among the hits included; then with 171 built in the test and taken
+//      a contact too, and a cell of another shape lists none: R1d; and, since
+//      2026-12-22, the address its own Facebook check's cell lists, which closes
+//      R1d's Facebook window), never_contact the same in every combination, a
+//      lead made from a Facebook address taken back (the C8 fix's H1) left out
+//      of the two lookups before the third is decided on and of the third's
+//      hits too, and each failure kept to a note (through the engine too), the
+//      read of those leads among the hits included; and the own-finds read's
+//      plan (the primary key); then with 171 built in the test and taken
 //      away after (fixtures/migration-171.mjs): the index check (absent, built,
 //      INVALID, kept 5 minutes), end to end through the worker (a row worked
 //      again once another row is held by its find is searched as before, also
@@ -154,7 +156,8 @@ import { FACEBOOK_COLUMN_KEYS, FACEBOOK_OUTCOMES } from "./lib/enrich/company-te
 import { resetAnyApi } from "./lib/enrich/anyapi.mjs";
 import { FACEBOOK_ACTIONS, SEARCH_OFF_NOTE, setFacebookDeps } from "./lib/enrich/facebook-actions.mjs";
 import {
-  resetSameSiteInboxes, setSameSiteDeps, SITE_INBOX_INDEX, SITE_INBOX_LABEL, SITE_INBOX_ROWS, SITE_INBOX_SQL, SITE_INDEX_CHECK_MS, siteIndexReady,
+  OWN_FINDS_KEYS, OWN_FINDS_SQL, resetSameSiteInboxes, setSameSiteDeps, SITE_INBOX_INDEX, SITE_INBOX_LABEL, SITE_INBOX_ROWS, SITE_INBOX_SQL, SITE_INDEX_CHECK_MS,
+  siteIndexReady,
 } from "./lib/enrich/same-site-inboxes.mjs";
 import { RETRACTED_OUTCOME } from "./lib/enrich/project-contacts.mjs";
 
@@ -2394,6 +2397,62 @@ async function sameSiteChecks({ add, lead, SETTINGS }) {
     same(cellOwn.seen.cells, ["41"]) && summaryOnly.seen.cells.length === 0 && same(contactsOnly.seen.contacts, ["41"]) && contactsOnly.seen.cells.length === 0 &&
       contactsOnly.r.status === "empty" && nothingRead.seen.cells.length === 0 && onlyKnown.seen.cells.length === 0 && noId.seen.cells.length === 0,
     JSON.stringify({ summaryOnly: summaryOnly.seen, contactsOnly: contactsOnly.seen, cells: [nothingRead.seen.cells, onlyKnown.seen.cells, noId.seen.cells] }));
+
+  // R1d's Facebook window (closed 2026-12-22): the address the row's own Facebook check accepted (its facebook_email
+  // cell, in C#36's items' shape, found in facebook) is its own too, from the pass that writes its General row, before
+  // that row is worked and its contact carries it.
+  const fbFind = at("site", "fb-find");
+  const fbOther = at("site", "fb-other");
+  const fbCell = (/** @type {string} */ e) => ({
+    verdict: "email", email: e, page_url: "https://www.facebook.com/zqxfb.site.page/", source: "listing", why: "made up",
+    urlsAndEmails: [{ type: "email", value: e, found_in: "facebook" }], rules: 2,
+  });
+  const fbOwn = await run({ site: [fbFind, L], held: leadsOf([fbFind, L]), cells: [{ column_key: "facebook_email", value: fbCell(fbFind) }] });
+  const bothCells = await run({
+    site: [fbFind, pastCap[0]], held: leadsOf([fbFind, pastCap[0]]),
+    cells: [{ value: { urlsAndEmails: [item(pastCap[0])] } }, { column_key: "facebook_email", value: fbCell(` ${fbFind.toUpperCase()} `) }],
+  });
+  check("R1d's Facebook window: the address the row's own Facebook check accepted (its facebook_email cell, C#36's items' shape, found in facebook) is its own too, left out before the addresses are asked about; C#34's cell and the Facebook check's in one read by the row's id, and the note counts both",
+    same(OWN_FINDS_KEYS, [C34_SPEC?.key, "facebook_email"]) && OWN_FINDS_SQL.endsWith("column_key IN ('extract_urls_and_emails_from_text', 'facebook_email')") &&
+      fbOwn.r.value?.email === L && fbOwn.r.value.matched_on === SITE_INBOX_LABEL && same(fbOwn.seen.cells, ["41"]) && same(fbOwn.seen.asked.at(-1), [L]) &&
+      bothCells.r.status === "empty" && same(bothCells.seen.cells, ["41"]) && bothCells.seen.asked.length === 1 &&
+      (bothCells.r.note ?? "").endsWith(`; general inboxes of other rows at ${SITE} in Springfield, IL (2 are this row's own general emails, not counted)`),
+    JSON.stringify({ keys: OWN_FINDS_KEYS, fbOwn: { r: fbOwn.r.value ?? fbOwn.r, seen: fbOwn.seen }, bothCells: { r: bothCells.r, seen: bothCells.seen } }));
+  const notAccepted = await run({
+    site: [fbFind, fbOther], held: leadsOf([fbFind, fbOther]),
+    cells: [
+      { column_key: "facebook_email", value: { verdict: "rejected", email: fbFind, why: "made up", rules: 2 } },
+      { row_id: 77, column_key: "facebook_email", value: fbCell(fbOther) },
+    ],
+  });
+  check("... a Facebook check that did not accept its page lists nothing (its address is no item), nor does another row's Facebook check: both asked about, and a lead among them holds the row",
+    [fbFind, fbOther].includes(notAccepted.r.value?.email) && notAccepted.r.value.matched_on === SITE_INBOX_LABEL && same(notAccepted.seen.cells, ["41"]) &&
+      same(notAccepted.seen.asked.at(-1), [fbFind, fbOther].sort()),
+    JSON.stringify({ r: notAccepted.r.value ?? notAccepted.r, seen: notAccepted.seen }));
+  // The own-finds read's plan on this database: one row's two keys by enrich_cells' primary key, never a scan.
+  const cellsPk = (await pool.query(`SELECT i.indexrelid::regclass::text AS name FROM pg_index i WHERE i.indrelid = 'public.enrich_cells'::regclass AND i.indisprimary`)).rows[0]?.name ?? null;
+  const pc = await pool.connect();
+  let findsPlan = null;
+  try {
+    await pc.query("BEGIN");
+    await pc.query("SET LOCAL enable_seqscan = off");
+    findsPlan = (await pc.query(`EXPLAIN (FORMAT JSON) ${OWN_FINDS_SQL}`, ["41"])).rows[0]["QUERY PLAN"][0].Plan;
+  } finally {
+    await pc.query("ROLLBACK").catch(() => {});
+    pc.release();
+  }
+  const findsNodes = [];
+  const findsWalk = (/** @type {any} */ n) => {
+    if (!n) return;
+    findsNodes.push(n);
+    for (const x of n.Plans ?? []) findsWalk(x);
+  };
+  findsWalk(findsPlan);
+  const findsIndex = findsNodes.find((n) => n["Index Name"]);
+  check("... the read of the two cells is one read by enrich_cells' primary key: the row's id and both keys in its index condition, no sequential scan",
+    Boolean(cellsPk) && findsIndex?.["Index Name"] === String(cellsPk).replace(/^public\./, "") && /\(row_id = /.test(findsIndex?.["Index Cond"] ?? "") &&
+      /column_key = ANY /.test(findsIndex?.["Index Cond"] ?? "") && !findsNodes.some((n) => n["Node Type"] === "Seq Scan"),
+    JSON.stringify({ cellsPk, nodes: findsNodes.map((n) => ({ node: n["Node Type"], index: n["Index Name"], cond: n["Index Cond"] })) }));
 
   // The C8 fix's H1 beside the third lookup: a lead the promotion of a taken-back Facebook contact made holds nothing.
   const takenAddr = at("site-co", "taken-back");

@@ -44,8 +44,11 @@
 //               the database supplied it (found_by 'database'); and every
 //               address its own C#34 cell lists (enrich_cells, key
 //               extract_urls_and_emails_from_text, find_emails_in_text's
-//               { urlsAndEmails: [{ type, value, found_in }] }) unless the
-//               database supplied it (found_in 'database'). C#36 copies an
+//               { urlsAndEmails: [{ type, value, found_in }] }), or its own
+//               Facebook check's cell lists (key facebook_email, C8: the
+//               address it accepted, in the same shape, found_in 'facebook'; a
+//               page it did not accept lists nothing), unless the database
+//               supplied it (found_in 'database'). C#36 copies an
 //               item's found_in to its General row, a contact's found_by is its
 //               General row's found_in, and relist() writes the summary's
 //               general_email and found_by from one of them, the first usable
@@ -62,9 +65,12 @@
 //               at most company_pipeline.inboxes_per_company of C#34's
 //               addresses as General rows and only counts the rest, and a
 //               General row has no contact until it is worked. C#34's cell
-//               lists them all, and the pass that writes a General row saves
-//               that cell with it (the worker before the write), so the row's
-//               next pass reads the address whether that row is worked or not.
+//               lists them all, and the Facebook check's cell the one address
+//               the Facebook steps accepted (C#36's second compile writes its
+//               General row from that cell, not from C#34's); the pass that
+//               writes a General row saves the cell it was written from with it
+//               (the worker before the write), so the row's next pass reads the
+//               address whether that row is worked or not.
 //               Otherwise row H, held through this lookup by row G's find,
 //               carries that address in its summary (and so does a row that
 //               found one of G's other addresses itself), and G's next pass
@@ -76,23 +82,26 @@
 //               the read, each only while an address is left to ask about: the
 //               summary by its primary key (OWN_INBOX_SQL), then the contacts
 //               through 125's and 164's indexes on enrich_contacts
-//               (OWN_CONTACTS_SQL, a handful of rows), then the C#34 cell by its
-//               primary key (OWN_FINDS_SQL; no cell, or a value of another
+//               (OWN_CONTACTS_SQL, a handful of rows), then the C#34 cell and the
+//               Facebook check's cell in one read by their primary key
+//               (OWN_FINDS_SQL, at most two rows; no cell, or a value of another
 //               shape, lists nothing). The addresses are dropped after the read,
 //               never in it: a filter on them there could carry the scan past
-//               its bound, through the copies. None of the three names, so
-//               still counted: the address the Facebook steps accepted (C8),
-//               from the pass that writes its General row (C#36's second
-//               compile, from facebook_email, not C#34) until that row is
-//               worked, when its contact (found_by facebook) is dropped like
-//               the others; an address only an earlier pass's C#34 listed, once
-//               a later pass rewrote the cell (another answer; a held pass,
-//               which lists the held address alone; a failed or waiting search,
-//               which lists none) and while no contact carries it (one past the
-//               cap never does, another once its General row is worked); and
-//               the addresses a pass wrote after losing its row to another
-//               worker (whose cells it no longer saves), until their General
-//               rows are worked or a later pass's C#34 lists them.
+//               its bound, through the copies. The Facebook check's cell closes
+//               the window C8 left open (review R1d's note): the address the
+//               Facebook steps accepted, from the pass that writes its General
+//               row until that row is worked (when its contact, found_by
+//               facebook, is dropped like the others), was named by none of the
+//               three. None of them names, so still counted: an address only an
+//               earlier pass's C#34 or Facebook check listed, once a later pass
+//               rewrote the cell (another answer; a held pass, which lists the
+//               held address alone; a failed or waiting search, which lists
+//               none; a check that no longer accepts the page, or a pass with
+//               the Facebook steps switched off) and while no contact carries it
+//               (one past the cap never does, another once its General row is
+//               worked); and the addresses a pass wrote after losing its row to
+//               another worker (whose cells it no longer saves), until their
+//               General rows are worked or a later pass's cells list them.
 //   the read    SITE_INBOX_SQL, through 171's index: at most SITE_INBOX_ROWS
 //               rows, with no DISTINCT or sort before its LIMIT, so it stops
 //               there however many rows a website has in a town. It runs only
@@ -100,9 +109,9 @@
 //               asked again every 5 minutes): without it the read would scan
 //               the whole table for every row.
 //   failures    sameSiteInboxes never throws. keyLists, the index check, the
-//               read, the row's own summary, its own contacts, its own C#34 cell
-//               or the addresses' lookup failing gives no hits and says why
-//               (a C#34 cell of another shape is no failure); held_email then
+//               read, the row's own summary, its own contacts, its own C#34 and
+//               Facebook check cells or the addresses' lookup failing gives no
+//               hits and says why (a cell of another shape is no failure); held_email then
 //               gives the other two lookups' answer with "domain lookup
 //               skipped: <why>" in its note. It is not an error, so the
 //               engine's strict mode never carries it into never_contact and
@@ -166,21 +175,26 @@ const OWN_CONTACTS_SQL = `
   UNION ALL
   SELECT email FROM enrich_contacts WHERE moved_from = $1::bigint AND kind = 'general' AND found_by IS DISTINCT FROM 'database'`;
 
-/** C#34's key in the Companies template (company-template-v2.mjs, original-keys.mjs): its cell lists every address the row's searches found. */
-const OWN_FINDS_KEY = "extract_urls_and_emails_from_text";
-
 /**
- * Every address this row's own C#34 cell lists (review R1d): those past C#36's cap, which never become General rows,
- * and those whose General row is not worked yet (see "its own" at the top). enrich_cells' primary key (row_id,
- * column_key), one row at most. $1 this row's id.
+ * The keys of the cells whose value lists addresses this row found itself, in C#36's items' shape ({ urlsAndEmails:
+ * [{ type, value, found_in }] }): C#34's (company-template-v2.mjs, original-keys.mjs: every address the row's email
+ * searches found) and the Facebook check's (C8, facebook-actions.mjs: the address the Facebook steps accepted, found_in
+ * 'facebook', which C#36's second compile writes; a page not accepted lists nothing).
  */
-const OWN_FINDS_SQL = `SELECT value FROM enrich_cells WHERE row_id = $1::bigint AND column_key = '${OWN_FINDS_KEY}'`;
+export const OWN_FINDS_KEYS = Object.freeze(["extract_urls_and_emails_from_text", "facebook_email"]);
 
 /**
- * The addresses a C#34 cell's value lists (pipeline-actions.mjs find_emails_in_text: { urlsAndEmails: [{ type,
- * value, found_in }] }, C#36's items) that the database did not supply: found_in anything but 'database', or none, as
- * a contact's found_by is read. No value, a value of another shape, or an item that is no object with a text value,
- * lists nothing.
+ * Every address this row's own C#34 cell or Facebook check's cell lists (review R1d): those past C#36's cap, which
+ * never become General rows, and those whose General row is not worked yet (see "its own" at the top). enrich_cells'
+ * primary key (row_id, column_key), two rows at most. $1 this row's id.
+ */
+export const OWN_FINDS_SQL = `SELECT value FROM enrich_cells WHERE row_id = $1::bigint AND column_key IN (${OWN_FINDS_KEYS.map((k) => `'${k}'`).join(", ")})`;
+
+/**
+ * The addresses a C#34 or Facebook check cell's value lists (pipeline-actions.mjs find_emails_in_text and
+ * facebook-actions.mjs facebook_email_check: { urlsAndEmails: [{ type, value, found_in }] }, C#36's items) that the
+ * database did not supply: found_in anything but 'database', or none, as a contact's found_by is read. No value, a
+ * value of another shape, or an item that is no object with a text value, lists nothing.
  *
  * @param {any} value
  * @returns {string[]}
@@ -273,8 +287,8 @@ export async function sameSiteInboxes(db, { domain, city, state, country = null,
     const { rows } = await db.query(SITE_INBOX_SQL, [site, town, st, stateName, own]);
     let emails = [...new Set(rows.map((r) => text(r.general_email).toLowerCase()))].filter((e) => e && !known.has(e)).sort();
     // The addresses this row found itself never count, nor any other row's copy of them ("its own" at the top): its
-    // summary's, then its own general contacts', then those its own C#34 cell lists, each read only while something is
-    // left to ask about.
+    // summary's, then its own general contacts', then those its own C#34 cell and Facebook check's cell list, each read
+    // only while something is left to ask about.
     let mine = 0;
     const drop = (/** @type {unknown[]} */ addresses) => {
       const ours = new Set(addresses.map((a) => text(a).toLowerCase()).filter(Boolean));
@@ -291,8 +305,8 @@ export async function sameSiteInboxes(db, { domain, city, state, country = null,
       drop(contacts.map((c) => c.email));
     }
     if (emails.length && own !== "0") {
-      const { rows: [cell] } = await db.query(OWN_FINDS_SQL, [own]);
-      drop(ownFinds(cell?.value));
+      const { rows: cells } = await db.query(OWN_FINDS_SQL, [own]);
+      drop(cells.flatMap((c) => ownFinds(c?.value)));
     }
     const held = /** @type {HeldRow[]} */ (await heldAddresses(db, emails));
     const hits = held.filter((r) => r.lead_id && !r.listed && !r.is_suppressed).sort((a, b) => (a.email < b.email ? -1 : a.email > b.email ? 1 : 0));

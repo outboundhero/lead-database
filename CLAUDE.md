@@ -674,7 +674,7 @@ scripts/backfill-lead-locations.mjs        - Pass 1 and 1b are one 5,000-lead ke
 scripts/test-filter-cache.mjs              - The window, and 113's body vs 170's on made-up leads in one rolled-back transaction (local only)
 ── The held inbox at the same website in the same town (171, 2026-12-21; see "Company pipeline", the held-inbox bullet) ──
 supabase/migrations/171_held_inbox_site_town_idx.sql - The index the lookup reads (domain, city, state, where general_email is set); CONCURRENTLY, run alone
-scripts/lib/enrich/same-site-inboxes.mjs   - held_general_email's third lookup: the bounded read, the index check (every 5 minutes), option B, the row's own finds left out, never throws
+scripts/lib/enrich/same-site-inboxes.mjs   - held_general_email's third lookup: the bounded read, the index check (every 5 minutes), option B, the row's own finds left out (its summary, its contacts, its C#34 and Facebook check cells), never throws
 scripts/fixtures/migration-171.mjs         - apply / drop / status of 171 on the shared local database; test-companies.mjs (C3b) builds and drops it through it
 ```
 
@@ -5265,9 +5265,11 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   those found under it but listed under its own row, C6's `moved_from`) unless the
   database supplied it (`found_by` `database`); and every address its own C#34 cell
   lists (`enrich_cells`, key `extract_urls_and_emails_from_text`, `{ urlsAndEmails:
-  [{ type, value, found_in }] }`) unless the database supplied it (`found_in`
-  `database`; no cell, or a value of another shape, lists nothing). C#36 copies an
-  item's `found_in` to its General row, a contact's `found_by` is its General row's
+  [{ type, value, found_in }] }`), or its own Facebook check's cell lists (key
+  `facebook_email`, C8: the address it accepted, in the same shape, `found_in`
+  `facebook`; a page it did not accept lists nothing), unless the database supplied it
+  (`found_in` `database`; no cell, or a value of another shape, lists nothing). C#36
+  copies an item's `found_in` to its General row, a contact's `found_by` is its General row's
   `found_in`, and `relist()` writes the summary's `general_email` and `found_by` from
   one of them (the first usable general one): C#34 says `database` only for the
   address C#30 gave it, `held_email`'s; any other finder (`claygent_1`, `claygent_2`,
@@ -5278,29 +5280,34 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   find several, and the summary names one. Nor is every address it found a contact:
   C#36 writes at most `company_pipeline.inboxes_per_company` of C#34's addresses as
   General rows (the rest are only counted), and a General row has no contact until it
-  is worked; C#34's cell lists them all, and the pass that writes a General row saves
-  that cell with it (the worker before the write), so the row's next pass reads the
-  address whether that row is worked or not. Each is read only while an address is
-  left to ask about (the summary by its primary key, then the contacts through
-  `enrich_contacts_company_idx` and `enrich_contacts_moved_from_idx`, a handful of
-  rows, then the C#34 cell by its primary key), and the addresses are dropped after
-  the read (never in it, which keeps its bound). Without that, row H held this way by
+  is worked; C#34's cell lists them all, the Facebook check's cell the one address the
+  Facebook steps accepted (C#36's second compile writes its General row from it), and
+  the pass that writes a General row saves the cell it was written from with it (the
+  worker before the write), so the row's next pass reads the address whether that row
+  is worked or not. Each is read only while an address is left to ask about (the
+  summary by its primary key, then the contacts through `enrich_contacts_company_idx`
+  and `enrich_contacts_moved_from_idx`, a handful of rows, then the C#34 and Facebook
+  check cells in one read by their primary key, at most two rows), and the addresses
+  are dropped after the read (never in it, which keeps its bound). Without that, row H
+  held this way by
   row G's find carries the address in its summary (and so does a row that found one
   of G's other addresses itself), and G's next pass (people runs and Run 2 asks queue
   done rows again) would be held by its own find through H's copy: C#31 and C#32
   skipped, the search's cell lost, its outcome rewritten. H's contact and C#34 item
   for that address were found by the database, so they are kept and H's own passes
   stay held; the note says "(one is this row's own general email, not counted)" when
-  one is dropped, "(N are this row's own general emails, not counted)" for more. What
-  none of the three names still counts: the address the Facebook steps accepted (C8),
-  from the pass that writes its General row (C#36's second compile, from
-  `facebook_email`, not C#34) until that row is worked; an address only an earlier
-  pass's C#34 listed, once a later pass rewrote the cell (another answer; a held pass,
-  which lists the held address alone; a failed or waiting search, which lists none)
-  and while no contact carries it (one past the cap never does, another once its
-  General row is worked); and the addresses a pass wrote after losing its row to
-  another worker (whose cells it no longer saves), until their General rows are
-  worked or a later pass's C#34 lists them. The domain is the row's input domain,
+  one is dropped, "(N are this row's own general emails, not counted)" for more. The
+  Facebook check's cell (2026-12-22) closes the window C8 left (R1d's note): the address
+  the Facebook steps accepted, from the pass that writes its General row until that row
+  is worked, was named by none of the others. What none of them names still counts: an
+  address only an earlier pass's C#34 or Facebook check listed, once a later pass
+  rewrote the cell (another answer; a held pass, which lists the held address alone; a
+  failed or waiting search, which lists none; a check that no longer accepts the page,
+  or a pass with the Facebook steps switched off) and while no contact carries it (one
+  past the cap never does, another once its General row is worked); and the addresses a
+  pass wrote after losing its row to another worker (whose cells it no longer saves),
+  until their General rows are worked or a later pass's cells list them. The domain is
+  the row's input domain,
   met against the summaries' (`use_domain` first): the step runs before the website
   chain, which waits on it through `safe_to_run`, so no template input changed. Only
   a site `siteProblem(domain, keyLists)` passes is looked up (never free mail, a fit
@@ -5310,8 +5317,8 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   `upper(btrim(state))`, where `general_email` is set) and stops at 25 rows, and runs
   only while that index is valid and ready (`pg_index`, asked again every 5 minutes).
   Any failure of the lookup (the lists, the index check, the read, the row's own
-  summary, contacts or C#34 cell, the addresses' lookup, the taken-back leads among
-  its hits) is caught: `held_email` keeps
+  summary, contacts or C#34 and Facebook check cells, the addresses' lookup, the
+  taken-back leads among its hits) is caught: `held_email` keeps
   the other two lookups' answer, with "domain lookup skipped: <why>" in its note,
   never an error (strict mode would carry one into `never_contact` and the people
   side). Deploy: 171 alone in the SQL editor and checked (`indisvalid` and
