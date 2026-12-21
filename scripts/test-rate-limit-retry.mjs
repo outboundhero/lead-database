@@ -577,9 +577,24 @@ check("the heartbeat carries OpenAI's latest rate-limit headers and the waits",
 section("R6. AnyAPI (C8, the Facebook steps)");
 const ANYAPI = "api.getanyapi.com";
 const SEARCH_OK = { output: { found: true, data: { results: [] } }, costUsd: 0.00044, replayed: false, source: { name: "Search Lane A" }, resultId: "r1" };
+/**
+ * The settings with company pulls, the Facebook switch and its page searches on for the client (free links first: the
+ * search is held back for a client whose page searches are off).
+ */
+const FB_SETTINGS = settingsFrom([
+  {
+    key: "spend_caps",
+    value: {
+      openai_usd_per_day: { pipeline: 5, fit: 5 },
+      vendor_calls_per_day: { findymail: 100, prospeo: 100, anymail_finder: 100, enrichley: 100, anyapi: 100 },
+    },
+  },
+  { key: "company_pipeline", value: { enabled: true, tags: ["RLTEST_FB"] } },
+  { key: "facebook_emails", value: { enabled: true, tags: ["RLTEST_FB"], search: true } },
+]);
 const fbCtx = (db, extra = {}) => ({
-  inputs: { query: "Zqxfb Shine Cleaning Northfield IL facebook", company: "Zqxfb Shine Cleaning" }, config: {}, env: KEYS, db, settings, row: { id: 9, run_force: [] },
-  column: { key: "facebook_search" }, ...extra,
+  inputs: { query: "Zqxfb Shine Cleaning Northfield IL facebook", company: "Zqxfb Shine Cleaning" }, config: {}, env: KEYS, db, settings: FB_SETTINGS,
+  table: { client_tag: "RLTEST_FB" }, row: { id: 9, run_force: [] }, column: { key: "facebook_search" }, ...extra,
 });
 const search = (c) => FACEBOOK_ACTIONS.anyapi_google_search.run(c);
 

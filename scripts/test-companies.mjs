@@ -86,14 +86,17 @@
 //      (one page read, no search) and a searched page, each address checked in
 //      the General table and the company listed "Found by Facebook page"; the
 //      rejected, no-email and no-page rows with their words; switched off, a
-//      cap of 0, another client's rows reusing the answers; four addresses
+//      cap of 0, another client's rows reusing the answers; free links first
+//      (page searches off, or the key missing: no search and nothing reused for
+//      a row with no free link, its own outcome kept; a Maps listing's page
+//      still read); four addresses
 //      that come out of the General checks exactly as C#36's would; the
 //      Facebook link step's choice between two page reads' records and the
 //      brand-address check reading a General row not yet finished, on this
 //      database's own statements; the chips, the found-by filter, and the
-//      settings sheet's switch and cap (E4), refused while migration 167 is
-//      not applied, and 167 run again from the states a cut-off run leaves
-//      (its check not validated)
+//      settings sheet's switch, its page searches and the cap (E4), refused
+//      while migration 167 is not applied, and 167 run again from the states a
+//      cut-off run leaves (its check not validated)
 //   A11, B15 (P3, 2026-12-12). One list order for company searches: a save
 //      first, the client's company Clay lists second (only while it is on the
 //      "Clay lists in AI Ark searches" switch), the standard lists third; the
@@ -149,7 +152,7 @@ import { apply167, CHECK_125, CHECK_167, status167 } from "./fixtures/migration-
 import { apply171, drop171, invalid171, status171 } from "./fixtures/migration-171.mjs";
 import { FACEBOOK_COLUMN_KEYS, FACEBOOK_OUTCOMES } from "./lib/enrich/company-template-v2.mjs";
 import { resetAnyApi } from "./lib/enrich/anyapi.mjs";
-import { FACEBOOK_ACTIONS, setFacebookDeps } from "./lib/enrich/facebook-actions.mjs";
+import { FACEBOOK_ACTIONS, SEARCH_OFF_NOTE, setFacebookDeps } from "./lib/enrich/facebook-actions.mjs";
 import {
   resetSameSiteInboxes, setSameSiteDeps, SITE_INBOX_INDEX, SITE_INBOX_LABEL, SITE_INBOX_ROWS, SITE_INBOX_SQL, SITE_INDEX_CHECK_MS, siteIndexReady,
 } from "./lib/enrich/same-site-inboxes.mjs";
@@ -212,6 +215,8 @@ function companiesWorld() {
     "zqxfb invalid dental springfield il facebook": [place("Zqxfb Invalid Dental", "zqxfb.invalid.springfield")],
     "zqxfb lead dental springfield il facebook": [place("Zqxfb Lead Dental", "zqxfb.lead.springfield")],
     "zqxfb outlet dental springfield il facebook": [place("Zqxfb Outlet Dental", "zqxfb.outlet.springfield")],
+    // Free links first: a company whose search would find its page, never searched while page searches are off.
+    "zqxfb quiet cleaning springfield il facebook": [place("Zqxfb Quiet Cleaning", "zqxfb.quiet.springfield")],
   });
   Object.assign(w.pages, {
     "slug:zqxfb.listing.cptest": page("Zqxfb Listing Cleaners", { email: fbMail("hello", "listing"), phone: "(217) 555-0100" }),
@@ -223,6 +228,9 @@ function companiesWorld() {
     "slug:zqxfb.invalid.springfield": page("Zqxfb Invalid Dental", { email: fbMail("bad", "invalid"), address: "100 Main St, Springfield, IL 62701" }),
     "slug:zqxfb.lead.springfield": page("Zqxfb Lead Dental", { email: fbMail("lead", "lead"), address: "100 Main St, Springfield, IL 62701" }),
     "slug:zqxfb.outlet.springfield": page("Zqxfb Outlet Dental", { email: fbMail("hello", "outlet"), address: "100 Main St, Springfield, IL 62701" }),
+    "slug:zqxfb.quiet.springfield": page("Zqxfb Quiet Cleaning - Springfield", { email: fbMail("hello", "quiet"), address: "100 Main St, Springfield, IL 62701" }),
+    // A Maps listing's own page, read while page searches are off.
+    "slug:zqxfb.freelink.cptest": page("Zqxfb Freelink Cleaners", { email: fbMail("hello", "freelink"), phone: "(217) 555-0101" }),
   });
   return w;
 }
@@ -2915,11 +2923,12 @@ async function facebookRows({ stored, HIGH, add, rows }) {
   resetAnyApi();
   for (const t of [FBC, FBC2]) pipelineTables[t] = (await ensureTemplateTable(pool, t)).tables;
   const FB_ENV = { ...KEYS, ANYAPI_API_KEY: ANYAPI_TEST_KEY };
-  const fbSettings = ({ cap = 100, tags = [FBC, FBC2] } = {}) =>
+  /** The pipeline's settings with the Facebook switch on for both clients; page searches on unless given (searchKey false: the key left out). */
+  const fbSettings = ({ cap = 100, tags = [FBC, FBC2], search = true, searchKey = true } = {}) =>
     settingsFrom([
       ...stored.filter((r) => !["spend_caps", "facebook_emails"].includes(r.key)),
       { key: "spend_caps", value: { ...HIGH.value, vendor_calls_per_day: { anyapi: cap } } },
-      { key: "facebook_emails", value: { enabled: true, tags } },
+      { key: "facebook_emails", value: { enabled: true, tags, ...(searchKey ? { search } : {}) } },
     ]);
   const ON = fbSettings();
   /** A company of the Facebook client: its row worked, its General rows too; what AnyAPI was asked meanwhile. */
@@ -2996,6 +3005,33 @@ async function facebookRows({ stored, HIGH, add, rows }) {
     other.asked.length === 0 && /^Reused: found for CPTEST_FB on /.test(other.cells.facebook_search?.note ?? "") && /^Reused/.test(other.cells.facebook_page_contact?.note ?? "") &&
       other.inboxes.length === 1 && other.inboxes[0].found_in === "facebook",
     JSON.stringify({ asked: other.asked, note: other.cells.facebook_search?.note, inboxes: other.inboxes }));
+
+  // Free links first (the owner's plan, 2026-12-22): with page searches off (facebook_emails.search false, or the key
+  // left out, as in a row stored before it), a row with no free link is never searched, and no saved or remembered
+  // search is read; a free link's page is still read.
+  const OFF = fbSettings({ search: false });
+  const quiet = await fbAdd("fbq", company("fbq", "Zqxfb Quiet Cleaning", { website: null, domain: null }), { settings: OFF });
+  const quietKeyless = await fbAdd("fbq2", company("fbq2", "Zqxfb Quiet Cleaning", { website: null, domain: null }), { t: FBC2, settings: fbSettings({ searchKey: false }) });
+  check("page searches off (false, or the key missing), a row with no free link: no AnyAPI request, its search skipped ('No free Facebook link ...'), nothing after it run, the row done and not waiting, its own outcome as without the Facebook steps, nothing written to the General table, not listed",
+    [quiet, quietKeyless].every((x) => x.asked.length === 0 && x.cells.facebook_search?.status === "skipped" && x.cells.facebook_search?.note === SEARCH_OFF_NOTE &&
+      ["facebook_page", "facebook_page_contact", "facebook_email", "facebook_email_write_to"].every((k) => x.cells[k]?.status === "skipped") &&
+      x.w.status === "done" && x.inboxes.length === 0 && x.s?.listed === false && !Object.values(FACEBOOK_OUTCOMES).includes(x.s?.outcome) &&
+      x.s?.outcome === x.w.values.company_outcome),
+    JSON.stringify([quiet, quietKeyless].map((x) => ({ asked: x.asked, search: x.cells.facebook_search, status: x.w.status, outcome: x.s?.outcome, own: x.w.values?.company_outcome }))));
+  const cedarOff = await fbAdd("fbco", company("fbco", "Zqxfb Cedar Care", { website: null, domain: null }), { t: FBC2, settings: OFF });
+  check("... and the search the shared memory remembers for the same company and place (worked above with page searches on) is not read either: no page picked or read",
+    cedarOff.asked.length === 0 && cedarOff.cells.facebook_search?.note === SEARCH_OFF_NOTE && cedarOff.cells.facebook_page?.status === "skipped" &&
+      cedarOff.cells.facebook_page_contact?.status === "skipped" && cedarOff.inboxes.length === 0 && cedarOff.w.status === "done",
+    JSON.stringify({ asked: cedarOff.asked, search: cedarOff.cells.facebook_search, page: cedarOff.cells.facebook_page_contact, status: cedarOff.w.status }));
+  const freeRecord = company("fbf", "Zqxfb Freelink Cleaners", { website: fbLink("zqxfb.freelink.cptest"), domain: "listings.example" });
+  verdicts({ [fbMail("hello", "freelink")]: "safe" });
+  // The other client's, so the found-by filter's list of the first client below stays as it was.
+  const freeLink = await fbAdd("fbf", freeRecord, { t: FBC2, settings: OFF, inputs: { ...companyInputs(freeRecord, { source: SOURCE_BOUGHT }), client_tag: FBC2, source: "Google Maps" } });
+  check("page searches off, a Maps listing that links its own page: that page read (the one AnyAPI request), its address checked in the General table and approved, the company listed found by facebook",
+    same(freeLink.asked, ["facebook.page_contact"]) && freeLink.cells.facebook_link?.value?.source === "listing" && freeLink.cells.facebook_search?.note === "Run condition not met" &&
+      freeLink.inboxes.length === 1 && freeLink.inboxes[0].found_in === "facebook" && freeLink.inboxes[0].outcome === "Approved" && freeLink.s?.listed === true &&
+      freeLink.s.found_by === "facebook" && freeLink.w.values.company_outcome === FACEBOOK_OUTCOMES.sent,
+    JSON.stringify({ asked: freeLink.asked, link: freeLink.cells.facebook_link?.value, search: freeLink.cells.facebook_search?.note, inboxes: freeLink.inboxes, s: freeLink.s?.found_by }));
 
   // The same checks as every general email (6): each made-up Facebook address comes out of the General table as the
   // same address written by C#36 would, for a twin company whose email search found it.
@@ -3161,8 +3197,8 @@ async function realWorker() {
       beat.info.keys?.ENRICH_REOON_API_KEY === false && "reoon" in beat.info &&
       beat.info.aiark?.company_slices === 0 && beat.info.optional_keys?.FINDYMAIL_API_KEY === false && typeof beat.info.originals?.default?.total === "number" && typeof beat.info.spend_today?.reoon_checks === "number",
     JSON.stringify(beat?.info ?? null).slice(0, 400));
-  check("... and the Facebook steps (C8): facebook_emails and their rules 2 (facebook_rules_v2, the C8 fix) in its capabilities, no AnyAPI key held, AnyAPI's calls and dollars in spend_today, no pause",
-    beat?.info?.capabilities?.includes("facebook_emails") && beat.info.capabilities.includes("facebook_rules_v2") &&
+  check("... and the Facebook steps (C8): facebook_emails, their rules 2 (facebook_rules_v2, the C8 fix) and the page searches' own switch read (facebook_free_links) in its capabilities, no AnyAPI key held, AnyAPI's calls and dollars in spend_today, no pause",
+    beat?.info?.capabilities?.includes("facebook_emails") && beat.info.capabilities.includes("facebook_rules_v2") && beat.info.capabilities.includes("facebook_free_links") &&
       beat.info.keys?.ANYAPI_API_KEY === false && beat.info.optional_keys?.ANYAPI_API_KEY === false &&
       typeof beat.info.spend_today?.anyapi_calls === "number" && typeof beat.info.spend_today?.anyapi_usd === "number" && beat.info.anyapi?.paused === null,
     JSON.stringify({ caps: beat?.info?.capabilities, keys: beat?.info?.keys, anyapi: beat?.info?.anyapi }));
@@ -3494,9 +3530,10 @@ async function partE(routes, c) {
   // C8: the Facebook emails switch (no row until its first save) and AnyAPI's calls a day, from the sheet.
   const fb0 = await call(settings.GET);
   const fbIn = settingsInputOf(fb0.body.value);
-  check("the route gives the Facebook switch (off, no client) and AnyAPI's calls a day (0 until set), and the sheet sends both back",
-    fb0.body.value?.facebook_emails?.enabled === false && JSON.stringify(fb0.body.value.facebook_emails.tags) === "[]" && fb0.body.value.spend_caps.vendor_calls_per_day.anyapi === 0 &&
-      JSON.stringify(fbIn.facebook_emails) === JSON.stringify({ enabled: false, tags: [] }) && fbIn.spend_caps.vendor_calls_per_day?.anyapi === 0,
+  check("the route gives the Facebook switch (off, no client, page searches off) and AnyAPI's calls a day (0 until set), and the sheet sends both back",
+    fb0.body.value?.facebook_emails?.enabled === false && JSON.stringify(fb0.body.value.facebook_emails.tags) === "[]" && fb0.body.value.facebook_emails.search === false &&
+      fb0.body.value.spend_caps.vendor_calls_per_day.anyapi === 0 &&
+      JSON.stringify(fbIn.facebook_emails) === JSON.stringify({ enabled: false, tags: [], search: false }) && fbIn.spend_caps.vendor_calls_per_day?.anyapi === 0,
     JSON.stringify({ fb: fb0.body.value?.facebook_emails, caps: fb0.body.value?.spend_caps?.vendor_calls_per_day }));
 
   // Migration 167 on this database (the suite runs with it applied): enrich_companies' found-by check set to the
@@ -3536,6 +3573,37 @@ async function partE(routes, c) {
   const fb1 = await call(settings.GET);
   const fbAgain = await call(settings.PUT, { body: { version: fb1.body.version, ...settingsInputOf(fb1.body.value) } });
   check("... a save that leaves them alone writes nothing", fbAgain.status === 200 && fbAgain.body.changes.length === 0, JSON.stringify(fbAgain.body.changes));
+
+  // Free links first: the page searches' own switch on the sheet (off until switched on; a missing key reads off).
+  const fs0 = await call(settings.GET);
+  const fsIn = settingsInputOf(fs0.body.value);
+  T.audits.length = 0;
+  const searchOn = await call(settings.PUT, { body: { version: fs0.body.version, ...fsIn, facebook_emails: { ...fsIn.facebook_emails, tags: [J], search: true } } });
+  const searchRow = await one(`SELECT value FROM enrich_settings WHERE key = 'facebook_emails'`);
+  const searchRead = settingsFrom(await all(`SELECT key, value FROM enrich_settings`));
+  check("free links first: the sheet's \"Facebook page searches\" (off until switched on) saved on: its change listed and in the audit log, the row keeping the switch and its client, and the worker reads it (flagOn facebook_search, for the listed client only)",
+    fs0.body.value?.facebook_emails?.search === false && fsIn.facebook_emails?.search === false && searchOn.status === 200 &&
+      searchOn.body.changes.includes("Facebook page searches off to on") && searchOn.body.changes.includes(`Facebook emails' clients no client to ${J}`) &&
+      T.audits.some((a) => a.action === "enrich_settings" && a.details.includes("Facebook page searches off to on")) &&
+      searchRow?.value?.search === true && searchRow.value.enabled === true && JSON.stringify(searchRow.value.tags) === JSON.stringify([J]) &&
+      searchRead.facebook_emails.search === true && searchRead.flagOn("facebook_search", J) && !searchRead.flagOn("facebook_search", G),
+    JSON.stringify({ changes: searchOn.body.changes ?? searchOn.body, row: searchRow?.value }));
+  const fs1 = await call(settings.GET);
+  const fs1In = settingsInputOf(fs1.body.value);
+  const olderSheet = await call(settings.PUT, { body: { version: fs1.body.version, ...fs1In, facebook_emails: { enabled: fs1In.facebook_emails.enabled, tags: [J, G] } } });
+  const olderRow = await one(`SELECT value FROM enrich_settings WHERE key = 'facebook_emails'`);
+  const fs2 = await call(settings.GET);
+  const fs2In = settingsInputOf(fs2.body.value);
+  const notBool = await call(settings.PUT, { body: { version: fs2.body.version, ...fs2In, facebook_emails: { ...fs2In.facebook_emails, search: "yes" } } });
+  const backOff = await call(settings.PUT, { body: { version: fs2.body.version, ...fs2In, facebook_emails: { ...fs2In.facebook_emails, search: false } } });
+  const offRow = await one(`SELECT value FROM enrich_settings WHERE key = 'facebook_emails'`);
+  check("... a save from a sheet opened before the key (no search sent) keeps it as stored; anything but on or off is refused (400); switched off again, it reads off",
+    olderSheet.status === 200 && olderRow?.value?.search === true && JSON.stringify(olderRow.value.tags) === JSON.stringify([J, G]) &&
+      !olderSheet.body.changes.some((/** @type {string} */ c) => c.startsWith("Facebook page searches")) &&
+      notBool.status === 400 && /Facebook page searches must be on or off\./.test(notBool.body?.error ?? "") &&
+      backOff.status === 200 && backOff.body.changes.includes("Facebook page searches on to off") && offRow?.value?.search === false &&
+      !settingsFrom(await all(`SELECT key, value FROM enrich_settings`)).flagOn("facebook_search", J),
+    JSON.stringify({ olderSheet: olderSheet.body.changes ?? olderSheet.body, olderRow: olderRow?.value, notBool: notBool.body, backOff: backOff.body.changes ?? backOff.body }));
   T.role = "manager";
 }
 
@@ -3579,7 +3647,7 @@ async function fbFoundByChecks(settings, fb0, fbIn) {
     const after = await call(settings.GET);
     check("167 not applied: a save switching Facebook emails on is refused (400, naming migration 167), and nothing is written",
       refused.status === 400 && /^Facebook emails need migration 167 /.test(refused.body?.error ?? "") && after.body.version === fb0.body.version &&
-        JSON.stringify(settingsInputOf(after.body.value).facebook_emails) === JSON.stringify({ enabled: false, tags: [] }),
+        JSON.stringify(settingsInputOf(after.body.value).facebook_emails) === JSON.stringify({ enabled: false, tags: [], search: false }),
       JSON.stringify(refused.body));
     const fromBackOut = await run167();
     const afterBackOut = await status167(pool);

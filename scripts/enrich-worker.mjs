@@ -181,8 +181,11 @@
 // Facebook emails (C8, scripts/lib/enrich/facebook-actions.mjs and anyapi.mjs): for a client on the facebook_emails
 // switch, a company row the email chain wrote no address for has its own location's Facebook page found and read
 // through AnyAPI, within the day's AnyAPI calls (spend_caps.vendor_calls_per_day.anyapi, 0 by default: no call). The
-// heartbeat lists facebook_emails (the recompile's --apply waits for it), AnyAPI's pause when one is in force
-// (info.anyapi.paused: { apis, until, why }) and spend_today's anyapi_calls and anyapi_usd.
+// page is searched for only while the switch's own search key is true (free links first: off, only a link on the
+// place's listing or the company's own site is read, and a row with no such link is never searched). The heartbeat
+// lists facebook_emails (the recompile's --apply waits for it), facebook_rules_v2 and facebook_free_links (the search
+// key read), AnyAPI's pause when one is in force (info.anyapi.paused: { apis, until, why }) and spend_today's
+// anyapi_calls and anyapi_usd.
 //
 // Env: DATABASE_URL (required). OPENAI_API_KEY: optional; without it, the
 // columns that need it show "Needs key" and the row waits.
@@ -235,7 +238,7 @@ import { spentToday } from "./lib/enrich/spend.mjs";
 import { openAiRateLimits } from "./lib/enrich/actions.mjs";
 import { rateLimitWaits } from "./lib/enrich/http.mjs";
 import { anyApiInfo } from "./lib/enrich/anyapi.mjs";
-import { FACEBOOK_CAPABILITY, FACEBOOK_RULES_CAPABILITY } from "./lib/enrich/facebook.mjs";
+import { FACEBOOK_CAPABILITY, FACEBOOK_FREE_LINKS_CAPABILITY, FACEBOOK_RULES_CAPABILITY } from "./lib/enrich/facebook.mjs";
 import { PIPELINE_TEMPLATES, RETIRED_TEMPLATES, variantOfNote } from "./lib/enrich/templates.mjs";
 import { advanceOneRun, runDue } from "./lib/aiark/runs.mjs";
 import { advanceOneCompanyRun, companyRunDue } from "./lib/aiark/company-runs.mjs";
@@ -323,6 +326,10 @@ CAPABILITIES.push(FACEBOOK_CAPABILITY);
 // and takes back a Facebook General row its check no longer accepts; the recompile's and the re-check's --apply refuse
 // while the worker running lacks it.
 CAPABILITIES.push(FACEBOOK_RULES_CAPABILITY);
+// facebook_free_links (free links first, 2026-12-22): this worker reads the page search's own switch
+// (facebook_emails.search, off unless true) and, while it is off, never searches: only a free link's page is read.
+// An older worker searches for every listed client, so C8 is switched on only while the worker running lists it.
+CAPABILITIES.push(FACEBOOK_FREE_LINKS_CAPABILITY);
 // Waiting template rows are looked at again every 5 minutes (it was hourly), so a row waiting on a key or a day's cap
 // runs within minutes of it clearing.
 const SWEEP_WAITING_MS = 5 * 60_000;

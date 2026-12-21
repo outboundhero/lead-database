@@ -48,6 +48,12 @@
 //       instance; rules 2's inputs compiled and read (a row accepted at its
 //       street, another state's page rejected, a local phone with no address),
 //       and a table not yet recompiled judged stricter, never looser
+//   F3b. free links first (facebook_emails.search, the owner's plan of
+//       2026-12-22): the key read (missing, false or any value but true: off),
+//       a row with no free link with page searches off (no request, no saved or
+//       remembered search read, "No free Facebook link", not waiting, its own
+//       outcome), a listing's and a site's link still read, and the search
+//       held back in the action too
 //   F4. the re-check (facebook-recheck.mjs planRow) on made-up rows: unchanged,
 //       taken back (each kind), a new acceptance and --no-new, a wait with
 //       AnyAPI's cap words, a page from memory, rows left, a row no longer
@@ -71,12 +77,12 @@ import {
   ANYAPI_APIS, ANYAPI_PAUSE_MS, anyApiInfo, anyApiPauseNow, anyApiRateLimited, anyApiRun, idempotencyKey, isAnyApiPauseNote, resetAnyApi,
   setAnyApiDeps,
 } from "./lib/enrich/anyapi.mjs";
-import { FACEBOOK_ACTIONS, searchableName, setFacebookDeps } from "./lib/enrich/facebook-actions.mjs";
+import { FACEBOOK_ACTIONS, SEARCH_OFF_NOTE, searchableName, searchHeldBack, setFacebookDeps } from "./lib/enrich/facebook-actions.mjs";
 import { countPlans, hasRules2Inputs, installFetchGuard, keyRefusal, planRow } from "./lib/enrich/facebook-recheck.mjs";
 import { requeueWaitingTemplateRows } from "./lib/enrich/company-actions.mjs";
 import { setRateLimitDeps } from "./lib/enrich/http.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
-import { flagOn, settingsFrom } from "./lib/enrich/settings.mjs";
+import { FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
 import { CAP_NOT_SET, CAP_REACHED } from "./lib/enrich/spend.mjs";
 import { compileTemplates } from "./lib/enrich/templates.mjs";
 import { originalRows, originalsMap } from "./lib/enrich/seed-originals.mjs";
@@ -182,11 +188,17 @@ function fakeDb({ room = 1000, lost = 0, holders = null } = {}) {
   return db;
 }
 
-/** Settings: company pulls and the Facebook switch on for these clients (unless off), the AnyAPI cap as given. */
-function settings({ tags = ["FBTEST_A"], on = true, cap = 1000, listed = tags } = {}) {
+/**
+ * Settings: company pulls and the Facebook switch on for these clients (unless off), its page searches on unless
+ * given (search: the key's stored value; undefined leaves the key out, as a row stored before it), the AnyAPI cap as
+ * given.
+ */
+function settings(opts = {}) {
+  const { tags = ["FBTEST_A"], on = true, cap = 1000, listed = tags } = opts;
+  const search = "search" in opts ? opts.search : true;
   return settingsFrom([
     { key: "company_pipeline", value: { enabled: true, tags } },
-    { key: "facebook_emails", value: { enabled: on, tags: listed } },
+    { key: "facebook_emails", value: { enabled: on, tags: listed, ...(search === undefined ? {} : { search }) } },
     { key: "spend_caps", value: { vendor_calls_per_day: { anyapi: cap } } },
   ]);
 }
@@ -776,7 +788,8 @@ check("no answer (a reset, a timeout): an error the row tries again, with no HTT
   "cell" in rDrop && rDrop.cell.status === "error" && rDrop.cell.retryable === true && rDrop.cell.run.http_status === null && "cell" in rTimeout && rTimeout.cell.run.http_status === null,
   JSON.stringify({ rDrop, rTimeout }));
 const guarded = await FACEBOOK_ACTIONS.anyapi_google_search.run({
-  inputs: { query: q.query, company: "Zqxfb Shine Cleaning" }, env: ENV, db: fakeDb({ lost: 2 }), settings: settings(), row: { id: 7 }, column: { key: "facebook_search" },
+  inputs: { query: q.query, company: "Zqxfb Shine Cleaning" }, env: ENV, db: fakeDb({ lost: 2 }), settings: settings(), table: { client_tag: "FBTEST_A" },
+  row: { id: 7 }, column: { key: "facebook_search" },
 });
 check("... and after 2 such sends the cell is not sent again until a person re-runs it", guarded.status === "error" && /Sent 2 times with no answer/.test(guarded.note ?? "") && standin.state.requests.length === 2);
 
@@ -800,7 +813,8 @@ fresh({ faults: [{ api: "search", nth: 1, timeout: true }] });
 const neverRan = await run("search", q);
 const sentAgainDb = fakeDb({ lost: 1 });
 const sentAgain = await FACEBOOK_ACTIONS.anyapi_google_search.run({
-  inputs: { query: q.query, company: "Zqxfb Shine Cleaning" }, env: ENV, db: sentAgainDb, settings: settings(), row: { id: 7 }, column: { key: "facebook_search" },
+  inputs: { query: q.query, company: "Zqxfb Shine Cleaning" }, env: ENV, db: sentAgainDb, settings: settings(), table: { client_tag: "FBTEST_A" },
+  row: { id: 7 }, column: { key: "facebook_search" },
 });
 check("... a lost send AnyAPI never ran: the retry is a new call, counted once as any answer is",
   "cell" in neverRan && sentAgain.status === "done" && sentAgain.value?.cost_usd === 0.00044 && same(sentAgainDb.usd, [0.00044]) && standin.state.billed === 0.00044,
@@ -1062,6 +1076,93 @@ check("through runRow: a page in another state at the row's own phone is rejecte
     localBakery.cell("facebook_email")?.value?.verdict === "email" && /no address, and its phone is a local IL number$/.test(localBakery.cell("facebook_email")?.value?.why ?? "") &&
     otherArea.cell("facebook_email")?.value?.verdict === "rejected" && /area code \(217\) is not the location's \(309\)/.test(otherArea.cell("facebook_email")?.value?.why ?? ""),
   JSON.stringify({ otherState: otherState.cell("facebook_email")?.value, localBakery: localBakery.cell("facebook_email")?.value, otherArea: otherArea.cell("facebook_email")?.value }));
+
+// ── F3b. Free links first: the page search's own switch (facebook_emails.search) ──
+section("F3b. Free links first (facebook_emails.search): no page search unless it is true");
+const keyAs = (v) => settings({ search: v });
+check("the key: missing, false, or any value but true (\"true\", 1, \"yes\", null, an object) reads as off; true as on; and only for a client facebook_emails is on for (a sub-switch of it, failing closed)",
+  SETTINGS_DEFAULTS.facebook_emails.search === false && FLAGS.includes("facebook_search") &&
+    [undefined, false, "true", 1, "yes", null, {}].every((v) => keyAs(v).facebook_emails.search === false && !flagOn(keyAs(v), "facebook_search", "FBTEST_A")) &&
+    keyAs(true).facebook_emails.search === true && flagOn(keyAs(true), "facebook_search", " fbtest_a ") && flagOn(keyAs(undefined), "facebook_emails", "FBTEST_A") &&
+    !flagOn(settings({ on: false }), "facebook_search", "FBTEST_A") && !flagOn(settings({ listed: [] }), "facebook_search", "FBTEST_A") &&
+    !flagOn(settings({ tags: [] , listed: ["FBTEST_A"] }), "facebook_search", "FBTEST_A") && settingsFrom([]).facebook_emails.search === false,
+  JSON.stringify([undefined, false, "true", 1, true].map((v) => keyAs(v).facebook_emails)));
+check("... the step's own answer to the engine (searchHeldBack): its words while off (a missing key, false, no settings, no client), null while on",
+  searchHeldBack({ settings: keyAs(undefined), table: { client_tag: "FBTEST_A" } }) === SEARCH_OFF_NOTE &&
+    searchHeldBack({ settings: keyAs(false), table: { client_tag: "FBTEST_A" } }) === SEARCH_OFF_NOTE &&
+    searchHeldBack({ settings: null, table: { client_tag: "FBTEST_A" } }) === SEARCH_OFF_NOTE && searchHeldBack({ settings: keyAs(true), table: null }) === SEARCH_OFF_NOTE &&
+    searchHeldBack({ settings: keyAs(true), table: { client_tag: "FBTEST_A" } }) === null && /^No free Facebook link/.test(SEARCH_OFF_NOTE) &&
+    ACTIONS.anyapi_google_search.heldBack === searchHeldBack && Object.entries(ACTIONS).filter(([, a]) => typeof a.heldBack === "function").length === 1);
+
+/** The Facebook cells after the search, as a pass left them: every one skipped, "Run condition not met". */
+const AFTER_SEARCH = ["facebook_page", "facebook_page_contact", "facebook_email", "facebook_email_write_to"];
+const endsAtNoLink = (p) =>
+  p.sent.length === 0 && p.cell("facebook_link")?.status === "empty" && /^No free Facebook link: /.test(p.cell("facebook_link")?.note ?? "") &&
+  p.cell("facebook_search")?.status === "skipped" && p.cell("facebook_search")?.note === SEARCH_OFF_NOTE && p.cell("facebook_search")?.value === null &&
+  AFTER_SEARCH.every((k) => p.cell(k)?.status === "skipped" && p.cell(k)?.note === "Run condition not met") &&
+  p.res.needsKey === 0 && p.res.errors === 0 && p.res.calls === 0 && p.res.retryable === null && p.db.runs.length === 0 && p.db.memory.size === 0 &&
+  p.db.writes.length === 0 && p.db.taken === 0 && outcomeOf(p) === "No general email found";
+fresh();
+const searchOff = await pass(base(), { s: keyAs(false) });
+const keyMissing = await pass(base(), { s: keyAs(undefined) });
+const notTrue = await pass(base(), { s: keyAs("true") });
+check("page searches off, a row with no free link: no request at all; the search skipped with its words ('No free Facebook link, and page searches are off ...'), the page, its read, the check and the write-to not run; no run record, no call taken, nothing remembered or written; the row does not wait; its outcome what it was",
+  [searchOff, keyMissing, notTrue].every(endsAtNoLink),
+  JSON.stringify([searchOff, keyMissing, notTrue].map((p) => ({ sent: p.sent.length, link: p.cell("facebook_link")?.note, search: p.cell("facebook_search"), page: p.cell("facebook_page")?.note, res: p.res, outcome: outcomeOf(p) }))));
+const capZeroOff = await pass(base(), { s: settings({ search: false, cap: 0 }) });
+const keylessOff = await pass(base(), { s: keyAs(false), env: {} });
+check("... at a cap of 0 too (the row ends, it never waits for a search it will not make), and with no key (held back before the key is looked at)",
+  endsAtNoLink(capZeroOff) && endsAtNoLink(keylessOff),
+  JSON.stringify({ cap0: [capZeroOff.cell("facebook_search"), capZeroOff.res], keyless: [keylessOff.cell("facebook_search"), keylessOff.res] }));
+// A search answer saved in the row's own cell, and one the shared memory remembers for its query: neither is read.
+fresh();
+const onFirst = await pass(base(), { rowId: 81 });
+const saved = onFirst.cell("facebook_search");
+const memoryBefore = onFirst.db.memory.size;
+const offSaved = await pass({ ...base(), facebook_search: saved?.value }, { s: keyAs(false), db: onFirst.db, rowId: 81 });
+const offRemembered = await pass(base({ client_tag: "FBTEST_B" }), { tag: "FBTEST_B", s: settings({ tags: ["FBTEST_A", "FBTEST_B"], search: false }), db: onFirst.db, rowId: 82 });
+check("... a search the row saved before and one the shared memory remembers for the same query: neither is read (held back before the cell cache and the memory), so no searched page is picked or read, even from memory",
+  saved?.status === "done" && onFirst.sent.map((r) => r.api).join() === "google.search,facebook.page_contact" && memoryBefore === 2 &&
+    [offSaved, offRemembered].every((p) => p.sent.length === 0 && p.cell("facebook_search")?.status === "skipped" && p.cell("facebook_search")?.note === SEARCH_OFF_NOTE &&
+      AFTER_SEARCH.every((k) => p.cell(k)?.status === "skipped") && p.res.needsKey === 0 && outcomeOf(p) === "No general email found") &&
+    onFirst.db.memory.size === memoryBefore && onFirst.db.writes.length === 1,
+  JSON.stringify({ saved: saved?.status, offSaved: offSaved.cell("facebook_search"), offRemembered: offRemembered.cell("facebook_search"), page: offRemembered.cell("facebook_page_contact") }));
+
+fresh();
+const listingOff = await pass(listingRow, { s: keyAs(false) });
+check("page searches off, a Maps listing that links its page: the free link, its page read (the one AnyAPI call), the address accepted and written, 'Facebook email sent to checks', as with them on",
+  listingOff.cell("facebook_link")?.value?.source === "listing" && listingOff.cell("facebook_search")?.note === "Run condition not met" &&
+    listingOff.sent.length === 1 && listingOff.sent[0].api === "facebook.page_contact" && listingOff.cell("facebook_email")?.value?.verdict === "email" &&
+    listingOff.cell("facebook_email_write_to")?.value?.written === 1 && listingOff.db.writes[0]?.cells?.found_in === "facebook" && outcomeOf(listingOff) === FACEBOOK_OUTCOMES.sent,
+  JSON.stringify({ link: listingOff.cell("facebook_link")?.value, sent: listingOff.sent.map((r) => r.api), email: listingOff.cell("facebook_email")?.value?.verdict }));
+fresh();
+setFacebookDeps({ keyLists: async () => ({ freemail: new Set(), excluded: new Set(), shared: new Set(), splits: new Map() }) });
+const siteOff = await pass(base(), { s: keyAs(false), db: withSiteLinks(), rowId: 51 });
+const redirectOff = await pass(base({ website: undefined, check_if_url_is_valid: { valid: true, url: fb("zqxfb.shine.northfield") } }), { s: keyAs(undefined), rowId: 54 });
+setFacebookDeps({});
+check("... and a link on the company's own site, or its website's redirect, with page searches off (or the key missing): that page read, no search",
+  siteOff.cell("facebook_link")?.value?.source === "site" && siteOff.sent.map((r) => r.api).join() === "facebook.page_contact" &&
+    siteOff.cell("facebook_email")?.value?.verdict === "email" && redirectOff.cell("facebook_link")?.value?.source === "redirect" &&
+    redirectOff.sent.map((r) => r.api).join() === "facebook.page_contact" && redirectOff.cell("facebook_search")?.note === "Run condition not met",
+  JSON.stringify({ site: [siteOff.cell("facebook_link")?.value?.source, siteOff.sent.map((r) => r.api)], redirect: [redirectOff.cell("facebook_link")?.value?.source, redirectOff.sent.map((r) => r.api)] }));
+fresh();
+const onAgain = await pass(base(), { s: keyAs(true), rowId: 83 });
+check("page searches on (true): as before, the search sent and its page read and accepted",
+  onAgain.sent.map((r) => r.api).join() === "google.search,facebook.page_contact" && onAgain.cell("facebook_email")?.value?.verdict === "email" && outcomeOf(onAgain) === FACEBOOK_OUTCOMES.sent,
+  JSON.stringify(onAgain.sent.map((r) => r.api)));
+fresh();
+const direct = await FACEBOOK_ACTIONS.anyapi_google_search.run({
+  inputs: { query: "Zqxfb Shine Cleaning Northfield IL facebook", company: "Zqxfb Shine Cleaning" }, env: ENV, db: fakeDb(), settings: keyAs(false), table: { client_tag: "FBTEST_A" },
+  row: { id: 7 }, column: { key: "facebook_search" },
+});
+const directNoSettings = await FACEBOOK_ACTIONS.anyapi_google_search.run({
+  inputs: { query: "Zqxfb Shine Cleaning Northfield IL facebook", company: "Zqxfb Shine Cleaning" }, env: ENV, db: fakeDb(), table: { client_tag: "FBTEST_A" },
+  row: { id: 7 }, column: { key: "facebook_search" },
+});
+check("the action itself also holds the search back while it is off, or with no settings at all (failing closed): skipped with its words, nothing sent",
+  direct.status === "skipped" && direct.note === SEARCH_OFF_NOTE && directNoSettings.status === "skipped" && directNoSettings.note === SEARCH_OFF_NOTE &&
+    standin.state.requests.length === 0,
+  JSON.stringify({ direct, directNoSettings }));
 
 // ── F4. The re-check (facebook-recheck.mjs), no database and no network ──────
 section("F4. The re-check of rows already worked (facebook-recheck.mjs): no database, no network, no paid call");

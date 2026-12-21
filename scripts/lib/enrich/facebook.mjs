@@ -73,6 +73,12 @@ export const FACEBOOK_FOUND_IN = "facebook";
 export const FACEBOOK_RULES_VERSION = 2;
 /** The worker's capability once it runs rules 2 (the recompile's and the re-check's --apply wait for it). */
 export const FACEBOOK_RULES_CAPABILITY = "facebook_rules_v2";
+/**
+ * The worker's capability once it reads the page search's own switch (facebook_emails.search, free links first: off
+ * unless true, and while off nothing is searched). An older worker searches for every listed client: C8 is switched on
+ * only while every running worker lists it (the deploy order; nothing refuses it).
+ */
+export const FACEBOOK_FREE_LINKS_CAPABILITY = "facebook_free_links";
 
 const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 

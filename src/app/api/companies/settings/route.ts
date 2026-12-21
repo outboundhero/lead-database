@@ -64,10 +64,14 @@ import { pushColumnsReady } from "../../../../../scripts/lib/enrich/promote-push
 //     nothing is saved on the AI Ark tab. Written only when it changes.
 //     Also optional, left out = kept as stored: facebook_emails (C8, no
 //     migration: a missing row reads as off; the first save that changes it
-//     makes the row), the switch "Facebook emails" and its client list: a
-//     listed client whose company pulls are on has a company the email chain
-//     found no address for looked up on its own location's Facebook page,
-//     through AnyAPI. Written only when it changes. Never on the new-client
+//     makes the row), the switch "Facebook emails", its client list and its
+//     page search (search, "Facebook page searches": on or off, off unless
+//     stored as true; left out by a sheet opened before it, the stored one is
+//     kept): a listed client whose company pulls are on has a company the
+//     email chain found no address for looked up on its own location's
+//     Facebook page, through AnyAPI; with page searches off, only a link on the
+//     place's listing or the company's own site is read and nothing is
+//     searched (free links first). Written only when it changes. Never on the new-client
 //     sweep's lists. The AnyAPI key is never read or sent here. A save that
 //     switches it on or adds a client to it is refused (400) while migration
 //     167 is not applied here (enrich_companies_found_by_check without

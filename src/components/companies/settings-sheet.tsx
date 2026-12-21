@@ -75,7 +75,9 @@ import { QUESTION_EXEMPT_CLIENT_TYPES } from "../../../scripts/lib/enrich/client
 // while nothing is saved on the AI Ark tab (the one list order); a client is
 // added after its counts are checked.
 // And Facebook emails (C8, no migration, shipped off): the switch and its
-// clients, with the per-call price caps and the memory days in a note, and a
+// clients, its page searches (free links first: off unless switched on here,
+// and while off only a link on the place's listing or the company's own site
+// is read), with the per-call price caps and the memory days in a note, and a
 // warning while a client is listed and AnyAPI's calls a day (in the spend
 // caps, beside the email finders') are 0: their rows wait.
 // And the Clay searches (migration 158, shipped off): the switch for Find
@@ -133,7 +135,9 @@ function toInput(v: PipelineSettings): SettingsInput {
     models,
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
     ...(v.aiark_clay_lists ? { aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] } } : {}),
-    ...(v.facebook_emails ? { facebook_emails: { enabled: v.facebook_emails.enabled, tags: [...v.facebook_emails.tags] } } : {}),
+    ...(v.facebook_emails
+      ? { facebook_emails: { enabled: v.facebook_emails.enabled, tags: [...v.facebook_emails.tags], search: v.facebook_emails.search === true } }
+      : {}),
     ...(v.clay_search
       ? {
           clay_search: {
@@ -583,11 +587,22 @@ export function SettingsSheet({
                     onChange={(v) => setFacebook("enabled", v)}
                   />
                   <Clients label="Facebook emails" tags={fe.tags} onChange={(t) => setFacebook("tags", t)} />
+                  <Switch
+                    label="Facebook page searches"
+                    hint={
+                      fe.search === true
+                        ? "On: a company with no Facebook link on its listing or its own site has its page searched for through AnyAPI, and the page the search picks is read."
+                        : "Off (free links first): only a Facebook link already on the place's Google Maps listing or the company's own site is read. Nothing is searched, and a company with no such link keeps its own outcome."
+                    }
+                    checked={fe.search === true}
+                    onChange={(v) => setFacebook("search", v)}
+                  />
                   <p className="text-[12px] leading-relaxed text-muted-foreground">
                     A page search costs at most $0.0009 and a page read at most $0.0012 (AnyAPI&apos;s dearer sources are never used); both count
                     against AnyAPI&apos;s paid calls a day in the spend caps below. A search is remembered {memory?.email ?? 90} days and a page read{" "}
-                    {memory?.website ?? 365} days, for every client. A link already on the company&apos;s listing or site is used first, free. Add a
-                    client only with the owner&apos;s written yes on the Facebook terms question.
+                    {memory?.website ?? 365} days, for every client. A link already on the company&apos;s listing or site is used first, free, and
+                    is the only one read while page searches are off. Add a client only with the owner&apos;s written yes on the Facebook terms
+                    question.
                   </p>
                   {fe.tags.length > 0 && anyapiCap === 0 && (
                     <p className="flex gap-2 rounded-xl bg-[var(--warning)]/12 px-3 py-2 text-[12px] leading-relaxed">

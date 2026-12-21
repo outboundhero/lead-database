@@ -14,7 +14,13 @@
 //                                 read found on the company's own site
 //   anyapi_google_search  AnyAPI  only with no free link and a usable company
 //                                 name: "<company> <city> <ST> facebook", at
-//                                 most $0.0009
+//                                 most $0.0009; and only while the client's
+//                                 page searches are on (facebook_emails.search,
+//                                 off unless true: free links first). Off, the
+//                                 engine holds it back (searchHeldBack): no
+//                                 call, no saved or remembered answer read, the
+//                                 row ends with "No free Facebook link", and a
+//                                 free link's page read is the one AnyAPI call
 //   facebook_page_pick    free    the free link, else the best result that is a
 //                                 Facebook page whose title names the company
 //                                 strictly (rules 2, facebook.mjs rulePick: every
@@ -56,6 +62,7 @@ import { lostSendCheck } from "./http.mjs";
 import { PAGE_READ_COLUMNS } from "./page-read.mjs";
 import { absentKeyNote } from "./pipeline-actions.mjs";
 import { RETRACTED_FOUND_IN, RETRACTED_OUTCOME } from "./project-contacts.mjs";
+import { flagOn } from "./settings.mjs";
 
 const text = (v) => (v == null || typeof v === "object" ? "" : String(v).replace(/\s+/g, " ").trim());
 const cut = (v, n) => text(v).slice(0, n);
@@ -233,11 +240,40 @@ const costWords = (a) =>
 export const searchableName = (company) => Boolean(keyName(company)) && ownWords(company).length > 0;
 
 /**
+ * The words of a page search held back while the client's page searches are off (facebook_emails.search, free links
+ * first): its run condition was met, so the row has no free link.
+ */
+export const SEARCH_OFF_NOTE = "No free Facebook link, and page searches are off (free links only), so nothing was searched";
+
+/**
+ * Whether the page search is held back for this table's client (engine.mjs impl.heldBack): its words while the
+ * client's page searches are off (flagOn "facebook_search": facebook_emails on for the client and its search key true;
+ * a missing key, or any other value, is off), else null. Asked once the search's run condition is met (the row is
+ * eligible, named and has no free link), before the cell cache and the shared memory: off, no AnyAPI call is made and
+ * no saved or remembered search is read, so the page pick, the page read and the check never run on a searched page.
+ *
+ * @param {{ settings?: any, table?: { client_tag?: string } | null }} ctx
+ * @returns {string | null}
+ */
+export function searchHeldBack({ settings, table }) {
+  let on = false;
+  try {
+    on = Boolean(settings) && flagOn(settings, "facebook_search", text(table?.client_tag));
+  } catch {
+    on = false;
+  }
+  return on ? null : SEARCH_OFF_NOTE;
+}
+
+/**
  * The page search: AnyAPI google.search for "<company> <city> <ST> facebook" (the template builds the query), the
  * first 10 results kept. No results is an answer too: { results: [] }. Never sent for a row with no usable name
- * (searchableName): the rule over the results could not pick a page for it.
+ * (searchableName): the rule over the results could not pick a page for it. Never sent while the client's page searches
+ * are off either (searchHeldBack, which the engine asks first; checked here again, failing closed).
  */
 async function googleSearch(ctx) {
+  const held = searchHeldBack({ settings: ctx.settings, table: ctx.table });
+  if (held) return { status: "skipped", note: held };
   const query = text(ctx.inputs?.query);
   if (!searchableName(ctx.inputs?.company)) {
     const name = cut(ctx.inputs?.company, 80);
@@ -515,7 +551,7 @@ function keyedAnyApi(step) {
 
 export const FACEBOOK_ACTIONS = {
   facebook_link: { run: facebookLink, cache: false },
-  anyapi_google_search: { run: keyedAnyApi(googleSearch), cache: true },
+  anyapi_google_search: { run: keyedAnyApi(googleSearch), cache: true, heldBack: searchHeldBack },
   facebook_page_pick: { run: facebookPagePick, cache: false },
   anyapi_page_contact: { run: keyedAnyApi(pageContact), cache: true },
   facebook_email_check: { run: facebookEmailCheck, cache: false },

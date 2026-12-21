@@ -471,8 +471,16 @@ const FB_INPUTS = () => ({
   anyapi_google_search: { query: "Zqxfb Shine Cleaning Northfield IL facebook", company: "Zqxfb Shine Cleaning" },
   anyapi_page_contact: { page: "https://www.facebook.com/zqxfb.shine.northfield/" },
 });
+/**
+ * The settings as a client on the Facebook switch with its page searches on has them (free links first: the search is
+ * held back otherwise): company pulls, the switch and page searches on for HA, the rest as given.
+ */
+const fbOn = (s) => ({
+  ...s, company_pipeline: { ...s.company_pipeline, enabled: true, tags: [...new Set([...s.company_pipeline.tags, HA])] },
+  facebook_emails: { enabled: true, tags: [HA], search: true },
+});
 const fbStep = (action, settings, { env = ANYAPI_KEYS, inputs = FB_INPUTS()[action], row = { id: 0 }, column = null } = {}) =>
-  FACEBOOK_ACTIONS[action].run({ inputs, config: {}, row, table: { client_tag: HA }, column: column ?? { key: `zz_${action}_${++colSeq}` }, db: pool, env, settings });
+  FACEBOOK_ACTIONS[action].run({ inputs, config: {}, row, table: { client_tag: HA }, column: column ?? { key: `zz_${action}_${++colSeq}` }, db: pool, env, settings: fbOn(settings) });
 
 /** V5 (C8): AnyAPI's waits and the sweep, on a made-up waiting row of HA's Companies table. */
 async function partV5() {

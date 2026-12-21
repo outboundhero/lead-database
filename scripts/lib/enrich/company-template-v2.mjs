@@ -602,7 +602,7 @@ const OURS = {
   facebook_search: {
     name: "Facebook page search", data_type: "json", provider: "AnyAPI",
     description:
-      "C8. Only with no free link and a usable company name (never for no name, a placeholder such as \"N/A\", or a name with no word of its own: only legal or generic words, such as \"The Company LLC\" or \"The Repair Center\": nothing is sent): AnyAPI's google.search for \"<company> <city> <ST> facebook\", at most $0.0009 a call, the first 10 results kept. Needs ANYAPI_API_KEY (without it, skipped and read as empty), and one of the day's AnyAPI calls (none while the cap is 0: it waits). Remembered 90 days for every row and client with the same name, city and state.",
+      "C8. Only with no free link and a usable company name (never for no name, a placeholder such as \"N/A\", or a name with no word of its own: only legal or generic words, such as \"The Company LLC\" or \"The Repair Center\": nothing is sent), and only while the client's page searches are on (Facebook emails' own search switch, off unless switched on: free links first; off, nothing is sent or reused, the step reads \"No free Facebook link\" and the row keeps its own outcome): AnyAPI's google.search for \"<company> <city> <ST> facebook\", at most $0.0009 a call, the first 10 results kept. Needs ANYAPI_API_KEY (without it, skipped and read as empty), and one of the day's AnyAPI calls (none while the cap is 0: it waits). Remembered 90 days for every row and client with the same name, city and state.",
   },
   facebook_page: {
     name: "Facebook page", data_type: "json", provider: "Free",

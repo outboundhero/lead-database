@@ -81,7 +81,7 @@ const NOT_LISTED: { outcome: string; label: string; status?: "waiting" | "error"
   {
     outcome: "No Facebook page found",
     label: "No Facebook page found",
-    title: "No link on its listing or site, and no search result named the company with its city and state. Opens these rows in the Clay section.",
+    title: "No link on its listing or site, and no search result named the company with its city and state. With page searches off (free links first) nothing is searched, and a company with no such link keeps its own outcome. Opens these rows in the Clay section.",
   },
   { outcome: "No working website", label: "No working website" },
   // C7 (migration 164): the company's general email was searched recently with nothing found, so not again.

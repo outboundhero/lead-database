@@ -248,8 +248,8 @@ export function normalizeSettings(rows: { key: string; value: unknown }[]): Pipe
     linkedin_sources: { enabled: s.linkedin_sources.enabled, tags: [...s.linkedin_sources.tags], people_per_company: s.linkedin_sources.people_per_company },
     // A missing row (before its first save) reads as switched off.
     aiark_clay_lists: { enabled: s.aiark_clay_lists.enabled, tags: [...s.aiark_clay_lists.tags] },
-    // C8: the same, no client.
-    facebook_emails: { enabled: s.facebook_emails.enabled, tags: [...s.facebook_emails.tags] },
+    // C8: the same, no client; the page search off unless stored as true (free links first).
+    facebook_emails: { enabled: s.facebook_emails.enabled, tags: [...s.facebook_emails.tags], search: s.facebook_emails.search },
     // The Clay searches (158): a missing row (before 158) reads as off with no client; run 2's numbers (161) and the
     // count's (166) as their defaults.
     clay_search: {
@@ -443,7 +443,9 @@ const PEOPLE_PER_COMPANY_MAX = 100;
  * aiark_clay_lists (P3, "Clay lists in AI Ark searches": the switch and its
  * client list), written only when it changes; its first save makes its row.
  * So is facebook_emails (C8, "Facebook emails": the switch and its client
- * list), the same way.
+ * list), the same way, with its page search ("Facebook page searches", free
+ * links first): on or off, and left out (a sheet opened before it) the stored
+ * one is kept.
  * So is clay_search (158, the Clay searches: the switch, its client list and
  * its numbers, run 2's (161) and the Clay count's (166, count: since C10 step
  * 4 with its own switch and client list too), checked by
@@ -553,16 +555,21 @@ export function cleanSettingsInput(
       clayLists = { enabled: bool(cl.enabled, "Clay lists in AI Ark searches"), tags: cleanTags(cl.tags, "Clay lists in AI Ark searches", errors) };
     }
   }
-  // Facebook emails (C8): the switch and its client list. Left out (an older sheet): kept as stored, not written. No
-  // migration: the row is made by the first save that changes it.
-  let facebookEmails: { enabled: boolean; tags: string[] } | null = null;
+  // Facebook emails (C8): the switch, its client list and its page search (free links first: on only when true). Left
+  // out (an older sheet): kept as stored, not written; its search alone left out (a sheet opened before it): the stored
+  // one is kept. No migration: the row is made by the first save that changes it.
+  let facebookEmails: { enabled: boolean; tags: string[]; search: boolean } | null = null;
   if (body.facebook_emails !== undefined) {
     const raw = body.facebook_emails;
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
       errors.push("Facebook emails: must be the switch and its client list.");
     } else {
       const fe = raw as Record<string, unknown>;
-      facebookEmails = { enabled: bool(fe.enabled, "Facebook emails"), tags: cleanTags(fe.tags, "Facebook emails", errors) };
+      facebookEmails = {
+        enabled: bool(fe.enabled, "Facebook emails"),
+        tags: cleanTags(fe.tags, "Facebook emails", errors),
+        search: fe.search === undefined ? current.facebook_emails.search === true : bool(fe.search, "Facebook page searches"),
+      };
     }
   }
   // The Clay searches (158): the switch, its client list and its numbers, checked by settings.mjs against the row as
@@ -740,6 +747,7 @@ export function cleanSettingsInput(
     const f0 = current.facebook_emails;
     diff("Facebook emails", f0.enabled, facebookEmails.enabled, said);
     diff("Facebook emails' clients", f0.tags, facebookEmails.tags, listText);
+    diff("Facebook page searches", f0.search === true, facebookEmails.search, said);
     facebookChanged = changes.length > beforeFacebook;
   }
   const beforeClaySearch = changes.length;
@@ -1017,7 +1025,7 @@ export function settingsInputOf(v: PipelineSettings): SettingsInput {
     models,
     linkedin_sources: { ...v.linkedin_sources, tags: [...v.linkedin_sources.tags] },
     aiark_clay_lists: { enabled: v.aiark_clay_lists.enabled, tags: [...v.aiark_clay_lists.tags] },
-    facebook_emails: { enabled: v.facebook_emails.enabled, tags: [...v.facebook_emails.tags] },
+    facebook_emails: { enabled: v.facebook_emails.enabled, tags: [...v.facebook_emails.tags], search: v.facebook_emails.search === true },
     clay_search: {
       ...v.clay_search,
       tags: [...v.clay_search.tags],

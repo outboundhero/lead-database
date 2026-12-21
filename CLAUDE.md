@@ -635,13 +635,15 @@ scripts/test-duplicate-backfill.mjs        - Local checks for today's duplicates
 supabase/migrations/167_facebook_found_by.sql - enrich_companies.found_by may say facebook, with its back-out
 scripts/lib/enrich/facebook.mjs            - Pure: Facebook page links and keys, name words (strict, rules 2), the city followed by its state, phones' places, own sites, the rule over a search's results, the location check's ladder, the holder verdict
 scripts/lib/enrich/anyapi.mjs              - The AnyAPI adapter: the two APIs and their price caps, the Idempotency-Key, the day's calls, the dollars, the pauses
-scripts/lib/enrich/facebook-actions.mjs    - The five actions of the Facebook columns (the free link, the search, the pick, the page read, the check) and holdersOf (who holds an address)
+scripts/lib/enrich/facebook-actions.mjs    - The five actions of the Facebook columns (the free link, the search, the pick, the page read, the check), holdersOf (who holds an address) and searchHeldBack (no search while page searches are off)
 scripts/lib/enrich/facebook-recheck.mjs    - The C8 fix's re-check: its scan (a row's Facebook General rows read from the General side), planRow (pure), the counts, --apply and --undo (no paid call)
 scripts/lib/enrich/facebook-retract.mjs    - Taking a Facebook address back (the General row's mark, its contact, the push, a deleted lead's id) and restoring it; liveFacebookRowsOf (the live guard's General side)
 scripts/recheck-facebook-emails.mjs        - The re-check's command: the dry run (the default), --apply, --undo; refuses with ANYAPI_API_KEY set; a fetch guard
 scripts/lib/area-codes.mjs                 - NANP area codes to states (leaf; infer-company-locations.mjs and the Facebook check's phoneRegion)
 scripts/lib/enrich/company-template-v2.mjs - Also: the six Facebook columns after C#36, FACEBOOK_ELIGIBLE, C#36's instance, the four outcomes
 scripts/lib/enrich/company-actions.mjs     - Also: held_general_email leaves out a lead made from a Facebook address taken back (the C8 fix's review), before 171's third lookup is decided on and from its hits
+scripts/lib/enrich/engine.mjs              - Also: impl.heldBack, a step a setting holds back before the cell cache and the shared memory (the page search, free links first)
+scripts/lib/enrich/settings.mjs            - Also: facebook_emails.search (off unless true) and flagOn("facebook_search"); src/components/companies/settings-sheet.tsx shows it ("Facebook page searches")
 scripts/lib/enrich/company-street.mjs      - Also: streetParts and streetCompare, the Facebook check's street (its directions and name read apart from the type)
 scripts/lib/enrich/page-read.mjs           - Also: readSite lists the Facebook page links of the pages it read, when asked (a client on the switch)
 scripts/lib/enrich/recompile.mjs           - Also: RECOMPILE_NEW_PAID, the Facebook paid columns a recompile may add behind their switch
@@ -5667,6 +5669,10 @@ out of AI Ark searches wherever the standard keywords go, with no switch of its 
   (Buy without a manager's click), `company_pipeline.linkedin_profile_reads` (C#50, P#27)
   and `personalisation` (P#57 to P#62, G#45 to G#50; also needs the client's own
   originals unless `shared_text_ok`). A sub-switch needs its parent on for the client.
+  A step a setting holds back (`engine.mjs` `impl.heldBack`, asked once its run
+  condition is met, before C6's gate, the cell cache and the shared memory; only C8's
+  Facebook page search, while `facebook_emails.search` is off) is skipped with the
+  action's words and read as empty: no call, nothing saved or remembered read, no wait.
   The question steps P#61 and G#49 send their table examples with every request (see
   "Table examples" below), so a question is written for a client once personalisation
   is on for it; P#61 never runs on an upload row. Every switch ships off with an empty
@@ -11037,8 +11043,9 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
 
 A company's general email from **its own location's Facebook page**, for the companies the whole email chain found
 no address for (for a franchise, the market's own page, not the brand's). Behind the switch `facebook_emails`, which
-ships off for every client, and AnyAPI's daily calls, which ship at 0 (no call at all). The push alone spends nothing
-and changes no outcome.
+ships off for every client, and AnyAPI's daily calls, which ship at 0 (no call at all). The page search has its own
+switch, `facebook_emails.search`, off unless true (free links first, the owner's plan of 2026-12-22: below). The push
+alone spends nothing and changes no outcome.
 
 - **Which rows run it** (`FACEBOOK_ELIGIBLE`, `scripts/lib/enrich/company-template-v2.mjs`, on all six columns): the
   company passes the client's rules (C#17) and is safe to run (C#13), holds no usable general inbox (T#25) and no
@@ -11061,7 +11068,8 @@ and changes no outcome.
      name under 5 characters or a number under 6 digits (the `2008` of the `xmlns:fb` namespace). So a site whose only
      Facebook text is a share button or the namespace holds no link, and its search still runs.
   2. `facebook_search` (Facebook page search, AnyAPI `google.search`, at most $0.0009): only with no free link and a
-     usable company name; `"<company> <city> <ST> facebook"`, the first 10 results kept. Remembered 90 days
+     usable company name, and only while the client's page searches are on (`facebook_emails.search` true: free
+     links first, below); `"<company> <city> <ST> facebook"`, the first 10 results kept. Remembered 90 days
      (`facebook_search_v1`, the query in lower case) for every row and client. No name: its run condition is not met;
      a placeholder ("N/A", "Unknown": `keyName`) or a name with no word of its own (only legal, filler or generic
      words: "The Company LLC", "The Repair Center", "Plumbing Services Co"; rules 2, `searchableName`): the step answers empty
@@ -11210,16 +11218,36 @@ and changes no outcome.
 - **The Outcome:** four lines right after "General emails sent to checks": "Facebook email sent to checks",
   "Facebook page not this location's", "No email on its Facebook page", "No Facebook page found" (chips on the
   Companies tab; "Found by Facebook page"; Facebook page in the found-by filter; the run pages' found group). A row
-  switched off, skipped for the key or not eligible keeps its outcome.
+  switched off, skipped for the key, with no free link while page searches are off, or not eligible keeps its
+  outcome.
 - **Never paid twice:** the shared memory (above), the cell cache, one Idempotency-Key per request (`ohfb1-` and 40
   hex of the sha256 of `<api>|<cap>|<body>`: AnyAPI answers a retry or a second row in flight from the first call,
   409 while it runs, then replayed, for 24 hours), the C6 gate on duplicates, and the run conditions.
-- **The switch:** `enrich_settings.facebook_emails` `{enabled, tags}`; no migration, a missing row reads as off. On
-  for a client only while its company pulls are on (`flagOn`). Set on the Companies tab's settings sheet ("Facebook
-  emails", admin), with audit lines. A save that switches it on or adds a client is refused (400, "Facebook emails
-  need migration 167 ...") while `enrich_companies_found_by_check` does not allow `'facebook'` (`facebookFoundByReady`,
+- **The switch:** `enrich_settings.facebook_emails` `{enabled, tags, search}`; no migration, a missing row reads as
+  off. On for a client only while its company pulls are on (`flagOn`). `search` (free links first) is the page
+  search's own switch, a sub-switch (`flagOn("facebook_search")`): on only when stored as `true` (a missing key, or
+  any other value, is off). Set on the Companies tab's settings sheet ("Facebook emails" and "Facebook page
+  searches", admin), with audit lines ("Facebook page searches off to on"); a sheet opened before the key sends none
+  and the stored one is kept, anything but on or off is refused (400). A save that switches it on or adds a client is
+  refused (400, "Facebook emails need migration 167 ...") while `enrich_companies_found_by_check` does not allow
+  `'facebook'` (`facebookFoundByReady`,
   `src/lib/companies/server.ts`); switching it off or taking clients off never is. Never one of the new-client
   sweep's lists: every client is added by hand.
+- **Free links first** (the owner's plan of 2026-12-22: free links, then rules 2 on searched pages, a re-test on
+  about 1,000 companies, scaling only once nearly every accepted page is the location's). While
+  `facebook_emails.search` is off (the default), only a free link is used: the place's Google Maps listing's page,
+  the website's redirect, or a link on the company's own site (`facebook_link`), and that page's read is the row's one
+  AnyAPI call, under the same daily cap. A row with no free link is never searched: once the search's run condition
+  is met, the engine asks the step whether a setting holds it back (`impl.heldBack`, `searchHeldBack` in
+  `facebook-actions.mjs`) before C6's gate, the cell cache and the shared memory, so no call is made and no search the
+  row saved or the memory remembers is read (no searched page is ever picked or read). The cell is skipped: "No free
+  Facebook link, and page searches are off (free links only), so nothing was searched"; the page, its read, the check
+  and the write-to are not run; the row never waits for it and keeps its own Outcome (no recompile: the run
+  condition and the Outcome are as compiled). The step itself also refuses while off (no settings: off). Switching
+  page searches off takes nothing back: an address a searched page gave stays (a pass with page searches off runs no
+  check on such a row, so the live guard leaves it; the re-check judges it by rules 2, with no paid call). The worker
+  lists `facebook_free_links` (`FACEBOOK_FREE_LINKS_CAPABILITY`): an older worker searches for every listed client,
+  so C8 is switched on only while every running worker lists it (nothing refuses it).
 - **The cap:** AnyAPI in `spend_caps.vendor_calls_per_day.anyapi` (the sheet's "AnyAPI" beside the email finders),
   one cap for both APIs, 0 by default: no call, and the rows wait ("No daily cap is set for AnyAPI yet"). One call is
   taken right before each request (a 429 waited out in place takes no second; a row's retry does). What AnyAPI said
@@ -11300,7 +11328,7 @@ and changes no outcome.
   ```sql
   -- 167 applied (both true once it is; validated false: run the file again):
   SELECT position('''facebook''' IN pg_get_constraintdef(oid)) > 0 AS facebook_allowed, convalidated AS validated FROM pg_constraint WHERE conrelid = 'public.enrich_companies'::regclass AND conname = 'enrich_companies_found_by_check';
-  -- The switch and AnyAPI's cap as stored (no facebook_emails row: off, no client):
+  -- The switch and AnyAPI's cap as stored (no facebook_emails row: off, no client; no "search": true in it: free links only):
   SELECT (SELECT value FROM enrich_settings WHERE key = 'facebook_emails') AS facebook_emails, (SELECT value #> '{vendor_calls_per_day,anyapi}' FROM enrich_settings WHERE key = 'spend_caps') AS anyapi_cap;
   -- Today's AnyAPI calls and dollars:
   SELECT kind, used FROM enrich_spend_daily WHERE day = (now() AT TIME ZONE 'utc')::date AND kind IN ('anyapi_calls', 'anyapi_usd');
@@ -11431,7 +11459,9 @@ and changes no outcome.
   3. **Go 2: upload the enrich-worker** from a clean clone of the pushed commit, when no Clay pull is mid-page, **right
      after the push**: from the push on, every recompile (any client, any kind) refuses until the worker running
      lists `facebook_rules_v2`, so another workstream's recompile waits for this upload. Its heartbeat must list
-     `facebook_rules_v2` beside `facebook_emails`, and `spend_today.anyapi_calls` must be 0.
+     `facebook_rules_v2` and `facebook_free_links` beside `facebook_emails`, and `spend_today.anyapi_calls` must be 0.
+     From this upload the worker reads `facebook_emails.search` (missing: off), so every listed client is on free
+     links only until page searches are switched on.
   4. **Go 3: recompile the pilot clients' Companies tables:** `scripts/recompile-pipeline-tables.mjs --kinds=companies
      --client=<the 4 tags>` dry run first (only the two free columns' new inputs and the descriptions; nothing
      refused), then `--apply` (it waits for `facebook_rules_v2`). Run it from main as it is then.
@@ -11442,7 +11472,14 @@ and changes no outcome.
      contacts), with or without `--no-new` as the owner decides. Then read: the vendor-call counter (0), the clients'
      listed counts and Facebook chips, the contacts reported as pushed.
   7. **A separate go before C8 is ever switched on again or AnyAPI's cap raised** (the rows left waiting read their
-     pages only then).
+     pages only then), **free links first**: switched on with "Facebook page searches" off (`facebook_emails.search`
+     missing or false: the statement "The switch and AnyAPI's cap as stored" above) while every running worker lists
+     `facebook_free_links`, so only free links are read (the Maps listing's, the website's redirect, a link on the
+     company's own site); then a re-test on about 1,000 companies, and the scale-up only if nearly every accepted
+     page is the location's.
+  8. **A go of its own for page searches** ("Facebook page searches" on, `search: true`): only after the free-link
+     re-test, under rules 2's tightened pick and check. Not in this build: a page's website or phone filling in a
+     company with no website.
 
   **Turning it back:** `--undo` (emergencies only). The push alone changes nothing for a client whose switch is off.
 - **The files:** see "── Facebook emails (C8 ..." in Key Files. Not in this build: a small-model pick of the page (the

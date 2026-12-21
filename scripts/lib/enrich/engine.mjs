@@ -94,6 +94,17 @@
 // General table, it takes that General row back (facebook-retract.mjs) and its
 // cell reads "Taken back". A switched-off column never gets this far.
 //
+// A step a setting holds back: an action may name a setting that keeps it from
+// running for the table's client (impl.heldBack, given the settings and the
+// table: the words for the cell, or null). Only the Facebook page search does
+// (facebook_emails.search off: free links first, facebook-actions.mjs). It is
+// asked once the run condition is met, before C6's gate, the cell cache, the
+// shared memory, the keys and every spend gate, so a held-back step reads no
+// saved or remembered answer either (the steps after it see none) and calls
+// nothing: the cell is skipped, with the action's words, and read as empty, and
+// the row never waits for it. A holdback that can't be worked out holds the
+// step back (fails closed).
+//
 // The 3-month general email rule (C7, migration 164, search-ledger.mjs): on a
 // Companies (pipeline) row the two email searches (C#31, C#32) are recorded
 // against the company (enrich_search_ledger) whenever a provider answers
@@ -446,6 +457,20 @@ export async function runRow({ row, table, columns, cells, env, db, hooks = {}, 
           continue;
         }
         put(col, { status: "skipped", note: err ? `Run condition could not be evaluated: ${err}` : "Run condition not met" });
+        continue;
+      }
+    }
+    // A setting may hold the step back for this client (impl.heldBack, see the top of this file): before the gate, the
+    // cell cache and the shared memory, so nothing saved or remembered is read for it either.
+    if (typeof impl.heldBack === "function") {
+      let held = null;
+      try {
+        held = impl.heldBack({ settings: config, table, column: col });
+      } catch (e) {
+        held = `Held back: its setting could not be read (${msg(e)})`;
+      }
+      if (held) {
+        put(col, { status: "skipped", note: String(held) });
         continue;
       }
     }

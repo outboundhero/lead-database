@@ -113,7 +113,7 @@ export const VENDOR_CAPS: { key: VendorCapKey; label: string; hint: string }[] =
   { key: "prospeo", label: "Prospeo", hint: "Finds a person's email by name or LinkedIn." },
   { key: "anymail_finder", label: "Anymail Finder", hint: "Finds and checks a person's email." },
   { key: "enrichley", label: "Enrichley", hint: "Checks a general inbox or a person's email." },
-  { key: "anyapi", label: "AnyAPI", hint: "Facebook page searches and page reads (Facebook emails switch). At most $0.0012 a call." },
+  { key: "anyapi", label: "AnyAPI", hint: "Facebook page reads, and page searches while those are on (Facebook emails switch). At most $0.0012 a call." },
 ];
 
 /** The reasoning efforts the settings sheet takes. Left out, none is sent. A Luna model refuses "minimal". */
@@ -197,9 +197,11 @@ export interface PipelineSettings {
   /**
    * Facebook emails (C8, no migration: a missing row reads as off): for the listed clients whose company pulls are on,
    * a company the email chain found no address for has its own location's Facebook page found and read through
-   * AnyAPI, within the day's AnyAPI calls (vendor_calls_per_day.anyapi). Ships off, no client.
+   * AnyAPI, within the day's AnyAPI calls (vendor_calls_per_day.anyapi). Ships off, no client. search: the page
+   * search's own switch (free links first): off unless stored as true, and while off only a link already on the
+   * place's listing or the company's own site is read, nothing is searched.
    */
-  facebook_emails: { enabled: boolean; tags: string[] };
+  facebook_emails: { enabled: boolean; tags: string[]; search: boolean };
   /** The Clay searches (migration 158), as settingsFrom reads them. Ships off, no client. */
   clay_search: ClaySearchSettings;
   /** Promotion into leads (migration 126), as settingsFrom reads it. Ships off. Needs no fit score. */
@@ -504,8 +506,11 @@ export interface SettingsInput {
   linkedin_sources?: PipelineSettings["linkedin_sources"];
   /** Optional: left out, what is stored is kept; written only when it changes. */
   aiark_clay_lists?: PipelineSettings["aiark_clay_lists"];
-  /** Optional (C8): left out, what is stored is kept; written only when it changes. */
-  facebook_emails?: PipelineSettings["facebook_emails"];
+  /**
+   * Optional (C8): left out, what is stored is kept; written only when it changes. Its search may be left out too (a
+   * sheet opened before it): the stored one is kept.
+   */
+  facebook_emails?: Omit<PipelineSettings["facebook_emails"], "search"> & { search?: boolean };
   /** Optional: left out (or a field of it left out), what is stored is kept; written only when it changes. */
   clay_search?: ClaySearchSettings;
   /** Optional: left out, what is stored is kept; the rest of the promotion row is always kept as stored. */

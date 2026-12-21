@@ -43,7 +43,15 @@
 // the whole email chain wrote no address has its own location's Facebook page
 // found and read through AnyAPI (facebook-actions.mjs), within the day's
 // AnyAPI calls (spend_caps.vendor_calls_per_day.anyapi, 0 until an admin sets
-// a number: no call at all). Never added by the new-client sweep.
+// a number: no call at all). Never added by the new-client sweep. Its key
+// search (free links first, the owner's plan of 2026-12-22; no migration) is
+// the page search's own switch, off unless stored as true (a missing key, or
+// any value but true, reads as off): while it is off only a free link is used
+// (the place's Google Maps listing's, the website's redirect, a link on the
+// company's own site), and its page read is the one AnyAPI call; a company with
+// no free link is never searched (facebook-actions.mjs searchHeldBack).
+// flagOn('facebook_search', tag): facebook_emails on for the client and search
+// on.
 //
 // clay_search (migration 158, seeded off; a missing row reads as off) is the
 // switch for the two Clay searches, "Find Companies from LinkedIn (Clay)" and
@@ -137,7 +145,7 @@ export const FLAGS = [
   "linkedin_sources", "linkedin_companies", "linkedin_people",
   "overlap_sharing", "share_push", "share_tag_writes", "weekly_topup", "topup_pull", "never_contact_inboxes",
   "aiark_clay_lists", "clay_search", "clay_companies", "clay_people", "clay_count",
-  "company_duplicates", "facebook_emails",
+  "company_duplicates", "facebook_emails", "facebook_search",
 ];
 
 /**
@@ -371,9 +379,11 @@ export const SETTINGS_DEFAULTS = frozen({
   /**
    * Facebook emails (C8): off, no client. For a listed client whose company pulls are on, a company the email chain
    * found no address for has its own location's Facebook page found and read (facebook-actions.mjs), within the day's
-   * AnyAPI calls (vendor_calls_per_day.anyapi, 0: none). No migration: a missing row reads as this.
+   * AnyAPI calls (vendor_calls_per_day.anyapi, 0: none). search: the page search's own switch, off (free links first:
+   * only a link on the place's listing or the company's own site is read; nothing is searched). No migration: a missing
+   * row, or a missing search key, reads as this.
    */
-  facebook_emails: { enabled: false, tags: [] },
+  facebook_emails: { enabled: false, tags: [], search: false },
   /**
    * The Clay searches (158): off, no client. Small sizes for lead runs (200 people, 500 companies), 100
    * results a page, 15% of the period's results kept back, queries of at most 8,000 characters holding at
@@ -1182,7 +1192,7 @@ function tracksOf(v) {
  *   fit_gate_refresh: { pending: boolean, since: string | null },
  *   linkedin_sources: { enabled: boolean, tags: string[], people_per_company: number },
  *   aiark_clay_lists: { enabled: boolean, tags: string[] },
- *   facebook_emails: { enabled: boolean, tags: string[] },
+ *   facebook_emails: { enabled: boolean, tags: string[], search: boolean },
  *   clay_search: ClaySearch,
  *   linkedin_starter_keywords: { items: string[], version: number | null, source: string | null, sha256: string | null, seeded_at: string | null },
  *   overlap_sharing: OverlapSharing,
@@ -1326,9 +1336,10 @@ export function settingsFrom(rows) {
   const cl = objectOr(byKey.get("aiark_clay_lists"));
   const aiark_clay_lists = { enabled: bool(cl.enabled, D.aiark_clay_lists.enabled), tags: tagsOf(cl.tags) };
 
-  // C8: a missing row reads as off, with no client.
+  // C8: a missing row reads as off, with no client. The page search (free links first) is on only when stored as true:
+  // a missing key, or any other value, reads as off (fails closed: a search is a paid call).
   const fe = objectOr(byKey.get("facebook_emails"));
-  const facebook_emails = { enabled: bool(fe.enabled, D.facebook_emails.enabled), tags: tagsOf(fe.tags) };
+  const facebook_emails = { enabled: bool(fe.enabled, D.facebook_emails.enabled), tags: tagsOf(fe.tags), search: fe.search === true };
 
   const os = objectOr(byKey.get("overlap_sharing"));
   const dos = D.overlap_sharing;
@@ -1452,6 +1463,9 @@ export function settingsFrom(rows) {
  *   facebook_emails         company_pipeline on for the client, facebook_emails enabled and the tag on its tags (C8):
  *                           the six Facebook steps of a Companies (pipeline) row, and the email searches' page read
  *                           recording the Facebook links it finds
+ *   facebook_search         facebook_emails on for the client and facebook_emails.search true (free links first): the
+ *                           Facebook page search (AnyAPI) of a row with no free link; off, it is never sent and only a
+ *                           free link's page is read
  * An unknown name throws, so a typo can't read as "off" silently.
  *
  * @param {Omit<PipelineSettings, "flagOn"> | PipelineSettings} settings  settingsFrom()'s value
@@ -1543,6 +1557,9 @@ export function flagOn(settings, name, tag, ctx = {}) {
     case "facebook_emails":
       // Fails closed on a settings object made before C8 (no facebook_emails key).
       return Boolean(t) && flagOn(s, "company_pipeline", t) && s.facebook_emails?.enabled === true && listed(s.facebook_emails?.tags);
+    case "facebook_search":
+      // Fails closed on a settings object made before the search key (free links first): only true is on.
+      return flagOn(s, "facebook_emails", t) && s.facebook_emails?.search === true;
     default:
       throw new Error(`Unknown switch "${name}"`);
   }
