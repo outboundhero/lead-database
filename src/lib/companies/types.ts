@@ -147,9 +147,10 @@ export interface PipelineSettings {
     memory_days: { website: number; email: number; nothing_found: number };
     /**
      * The duplicate check (C6, migration 164): a later row with the same name, city and state at the same street as an
-     * earlier row of the same client makes no paid step (rows at two or more different streets are different companies;
-     * a row with no street joins while the name has one live street there, else the rows with no street are a company
-     * of their own, worked too); C7 shares a recorded search between rows of one company (the same street) only for
+     * earlier row of the same client, or at a street whose rows share a website of their own with its, makes no paid
+     * step (rows at streets with different websites, or none, are different companies; a row with no street joins while
+     * the name is one company there, else the rows with no street are a company of their own, worked too); C7 shares a
+     * recorded search between rows of one company (the same street, or streets joined by the same website) only for
      * these clients. Ships off, no client. Shown read-only on the sheet; its saves keep it as stored.
      */
     duplicates: { enabled: boolean; tags: string[] };

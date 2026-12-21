@@ -29,14 +29,16 @@ export function duplicatesSentence(cp) {
   const d = cp?.duplicates;
   if (!d || typeof d !== "object") return null;
   const tags = Array.isArray(d.tags) ? d.tags.filter((t) => typeof t === "string" && t) : [];
-  // The street rule (option B, 2026-12-18): rows at different streets are different companies; a street is live while a
-  // row at it passes; the rows with no street join the name's one live street, else they are a company of their own
-  // (the owner's default 1), worked too.
+  // The street rule (option B, 2026-12-18) with its website refinement (2026-12-18/19): rows at different streets are
+  // different companies unless rows at them share a website of their own; a street is live while a row at it passes; the
+  // rows with no street join the name's one company, else they are a company of their own (the owner's default 1),
+  // worked too.
   const what =
-    "Duplicate rows: a later row with the same name, city and state at the same street as an earlier row of the same client " +
-    "(rows at two or more different streets are different companies; a row with no street joins while the name has one live street there, " +
-    "a street with a row that passes the client's rules; with no live street, or two or more, the rows with no street are a company of " +
-    'their own, whose own row is worked too) is marked "Duplicate of row N" and makes no paid step; nothing on it is deleted.';
+    "Duplicate rows: a later row with the same name, city and state at the same street as an earlier row of the same client, or at a street " +
+    "whose rows share a website of their own with the earlier row's (rows at streets with different websites, or none, are different " +
+    "companies; a row with no street joins while the name is one company there, its streets each with a row that passes the client's rules; " +
+    'with no such company, or two or more, the rows with no street are a company of their own, whose own row is worked too) is marked "Duplicate of row N" ' +
+    "and makes no paid step; nothing on it is deleted.";
   if (d.enabled !== true) return `${what} Now: off: rows are not checked for duplicates.`;
   if (!tags.length) return `${what} Now: on, but for no client yet: rows are not checked for duplicates.`;
   return `${what} Now: on for ${tags.length === 1 ? "1 client" : `${tags.length.toLocaleString("en-US")} clients`}: ${tags.join(", ")}.`;
@@ -47,12 +49,12 @@ export function duplicatesSentence(cp) {
  * days, a row's saved answer still counts: only a search asked for on
  * purpose, or a row with no answer yet, searches again (should-fix b).
  * Another row takes a recorded answer only when it is the same company (the
- * street rule: the same own row, so the same street) and its client is on the
- * duplicate check (should-fix c). The record is kept per name, city and state
- * (C7's key, unchanged by the street rule), one answer per search: the
- * companies at a name's different streets share it, so one's answer can take
- * another's place, and that company searches again. Null when the setting is
- * not there to read.
+ * street rule: the same own row, so the same street, or streets joined by the
+ * same website) and its client is on the duplicate check (should-fix c). The
+ * record is kept per name, city and state (C7's key, unchanged by the street
+ * rule), one answer per search: the companies at a name's different streets
+ * share it, so one's answer can take another's place, and that company
+ * searches again. Null when the setting is not there to read.
  *
  * @param {CompanyRecordSettings | null | undefined} cp
  * @returns {string | null}
@@ -66,7 +68,7 @@ export function generalSearchSentence(cp) {
     "kept per name, city and state inside each client, one answer per search (the companies at a name's different streets share it, " +
     "so one's answer can take another's place, and that company is searched again). After that, a row's own saved answer still counts: " +
     "the company is searched again when its email search is re-run on purpose, or for a row with no answer yet. " +
-    "Another row takes the recorded answer only when it is the same company (the same street) and the client is on the duplicate check."
+    "Another row takes the recorded answer only when it is the same company (the same street, or streets joined by the same website) and the client is on the duplicate check."
   );
 }
 

@@ -57,6 +57,11 @@
 //       the base read leaving a rule-4 row's mark out (CC5), and a rule-4 mark not written once the row's office step
 //       has failed since the scan (NF1); the verdicts against the rows as they are now (a row's street changed, its
 //       office cell not done)
+//   F10 the website refinement (streets whose rows share a website of their own are one company): the plan (one own row
+//       holding each street's record, a row with no website at a joined street marked under its street's record), the
+//       dry run's new lines and the listing check's count (the re-review's NF4), the review file's company_streets and
+//       company_websites and its new stratum, a reviewer's "all different" giving row splits, --apply equal to the live
+//       step, a shared website's streets kept apart, the out-of-step row relisted, --undo
 
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -66,13 +71,15 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { checker, localDatabaseUrl } from "./fixtures/test-support.mjs";
-import { companyKeyOf, isSplit, listingKeyOf, noPlaceRange, parseCompanyKey } from "./lib/enrich/company-key.mjs";
+import { companyKeyOf, isSplit, listingKeyOf, noPlaceRange } from "./lib/enrich/company-key.mjs";
 import { keyLists, resetKeyListsCache, SHARED_SITES_STAMP_KEY } from "./lib/enrich/company-key-lists.mjs";
-import { BASE_LOCK_SPACE, BASE_ROW_MARK, claimCompanyRecord, COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY } from "./lib/enrich/company-records.mjs";
-import { baseSnapshot, decideBase, homeKeyOf, parseRecordKey, streetKey, sweepBase } from "./lib/enrich/company-street.mjs";
+import {
+  BASE_LOCK_SPACE, claimCompanyRecord, COMPANY_RECORDS_CAPABILITY, COMPANY_SITE_CAPABILITY, COMPANY_STREET_CAPABILITY, readBaseSnapshots,
+} from "./lib/enrich/company-records.mjs";
+import { decideBase, homeKeyOf, parseRecordKey, siteKeyOf, streetKey, sweepBase } from "./lib/enrich/company-street.mjs";
 import { DUPLICATE_ROW_OUTCOME } from "./lib/enrich/company-template-v2.mjs";
 import {
-  checkVerdicts, lockBases, parseCsv, parseVerdicts, planClient, PRE_RULE_FILE, readRecords, repairListing, requeueStale, REVIEW_COLUMNS, reviewSample,
+  checkVerdicts, listingCheckDryRun, lockBases, parseCsv, parseVerdicts, planClient, PRE_RULE_FILE, readRecords, repairListing, requeueStale, REVIEW_COLUMNS, reviewSample,
   rowOf, scanRows, STRATA, verdictsOf, withSplits, writeClaims, writeMarks, writeVerdicts,
 } from "./lib/enrich/duplicate-backfill.mjs";
 import { bareDomain } from "./lib/enrich/domain.mjs";
@@ -98,7 +105,7 @@ const WORKER = "dbftest-worker";
 const SCRIPTS = fileURLToPath(new URL(".", import.meta.url));
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const TODAY = () => new Date().toISOString().slice(0, 10);
-const ALL_CAPS = [COMPANY_RECORDS_CAPABILITY, GENERAL_SEARCH_CAPABILITY, COMPANY_STREET_CAPABILITY];
+const ALL_CAPS = [COMPANY_RECORDS_CAPABILITY, GENERAL_SEARCH_CAPABILITY, COMPANY_STREET_CAPABILITY, COMPANY_SITE_CAPABILITY];
 /** The lists with no shared site, exclusion or split (the pure parts; F5 and F6 key only names). */
 const NO_LISTS = Object.freeze({ freemail: new Set(), excluded: new Set(), shared: new Set(), splits: new Map() });
 
@@ -126,6 +133,7 @@ function partReview() {
       tag: `${PREFIX}S${i % 4}`, key: `n1|dbftestsample${i}|IL|springfield`, company: street ? `n1|dbftestsample${i}|IL|springfield|a${street}` : `n1|dbftestsample${i}|IL|springfield`,
       rule: "n1", own: row(i * 100, i % 20 === 0), dups: Array.from({ length: size - 1 }, (_, k) => row(i * 100 + k + 1, i % 20 === 0 && k === 0)),
       matched: i % 23 === 0 ? [row(i * 100 + 99)] : [], kind: "placed", street, streets: i % 6 === 5 ? (i % 12 === 5 ? 2 : 0) : 1 + (i % 4 === 0 ? 1 : 0),
+      companyStreets: !street ? [] : i % 13 === 1 ? [street, `${i}dbftestave`] : [street], companySites: i % 13 === 1 ? [site(`chain${i}`)] : [],
       noStreetRows: street && i % 5 === 0 ? 1 : 0, sites: i % 5 === 0 || i % 8 === 0 ? 2 : 1, srcs: i % 29 === 0 ? 2 : 1, listedRows: i % 20 === 0 ? 2 : 0,
       chain: i % 31 === 0, generic: i % 37 === 0, risky: i % 5 === 0 || i % 8 === 0,
     });
@@ -133,18 +141,21 @@ function partReview() {
   const s1 = reviewSample(groups);
   const companies = s1.map((x) => x.group.company);
   const kinds = s1.reduce((m, x) => ({ ...m, [x.kind]: (m[x.kind] ?? 0) + 1 }), /** @type {Record<string, number>} */ ({}));
-  check("50 companies on a fixed seed: the same draw twice, each once, another seed another draw", s1.length === 50 && new Set(companies).size === 50 &&
+  check("55 companies on a fixed seed: the same draw twice, each once, another seed another draw", s1.length === 55 && new Set(companies).size === 55 &&
     same(reviewSample(groups).map((x) => x.group.company), companies) && !same(reviewSample(groups, { seed: 7 }).map((x) => x.group.company), companies), JSON.stringify(kinds));
-  check("the strata are the street rule's: rows with no street joining a street company with two or more websites (10), a company with no street where " +
-    "the name has two or more streets (5), one street with two or more websites (5), then generic names, no city or state, mixed sources, same-street " +
-    "pairs and the sizes, 50 in all",
-    same(STRATA.map((s) => [s.kind, s.quota]), [["no_street_joined", 10], ["no_street_company", 5], ["one_street_websites", 5], ["generic_name", 5],
-      ["no_city_or_state", 5], ["mixed_sources", 4], ["same_street_pair", 4], ["rows_3_to_5", 4], ["rows_6_to_20", 4], ["over_20_rows", 4]]) &&
-      STRATA.reduce((n, s) => n + s.quota, 0) === 50, JSON.stringify(STRATA.map((s) => s.kind)));
-  check("... each to its quota here, the first taking half from companies with two or more listed rows",
-    STRATA.every((s) => kinds[s.kind] === s.quota) && s1.filter((x) => x.kind === "no_street_joined" && x.group.listedRows >= 2).length >= 5, JSON.stringify(kinds));
+  check("the strata are the street rule's: streets joined into one company by a website of their own (5: a chain's branches in one town, the owner's first " +
+    "call), rows with no street joining a street company with two or more websites (10), a company with no street where the name has two or more " +
+    "companies (5), one street with two or more websites (5), then generic names, no city or state, mixed sources, same-street pairs and the sizes, 55 in all",
+    same(STRATA.map((s) => [s.kind, s.quota]), [["streets_joined_by_website", 5], ["no_street_joined", 10], ["no_street_company", 5], ["one_street_websites", 5],
+      ["generic_name", 5], ["no_city_or_state", 5], ["mixed_sources", 4], ["same_street_pair", 4], ["rows_3_to_5", 4], ["rows_6_to_20", 4], ["over_20_rows", 4]]) &&
+      STRATA.reduce((n, s) => n + s.quota, 0) === 55, JSON.stringify(STRATA.map((s) => s.kind)));
+  const chainOf = s1.find((x) => x.kind === "streets_joined_by_website");
+  check("... each to its quota here, rows with no street joining a company with two or more websites taking half from companies with two or more listed rows; " +
+    "a company of two streets says so",
+    STRATA.every((s) => kinds[s.kind] === s.quota) && s1.filter((x) => x.kind === "no_street_joined" && x.group.listedRows >= 2).length >= 5 &&
+      / 2 streets joined by the same website; /.test(chainOf?.why ?? ""), JSON.stringify([kinds, chainOf?.why]));
   const firstOf = s1.find((x) => x.kind === "no_street_company");
-  check("the 'why' counts streets: a company with no street says the name's streets there", /^\d+ rows; no street, and the name at 2 streets there; /.test(firstOf?.why ?? ""),
+  check("the 'why' counts companies: a company with no street says the name's companies there", /^\d+ rows; no street, and the name at 2 companies there; /.test(firstOf?.why ?? ""),
     firstOf?.why);
 
   const head = REVIEW_COLUMNS.join(",");
@@ -371,10 +382,12 @@ let seq = 0;
  * status (null: no cell).
  */
 async function addRow(/** @type {string} */ tag, /** @type {string} */ name, { street = /** @type {string | null} */ (null), office = /** @type {string | null} */ ("done"),
-  passes = true, status = "done", slug = "x", city = /** @type {string | null} */ ("Springfield"), state = /** @type {string | null} */ ("IL"), source = "Google Maps" } = {}) {
+  passes = true, status = "done", slug = "x", city = /** @type {string | null} */ ("Springfield"), state = /** @type {string | null} */ ("IL"), source = "Google Maps",
+  web = /** @type {string | null | undefined} */ (undefined) } = {}) {
   const t = tables[tag];
   const id = String((await one(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, $2, $3) RETURNING id`, [t.companies, `dbftest:${RUN}:${++seq}`, status])).id);
-  const domain = site(slug);
+  // web: the row's input domain as given (null: none), else its own made-up site.
+  const domain = web === undefined ? site(slug) : web;
   const outcome = passes ? "No general email found" : "Excluded by the client's rules";
   for (const [k, v] of [["domain", domain], ["company_outcome", outcome], ["passes_filters", passes]]) {
     await pool.query(`INSERT INTO enrich_cells (row_id, column_key, table_id, status, value) VALUES ($1, $2, $3, 'done', $4::jsonb)`, [id, k, t.companies, JSON.stringify(v)]);
@@ -415,19 +428,13 @@ const marksOf = async (/** @type {string} */ tag) =>
   Object.fromEntries((await all(`SELECT row_id::text AS id, key, holder_row_id::text AS holder FROM enrich_company_duplicates WHERE client_tag = $1 ORDER BY row_id`, [tag]))
     .map((r) => [r.id, `${r.key} <- ${r.holder}`]));
 
-/** One base as the live claim reads it (the spec's BASE_READ, with the exact passing_marks, never a rule-4 row's: BASE_ROW_MARK). */
-async function liveBase(/** @type {string} */ tag, /** @type {string} */ base) {
-  const rows = await all(
-    `SELECT r.key, r.row_id::text AS row_id, r.passes, x.id IS NULL AS holder_gone, x.run_status, c.status AS office_status,
-            c.value #>> '{office,street}' AS office_street,
-            ARRAY(SELECT d.row_id::text FROM enrich_company_duplicates d JOIN enrich_rows y ON y.id = d.row_id
-                   WHERE d.client_tag = r.client_tag AND d.key = r.key AND d.passes AND ${BASE_ROW_MARK} ORDER BY d.row_id LIMIT 2) AS passing_marks
-       FROM enrich_company_records r LEFT JOIN enrich_rows x ON x.id = r.row_id
-       LEFT JOIN enrich_cells c ON c.row_id = r.row_id AND c.column_key = 'office'
-      WHERE r.client_tag = $1 AND (r.key = $2 OR (r.key >= $2 || '|a' AND r.key < $2 || '|b'))`,
-    [tag, base]
-  );
-  return baseSnapshot(base, rows, { state: parseCompanyKey(base)?.state ?? null });
+/**
+ * One base as the live claim reads it (company-records.mjs readBaseSnapshots: BASES_READ_SQL, the holders with their office
+ * cells and input domains; BASES_MARKS_SQL, the base's rows' passing marks by key and website, never a rule-4 row's:
+ * BASE_ROW_MARK), the websites cleaned with the lists.
+ */
+async function liveBase(/** @type {string} */ tag, /** @type {string} */ base, /** @type {any} */ lists) {
+  return /** @type {any} */ ((await readBaseSnapshots(pool, [{ tag, base }], { lists })).get(`${tag}|${base}`));
 }
 
 /**
@@ -488,7 +495,7 @@ async function liveCheck(/** @type {string} */ tag) {
     }
     if (r.office_status !== "done") continue;
     const st = streetKey(r.office_street, { state: k.state });
-    const d = decideBase(await liveBase(tag, k.key), { id: r.id, st, passes: r.passes });
+    const d = decideBase(await liveBase(tag, k.key, lists), { id: r.id, st, passes: r.passes, site: siteKeyOf(r.domain_input, lists) });
     bases.add(k.key);
     out.street++;
     out.looked++;
@@ -496,9 +503,9 @@ async function liveCheck(/** @type {string} */ tag) {
     if (!ok) out.bad.push({ id: r.id, d: { kind: d.kind, how: d.how, writes: d.writes, keep: d.keep, mark: d.mark }, held, mark });
   }
   for (const b of bases) {
-    const s = sweepBase(await liveBase(tag, b));
+    const s = sweepBase(await liveBase(tag, b, lists));
     out.sweeps++;
-    if (s.queue) out.sweepQueue.push(b);
+    if (s.holders.length) out.sweepQueue.push(b);
   }
   return out;
 }
@@ -658,7 +665,8 @@ async function partDryRun(/** @type {string} */ tmp) {
     dry.out);
   check("the street rule's line: 8 bases, 11 streets, 10 street companies, 2 rows with no street joined to their one street, 2 companies with no street " +
     "where the name has two streets, 3 bases the 12-16 rule merged now kept apart (G12's, G13's and the two-street name's), 1 row in no company (G13's failing row)",
-    /^ {2}The street rule: 8 bases \(a name, or a website, in a town\); 11 streets; 10 street companies; 2 rows with no street joined to their base's one street; 2 companies with no street in bases with two or more streets; 3 bases the 12-16 rule merged are now kept apart; 1 rows in no company \(/m.test(dry.out),
+    /^ {2}The street rule: 8 bases \(a name, or a website, in a town\); 11 streets; 10 street companies; 2 rows with no street joined to their base's one company; 2 companies with no street in bases with two or more companies; 3 bases the 12-16 rule merged are now kept apart; 1 rows in no company \(/m.test(dry.out) &&
+      /^ {2}Streets joined by a website of their own: 0 companies of two or more streets \(0 rows, 0 streets in all\); 0 bases are one company only through a website/m.test(dry.out),
     dry.out);
   check("... left to the live step: the running row, the row whose office cell is not done, and nothing by the self-check",
     /Left to the live step \(they check themselves when worked\): 0 queued, 1 running, 0 held; 1 rows whose office cell is not done; 0 rows left by the self-check \(expected 0\)\. Groups with no row that passes the client's rules \(nothing marked\): 0\. Rows with no company key: 0\./.test(dry.out),
@@ -667,7 +675,7 @@ async function partDryRun(/** @type {string} */ tmp) {
     /^ {2}Company records: 14 to claim, 0 to replace, 0 to drop\. Marked before but not a duplicate now \(queued to check again\): 0\.$/m.test(dry.out), dry.out);
   check("... the riskiest merges are companies with two or more websites (3: G1's, G3's and the two-street name's, with two listed rows; G35 has one " +
     "website); the listed duplicate folds into its street's own row",
-    /Riskiest merges: 3 companies have two or more websites of their own \(1 with two or more listed rows\)\. Of the 1 listed rows that would be unlisted, 1 fold into an own row with another website of its own and 0 into one with none\./.test(dry.out) &&
+    /Riskiest merges: 3 companies have two or more websites of their own, or two or more streets joined by one \(1 with two or more listed rows\)\. Of the 1 listed rows that would be unlisted, 1 fold into an own row with another website of its own and 0 into one with none\./.test(dry.out) &&
       /1 general and 0 people under the rows it would mark; 1 general and 0 people emails usable and new/.test(dry.out), dry.out);
   const file = join(tmp, "review.csv");
   const withFile = backfill(`--review-out=${file}`);
@@ -728,6 +736,10 @@ async function partRefusals(/** @type {string} */ tmp, /** @type {Awaited<Return
   const noCap = backfill("--apply", `--verdicts=${verdicts}`);
   check("--apply refuses while the worker running lists company_records and general_search but not company_records_street (the street rule): exit 2, nothing written",
     noCap.code === 2 && /does not list company_records_street, so it would not run the street rule/.test(noCap.out) && (await tState()) === before, noCap.out);
+  await heartbeat([COMPANY_RECORDS_CAPABILITY, GENERAL_SEARCH_CAPABILITY, COMPANY_STREET_CAPABILITY]);
+  const noSite = backfill("--apply", `--verdicts=${verdicts}`);
+  check("... and while it lists the street rule but not company_records_site (its website joining: such a worker would take a company of two streets apart again, and pay)",
+    noSite.code === 2 && /does not list company_records_site, so it would not run the street rule's website joining/.test(noSite.out) && (await tState()) === before, noSite.out);
   await heartbeat(ALL_CAPS);
   await pool.query(`UPDATE enrich_columns SET inputs = inputs - 'street' WHERE table_id = $1 AND key = 'duplicate_of'`, [tables[T].companies]);
   const noInput = backfill("--apply", `--verdicts=${verdicts}`);
@@ -825,7 +837,7 @@ async function partApply(/** @type {{ verdicts: string }} */ v) {
   const stamped = a2?.value?.marked;
   check("the cells: { row_id, key (the record key), rule, was, marked } and the street rule's words (G1: its own row has no street; the two-street name: the same street)",
     a2?.status === "done" && days.includes(stamped) && same(a2.value, { row_id: Number(R.a1), key: A("a", "77orchardhillst"), rule: "n1", was: "No general email found", marked: stamped }) &&
-      a2.note === `Marked on ${stamped} with today's duplicates: same company as row ${R.a1} (same name, city and state; its own row has no street, and this is the name's only street there). Its outcome before was 'No general email found'. This row makes no paid step; nothing on it is deleted.` &&
+      a2.note === `Marked on ${stamped} with today's duplicates: same company as row ${R.a1} (same name, city and state; its own row has no street, and this is the name's only company there). Its outcome before was 'No general email found'. This row makes no paid step; nothing on it is deleted.` &&
       /\(same name, city and state, at the same street\)\. Its outcome before was 'Has a general email'\./.test(k2?.note ?? "") &&
       /\(same name and website; no city or state\)/.test((await cellOf(R.g1, "duplicate_of"))?.note ?? ""),
     JSON.stringify({ a2, k2 }));
@@ -1036,7 +1048,7 @@ async function partMarks() {
   check("a failing row at a street whose passing row is itself a duplicate (of a row with no street) is marked in the same page: the page decides again once that mark is written",
     same(await markOf(S.v2), { key: homeKeyOf(V, sk("5 Weave St")), holder: S.v1, passes: true }) &&
       same(await markOf(S.v3), { key: homeKeyOf(V, sk("5 Weave St")), holder: S.v1, passes: false }) &&
-      /its own row has no street, and this is the name's only street there/.test((await cellOf(S.v3, "duplicate_of"))?.note ?? ""));
+      /its own row has no street, and this is the name's only company there/.test((await cellOf(S.v3, "duplicate_of"))?.note ?? ""));
   // Its street back: the next run (the catch-up) marks it.
   await setOffice(S.p2, "41 Cobble Ln");
   const again = await scanU(Date.now());
@@ -1361,6 +1373,105 @@ async function partRepairs() {
       same(await all(`SELECT key, row_id::text AS row_id FROM enrich_company_splits WHERE client_tag = $1`, [RV]), [{ key: TB, row_id: M.t3 }]), JSON.stringify(wv));
 }
 
+// ── F10. The website refinement ─────────────────────────────────────────────
+
+const WEB = `${PREFIX}D`; // F10's client: the website refinement end to end
+/** The command run on WEB, as backfill() runs it on T. */
+function backfillWeb(/** @type {string[]} */ ...args) {
+  const r = spawnSync(process.execPath, [join(SCRIPTS, "mark-duplicate-companies.mjs"), `--client=${WEB}`, "--settle-seconds=0", ...args],
+    { env: { PATH: process.env.PATH, DATABASE_URL: url }, encoding: "utf8", timeout: 300_000 });
+  return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+}
+
+async function partWebsite(/** @type {string} */ tmp) {
+  section("F10. The website refinement (streets whose rows share a website of their own are one company): the plan, the dry run's lines, the review file and its new stratum, " +
+    "a reviewer's 'all different', --apply equal to the live step, a shared website left apart, the listing check counted and put right, --undo");
+  await addTables(WEB);
+  /** @type {Record<string, string>} */
+  const H = {};
+  // A chain's branches in one town on one website: three streets, and a row with no website at the second street.
+  H.h1 = await addRow(WEB, "Harborline Pharmacy", { street: "10 Pier St", slug: "hp" });
+  H.h2 = await addRow(WEB, "Harborline Pharmacy", { street: "220 Dock Ave", slug: "hp" });
+  H.h3 = await addRow(WEB, "Harborline Pharmacy", { street: "35 Wharf Rd", slug: "hp" });
+  H.h4 = await addRow(WEB, "Harborline Pharmacy", { street: "220 Dock Avenue", web: null });
+  // Two streets of a name on a website more than 3 names use (a shared site): never joined, two companies.
+  H.s1 = await addRow(WEB, "Seaview Tackle", { street: "5 Gull Ln", slug: "sharedtk" });
+  H.s2 = await addRow(WEB, "Seaview Tackle", { street: "80 Tern Way", slug: "sharedtk" });
+  for (const n of ["Two", "Three", "Four"]) H[`s${n}`] = await addRow(WEB, `Seaview Bait ${n}`, { street: "1 Other St", slug: "sharedtk", city: "Peoria" });
+  // A row whose stored counts are out of step with its contacts (none): a row none of the run's marks touch.
+  await pool.query(`UPDATE enrich_companies SET general_emails = 5 WHERE row_id = $1`, [H.sTwo]);
+  const HB = baseOf("Harborline Pharmacy");
+  const SB = baseOf("Seaview Tackle");
+  const hk = (/** @type {string} */ st) => homeKeyOf(HB, sk(st));
+
+  resetKeyListsCache();
+  const lists = { ...(await keyLists(pool)), shared: new Set([site("sharedtk")]) };
+  const scannedRows = (await scanRows(pool, { tags: [WEB], lists })).get(WEB) ?? [];
+  const plan = planClient({ tag: WEB, rows: scannedRows, records: null, lists, claimAt: Date.now() });
+  const hBase = plan.bases.find((w) => w.base === HB);
+  const g = plan.groups.find((x) => x.key === HB);
+  check("the plan: the chain's three streets one company, its own row holding each street's record, the other rows marked under their own street's record " +
+    "(the row with no website at the second street too); the shared website's two streets two companies, nothing marked",
+    same(hBase?.claims.map((c) => [c.key, c.row]).sort(), [[hk("10 Pier St"), H.h1], [hk("220 Dock Ave"), H.h1], [hk("35 Wharf Rd"), H.h1]].sort()) &&
+      same(plan.marks.filter((m) => m.base === HB).map((m) => [m.row.id, m.key, m.holder]).sort(),
+        [[H.h2, hk("220 Dock Ave"), H.h1], [H.h3, hk("35 Wharf Rd"), H.h1], [H.h4, hk("220 Dock Ave"), H.h1]].sort()) &&
+      same(g?.companyStreets, [sk("10 Pier St"), sk("220 Dock Ave"), sk("35 Wharf Rd")]) && same(g?.companySites, [site("hp")]) && g?.risky === true &&
+      same(plan.bases.find((w) => w.base === SB)?.claims.map((c) => c.row).sort(), [H.s1, H.s2].sort()) && !plan.marks.some((m) => m.base === SB) &&
+      plan.stats.siteCompanies === 1 && plan.stats.siteCompanyRows === 4 && plan.stats.siteStreets === 3 && plan.stats.siteBases === 1 && plan.stats.selfCheck === 0,
+    JSON.stringify({ claims: hBase?.claims, marks: plan.marks.map((m) => [m.row.id, m.key, m.holder]), g: g && { s: g.companyStreets, w: g.companySites }, stats: plan.stats }));
+
+  const before = JSON.stringify([await recordsOf(WEB), await marksOf(WEB)]);
+  const file = join(tmp, "review-web.csv");
+  const dry = backfillWeb(`--review-out=${file}`);
+  const csv = existsSync(file) ? parseCsv(readFileSync(file, "utf8")) : [];
+  const col = (/** @type {string} */ n) => csv[0]?.indexOf(n) ?? -1;
+  const lines = csv.slice(1);
+  check("the dry run: one company of three streets joined by a website (4 rows), one base one company only through it; the shared website's base kept apart",
+    dry.code === 0 && /^Dry run: 1 groups; 3 rows would be marked as duplicates/m.test(dry.out) &&
+      /^ {2}Streets joined by a website of their own: 1 companies of two or more streets \(4 rows, 3 streets in all\); 1 bases are one company only through a website \(option B would have kept their streets apart\)\.$/m.test(dry.out) &&
+      /Riskiest merges: 1 companies have two or more websites of their own, or two or more streets joined by one/.test(dry.out), dry.out);
+  check("... the listing check counted, read only (the re-review's NF4): the one row whose stored counts are not its contacts', which --apply relists though no mark touches it",
+    /^ {2}Listing check: 1 of the 9 Companies rows in scope are out of step with their contacts or their mark now \(0 duplicates still listed, 0 with an Outcome that disagrees about "Duplicate of another row", 1 whose stored counts are not their contacts'/m.test(dry.out) &&
+      (await listingCheckDryRun(pool, { tags: [WEB] })).counts === 1, dry.out);
+  check("the review file: the company's lines with its streets and websites (company_streets, company_websites), in the stratum the owner reviews first (streets joined by a website)",
+    lines.length === 4 && lines.every((l) => l[col("kind")] === "streets_joined_by_website" && l[col("company_streets")] === [sk("10 Pier St"), sk("220 Dock Ave"), sk("35 Wharf Rd")].join(" ") &&
+      l[col("company_websites")] === site("hp") && l[col("company")] === hk("10 Pier St")) && /3 streets joined by the same website/.test(lines[0]?.[col("why")] ?? ""),
+    JSON.stringify(lines.map((l) => [l[col("kind")], l[col("company_streets")], l[col("company_websites")], l[col("why")]])));
+  const verdicts = join(tmp, "verdicts-web.csv");
+  writeCsv(verdicts, [csv[0], ...lines.map((l) => l.map((c, i) => (i === col("your_verdict") ? (l[col("row_id")] === H.h1 ? "all different" : "") : c)))]);
+  const split = backfillWeb(`--verdicts=${verdicts}`);
+  check("a reviewer's 'all different' on a company the website joined: a row split for each of its rows (the owner's tool to take branches apart), so nothing of it is marked",
+    split.code === 0 && /^The review file's verdicts: 4 row split\(s\) \(4 for companies all different\)\.$/m.test(split.out) && /^Dry run: 0 groups; 0 rows would be marked/m.test(split.out),
+    split.out);
+  check("... the dry runs wrote nothing", JSON.stringify([await recordsOf(WEB), await marksOf(WEB)]) === before);
+
+  await heartbeat(ALL_CAPS);
+  const applied = backfillWeb("--apply");
+  const recs = await recordsOf(WEB);
+  const marks = await marksOf(WEB);
+  check("--apply: the chain's own row holds its three streets' records, its other rows marked under their streets' records; the shared website's streets each their own row",
+    applied.code === 0 && recs[hk("10 Pier St")] === H.h1 && recs[hk("220 Dock Ave")] === H.h1 && recs[hk("35 Wharf Rd")] === H.h1 &&
+      marks[H.h2] === `${hk("220 Dock Ave")} <- ${H.h1}` && marks[H.h3] === `${hk("35 Wharf Rd")} <- ${H.h1}` && marks[H.h4] === `${hk("220 Dock Ave")} <- ${H.h1}` &&
+      recs[homeKeyOf(SB, sk("5 Gull Ln"))] === H.s1 && recs[homeKeyOf(SB, sk("80 Tern Way"))] === H.s2 && !marks[H.s1] && !marks[H.s2],
+    JSON.stringify({ recs, marks, out: applied.out.slice(-1500) }));
+  const h3cell = await cellOf(H.h3, "duplicate_of");
+  check("... the cell says the same name, city and state and website, at another street",
+    h3cell?.status === "done" && /same name, city and state and website \(.*\), at another street/.test(h3cell?.note ?? ""), JSON.stringify(h3cell));
+  check("... the catch-up writes nothing, and the listing check relisted the row out of step (no mark of the run touched it)",
+    /^Catch-up: company records: 0 claimed, 0 replaced, 0 dropped/m.test(applied.out) && /^Catch-up: marked 0 row\(s\)/m.test(applied.out) &&
+      /^Listings checked: 1 rows relisted/m.test(applied.out) && (await listingCheckDryRun(pool, { tags: [WEB] })).rows === 0, applied.out);
+  const lc = await liveCheck(WEB);
+  const claims = await liveClaims(WEB);
+  check("--apply equals the live step: every worked row decided again by decideBase on the base as it is changes nothing (the websites read as the claim reads them), " +
+    "the sweep's look queues no holder, and the live claim itself agrees",
+    lc.bad.length === 0 && lc.street === 9 && lc.sweepQueue.length === 0 && claims.bad.length === 0, JSON.stringify({ lc, claims }));
+  check("... and after the live claims the records and marks are as --apply wrote them", same(await recordsOf(WEB), recs) && same(await marksOf(WEB), marks));
+  const undone = backfillWeb("--undo");
+  check("--undo: the marks cleared and their outcomes put back, the records dropped",
+    undone.code === 0 && Object.keys(await marksOf(WEB)).length === 0 && Object.keys(await recordsOf(WEB)).length === 0 &&
+      (await cellOf(H.h3, "company_outcome"))?.value === "No general email found", undone.out);
+}
+
 // ── Run ─────────────────────────────────────────────────────────────────────
 
 async function cleanup() {
@@ -1423,6 +1534,7 @@ try {
   await partUndo();
   await partMarkLocks();
   await partRepairs();
+  await partWebsite(tmp);
 } catch (e) {
   count.failed++;
   console.error("\nUNEXPECTED:", e);

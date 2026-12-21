@@ -228,6 +228,8 @@ export const COMPANY_COLUMNS_V2 = Object.freeze([
     // Right after the client's rules, so it runs before every paid step (the engine's gate fails closed otherwise).
     // street: the chosen office's street (the street rule, option B). The office is already upstream (use_city and
     // use_state read it), so the order is unchanged; a failed office blocks the input, so the gate still fails closed.
+    // domain: the input domain, which the key reads, and which joins a name's streets into one company when their rows
+    // share it as a website of their own (the website refinement: no new input).
     key: DUPLICATE_COLUMN, from: null, kind: "action", action: "company_record", flag: [DUPLICATE_FLAG], run_if: null,
     inputs: {
       company: "{{company}}", city: "{{use_city}}", state: "{{use_state}}", domain: "{{domain}}", passes: "{{passes_filters}}",
@@ -580,7 +582,7 @@ const OURS = {
   [DUPLICATE_COLUMN]: {
     name: "Duplicate of", data_type: "json", provider: "Company records",
     description:
-      "Another row of this client with the same name, city and state at the same street (rows at two or more different streets are different companies; a row with no street goes with the name's only street there, and with two or more streets the rows with no street are a company of their own; with no name, the same website, city and state; with no city or state, the same name and the same website) is the company's own row: this row reads \"Duplicate of row N\" and makes no paid step, and an answer it already has is kept. The first row worked that passes the client's rules is the company's own row; a row that passes takes over from one deleted or stopped with an error, and the rows marked under a company are worked again when its own row stops passing or changes. A reviewer can split a company (\"not the same company\"). Switched off: company_duplicates while the client is not on the duplicate check. Nothing is deleted.",
+      "Another row of this client with the same name, city and state at the same street, or at streets whose rows share a website of their own (rows at streets with different websites, or none, are different companies; a row with no street goes with the name's only company there, and with two or more companies the rows with no street are a company of their own; with no name, the same website, city and state; with no city or state, the same name and the same website) is the company's own row: this row reads \"Duplicate of row N\" and makes no paid step, and an answer it already has is kept. The first row worked that passes the client's rules is the company's own row; a row that passes takes over from one deleted or stopped with an error, and the rows marked under a company are worked again when its own row stops passing or changes. A reviewer can split a company (\"not the same company\"). Switched off: company_duplicates while the client is not on the duplicate check. Nothing is deleted.",
   },
   held_people: { name: "People held in the database", data_type: "json", provider: "Lead database" },
   facebook_link: {

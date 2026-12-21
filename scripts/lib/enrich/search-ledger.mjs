@@ -56,10 +56,12 @@
 //     city and state: another row's answer is taken only when both rows have
 //     the same C6 own row (the row itself when it holds a company record, else
 //     the row its mark names; one statement, OWN_ROWS_SQL, read once a pass,
-//     only when the record holds another row's answer). A row always takes
-//     its own. What that costs, plainly:
+//     only when the record holds another row's answer): the rows of a company
+//     whose streets a website joins (C6's website refinement) have one own
+//     row, which holds all its streets' records, so they share its answers. A
+//     row always takes its own. What that costs, plainly:
 //       - the record keeps one answer per search (column), so in a base with
-//         two or more live streets the companies' answers take each other's
+//         two or more companies the companies' answers take each other's
 //         place: a company whose answer was replaced searches again (and
 //         pays) inside the days, at its next own row after a takeover or a
 //         re-work with changed inputs (a re-work with unchanged inputs keeps
@@ -71,7 +73,13 @@
 //         takes them as its own, as 12-17 did. Such an answer is then that
 //         row's own: kept with the duplicate check switched off and after the
 //         backfill's --undo, and it leaves the record with that row if a
-//         reviewer takes that row out of the company;
+//         reviewer takes that row out of the company. They go with the
+//         record of the company it searched for (a street record it held,
+//         else K: the re-review's NF2); when its street records are dropped
+//         rather than taken (no row of that company passes then, or the
+//         decision drops them beside K going to the company with no street),
+//         they stay with the deleted row and that company's next own row
+//         searches again (NF3);
 //       - a row that stopped passing (it gave its company up and holds no
 //         record and no mark) or moved to another street keeps its answers
 //         under its own name: its former company's next own row does not take

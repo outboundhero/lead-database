@@ -224,7 +224,7 @@ import { projectCompanyV2 } from "./lib/enrich/project-company.mjs";
 import { projectContact } from "./lib/enrich/project-contacts.mjs";
 import { reoonBalanceInfo, requeueRowsForHeldKeys, requeueWaitingTemplateRows } from "./lib/enrich/company-actions.mjs";
 import {
-  COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATES_SWEEP_MS, giveUpNoPlaceMark, OFFICE_COLUMN, sweepCompanyDuplicates,
+  COMPANY_RECORDS_CAPABILITY, COMPANY_SITE_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATES_SWEEP_MS, giveUpNoPlaceMark, OFFICE_COLUMN, sweepCompanyDuplicates,
 } from "./lib/enrich/company-records.mjs";
 import { refreshSharedSites, SHARED_SITE_NAMES, SHARED_SITES_STAMP_KEY } from "./lib/enrich/company-key-lists.mjs";
 import { GENERAL_SEARCH_CAPABILITY, pruneAnswers, setLedgerLog } from "./lib/enrich/search-ledger.mjs";
@@ -308,6 +308,10 @@ CAPABILITIES.push(COMPANY_RECORDS_CAPABILITY);
 // (the column's street input, under the base locks) and its sweep looks at the bases; the recompile (which adds the
 // street input) and the backfill (which plans by street) refuse while the worker running lacks it.
 CAPABILITIES.push(COMPANY_STREET_CAPABILITY);
+// company_records_site (C6, the street rule's website refinement): its "Duplicate of" step joins a name's streets whose
+// rows share a website of their own (the column's domain input) into one company, and its sweep looks at every holder of
+// such a company; the backfill (which plans those companies) refuses while the worker running lacks it.
+CAPABILITIES.push(COMPANY_SITE_CAPABILITY);
 // general_search (C7, migration 164): this worker records every general email search against the company and applies
 // the 3-month rule; the recompile, the backfill and the seed refuse while the worker running lacks it.
 CAPABILITIES.push(GENERAL_SEARCH_CAPABILITY);

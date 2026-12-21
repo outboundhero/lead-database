@@ -50,13 +50,14 @@ const NOT_LISTED: { outcome: string; label: string; status?: "waiting" | "error"
   { outcome: "Stopped by the client's filters", label: "Stopped by the filters" },
   { outcome: "On the never-contact list", label: "Never contact" },
   // C6 (migration 164): a later row of the same company (the "Duplicate of" column); its company's own row is worked.
-  // The street rule (option B): rows at different streets are different companies; the rows with no street join the
-  // name's one live street, else they are a company of their own (the owner's default 1).
+  // The street rule (option B) with its website refinement: rows at different streets are different companies unless rows
+  // at them share a website of their own; the rows with no street join the name's one company, else they are a company of
+  // their own (the owner's default 1).
   {
     outcome: "Duplicate of another row",
-    label: "Duplicate (same name, town and street)",
+    label: "Duplicate (same name, town and street or website)",
     title:
-      "Another row of this client is the same company: the same name, city and state at the same street (a row with no street counts with the name's one live street there, a street with a row that passes the client's rules; with no live street, or two or more, the rows with no street are a company of their own; with no name, the same website, city and state; with no city or state, the same name and website). It makes no paid step. Opens these rows in the Clay section.",
+      "Another row of this client is the same company: the same name, city and state at the same street, or at streets that share the same website of its own (a row with no street counts with the name's one company there, its streets each with a row that passes the client's rules; with no such company, or two or more, the rows with no street are a company of their own; with no name, the same website, city and state; with no city or state, the same name and website). It makes no paid step. Opens these rows in the Clay section.",
   },
   { outcome: "General inbox already in the database", label: "Inbox already in the database" },
   { outcome: "People already in the database", label: "People already in the database" },

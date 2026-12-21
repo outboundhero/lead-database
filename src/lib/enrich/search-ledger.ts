@@ -24,8 +24,10 @@ import type { GeneralSearch } from "@/lib/enrich/types";
 // and date read only its own company's answers, as the worker's rule takes
 // them (search-ledger-words.mjs answersForRow): its own, and those of rows with
 // the same C6 own row (OWN_ROWS_SQL), not taken out of the company by a
-// reviewer. Another street's company's search is not this company's: the row
-// would search again. With the check off a record is read whole, as before.
+// reviewer. Another street's company's search is not this company's (unless a
+// website joins the two streets into one company, whose rows have one own row):
+// the row would search again. With the check off a record is read whole, as
+// before.
 
 const KIND = "general_email";
 const RECHECK_MS = 60_000;

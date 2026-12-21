@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // mark-duplicate-companies.mjs: today's duplicates (C6, migration 164, build
 // stage 7), under the street rule (option B, 2026-12-18: rows at two or more
-// different streets are different companies). Rows of a client's Companies
-// (pipeline) table worked before the "Duplicate of" step was on, grouped into
-// companies (the same name, city and state at the same street; a row with no
-// street joins the name's only street there, and with two or more streets the
-// rows with no street are a company of their own; the no-name and no-place
-// forms as before) and marked as the step marks them. The rules are in
-// scripts/lib/enrich/duplicate-backfill.mjs and company-street.mjs.
+// different streets are different companies) with its website refinement
+// (2026-12-18/19: streets whose rows share a website of their own are one
+// company). Rows of a client's Companies (pipeline) table worked before the
+// "Duplicate of" step was on, grouped into companies (the same name, city and
+// state at the same street, or at streets joined by the same website; a row
+// with no street joins the name's only company there, and with two or more
+// companies the rows with no street are a company of their own; the no-name
+// and no-place forms as before) and marked as the step marks them. The rules
+// are in scripts/lib/enrich/duplicate-backfill.mjs and company-street.mjs.
 //
 //   node --env-file=.env.local scripts/mark-duplicate-companies.mjs [--client=ABC,XYZ] [--review-out=<file>] [--verdicts=<file>] [--verbose]
 //   node --env-file=.env.local scripts/mark-duplicate-companies.mjs --apply [--client=ABC,XYZ] [--verdicts=<file>]
@@ -20,9 +22,11 @@
 // the groups, the rows it would mark (how many pass the client's rules, how
 // many are listed today and would be unlisted), the rows with no city or
 // state matched by name and website, the street rule's counts (the streets,
-// the street companies, the rows with no street joined to their name's one
-// street, the companies with no street where the name has two or more
-// streets, the names the 12-16 rule made one company that are now kept apart,
+// the street companies, the companies of two or more streets joined by a
+// website and their rows and streets, the bases a website makes one company
+// that option B would have kept apart, the rows with no street joined to their
+// name's one company, the companies with no street where the name has two or
+// more, the names the 12-16 rule made one company that are now kept apart,
 // the rows in no company), the rows left to the live step (queued, running
 // or held; their office cell not done; the bases and keys left whole while a
 // row the scan can't judge holds one of their records, or would get one: a
@@ -35,10 +39,13 @@
 // up), and the contacts that would move to their company's own row (build
 // stage 10: General and People emails under the rows it would mark, how many
 // are usable and new, so promotable once the own row is listed, and how many
-// are at the duplicate's own website where the own row has another). Nothing
-// is written to the database.
+// are at the duplicate's own website where the own row has another), and the
+// listing check's rows: the Companies rows of the clients whose listing is out
+// of step with their contacts or their mark now, which --apply relists after
+// its passes (all of them, not only the rows it marks: the re-review's NF4).
+// Nothing is written to the database.
 //
-// --review-out  writes the 50-group review file there (a CSV, one line per
+// --review-out  writes the 55-group review file there (a CSV, one line per
 //               row: its street and street key, the company's record key in
 //               "company", a blank your_verdict). It must be outside this
 //               public repository: it names clients. The sample over-samples
@@ -60,8 +67,9 @@
 // --apply       only with the owner's go after the review. It refuses (exit 2)
 //               until the enrichment worker running lists company_records,
 //               general_search (the switch also lets a company's rows share
-//               its recorded email search) and company_records_street (the
-//               street rule), while a Companies table in scope lacks the
+//               its recorded email search), company_records_street (the
+//               street rule) and company_records_site (its website
+//               refinement), while a Companies table in scope lacks the
 //               "Duplicate of" column or its street input (run the recompile
 //               first), and while the database and its WAL take
 //               company_pipeline.bulk_write_limit_gib (118 GiB) or more; it
@@ -77,7 +85,8 @@
 //               the live step), moves each marked row's contacts under its own row,
 //               relists, and makes one catch-up pass; last it relists the rows
 //               whose listing is out of step with their contacts or their mark
-//               (a run stopped part way left them so). Nothing is deleted. Run
+//               (a run stopped part way left them so; every such row of the
+//               clients, which the dry run counts). Nothing is deleted. Run
 //               it again about an hour later: it changes only rows finished in
 //               between; after a run that stopped or failed part way, run it
 //               again too (it puts the listings right).
@@ -90,8 +99,9 @@
 //               general email search holds another row's answer (with the
 //               check off a row keeps only its own: it searches for itself
 //               and may pay), drops the clients' company records and relists
-//               the rows whose listing is out of step. The bulk write limit
-//               applies. --undo --dry-run counts what it would do.
+//               the rows whose listing is out of step (every such row of the
+//               clients). The bulk write limit applies. --undo --dry-run
+//               counts what it would do, those rows too.
 // --client      only these clients (a careful first run; the tests).
 //
 // Env: DATABASE_URL. Exit 0 done, 2 refused or stopped, 1 failed.
@@ -100,10 +110,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { COMPANY_RECORDS_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATE_COLUMN } from "./lib/enrich/company-records.mjs";
+import { COMPANY_RECORDS_CAPABILITY, COMPANY_SITE_CAPABILITY, COMPANY_STREET_CAPABILITY, DUPLICATE_COLUMN } from "./lib/enrich/company-records.mjs";
 import {
-  applyBackfill, BACKFILL_NOTE, checkVerdicts, contactsToMove, copiedAnswerRows, dryRunLists, insideRepo, movedContacts, parseVerdicts, planClient,
-  readRecords, REVIEW_SEED, reviewCsv, reviewDetails, reviewSample, scanRows, totals, undoBackfill, verdictsOf, withSplits,
+  applyBackfill, BACKFILL_NOTE, checkVerdicts, contactsToMove, copiedAnswerRows, dryRunLists, insideRepo, listingCheckDryRun, movedContacts, parseVerdicts,
+  planClient, readRecords, REVIEW_SEED, reviewCsv, reviewDetails, reviewSample, scanRows, totals, undoBackfill, verdictsOf, withSplits,
 } from "./lib/enrich/duplicate-backfill.mjs";
 import { checkHeadroom } from "./lib/enrich/headroom.mjs";
 import { GENERAL_SEARCH_CAPABILITY } from "./lib/enrich/search-ledger.mjs";
@@ -247,9 +257,13 @@ async function dryRunOrApply() {
     );
     console.log(
       `  The street rule: ${fmt(t.bases)} bases (a name, or a website, in a town); ${fmt(t.streets)} streets; ${fmt(t.streetCompanies)} street companies; ` +
-        `${fmt(t.joined)} rows with no street joined to their base's one street; ${fmt(t.noStreetCompanies)} companies with no street in bases with two or ` +
-        `more streets; ${fmt(t.apart)} bases the 12-16 rule merged are now kept apart; ${fmt(t.free)} rows in no company (they don't pass the client's ` +
+        `${fmt(t.joined)} rows with no street joined to their base's one company; ${fmt(t.noStreetCompanies)} companies with no street in bases with two or ` +
+        `more companies; ${fmt(t.apart)} bases the 12-16 rule merged are now kept apart; ${fmt(t.free)} rows in no company (they don't pass the client's ` +
         "rules, and no row that does is in their company: never marked)."
+    );
+    console.log(
+      `  Streets joined by a website of their own: ${fmt(t.siteCompanies)} companies of two or more streets (${fmt(t.siteCompanyRows)} rows, ` +
+        `${fmt(t.siteStreets)} streets in all); ${fmt(t.siteBases)} bases are one company only through a website (option B would have kept their streets apart).`
     );
     const busy = (t.busyBases ?? 0) + (t.busyKeys ?? 0);
     const busyWords = busy
@@ -269,8 +283,8 @@ async function dryRunOrApply() {
         `Marked before but not a duplicate now (queued to check again): ${fmt(t.stale)}.`
     );
     console.log(
-      `  Riskiest merges: ${fmt(t.riskyGroups)} companies have two or more websites of their own (${fmt(t.riskyListed)} with two or more ` +
-        `listed rows). Of the ${fmt(t.unlisted)} listed rows that would be unlisted, ${fmt(t.unlistedOwnOtherSite)} fold into an own row with another website ` +
+      `  Riskiest merges: ${fmt(t.riskyGroups)} companies have two or more websites of their own, or two or more streets joined by one ` +
+        `(${fmt(t.riskyListed)} with two or more listed rows). Of the ${fmt(t.unlisted)} listed rows that would be unlisted, ${fmt(t.unlistedOwnOtherSite)} fold into an own row with another website ` +
         `of its own and ${fmt(t.unlistedOwnNoSite)} into one with none. On the listing keys they give up, ${fmt(t.relistOwn)} rows of the same company and ` +
         `${fmt(t.relistOther)} of another company would be listed.`
     );
@@ -281,6 +295,13 @@ async function dryRunOrApply() {
         `${fmt(g.usableNew)} general and ${fmt(p.usableNew)} people emails usable and new (not already leads), promotable once the own row is listed; ` +
         `${fmt(g.promoted)} and ${fmt(p.promoted)} promoted before. Of the usable new ones, ${fmt(g.otherSite)} general and ${fmt(p.otherSite)} people ` +
         "are at the duplicate's own website where its own row has another."
+    );
+    const listing = await listingCheckDryRun(pool, { tags });
+    console.log(
+      `  Listing check: ${fmt(listing.rows)} of the ${fmt(listing.looked)} Companies rows in scope are out of step with their contacts or their mark now ` +
+        `(${fmt(listing.unlist)} duplicates still listed, ${fmt(listing.outcome)} with an Outcome that disagrees about "Duplicate of another row", ` +
+        `${fmt(listing.counts)} whose stored counts are not their contacts': a relist may list one that qualifies), and ${fmt(listing.freeKeys)} listing keys ` +
+        "rows wait on with no row listing them. --apply relists every one of them after its passes, not only the rows it marks."
     );
     if (unready.length) {
       console.log(`  ${fmt(unready.length)} Companies table(s) lack the "Duplicate of" column or its street input: --apply refuses until the recompile ` +
@@ -301,7 +322,7 @@ async function dryRunOrApply() {
   // --apply: the checks first. The worker runs the "Duplicate of" step by the street rule, and the 3-month general email
   // rule the switch lets a company's rows share.
   for (const [capability, what] of [[COMPANY_RECORDS_CAPABILITY, 'the "Duplicate of" step'], [GENERAL_SEARCH_CAPABILITY, "the 3-month general email rule"],
-    [COMPANY_STREET_CAPABILITY, "the street rule"]]) {
+    [COMPANY_STREET_CAPABILITY, "the street rule"], [COMPANY_SITE_CAPABILITY, "the street rule's website joining"]]) {
     const w = await workerHasCapability(pool, capability, { what });
     console.log(w.text);
     if (!w.ok) return 2;
@@ -372,6 +393,10 @@ async function undo() {
       `(no row queued), clear ${fmt(r.marked - r.untouched)} marks of the worker's and queue those rows, and drop ${fmt(c.records)} company records. Nothing written.`);
     console.log(`It would move ${fmt(back.general + back.person)} contacts (${fmt(back.general)} general, ${fmt(back.person)} people) back under the rows they were found under.`);
     if (copied) console.log(`It would also queue ${fmt(copied)} company own rows whose general email search holds another row's answer (they search for themselves and may pay).`);
+    const listing = await listingCheckDryRun(pool, { tags });
+    console.log(`Its listing check would then relist the ${fmt(listing.rows)} Companies rows in scope out of step with their contacts or their mark now ` +
+      `(${fmt(listing.unlist)} duplicates still listed, ${fmt(listing.outcome)} whose Outcome disagrees, ${fmt(listing.counts)} whose counts differ), ` +
+      "besides the rows the marks put back.");
     return 0;
   }
   const settings = await readSettings(pool, { maxAgeMs: 0 });

@@ -38,7 +38,7 @@
 //      website, the general email through its inbox rows, shared memory,
 //      missing keys and Reoon credits, errors, a model swap, and the real worker
 //   D. the tab's data: the projection, keyset paging over 2,500 companies, the
-//      counts (and C6's "Duplicate (same name, town and street)" chip, its hover and
+//      counts (and C6's "Duplicate (same name, town and street or website)" chip, its hover and
 //      its link), deletes, nothing written to leads
 //   E. shared code: CSV imports, the tables list, settings (the Maps intake's
 //      checks are in scripts/test-inbound.mjs; migration 164's duplicate check,
@@ -2305,13 +2305,14 @@ async function partD(routes, c) {
   }
   const dupChip = chips.find((x) => x.outcome === DUPLICATE_ROW_OUTCOME);
   const at = (o) => chips.findIndex((x) => x.outcome === o);
-  check("the chip 'Duplicate (same name, town and street)', with the street rule's hover (option B: one live street, and the rows with no street a company " +
-    "of their own beside two or more; the no-name and no-place forms named), for the outcome 'Duplicate of another row'",
-    dupChip?.label === "Duplicate (same name, town and street)" &&
-      dupChip.title === "Another row of this client is the same company: the same name, city and state at the same street (a row with no street counts " +
-        "with the name's one live street there, a street with a row that passes the client's rules; with no live street, or two or more, the rows with " +
-        "no street are a company of their own; with no name, the same website, city and state; with no city or state, the same name and website). " +
-        "It makes no paid step. Opens these rows in the Clay section.",
+  check("the chip 'Duplicate (same name, town and street or website)', with the street rule's hover (option B with the website refinement: streets " +
+    "joined by a website of their own, one company, and the rows with no street a company of their own beside two or more; the no-name and no-place " +
+    "forms named), for the outcome 'Duplicate of another row'",
+    dupChip?.label === "Duplicate (same name, town and street or website)" &&
+      dupChip.title === "Another row of this client is the same company: the same name, city and state at the same street, or at streets that share the " +
+        "same website of its own (a row with no street counts with the name's one company there, its streets each with a row that passes the client's " +
+        "rules; with no such company, or two or more, the rows with no street are a company of their own; with no name, the same website, city and " +
+        "state; with no city or state, the same name and website). It makes no paid step. Opens these rows in the Clay section.",
     JSON.stringify(dupChip));
   check("... linked, like the template's own outcomes, to the Clay section's rows whose Outcome cell reads it (no row status, no noLink)",
     dupChip && !dupChip.noLink && !dupChip.status &&

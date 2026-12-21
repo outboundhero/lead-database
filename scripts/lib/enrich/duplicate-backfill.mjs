@@ -1,6 +1,7 @@
 // Today's duplicates (C6, migration 164, build stage 7), under the street rule
 // (option B, the owner's decision of 2026-12-18: rows at two or more different
-// streets are different companies): the rows of every client's Companies
+// streets are different companies, unless rows at those streets share a
+// website of their own: the website refinement, 2026-12-18/19): the rows of every client's Companies
 // (pipeline) table already worked before the "Duplicate of" step was switched
 // on, grouped into companies and marked as the step would mark them.
 // scripts/mark-duplicate-companies.mjs is its command; this module holds the
@@ -15,7 +16,9 @@
 // it; never enrich_companies.address), its Outcome and "Duplicate of" cells and
 // its mark (enrich_company_duplicates). Each row is keyed in JS by companyKeyOf
 // with the lists the worker uses (keyLists: the shared sites, a reviewer's
-// splits) and its street by streetKey, so there is no SQL copy of either rule.
+// splits), its street by streetKey and its website by siteKeyOf (its domain
+// input cleaned as the key's site is, "" for none or a shared site), so there
+// is no SQL copy of any rule.
 // Rows not worked yet are left to the live step, and so is a row whose office
 // cell is not done (its street is not known; for a row with no city or state,
 // whether it has a place: its summary may be a failed pass's). A row in its first pass has no
@@ -25,24 +28,26 @@
 // The plan (planClient, pure; one client at a time, since keys never cross
 // clients), the live step's rules applied to the rows as they are:
 //   bases     the rows of one unsplit n1 or s1 key (a name, or a website, in a
-//             town: the base K) are planned together (planBase): each street
-//             with a row that passes the client's rules is a company of its own
-//             (its record K|a<street key>), every row of K at that street in it,
-//             passing or not; a row with no street joins the base's only such
-//             street, and with none or two or more the rows with no street are a
-//             company of their own (record K), worked only when one of them
-//             passes; a row that fails at a street no passing row has is in no
-//             company (free: never marked). A company's own row is its record's
-//             holder already (a live or earlier claim wins; for a street company
-//             with rows with no street, the street record's holder first, then
-//             K's) while that row is still a member, passes and is not in error;
-//             else, of the passing members, one not in error first, then a done
-//             one (a row waiting, queued or running has paid steps still to run:
-//             as the own row they would run, as a duplicate they are skipped),
-//             the listed one first (so as little as possible is unlisted), then
-//             the lowest row id. A street company with rows with no street holds
-//             K too. Every other member is marked under its own street's record
-//             (a row with no street under K). A base is left whole to the live
+//             town: the base K) are planned together (planBase): the streets
+//             with a row that passes the client's rules are live, two of them
+//             one company when passing rows at them share a website of their
+//             own (a company is a connected component of the live streets; its
+//             records K|a<street key>, one a street, all on its own row), every
+//             row of K at its streets in it, passing or not; a row with no
+//             street joins the base's only company, and with none or two or more
+//             the rows with no street are a company of their own (record K),
+//             worked only when one of them passes; a row that fails at a street
+//             no passing row has is in no company (free: never marked). A
+//             company's own row is one of its records' holders already (a live
+//             or earlier claim wins: of those still members that pass, are not
+//             in error and hold a record that passes, the first by the order
+//             below), else, of the passing members, one not in error first, then
+//             a done one (a row waiting, queued or running has paid steps still
+//             to run: as the own row they would run, as a duplicate they are
+//             skipped), the listed one first (so as little as possible is
+//             unlisted), then the lowest row id. A street company with rows with
+//             no street holds K too. Every other member is marked under its own
+//             street's record (a row with no street under K). A base is left whole to the live
 //             step, which decides it when that row is worked (the catch-up and
 //             the next run look again), while a record of it is held by a row
 //             whose office cell is not done, by a row the scan did not see (in
@@ -149,7 +154,9 @@
 // "Duplicate of another row"; never a row queued or being worked, whose pass
 // ends with its own relist), then offers each listing key no row lists to the
 // rows waiting "Listed under another row" on it. On rows that agree it writes
-// nothing.
+// nothing. Those are every such row of the clients, not only rows the run
+// touched (a relist may list a row that qualifies), so the dry run counts them,
+// read only, the same way (listingCheckDryRun: the re-review's NF4).
 //
 // --undo switches the check off, puts each untouched mark of the backfill's
 // back (the Outcome cell's answer and the relist base: no row is queued, so
@@ -162,16 +169,19 @@
 // is on): with the check off a row keeps only its own answers, so it then
 // searches for itself and may pay.
 //
-// The review file (reviewSample, reviewCsv): 50 companies of two or more rows
+// The review file (reviewSample, reviewCsv): 55 companies of two or more rows
 // on a fixed seed, over-sampling the riskiest of the street rule's merges
-// (should-fix d): a street company joined by rows with no street, with two or
+// (should-fix d): streets joined into one company by a website of their own
+// (5: a chain's branches in one town would be joined so, the owner's first
+// call), a street company joined by rows with no street, with two or
 // more websites of their own (10, half with two or more listed rows when there
-// are), a company with no street where the name has two or more streets (5),
+// are), a company with no street where the name has two or more companies (5),
 // one street with two or more websites (5), names made only of generic words
 // (5), rows with no city or state matched by name and website (5), then mixed
 // sources, same-street pairs and the sizes (3 to 5, 6 to 20 and over 20 rows).
 // Each line is one row of a company, with its street and street key, the
-// company's record key ("company") and a blank "your_verdict": "no" takes that
+// company's record key ("company"), its streets and websites ("company_streets",
+// "company_websites") and a blank "your_verdict": "no" takes that
 // row out of its base (a row split), "all different" takes every row of that
 // company out (a row split each, never a split of the whole key), so the claim,
 // this backfill and C7 all read them through companyKeyOf (enrich_company_splits).
@@ -186,8 +196,8 @@
 
 import { companyKeyOf, isSplit, keyName, noPlaceRange, parseCompanyKey, siteProblem } from "./company-key.mjs";
 import { countSharedSites, keyLists, refreshSharedSites, resetKeyListsCache } from "./company-key-lists.mjs";
-import { addCompanySplit, BASE_LOCK_SPACE, BASE_ROW_MARK, DUPLICATE_COLUMN, moveGoneRowAnswers, noPlaceOffice, savedRowId } from "./company-records.mjs";
-import { baseSnapshot, checkPlan, decideBase, markShort, parseRecordKey, planBase, streetKey } from "./company-street.mjs";
+import { addCompanySplit, BASE_LOCK_SPACE, DUPLICATE_COLUMN, moveGoneRowAnswers, noPlaceOffice, readBaseSnapshots, savedRowId } from "./company-records.mjs";
+import { checkPlan, decideBase, markShort, parseRecordKey, planBase, siteKeyOf, streetKey } from "./company-street.mjs";
 import { DUPLICATE_ROW_OUTCOME } from "./company-template-v2.mjs";
 import { bareDomain } from "./domain.mjs";
 import { inTransaction, readOnly, transient } from "./bulk-write.mjs";
@@ -201,7 +211,7 @@ export const MARK_PAGE = 200;
 /** The bases whose records one claim transaction writes, under their locks. */
 export const CLAIM_BASES = 200;
 /** The review file's size and its fixed seed. */
-export const REVIEW_SIZE = 50;
+export const REVIEW_SIZE = 55;
 export const REVIEW_SEED = 20_261_217;
 /** A client's name in this many towns or more is a chain's. */
 export const CHAIN_TOWNS = 3;
@@ -254,13 +264,14 @@ const intern = (/** @type {string | null} */ s) => {
  * @typedef {import("./company-key.mjs").KeyLists} KeyLists
  * @typedef {{ id: string, n: number, tag: string, tableId: string, company: string | null, city: string | null,
  *   state: string | null, key: string | null, rule: "n1" | "s1" | "ns1" | null, split: boolean, name: string, site: string | null,
- *   inputSite: string | null, ownSite: string | null, st: string | null, src: string | null, passes: boolean, nc: boolean,
+ *   inputSite: string | null, ownSite: string | null, website: string, st: string | null, src: string | null, passes: boolean, nc: boolean,
  *   listed: boolean, outcome: string | null, listingKey: string | null, dupOf: string | null, status: string,
  *   ownOutcome: string | null, dupCell: { status: string, rowId: string | null, key: string | null, untouched: boolean } | null,
  *   mark: { key: string, holder: string } | null }} Row
  *   n: the row id as a number (ordering); key, rule: its company key (null: none); split: the key is a reviewer's split
  *   (<base>|r<row id>); site: the key's site (rule 2 and 4); inputSite: its domain input's bare domain (the live rule-4
- *   lookup compares a holder's); ownSite: its website when it is its own (not shared), for the review's counts; st: its
+ *   lookup compares a holder's); ownSite: its website when it is its own (not shared), for the review's counts; website:
+ *   its website as the street rule joins streets by it (siteKeyOf of its domain input, "" for none or shared); st: its
  *   street key (streetKey of its done office cell's street, with its key's state; "" for no street), null while the
  *   office cell is not done; dupCell: the "Duplicate of" cell (untouched: still the backfill's own mark)
  * @typedef {{ row_id: string, passes: boolean, at: number, gone?: boolean }} Rec  a company record (at: claimed_at in ms;
@@ -270,11 +281,13 @@ const intern = (/** @type {string | null} */ s) => {
  *   key: the record it is marked under; rowKey: the row's own key when planned; base: the base of a street mark (decided
  *   again when written), null for the marks of rows with no city or state; company: its company's record key
  * @typedef {{ key: string, company: string, rule: "n1" | "s1" | "ns1", own: Row, dups: Row[], matched: Row[], kind: "placed" | "no_place",
- *   street: string, streets: number, noStreetRows: number, sites: number, srcs: number, listedRows: number, chain: boolean,
- *   generic: boolean, risky: boolean }} MergeGroup
+ *   street: string, streets: number, companyStreets: string[], companySites: string[], noStreetRows: number, sites: number, srcs: number,
+ *   listedRows: number, chain: boolean, generic: boolean, risky: boolean }} MergeGroup
  *   one planned company of two or more rows. key: its base (the review file's "key", what a verdict splits); company: its
- *   record key (K|a<street>, K, or an ns1 key); street: its street key ("" for none); streets: the base's live streets;
- *   noStreetRows: its rows with no street; risky: two or more websites of their own
+ *   record key (its first street's K|a<street>, K, or an ns1 key); street: its first street's key ("" for none); streets:
+ *   the base's street companies; companyStreets: its streets (two or more: joined by a website); companySites: the
+ *   websites at its streets (the street rule's); noStreetRows: its rows with no street; risky: two or more websites of
+ *   their own, or two or more streets joined by a website
  * @typedef {{ clientTag: string, key: string, rowId: string, line: number, match: string, why?: "no" | "all different", company?: string,
  *   street?: string }} Verdict
  *   a reviewer's row split from a review file's line: key the base it takes the row out of; company the line's company
@@ -324,7 +337,7 @@ export function rowOf(r, lists) {
     id: String(r.id), n: Number(r.id), tag: /** @type {string} */ (intern(r.tag)), tableId: /** @type {string} */ (intern(r.table_id)),
     company: r.company ?? null, city: r.city ?? null, state: r.state ?? null,
     key: k?.key ?? null, rule: k?.rule ?? null, split: k?.split === true, name: k?.name ?? keyName(r.company), site: k?.site ?? null,
-    inputSite: bareDomain(r.domain_input), ownSite: own && siteProblem(own, lists) === null ? own : null,
+    inputSite: bareDomain(r.domain_input), ownSite: own && siteProblem(own, lists) === null ? own : null, website: siteKeyOf(r.domain_input, lists),
     // The street as the live step's street input reads it: the done office cell's, folded with the key's state.
     st: r.office_status === "done" ? streetKey(r.office_street, { state: k?.state ?? null }) : null,
     src: intern(r.source ?? null), passes: r.passes === true, nc: r.never_contact === true, listed: r.listed === true,
@@ -533,7 +546,7 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
       leftBases.add(base);
       continue;
     }
-    const planRows = brows.map((r) => ({ id: r.id, key: base, st: /** @type {string} */ (r.st), passes: r.passes, status: r.status, listed: r.listed }));
+    const planRows = brows.map((r) => ({ id: r.id, key: base, st: /** @type {string} */ (r.st), website: r.website, passes: r.passes, status: r.status, listed: r.listed }));
     const plan = planBase(planRows, had);
     // The plan gives a company to a row being worked (none of the base's records is its: it would get a new one): its
     // claim may have run already in this pass, on what it is now, which the record would not follow (a row that ends
@@ -730,11 +743,13 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
     const sites = new Set(all.map((r) => r.ownSite).filter(Boolean));
     merges.push({
       ...g, sites: sites.size, srcs: new Set(all.map((r) => r.src).filter(Boolean)).size, listedRows: all.filter((r) => r.listed).length,
-      chain: false, generic: genericName(g.own.company), risky: sites.size >= 2,
+      chain: false, generic: genericName(g.own.company), risky: sites.size >= 2 || g.companyStreets.length >= 2,
     });
   };
   let noOwn = 0;
-  const street = { streets: 0, streetCompanies: 0, joined: 0, noStreetCompanies: 0, apart: 0, free: 0 };
+  const street = {
+    streets: 0, streetCompanies: 0, joined: 0, noStreetCompanies: 0, apart: 0, free: 0, siteCompanies: 0, siteCompanyRows: 0, siteStreets: 0, siteBases: 0,
+  };
   for (const [base, { rows: brows, plan }] of planned) {
     const rule = /** @type {"n1" | "s1"} */ (brows[0].rule);
     const rowOfId = new Map(brows.map((r) => [r.id, r]));
@@ -742,6 +757,13 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
     street.streets += new Set(brows.filter((r) => r.st).map((r) => r.st)).size;
     street.streetCompanies += streets;
     street.free += plan.free.length;
+    // The website refinement: companies of two or more streets (joined by a website of their own), their rows and streets,
+    // and the bases a website made one company where option B (a company a street) would have kept two or more.
+    const joinedBy = plan.companies.filter((c) => c.streets.length >= 2);
+    street.siteCompanies += joinedBy.length;
+    street.siteCompanyRows += joinedBy.reduce((n, c) => n + c.members.length, 0);
+    street.siteStreets += joinedBy.reduce((n, c) => n + c.streets.length, 0);
+    if (streets === 1 && joinedBy.length === 1) street.siteBases++;
     if (brows.length > 1 && !plan.companies.length) noOwn++;
     // The 12-16 rule made a base of two or more rows with a passing row one company; the street rule may keep it apart.
     if (brows.length > 1 && brows.some((r) => r.passes) && (plan.companies.length !== 1 || plan.free.length)) street.apart++;
@@ -759,7 +781,7 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
       const extra = (matchedBy.get(c.key) ?? []).map((m) => m.row);
       if (!dups.length && !extra.length) continue;
       group({ key: base, company: c.key, rule, own, dups, matched: extra, kind: dups.length ? "placed" : "no_place", street: c.street, streets,
-        noStreetRows: noStreet });
+        companyStreets: c.streets, companySites: c.sites, noStreetRows: noStreet });
     }
   }
   for (const g of groups.values()) {
@@ -774,7 +796,7 @@ export function planClient({ tag, rows, records = null, lists, claimAt }) {
     for (const r of dups) want({ row: r, key: g.key, holder: own.id, rule: g.rule, matched: "key", rowKey: g.key, base: null, company: g.key });
     if (!dups.length) continue;
     group({ key: g.key, company: g.key, rule: g.rule, own, dups, matched: [], kind: g.rule === "ns1" ? "no_place" : "placed", street: "", streets: 0,
-      noStreetRows: 0 });
+      companyStreets: [], companySites: [], noStreetRows: 0 });
   }
   for (const m of matched) want(m);
   // Passing rows' marks first: a failing row at a street counts as at a live street once a passing row there is marked
@@ -958,10 +980,12 @@ const sizeOf = (/** @type {MergeGroup} */ g) => 1 + g.dups.length + g.matched.le
 
 /**
  * The strata, in the order a group is assigned (its first match), with how many each takes: the street rule's riskiest
- * merges first (rows with no street joining a street company with two or more websites; the rows with no street of a
- * name at two or more streets; one street with two or more websites).
+ * merges first (streets joined by a website of their own into one company: a chain's branches in one town would be
+ * joined so, the owner's first call; rows with no street joining a street company with two or more websites; the rows
+ * with no street of a name at two or more companies; one street with two or more websites).
  */
 export const STRATA = Object.freeze([
+  { kind: "streets_joined_by_website", quota: 5, test: (/** @type {MergeGroup} */ g) => g.companyStreets.length >= 2 },
   { kind: "no_street_joined", quota: 10, test: (/** @type {MergeGroup} */ g) => Boolean(g.street) && g.noStreetRows > 0 && g.sites >= 2 },
   { kind: "no_street_company", quota: 5, test: (/** @type {MergeGroup} */ g) => g.rule !== "ns1" && !g.street && g.streets >= 2 },
   { kind: "one_street_websites", quota: 5, test: (/** @type {MergeGroup} */ g) => Boolean(g.street) && g.sites >= 2 },
@@ -980,10 +1004,11 @@ function whyWords(/** @type {MergeGroup} */ g) {
   const where = g.rule === "ns1"
     ? null
     : g.street
-      ? g.streets === 1 ? `the ${what}'s only street there` : `one of the ${what}'s ${g.streets} streets there`
-      : g.streets >= 2 ? `no street, and the ${what} at ${g.streets} streets there` : "no street";
+      ? g.streets === 1 ? `the ${what}'s only company there` : `one of the ${what}'s ${g.streets} companies there`
+      : g.streets >= 2 ? `no street, and the ${what} at ${g.streets} companies there` : "no street";
   return [
-    `${sizeOf(g)} rows`, where, g.street && g.noStreetRows ? `${g.noStreetRows} with no street` : null,
+    `${sizeOf(g)} rows`, where, g.companyStreets.length >= 2 ? `${g.companyStreets.length} streets joined by the same website` : null,
+    g.street && g.noStreetRows ? `${g.noStreetRows} with no street` : null,
     `${g.sites} ${g.sites === 1 ? "website" : "websites"} of their own`,
     g.listedRows ? `${g.listedRows} listed` : null, g.chain ? "a chain's name" : null, g.generic ? "a generic name" : null,
     g.srcs >= 2 ? `${g.srcs} sources` : null, g.matched.length ? `${g.matched.length} with no city or state` : null,
@@ -992,9 +1017,9 @@ function whyWords(/** @type {MergeGroup} */ g) {
 
 /**
  * The review sample: REVIEW_SIZE groups on a fixed seed, stratum by stratum
- * (STRATA; the first, rows with no street joining a street company with two
- * or more websites, takes half its quota from groups with two or more listed
- * rows when it can), then any groups left to fill it.
+ * (STRATA; rows with no street joining a street company with two or more
+ * websites take half their quota from groups with two or more listed rows when
+ * they can), then any groups left to fill it.
  *
  * @param {Array<MergeGroup & { tag: string }>} groups  every client's merge groups, each with its tag
  * @param {{ seed?: number, size?: number }} [opts]
@@ -1030,7 +1055,7 @@ export function reviewSample(groups, { seed = REVIEW_SEED, size = REVIEW_SIZE } 
   for (const s of STRATA) {
     const pool = /** @type {Array<MergeGroup & { tag: string }>} */ (by.get(s.kind));
     let quota = Math.min(s.quota, size - out.length);
-    if (s === STRATA[0]) {
+    if (s.kind === "no_street_joined") {
       const listed = shuffle(pool.filter((g) => g.listedRows >= 2)).slice(0, Math.ceil(quota / 2));
       for (const g of listed) take(g, s.kind);
       quota -= listed.length;
@@ -1046,12 +1071,16 @@ export function reviewSample(groups, { seed = REVIEW_SEED, size = REVIEW_SIZE } 
 
 /**
  * The review file's columns, in order. key: the base (what a verdict splits); company: the company's record key (the
- * street rule's: K|a<street key>, K for the company with no street); streets: the base's live streets; street: each
- * row's office street as read, street_key: as the rule folds it.
+ * street rule's: its first street's K|a<street key>, K for the company with no street); streets: the base's street
+ * companies; company_streets: the company's street keys (two or more: joined by a website of their own), and
+ * company_websites: the websites at them (the street rule's, each row's input domain cleaned); websites: the rows'
+ * websites of their own (the summary's, for the counts); street: each row's office street as read, street_key: as the
+ * rule folds it.
  */
 export const REVIEW_COLUMNS = Object.freeze([
-  "group", "kind", "why", "client", "cleaned_name", "city", "state", "key", "company", "rows", "streets", "websites", "sources", "passing", "listed",
-  "row_id", "role", "match", "name", "address", "street", "street_key", "website", "source", "outcome_now", "listed_now", "passes", "status", "your_verdict",
+  "group", "kind", "why", "client", "cleaned_name", "city", "state", "key", "company", "rows", "streets", "company_streets", "company_websites", "websites",
+  "sources", "passing", "listed", "row_id", "role", "match", "name", "address", "street", "street_key", "website", "source", "outcome_now", "listed_now",
+  "passes", "status", "your_verdict",
 ]);
 
 const csvCell = (/** @type {unknown} */ v) => {
@@ -1083,7 +1112,8 @@ export function reviewCsv(sample, details) {
     const all = members.map((m) => m.r);
     const group = {
       group: i + 1, kind: s.kind, why: s.why, client: g.tag, cleaned_name: p?.name ?? "", city: ownD.city ?? p?.city ?? "",
-      state: ownD.state ?? p?.state ?? "", key: g.key, company: g.company, rows: all.length, streets: g.streets, websites: g.sites, sources: g.srcs,
+      state: ownD.state ?? p?.state ?? "", key: g.key, company: g.company, rows: all.length, streets: g.streets,
+      company_streets: g.companyStreets.join(" "), company_websites: g.companySites.join(" "), websites: g.sites, sources: g.srcs,
       passing: all.filter((r) => r.passes).length, listed: all.filter((r) => r.listed).length,
     };
     for (const m of members) {
@@ -1430,38 +1460,21 @@ const BASE_RECORDS_SQL = `
     ) r
     LEFT JOIN enrich_rows x ON x.id = r.row_id`;
 
-// The same read as the live claim's (BASE_READ): the holders' rows and office cells, and up to two rows marked under
-// each key with passes (their rows there), so decideBase knows exactly whether a row other than the deciding one is;
-// never a rule-4 row's mark (BASE_ROW_MARK: a row with no city or state is no row of the base, so its mark never makes a
-// street live).
-const BASE_READ_SQL = `
-  SELECT b.base, r.key, r.row_id::text AS row_id, r.passes, x.id IS NULL AS holder_gone, x.run_status,
-         o.status AS office_status, o.value #>> '{office,street}' AS office_street,
-         ARRAY(SELECT d.row_id::text FROM enrich_company_duplicates d JOIN enrich_rows y ON y.id = d.row_id
-                WHERE d.client_tag = $1::text AND d.key = r.key AND d.passes AND ${BASE_ROW_MARK} ORDER BY d.row_id LIMIT 2) AS passing_marks
-    FROM unnest($2::text[]) AS b(base)
-    CROSS JOIN LATERAL (
-      SELECT key, row_id, passes FROM enrich_company_records WHERE client_tag = $1::text AND key = b.base
-      UNION ALL
-      SELECT key, row_id, passes FROM enrich_company_records WHERE client_tag = $1::text AND key >= b.base || '|a' AND key < b.base || '|b'
-    ) r
-    LEFT JOIN enrich_rows x ON x.id = r.row_id
-    LEFT JOIN enrich_cells o ON o.row_id = r.row_id AND o.column_key = 'office'
-   ORDER BY b.base, r.key`;
-
 /**
- * Some bases of a client as decideBase reads them (baseSnapshot), by base.
+ * Some bases of a client as decideBase reads them, by base: the live claim's own reads (company-records.mjs
+ * readBaseSnapshots: BASES_READ_SQL, the holders' rows, office cells and input domains; BASES_MARKS_SQL, the base's rows'
+ * passing marks under its street keys by key and website, a record there or not, never a rule-4 row's), the websites
+ * cleaned with the lists the rows were keyed with.
  *
  * @param {Db} c
  * @param {string} tag
  * @param {string[]} bases
+ * @param {KeyLists | null} lists
  */
-async function readBases(c, tag, bases) {
+async function readBases(c, tag, bases, lists) {
   const list = [...new Set(bases)];
-  /** @type {Map<string, any[]>} */
-  const by = new Map(list.map((b) => [b, []]));
-  if (list.length) for (const r of (await c.query(BASE_READ_SQL, [tag, list])).rows) by.get(r.base)?.push(r);
-  return new Map([...by].map(([b, rows]) => [b, baseSnapshot(b, rows, { state: parseCompanyKey(b)?.state ?? null })]));
+  const snaps = await readBaseSnapshots(c, list.map((base) => ({ tag, base })), { lists });
+  return new Map(list.map((b) => [b, snaps.get(`${normTag(tag)}|${b}`)]));
 }
 
 /** A base's records read now are the ones the plan read: the same keys, holders and passes, and the same holders deleted. */
@@ -1476,17 +1489,22 @@ function sameRecords(/** @type {any[]} */ now, /** @type {BaseWrite["seen"]} */ 
 
 /**
  * The records a compare-and-set just took from deleted holders (SWAP_SQL's rows with gone), as the live claim gives
- * those rows' general email answers (C7): each deleted holder's to the row that took its street's record when it held
- * one (the company it searched for), else K's. Returns [deleted row, new holder] pairs, once each.
+ * those rows' general email answers (C7): each deleted holder's with the record of the company it searched for, the
+ * first of its street records taken when it held one (heldStreet: the base's deleted holders that held a street record
+ * as the plan read it), else K (the re-review's NF2: never with K alone from a row that held a street record, K being
+ * the company with no street's once the base has two or more companies). Returns [deleted row, new holder] pairs, once
+ * each.
  *
  * @param {Array<{ key: string, row: string, was: string, gone: boolean }>} taken
  * @param {string} base
+ * @param {Set<string>} heldStreet
  * @returns {Array<[string, string]>}
  */
-function goneAnswersTo(taken, base) {
+function goneAnswersTo(taken, base, heldStreet) {
   /** @type {Map<string, string>} */
   const to = new Map();
-  for (const x of [...taken].filter((t) => t.gone).sort((a, b) => Number(a.key === base) - Number(b.key === base))) {
+  for (const x of [...taken].filter((t) => t.gone).sort((a, b) => Number(a.key === base) - Number(b.key === base) || byText(a.key, b.key))) {
+    if (x.key === base && heldStreet.has(String(x.was))) continue;
     if (!to.has(x.was)) to.set(x.was, x.row);
   }
   return [...to];
@@ -1565,7 +1583,9 @@ export async function writeClaims(pool, plans, { claimAt, retryMs }) {
             else byBase.set(b, [x]);
           }
           for (const [base, list] of byBase) {
-            for (const [from, to] of goneAnswersTo(list, base)) res.answersMoved += await moveGoneRowAnswers(c, { tag: p.tag, key: base, from, to });
+            const w = /** @type {BaseWrite} */ (ok.find((x) => x.base === base));
+            const heldStreet = new Set(w.seen.filter((x) => x.gone && x.key !== base).map((x) => x.holder));
+            for (const [from, to] of goneAnswersTo(list, base, heldStreet)) res.answersMoved += await moveGoneRowAnswers(c, { tag: p.tag, key: base, from, to });
           }
         }
         return res;
@@ -1762,13 +1782,15 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
         ok.push({ m, s, holder, why: NO_PLACE_SHORT, written: false });
       }
       for (let round = 0; pending.length && round < MARK_ROUNDS; round++) {
-        const snaps = await readBases(c, plan.tag, pending.map((p) => /** @type {string} */ (p.m.base)));
+        const snaps = await readBases(c, plan.tag, pending.map((p) => /** @type {string} */ (p.m.base)), lists);
         /** @type {Array<{ p: typeof pending[number], d: ReturnType<typeof decideBase> }>} */
         const accepted = [];
         /** @type {typeof pending} */
         const next = [];
         for (const p of pending) {
-          const d = decideBase(/** @type {any} */ (snaps.get(/** @type {string} */ (p.m.base))), { id: p.s.id, st: p.st, passes: p.s.passes === true });
+          const d = decideBase(/** @type {any} */ (snaps.get(/** @type {string} */ (p.m.base))), {
+            id: p.s.id, st: p.st, passes: p.s.passes === true, site: siteKeyOf(p.s.domain_input, lists),
+          });
           const same = d.kind === "duplicate" && !d.writes.length && !d.recheckSelf && d.mark?.key === p.m.key && d.mark.holder === p.m.holder;
           if (same) accepted.push({ p, d });
           else next.push(p);
@@ -1778,7 +1800,7 @@ export async function writeMarks(pool, plan, { lists, day, pageRows = MARK_PAGE,
         await c.query(MARKS_SQL, [plan.tag, JSON.stringify(accepted.map(({ p }) => ({ row_id: p.s.id, key: p.m.key, holder: p.m.holder, passes: p.s.passes })))]);
         for (const { p, d } of accepted) {
           const holderSt = d.holderSt ?? ownById.get(p.m.holder)?.st ?? p.st;
-          const why = markShort(p.m.rule === "s1" ? "s1" : "n1", { st: p.st, holderSt, streets: d.streets ?? 1 });
+          const why = markShort(p.m.rule === "s1" ? "s1" : "n1", { st: p.st, holderSt, streets: d.streets ?? 1, site: d.site });
           ok.push({ m: p.m, s: p.s, holder: p.m.holder, why, written: true });
         }
         pending = next;
@@ -1959,6 +1981,26 @@ const FREE_KEYS_SQL = `
  */
 export async function repairListing(pool, { tags = null, pageRows = SCAN_PAGE, retryMs } = {}) {
   const scope = tags?.length ? tags : null;
+  const { stale, looked } = await listingsOutOfStep(pool, { tags: scope, pageRows });
+  for (const x of stale) await again(() => relist(pool, x.id, { base: x.base }), retryMs);
+  let freedListed = 0;
+  const free = await readOnly(pool, (c) => c.query(FREE_KEYS_SQL, [scope, LISTED_WORDS.taken]).then((r) => r.rows));
+  for (const f of free) freedListed += await again(() => relistFreedKey(pool, { clientTag: f.client_tag, key: f.key }), retryMs);
+  return { looked, relisted: stale.length, freedListed };
+}
+
+/**
+ * The Companies rows of the clients (all when tags is null) whose listing no longer matches their contacts or their mark
+ * (LISTING_STALE_SQL; never a row queued or being worked), read a page at a time in read-only transactions: the rows
+ * repairListing relists (the duplicates still listed first). Every such row of the clients, not only rows the run
+ * touched: a relist puts a row's listing right whatever left it out of step, and may list a row that qualifies.
+ *
+ * @param {Db & { connect: () => Promise<any> }} pool
+ * @param {{ tags?: string[] | null, pageRows?: number }} [opts]
+ * @returns {Promise<{ looked: number, stale: Array<{ id: string, unlist: boolean, base: string | null }> }>}
+ */
+async function listingsOutOfStep(pool, { tags = null, pageRows = SCAN_PAGE } = {}) {
+  const scope = tags?.length ? tags : null;
   const words = [LISTED_WORDS.both, LISTED_WORDS.general, LISTED_WORDS.people, LISTED_WORDS.held, LISTED_WORDS.taken];
   /** @type {Array<{ id: string, unlist: boolean, base: string | null }>} */
   const stale = [];
@@ -1975,11 +2017,28 @@ export async function repairListing(pool, { tags = null, pageRows = SCAN_PAGE, r
     after = page.ids[page.ids.length - 1];
   }
   stale.sort((a, b) => Number(b.unlist) - Number(a.unlist) || a.id.length - b.id.length || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  for (const x of stale) await again(() => relist(pool, x.id, { base: x.base }), retryMs);
-  let freedListed = 0;
+  return { looked, stale };
+}
+
+/**
+ * The listing check's dry run (the re-review's NF4): how many of the clients' Companies rows (all when tags is null) are
+ * out of step with their contacts or their mark now, read only, as repairListing reads them. --apply and --undo relist
+ * every one of them after their passes, not only the rows they mark or put back, so the dry run prints this count: a
+ * duplicate still listed (unlisted), a done row whose Outcome cell and shown outcome disagree about "Duplicate of
+ * another row" (outcome), and the rest, stored counts that are not its contacts' (counts; such a relist may list a row
+ * that qualifies). Also the listing keys rows wait on while no row lists them (freeKeys: offered to those rows).
+ *
+ * @param {Db & { connect: () => Promise<any> }} pool
+ * @param {{ tags?: string[] | null, pageRows?: number }} [opts]
+ * @returns {Promise<{ looked: number, rows: number, unlist: number, outcome: number, counts: number, freeKeys: number }>}
+ */
+export async function listingCheckDryRun(pool, { tags = null, pageRows = SCAN_PAGE } = {}) {
+  const scope = tags?.length ? tags : null;
+  const { stale, looked } = await listingsOutOfStep(pool, { tags: scope, pageRows });
   const free = await readOnly(pool, (c) => c.query(FREE_KEYS_SQL, [scope, LISTED_WORDS.taken]).then((r) => r.rows));
-  for (const f of free) freedListed += await again(() => relistFreedKey(pool, { clientTag: f.client_tag, key: f.key }), retryMs);
-  return { looked, relisted: stale.length, freedListed };
+  const unlist = stale.filter((x) => x.unlist).length;
+  const outcome = stale.filter((x) => !x.unlist && x.base !== null).length;
+  return { looked, rows: stale.length, unlist, outcome, counts: stale.length - unlist - outcome, freeKeys: free.length };
 }
 
 /**
