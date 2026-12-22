@@ -56,12 +56,19 @@
 // is accepted with no name check only when it shares a word of the company's
 // own, shows the row's own site, or the row is a provider's listing (M4); a
 // searched page with no address needs the location's own area code (M5); a
-// row whose source is not known is judged strictly (L1).
+// row whose source is not known is judged strictly (L1). Its re-review: a
+// town spelled like a state ("New York, NY", "Nevada, MO") or written after
+// the street with no comma is a town too, New York read as the location job
+// reads it, for the page and for a holder alike (townsIn, sameTown: F1); and a
+// page at the row's street needs the company's trade word as well as a word
+// of its own, so a tenant named after its mall never takes the mall's page
+// (F4).
 
 import { parse } from "tldts";
 import { AREA_TO_STATE, TOLL_FREE_AREA_CODES } from "../area-codes.mjs";
+import { cityAlias, MANHATTAN_ID, MANHATTAN_KEY, placeParts as partsOf, zipPlace } from "../city-aliases.mjs";
 import { hostProblem } from "./domain.mjs";
-import { streetCompare } from "./company-street.mjs";
+import { streetCompare, streetTail } from "./company-street.mjs";
 
 /** The per-client switch every Facebook column carries (settings.mjs FLAGS, flagOn). */
 export const FACEBOOK_FLAG = "facebook_emails";
@@ -1113,14 +1120,129 @@ const foreignAddress = (/** @type {string} */ address) => !addressState(address)
 const namesPlace = (/** @type {string} */ address) =>
   Boolean(addressState(address) || addressPlace(address) || foreignAddress(address) || /,\s*[a-z .'-]+,\s*[a-z]{2}\b/i.test(address));
 
+/** A part of an address that names the US ("United States", "USA", "U.S."): no town. */
+const US_PART = /^(?:u\.?\s?s\.?(?:\s?a\.?)?|united states(?: of america)?)$/i;
+/** A US state's name ending a text ("... Peoria Illinois", "... New York"), the longest first ("West Virginia", never its "Virginia"). */
+const STATE_NAME_END = new RegExp(
+  `(?:^|[\\s,.])(${Object.values(STATES).sort((a, b) => b.length - a.length).map((n) => n.replace(/ /g, "\\s+")).join("|")})$`,
+  "i"
+);
+
 /**
- * Does an address name a town, not only a street, a state, a ZIP or a country: a part of it (cut at commas) with
- * letters and no digit that is no state ("IL", "Illinois") and no country ("150 Main St, Peoria, IL" names Peoria;
- * "150 Main St, IL 62701" names none)?
+ * A text with the place that ends it cut off: a country ("USA"), a ZIP, then a US state, its code in capitals or
+ * (names) its name. "Peoria IL 61602" gives { lead: "Peoria", state: "IL", zip: "61602" }; "New York 10001" gives
+ * { lead: "", state: "NY", zip: "10001" }.
+ *
+ * @param {unknown} s
+ * @param {{ names?: boolean }} [opts]
+ * @returns {{ lead: string, state: string | null, zip: string | null }}
  */
-const namesTown = (/** @type {string} */ address) =>
-  String(address ?? "").split(/[,;]/).map((p) => p.trim()).some((p) =>
-    /\p{L}{2,}/u.test(p) && !/\d/.test(p) && !stateCode(p) && !/^(?:u\.?\s?s\.?(?:\s?a\.?)?|united states(?: of america)?)$/i.test(p) && !COUNTRY.test(p));
+function cutPlace(s, { names = true } = {}) {
+  let lead = text(s).replace(/[\s,]+(?:u\.?\s?s\.?(?:\s?a\.?)?|united states(?: of america)?)\.?$/i, "");
+  let zip = null;
+  const z = /(?:^|[\s,])(\d{5})(?:-\d{4})?$/.exec(lead);
+  if (z) {
+    zip = z[1];
+    lead = lead.slice(0, z.index);
+  }
+  lead = lead.replace(/[\s,.]+$/, "");
+  let state = null;
+  const code = /(?:^|[\s,])([A-Z]{2})$/.exec(lead);
+  const name = names ? STATE_NAME_END.exec(lead.normalize("NFKD").replace(/[\u0300-\u036f]/g, "")) : null;
+  if (code && Object.hasOwn(STATES, code[1])) {
+    state = code[1];
+    lead = lead.slice(0, code.index);
+  } else if (name) {
+    state = stateCode(name[1]);
+    lead = lead.slice(0, name.index);
+  }
+  return { lead: lead.replace(/[\s,.-]+$/, "").trim(), state, zip };
+}
+
+/** Is a part of an address a state with or without its ZIP ("NY", "NY 10001", "New York 10001", "Illinois"), or a ZIP alone? */
+const statePart = (/** @type {string} */ p) => {
+  const c = cutPlace(p);
+  return (!c.lead && Boolean(c.state || c.zip)) || Boolean(stateCode(c.lead));
+};
+
+/**
+ * The towns an address names, each as written with the ZIP that follows it (rules 2 after the C8 fix's review, H3,
+ * and its re-review, F1): a part (cut at commas) with letters and no digit that is no state ("IL", "Illinois") and no
+ * country; a part named like a state or a country that a state or a ZIP follows ("New York, NY", "Nevada, MO 64772",
+ * "Peru, IL"); the words before the state and ZIP that end a part ("Peoria IL 61602"); and, in an address that names
+ * a state (addressState, or a part of its own after the first), the words after a street's type in its own part
+ * (company-street.mjs streetTail: "150 Main St Peoria, IL 61602", "150 Main Street Peoria Illinois"; a street with no
+ * type word names no town this way). "150 Main St, IL 62701" names none, nor does a state's name that ends an address
+ * ("..., NY, United States, New York").
+ *
+ * @param {unknown} address
+ * @returns {Array<{ name: string, zip: string | null }>}
+ */
+function townsIn(address) {
+  const s = text(address);
+  const parts = s.split(/[,;]/).map((p) => p.trim()).filter(Boolean);
+  const stated = Boolean(addressState(s)) || parts.some((p, i) => i > 0 && statePart(p));
+  const zipFrom = (/** @type {number} */ i) => parts.slice(i).map((p) => cutPlace(p).zip).find(Boolean) ?? null;
+  /** @type {Array<{ name: string, zip: string | null }>} */
+  const towns = [];
+  /** A town's words: the run with no digit that ends them ("Fl 2 Peoria" gives "Peoria"). */
+  const add = (/** @type {string} */ words, /** @type {string | null} */ zip) => {
+    const run = [];
+    for (const w of words.split(/\s+/).reverse()) {
+      if (/[\d#]/.test(w)) break;
+      run.unshift(w);
+    }
+    const name = run.join(" ").trim();
+    if (/\p{L}{2,}/u.test(name)) towns.push({ name, zip });
+  };
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (US_PART.test(p)) continue;
+    // A state's name right before a state or a ZIP is a town's ("New York, NY"), in a part of its own or ending one.
+    const nextState = i + 1 < parts.length && statePart(parts[i + 1]);
+    if (/\d/.test(p)) {
+      if (/^\d/.test(p)) {
+        if (stated) add(cutPlace(streetTail(p).join(" "), { names: !nextState }).lead, cutPlace(p).zip ?? zipFrom(i + 1));
+      } else {
+        const cut = cutPlace(p, { names: !nextState });
+        if ((cut.state || cut.zip) && !/\d/.test(cut.lead)) add(cut.lead, cut.zip ?? zipFrom(i + 1));
+      }
+      continue;
+    }
+    if (!/\p{L}{2,}/u.test(p)) continue;
+    const stateLike = Boolean(stateCode(p)) || COUNTRY.test(p);
+    if (!stateLike || (nextState && p.replace(/[^\p{L}]/gu, "").length > 2)) towns.push({ name: p, zip: zipFrom(i + 1) });
+  }
+  return towns;
+}
+
+/**
+ * Is a town an address names the row's town: its name the row's city (cityForms, either way: Saint/St, Fort/Ft,
+ * Mount/Mt), or in New York one place by the location job's rules (city-aliases.mjs, migrations 162 and 169: the lead
+ * rule reads "New York" as Manhattan with no ZIP or a Manhattan ZIP, and as New York City with another; New York City
+ * covers its five boroughs). So "New York, NY 11201" is a Brooklyn row's town, and "New York, NY" or "New York, NY
+ * 10001" is not (Facebook may write a borough's business either way; only its ZIP tells).
+ *
+ * @param {{ name: string, zip: string | null }} town
+ * @param {unknown} city
+ * @param {unknown} state
+ */
+function sameTown(town, city, state) {
+  const t = placeTokens(town.name).join("");
+  const c = placeTokens(city).join("");
+  if (!t || !c) return false;
+  if (cityForms(city).includes(t) || cityForms(town.name).includes(c)) return true;
+  const code = stateCode(state);
+  if (!code) return false;
+  const key = (/** @type {unknown} */ name, /** @type {string | null} */ zip) => {
+    const k = placeTokens(name).join("").replace(/[^a-z]/g, "");
+    return zipPlace("US", code, k, zip) === MANHATTAN_ID ? MANHATTAN_KEY : (cityAlias("US", code, k)?.key ?? k);
+  };
+  const a = key(town.name, town.zip);
+  const b = key(city, null);
+  const covers = (/** @type {string} */ x, /** @type {string} */ y) => partsOf("US", code, x).some((p) => p.key === y);
+  return a === b || covers(a, b) || covers(b, a);
+}
 
 /** A phone's area code (the first 3 of its last 10 digits, an extension at the end left out), or "". */
 const areaOf = (/** @type {unknown} */ phone) => {
@@ -1156,19 +1278,19 @@ function phoneWords(reg) {
  *   2. the row's own link: a listing (its website on record is this page) is rejected only for an address in another
  *      US state; a redirect also needs to share a word of the name, or the row's street, or the location's phone;
  *   3. an address in another US state, or in another country: rejected;
- *   4. the location's own street (streetCompare "same", the address naming the row's town or no town), the page's
- *      name sharing a word of the company's own, the page showing the row's own site, or the row a provider's
- *      listing (providerListing): accepted (a provider listing and its practice's page; never a mall's page at its
- *      tenant's street);
+ *   4. the location's own street (streetCompare "same", the address naming the row's town or no town: townsIn,
+ *      sameTown), the page's name sharing a word of the company's own and carrying its trade (namesTrade), the page
+ *      showing the row's own site, or the row a provider's listing (providerListing): accepted (a provider listing and
+ *      its practice's page; never a mall's page at its tenant's street, the tenant named after it or not);
  *   5. the location's own phone (rowPhoneIsLocation, the same 10 digits): accepted;
  *   6. the name: a search's page must name the company strictly (strictName on the page's name or the pick's title,
  *      with the trade word), or relaxedName with the page's website or email at the row's own site; a site-linked
  *      page namesCompany, or sharesName with that site identity; else rejected;
  *   7. a search's page showing a website of its own that is not the row's own site (and an email not at it), or at
  *      another street in the row's town: rejected; a brand's location row: another street rejects too;
- *   8. an address that names a place must name the row's city followed by its state (cityIn), or, naming no other
- *      town, be at the row's street or within a block of it: accepted, else rejected (a block away in another town
- *      is that town's);
+ *   8. an address that names a place must name the row's city followed by its state (cityIn), or be at the row's
+ *      street naming no other town, or within a block of it naming no town at all: accepted, else rejected (a block
+ *      away in another town is that town's);
  *   9. an address naming no place (none, or a street alone): the row's own street accepts; an AI Ark branch row, a
  *      brand's location row, a pick placed by its title's city alone or a row whose source is not known (a table not
  *      recompiled) is rejected; else a local phone of the row's state accepts, and for a search's page only one of
@@ -1206,10 +1328,13 @@ export function checkPage({ company, city, state, phone = null, street = null, w
   const locationPhone = rowPhoneIsLocation({ phone, state, source, hq }) && samePhone(phone, contact.phone);
   const inCity = Boolean(address) && cityIn(city, address, state);
   const hasPlace = Boolean(address) && namesPlace(address);
-  // The address names a town that is not the row's: its street, however near, is that town's (the review's H3).
-  const otherTown = hasPlace && !inCity && namesTown(address);
+  // The towns the address names, when it does not name the row's city followed by its state: a street of another town
+  // is that town's (the review's H3), its name spelled like a state ("New York, NY") or written after the street with
+  // no comma included (the re-review's F1); a block away counts only in an address that names no town at all.
+  const towns = hasPlace && !inCity ? townsIn(address) : [];
+  const otherTown = towns.some((t) => !sameTown(t, city, state));
   const atStreet = street1 === "same" && !otherTown;
-  const nearStreet = street1 === "near" && !otherTown;
+  const nearStreet = street1 === "near" && !towns.length;
   const rowSite = ownSite(website) ?? ownSite(domain);
   const pageSite = ownSite(contact.website);
   const mailSite = emailSite(email);
@@ -1231,13 +1356,16 @@ export function checkPage({ company, city, state, phone = null, street = null, w
   // 3. Another state or country.
   if (otherState) return no(`The page's address is in ${addrSt}, not ${place}`);
   if (st && address && foreignAddress(address)) return no(`The page's address ('${address.slice(0, 120)}') is outside the US, not ${place}`);
-  // 4. The location's own street, the page tied to the company by a word of its own name or by the row's own site, or
-  // the row a provider's listing (its practice's page names the practice).
-  if (atStreet && (siteId || sharesOwnWord(company, title, city, state) || providerListing(company, source))) return ok("at the location's own street");
+  // 4. The location's own street, the page tied to the company by a word of its own name and its trade, or by the row's
+  // own site, or the row a provider's listing (its practice's page names the practice). A mall's or a plaza's page at
+  // its tenant's street is none of these, whether or not the tenant is named after it (the re-review's F4).
+  const slug = pageName(normFb(page.url));
+  if (atStreet && (siteId || providerListing(company, source) || (sharesOwnWord(company, title, city, state) && namesTrade(company, title, slug)))) {
+    return ok("at the location's own street");
+  }
   // 5. The location's own phone.
   if (locationPhone) return ok("its phone is the location's own");
   // 6. The name.
-  const slug = pageName(normFb(page.url));
   const pickTitle = text(page.title);
   if (src === "search") {
     const strict = strictName(company, title, city, state);
@@ -1311,21 +1439,26 @@ const sameState = (/** @type {unknown} */ a, /** @type {unknown} */ b) => {
 };
 
 /**
- * Is a holder in the row's town, or in no town it names: its state (when given) the row's, its city (when given) the
- * row's, and its address naming no other state or town? A street a block from the row's in another town is not the
- * row's (the C8 fix's review, H3).
+ * Is a holder at the row's street (st "same") or a block from it (st "near") in the row's town: its state (when
+ * given) the row's, its city (when given) the row's, and its address naming no other state, and either the row's city
+ * followed by its state (cityIn) or, at the row's street, no other town, a block away no town at all (townsIn, as the
+ * page's address is read)? A street at or a block from the row's in another town is not the row's (the C8 fix's
+ * review, H3; its re-review, F1: "100 Main St, New York, NY 10001" is not a Brooklyn row's).
  *
  * @param {Holder} h
  * @param {{ city: unknown, state: unknown }} row
+ * @param {"same" | "near"} st
  */
-function holderInTown(h, row) {
+function holderInTown(h, row, st) {
   if (text(h.state) && !sameState(h.state, row.state)) return false;
   if (text(h.city) && !sameCity(h.city, row.city)) return false;
   const address = text(h.street);
   const code = stateCode(row.state);
-  const st = addressState(address);
-  if (st && code && st !== code) return false;
-  return !(address && namesTown(address) && !cityIn(row.city, address, row.state));
+  const ast = addressState(address);
+  if (ast && code && ast !== code) return false;
+  if (!address || cityIn(row.city, address, row.state)) return true;
+  const towns = townsIn(address);
+  return st === "near" ? !towns.length : towns.every((t) => sameTown(t, row.city, row.state));
 }
 
 /**
@@ -1350,7 +1483,7 @@ function holderInTown(h, row) {
 export function holderVerdict(row, pageTitle, holders, { pageIsLocation = false } = {}) {
   for (const h of holders ?? []) {
     const st = h.street ? streetCompare(row.street, h.street) : null;
-    if ((st === "same" || st === "near") && holderInTown(h, row)) continue;
+    if ((st === "same" || st === "near") && holderInTown(h, row, st)) continue;
     const named = namesEachOther(row.company, h.company, row.city, row.state) || (pageIsLocation && relatedNames(pageTitle, h.company, row.city, row.state));
     const placed = h.kind === "lead" ? !text(h.state) || sameState(h.state, row.state) : sameCity(h.city, row.city) && sameState(h.state, row.state);
     if (!(named && placed)) return h;

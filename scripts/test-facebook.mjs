@@ -31,7 +31,10 @@
 //       name read only for a page the location's signals tie (M3), a street's
 //       direction and name, a mall's page at its tenant's street and a
 //       provider's listing (M4), a franchise's searched page of another area
-//       code (M5), a row whose source is not known (L1), the nits
+//       code (M5), a row whose source is not known (L1), the nits; and its
+//       re-review: a town spelled like a state ("New York, NY", New York read
+//       as the location job reads it) or written after the street with no
+//       comma, for a page and a holder (F1), a tenant named after its mall (F4)
 //   F2. the adapter (anyapi.mjs) against the stand-in: the request, the price
 //       caps, the Idempotency-Key, a 429 waited out with one call taken, a 409
 //       then a replay, a refused link, the key refused and the balance (a 402
@@ -72,7 +75,7 @@ import {
   relatedNames, relaxedName, sharesOwnWord,
   resultKind, rowPhoneIsLocation, rulePick, samePhone, sharesName, stateCode, strictName, stripLabel, tokens,
 } from "./lib/enrich/facebook.mjs";
-import { streetCompare } from "./lib/enrich/company-street.mjs";
+import { streetCompare, streetTail } from "./lib/enrich/company-street.mjs";
 import {
   ANYAPI_APIS, ANYAPI_PAUSE_MS, anyApiInfo, anyApiPauseNow, anyApiRateLimited, anyApiRun, idempotencyKey, isAnyApiPauseNote, resetAnyApi,
   setAnyApiDeps,
@@ -659,6 +662,51 @@ check("the review's nits: Google's note is cut only as Google writes it ('Dog mi
     strictName("Zqxfb Dental", "Zqxfb Dental Care", "Springfield", "IL").ok && !strictName("Zqxfb Dental", "Zqxfb Family Dental", "Springfield", "IL").ok &&
     !strictName("Zqxfb Dental", "Zqxfb Dental Group", "Springfield", "IL").ok && !strictName("Zqxfb LLC", "Zqxfb Plumbing", "Springfield", "IL").ok,
   "");
+
+// The re-review of the fix (2026-12-22): a town spelled like a state or written after the street (F1), a tenant named
+// after its mall (F4).
+check("the re-review's F1: the words after a street's type in its own part, as written (units and floors after it cut; none for a street with no type, whose name may run on into its town)",
+  same(streetTail("150 Main St Peoria IL 61602"), ["Peoria", "IL", "61602"]) && same(streetTail("150 N Main St W Ste 4 Peoria"), ["Peoria"]) &&
+    same(streetTail("150 Main St 3rd Floor"), []) && same(streetTail("150 Main St Fl 2 Peoria"), ["Peoria"]) && same(streetTail("100 Center St Peoria"), ["Peoria"]) &&
+    same(streetTail("1000 Broadway New York NY 10001"), []) && same(streetTail("Main St Peoria"), []) && same(streetTail("100 Zqxfb Plaza Dr Suite 12"), []),
+  "");
+const BKLYN = { ...PIZZA, city: "Brooklyn", state: "NY", phone: "(718) 555-0142", street: "1000 Broadway" };
+const bkPage = (address, row = BKLYN) => checkPage({ ...row, page: { url: fb("zqxfbpizza.elsewhere"), source: "site" },
+  contact: { found: true, title: "Zqxfb Pizza", email: "hello@zqxfbpizza.example", phone: "(309) 555-0199", address } });
+const nevada = checkPage({ ...PIZZA, state: "MO", phone: "(417) 555-0142", page: { url: fb("zqxfbpizza.elsewhere"), source: "site" },
+  contact: { found: true, title: "Zqxfb Pizza", email: "hello@zqxfbpizza.example", phone: "(309) 555-0199", address: "150 Main St, Nevada, MO 64772" } });
+check("the re-review's F1: an address naming a town spelled like a state ('New York, NY', 'Nevada, MO') or written after the street with no comma ('150 Main St Peoria, IL') names another town: a block away, or at the row's own number, it is that town's (before: accepted, 'within a block' or 'at the location's own street')",
+  bkPage("1050 Broadway, New York, NY 10001").verdict === "rejected" && bkPage("1000 Broadway, New York, NY 10001").verdict === "rejected" &&
+    bkPage("1000 Broadway, New York, NY, United States, New York").verdict === "rejected" && nevada.verdict === "rejected" &&
+    pizzaPage("site", "150 Main St Peoria, IL 61602").verdict === "rejected" && pizzaPage("site", "100 Main St Peoria IL 61602").verdict === "rejected" &&
+    pizzaPage("site", "150 Main Street Peoria Illinois").verdict === "rejected" && pizzaPage("site", "100 Main St, Peru, IL").verdict === "rejected",
+  JSON.stringify([bkPage("1050 Broadway, New York, NY 10001"), bkPage("1000 Broadway, New York, NY 10001"), nevada, pizzaPage("site", "150 Main St Peoria, IL 61602")]));
+check("... New York read as the location job reads it (city-aliases.mjs): with no ZIP or a Manhattan ZIP it is Manhattan, with another New York City, which covers its boroughs; a block away still needs an address naming no town; the row's town written after its street, a unit after the street, or no town at all, as before",
+  bkPage("1000 Broadway, New York, NY 11201").why === "at the location's own street" && bkPage("1050 Broadway, New York, NY 11201").verdict === "rejected" &&
+    bkPage("1000 Broadway, New York, NY", { ...BKLYN, city: "Manhattan" }).why === "at the location's own street" &&
+    bkPage("1000 Broadway, Brooklyn, NY", { ...BKLYN, city: "New York City" }).why === "at the location's own street" &&
+    bkPage("1000 Broadway, Brooklyn, NY", { ...BKLYN, city: "New York" }).verdict === "rejected" &&
+    pizzaPage("site", "100 Main St W Springfield IL 62701").why === "at the location's own street" && pizzaPage("site", "100 Main St Ste 4, IL 62701").why === "at the location's own street" &&
+    pizzaPage("site", "150 Main St Ste 4, IL 62701").why === "its address is within a block of the location's street" &&
+    pizzaPage("site", "100 Main St, Springfield, IL, United States, Illinois").why === "at the location's own street",
+  JSON.stringify([bkPage("1000 Broadway, New York, NY 11201"), bkPage("1000 Broadway, New York, NY", { ...BKLYN, city: "Manhattan" })]));
+const BK_ROW = { company: "Zqxfb Pizza", city: "Brooklyn", state: "NY", street: "1000 Broadway" };
+check("... and a holder's address alike: a lead with no city at '1000 Broadway, New York, NY 10001' is not a Brooklyn row's location (before: the same location), at '..., New York, NY 11201' it is; a lead at '100 Main St Peoria, IL 61602' is not a Springfield row's",
+  verdictOf(BK_ROW, "Zqxfb Pizza", [lead("Asdfg Bank", null, "NY", "1000 Broadway, New York, NY 10001")])?.company === "Asdfg Bank" &&
+    verdictOf(BK_ROW, "Zqxfb Pizza", [lead("Asdfg Bank", null, "NY", "1000 Broadway, New York, NY 11201")]) === null &&
+    verdictOf(BK_ROW, "Zqxfb Pizza", [lead("Asdfg Bank", null, "NY", "1050 Broadway, New York, NY 11201")])?.company === "Asdfg Bank" &&
+    verdictOf({ ...ROW, company: "Zqxfb Pizza" }, "Zqxfb Pizza", [lead("Asdfg Bank", null, "IL", "100 Main St Peoria, IL 61602")])?.company === "Asdfg Bank" &&
+    verdictOf({ ...ROW, company: "Zqxfb Pizza" }, "Zqxfb Pizza", [lead("Asdfg Bank", null, "IL", "150 Main St, IL 62701")]) === null,
+  "");
+const PLAZA_TENANT = { ...TENANT, company: "Zqxfb Plaza Nails", website: "https://zqxfbplazanails.example/", domain: "zqxfbplazanails.example" };
+const plazaPage = (source, title = "Zqxfb Plaza", email = "leasing@zqxfbplaza.example") => checkPage({ ...PLAZA_TENANT,
+  page: { url: fb("zqxfbplaza"), source, title: source === "search" ? `${title} - Springfield, IL` : undefined },
+  contact: { found: true, title, email, phone: "(217) 555-0100", address: "100 Zqxfb Plaza Dr, Springfield, IL 62701", website: "https://zqxfbplaza.example" } });
+check("the re-review's F4: a tenant named after its mall: the mall's page at its street shares a word of the tenant's own name but not its trade, so it is not accepted at the street (before: accepted), linked from the site or searched; the tenant's own page with its trade, or with the tenant's own site, still is",
+  plazaPage("site").verdict === "rejected" && plazaPage("search").verdict === "rejected" &&
+    plazaPage("site", "Zqxfb Plaza Nail Spa", "hi@zqxfbplazanailspa.example").why === "at the location's own street" &&
+    plazaPage("site", "Zqxfb Plaza", "hi@zqxfbplazanails.example").why === "at the location's own street",
+  JSON.stringify([plazaPage("site"), plazaPage("search")]));
 
 // ── F2. The adapter against the stand-in ────────────────────────────────────
 section("F2. The adapter (anyapi.mjs) against the stand-in");

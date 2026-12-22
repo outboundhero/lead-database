@@ -71,7 +71,9 @@
 //      R1d's Facebook window), never_contact the same in every combination, a
 //      lead made from a Facebook address taken back (the C8 fix's H1) left out
 //      of the two lookups before the third is decided on and of the third's
-//      hits too, and each failure kept to a note (through the engine too), the
+//      hits too, but a role address at the row's own domain kept unless the
+//      taken-back contact was the row's own (its re-review's F3), and each
+//      failure kept to a note (through the engine too), the
 //      read of those leads among the hits included; and the own-finds read's
 //      plan (the primary key); then with 171 built in the test and taken
 //      away after (fixtures/migration-171.mjs): the index check (absent, built,
@@ -2044,16 +2046,17 @@ const C34_SPEC = COMPANY_COLUMNS_V2.find((s) => s.from === "C#34");
  * they leave out is the statements' own WHERE, never a copy of it here.
  *
  * takenBack (the C8 fix's H1): the Facebook contacts whose promotion made a lead (lead_id; outcome RETRACTED_OUTCOME
- * and promote_state 'added' unless they say otherwise), asked about through held_general_email's own statement, run
- * against them as the module wrote it; seen.takenBack: the lead ids each such read asked about; takenBackFails: it
- * fails (from the nth read on, takenBackFailsFrom, 1 by default).
+ * and promote_state 'added' unless they say otherwise; listed under row 7, another row, and moved from none unless
+ * company_row_id and moved_from say otherwise), asked about through held_general_email's own statement, run against
+ * them as the module wrote it; seen.takenBack: the lead ids each such read asked about; takenBackFails: it fails (from
+ * the nth read on, takenBackFailsFrom, 1 by default).
  *
  * @param {{ site?: string[], held?: Record<string, object>, late?: Record<string, object>, company?: object[], index?: boolean,
  *           own?: { email: string, held?: boolean, found_by?: string | null }, indexFails?: string, readFails?: string, ownFails?: string,
  *           contacts?: Array<{ email: string, found_by?: string | null, kind?: string, company_row_id?: number, moved_from?: number | null }>,
  *           contactsFails?: string, cells?: Array<{ value: unknown, row_id?: number, column_key?: string }>, cellsFails?: string,
- *           askFails?: string, takenBack?: Array<{ lead_id: string, outcome?: string, promote_state?: string }>, takenBackFails?: string,
- *           takenBackFailsFrom?: number }} [world]
+ *           askFails?: string, takenBack?: Array<{ lead_id: string, outcome?: string, promote_state?: string, company_row_id?: number, moved_from?: number | null }>,
+ *           takenBackFails?: string, takenBackFailsFrom?: number }} [world]
  */
 function heldDb(world = {}) {
   const seen = { index: 0, reads: /** @type {unknown[][]} */ ([]), asked: /** @type {string[][]} */ ([]), own: /** @type {unknown[]} */ ([]),
@@ -2064,8 +2067,11 @@ function heldDb(world = {}) {
       if (/\bk\.promote_state = 'added'/.test(sql)) {
         seen.takenBack.push([...params[0]].sort());
         if (world.takenBackFails && seen.takenBack.length >= (world.takenBackFailsFrom ?? 1)) throw new Error(world.takenBackFails);
-        const rows = (world.takenBack ?? []).map((k) => ({ lead_id: k.lead_id, outcome: k.outcome ?? RETRACTED_OUTCOME, promote_state: k.promote_state ?? "added" }));
-        const standIn = `(SELECT * FROM jsonb_to_recordset($${params.length + 1}::jsonb) AS x(lead_id uuid, outcome text, promote_state text)) AS k`;
+        const rows = (world.takenBack ?? []).map((k) => ({
+          lead_id: k.lead_id, outcome: k.outcome ?? RETRACTED_OUTCOME, promote_state: k.promote_state ?? "added", company_row_id: k.company_row_id ?? 7,
+          moved_from: k.moved_from ?? null,
+        }));
+        const standIn = `(SELECT * FROM jsonb_to_recordset($${params.length + 1}::jsonb) AS x(lead_id uuid, outcome text, promote_state text, company_row_id bigint, moved_from bigint)) AS k`;
         return pool.query(sql.replace(/\bFROM enrich_contacts k\b/, `FROM ${standIn}`), [...params, JSON.stringify(rows)]);
       }
       if (/FROM pg_index/.test(sql)) {
@@ -2476,6 +2482,23 @@ async function sameSiteChecks({ add, lead, SETTINGS }) {
       otherOutcome.r.value?.email === siteAddr && otherOutcome.r.value.matched_on === SITE_INBOX_LABEL &&
       coNote.r.status === "empty" && (coNote.r.note ?? "").endsWith("; a lead made from a Facebook address taken back left out"),
     JSON.stringify({ siteTaken: siteTaken.r, otherOutcome: otherOutcome.r.value ?? otherOutcome.r, coNote: coNote.r }));
+  // The re-review's F3: a role address at the row's own domain is that business's own, whichever row's page showed it.
+  const roleLead = randomUUID();
+  const roleWorld = (/** @type {{ company_row_id?: number, moved_from?: number | null }} */ k) =>
+    ({ held: { [role]: { lead_id: roleLead }, [A]: lead1 }, site: [A], takenBack: [{ lead_id: roleLead, ...k }] });
+  const roleOther = await run(roleWorld({ company_row_id: 99 }));
+  const roleOwn = await run(roleWorld({ company_row_id: 41 }));
+  const roleMoved = await run(roleWorld({ company_row_id: 99, moved_from: 41 }));
+  const roleOnly = await run({ held: { [role]: { lead_id: roleLead } }, takenBack: [{ lead_id: roleLead, company_row_id: 41 }], index: false });
+  const coOther = await run({ company: [coLead], takenBack: [{ lead_id: takenLead, company_row_id: 99 }], index: false });
+  check("the re-review's F3: a role address at the row's own domain whose lead another row's taken-back Facebook contact made still holds the row, as before H1 (its real owner is never searched, paid, for its own address), and the website is not read; the row's own taken-back contact, or one C6 moved from it, holds nothing, and the row is looked up at its website; a same-company find is left out whoever's contact it was",
+    roleOther.r.value?.email === role && roleOther.r.value.matched_on === "role address" && roleOther.r.display === "In the database" &&
+      roleOther.seen.reads.length === 0 && same(roleOther.seen.takenBack, [[roleLead]]) &&
+      roleOwn.r.value?.email === A && roleOwn.r.value.matched_on === SITE_INBOX_LABEL && same(roleOwn.seen.takenBack, [[roleLead], [String(lead1.lead_id)]]) &&
+      roleMoved.r.value?.email === A && roleMoved.r.value.matched_on === SITE_INBOX_LABEL &&
+      roleOnly.r.status === "empty" && (roleOnly.r.note ?? "").endsWith("; a lead made from a Facebook address taken back left out") &&
+      coOther.r.status === "empty" && (coOther.r.note ?? "").endsWith("; a lead made from a Facebook address taken back left out"),
+    JSON.stringify({ roleOther: roleOther.r, roleOwn: roleOwn.r.value ?? roleOwn.r, roleMoved: roleMoved.r.value ?? roleMoved.r, roleOnly: roleOnly.r, coOther: coOther.r }));
   const neverLead = randomUUID();
   const neverTaken = await run({ company: [leadRow(N, { lead_id: neverLead, listed: true, reason: "made up" })], takenBack: [{ lead_id: neverLead }], site: [A], held: { [A]: lead1 } });
   check("... a never-contact find is never left out as taken back (not even asked about): the company is left alone, and the website is not read",

@@ -641,10 +641,10 @@ scripts/lib/enrich/facebook-retract.mjs    - Taking a Facebook address back (the
 scripts/recheck-facebook-emails.mjs        - The re-check's command: the dry run (the default), --apply, --undo; refuses with ANYAPI_API_KEY set; a fetch guard
 scripts/lib/area-codes.mjs                 - NANP area codes to states (leaf; infer-company-locations.mjs and the Facebook check's phoneRegion)
 scripts/lib/enrich/company-template-v2.mjs - Also: the six Facebook columns after C#36, FACEBOOK_ELIGIBLE, C#36's instance, the four outcomes
-scripts/lib/enrich/company-actions.mjs     - Also: held_general_email leaves out a lead made from a Facebook address taken back (the C8 fix's review), before 171's third lookup is decided on and from its hits
+scripts/lib/enrich/company-actions.mjs     - Also: held_general_email leaves out a lead made from a Facebook address taken back (the C8 fix's review), before 171's third lookup is decided on and from its hits; a role address at the row's own domain stays unless the taken-back contact was the row's own
 scripts/lib/enrich/engine.mjs              - Also: impl.heldBack, a step a setting holds back before the cell cache and the shared memory (the page search, free links first)
 scripts/lib/enrich/settings.mjs            - Also: facebook_emails.search (off unless true) and flagOn("facebook_search"); src/components/companies/settings-sheet.tsx shows it ("Facebook page searches")
-scripts/lib/enrich/company-street.mjs      - Also: streetParts and streetCompare, the Facebook check's street (its directions and name read apart from the type)
+scripts/lib/enrich/company-street.mjs      - Also: streetParts and streetCompare, the Facebook check's street (its directions and name read apart from the type); streetTail, the words after a street (a town written there)
 scripts/lib/enrich/page-read.mjs           - Also: readSite lists the Facebook page links of the pages it read, when asked (a client on the switch)
 scripts/lib/enrich/recompile.mjs           - Also: RECOMPILE_NEW_PAID, the Facebook paid columns a recompile may add behind their switch
 scripts/fixtures/anyapi-standin.mjs        - AnyAPI's stand-in for the tests (a made-up world, faults, idempotency)
@@ -5253,6 +5253,10 @@ approved emails to `leads`, behind its own switch (no fit score needed since
   left out of the first two lookups' finds before this one is decided on (so a row whose
   only find it was is looked up here) and out of this one's hits, its note counting it;
   that read failing over this lookup's hits is caught like the lookup's other failures.
+  A role address at the row's own domain (`matched_on` "role address") stays, unless the
+  taken-back contact was the row's own (listed under it, or found under it: C6's
+  `moved_from`): it is that business's own address whoever's page showed it, so its real
+  owner is still held by it and never searched for it (the C8 fix's re-review, F3).
   Option B: a never-contact address found this way is not counted, so this lookup
   never sets `never_contact`, the only part of `held_email`
   the people side reads (C#13, `held_people`, `people_at_company`, C#41, C#48, C#56);
@@ -11142,12 +11146,14 @@ alone spends nothing and changes no outcome.
         at its type, so a town written after it with no comma is not its name; the name's every word counts, "100 Oak
         St" is not "100 Oak Hill Rd"; a direction is part of the street, "100 N Main St" is not "100 S Main St", but
         one a source leaves out is no difference; the type itself is not compared, one road being "St" in one source
-        and "Rd" in another), the address naming the row's town or no town (H3 below), and the page tied to the
-        company: its name shares a word of the company's own (`sharesOwnWord`: not generic, not a place word), or it
-        shows the row's own site, or the row is a provider's listing (`providerListing`: a Google Maps row whose name
-        starts with "Dr" or ends with a provider's credential, MD, DO, DC, NP(-C), PA-C, OD, DDS, DMD, ..., never a
-        bare PA, with no generic word): accepted (a provider listing and its practice's page). A mall's page at its
-        tenant's street is none of these: it goes on down the ladder (the C8 fix's review, M4);
+        and "Rd" in another), the address naming the row's town or no other town (H3 and F1 below), and the page tied
+        to the company: its name shares a word of the company's own (`sharesOwnWord`: not generic, not a place word)
+        and carries its trade word when its name has one (`namesTrade`, on the page's name or its link's), or it shows
+        the row's own site, or the row is a provider's listing (`providerListing`: a Google Maps row whose name starts
+        with "Dr" or ends with a provider's credential, MD, DO, DC, NP(-C), PA-C, OD, DDS, DMD, ..., never a bare PA,
+        with no generic word): accepted (a provider listing and its practice's page). A mall's or a plaza's page at its
+        tenant's street is none of these, the tenant named after it or not ("Zqxfb Plaza" for "Zqxfb Plaza Nails"): it
+        goes on down the ladder (the C8 fix's review, M4; its re-review, F4);
      5. **the location's own phone** (`rowPhoneIsLocation`: a local number of the row's state, the same 10 digits;
         a Google Maps row's always, an AI Ark row's only when its chosen office is the head office (`hq` true), a
         Find Companies from LinkedIn (Clay) row's, never a company a Find People from LinkedIn (Clay) pull built
@@ -11164,11 +11170,23 @@ alone spends nothing and changes no outcome.
         store(s), club(s), branch(es), office(s), gym(s), find-a-… or near-me, or a query key naming a club, store,
         location, branch, site or office id), **at another street in the row's town**: rejected ("another office or
         business");
-     8. an address that names a place must name the row's city followed by its state (`cityIn`), or, when it names
-        no other town (only a state or a ZIP), be at the row's street or within a block of it (`streetCompare`
-        "near": the same street, numbers less than 100 apart): accepted, else rejected (another location's page). A
-        block away in another town is that town's (the C8 fix's review, H3: "150 Main St, Peoria, IL" is not a
-        Springfield row's "100 Main St");
+     8. an address that names a place must name the row's city followed by its state (`cityIn`), or be at the row's
+        street naming no other town, or within a block of it (`streetCompare` "near": the same street, numbers less
+        than 100 apart) naming no town at all (only a state or a ZIP): accepted, else rejected (another location's
+        page). A street of another town, at the row's number or a block away, is that town's (the C8 fix's review, H3:
+        "150 Main St, Peoria, IL" is not a Springfield row's "100 Main St"). **The towns an address names**
+        (`townsIn`, its re-review F1): a part (cut at commas) with letters and no digit that is no state and no
+        country; a part named like a state or a country that a state or a ZIP follows ("New York, NY", "Nevada, MO
+        64772", "Peru, IL"; a state's name that ends the address, as Facebook writes "..., NY, United States, New
+        York", is the state); the words before the state and ZIP that end a part ("Peoria IL 61602"); and, in an
+        address naming a state, the words after a street's type in its own part (company-street.mjs `streetTail`,
+        units and floors cut: "150 Main St Peoria, IL 61602", "150 Main Street Peoria Illinois"; a street with no type
+        word, whose name may run on into its town, names none this way). A town is the row's (`sameTown`) when it is
+        the row's city (Saint/St, Fort/Ft, Mount/Mt either way), or in New York one place by the location job's rules
+        (city-aliases.mjs): "New York" is Manhattan with no ZIP or a Manhattan ZIP and New York City with another,
+        and New York City covers its five boroughs, so "1000 Broadway, New York, NY 11201" is at a Brooklyn row's own
+        street and "..., New York, NY" or "..., New York, NY 10001" is not (before the re-review both were accepted
+        for it, and "1050 Broadway, New York, NY 10001" a block away too);
      9. **no place in the address** (none, or a street alone): the row's own street accepts; an AI Ark branch row
         (`hq` false: its phone and website are the head office's), a brand's location row, a city-part pick or a row
         whose source is not known (a table not recompiled: L1) is rejected ("… the page gives no address in
@@ -11188,8 +11206,10 @@ alone spends nothing and changes no outcome.
         never one taken back: an address taken back is judged again like anyone's, the C8 fix's review M1) keeps it,
         the first location to find it; else each holder must be the same location (`holderVerdict`): its street the
         row's or within a block **in the row's town** (a holder in another town or state at "the same" street is
-        another business: H3), or it is in the same place (a contact's or General row's city and state; a lead's
-        state, or none: a lead's city is often missing) and its company **names the row's company**
+        another business: H3; its address read as the page's is, `townsIn` and `sameTown`, so a lead with no city at
+        "1000 Broadway, New York, NY 10001" is not a Brooklyn row's location: F1), or it is in the same place (a
+        contact's or General row's city and state; a lead's state, or none: a lead's city is often missing) and its
+        company **names the row's company**
         (`namesEachOther`: either names the other strictly, `strictName` either way, or the two written together are
         one name, "ZqxfbQwert"), or, only for a page a signal other than its name ties to the location (its
         street, the location's own phone, the row's own link: `located`), is related to the page's name
@@ -11364,7 +11384,14 @@ alone spends nothing and changes no outcome.
   name, a mall's page at its tenant's street; M5: a franchise's searched page of another area code; L1: a table
   not recompiled; the nits: "Missing:" as Google writes it, live videos, Saint/St, A-1, a trade word added to a
   trade name). On the pilot's export the same counts hold, row for row (no verdict changes), in row id order and in
-  the tables' order; out of sample the pick stays 19 right and 2 wrong.
+  the tables' order; out of sample the pick stays 19 right and 2 wrong. **Its re-review** (2026-12-22, after the
+  rebase onto 171) closed what was left: a town spelled like a state ("New York, NY", "Nevada, MO") or written after
+  the street with no comma named no town, so a page or a holder a block away, or at the row's own number, in that
+  town counted as the location's (F1: `townsIn`, with New York read by the location job's rules); a tenant named
+  after its mall took the mall's page at its street (F4: the trade word at step 4); the held lookup left out a role
+  address at the row's own domain made a lead by another row's taken-back contact, so its real owner was searched
+  for it (F3). The pilot's export decides every row exactly as before (the same verdicts and whys, in both orders
+  and both modes); out of sample still 19 right and 2 wrong.
 - **The re-check** (`scripts/recheck-facebook-emails.mjs`, `scripts/lib/enrich/facebook-recheck.mjs`): the rows
   already worked, judged again by rules 2 with **no paid call**. A script, not an engine pass: the pick and the check
   are free steps the engine runs on every pass (no hash or version bump re-judges them), a pass of a switched-off
@@ -11436,9 +11463,17 @@ alone spends nothing and changes no outcome.
     `held_general_email`) leaves out a lead the promotion of a taken-back contact made (`promote_state` 'added', by
     `enrich_contacts_lead_idx`; its note says so), so the company is never listed or counted again through it as
     "Already in the database", nor written back to General by C#36 (the C8 fix's review, H1); an address on the
-    never-contact list still counts. Beside 171's third lookup: such a lead is left out of the first two lookups'
+    never-contact list still counts, and so does a role address at the row's own domain (`matched_on` "role
+    address") unless the taken-back contact was the row's own (listed under it or found under it, C6's
+    `moved_from`): the business at that domain is its real owner, still held by it and never searched for it (the
+    re-review, F3: the fix's first version left it out, so C#31 and C#32 were paid for and its General row's own
+    check held the address anyway). Beside 171's third lookup: such a lead is left out of the first two lookups'
     finds before the third is decided on (a row whose only find it was is looked up at its website), and out of the
-    third's hits too (that read failing there is caught as the lookup's other failures are);
+    third's hits by the same rule (that read failing there is caught as the lookup's other failures are). **Not
+    revisited:** a row that another row's wrong address held before `--apply` (through the third lookup, or the
+    same-company one) keeps the General row that hold wrote (found in `database`) and stays listed with it; no
+    later pass deletes it (the re-review, F2). The deploy order reads those at the address's own website and town
+    before and after Go 5 (below);
   - each write is guarded by the state it changes: a second call changes nothing. An address the rules accept again
     is restored (`restoreFacebookRows`: the mark back to `facebook`, the General row queued; its checks come from the
     cell cache; a dropped push stays dropped).
@@ -11474,10 +11509,36 @@ alone spends nothing and changes no outcome.
      refused), then `--apply` (it waits for `facebook_rules_v2`). Run it from main as it is then.
   5. **Go 4: the re-check's dry run** (read-only): `node --env-file=.env.local scripts/recheck-facebook-emails.mjs
      --client=<the 4 tags> --classes=<file outside the repo> --rows-out=<file outside the repo>`; compare its counts
-     with the offline evaluation, and a person opens the newly accepted pages and the waits.
+     with the offline evaluation, and a person opens the newly accepted pages and the waits. Then the statement
+     "Rows another row's Facebook address holds" below (read-only, 171's index): a carrying row of a Facebook row the
+     dry run takes back (`--rows-out` names them) holds that address through the database and keeps it listed after
+     Go 5, as no step takes it back or revisits it (the re-review's F2; on 2026-12-22 the statement gives one carrying
+     row, and the offline evaluation keeps its Facebook row's address). Any there go to the owner before Go 5.
   6. **Go 5: `--apply`, only on the user's own go**, after the C6 backfill has finished (it works on the same
      contacts), with or without `--no-new` as the owner decides. Then read: the vendor-call counter (0), the clients'
-     listed counts and Facebook chips, the contacts reported as pushed.
+     listed counts and Facebook chips, the contacts reported as pushed, and the same statement again: a row whose
+     `found_in` is `facebook_retracted` with a carrying row is an address no longer anyone's still listed (for the
+     owner: taking it back is not in this build).
+     ```sql
+     -- Rows another row's Facebook address holds: the Facebook write-to's General rows (taken back or not), their
+     -- address and company row, and each other row at that row's website and town (171's index) whose summary holds
+     -- the address through the database:
+     SELECT g.company_row_id AS fb_row, f.value #>> '{}' AS found_in, e.row_id AS carrying_row, e.client_tag
+       FROM enrich_sources s
+       JOIN enrich_rows r ON r.source_id = s.id AND r.row_key ~ '^w:[0-9]{1,18}:'
+       JOIN enrich_cells f ON f.row_id = r.id AND f.column_key = 'found_in' AND f.value #>> '{}' IN ('facebook', 'facebook_retracted')
+       CROSS JOIN LATERAL (SELECT split_part(r.row_key, ':', 2)::bigint AS company_row_id,
+                                  lower(substr(r.row_key, length(split_part(r.row_key, ':', 2)) + 4)) AS email) g
+       JOIN enrich_companies c ON c.row_id = g.company_row_id
+       CROSS JOIN LATERAL (
+         SELECT x.row_id, x.client_tag FROM enrich_companies x
+          WHERE x.domain = c.domain AND lower(btrim(x.city)) = lower(btrim(c.city)) AND upper(btrim(x.state)) = upper(btrim(c.state))
+            AND x.general_email IS NOT NULL AND x.row_id <> g.company_row_id AND lower(x.general_email) = g.email
+            AND x.found_by = 'database'
+          LIMIT 25) e
+      WHERE s.kind = 'write_to' AND s.external_id = 'write_to:facebook_email_write_to'
+      ORDER BY 1, 3;
+     ```
   7. **A separate go before C8 is ever switched on again or AnyAPI's cap raised** (the rows left waiting read their
      pages only then), **free links first**: switched on with "Facebook page searches" off (`facebook_emails.search`
      missing or false: the statement "The switch and AnyAPI's cap as stored" above) while every running worker lists

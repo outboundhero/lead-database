@@ -296,6 +296,43 @@ export function streetParts(address) {
   return name.length ? { number: Number(first[1]), name, dirs: [...dirs], typed } : null;
 }
 
+/** A street's direction as written ("N", "north", "NW"). */
+const isDirection = (/** @type {string | undefined} */ x) => x !== undefined && (DIRECTIONS.has(x) || DIRECTION_CODES.has(x));
+
+/**
+ * The words of one part of an address (cut at commas) that come after its street, as written: for a part that starts
+ * with a house number and ends its street with a type, the words after the type (a run of type words, "Plaza Dr"),
+ * a direction right after it ("Main St W") and the units and floors after that ("Ste 4", "# 4", "3rd Floor", "Fl 2"),
+ * as streetParts ends a street: "150 Main St Peoria IL 61602" gives ["Peoria", "IL", "61602"]; "150 Main St Ste 4"
+ * gives []. None when the part has no house number, when a unit comes before any type, or when the street has no type
+ * word: such a name may run on into its town ("120 Zqxfb Springfield IL"), and no one can tell where. The Facebook
+ * check reads a town in them (C8, facebook.mjs townsIn: the C8 fix's re-review, F1).
+ *
+ * @param {unknown} part
+ * @returns {string[]}
+ */
+export function streetTail(part) {
+  const words = String(part ?? "").normalize("NFKD").replace(/\p{M}/gu, "").replace(/#/g, " # ").split(/[^\p{L}\p{N}#]+/u).filter(Boolean);
+  if (!/^\d/.test(words[0] ?? "")) return [];
+  const low = words.map((w) => w.toLowerCase());
+  let named = false;
+  for (let i = 1; i < low.length; i++) {
+    if (isDirection(low[i])) continue;
+    if (STREET_TYPES.has(low[i]) && named) {
+      let j = i;
+      while (j + 1 < low.length && STREET_TYPES.has(low[j + 1])) j++;
+      if (isDirection(low[j + 1])) j++;
+      const floorAt = (/** @type {number} */ k) => (isOrdinal(low[k]) && FLOOR_WORDS.has(low[k + 1])) || (low[k] === "fl" && startsWithDigit(low[k + 1]));
+      let k = j + 1;
+      while (k < low.length && (unitAt(low, k) || floorAt(k))) k += floorAt(k) || UNITS.has(low[k]) || UNITS_BEFORE_ID.has(low[k]) ? 2 : 1;
+      return words.slice(k);
+    }
+    if (unitAt(low, i)) return [];
+    named = true;
+  }
+  return [];
+}
+
 /**
  * Two addresses' streets compared (the Facebook steps, C8: a page's address against the row's office street, a
  * holder's address against it): "same" (the same house number and the same street), "near" (that street, house

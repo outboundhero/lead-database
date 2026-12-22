@@ -186,30 +186,46 @@ const heldWeight = (r) => (r.listed || r.is_suppressed ? 0 : r.is_bounced ? 3 : 
  * The leads among a lookup's finds that the promotion of a taken-back Facebook contact made (the C8 fix's review, H1:
  * the contact's outcome RETRACTED_OUTCOME and its promote_state 'added', facebook-retract.mjs), by
  * enrich_contacts_lead_idx; leads is never written. A never-contact find (on the list, or suppressed) is never asked
- * about: it still counts. Their lead ids, as text.
+ * about: it still counts. Their lead ids, as text, each with whether the taken-back contact was this row's own: listed
+ * under it (its duplicates' too, which C6 lists under their company's own row) or found under it and listed under its
+ * own row (C6's moved_from), as same-site-inboxes.mjs reads "its own".
  *
  * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db
  * @param {Array<{ lead_id?: unknown, listed?: unknown, is_suppressed?: unknown }>} finds
- * @returns {Promise<Set<string>>}
+ * @param {unknown} rowId
+ * @returns {Promise<Map<string, boolean>>}
  */
-async function takenBackLeads(db, finds) {
+async function takenBackLeads(db, finds, rowId) {
   const ids = [...new Set(finds.filter((r) => r.lead_id && !r.listed && !r.is_suppressed).map((r) => String(r.lead_id)))];
-  if (!ids.length) return new Set();
+  if (!ids.length) return new Map();
+  const own = /^[1-9][0-9]{0,18}$/.test(text(rowId)) ? text(rowId) : "0";
   const { rows } = await db.query(
-    `SELECT DISTINCT k.lead_id::text AS lead_id FROM enrich_contacts k
-      WHERE k.lead_id = ANY($1::uuid[]) AND k.outcome = $2 AND k.promote_state = 'added'`,
-    [ids, RETRACTED_OUTCOME]
+    `SELECT k.lead_id::text AS lead_id, bool_or(k.company_row_id = $3::bigint OR k.moved_from = $3::bigint) AS own
+       FROM enrich_contacts k
+      WHERE k.lead_id = ANY($1::uuid[]) AND k.outcome = $2 AND k.promote_state = 'added'
+      GROUP BY k.lead_id`,
+    [ids, RETRACTED_OUTCOME, own]
   );
-  return new Set(rows.map((r) => String(r.lead_id)));
+  return new Map(rows.map((r) => [String(r.lead_id), r.own === true]));
 }
 
-/** Takes the finds whose lead is one of `ids` (never a never-contact one) out of `found`; their addresses, lower case. */
+/**
+ * Takes out of `found` the finds whose lead the promotion of a taken-back Facebook contact made (`ids`,
+ * takenBackLeads), never a never-contact one; their addresses, lower case. A role address at the row's own domain
+ * stays (the C8 fix's re-review, F3): it is that business's own address whichever row's page showed it, so its real
+ * owner is still held by it and never searched (paid) for it again; but not when the taken-back contact was this
+ * row's own, whose page was not its location's.
+ *
+ * @param {Array<{ email?: unknown, lead_id?: unknown, listed?: unknown, is_suppressed?: unknown, matched_on?: unknown }>} found
+ * @param {Map<string, boolean>} ids
+ */
 function dropLeads(found, ids) {
   const out = [];
   if (!ids.size) return out;
   for (let i = found.length - 1; i >= 0; i--) {
     const r = found[i];
-    if (ids.has(String(r.lead_id)) && !r.listed && !r.is_suppressed) {
+    const id = String(r.lead_id);
+    if (ids.has(id) && !r.listed && !r.is_suppressed && (r.matched_on !== "role address" || ids.get(id) === true)) {
       out.push(String(r.email).toLowerCase());
       found.splice(i, 1);
     }
@@ -252,27 +268,28 @@ async function heldGeneralEmail({ inputs, row, db }) {
   // A lead the promotion of a taken-back Facebook address made (the C8 fix's review, H1) is left out of the two lookups'
   // finds before the third is decided on: the address was never this company's, so the lead made under its name holds
   // nothing for it, and finding it here would list the address again. A row whose only find it was holds nothing, so
-  // its website is looked up next. The never-contact list still counts.
-  const takenBack = await takenBackLeads(db, found);
+  // its website is looked up next. The never-contact list still counts, and so does a role address at the row's own
+  // domain, unless the taken-back contact was this row's own (dropLeads: the re-review's F3).
+  const takenBack = await takenBackLeads(db, found, row?.id);
   const leftOut = dropLeads(found, takenBack);
-  if (takenBack.size) looked.push(`${takenBack.size === 1 ? "a lead" : `${takenBack.size} leads`} made from a Facebook address taken back left out`);
+  if (leftOut.length) looked.push(`${leftOut.length === 1 ? "a lead" : `${leftOut.length} leads`} made from a Facebook address taken back left out`);
   // Then a lead another row at the same website in this town found (migration 171, same-site-inboxes.mjs), only while
   // the two lookups above hold nothing usable and nothing never-contact: a row held today keeps its address, and the
   // read is spared. Its hits come last, so a tie keeps theirs, and a lead made from a Facebook address taken back is
-  // left out of them too (never asked about again when the two lookups left it out). It never throws: a failure, the
-  // read of the taken-back leads among its hits included, keeps their answer, and the note says the lookup was skipped
-  // and why.
+  // left out of them by the same rule (never asked about again when the two lookups left it out): the address another
+  // row's page gave is not this row's either. It never throws: a failure, the read of the taken-back leads among its
+  // hits included, keeps their answer, and the note says the lookup was skipped and why.
   let skipped = null;
   if (domain && !FREE_MAIL.has(domain) && city && state && found.every((r) => heldWeight(r) === 3)) {
     const known = new Set([...found.map((r) => String(r.email).toLowerCase()), ...leftOut]);
     const site = await sameSiteInboxes(db, { domain, city, state, country, rowId: row?.id, known });
-    let { hits, looked: siteLooked } = site;
+    let siteLooked = site.looked;
     skipped = site.skipped;
+    let hits = site.hits.map((r) => ({ ...r, matched_on: roles.includes(r.email) ? "role address" : SITE_INBOX_LABEL }));
     if (hits.length) {
       try {
-        const ids = await takenBackLeads(db, hits);
-        hits = hits.filter((r) => !ids.has(String(r.lead_id)));
-        if (ids.size && siteLooked) siteLooked += ` (${ids.size === 1 ? "a lead" : `${ids.size} leads`} made from a Facebook address taken back, not counted)`;
+        const out = dropLeads(hits, await takenBackLeads(db, hits, row?.id));
+        if (out.length && siteLooked) siteLooked += ` (${out.length === 1 ? "a lead" : `${out.length} leads`} made from a Facebook address taken back, not counted)`;
       } catch (e) {
         hits = [];
         siteLooked = null;
@@ -280,7 +297,7 @@ async function heldGeneralEmail({ inputs, row, db }) {
       }
     }
     if (siteLooked) looked.push(siteLooked);
-    for (const r of hits) found.push({ ...r, matched_on: roles.includes(r.email) ? "role address" : SITE_INBOX_LABEL });
+    found.push(...hits);
   }
   const also = skipped ? `; domain lookup skipped: ${skipped}` : "";
   if (!found.length) {
