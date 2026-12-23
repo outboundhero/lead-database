@@ -41,7 +41,7 @@ import { campaignsForLead, routeLead, staleScriptBatchReason } from "./lib/push-
 import { installRole } from "./lib/bison-groups.mjs";
 import { eligibilitySql, enqueueLeadCompanies, fitCheckOn, FIT_SKIP } from "./lib/enrich/fit-push.mjs";
 import { isSharePush } from "./lib/overlap-topup.mjs";
-import { planTarget, inSequenceElsewhere, attachBody, verifyForced, itemOutcome, campaignTag } from "./lib/push-attach.mjs";
+import { planTarget, otherCampaignIds, attachBody, verifyForced, itemOutcome, campaignTag } from "./lib/push-attach.mjs";
 import { keepOutEmail, keepOutVerdict, readKeepOut } from "./lib/keep-out.mjs";
 import { CAP_REASON, CapTracker, campaignTotal, capKey, readCapSettings } from "./lib/campaign-cap.mjs";
 import { RR_GATE_SQL, readRrSettings, rrConfig, rrReadiness, rrSkipReason, syncPass } from "./lib/replyrouter-lists.mjs";
@@ -1603,13 +1603,28 @@ async function pushCycle() {
         if (keptOut.has(String(t.id))) continue; // kept out above: never attached
         const auth = authFor(t.instance_url);
         const bisonLead = bisonLeads[auth.domain] ?? null;
-        // Names and states of the campaigns the lead is in sequence in, so
-        // planTarget can tell this client's own live campaigns from the rest.
+        // Names and states of every other campaign the lead has an entry in
+        // (cached ten minutes), so planTarget can tell this client's own
+        // campaigns from the rest: its own live ones are never forced, and the
+        // same-client guard blocks a lead the client already ran or still holds
+        // in another of its campaigns (scripts/lib/push-attach.mjs
+        // sameClientGuard). The target's client is the tag of its name: the
+        // batch's entry when that gives a "TAG: …" tag, else Bison's own name
+        // (read only when the lead has another entry). A read that fails
+        // retries the item, as every campaignInfo failure does.
+        const others = otherCampaignIds(bisonLead, t.id);
         const info = new Map();
-        for (const id of inSequenceElsewhere(bisonLead, t.id)) info.set(id, await campaignInfo(auth, id));
+        for (const id of others) info.set(id, await campaignInfo(auth, id));
+        let targetName = null;
+        if (others.length) {
+          const d = domainOf(t.instance_url);
+          const entry = allCampaigns.find((c) => c && c.id != null && String(c.id) === String(t.id) && domainOf(c.instance_url) === d);
+          const entryName = typeof entry?.name === "string" && entry.name.trim() ? entry.name : null;
+          targetName = campaignTag(entryName) ? entryName : ((await campaignInfo(auth, t.id))?.name ?? entryName);
+        }
         const plan = planTarget({
           bisonLead, campaignId: t.id, clientTag: batch.client_tag,
-          campaignInfo: (id) => info.get(String(id)) ?? null, force: ALLOW_PARALLEL,
+          campaignInfo: (id) => info.get(String(id)) ?? null, force: ALLOW_PARALLEL, targetName,
         });
         if (plan.action === "present") { markOk(item, t.id); continue; }            // nothing to attach
         if (plan.action === "blocked") { markBlocked(item, t.id, plan.reason); continue; } // recorded, never sent
@@ -1856,6 +1871,9 @@ console.log("routing reader: per-provider v2 (TASK-5B commit A)");
 // The keep-out guard's marker: a worker that prints it reads client_keep_out
 // (migration 173) per target, and runs no push while that table is missing.
 console.log("keep-out list: checked per target before any Bison call (client_keep_out, migration 173)");
+// The same-client guard's marker: a worker that prints it never attaches a lead
+// the target's client already ran, or still holds, in another of its campaigns.
+console.log("same-client guard: a lead the client already ran or holds in another of its campaigns is never attached (push-attach.mjs)");
 if (RR.ok) {
   // One pass before the first cycle (a PUSH_WORKER_ONCE run is then
   // deterministic), then every 30 s beside the cycles.

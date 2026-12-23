@@ -2393,7 +2393,9 @@ scripts/push-worker.mjs):
     SAME client's own campaign that can still send (draft, active, paused,
     unknown: never forced, it would put one person in two of a client's
     sequences, main and nurture or two ESP buckets); or in sequence elsewhere
-    with parallel sending off. No attach call; recorded with the reason.
+    with parallel sending off; or already run or held by the target's client
+    in another of its campaigns (since 2026-12-24, "The push worker's
+    same-client guard"). No attach call; recorded with the reason.
   - **attach**: everything else; `force` when it relies on parallel sending
     (in sequence in another client's campaign, or in this client's archived or
     completed one). The client of a campaign is the tag its name starts with
@@ -13670,6 +13672,68 @@ the popup's bundle) decides such a duplicate instead.
   test-campaign-autopick, test-push-side, test-report-esp-routing,
   test-auto-push, test-share-push, test-client-runs, test-campaign-refill,
   test-campaign-swap, test-bounce-recovery-repush and test-routing-worker.
+
+## The push worker's same-client guard (2026-12-24)
+
+Before the attach, `planTarget` (scripts/lib/push-attach.mjs) blocked a lead
+for the client only when it was `in_sequence` in another of the client's live
+campaigns. The Bison mirror lists only a fraction of a big campaign's
+contacts, and many of those have no push record of ours, so neither our
+history nor the mirror can say "this client already mailed this person". With
+the overflow rule on, a contact who finished the full "TAG: Google + Custom"
+(stopped, completed, replied, emailed), or who sits `sending_paused` in a
+paused campaign of the client, could be attached to "TAG: Google + Custom 2"
+and get the same copy again. Every push ends in the worker's `planTarget`, so
+the guard sits there (`sameClientGuard`, pure) and holds on every path.
+
+- **Whose client:** the target campaign's tag (`campaignTag` of its name),
+  else the batch's client tag; neither: no guard (as the own-campaign block).
+  The worker takes the target's name from the batch's entry when it gives a
+  `TAG: …` tag, else Bison's own name (cached ten minutes), read only when the
+  lead has an entry in another campaign.
+- **What is read:** every entry of `lead_campaign_data` whose campaign is not
+  the target, each campaign's name and status through `campaignInfo`
+  (`GET /api/campaigns/{id}`, cached ten minutes per install; before, only
+  the `in_sequence` holders were read). An entry counts when its campaign's
+  name names the client (`nameStartsWithTag`: `TAG: …`, and `TAG …` as the
+  export popup and the keep-out list read it).
+- **Blocked** (`skipped` with the reason, never sent to Bison):
+  - already ran: emails sent with a status other than bounced, a reply,
+    interest, or an entry status of stopped, completed, sequence_finished,
+    finished, replied or unsubscribed: `already ran in this client's campaign
+    "<name>" (#<id>): <why>`;
+  - still enrolled: pending, paused, sending_paused or in_sequence in a
+    campaign that is not finished (archived, completed, stopped, deleted; an
+    unknown campaign status counts as live): `already in this client's
+    campaign "<name>" (#<id>) (<status>)`. In sequence in the batch client's
+    own live campaign keeps its old reason (`already in sequence in this
+    client's campaign …`), checked first;
+  - fails closed, `cannot confirm this client's campaign #<id> (…)`: an
+    unknown entry status (none included) in the client's campaign; a campaign
+    with no name, or an entry with no campaign id, where the entry would block
+    a counted one; a campaign Bison no longer has (404) where the entry shows
+    the lead already ran (a gone campaign sends nothing more, so an entry
+    there that never mailed the lead does not block). A failed campaign read
+    retries the item, as before.
+  When several entries block, already ran is named first, then still
+  enrolled, then cannot confirm.
+- **Never blocked:** a bounced entry with no reply and no interest (bounce
+  recovery puts those back; the lead's own workspace status bounced is still
+  Bison's block), entries of campaigns whose name names another client or
+  none (clients sharing an install may mail the same leads), and the target
+  itself ("present").
+- **The share settle** drops a share skipped as already ran or still enrolled
+  (note `in_campaign`, never retried); `cannot confirm` is held.
+- The worker prints `same-client guard: a lead the client already ran or
+  holds in another of its campaigns is never attached (push-attach.mjs)` at
+  start. Shipping it means redeploying the 5 push workers (they load
+  push-attach.mjs and push-worker.mjs).
+- Tests: `scripts/test-push-attach.mts` (pure: every rule and exception) and
+  `scripts/test-push-guard.mjs` (the worker end to end with a made-up Bison:
+  finished in the full campaign skipped for the 2, bounced in it attached,
+  another client's finished campaign attached, sending_paused in the client's
+  paused campaign skipped, a gone campaign fails closed, an untagged push
+  naming the 2 by id).
 
 ## Known issues / TODO
 

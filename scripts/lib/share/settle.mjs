@@ -82,6 +82,10 @@ export function skipNote(error) {
 // change it, so it is held.
 const PERMANENT_SKIPS = [
   [/^already in sequence in this client's campaign /, "in_campaign"],
+  // The same-client guard (push-attach.mjs sameClientGuard): the client already ran or holds it in another campaign.
+  // Its "cannot confirm this client's campaign" is not here: a later read may confirm it, so it is held.
+  [/^already ran in this client's campaign /, "in_campaign"],
+  [/^already in this client's campaign /, "in_campaign"],
   [/^Bison: the lead is (bounced|unsubscribed) in this workspace$/, "bison_refused"],
   [/^Bison refused it: /, "bison_refused"],
   [/^Bison did not add it, even with parallel sending on$/, "bison_refused"],
