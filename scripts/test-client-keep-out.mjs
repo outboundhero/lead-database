@@ -1075,6 +1075,10 @@ function partC() {
   check("the Sharing page names kept_out (its label, its place in the list, its drop note) and the type knows it",
     /kept_out: "On the client's keep-out list"/.test(labels) && /"own_topup", "kept_out", "filtered_inbox"/.test(labels) &&
       /kept_out: "on this client's keep-out list \(client_keep_out\)"/.test(labels) && /\| "kept_out"/.test(types));
+  const settle = src("scripts/lib/share/settle.mjs");
+  const settleBatch = /async function settleBatch\(pool, id, log\) \{([\s\S]*?)\n\}/.exec(settle)?.[1] ?? "";
+  check("the share settle hands each row's kept_out to settleOutcome",
+    settleBatch.includes("keptOut: r.kept_out === true,") && settleBatch.indexOf("keptOut: r.kept_out === true,") < settleBatch.indexOf("if (\"keep\" in o)"));
   const route = src("src/app/api/bison/push/route.ts");
   check("POST /api/bison/push checks the list after the campaign's key and before any Bison work for the leads",
     route.indexOf("readKeepOut(getPool()") > route.indexOf("if (!campaignAuth)") && route.indexOf("readKeepOut(getPool()") < route.indexOf("pushLeadsToCampaign(leads.map"));
