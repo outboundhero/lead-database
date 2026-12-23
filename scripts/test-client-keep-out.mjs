@@ -60,6 +60,7 @@ import { BACKLOG_REASONS, HELD_SQL, RETRY_DAYS, TRIMMED_SQL, newLeadsSql } from 
 import { NEW_LEAD_SOURCES, WAITING_NEW_SQL } from "./lib/campaign-swap.mjs";
 import { CANDIDATES_SQL } from "./lib/bounce-recovery-repush.mjs";
 import { reasonsSql } from "./lib/share/decide.mjs";
+import { BACKFILL_REASONS, backfillReasonsSql } from "./lib/backfill/decide.mjs";
 import { permanentSkipNote, settleOutcome, SETTLE_ROWS_SQL } from "./lib/share/settle.mjs";
 import { SHARE_OUTCOMES } from "./lib/overlap-topup.mjs";
 import { itemOutcome } from "./lib/push-attach.mjs";
@@ -726,6 +727,10 @@ async function partS() {
     reasons.get(L("s5ko")) === "kept_out" && reasons.get(L("s5ok")) === null, JSON.stringify([...reasons]));
   check("... and for another receiver it is not kept out (per client)",
     (await all(reasonsSql(false), [[L("s5ko")], "ZZK9", null, randomUUID(), true]))[0]?.reason === null);
+  const bf = new Map((await all(backfillReasonsSql(false), [[L("s5ok"), L("s5ko")], "ZZK8", null])).map((r) => [r.lead_id, r.reason]));
+  check("the database backfill's decide: kept_out too, first, and counted among its reasons",
+    bf.get(L("s5ko")) === "kept_out" && bf.get(L("s5ok")) === null && BACKFILL_REASONS[0] === "kept_out" &&
+      (await all(backfillReasonsSql(false), [[L("s5ko")], "ZZK9", null]))[0]?.reason === null, JSON.stringify([...bf]));
   const c = await pool.connect();
   try {
     await c.query("BEGIN");

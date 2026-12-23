@@ -13,6 +13,8 @@
 //      untagged_off (no owner while database_backfill.untagged is off).
 //   4. Why not (backfillReasonsSql), the first that applies, as sharing's
 //      reasons read them (scripts/lib/share/decide.mjs reasonsSql):
+//        kept_out        the receiver's keep-out list holds the address
+//                        (client_keep_out scope 'client', migration 173)
 //        filtered_inbox  a general inbox the loaded Clay filter matches
 //        already_sent    a push item sent in a push for the receiver
 //        in_flight       an item pending or pushing in a push being gathered
@@ -31,6 +33,7 @@
 //      entry), as sharing stores it.
 
 import { clientPool } from "../enrich/settings.mjs";
+import { keptOutSql } from "../keep-out.mjs";
 import { generalInboxMatchSql, SHARE_CHUNK } from "../overlap-topup.mjs";
 import { fitsOf, matchPlace } from "../share/decide.mjs";
 import { inTx, read, slices, tagTestSql } from "../share/db.mjs";
@@ -53,7 +56,7 @@ export const WINDOW_TIMEOUT = "120s";
 
 /** Why a fitting lead is not shared: every outcome but shared, in the order the run's counts list them. */
 export const BACKFILL_REASONS = Object.freeze([
-  "filtered_inbox", "already_sent", "in_flight", "already_shared", "other_pool", "untagged_off", "same_install",
+  "kept_out", "filtered_inbox", "already_sent", "in_flight", "already_shared", "other_pool", "untagged_off", "same_install",
 ]);
 
 /** The share extras of fn_share_rule_fits (134) and coverage's ELIGIBLE (scripts/lib/coverage.mjs), on the alias l. */
@@ -184,6 +187,7 @@ export function backfillReasonsSql(withFilter) {
   )
   SELECT f.id::text AS lead_id,
          CASE
+           WHEN ${keptOutSql("$2", "l.email")} THEN 'kept_out'
            ${withFilter ? `WHEN ${generalInboxMatchSql("l", "$4")} THEN 'filtered_inbox'` : ""}
            WHEN EXISTS (SELECT 1 FROM push_items pi JOIN push_batches pb ON pb.id = pi.batch_id
                          WHERE pi.lead_id = f.id AND pb.client_tag = $2 AND pi.status = 'sent') THEN 'already_sent'

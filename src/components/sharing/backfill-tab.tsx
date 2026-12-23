@@ -19,6 +19,7 @@ import type { BackfillClient, BackfillPreview, BackfillRun, BackfillView } from 
 // newest runs. Managers view it; the settings sheet (Companies tab) edits it.
 
 const REASON_WORDS: Record<string, string> = {
+  kept_out: "on the client's keep-out list",
   filtered_inbox: "general inbox on the Clay filter",
   already_sent: "already sent",
   in_flight: "being pushed",
