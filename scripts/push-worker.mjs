@@ -1453,6 +1453,11 @@ async function pushCycle() {
       }
       return;
     }
+    // THE 50K CAP, before any Bison call for this lead: a target this process
+    // has just read as full (CapTracker.knownFull) holds the lead now, so no
+    // lookup or create is spent on a lead that cannot go in. A target with no
+    // such reading is checked at attach time below. A target the keep-out list
+    // keeps the lead out of (checked first, just below) is never held.
     const attachedBefore = new Set((item.attached_ids ?? []).map(String));
     // THE KEEP-OUT LIST (migration 173, scripts/lib/keep-out.mjs keepOutVerdict),
     // before the cap and before any Bison call for this lead: a target the
@@ -1498,10 +1503,6 @@ async function pushCycle() {
       }
       if (keptOut.size) keptOutLeads++;
     }
-    // THE 50K CAP, before any Bison call for this lead: a target this process
-    // has just read as full (CapTracker.knownFull) holds the lead now, so no
-    // lookup or create is spent on a lead that cannot go in. A target with no
-    // such reading is checked at attach time below.
     const full = new Set();
     if (cap.enabled) {
       for (const t of targets) {
