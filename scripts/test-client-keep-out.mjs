@@ -19,27 +19,37 @@
 // Nothing reaches a network. The push worker, the refill, the swap, the bounce
 // re-push, queue-repush and the data script run as child processes; the
 // Bison-reading ones with fetch replaced by a made-up Bison (campaign lists and
-// reads, lead lookups and creates, attaches, every request logged). The push
+// reads, lead lookups and creates, attaches, every request logged) and, for the
+// swap undo, a made-up ReplyRouter hard-reset feed at a made-up host. The push
 // route runs in this process with the same made-up Bison. Every other address
 // is refused and counted. No real key is read.
 //
-//   P. the pure rules (keepOutVerdict, the reasons, the share settle's notes)
-//   M. the migration: columns, keys, checks, RLS, the share outcome, re-run
+//   P. the pure rules (keepOutVerdict, campaign names "TAG: …" and "TAG …",
+//      the reasons, the share settle's notes)
+//   M. the migration: columns, keys, checks (white space too), RLS, the share
+//      outcome, its guard (a widened or a second outcome check stops it), re-run
+//      (in a transaction rolled back: the shared check is never rewritten)
 //   W. the push worker end to end: a client's filtered and selected pushes,
 //      includeAlreadyPushed, an untagged push and another client's push naming
-//      the client's campaign, an entry with no name or a name of no client
-//      (Bison's name decides), scope campaign, ids repeating across installs,
-//      the cap (no hold for a kept-out lead), a retry, a name Bison cannot
-//      give, the list unreadable (nothing pushed)
+//      the client's campaign ("TAG: …" or "TAG …"), an entry with no name or a
+//      name of no client (Bison's name decides), a lead address in capitals,
+//      scope campaign, ids repeating across installs, the cap (no hold for a
+//      kept-out lead), a retry, a name Bison cannot give (a failure, 403),
+//      another client's own campaign (no name read), the list unreadable
+//      (nothing pushed, a client's batch back in the queue ungathered)
 //   S. the selections' statements: HELD_SQL, TRIMMED_SQL, newLeadsSql,
 //      WAITING_NEW_SQL, share decide (kept_out first) and the share settle,
-//      CANDIDATES_SQL, the promotion and client-run read, the read helpers
-//   R. the refill's preview: held, trimmed and new leads, scope client and campaign
-//   X. the swap's dry run: the waiting new leads
+//      CANDIDATES_SQL (an address in capitals with padding), the promotion and
+//      client-run read, the read helpers
+//   R. the refill's preview: held, trimmed and new leads (both lanes), scope
+//      client and campaign
+//   X. the swap's dry run (the waiting new leads, and the leads on their way:
+//      F) and its undo
 //   B. the bounce re-push's dry run: skipped for the client, held for its target
 //   Q. queue-repush --dry
 //   U. POST /api/bison/push
-//   D. scripts/client-keep-out-add.mjs: dry run, apply, refusals
+//   D. scripts/client-keep-out-add.mjs: dry run (also before 173), apply,
+//      refusals
 //   C. the source pins (gather, swap undo, promotion, client runs, labels, route)
 //   N. nothing reached the network, everything removed
 
@@ -53,7 +63,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { checker, dropPaidKeys, localDatabaseUrl, ROUTE_STUBS, routeLoader } from "./fixtures/test-support.mjs";
 import {
   KEEP_OUT_REASON_RE, KEEP_OUT_ROWS_SQL, keepOutEmail, keepOutInstall, keepOutReason, keepOutTag, keepOutVerdict, keptOutForClient,
-  keptOutLeadIds, keptOutSql, readKeepOut, readKeepOutByLead,
+  keptOutLeadIds, keptOutSql, nameStartsWithTag, readKeepOut, readKeepOutByLead,
 } from "./lib/keep-out.mjs";
 import { CAP_REASON } from "./lib/campaign-cap.mjs";
 import { BACKLOG_REASONS, HELD_SQL, RETRY_DAYS, TRIMMED_SQL, newLeadsSql } from "./lib/campaign-refill.mjs";
@@ -102,10 +112,11 @@ const all = async (sql, p = []) => (await pool.query(sql, p)).rows;
 const one = async (sql, p = []) => (await pool.query(sql, p)).rows[0] ?? null;
 
 // ── The made-up Bison (child processes import it; part U imports it here) ────
-// Plan from KO_PLAN ({ hosts: { host: { key, campaigns: { id: { name, status, total_leads, fail } } } } }),
-// every request appended to KO_LOG with the step KO_STEP. KO_PG_FAIL=1 makes every statement that names
-// client_keep_out fail as a missing table would (the list unreadable). One String.raw text: no backticks or
-// template slots in here.
+// Plan from KO_PLAN ({ hosts: { host: { key, campaigns: { id: { name, status, total_leads, fail } } } }, feed }),
+// every request appended to KO_LOG with the step KO_STEP. fail: true answers a campaign's read with 500, a number
+// with that status. feed ({ host, key }): a made-up ReplyRouter hard-reset feed with no reset running (the swap
+// undo reads it). KO_PG_FAIL=1 makes every statement that names client_keep_out fail as a missing table would
+// (the list unreadable). One String.raw text: no backticks or template slots in here.
 const PRELOAD = String.raw`
 import { readFileSync, appendFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -137,6 +148,11 @@ globalThis.fetch = async (input, init) => {
     auth: headers.Authorization || headers.authorization || null };
   const host = plan.hosts[u.hostname];
   const reply = (status, b) => { entry.status = status; appendFileSync(LOG, JSON.stringify(entry) + "\n"); return out(status, b); };
+  if (plan.feed && u.hostname === plan.feed.host) {
+    if (entry.auth !== "Bearer " + plan.feed.key) return reply(401, { error: "Unauthorized" });
+    if (u.pathname !== "/api/hard-reset/status" || method !== "GET") return reply(404, { error: "not found" });
+    return reply(200, { ok: true, resets: [], next_since: null, next_after_id: null });
+  }
   if (!host) {
     entry.status = "refused";
     appendFileSync(LOG, JSON.stringify(entry) + "\n");
@@ -153,7 +169,7 @@ globalThis.fetch = async (input, init) => {
   if (parts[0] === "api" && parts[1] === "campaigns" && parts.length === 3 && method === "GET") {
     const c = camps[parts[2]];
     if (!c) return reply(404, { message: "not found" });
-    if (c.fail) return reply(500, { message: "made-up failure" });
+    if (c.fail) return reply(c.fail === true ? 500 : Number(c.fail), { message: "made-up failure" });
     return reply(200, { data: view(parts[2]) });
   }
   if (parts[0] === "api" && parts[1] === "campaigns" && parts[3] === "leads" && parts[4] === "attach-leads" && method === "POST") {
@@ -259,12 +275,12 @@ async function lead(part, name, { state = "RI", esp = "Google", source = "Made-u
 const L = (name) => leadId(name);
 const E = (name) => names.get(name);
 
-/** A keep-out row (scope client unless a campaign is given). */
+/** A keep-out row (scope client unless a campaign is given), with the address in the list's form (a lead's may be in capitals). */
 async function keepOut(tag, name, { inst = null, cid = null, scope = null } = {}) {
   await pool.query(
     `INSERT INTO client_keep_out (client_tag, email, instance_url, campaign_id, scope, reason, note, created_by)
      VALUES ($1, $2, $3, $4, $5, 'made-up test row', 'test-client-keep-out', $6)`,
-    [tag, E(name), inst, cid == null ? null : String(cid), scope ?? (cid != null ? "campaign" : "client"), BY]);
+    [tag, keepOutEmail(E(name)), inst, cid == null ? null : String(cid), scope ?? (cid != null ? "campaign" : "client"), BY]);
 }
 
 const camp = (inst, id, name) => ({ id: String(id), ...(name === undefined ? {} : { name }), instance_url: inst });
@@ -319,7 +335,12 @@ async function setSetting(key, value) {
 }
 
 const bounceRuns = [];
+/** The scratch schema part D runs the data script against as a database without 173 (views of two tables only). */
+const ABSENT_SCHEMA = "zzk_keep_out_absent";
 async function cleanup() {
+  await pool.query(`DROP SCHEMA IF EXISTS ${ABSENT_SCHEMA} CASCADE`);
+  // The swap undo's audit line names its made-up run and campaign (part X).
+  await pool.query(`DELETE FROM audit_logs WHERE action = 'bison_push_batch_queued' AND details LIKE '%the undo of 50K swap%' AND details LIKE '%ZZK5: Main one%'`);
   await pool.query(`DELETE FROM push_items WHERE batch_id IN (SELECT id FROM push_batches WHERE client_tag = ANY ($1) OR campaigns::text LIKE '%.ko.example.test%')`, [TAGS]);
   await pool.query(`DELETE FROM push_batches WHERE client_tag = ANY ($1) OR campaigns::text LIKE '%.ko.example.test%'`, [TAGS]);
   await pool.query(`DELETE FROM campaign_cap_backlog WHERE client_tag = ANY ($1) OR instance_url LIKE '%.ko.example.test'`, [TAGS]);
@@ -370,6 +391,16 @@ function partP() {
     v([client1, camp2], { id: "7102", instance_url: I1 }, "ZZK1: Main two", null) === KEPT_C("7102", "ZZK1") &&
       v([], { id: "1", instance_url: I1 }, "ZZK1: X", "ZZK1") === null && v(undefined, { id: "1", instance_url: I1 }, "ZZK1: X", "ZZK1") === null &&
       v([client1], null, "ZZK1: X", "ZZK1") === null && v([null, "x", client1], { id: "1", instance_url: I1 }, "ZZK1: X", null) === KEPT("ZZK1"));
+  check("nameStartsWithTag: the tag then a space, a colon or nothing, any case; never a longer tag, another client or no name",
+    ["ZZK1: Main", "ZZK1 Main", "ZZK1 - Main", "ZZK1 - Google: v2", "ZZK1 Nurture: v1", " zzk1 main", "ZZK1", "ZZK1\tMain"].every((n) => nameStartsWithTag(n, " zzk1 ")) &&
+      !["ZZK10: Main", "ZZK1X Main", "ZZK1-Main", "ZZK2 Main", "Main ZZK1", ""].some((n) => nameStartsWithTag(n, "ZZK1")) &&
+      !nameStartsWithTag(null, "ZZK1") && !nameStartsWithTag("ZZK1 Main", null) && !nameStartsWithTag("ZZK1 Main", ""));
+  check("scope client: a name the export popup reads as the client's without the 'TAG:' form ('TAG Main', 'TAG - X: y') blocks too, with no batch tag",
+    ["ZZK1 Main", "ZZK1 - Main", "ZZK1 - Google: v2", "ZZK1 Nurture: v1", " zzk1 main "].every((n) => v([client1], { id: "1", instance_url: I1 }, n, null) === KEPT("ZZK1")) &&
+      v([client1], { id: "1", instance_url: I1 }, "ZZK1 Main", "ZZK2") === KEPT("ZZK1"));
+  check("... but never a longer tag's or another client's name, and a campaign's row is still only its campaign",
+    v([client1], { id: "1", instance_url: I1 }, "ZZK10: Main", null) === null && v([client1], { id: "1", instance_url: I1 }, "ZZK1X Main", null) === null &&
+      v([client1], { id: "1", instance_url: I1 }, "ZZK2 Main", "ZZK2") === null && v([camp2], { id: "7101", instance_url: I1 }, "ZZK1 Main", null) === null);
   check("keptOutForClient: a client's row for that client only; a campaign's row is not the whole client",
     keptOutForClient([client1], "zzk1")?.reason === KEPT("ZZK1") && keptOutForClient([client1], "ZZK2") === null && keptOutForClient([camp2], "ZZK1") === null &&
       keptOutForClient(null, "ZZK1") === null);
@@ -422,9 +453,13 @@ async function partM() {
                            FROM pg_class WHERE oid = 'public.client_keep_out'::regclass`);
   check("server-only: RLS on, nothing for anon or authenticated", sec.rls === true && sec.anon === false && sec.authd === false, JSON.stringify(sec));
   const share = await one(`SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conname = 'lead_shares_outcome_check'`);
-  check("lead_shares.outcome takes kept_out (and every outcome it took before)",
-    ["shared", "own_topup", "filtered_inbox", "already_sent", "in_flight", "already_shared", "already_tagged", "same_install", "also_fits", "kept_out"]
-      .every((o) => share?.d?.includes(`'${o}'`)), share?.d);
+  const OUTCOMES_134 = ["shared", "own_topup", "filtered_inbox", "already_sent", "in_flight", "already_shared", "already_tagged", "same_install", "also_fits"];
+  const outcomesOf = (def) => sorted([...new Set([...String(def ?? "").matchAll(/'([^']*)'/g)].map((m) => m[1]))]);
+  check("lead_shares.outcome takes exactly 134's outcomes and kept_out, nothing else",
+    same(outcomesOf(share?.d), sorted([...OUTCOMES_134, "kept_out"])), share?.d);
+  const otherChecks = await all(`SELECT conname FROM pg_constraint WHERE conrelid = 'public.lead_shares'::regclass AND contype = 'c'
+                                    AND conname <> 'lead_shares_outcome_check' AND pg_get_constraintdef(oid) ~ '^CHECK \\(+outcome (= ANY|IN) '`);
+  check("... and no other check lists the outcomes", otherChecks.length === 0, JSON.stringify(otherChecks));
 
   const c = await pool.connect();
   const code = async (sql, params) => {
@@ -465,21 +500,70 @@ async function partM() {
     const got = [];
     for (const [label, args] of bad) got.push([label, await ins(...args)]);
     check("the checks refuse what is not in the list's forms (23514)", got.every(([, r]) => r === "23514"), JSON.stringify(got.filter(([, r]) => r !== "23514")));
+    // White space PostgreSQL's btrim() leaves (it strips spaces only) but JavaScript's trim() strips: never stored, so
+    // the push worker's lookup (keepOutEmail) and the statements' lower(btrim()) always agree on a row.
+    const m3 = `zzk-m3@${domainOf("m")}`;
+    const spaced = [
+      ["a tab at the end", `${m3}\t`], ["a new line at the end", `${m3}\n`], ["a no-break space at the end", `${m3}\u00a0`],
+      ["a byte-order mark first", `\ufeff${m3}`], ["an ideographic space at the end", `${m3}\u3000`], ["a space inside", m3.replace("@", " @")],
+    ];
+    const gotSpaced = [];
+    for (const [label, email] of spaced) gotSpaced.push([label, await ins("ZZK1", email)]);
+    for (const [label, tag] of [["a tag with a tab", "ZZK1\t"], ["a tag with a space inside", "ZZ K1"], ["a tag with a no-break space", "ZZK1\u00a0"]]) {
+      gotSpaced.push([label, await ins(tag, m3)]);
+    }
+    check("... and white space anywhere, as JavaScript's \\s knows it (tab, new line, no-break, byte-order mark, ideographic), in the address or the tag (23514)",
+      gotSpaced.every(([, r]) => r === "23514") && (await ins("ZZK1", m3)) === "ok", JSON.stringify(gotSpaced.filter(([, r]) => r !== "23514")));
   } finally {
     await c.query("ROLLBACK").catch(() => {});
     c.release();
   }
 
-  // Re-running the file changes nothing (it carries its own BEGIN/COMMIT).
+  // Re-running the file changes nothing. Run here inside a transaction that is rolled back (its own BEGIN, COMMIT
+  // and NOTIFY lines left out), so the shared database's lead_shares check is never written by this test.
   const file = readFileSync(new URL("../supabase/migrations/173_client_keep_out.sql", import.meta.url), "utf8");
-  const before = await one(`SELECT 'public.client_keep_out'::regclass::oid::text AS t, (SELECT count(*)::int FROM client_keep_out) AS n`);
-  const r = await pool.connect();
-  let again = null;
-  try { await r.query(file); } catch (e) { again = e.message; } finally { r.release(); }
-  const after = await one(`SELECT 'public.client_keep_out'::regclass::oid::text AS t, (SELECT count(*)::int FROM client_keep_out) AS n`);
-  const share2 = await one(`SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conname = 'lead_shares_outcome_check'`);
-  check("the file run a second time: no error, the same table and rows, the share outcome check the same", again === null && same(before, after) && share2?.d === share?.d,
-    again ?? JSON.stringify({ before, after }));
+  const strip = [/^BEGIN;$/m, /^COMMIT;$/m, /^NOTIFY pgrst, 'reload schema';$/m];
+  const body = strip.reduce((s, re) => s.replace(re, ""), file);
+  check("(the file has one BEGIN; and one COMMIT; line and its NOTIFY, which this test leaves out)",
+    strip.every((re) => re.test(file)) && !/^(BEGIN|COMMIT);$/m.test(body));
+  const state = async (q) => (await q.query(
+    `SELECT 'public.client_keep_out'::regclass::oid::text AS t, (SELECT count(*)::int FROM client_keep_out) AS n,
+            (SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'lead_shares_outcome_check') AS d`)).rows[0];
+  /** The file's statements in a transaction rolled back, after `setup` (in the same transaction): the error, or null. */
+  const inRollback = async (setup, after) => {
+    const r = await pool.connect();
+    try {
+      await r.query("BEGIN");
+      await r.query("SET LOCAL lock_timeout = '5s'");
+      for (const s of setup) await r.query(s);
+      try { await r.query(body); } catch (e) { return { error: e.message }; }
+      return { error: null, ...(after ? await after(r) : {}) };
+    } finally {
+      await r.query("ROLLBACK").catch(() => {});
+      r.release();
+    }
+  };
+  const before = await state(pool);
+  const again = await inRollback([], async (r) => ({ inside: await state(r) }));
+  const afterAll = await state(pool);
+  check("the file run a second time: no error, the same table, rows and share outcome check (and nothing left changed after the roll-back)",
+    again.error === null && same(again.inside, before) && same(afterAll, before), again.error ?? JSON.stringify({ before, inside: again.inside, afterAll }));
+  const list = (vals) => vals.map((o) => `'${o}'`).join(", ");
+  const asIn134 = await inRollback([
+    `ALTER TABLE lead_shares DROP CONSTRAINT lead_shares_outcome_check`,
+    `ALTER TABLE lead_shares ADD CONSTRAINT lead_shares_outcome_check CHECK (outcome IN (${list(OUTCOMES_134)})) NOT VALID`,
+  ], async (r) => ({ d: (await state(r)).d }));
+  check("the guard: over 134's own check (production's) the file widens it to the ten",
+    asIn134.error === null && same(outcomesOf(asIn134.d), sorted([...OUTCOMES_134, "kept_out"])), asIn134.error ?? asIn134.d);
+  const widened = await inRollback([
+    `ALTER TABLE lead_shares DROP CONSTRAINT lead_shares_outcome_check`,
+    `ALTER TABLE lead_shares ADD CONSTRAINT lead_shares_outcome_check CHECK (outcome IN (${list([...OUTCOMES_134, "made_up_widened"])})) NOT VALID`,
+  ]);
+  const second = await inRollback([`ALTER TABLE lead_shares ADD CONSTRAINT zzk_outcome_check CHECK (outcome IN (${list(OUTCOMES_134)})) NOT VALID`]);
+  check("the guard: a check another change widened stops the whole file (never narrowed), and so does a second check listing the outcomes",
+    /^173: lead_shares_outcome_check is neither 134's nine outcomes nor 173's ten/.test(widened.error ?? "") &&
+      /^173: another check lists lead_shares\.outcome \(zzk_outcome_check\)/.test(second.error ?? "") && same(await state(pool), before),
+    JSON.stringify({ widened: widened.error, second: second.error }));
 }
 
 // ── W. The push worker ──────────────────────────────────────────────────────
@@ -488,8 +572,9 @@ const WPLAN = () => writePlan("worker", {
   [I1]: {
     key: KEYS[I1], campaigns: {
       7101: { name: "ZZK1: Main one" }, 7102: { name: "ZZK1: Main two" }, 7111: { name: "ZZK2: Other main" },
+      7103: { name: "ZZK1 Main three" }, 7104: { name: "ZZK1 - Google: v2" }, 7112: { name: "ZZK2: Unreadable own", fail: true },
       7121: { name: "ZZK1: Hidden" }, 7122: { name: "ZZK1: Renamed" }, 7131: { name: "ZZK1: Unreadable", fail: true },
-      7141: { name: "ZZK1: Full", total_leads: 50_000 }, 7151: { name: "ZZK1: Retry" },
+      7141: { name: "ZZK1: Full", total_leads: 50_000 }, 7151: { name: "ZZK1: Retry" }, 7161: { name: "ZZK1: Forbidden", fail: 403 },
     },
   },
   [I2]: { key: KEYS[I2], campaigns: { 7101: { name: "ZZK3: Main" } } },
@@ -555,6 +640,26 @@ async function partW() {
     sentTo(await itemOf(b4, "w4ok"), 7101) && /keep-out list: 1 lead\(s\) kept out of at least one target campaign/.test(r4.out), r4.out.slice(-600));
   check("W4. ... and the campaign's stored name sufficed: no campaign read", campaignReads(logOf("w4"), 7101) === 0);
 
+  // W4b-d: names the export popup reads as the client's without "TAG:", and a lead address in capitals.
+  for (const n of ["w4b_ok", "w4b_ko", "w4c_ko"]) await lead("w4b", n);
+  await lead("w4b", "w4d_mx", { email: emailOf("w4b", "w4d_mx").replace(/^zzk-w4d_mx/, "ZZK-W4D_MX") });
+  for (const n of ["w4b_ko", "w4c_ko", "w4d_mx"]) await keepOut("ZZK1", n);
+  const b4b = await batch(null, [camp(I1, 7103, "ZZK1 Main three")], { selected: [L("w4b_ok"), L("w4b_ko")] });
+  const b4c = await batch(null, [camp(I1, 7104)], { selected: [L("w4c_ko")] });
+  const b4d = await batch(null, [c1()], { selected: [L("w4d_mx")] });
+  await drain("w4b", [b4b, b4c, b4d], { plan });
+  const k4b = await itemOf(b4b, "w4b_ko");
+  const k4c = await itemOf(b4c, "w4c_ko");
+  const k4d = await itemOf(b4d, "w4d_mx");
+  check("W4b. an untagged push naming the client's campaign as 'TAG Main' (no colon, as the export popup still reads it): skipped with the reason, no campaign read",
+    k4b?.status === "skipped" && k4b.error === KEPT("ZZK1") && campaignReads(logOf("w4b"), 7103) === 0 && mentions(logOf("w4b"), E("w4b_ko")).length === 0 &&
+      sentTo(await itemOf(b4b, "w4b_ok"), 7103), JSON.stringify(k4b));
+  check("W4c. an entry with no name whose Bison name is 'TAG - X: y' (its 'TAG:' form names no client): Bison's name blocks it",
+    k4c?.status === "skipped" && k4c.error === KEPT("ZZK1") && campaignReads(logOf("w4b"), 7104) >= 1 && mentions(logOf("w4b"), E("w4c_ko")).length === 0, JSON.stringify(k4c));
+  check("W4d. a lead whose address we hold in capitals, its row in the list's lower case: found by the worker's lookup and skipped with the reason",
+    E("w4d_mx") !== keepOutEmail(E("w4d_mx")) && k4d?.status === "skipped" && k4d.error === KEPT("ZZK1") && mentions(logOf("w4b"), E("w4d_mx")).length === 0,
+    JSON.stringify(k4d));
+
   // W5: another client's push naming the client's campaign and its own.
   for (const n of ["w5ok", "w5ko"]) await lead("w5", n);
   await keepOut("ZZK1", "w5ko");
@@ -568,6 +673,17 @@ async function partW() {
   check("W5. ... its Bison id is never in an attach to the client's campaign; the other lead goes to both",
     Boolean(koBid5) && !attachedTo(logOf("w5"), 7101).includes(koBid5) && attachedTo(logOf("w5"), 7111).includes(koBid5) &&
       sentTo(await itemOf(b5, "w5ok"), 7101, 7111), JSON.stringify({ koBid5, a7101: attachedTo(logOf("w5"), 7101) }));
+  check("W5. ... and no campaign's name is read in Bison: both entries' names give their client",
+    campaignReads(logOf("w5"), 7101) === 0 && campaignReads(logOf("w5"), 7111) === 0);
+
+  // W15: a lead with a row for one client, in another client's push to that client's own campaign, whose name Bison
+  // cannot give: no name is needed (the entry's names the client), so the push is never held up by Bison.
+  await lead("w15", "w15ko");
+  await keepOut("ZZK1", "w15ko");
+  const b15 = await batch("ZZK2", [camp(I1, 7112, "ZZK2: Unreadable own")], { selected: [L("w15ko")] });
+  await drain("w15", [b15], { plan });
+  check("W15. another client's own campaign, its Bison name unreadable: the lead kept out for the first client goes in, no campaign read",
+    sentTo(await itemOf(b15, "w15ko"), 7112) && campaignReads(logOf("w15"), 7112) === 0, JSON.stringify(await itemOf(b15, "w15ko")));
 
   // W6 and W7: the batch's entry has no name, or a name of no client: Bison's name decides.
   for (const n of ["w6ok", "w6ko", "w7ok", "w7ko"]) await lead("w6", n);
@@ -653,15 +769,38 @@ async function partW() {
     f13.status === 0 && i13.length === 2 && i13.every((x) => x.status === "pending" && x.attempts === 0) && logOf("w13f").length === 0 &&
       /keep-out list: could not be read/.test(f13.out), `${JSON.stringify(i13)} ${f13.out.slice(-500)}`);
   await lead("w13", "w13g");
+  await lead("w13", "w13f");
+  const failEnv = { PUSH_WORKER_ONCE: "1", PUSH_RATE: "500", PUSH_SPOT_CHECK: "0", PUSH_POLL_MS: "200", KO_PG_FAIL: "1" };
+  // The oldest pending batch is gathered first: the selected-ids one alone, then a filtered one made older.
   const b13g = await batch("ZZK1", [c1()], { selected: [L("w13g")] });
-  const g13 = child("w13g", [WORKER], { plan, env: { PUSH_WORKER_ONCE: "1", PUSH_RATE: "500", PUSH_SPOT_CHECK: "0", PUSH_POLL_MS: "200", KO_PG_FAIL: "1" } });
+  const g13 = child("w13g", [WORKER], { plan, env: failEnv });
   const bg = await batchOf(b13g);
-  check("W13. ... a client's batch is not gathered while the list cannot be read (its gather fails, nothing pushed)",
-    g13.status === 0 && bg?.status === "error" && /gather failed/.test(bg.error ?? "") && (await itemsOf(b13g)).length === 0 && logOf("w13g").length === 0,
-    JSON.stringify(bg));
-  await drain("w13", [b13], { plan });
-  check("W13. ... once it can be read, the push goes on: the kept-out lead skipped, the other sent",
-    (await itemOf(b13, "w13ko"))?.error === KEPT("ZZK1") && sentTo(await itemOf(b13, "w13ok"), 7101));
+  check("W13. ... a client's selected-ids batch is not gathered while the list cannot be read: back in the queue (pending), never failed, a warning",
+    g13.status === 0 && bg?.status === "pending" && bg.error === null && (await itemsOf(b13g)).length === 0 && logOf("w13g").length === 0 &&
+      /keep-out list: could not be read .*went back to the queue ungathered/.test(g13.out), `${JSON.stringify(bg)} ${g13.out.slice(-500)}`);
+  const b13f = await batch("ZZK1", [c1()], { filters: { emailSuffix: { include: [`@${domainOf("w13")}`] }, applyClientTargeting: "ZZK1" },
+    options: { includeAlreadyPushed: false, onlyNewSinceLast: false, retryFailed: false }, hoursAgo: 1 });
+  const g13f = child("w13g2", [WORKER], { plan, env: failEnv });
+  const bf = await batchOf(b13f);
+  check("W13. ... and a filtered one the same (its gather's statement names the list): pending, no items, nothing pushed",
+    g13f.status === 0 && bf?.status === "pending" && bf.error === null && (await itemsOf(b13f)).length === 0 && (await batchOf(b13g))?.status === "pending" &&
+      logOf("w13g2").length === 0 && /went back to the queue ungathered/.test(g13f.out), `${JSON.stringify([bf, await batchOf(b13g)])} ${g13f.out.slice(-400)}`);
+  await drain("w13", [b13, b13g, b13f], { plan });
+  check("W13. ... once it can be read, the push goes on: the kept-out lead skipped, the other sent; the batches put back are gathered and pushed",
+    (await itemOf(b13, "w13ko"))?.error === KEPT("ZZK1") && sentTo(await itemOf(b13, "w13ok"), 7101) && sentTo(await itemOf(b13g, "w13g"), 7101) &&
+      sentTo(await itemOf(b13f, "w13f"), 7101) && (await itemOf(b13f, "w13ko")) === null, JSON.stringify(await itemsOf(b13f)));
+
+  // W14: Bison refuses the campaign read (403) while a lead's row needs the campaign's name: fatal for the batch, as
+  // every 401/403 is (the batch 'error', the item back untouched), and the lead is never created or attached.
+  await lead("w14", "w14ko");
+  await keepOut("ZZK1", "w14ko");
+  const b14 = await batch(null, [camp(I1, 7161)], { selected: [L("w14ko")] });
+  await drain("w14", [b14], { plan });
+  const k14 = await itemOf(b14, "w14ko");
+  const s14 = await batchOf(b14);
+  check("W14. the campaign's name refused (403): the batch ends 'error', the item back untouched, nothing created or attached",
+    s14?.status === "error" && /-> 403/.test(s14.error ?? "") && k14?.status === "pending" && k14.attempts === 0 && campaignReads(logOf("w14"), 7161) >= 1 &&
+      !logOf("w14").some((e) => e.path === "/api/leads" || e.path.includes("attach-leads")), JSON.stringify({ s14, k14 }));
 
   const log = readLog().filter((e) => e.step.startsWith("w"));
   check("W. every call carried the install's made-up key, and nothing but the made-up installs was reached",
@@ -773,19 +912,22 @@ async function partS() {
     c.release();
   }
 
-  // S6 CANDIDATES_SQL (the bounce re-push's reset contacts).
-  for (const n of ["s6ok", "s6ko"]) await lead("s6", n);
+  // S6 CANDIDATES_SQL (the bounce re-push's reset contacts); one kept-out contact as Bison may spell it, in capitals
+  // with padding (bounce_recovery_bison holds Bison's spelling; bounce_recovery's check keeps its own lower case).
+  for (const n of ["s6ok", "s6ko", "s6kx"]) await lead("s6", n);
   await keepOut("ZZK8", "s6ko");
+  await keepOut("ZZK8", "s6kx");
   const rb = (await one(`INSERT INTO bounce_recovery_runs (kind, status) VALUES ('bison_reset', 'done') RETURNING id`)).id;
   bounceRuns.push(rb);
-  for (const [i, n] of ["s6ok", "s6ko"].entries()) {
+  for (const [i, n] of ["s6ok", "s6ko", "s6kx"].entries()) {
     await pool.query(
       `INSERT INTO bounce_recovery_bison (run_id, instance_url, bison_lead_id, email, outcome, status_before, status_after, changed_at)
-       VALUES ($1, $2, $3, $4, 'reset', 'bounced', 'unverified', now() - interval '1 day')`, [rb, I4, 86000 + i, E(n)]);
+       VALUES ($1, $2, $3, $4, 'reset', 'bounced', 'unverified', now() - interval '1 day')`, [rb, I4, 86000 + i, n === "s6kx" ? ` ${E(n).toUpperCase()}  ` : E(n)]);
   }
-  const cand = new Map((await all(CANDIDATES_SQL, [I4])).map((r) => [r.lead_id, r.kept_out]));
-  check("CANDIDATES_SQL (the bounce re-push's contacts) reads each contact's keep-out rows, any client",
-    same(cand.get(L("s6ko"))?.map((k) => [k.client_tag, k.scope]), [["ZZK8", "client"]]) && same(cand.get(L("s6ok")), []), JSON.stringify([...cand]));
+  const cand = new Map((await all(CANDIDATES_SQL, [I4])).map((r) => [Number(r.bison_lead_id), r.kept_out]));
+  check("CANDIDATES_SQL (the bounce re-push's contacts) reads each contact's keep-out rows, any client, also for an address Bison spells in capitals with padding",
+    same(cand.get(86001)?.map((k) => [k.client_tag, k.scope]), [["ZZK8", "client"]]) && same(cand.get(86000), []) &&
+      same(cand.get(86002)?.map((k) => [k.client_tag, k.scope]), [["ZZK8", "client"]]), JSON.stringify([...cand]));
 
   // S7 the promotion and client-run read, and the read helpers.
   for (const n of ["s7ok", "s7ko", "s7kc"]) await lead("s7", n);
@@ -813,8 +955,10 @@ async function partR() {
   const others = await one(`SELECT count(*)::int AS n FROM leads WHERE state_code = 'HI' AND email NOT LIKE '%.ko.example.test'`);
   check("(no other local lead is in Hawaii, ZZK4's place)", others.n === 0, String(others.n));
   for (const n of ["r_ok", "r_kc", "r_ko", "t_ok", "t_kc", "t_ko", "n_ok", "n_kc", "n_ko"]) await lead("r", n, { state: "HI", esp: null });
-  for (const n of ["r_kc", "t_kc", "n_kc"]) await keepOut("ZZK4", n, { inst: I1, cid: 7401 });
-  for (const n of ["r_ko", "t_ko", "n_ko"]) await keepOut("ZZK4", n);
+  // The refill's last lane (other database leads, newLeads fresh false): not new pulls, as the Email Bison copy is not.
+  for (const n of ["f_ok", "f_kc", "f_ko"]) await lead("r", n, { state: "HI", esp: null, source: "Email Bison" });
+  for (const n of ["r_kc", "t_kc", "n_kc", "f_kc"]) await keepOut("ZZK4", n, { inst: I1, cid: 7401 });
+  for (const n of ["r_ko", "t_ko", "n_ko", "f_ko"]) await keepOut("ZZK4", n);
   const h = await batch("ZZK4", [camp(I1, 7401, "ZZK4: Main one")], { status: "complete", hoursAgo: 1 });
   for (const n of ["r_ok", "r_kc", "r_ko"]) await item(h, n, { status: "skipped", error: CAP_REASON, targets: [{ id: "7401", instance_url: I1 }] });
   const run = (await one(`INSERT INTO campaign_cap_trim_runs (cap_limit, run_by) VALUES (50000, $1) RETURNING id`, [BY])).id;
@@ -835,8 +979,8 @@ async function partR() {
   const line = lines.find((l) => l.campaign_id === "7401");
   const clientLine = lines.find((l) => l.campaign_id === null);
   check("the preview ran", r.status === 0 && lines.length > 0, r.out.slice(-800));
-  check("R. the campaign takes the held, trimmed and new lead with no row, one of each, nothing kept out",
-    line?.status === "queued" && line.held === 1 && line.trimmed === 1 && line.new_leads === 1, JSON.stringify(line));
+  check("R. the campaign takes the held, trimmed and new leads with no row (a new pull and one of the other leads, both lanes), nothing kept out",
+    line?.status === "queued" && line.held === 1 && line.trimmed === 1 && line.new_leads === 2, JSON.stringify(line));
   check("R. ... a held or trimmed contact kept out of that campaign (scope campaign) waits, with the reason; those kept out for the client are never read",
     clientLine?.waiting?.["held: kept out of its campaign (client_keep_out)"] === 1 && clientLine.waiting["trimmed: kept out of its campaign (client_keep_out)"] === 1 &&
       Object.keys(clientLine.waiting).length === 2, JSON.stringify(clientLine));
@@ -845,23 +989,72 @@ async function partR() {
 // ── X. The swap's dry run ────────────────────────────────────────────────────
 
 async function partX() {
-  section("X. scripts/campaign-cap-trim.mjs --swap --dry-run");
-  for (const n of ["x_ok", "x_kc", "x_ko"]) await lead("x", n);
+  section("X. scripts/campaign-cap-trim.mjs --swap --dry-run and --swap-undo");
+  for (const n of ["x_ok", "x_kc", "x_ko", "x_fly_ok", "x_fly_ko", "x_fly_kc"]) await lead("x", n);
   await keepOut("ZZK5", "x_kc", { inst: I1, cid: 7501 });
   await keepOut("ZZK5", "x_ko");
+  await keepOut("ZZK5", "x_fly_ko");
+  await keepOut("ZZK5", "x_fly_kc", { inst: I1, cid: 7501 });
   const h = await batch("ZZK5", [camp(I1, 7501, "ZZK5: Main one")], { status: "complete", hoursAgo: 1, options: { source: "promote" } });
   for (const n of ["x_ok", "x_kc", "x_ko"]) await item(h, n, { status: "skipped", error: CAP_REASON, targets: [{ id: "7501", instance_url: I1 }] });
+  // New leads on their way in an open promotion push (not gathered yet), two of them kept out (queued before their row).
+  const fly = await batch("ZZK5", [camp(I1, 7501, "ZZK5: Main one")], { selected: [L("x_fly_ok"), L("x_fly_ko"), L("x_fly_kc")], options: { source: "promote" } });
   const plan = writePlan("swap", { [I1]: { key: KEYS[I1], campaigns: { 7501: { name: "ZZK5: Main one", total_leads: 100 } } } });
   const r = child("x", [script("campaign-cap-trim.mjs"), "--swap", "--dry-run", "--tag=ZZK5", "--sample-pages=0", `--by=${BY}`], {
     plan, env: { EMAILBISON_KEYS: JSON.stringify({ [I1]: KEYS[I1] }) },
   });
+  await pool.query(`DELETE FROM push_batches WHERE id = $1`, [fly]);
   const planId = /plan id: ([0-9a-f-]{36})/.exec(r.out)?.[1] ?? null;
-  const row = planId ? await one(`SELECT waiting_new FROM campaign_cap_trims WHERE run_id = $1 AND campaign_id = '7501'`, [planId]) : null;
+  const row = planId ? await one(`SELECT waiting_new, in_flight FROM campaign_cap_trims WHERE run_id = $1 AND campaign_id = '7501'`, [planId]) : null;
   check("the dry run ran", r.status === 0 && Boolean(planId), r.out.slice(-800));
   check("X. one new lead waits for the campaign: neither the one kept out of it nor the one kept out for the client counts",
-    row?.waiting_new === 1 && /#7501\s+ZZK5\s+T 100, F 0, W 1:/.test(r.out), `${JSON.stringify(row)} ${r.out.slice(-600)}`);
+    row?.waiting_new === 1 && /#7501\s+ZZK5\s+T 100, F 1, W 1:/.test(r.out), `${JSON.stringify(row)} ${r.out.slice(-600)}`);
+  check("X. ... on its way (F): only the open push's lead with no row; those it keeps out (for the client, or of that campaign) make no room",
+    row?.in_flight === 1, JSON.stringify(row));
   check("X. ... the one kept out of the campaign is named among the leads not counted",
     /waiting but not counted: ZZK5: 1 kept out of the campaign it waits for \(client_keep_out\)/.test(r.out), r.out.slice(-600));
+
+  // The swap undo: contacts a swap took out go back, except those the list keeps out (for the client, or of the campaign).
+  const elsewhere = await one(
+    `SELECT count(*)::int AS n FROM campaign_cap_trim_runs r JOIN campaign_cap_trims t ON t.run_id = r.id
+      WHERE r.kind = 'swap' AND r.run_by IS DISTINCT FROM $1
+        AND ((cardinality(t.batch_ids) > 0 AND t.placed IS NULL)
+             OR EXISTS (SELECT 1 FROM campaign_cap_backlog b WHERE b.trim_id = t.id AND b.status = 'removing'))`, [BY]);
+  if (elsewhere.n > 0) {
+    check("(the undo settles every swap run: none but this test's may be open in the local database)", false, String(elsewhere.n));
+    return;
+  }
+  for (const n of ["xu_ok", "xu_ko", "xu_kc"]) await lead("xu", n);
+  await keepOut("ZZK5", "xu_ko");
+  await keepOut("ZZK5", "xu_kc", { inst: I1, cid: 7501 });
+  const swapRun = (await one(`INSERT INTO campaign_cap_trim_runs (kind, cap_limit, run_by) VALUES ('swap', 50000, $1) RETURNING id::text AS id`, [BY])).id;
+  const swapTrim = (await one(
+    `INSERT INTO campaign_cap_trims (run_id, instance_url, campaign_id, client_tag, total_at_plan, planned, status, removed)
+     VALUES ($1, $2, '7501', 'ZZK5', 100, 3, 'done', 3) RETURNING id`, [swapRun, I1])).id;
+  for (const [i, n] of ["xu_ok", "xu_ko", "xu_kc"].entries()) {
+    await pool.query(
+      `INSERT INTO campaign_cap_backlog (trim_id, client_tag, instance_url, campaign_id, bison_lead_id, email, lead_id, reason, status, removed_at)
+       VALUES ($1, 'ZZK5', $2, '7501', $3, $4, $5, 'swapped', 'waiting', now())`, [swapTrim, I1, 75000 + i, E(n), L(n)]);
+  }
+  await setSetting("campaign_cap", { enabled: true, limit: 50_000 });
+  const feed = { host: "rr.ko.example.test", key: "ko-made-up-feed-key" };
+  const undoPlan = writePlan("undo", { [I1]: { key: KEYS[I1], campaigns: { 7501: { name: "ZZK5: Main one", total_leads: 100 } } } });
+  writeFileSync(undoPlan, JSON.stringify({ ...JSON.parse(readFileSync(undoPlan, "utf8")), feed }));
+  const u = child("xu", [script("campaign-cap-trim.mjs"), `--swap-undo=${swapRun}`, `--by=${BY}`], {
+    plan: undoPlan, env: { EMAILBISON_KEYS: JSON.stringify({ [I1]: KEYS[I1] }), REPLYROUTER_URL: `https://${feed.host}`, HARD_RESET_FEED_KEY: feed.key },
+  });
+  await setSetting("campaign_cap", settingsBefore.get("campaign_cap"));
+  const back = await all(`SELECT b.lead_id::text AS lead_id, b.status FROM campaign_cap_backlog b WHERE b.trim_id = $1`, [swapTrim]);
+  const stateOfLead = (n) => back.find((b) => b.lead_id === L(n))?.status ?? null;
+  const put = await all(`SELECT selected_ids::text[] AS ids, push_options->>'source' AS src FROM push_batches WHERE client_tag = 'ZZK5' AND push_options->>'swap_undo' = $1`, [swapRun]);
+  check("X. the undo ran (the made-up feed: no reset running)", u.status === 0 && /undo of swap/.test(u.out), u.out.slice(-800));
+  check("X. ... the contact with no row is queued back (one put-back batch of it alone); the ones kept out for the client and out of the campaign stay waiting, counted",
+    stateOfLead("xu_ok") === "queued" && stateOfLead("xu_ko") === "waiting" && stateOfLead("xu_kc") === "waiting" &&
+      put.length === 1 && same(put[0].ids, [L("xu_ok")]) && put[0].src === "refill" &&
+      /1 contact\(s\) queued back in 1 push batch, 2 wait for room .*; 2 of those stay out: the keep-out list keeps them out \(client_keep_out\)/.test(u.out),
+    `${JSON.stringify({ back, put })} ${u.out.slice(-600)}`);
+  check("X. ... and the undo asked Bison and the feed only to read (no write)", logOf("xu").length > 0 && logOf("xu").every((e) => e.method === "GET"),
+    JSON.stringify(logOf("xu").filter((e) => e.method !== "GET")));
 }
 
 // ── B. The bounce re-push's dry run ──────────────────────────────────────────
@@ -914,10 +1107,11 @@ async function partQ() {
 
 async function partU() {
   section("U. POST /api/bison/push");
-  for (const n of ["u_ok", "u_ko", "u_kc", "u_other"]) await lead("u", n);
+  for (const n of ["u_ok", "u_ko", "u_kc", "u_other", "u_c2"]) await lead("u", n);
   await keepOut("ZZK9", "u_ko");
   await keepOut("ZZK1", "u_kc", { inst: I1, cid: 7901 });
   await keepOut("ZZK2", "u_other");
+  await keepOut("ZZK9", "u_c2", { inst: I1, cid: 7902 });
   const plan = writePlan("route", { [I1]: { key: KEYS[I1], campaigns: { 7901: { name: "ZZK9: Main" }, 7902: { name: "ZZK9: Unreadable", fail: true } } } });
   ROUTE_STUBS["@/lib/supabase/server"] = `export async function createClient() {
   return { auth: { getUser: async () => ({ data: { user: { id: globalThis.__routeTest.userId } } }) } };
@@ -975,6 +1169,26 @@ async function partU() {
     process.env.KO_STEP = "u4";
     const r4 = await call(POST, { body: { campaignId: 7901, campaignInstanceUrl: I1, selectedIds: [L("u_ko")] } });
     check("U. every lead kept out: 400, nothing pushed", r4.status === 400 && r4.body.keptOut === 1 && !logOf("u4").some((e) => e.path === "/api/leads"), JSON.stringify(r4.body));
+    process.env.KO_STEP = "u5";
+    const r5 = await call(POST, { body: { campaignId: 7902, campaignInstanceUrl: I1, selectedIds: [L("u_ok"), L("u_c2")] } });
+    check("U. only a scope campaign row (for this campaign): no name read, so a name Bison cannot give holds nothing up; that lead left out, the other pushed",
+      r5.status === 200 && r5.body.keptOut === 1 && r5.body.attached === 1 && campaignReads(logOf("u5"), 7902) === 0 && mentions(logOf("u5"), E("u_c2")).length === 0,
+      JSON.stringify(r5.body));
+    process.env.KO_STEP = "u6";
+    globalThis.__koPool = {
+      query: (sql, params) => (String(typeof sql === "string" ? sql : sql?.text ?? "").includes("client_keep_out")
+        ? Promise.reject(Object.assign(new Error("relation \"client_keep_out\" does not exist (made-up failure)"), { code: "42P01" }))
+        : pool.query(sql, params)),
+    };
+    let r6;
+    try {
+      r6 = await call(POST, { body: { campaignId: 7901, campaignInstanceUrl: I1, selectedIds: [L("u_ok")] } });
+    } finally {
+      globalThis.__koPool = pool;
+    }
+    check("U. the list unreadable (a missing table): 500, nothing pushed (no lead created or attached, not even one with no row)",
+      r6.status === 500 && /keep-out list/.test(r6.body.error ?? "") && !logOf("u6").some((e) => e.path === "/api/leads" || e.path.includes("attach-leads")),
+      JSON.stringify(r6.body));
     check("U. the audit line counts the leads left out", audits.some((a) => /\(2 left out: the keep-out list\)/.test(a.row?.details ?? "") && a.row?.metadata?.keptOut === 2),
       JSON.stringify(audits.map((a) => a.row?.details)));
   } finally {
@@ -1014,7 +1228,7 @@ async function partD() {
   const rows = async () => all(`SELECT client_tag, email, scope, instance_url, campaign_id, reason, created_by FROM client_keep_out WHERE email LIKE $1 ORDER BY email, scope`,
     [`%@${domainOf("d")}`]);
   const base = ["--tag=zzk1", `--file=${file}`, `--instance=${I4.toUpperCase()}`, "--campaign=9100", `--by=${BY}`];
-  const noAddress = (t) => !/zzk-d\d@/.test(t);
+  const noAddress = (t) => !/zzk-d/i.test(t) && !t.toLowerCase().includes(domainOf("d"));
 
   const dry = run(base);
   check("D. the dry run counts: ids (duplicates once), mapped, distinct addresses, leads we hold, already kept out; nothing written",
@@ -1041,11 +1255,49 @@ async function partD() {
   check("D. --scope=campaign writes the campaign's rows beside the client's",
     scoped.status === 0 && scoped.json?.inserted === 3 && (await rows()).filter((x) => x.scope === "campaign").length === 3, scoped.text.slice(-400));
   const noCampaign = run(["--tag=ZZK1", `--file=${file}`, `--instance=${I4}`, "--scope=campaign"]);
-  const remote = run(base, { DATABASE_URL: "postgresql://10.255.255.1:5432/postgres" });
+  // An address that is never routed (TEST-NET-1, RFC 5737): even a refusal that regressed would reach nothing.
+  const remote = run(base, { DATABASE_URL: "postgresql://192.0.2.1:5432/postgres" });
+  const withParam = (k, v) => { const u = new URL(url); u.searchParams.set(k, v); return u.toString(); };
+  const hostParam = run(base, { DATABASE_URL: withParam("host", "192.0.2.1") });
+  const hostaddrParam = run(base, { DATABASE_URL: withParam("hostaddr", "192.0.2.1") });
   const unknown = run([...base, "--made-up-flag"]);
   check("D. refusals before any read: scope campaign with no campaign, a database that is not local (no --production), an unknown argument",
     noCampaign.status === 1 && /--scope=campaign needs --campaign/.test(noCampaign.text) && remote.status === 1 && /not the local database: refused/.test(remote.text) &&
       unknown.status === 1 && /unknown argument/.test(unknown.text), `${noCampaign.text} | ${remote.text} | ${unknown.text}`);
+  check("D. ... and a local address whose host= (or hostaddr=) parameter names another host, which pg would connect to instead: refused",
+    hostParam.status === 1 && /not the local database: refused/.test(hostParam.text) && hostaddrParam.status === 1 && /not the local database: refused/.test(hostaddrParam.text),
+    `${hostParam.text} | ${hostaddrParam.text}`);
+
+  // Ids in our copy of Bison with no address the list can hold (none, or white space inside): --apply refuses them.
+  await pool.query(`INSERT INTO bison_leads (instance_url, bison_id, email, status) VALUES ($1, 9005, NULL, 'active'), ($1, 9006, $2, 'active')`,
+    [I4, `zzk-d6\t6@${domainOf("d")}`]);
+  const file2 = join(tmpdir(), `ko-removal-log-${RUN}-2.jsonl`);
+  writeFileSync(file2, [9004, 9005, 9006].map((id) => JSON.stringify({ id, removed_at: "2026-12-18T11:00:00Z" })).join("\n"));
+  const base2 = ["--tag=ZZK2", `--file=${file2}`, `--instance=${I4}`, `--by=${BY}`];
+  const dry2 = run(base2);
+  const refuse3 = run([...base2, "--apply"]);
+  check("D. an id whose copy has no address, or one with white space inside, is counted (mappedWithoutAddress), never written; --apply refuses without --allow-unmapped",
+    dry2.status === 0 && dry2.json?.mapped === 3 && dry2.json.mappedWithoutAddress === 2 && dry2.json.distinctEmails === 1 && dry2.json.unmapped === 0 &&
+      refuse3.status === 1 && /2 id\(s\) are in our copy of Bison with no address the list can hold/.test(refuse3.text) &&
+      (await all(`SELECT 1 FROM client_keep_out WHERE client_tag = 'ZZK2' AND email LIKE $1`, [`%@${domainOf("d")}`])).length === 0 && noAddress(dry2.text + refuse3.text),
+    `${dry2.text.slice(-500)} | ${refuse3.text.slice(-300)}`);
+  rmSync(file2, { force: true });
+
+  // Before migration 173: the dry run still maps and counts (alreadyKeptOut not read); --apply refuses. Run against a
+  // scratch schema that holds views of bison_leads and leads only, as the search path (PGOPTIONS): no client_keep_out.
+  await pool.query(`DROP SCHEMA IF EXISTS ${ABSENT_SCHEMA} CASCADE`);
+  await pool.query(`CREATE SCHEMA ${ABSENT_SCHEMA}`);
+  await pool.query(`CREATE VIEW ${ABSENT_SCHEMA}.bison_leads AS SELECT * FROM public.bison_leads`);
+  await pool.query(`CREATE VIEW ${ABSENT_SCHEMA}.leads AS SELECT * FROM public.leads`);
+  const absentEnv = { PGOPTIONS: `-c search_path=${ABSENT_SCHEMA}` };
+  const dry3 = run(base, absentEnv);
+  const apply3 = run([...base, "--apply", "--allow-unmapped"], absentEnv);
+  await pool.query(`DROP SCHEMA IF EXISTS ${ABSENT_SCHEMA} CASCADE`);
+  check("D. before 173 is applied: the dry run maps and counts the same (ids, mapped, distinct addresses, leads we hold), alreadyKeptOut null, and says why",
+    dry3.status === 0 && dry3.json?.ids === 4 && dry3.json.mapped === 3 && dry3.json.distinctEmails === 3 && dry3.json.matchingLeads === 2 &&
+      dry3.json.alreadyKeptOut === null && dry3.json.toAdd === null && /^n\/a: migration 173 not applied/.test(dry3.json.listTable ?? "") &&
+      /once migration 173 is applied/.test(dry3.text) && noAddress(dry3.text), dry3.text.slice(-800));
+  check("D. ... and --apply refuses (apply migration 173 first)", apply3.status === 1 && /apply migration 173 first/.test(apply3.text), apply3.text.slice(-300));
   rmSync(file, { force: true });
 }
 
@@ -1059,7 +1311,11 @@ function partC() {
   check("the gather leaves out the batch client's kept-out leads on both paths, written with only the names it already uses",
     /where ko\.scope = 'client' and ko\.client_tag = upper\(btrim\(\$1\)\) and ko\.email = any\(\$2::text\[\]\)/.test(gather) &&
       /ko\.scope = 'client' and ko\.client_tag = upper\(btrim\(\$\{tagLit\}\)\) and ko\.email = lower\(btrim\(l\.email\)\)/.test(gather) &&
-      !/keepOut|readKeepOut|keptOutSql/.test(gather));
+      !/keepOutVerdict|keepOutEmail|readKeepOut|keptOutSql/.test(gather) &&
+      (gather.match(/keepOutLog/g) ?? []).length === 2 && gather.includes(`if (typeof keepOutLog === "function") keepOutLog(why);`));
+  check("... and a failed read of the list puts the batch back in the queue (fenced on 'gathering'), never failBatch",
+    /if \(\/client_keep_out\/\.test\(msg\)\) \{\s*await pool\.query\(`update push_batches set status = 'pending' where id = \$1 and status = 'gathering'`, \[batch\.id\]\);/.test(gather) &&
+      gather.indexOf("/client_keep_out/.test(msg)") < gather.indexOf("await failBatch(batch.id, `gather failed: ${msg}`);"));
   const item = /const processItem = async \(item\) => \{([\s\S]*?)\n  \};/.exec(pw)?.[1] ?? "";
   const at = (s) => item.indexOf(s);
   check("processItem checks the list after the targets are known and before the cap and the first Bison call",

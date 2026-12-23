@@ -288,15 +288,17 @@ export async function POST(request: NextRequest) {
   // before any Bison call for a lead. A lead the list keeps out of this
   // campaign (scope 'campaign') or out of the campaign's client (scope
   // 'client'; the client is the tag the campaign's name starts with, read from
-  // Bison, since this route has no client tag) is left out and counted. With
-  // the list unreadable, or the campaign's name unreadable while a lead has a
-  // row, nothing is pushed.
+  // Bison, since this route has no client tag) is left out and counted. The
+  // name is read only when a lead has a scope 'client' row (a scope 'campaign'
+  // row needs only the install and id). With the list unreadable, or the
+  // campaign's name unreadable while it is needed, nothing is pushed.
   let keptOut = 0;
   try {
     const rows = await readKeepOut(getPool(), leads.map((l) => l.email));
     if (rows.size > 0) {
       const target = { id: String(body.campaignId), instance_url: new URL(campaignAuth.base).hostname };
-      const targetName = await campaignNameOf(campaignAuth, body.campaignId);
+      const needsName = [...rows.values()].some((list) => list.some((r) => (r.scope ?? "client") === "client"));
+      const targetName = needsName ? await campaignNameOf(campaignAuth, body.campaignId) : null;
       const before = leads.length;
       leads = leads.filter((l) => !keepOutVerdict({ rows: rows.get(keepOutEmail(l.email) ?? "") ?? [], target, targetName, batchTag: null }));
       keptOut = before - leads.length;

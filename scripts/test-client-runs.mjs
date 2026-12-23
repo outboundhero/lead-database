@@ -3502,10 +3502,15 @@ async function partM() {
   const id = randomUUID().slice(0, 6);
   const leadIds = {};
   for (const [k, email, esp] of [["a", `a-${id}@acme-${id}.${TEST_HOST}`, "Google"], ["b", `b-${id}@acme-${id}.${TEST_HOST}`, "Google"], ["mime", `m-${id}@mimecast-${id}.${TEST_HOST}`, "Mimecast"],
-    ["free", `crtest-free-${id}@gmail.com`, "Google"], ["taken", `t-${id}@acme-${id}.${TEST_HOST}`, "Google"]]) {
+    ["free", `crtest-free-${id}@gmail.com`, "Google"], ["taken", `t-${id}@acme-${id}.${TEST_HOST}`, "Google"], ["kept", `k-${id}@acme-${id}.${TEST_HOST}`, "Google"]]) {
     leadIds[k] = (await one(`INSERT INTO leads (email, first_name, last_name, company, esp, source) VALUES ($1, 'Made', 'Up', 'Acme', $2, 'AI Ark') RETURNING id::text AS id`, [email, esp])).id;
   }
   createdLeads.push(...Object.values(leadIds));
+  // The lead on the client's keep-out list (client_keep_out, migration 173): dropped, never in the batch.
+  await pool.query(
+    `INSERT INTO client_keep_out (client_tag, email, scope, reason, note, created_by) VALUES ($1, $2, 'client', 'made-up test row', 'test-client-runs', 'test-client-runs')`,
+    [M, `k-${id}@acme-${id}.${TEST_HOST}`]
+  );
   const crun = await one(
     `INSERT INTO client_runs (client_tag, trigger, mode, status, requested_by, started_at) VALUES ($1, 'run_now', 'live', 'running', $2, now()) RETURNING *`,
     [M, USER]
@@ -3543,11 +3548,13 @@ async function partM() {
     out.status === 200 && pb && same([...pb.selected_ids].map(String).sort(), [leadIds.a, leadIds.b].sort()) && pb.client_tag === M && pb.push_options.force === true &&
       pb.push_options.skipAlreadySent === true && pb.push_options.source === "promote" && same(pb.push_options.client_run, { id: crun.id, step: "push" }) && pb.status === "pending" &&
       out.body.pushed === 2 && out.body.campaigns === 1, JSON.stringify(out.body));
-  check("the Mimecast address and the free-mail lead (no B2C campaign) held, the lead already in a push dropped", out.body.held === 2 && out.body.dropped === 1 &&
-    /Mimecast/.test(out.body.held_why) && /no B2C campaign/.test(out.body.held_why), JSON.stringify(out.body));
+  check("the Mimecast address and the free-mail lead (no B2C campaign) held, the lead already in a push and the one on the keep-out list dropped",
+    out.body.held === 2 && out.body.dropped === 2 && /Mimecast/.test(out.body.held_why) && /no B2C campaign/.test(out.body.held_why) &&
+      !(pb?.selected_ids ?? []).map(String).includes(leadIds.kept), JSON.stringify(out.body));
   const step = (await one(`SELECT links FROM client_run_steps WHERE run_id = $1 AND step = 'push'`, [crun.id])).links.push;
   check("the push step keeps the add handled, the batch, what was pushed, held (with examples) and dropped", same(step.rounds, [batch]) && same(step.batches, [out.body.batch]) &&
-    step.pushed === 2 && step.dropped === 1 && Object.values(step.held).reduce((a, b) => a + b, 0) === 2 && Object.values(step.samples).flat().includes(leadIds.mime), JSON.stringify(step));
+    step.pushed === 2 && step.dropped === 2 && Object.values(step.held).reduce((a, b) => a + b, 0) === 2 && Object.values(step.samples).flat().includes(leadIds.mime) &&
+      !Object.values(step.samples).flat().includes(leadIds.kept), JSON.stringify(step));
   check("its audit lines", (await one(`SELECT count(*)::int AS n FROM audit_logs WHERE details LIKE $1`, [`%lead run ${crun.id}%`])).n >= 3);
   const again = await push.pushRunLeads(pool, { runId: crun.id });
   check("a second ask: nothing to push, no second batch", again.status === 200 && again.body.pushed === 0 && again.body.batch === null &&
@@ -3612,7 +3619,7 @@ async function partM() {
     webState.pushes.includes(crun.id) && st.push.status === "done" && /2 new leads handed to the push in 1 push batch/.test(st.push.reason) &&
       iss.find((i) => i.code === "push_refused")?.state === "fixed" &&
       iss.some((i) => i.code === "push_held" && i.owner === "you" && i.count === 2 && i.samples.length >= 1), JSON.stringify([st.push.status, st.push.reason, iss.map((i) => i.code)]));
-  check("the run's numbers count the push", st.push.counts.handed_over === 2 && st.push.counts.batches === 1 && st.push.counts.held === 2 && st.push.counts.dropped === 1, JSON.stringify(st.push.counts));
+  check("the run's numbers count the push", st.push.counts.handed_over === 2 && st.push.counts.batches === 1 && st.push.counts.held === 2 && st.push.counts.dropped === 2, JSON.stringify(st.push.counts));
   webState.push = null;
   delete process.env.EMAILBISON_KEYS;
 }
@@ -4098,6 +4105,8 @@ async function cleanup() {
   await pool.query(`DELETE FROM aiark_runs WHERE id = ANY($1::uuid[])`, [pulls]);
   await pool.query(`DELETE FROM aiark_people_runs WHERE id = ANY($1::uuid[])`, [peopleRuns]);
   await pool.query(`DELETE FROM push_batches WHERE starts_with(client_tag, $1)`, [PREFIX]);
+  // Part M's keep-out row (the push of a run's leads reads client_keep_out, migration 173, so it is here).
+  await pool.query(`DELETE FROM client_keep_out WHERE starts_with(client_tag, $1)`, [PREFIX]);
   await pool.query(`DELETE FROM leads WHERE id = ANY($1::uuid[])`, [createdLeads]);
   await pool.query(`DELETE FROM audit_logs WHERE details LIKE '%' || $1 || '%'`, [PREFIX]);
   await pool.query(`DELETE FROM worker_locks WHERE key = $1`, [LEASE_KEY]);
@@ -4202,6 +4211,7 @@ try {
             (SELECT count(*)::int FROM clay_runs WHERE starts_with(client_tag, $1)) AS clay_pulls,
             (SELECT count(*)::int FROM clay_client_records WHERE starts_with(client_tag, $1)) AS clay_client_records,
             (SELECT count(*)::int FROM leads WHERE id = ANY($2::uuid[])) AS leads,
+            (SELECT count(*)::int FROM client_keep_out WHERE starts_with(client_tag, $1)) AS kept_out,
             (SELECT count(*)::int FROM upload_batches WHERE id = ANY($3::uuid[])) AS uploads,
             (SELECT count(*)::int FROM enrich_originals WHERE starts_with(variant, 'crtest')) AS originals`,
     [PREFIX, createdLeads, createdBatches]

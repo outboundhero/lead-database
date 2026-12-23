@@ -1121,16 +1121,30 @@ function renamedWhy(world, cl, inst, campaign) {
          `${before ?? "no bucket"} -> ${now ?? "no bucket"}): its new leads wait for the next run`;
 }
 
-/** How many new leads each campaign already has on its way, per lead and per the campaign it will really go to. */
-function inFlightByCampaign(open, tag, world) {
+/**
+ * How many new leads each campaign already has on its way, per lead and per the campaign it will really go to.
+ * keepOut: the keep-out list's rows of the open leads (readKeepOutByLead). A lead the list keeps out of a campaign
+ * (scope 'client' for the client, or scope 'campaign' for that campaign: migration 173) is not on its way there: the
+ * push worker skips it, so no contact is taken out to make room for it. It still counts as on its way for the
+ * waiting set (waitingOf's flying set), which only keeps a lead from being counted twice.
+ */
+function inFlightByCampaign(open, tag, world, keepOut = new Map()) {
   const seen = new Set();
   const n = new Map();
   for (const r of open) {
     if (!NEW_LEAD_SOURCES.includes(r.src)) continue;
+    const kept = keepOut.get(r.lead_id);
     for (const k of inFlightTargets({ batchCampaigns: r.campaigns, targetCampaigns: r.target_campaigns, email: r.email, esp: r.esp, tag,
       freemail: world.freemail, instanceSide: world.instanceSide })) {
       if (seen.has(`${r.lead_id}|${k}`)) continue;
       seen.add(`${r.lead_id}|${k}`);
+      if (kept?.length) {
+        const at = k.lastIndexOf("#");
+        const target = { instance_url: k.slice(0, at), id: k.slice(at + 1) };
+        const entry = (Array.isArray(r.campaigns) ? r.campaigns : []).find((c) => c && c.id != null && campaignKey(c.instance_url, c.id) === k);
+        const targetName = world.byKey.get(k)?.name ?? entry?.name ?? null;
+        if (keepOutVerdict({ rows: kept, target, targetName, batchTag: tag })) continue;
+      }
       n.set(k, (n.get(k) ?? 0) + 1);
     }
   }
@@ -1214,7 +1228,11 @@ async function waitingOf(cl, world, { filters = true } = {}) {
     if (!byCampaign.has(k)) byCampaign.set(k, { campaign: t.campaign, side: t.side, leads: [] });
     byCampaign.get(k).leads.push({ lead_id: r.lead_id, held_at: r.created_at });
   }
-  return { byCampaign, why, qv, rrNotReady, inFlight: inFlightByCampaign(open, tag, world), sides };
+  // THE KEEP-OUT LIST (migration 173): the open new-lead pushes' leads the list keeps out of their campaign are not
+  // counted as on their way there (inFlightByCampaign), whenever their row was added.
+  const openIds = [...new Set(open.filter((r) => NEW_LEAD_SOURCES.includes(r.src) && r.lead_id).map((r) => r.lead_id))];
+  const openKeepOut = openIds.length ? await readKeepOutByLead({ query: async (s, p) => ({ rows: await read(s, p, "120s") }) }, openIds) : new Map();
+  return { byCampaign, why, qv, rrNotReady, inFlight: inFlightByCampaign(open, tag, world, openKeepOut), sides };
 }
 
 /** The campaigns busy now (an open push of another kind names them). */

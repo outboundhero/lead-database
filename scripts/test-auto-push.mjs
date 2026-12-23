@@ -751,6 +751,28 @@ async function partA(ctx) {
       (await stateOf(c.a8)).auto_push_state === "pushed",
     JSON.stringify({ x: x.body, y: y.body, batches: twice.length }));
   await ranNow();
+
+  section("A8. Dropped: a lead on the client's keep-out list (client_keep_out, migration 173); the other goes");
+  c.a9 = await contact(ctx.A, "general", biz("keptout"));
+  c.a10 = await contact(ctx.A, "general", biz("keepok"));
+  await call(ctx.promoteAuto, { body: { tag: A }, headers: bearer() });
+  await drainAfter();
+  await ranNow();
+  const keptLead = await leadIdOf(c.a9);
+  const okLead = await leadIdOf(c.a10);
+  await pool.query(
+    `INSERT INTO client_keep_out (client_tag, email, scope, reason, note, created_by) VALUES ($1, lower(btrim($2)), 'client', 'made-up test row', 'test-auto-push', 'test-auto-push')`,
+    [A, biz("keptout")]
+  );
+  const before8 = (await promoteBatches(A)).length;
+  const p8 = await call(ctx.pushAuto, { body: { tag: A }, headers: bearer() });
+  const after8 = await promoteBatches(A);
+  const s9 = await stateOf(c.a9);
+  check("the kept-out lead is dropped with its reason, never in the batch; the other is pushed in a batch of its own",
+    p8.status === 200 && p8.body.pushed === 1 && p8.body.dropped === 1 && Boolean(keptLead) && Boolean(okLead) && after8.length === before8 + 1 &&
+      same(after8[after8.length - 1].selected_ids, [okLead]) && !after8.some((bb) => bb.selected_ids.includes(keptLead)) &&
+      s9.auto_push_state === "dropped" && s9.auto_push_note === `on ${A}'s keep-out list (client_keep_out)` && (await stateOf(c.a10)).auto_push_state === "pushed",
+    JSON.stringify({ p8: p8.body, s9, batches: after8.map((bb) => bb.selected_ids) }));
 }
 
 // ── B. No campaign named for the client ─────────────────────────────────────
@@ -1119,9 +1141,9 @@ async function partP() {
   T.worker = { id: "aptest", online: true, seconds_ago: 2, info: { capabilities: ["fit_scoring", PROMOTION_PUSH_CAPABILITY] } };
   const a = await call(GET, { query: { tag: A } });
   const pa = a.body?.promotion;
-  check("A: the push on for the client, 6 pushed, 1 held (Mimecast), 2 dropped, nothing queued, the worker pushes",
-    a.status === 200 && pa.auto_push === true && pa.push_on_for_client === true && pa.push_ready === true && pa.push?.pushed === 6 && pa.push.held === 1 &&
-      pa.push.queued === 0 && pa.push.dropped === 2 && pa.push.last_pushed_at && /Mimecast/.test(pa.push.last_held?.note ?? "") && a.body.worker.promotion_push === true,
+  check("A: the push on for the client, 7 pushed, 1 held (Mimecast), 3 dropped (A8's kept-out lead one of them), nothing queued, the worker pushes",
+    a.status === 200 && pa.auto_push === true && pa.push_on_for_client === true && pa.push_ready === true && pa.push?.pushed === 7 && pa.push.held === 1 &&
+      pa.push.queued === 0 && pa.push.dropped === 3 && pa.push.last_pushed_at && /Mimecast/.test(pa.push.last_held?.note ?? "") && a.body.worker.promotion_push === true,
     JSON.stringify(pa));
   const b = await call(GET, { query: { tag: B } });
   check("B: 2 held, the reason shown", b.status === 200 && b.body.promotion.push?.held === 2 && b.body.promotion.push.pushed === 0 &&
@@ -1138,6 +1160,8 @@ async function partP() {
 async function cleanup() {
   const tbl = (await all(`SELECT id FROM enrich_tables WHERE client_tag = ANY($1::text[])`, [TAGS])).map((r) => r.id);
   await pool.query(`DELETE FROM push_batches WHERE client_tag = ANY($1::text[])`, [TAGS]);
+  // The keep-out rows part A8 adds (the push of promoted leads reads client_keep_out, migration 173, so it is here).
+  await pool.query(`DELETE FROM client_keep_out WHERE client_tag = ANY($1::text[])`, [TAGS]);
   await pool.query(`DELETE FROM upload_batches WHERE strpos(filename, $1) > 0`, [PREFIX]);
   await pool.query(`DELETE FROM enrich_memory WHERE client_tag = ANY($1::text[]) OR table_id = ANY($2::uuid[])`, [TAGS, tbl]);
   await pool.query(`DELETE FROM enrich_tables WHERE id = ANY($1::uuid[])`, [tbl]);
@@ -1230,7 +1254,8 @@ try {
             (SELECT count(*)::int FROM enrich_originals WHERE variant = ANY($3::text[])) AS originals,
             (SELECT count(*)::int FROM audit_logs WHERE strpos(details, $2) > 0) AS audits,
             (SELECT count(*)::int FROM leads WHERE email LIKE $4 OR email LIKE 'aptest-%@gmail.com') AS leads,
-            (SELECT count(*)::int FROM question_variables WHERE name LIKE 'aptest-%') AS variables`,
+            (SELECT count(*)::int FROM question_variables WHERE name LIKE 'aptest-%') AS variables,
+            (SELECT count(*)::int FROM client_keep_out WHERE client_tag = ANY($1::text[])) AS kept_out`,
     [TAGS, PREFIX, VARIANTS, `%.${HOST}`]
   );
   let switchesBack = true;

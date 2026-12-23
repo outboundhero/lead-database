@@ -13161,67 +13161,107 @@ path reads it (`scripts/lib/keep-out.mjs`).
 
 - **Per client.** A row is `client_tag` (upper case), `email` (lower case,
   trimmed), `scope` and a `reason`; `instance_url` + `campaign_id` are the
-  campaign it came from. Scope `client` (the default) keeps the address out of
-  every campaign of that client; scope `campaign` out of that one campaign only
-  (install and id: ids repeat across installs). A row never stops another
-  client's push (clients sharing an install may mail the same leads).
+  campaign it came from. Neither the tag nor the address may hold white space
+  anywhere (the class is JavaScript's `\s`, so the worker's lookup and the
+  statements' `lower(btrim())` agree on every row). Scope `client` (the
+  default) keeps the address out of every campaign of that client; scope
+  `campaign` out of that one campaign only (install and id: ids repeat across
+  installs). A row never stops another client's push (clients sharing an
+  install may mail the same leads).
 - **Where it is checked:**
   - the push worker, per target, **before any Bison call** for the lead,
     whatever the batch's source, client tag (or none) and options
     (`includeAlreadyPushed`, selected ids, retries, put-backs, re-pushes). A
     target is blocked when a row is scope `client` for the client the target
-    campaign's name names (`TAG: …`, from the batch's entry for that install
-    and id, and from Bison's own name when the entry's does not block) or for
-    the batch's client, or scope `campaign` for that campaign. The item ends
-    `skipped` with `kept out for <TAG> (client_keep_out)` (or `kept out of
-    campaign #<id> for <TAG> (client_keep_out)`), or `sent` with the partial
-    note when another target took it. A kept-out target is never held at the
-    cap, so no refill or swap is made for it. The worker prints `keep-out list:
-    checked per target …` at start;
+    campaign's name names or for the batch's client, or scope `campaign` for
+    that campaign. A name names a client when it starts with the client's tag
+    and then a space, a colon or nothing, in any case (`TAG: …`, and `TAG Main`
+    or `TAG - X: y` as the export popup reads them; `nameStartsWithTag`). The
+    name is the batch's entry for that install and id; Bison's own name
+    (cached ten minutes) is read only when the entry's does not block and has
+    no `TAG: …` tag (no name, or a name of no client), so a lead with a row
+    for one client is never held up by Bison in another client's push. A name
+    that is needed and refused (401/403) fails the batch as every 401/403
+    does; any other failure retries the item. The item ends `skipped` with
+    `kept out for <TAG> (client_keep_out)` (or `kept out of campaign #<id> for
+    <TAG> (client_keep_out)`), or `sent` with the partial note when another
+    target took it. A kept-out target is never held at the cap, so no refill
+    or swap is made for it. The worker prints `keep-out list: checked per
+    target …` at start;
   - the worker's gather of a client's batch (filtered and selected ids): scope
     `client` rows of the batch's client are never gathered;
   - every selection that picks leads for a client before the push: the refill
     (`HELD_SQL`, `TRIMMED_SQL`, `newLeadsSql`, and the campaign each contact
-    goes to), the swap's `WAITING_NEW_SQL` (and its target; without it the swap
-    would take contacts out to make room for a lead the push then skips) and
-    its undo, the share step (decide's outcome `kept_out`; the settle drops the
-    share with note `kept_out`, never retried) and the database backfill's
-    decide (reason `kept_out`), the bounce re-push (skipped for
-    the client, held when only its target is kept out), `queue-repush.mts`,
-    promotion and client runs (dropped "on <TAG>'s keep-out list");
+    goes to, in both new-lead lanes), the swap's `WAITING_NEW_SQL` (and its
+    target; without it the swap would take contacts out to make room for a
+    lead the push then skips), the leads it counts as on their way (F: an open
+    promotion, client-run or swap push's lead kept out of its campaign makes no
+    room, whenever its row was added) and its undo, the share step (decide's
+    outcome `kept_out`; the settle drops the share with note `kept_out`, never
+    retried) and the database backfill's decide (reason `kept_out`), the bounce
+    re-push (skipped for the client, held when only its target is kept out),
+    `queue-repush.mts`, promotion and client runs (dropped "on <TAG>'s keep-out
+    list");
   - `POST /api/bison/push` (it can attach to any campaign): kept-out leads are
     left out and counted (`keptOut`); the campaign's client is read from its
-    name in Bison.
+    name in Bison, only when a lead has a scope `client` row.
 - **Never read as "no rows":** a failed read (the table missing included) sends
-  the worker's claimed leads back untouched and nothing is pushed until it can
-  be read; the scripts and routes stop with the error. So **apply 173 before
-  deploying this code**, and back the code out before dropping the table.
+  the worker's claimed leads back untouched (read right after the claim, before
+  anything else is worked for them) and puts a client's batch the gather took
+  back in the queue ungathered (never `error`), warned once a minute; nothing
+  is pushed until it can be read. The scripts and routes stop with the error.
+  So **apply 173 before deploying this code** (a push to main deploys every
+  service), and back the code out before dropping the table.
 - **Not covered:** ReplyRouter's own attach paths (its hard reset included:
   only its holds come back through our refill, which reads the list), manual
   uploads in Bison, and tools outside this repo. The counts (push-stats,
-  forecast, availability) do not read the list.
+  forecast, availability) do not read the list. A lead address we hold with
+  white space or capitals PostgreSQL's `lower(btrim())` does not normalize as
+  JavaScript does (a no-break space, say) is missed by the SQL selections and
+  stopped by the worker's per-target check only.
 - **Adding rows:** `node scripts/client-keep-out-add.mjs --tag=TAG
   --file=<removal log .jsonl: one {"id", "removed_at"} per line> --instance=<install>
   [--campaign=<id>] [--scope=client|campaign] [--reason=…] [--expect=<n>]`. A dry
   run (counts only: ids, mapped through `bison_leads`, distinct addresses, leads
   we hold, already on the list) unless `--apply`, which writes in one
   transaction (`ON CONFLICT DO NOTHING`) and rolls back unless every address is
-  on the list after. It refuses a non-local database without `--production`,
-  and an id our copy of Bison does not hold without `--allow-unmapped`. Each run
-  against production needs the user's go.
+  on the list after. The dry run works before 173 is applied (already on the
+  list: null, and `listTable` says why); `--apply` needs the table. It refuses
+  a database that is not local (its host as written and as pg connects, so a
+  `host=` parameter cannot point elsewhere) without `--production`, and an id
+  our copy of Bison does not hold, or holds with no address the list can keep
+  (empty, white space inside), without `--allow-unmapped`. Each run against
+  production needs the user's go.
 - **Removing rows:** `DELETE FROM client_keep_out WHERE client_tag = '<TAG>' AND
-  email = '<address>' [AND scope = …]`, with the user's go. The address can then
-  be pushed to that client again; the list keeps no history of lifted rows.
+  email = '<address>' [AND scope = …]`, with the user's go. Every push path
+  then takes the address for that client again; the list keeps no history of
+  lifted rows. Lifting a row does **not** undo what was decided while it stood:
+  share decide's `kept_out` rows (`lead_shares`, never applied) make the
+  database backfill count the lead as `already_shared` for that client for
+  good, so delete them too when the share and backfill should offer it again
+  (`DELETE FROM lead_shares WHERE receiver_tag = '<TAG>' AND outcome =
+  'kept_out' AND applied_at IS NULL AND lead_id IN (SELECT id FROM leads WHERE
+  lower(btrim(email)) = '<address>')`); a share whose push was dropped
+  `kept_out` stays dropped (never retried); a bounce re-push contact settled
+  `skipped` ("kept out for the client") is never looked at again; a promoted
+  contact or a client run's lead dropped "on <TAG>'s keep-out list" is not
+  taken again by those pushes (push it from Leads, Export).
 - **Tests:** `node scripts/test-client-keep-out.mjs` (local database only, 173
   applied, under the shared lock; made-up clients `ZZK1` to `ZZK9`, addresses at
   `example.test`, a made-up Bison; no network; about 20 s; `KO_PARTS=P,W,…` runs
-  only those parts): the pure rules, the migration's
-  keys and checks, the worker end to end (every batch kind and option, scope
-  client and campaign, ids repeating across installs, entries without a name,
-  the cap, retries, a failed read), every selection's statement, the scripts
-  that pick a campaign (refill preview, swap dry run, bounce re-push dry run,
-  queue-repush), the share decide and settle, promotion and client runs, the
-  push route, and the data script's dry run and apply.
+  only those parts): the pure rules (names `TAG: …` and `TAG …`), the
+  migration's keys and checks (white space too) and its guard (re-run inside a
+  transaction rolled back, so the shared `lead_shares` check is never
+  rewritten), the worker end to end (every batch kind and option, scope client
+  and campaign, ids repeating across installs, entries without a name, an
+  address in capitals, the cap, retries, a refused name, a failed read in the
+  push and the gather), every selection's statement, the scripts that pick a
+  campaign (refill preview in both new-lead lanes, swap dry run with its F and
+  its undo, bounce re-push dry run, queue-repush), the share decide and settle,
+  the push route (a failed read, no name read for scope `campaign` rows), and
+  the data script's dry run (also before 173) and apply.
+  `scripts/test-auto-push.mjs` (A8) and `scripts/test-client-runs.mjs` (M2)
+  push a kept-out lead end to end through promotion and client runs.
 
 ## 50K campaign cap, step 2: the trim (migration 145, 2026-12-04)
 

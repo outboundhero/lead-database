@@ -41,7 +41,7 @@ import { campaignsForLead, routeLead, staleScriptBatchReason } from "./lib/push-
 import { installRole } from "./lib/bison-groups.mjs";
 import { eligibilitySql, enqueueLeadCompanies, fitCheckOn, FIT_SKIP } from "./lib/enrich/fit-push.mjs";
 import { isSharePush } from "./lib/overlap-topup.mjs";
-import { planTarget, inSequenceElsewhere, attachBody, verifyForced, itemOutcome } from "./lib/push-attach.mjs";
+import { planTarget, inSequenceElsewhere, attachBody, verifyForced, itemOutcome, campaignTag } from "./lib/push-attach.mjs";
 import { keepOutEmail, keepOutVerdict, readKeepOut } from "./lib/keep-out.mjs";
 import { CAP_REASON, CapTracker, campaignTotal, capKey, readCapSettings } from "./lib/campaign-cap.mjs";
 import { RR_GATE_SQL, readRrSettings, rrConfig, rrReadiness, rrSkipReason, syncPass } from "./lib/replyrouter-lists.mjs";
@@ -818,7 +818,8 @@ async function gatherCycle() {
       // (scope 'campaign'), and any lead of a batch with no client or another
       // client's tag, is stopped per target at push time. Written out here, not
       // through keep-out.mjs: scripts/test-question-variables.mjs runs this
-      // function cut out of the file with only the names it already uses.
+      // function cut out of the file with only the names it already uses. A
+      // failed read puts the batch back in the queue (the catch below).
       if (batch.client_tag && rows.length) {
         const { rows: kept } = await pool.query(
           `select ko.email from client_keep_out ko
@@ -925,7 +926,22 @@ async function gatherCycle() {
     if (rowCount === 0) console.warn(`batch ${batch.id} was cancelled during gather`);
     else console.log(`batch ${batch.id}: gathered ${rows.length} item(s)`);
   } catch (e) {
-    await failBatch(batch.id, `gather failed: ${e instanceof Error ? e.message : String(e)}`);
+    const msg = e instanceof Error ? e.message : String(e);
+    // THE KEEP-OUT LIST unreadable (the table missing included): the batch is
+    // not failed but goes back to the queue ungathered (fenced on 'gathering'),
+    // and is gathered once the list can be read; nothing is pushed meanwhile
+    // (the push stage reads the list too). Items an earlier page wrote stay:
+    // the gather is idempotent. Re-tried each cycle; warned once a minute (by
+    // the list's own warning, which scripts/test-question-variables.mjs does
+    // not give the gather it cuts out of this file: console.warn there).
+    if (/client_keep_out/.test(msg)) {
+      await pool.query(`update push_batches set status = 'pending' where id = $1 and status = 'gathering'`, [batch.id]);
+      const why = `could not be read (${msg}): batch ${batch.id} went back to the queue ungathered; no push runs until it can be read`;
+      if (typeof keepOutLog === "function") keepOutLog(why);
+      else console.warn(`keep-out list: ${why}`);
+      return false;
+    }
+    await failBatch(batch.id, `gather failed: ${msg}`);
   }
   return true;
 }
@@ -1067,6 +1083,24 @@ async function pushCycle() {
     [[...new Set(items.map((i) => i.lead_id))]]
   );
   const leads = new Map(leadRows.map((l) => [l.id, l]));
+  // THE KEEP-OUT LIST (migration 173, scripts/lib/keep-out.mjs): every row of
+  // the claimed leads' addresses, any client, read once a cycle, right after
+  // the claim; processItem stops each target a row keeps its lead out of,
+  // before any Bison call for it. A read that fails (the table missing
+  // included: the list is never skipped) sends every claimed lead back to the
+  // queue untouched, as a ReplyRouter check that cannot read does, before the
+  // batches, the cap's campaign reads, the eligibility statements and the fit
+  // gate are worked for them, and nothing is pushed.
+  let keepOut;
+  try {
+    keepOut = await readKeepOut(pool, leadRows.map((l) => l.email));
+  } catch (e) {
+    await releaseItems(items, token);
+    keepOutLog(`could not be read (${e instanceof Error ? e.message : e}): ${items.length} lead(s) went back to the queue untouched; no push runs until it can be read`);
+    await sleep(POLL_MS); // they are claimed again next cycle: never spin on them
+    return false;
+  }
+  let keptOutLeads = 0; // leads kept out of at least one target this cycle (one log line at the end)
   // With the question variable a batch names (migration 139); read without it
   // until 139 is applied, when no batch can name one.
   const batchSql = (withVar) =>
@@ -1280,23 +1314,6 @@ async function pushCycle() {
     }
   }
 
-  // THE KEEP-OUT LIST (migration 173, scripts/lib/keep-out.mjs): every row of
-  // the claimed leads' addresses, any client, read once a cycle; processItem
-  // stops each target a row keeps its lead out of, before any Bison call for
-  // it. A read that fails (the table missing included: the list is never
-  // skipped) sends every claimed lead back to the queue untouched, as a
-  // ReplyRouter check that cannot read does, and nothing is pushed.
-  let keepOut;
-  try {
-    keepOut = await readKeepOut(pool, leadRows.map((l) => l.email));
-  } catch (e) {
-    await releaseItems(items, token);
-    keepOutLog(`could not be read (${e instanceof Error ? e.message : e}): ${items.length} lead(s) went back to the queue untouched; no push runs until it can be read`);
-    await sleep(POLL_MS); // they are claimed again next cycle: never spin on them
-    return false;
-  }
-  let keptOutLeads = 0; // leads kept out of at least one target this cycle (one log line at the end)
-
   // CONCURRENT, not serial. Each lead is mostly WAITING on Bison (a ~274ms
   // lookup, then a create), so one-at-a-time left the process idle for most of
   // every second. Items are independent — each write is fenced on its own claim
@@ -1465,14 +1482,18 @@ async function pushCycle() {
     // <TAG> (client_keep_out)"), whatever the batch's source, client tag (or
     // none) and options, a retry and a put-back included. A row blocks a
     // target when it is scope 'client' for the client the target campaign's
-    // name names or for the batch's client, or scope 'campaign' for that very
-    // campaign. The name is the batch's entry for the campaign, matched on
-    // install and id (ids repeat across installs); when that one does not
-    // block (no name, a name of no client or of another client), Bison's own
-    // name decides too (campaignInfo, cached ten minutes), so an untagged or
-    // other-client batch naming the client's campaign is caught. A kept-out
-    // target is never held at the cap: no hold, so no refill or swap for it.
-    // Bison's name not readable: the lead is tried again, sent nowhere now.
+    // name names ("TAG: …", or "TAG …" as the export popup reads it) or for
+    // the batch's client, or scope 'campaign' for that very campaign. The name
+    // is the batch's entry for the campaign, matched on install and id (ids
+    // repeat across installs). When that one does not block and cannot say
+    // whose campaign it is (no name, or a name with no "TAG: …" tag), Bison's
+    // own name decides (campaignInfo, cached ten minutes), so an untagged or
+    // other-client batch naming the client's campaign by id alone is caught.
+    // A name that gives a tag (another client's own campaign, say) needs no
+    // read: a lead with a row for one client is never held up by Bison in
+    // another client's push. A kept-out target is never held at the cap: no
+    // hold, so no refill or swap for it. Bison's name needed and not
+    // readable: the lead is tried again, sent nowhere now.
     const keptOut = new Set();
     const koRows = keepOut.get(keepOutEmail(lead.email)) ?? [];
     if (koRows.length) {
@@ -1482,8 +1503,9 @@ async function pushCycle() {
           const d = domainOf(t.instance_url);
           const target = { id: String(t.id), instance_url: d };
           const entry = allCampaigns.find((c) => c && c.id != null && String(c.id) === String(t.id) && domainOf(c.instance_url) === d);
-          let verdict = keepOutVerdict({ rows: koRows, target, targetName: entry?.name ?? null, batchTag: batch.client_tag });
-          const auth = verdict ? null : authFor(t.instance_url);
+          const entryName = typeof entry?.name === "string" && entry.name.trim() ? entry.name : null;
+          let verdict = keepOutVerdict({ rows: koRows, target, targetName: entryName, batchTag: batch.client_tag });
+          const auth = verdict || campaignTag(entryName) ? null : authFor(t.instance_url);
           if (auth) verdict = keepOutVerdict({ rows: koRows, target, targetName: (await campaignInfo(auth, t.id))?.name ?? null, batchTag: batch.client_tag });
           if (verdict) {
             keptOut.add(String(t.id));

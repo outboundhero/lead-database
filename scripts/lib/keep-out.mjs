@@ -9,10 +9,11 @@
 //     (scripts/push-worker.mjs, keepOutVerdict below): whatever the batch's
 //     source, client tag (or none) and push options. A target is blocked when
 //     a row of the lead's address is scope 'client' for the target campaign's
-//     client (the tag its name starts with) or for the batch's client, or
-//     scope 'campaign' for that very campaign (install and id: ids repeat
-//     across installs). The item ends 'skipped' (or 'sent' with the partial
-//     note) with the reason keepOutReason() writes;
+//     client (the tag its name starts with: "TAG: …", and "TAG …" as the
+//     export popup reads it) or for the batch's client, or scope 'campaign'
+//     for that very campaign (install and id: ids repeat across installs).
+//     The item ends 'skipped' (or 'sent' with the partial note) with the
+//     reason keepOutReason() writes;
 //   - the worker's gather of a client's batch, and every selection that picks
 //     leads for a client before the push (the refill, the swap, the share
 //     step, the bounce re-push, queue-repush, promotion and client runs):
@@ -20,11 +21,10 @@
 //     has picked the one campaign a lead goes to;
 //   - the synchronous push route (POST /api/bison/push).
 // A missing table, or any failed read, is never read as "no rows": the push
-// worker sends its claimed leads back untouched and the other callers stop.
+// worker sends its claimed leads back untouched, its gather puts the batch
+// back in the queue ungathered, and the other callers stop.
 // Rows are written by scripts/client-keep-out-add.mjs (dry run by default),
 // with the user's go; a row is lifted by deleting it.
-
-import { campaignTag } from "./push-attach.mjs";
 
 /** The table. */
 export const KEEP_OUT_TABLE = "client_keep_out";
@@ -78,16 +78,36 @@ export function keptOutForClient(rows, tag) {
 }
 
 /**
+ * Does this campaign name start with this client's tag, followed by a space,
+ * a colon or nothing, in any case ("TAG: …", "TAG Main", "TAG - X: y")? The
+ * export popup and the send preview count such a campaign as the client's
+ * (^TAG[\s:], send-to-bison-wizard.tsx and send-preview/route.ts), so the list
+ * does too, though campaignTag() reads only the "TAG: …" form. Pure.
+ *
+ * @param {unknown} name
+ * @param {unknown} tag
+ */
+export function nameStartsWithTag(name, tag) {
+  const t = keepOutTag(tag);
+  if (!t || typeof name !== "string") return false;
+  const n = name.trim().toUpperCase();
+  return n.startsWith(t) && (n.length === t.length || /[\s:]/.test(n[t.length]));
+}
+
+/**
  * Does the list keep this lead out of this target campaign? Pure.
  *   rows        the list's rows of the lead's address (any client, any scope)
  *   target      { id, instance_url }: the campaign, on its install (resolved:
  *               the push worker passes the install a campaign with none is
  *               pushed to)
- *   targetName  the campaign's name: its tag ("TAG: …", campaignTag) is the
- *               client it belongs to; null when not known
+ *   targetName  the campaign's name: the client whose tag it starts with
+ *               (nameStartsWithTag: "TAG: …", as campaignTag reads it, and
+ *               "TAG …", as the export popup does) is the client it belongs
+ *               to; null when not known
  *   batchTag    the batch's client tag (as stored, any case), or null
  * Blocked by a scope 'campaign' row for this install and id, else by a scope
  * 'client' row whose client is the campaign's (by its name) or the batch's.
+ * A name read wrongly as a client's only blocks more, never less.
  * Returns { row, reason } or null.
  *
  * @param {{ rows: any[] | null | undefined, target: { id: unknown, instance_url?: unknown } | null | undefined,
@@ -102,12 +122,11 @@ export function keepOutVerdict({ rows, target, targetName = null, batchTag = nul
     const row = list.find((r) => r.scope === "campaign" && String(r.campaign_id ?? "").trim() === id && keepOutInstall(r.instance_url) === install);
     if (row) return { row, reason: keepOutReason(row) };
   }
-  const tags = [campaignTag(typeof targetName === "string" ? targetName : null), keepOutTag(batchTag)].filter(Boolean);
-  for (const t of tags) {
-    const hit = keptOutForClient(list, t);
-    if (hit) return hit;
-  }
-  return null;
+  // The campaign's client by its name. Every "TAG: …" name campaignTag reads starts with that tag and then a space or
+  // a colon, so this one test covers it too.
+  const named = list.find((r) => (r.scope ?? "client") === "client" && nameStartsWithTag(targetName, r.client_tag));
+  if (named) return { row: named, reason: keepOutReason(named) };
+  return keptOutForClient(list, batchTag);
 }
 
 /**
