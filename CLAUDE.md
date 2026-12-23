@@ -13210,8 +13210,14 @@ path reads it (`scripts/lib/keep-out.mjs`).
   anything else is worked for them) and puts a client's batch the gather took
   back in the queue ungathered (never `error`), warned once a minute; nothing
   is pushed until it can be read. The scripts and routes stop with the error.
-  So **apply 173 before deploying this code** (a push to main deploys every
-  service), and back the code out before dropping the table.
+  So **apply 173 before deploying this code** (a push to main may deploy every
+  service: `.github/workflows/railway-deploy.yml`), and back the code out
+  before dropping the table.
+- **The migration** also widens `lead_shares.outcome` with `kept_out`. Its
+  guard applies nothing (RAISE) unless that check is 134's nine outcomes (or
+  already 173's ten) and no other check lists the outcomes, so a check another
+  change widened is never narrowed; read the check before applying (the
+  query is in the file's header).
 - **Not covered:** ReplyRouter's own attach paths (its hard reset included:
   only its holds come back through our refill, which reads the list), manual
   uploads in Bison, and tools outside this repo. The counts (push-stats,
