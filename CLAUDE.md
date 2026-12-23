@@ -10045,14 +10045,48 @@ write limit and the deploy order" below.
   sits beside a street record another row holds, when its own pass would change anything
   (`sweepBase`, counted as `why.base`: a base can change with no claim running, a deletion, a
   street's last passing row gone, the row whose website joined two streets gone, a website
-  made shared). That base look reads at most 5,000 records a sweep, in (client, key) order,
-  each sweep after the record where the last one stopped and back to the first after the end,
-  so every base is looked at in turn however many match; the worker process keeps where it
-  stopped, so a restart starts from the first (its read at production size after go 6 is not
-  measured yet). It runs on its own: a
-  look that fails (an error, the pool's 70 s query timeout) is logged, "duplicate rows: the
-  street rule's look at the bases failed (the other repairs were queued): <error>", and the
-  sweep's other repairs (takeovers, rechecks, splits) are queued all the same. The sweep
+  made shared). That base look walks at most 50,000 records a sweep (`BASES_WINDOW`, its
+  window), in (client, key) order on the records' primary key, each sweep after the record
+  where the last one stopped, and reads the bases of at most 5,000 of them that match: it
+  stops at whichever comes first and the next look starts after the last record it walked,
+  back to the first after the end, so every base is looked at in turn however many or few
+  match; the worker process keeps where it stopped, so a restart starts from the first. Each
+  record is tested on its own by index probes (K held by its holder; a street record of its
+  base held by its holder, or any for K itself; then its holder and its table), never a
+  client's records against each other: the look before the window (2026-12-22) was planned as
+  a hash semi join on the client alone, and after the backfill (about 323,000 records) it ran
+  past the pool's 70 s query timeout from 2026-12-21 17:10, its statements going on to the
+  pooler's 120 s on three backends. At production size (2026-12-22, one full cycle at the
+  defaults, read-only: 327,108 records, 22,070 of them matching, 6.7%) a cycle is 8 looks
+  (about 40 minutes); a look's walk takes about 1.3 s on the server, and the densest look
+  reads 2,499 bases, each of its two reads (`BASES_READ_SQL`, `BASES_MARKS_SQL`) taking
+  about 4 s. Each statement of the sweep runs in a
+  transaction of its own with `SET LOCAL statement_timeout = '60s'`
+  (`DUPLICATES_SWEEP_STATEMENT_TIMEOUT`, under the housekeeping pool's 70 s query timeout,
+  which only the client keeps), so the server stops a statement the worker gives up on; the
+  base look's statements share one read-only transaction, and the writes share one: the
+  requeue first and then the rechecks' clear (so the marks stay locked only for the clear),
+  written together or not at all, and where the next look starts moves only once they are
+  in (a sweep whose writes fail is logged, "sweeping duplicate rows: <error>", with neither
+  the requeue nor the clear written, the marks of deleted rows dropped before them in a
+  transaction of their own staying dropped, and the next sweep finds the same rows again).
+  The clear empties only a mark whose `recheck_at` is still the very one the sweep read (equal
+  to it as read, text to the microsecond), so a recheck written after that read is kept for
+  the next sweep, whatever wrote it (a claim, a reviewer's split through `requeueRows`) and
+  even when its transaction began before the read (`now()` is the transaction's start, so
+  that recheck can be older than the one read, and "no later than the one read" would empty
+  it); only a transaction begun in the very microsecond of the one that wrote the value read
+  would write that value again. This requeue-then-clear order can, rarely,
+  deadlock with a claim that locks its own mark and then requeues another row (the sweep
+  holding that row, waiting for the mark): PostgreSQL aborts one side, a sweep that loses is
+  logged as above and redone at the next sweep with where the next look starts kept, and a
+  claim that loses errors and is retried; the earlier order, the clear first, had the
+  mirror-image risk with `requeueRows`. The base look runs on its
+  own: a look that
+  fails (an error, its statement timeout) is logged, "duplicate rows: the street rule's look
+  at the bases failed (the other repairs were queued): <error>", leaves where the next look
+  starts as it was, and the sweep's other repairs (takeovers, rechecks, splits) are queued
+  all the same. The sweep
   drops the marks of deleted rows (every client). Held rows are never queued, and neither
   the sweep nor a takeover queues a row in error because of its own row's state, so nothing
   loops (the review of 12-17 found a takeover that queued the errored own row back, which
@@ -10435,7 +10469,18 @@ write limit and the deploy order" below.
   fails), a claim that changed nothing queueing no
   other duplicate while its own row is worked (a new duplicate's fresh mark counted), the
   sweep's base look moving on through the bases on a client of its own and a failed look
-  stopping none of the other repairs, a failed nudge undoing the claim, a marked duplicate
+  stopping none of the other repairs (C12p2 and C12p3: by its window when few match and by
+  its limit when many do, a cycle finding what the look before the window found on every
+  client of the C12 sections, each statement in a transaction of its own whose SET LOCAL
+  statement_timeout the server keeps, the requeue and then the rechecks' clear in one; a base
+  read the server stops keeping where the next look starts and queueing none of its holders,
+  a requeue or a clear it stops writing neither and keeping where the next look starts too;
+  a queued row's recheck, the sweep's only write, cleared alone; a recheck set after the
+  sweep read the mark kept for the next sweep, which queues the row; two marks read with
+  different rechecks in one clear, each compared with its own: both cleared, and one set
+  again after the read by a claim whose transaction began before it, its recheck older than
+  the one read, kept alone), a failed
+  nudge undoing the claim, a marked duplicate
   moved to another street of its town; C12s to C12z the website refinement: a second street
   on one website its duplicate and the note naming it, a third with another website its own
   company, two own rows glued and merged with the contacts following, the glue deleted and
@@ -10725,7 +10770,9 @@ instead of searching. The rule is `scripts/lib/enrich/search-ledger.mjs`, its wo
     from the company's own row (`enrich_contacts.company_row_id` and `moved_from`:
     `projectContact`, `followOwnRows`, stage 10) and relists (`relist`, `relistFreedKey`);
     the 60-second block's sweep queues rows (the street rule's base look among them, at most
-    5,000 bases a sweep, each after where the last one stopped), clears `recheck_at` and
+    50,000 records walked and 5,000 bases read a sweep, each after where the last one stopped;
+    each statement in a transaction of its own with SET LOCAL statement_timeout, the requeue
+    and the clear of `recheck_at` in one), clears `recheck_at` and
     drops the marks of deleted rows; the daily upkeep (looked at every 10
     minutes on a pool of its own, never in a draining run; tried again an hour after a
     failure) replaces `enrich_shared_sites` and its `shared_sites` stamp once a day, then

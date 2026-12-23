@@ -137,11 +137,21 @@
 // record another row holds: a base can change with no claim running (a
 // deletion, a street's last passing row gone, the row whose website joined two
 // streets gone, a website becoming shared), so every holder is queued when its
-// own pass would change anything (sweepBase). That look reads at most `limit`
-// records a sweep, in (client, key) order, each sweep after the record the last
-// one stopped at, back to the first once a look comes to the end: every base is
-// looked at in turn, however many match (a fixed first `limit` read again each
-// sweep would never reach the rest). A failed look is counted and the sweep's
+// own pass would change anything (sweepBase). That look walks the records in
+// (client, key) order on the records' primary key, each sweep after the record
+// the last one stopped at, at most `window` of them, and reads the bases of at
+// most `limit` that match; it stops at whichever comes first, and the next look
+// starts after the last record it walked (a match or not), back to the first
+// once a look comes to the end: every record, so every base, is looked at in
+// turn, however many match or how few (a fixed first `limit` read again each
+// sweep would never reach the rest). Each record is tested on its own by index
+// probes, so a look costs at most `window` records' probes and `limit` bases'
+// reads, never a client's records compared with each other. Each statement of
+// the sweep runs in a transaction of its own with SET LOCAL statement_timeout
+// under the pool's query timeout, but the base look's statements share one,
+// and so do the writes (the requeue, then the rechecks' clear: both or
+// neither), and where the next look starts moves only once the writes are in.
+// A failed look is counted and the sweep's
 // other repairs go on. Two single-street companies a website joins only once
 // it stops being shared (enrich_shared_sites' daily refresh) merge when one of
 // their rows is worked again. Held rows are never queued. A takeover queues the
@@ -200,6 +210,7 @@ import { companyKeyOf, isSplit, noKeyReason, noPlaceRange, parseCompanyKey } fro
 import { keyLists, resetKeyListsCache } from "./company-key-lists.mjs";
 import { baseCheck, baseSnapshot, decideBase, goneAnswerMoves, homeKeyOf, parseRecordKey, siteKeyOf, streetKey, streetNote, sweepBase } from "./company-street.mjs";
 import { bareDomain } from "./domain.mjs";
+import { inTx } from "../share/db.mjs";
 // C7's names, from its words module: search-ledger.mjs imports this module, so it can't be imported here.
 import { FIRST_SEARCH, GENERAL_SEARCH_KIND, SECOND_SEARCH } from "./search-ledger-words.mjs";
 
@@ -232,6 +243,19 @@ export const DUPLICATE_CHECK_UNFINISHED = "Not run: the duplicate check has not 
 export const duplicateGateNote = (/** @type {string | number} */ rowId) => `Not run: this row is a duplicate of row ${rowId}`;
 /** How often the worker's sweep looks at the marks (sweepCompanyDuplicates). */
 export const DUPLICATES_SWEEP_MS = 5 * 60_000;
+/**
+ * Each transaction of the sweep (one a statement, but the base look's and the writes') runs with SET LOCAL
+ * statement_timeout at this: under the housekeeping pool's 70 s query_timeout (enrich-worker.mjs), which only the client
+ * keeps, so the server stops a statement the worker gives up on rather than running it on to the pooler's own limit
+ * (2026-12-21/22: the street rule's base look ran each try for 120 s on three backends after the worker had given up at
+ * 70 s). Never a session SET: the pool is the transaction pooler's.
+ */
+export const DUPLICATES_SWEEP_STATEMENT_TIMEOUT = "60s";
+/**
+ * How many records one look of the sweep at the street rule's bases walks at most (sweepCompanyDuplicates' `window`),
+ * beside the `limit` of matching records whose bases it reads: a look's cost has a cap however few records match.
+ */
+export const BASES_WINDOW = 50_000;
 
 const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
 const msg = (e) => String(e?.message ?? e).slice(0, 300);
@@ -1112,9 +1136,10 @@ export function duplicateGate(cell) {
 // ── The sweep ───────────────────────────────────────────────────────────────
 
 // The marks of the clients on the switch that need their row worked again, in a table that has the column: one marked
-// recheck_at that is not running, or a done or waiting one whose own row changed.
+// recheck_at that is not running, or a done or waiting one whose own row changed. recheck_at as read, in text to the
+// microsecond (a Date keeps the millisecond only), for the clear's compare.
 const SWEEP = `
-  SELECT d.row_id::text AS row_id, x.run_status, d.recheck_at IS NOT NULL AS recheck,
+  SELECT d.row_id::text AS row_id, x.run_status, d.recheck_at IS NOT NULL AS recheck, d.recheck_at::text AS recheck_at,
          CASE WHEN r.row_id IS DISTINCT FROM d.holder_row_id THEN 'holder_changed'
               WHEN d.passes AND h.id IS NULL THEN 'holder_gone'
               WHEN d.passes AND h.run_status = 'error' THEN 'holder_error'
@@ -1162,33 +1187,51 @@ const SPLIT_ROWS = `
 // n1 or s1 base of the clients on the switch whose holder is done or waiting in a table with the column, when that holder
 // holds another record of the base (a company of two or more streets, an adopter, an alias: one that can split with no
 // claim running), or when it is the bare K beside a street record another row holds (one the company with no street can
-// merge into); after the record the last look stopped at ($4 the client, $5 the key: null for the first), in (client,
-// key) order. base: the record's base (a street key never holds "|"). $1 the clients, $2 the column, $3 how many.
+// merge into). One look walks the clients' records after the record the last look stopped at ($4 the client, $5 the
+// key: null for the first), in (client, key) order on the primary key, at most $6 of them (the window), and gives the
+// first $3 that match (hit) and, when the walk gets there, the window's last record (n = $6, a match or not): the walk
+// stops at the $3rd match or the window's last record, whichever comes first, and the next look starts after the last
+// row given. Each record is tested on its own, in this order, each test an index probe in a subquery inside one CASE
+// (so never turned into a join over all of a client's records: the semi join on the client alone, which compared every
+// record with every record of its client, ran past the pool's query timeout from 2026-12-21, after the backfill): K
+// held by the record's holder (one key), a street record of K held by the holder, or any for K itself (the range
+// [K|a, K|b) of the primary key), then the holder (enrich_rows' primary key) and its table's column. base: the
+// record's base (a street key never holds "|"). $1 the clients, $2 the column, $3 how many matches.
 const BASES = `
-  SELECT r.client_tag, r.key, b.base
-    FROM enrich_company_records r
-    JOIN enrich_rows x ON x.id = r.row_id AND x.run_status IN ('done', 'waiting')
-    CROSS JOIN LATERAL (
-      SELECT CASE WHEN r.key ~ '^(n1|s1)\\|[^|]+\\|[^|]+\\|[^|]+\\|a[^|]+$' THEN regexp_replace(r.key, '\\|a[^|]+$', '') ELSE r.key END AS base
-    ) b
-   WHERE r.client_tag = ANY($1::text[])
-     AND ($4::text IS NULL OR (r.client_tag, r.key) > ($4::text, $5::text))
-     AND r.key ~ '^(n1|s1)\\|[^|]+\\|[^|]+\\|[^|]+(\\|a[^|]+)?$'
-     AND EXISTS (SELECT 1 FROM enrich_company_records s
-                  WHERE s.client_tag = r.client_tag AND s.key <> r.key
-                    AND (s.key = b.base OR (s.key >= (b.base || '|a') AND s.key < (b.base || '|b')))
-                    AND (s.row_id = r.row_id OR (r.key = b.base AND s.row_id <> r.row_id)))
-     AND EXISTS (SELECT 1 FROM enrich_columns c WHERE c.table_id = x.table_id AND c.key = $2::text)
-   ORDER BY r.client_tag, r.key
+  SELECT w.client_tag, w.key, w.base, w.hit, w.n
+    FROM (
+      SELECT r.client_tag, r.key, b.base, row_number() OVER (ORDER BY r.client_tag, r.key) AS n,
+             CASE WHEN r.key !~ '^(n1|s1)\\|[^|]+\\|[^|]+\\|[^|]+(\\|a[^|]+)?$' THEN false
+                  WHEN NOT EXISTS (SELECT 1 FROM enrich_company_records s
+                                    WHERE s.client_tag = r.client_tag AND s.key = b.base AND s.key <> r.key AND s.row_id = r.row_id)
+                   AND NOT EXISTS (SELECT 1 FROM enrich_company_records s
+                                    WHERE s.client_tag = r.client_tag AND s.key >= (b.base || '|a') AND s.key < (b.base || '|b')
+                                      AND s.key <> r.key AND (s.row_id = r.row_id OR r.key = b.base)) THEN false
+                  ELSE coalesce((SELECT x.run_status IN ('done', 'waiting')
+                                        AND EXISTS (SELECT 1 FROM enrich_columns c WHERE c.table_id = x.table_id AND c.key = $2::text)
+                                   FROM enrich_rows x WHERE x.id = r.row_id), false)
+             END AS hit
+        FROM enrich_company_records r
+        CROSS JOIN LATERAL (
+          SELECT CASE WHEN r.key ~ '^(n1|s1)\\|[^|]+\\|[^|]+\\|[^|]+\\|a[^|]+$' THEN regexp_replace(r.key, '\\|a[^|]+$', '') ELSE r.key END AS base
+        ) b
+       WHERE r.client_tag = ANY($1::text[])
+         AND (r.client_tag, r.key) > (coalesce($4::text, ''), coalesce($5::text, ''))
+       ORDER BY r.client_tag, r.key
+       LIMIT $6::int
+    ) w
+   WHERE w.hit OR w.n = $6::int
+   ORDER BY w.client_tag, w.key
    LIMIT $3`;
 
 /** The two general email searches' columns (C7), whose answers a split can make another company's. */
 const SEARCH_COLUMNS = [FIRST_SEARCH, SECOND_SEARCH];
 
 /**
- * Where the sweep's base look stopped (this process's: a restart starts from the first): the last record it read, so
- * the next look reads the records after it and every base is looked at in turn however many match BASES (a fixed first
- * `limit` read on every sweep would never reach the rest). Null: from the first.
+ * Where the sweep's base look stopped (this process's: a restart starts from the first): the last record it walked (the
+ * `limit`th match, or the window's last record), so the next look walks the records after it and every base is looked
+ * at in turn however many or few match BASES (a fixed first `limit` read on every sweep would never reach the rest).
+ * Null: from the first.
  * @type {{ tag: string, key: string } | null}
  */
 let basesAfter = null;
@@ -1203,31 +1246,32 @@ export function resetSweepBasesState() {
 
 /**
  * The sweep's look at the street rule's bases (BASES): every holder that is done or waiting is queued when its own pass
- * would change anything (sweepBase: the base changed with no claim running). Reads at most `limit` records, after where
- * the last look stopped (basesAfter), and each of their bases once (BASES_READ_SQL, BASES_MARKS_SQL: as the claim reads
- * a base). Returns the holders to queue, and how many bases it looked at.
+ * would change anything (sweepBase: the base changed with no claim running). Walks at most `window` records after
+ * `after` (where the last look stopped), reads the bases of at most `limit` of them that match, each base once
+ * (BASES_READ_SQL, BASES_MARKS_SQL: as the claim reads a base), and says where the next look starts: after the last
+ * record it walked, or from the first (null) when it came to the end. Returns the holders to queue and how many bases
+ * it looked at; the caller moves the cursor (basesAfter) only once the look's transaction is over and the sweep's writes
+ * are in, so a failed look, or a look whose holders failed to be queued, is tried again from where it was.
  *
- * @param {Db} db
- * @param {{ tags: string[], limit: number }} p
- * @returns {Promise<{ holders: string[], looked: number }>}
+ * @param {Db} db  a client, inside the look's transaction
+ * @param {{ tags: string[], limit: number, window: number, after: { tag: string, key: string } | null, lists: KeyLists | null }} p
+ * @returns {Promise<{ holders: string[], looked: number, next: { tag: string, key: string } | null }>}
  */
-async function basesToQueue(db, { tags, limit }) {
-  const lim = Math.max(1, limit);
-  const after = basesAfter;
-  const { rows: found } = await db.query(BASES, [tags, DUPLICATE_COLUMN, lim, after?.tag ?? null, after?.key ?? null]);
-  // The next look starts after the last record of this one; a look that came to the end (fewer than its limit) starts the
-  // next from the first. Moved only once this look is read: a failed look is tried again from where it was.
-  const last = found[found.length - 1];
-  const next = found.length >= lim ? { tag: String(last.client_tag), key: String(last.key) } : null;
-  if (!found.length) {
-    basesAfter = next;
-    return { holders: [], looked: 0 };
-  }
+async function basesToQueue(db, { tags, limit, window, after, lists }) {
+  const lim = Math.max(1, Math.floor(limit));
+  const win = Math.max(1, Math.floor(window));
+  const { rows } = await db.query(BASES, [tags, DUPLICATE_COLUMN, lim, after?.tag ?? null, after?.key ?? null, win]);
+  // The walk stopped at the last row given when it found `limit` rows or reached the window's last record (n = win), so
+  // the next look starts after it; a walk that came to the end of the records before either starts the next from the
+  // first.
+  const last = rows[rows.length - 1];
+  const next = last && (rows.length >= lim || Number(last.n) >= win) ? { tag: String(last.client_tag), key: String(last.key) } : null;
+  const found = rows.filter((r) => r.hit === true);
+  if (!found.length) return { holders: [], looked: 0, next };
   /** @type {Map<string, { tag: string, base: string }>} */
   const bases = new Map();
   for (const r of found) bases.set(baseId(r.client_tag, r.base), { tag: String(r.client_tag), base: String(r.base) });
-  const snaps = await readBaseSnapshots(db, [...bases.values()], { lists: await keyLists(db) });
-  basesAfter = next;
+  const snaps = await readBaseSnapshots(db, [...bases.values()], { lists });
   /** @type {string[]} */
   const out = [];
   for (const [id, snap] of snaps) {
@@ -1240,7 +1284,7 @@ async function basesToQueue(db, { tags, limit }) {
     }
     out.push(...look.holders);
   }
-  return { holders: [...new Set(out)], looked: bases.size };
+  return { holders: [...new Set(out)], looked: bases.size, next };
 }
 
 /**
@@ -1248,7 +1292,8 @@ async function basesToQueue(db, { tags, limit }) {
  * clients on the duplicate check, so no company is left without a worked or
  * listed row (fix a). It queues:
  *   - a duplicate marked recheck_at (its own row changed while it ran), once
- *     it is not running (an error row too, once); the mark is cleared;
+ *     it is not running (an error row too, once); the mark is cleared, unless
+ *     it was set again after the sweep read it (kept for the next sweep);
  *   - a done or waiting duplicate whose own row no longer holds its key;
  *   - a done or waiting duplicate that passes, whose own row was deleted or is
  *     parked in error (or, on an older record, doesn't pass): it takes over;
@@ -1260,40 +1305,60 @@ async function basesToQueue(db, { tags, limit }) {
  *     another row holds, when its own pass would change anything (why.base:
  *     a base changed with no claim running, a deletion, a street's last
  *     passing row gone, the row whose website joined two streets gone, a
- *     website become shared): at most `limit` records a sweep, each sweep
- *     after the record the last one stopped at (bases: how many bases it
- *     looked at). A look that fails (an error, the pool's query timeout) is
- *     counted (baseError) and queues nothing: the repairs above are queued
- *     all the same;
+ *     website become shared): each sweep walks at most `window` records
+ *     after the record the last one stopped at and reads the bases of at
+ *     most `limit` that match (bases: how many bases it looked at). A look
+ *     that fails (an error, its statement timeout) is counted (baseError),
+ *     queues nothing and leaves where the next look starts as it was: the
+ *     repairs above are queued all the same;
  * and drops the marks of rows that are gone, for every client. Neither the
  * sweep nor a takeover queues a row parked in error because of its own row's
  * state (the sweep queues one only for a recheck_at mark, once), so a company
  * whose paid steps keep failing never moves back and forth between its rows:
- * nothing loops.
+ * nothing loops. Each statement runs in a transaction of its own (the reads
+ * read-only, the base look's in one) on a client of the pool, with SET LOCAL
+ * statement_timeout (statementTimeout, DUPLICATES_SWEEP_STATEMENT_TIMEOUT),
+ * so the server stops one the worker gives up on; but the writes share one:
+ * the requeue and then the rechecks' clear, written together or not at all,
+ * and where the next base look starts moves only once they are in. A sweep
+ * whose writes fail throws with neither the requeue nor the clear written
+ * (the marks of deleted rows, dropped first in a transaction of their own,
+ * stay dropped) and that start kept, so the next sweep finds the same rows
+ * again.
  *
- * @param {Db} db
- * @param {{ settings: { company_pipeline?: { duplicates?: { enabled?: boolean, tags?: string[] } } } | null, limit?: number }} opts
+ * @param {Db & { connect: () => Promise<Db & { release: (err?: unknown) => void }> }} db  a pool
+ * @param {{ settings: { company_pipeline?: { duplicates?: { enabled?: boolean, tags?: string[] } } } | null, limit?: number,
+ *   window?: number, statementTimeout?: string }} opts
  * @returns {Promise<{ queued: number, cleared: number, gone: number, split: number, why: Record<string, number>, bases: number,
  *   baseError: string | null }>}
  */
-export async function sweepCompanyDuplicates(db, { settings, limit = 5000 }) {
+export async function sweepCompanyDuplicates(db, { settings, limit = 5000, window = BASES_WINDOW, statementTimeout = DUPLICATES_SWEEP_STATEMENT_TIMEOUT }) {
+  if (typeof db?.connect !== "function") throw new TypeError("the duplicates' sweep needs a pool: each statement runs in a transaction of its own");
+  /** One statement, the base look or the writes, in a transaction of its own on a client of the pool, with the timeout. */
+  const tx = (/** @type {(c: Db) => Promise<any>} */ fn, readOnly = false) => inTx(/** @type {any} */ (db), fn, { timeout: statementTimeout, readOnly });
   const dup = settings?.company_pipeline?.duplicates;
   const tags = dup?.enabled === true && Array.isArray(dup.tags) ? [...new Set(dup.tags.map(tagOf).filter(Boolean))] : [];
-  const g = await db.query(`DELETE FROM enrich_company_duplicates d WHERE NOT EXISTS (SELECT 1 FROM enrich_rows x WHERE x.id = d.row_id)`);
+  const g = await tx((c) => c.query(`DELETE FROM enrich_company_duplicates d WHERE NOT EXISTS (SELECT 1 FROM enrich_rows x WHERE x.id = d.row_id)`));
   const out = {
     queued: 0, cleared: 0, gone: g.rowCount ?? 0, split: 0, why: /** @type {Record<string, number>} */ ({}), bases: 0,
     baseError: /** @type {string | null} */ (null),
   };
   if (!tags.length) return out;
-  const { rows } = await db.query(SWEEP, [tags, DUPLICATE_COLUMN, Math.max(1, limit)]);
+  const { rows } = await tx((c) => c.query(SWEEP, [tags, DUPLICATE_COLUMN, Math.max(1, limit)]), true);
   /** @type {Set<string>} */
   const queue = new Set();
   /** @type {string[]} */
   const clear = [];
+  /**
+   * The recheck_at each mark of `clear` was read with (text, to the microsecond), in the same order.
+   * @type {string[]}
+   */
+  const clearAt = [];
   for (const r of rows) {
     if (r.recheck && r.run_status !== "running") {
       // One look each: a queued or held row runs the step when it is worked; done, waiting and error rows are queued.
       clear.push(r.row_id);
+      clearAt.push(r.recheck_at);
       if (["done", "waiting", "error"].includes(r.run_status)) {
         queue.add(r.row_id);
         out.why.recheck = (out.why.recheck ?? 0) + 1;
@@ -1305,15 +1370,24 @@ export async function sweepCompanyDuplicates(db, { settings, limit = 5000 }) {
       out.why[r.why] = (out.why[r.why] ?? 0) + 1;
     }
   }
-  const { rows: split } = await db.query(SPLIT_ROWS, [tags, DUPLICATE_COLUMN, SEARCH_COLUMNS]);
+  const { rows: split } = await tx((c) => c.query(SPLIT_ROWS, [tags, DUPLICATE_COLUMN, SEARCH_COLUMNS]), true);
   for (const r of split) {
     if (!queue.has(r.row_id)) out.split++;
     queue.add(r.row_id);
   }
-  // The street rule's base look on its own: a failed one (an error, the pool's query timeout) never stops the repairs
-  // above (takeovers, rechecks, splits), which are queued below all the same.
+  // The street rule's base look on its own, in one read-only transaction (BASES, then the bases' reads): a failed one (an
+  // error, its statement timeout) never stops the repairs above (takeovers, rechecks, splits), which are queued below all
+  // the same. The lists are read first, on the pool, as a claim reads them (keyLists keeps them a while).
+  /**
+   * Where the next look starts, put in basesAfter only once the writes below are in; undefined after a failed look,
+   * which leaves basesAfter as it was.
+   * @type {{ tag: string, key: string } | null | undefined}
+   */
+  let next;
   try {
-    const look = await basesToQueue(db, { tags, limit });
+    const lists = await keyLists(db);
+    const look = await tx((c) => basesToQueue(c, { tags, limit, window, after: basesAfter, lists }), true);
+    next = look.next;
     out.bases = look.looked;
     for (const holder of look.holders) {
       if (queue.has(holder)) continue;
@@ -1323,18 +1397,43 @@ export async function sweepCompanyDuplicates(db, { settings, limit = 5000 }) {
   } catch (e) {
     out.baseError = msg(e);
   }
-  if (clear.length) {
-    const c = await db.query(`UPDATE enrich_company_duplicates SET recheck_at = NULL WHERE row_id = ANY($1::bigint[]) AND recheck_at IS NOT NULL`, [clear]);
-    out.cleared = c.rowCount ?? 0;
-  }
-  if (queue.size) {
-    const { rows: [q] } = await db.query(
-      `WITH q AS (UPDATE enrich_rows SET ${REQUEUE} WHERE id = ANY($1::bigint[]) AND run_status IN ('done', 'waiting', 'error') RETURNING 1)
+  // The writes in one transaction, the requeue first and then the rechecks' clear (so the marks stay locked only for the
+  // clear's moment): the requeue and the clear are written together or not at all (a requeue the server stops at the
+  // statement timeout clears no recheck, a clear it stops undoes the requeue), and where the next look starts moves only
+  // once they are in (a failed write loses none of the holders a look found). The clear empties only a mark whose
+  // recheck_at is still the very one SWEEP read (equal to it as read, text to the microsecond), so a recheck written
+  // after that read stays for the next sweep, whatever wrote it (a claim, a reviewer's split through requeueRows) and
+  // even when its transaction began before the read (now() is the transaction's start, so that recheck can be older
+  // than the one read, and "at most the one read" would empty it); only a transaction begun in the very microsecond of
+  // the one that wrote the value read would write that value again. A failure throws with neither of the two written
+  // (the marks of deleted rows were dropped above, in a transaction of their own): the next sweep finds the same rows
+  // again. This order can, rarely, deadlock with a claim that locks its own mark and then requeues another row (the
+  // sweep holding that row, waiting for the mark): PostgreSQL aborts one side, a sweep that loses is logged and redone
+  // at the next sweep with where the next look starts kept, and a claim that loses errors and is retried; the earlier
+  // order, the clear first, had the mirror-image risk with requeueRows.
+  if (clear.length || queue.size) {
+    const w = await tx(async (c) => {
+      const rq = queue.size
+        ? await c.query(
+          `WITH q AS (UPDATE enrich_rows SET ${REQUEUE} WHERE id = ANY($1::bigint[]) AND run_status IN ('done', 'waiting', 'error') RETURNING 1)
        SELECT count(*)::int AS n FROM q`,
-      [[...queue]]
-    );
-    out.queued = q.n;
+          [[...queue]]
+        )
+        : null;
+      const cl = clear.length
+        ? await c.query(
+          `UPDATE enrich_company_duplicates d SET recheck_at = NULL
+             FROM unnest($1::bigint[], $2::timestamptz[]) AS r(row_id, read_at)
+            WHERE d.row_id = r.row_id AND d.recheck_at = r.read_at`,
+          [clear, clearAt]
+        )
+        : null;
+      return { cleared: cl?.rowCount ?? 0, queued: rq?.rows[0].n ?? 0 };
+    });
+    out.cleared = w.cleared;
+    out.queued = w.queued;
   }
+  if (next !== undefined) basesAfter = next;
   return out;
 }
 

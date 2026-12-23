@@ -55,7 +55,15 @@
 //      mark in step; a placed row's mark kept when its office step fails); a claim that changed
 //      nothing queues no other duplicate while its own row is worked (a new duplicate's fresh mark counted); the sweep's
 //      base look moving on through the bases on a client of its own (PVTEST_F), a failed look stopping none of the
-//      other repairs; a failed nudge undoing the claim, the retry nudging; a marked duplicate moved to another street of
+//      other repairs; C12p2-C12p3 the look's window (2026-12-22, PVTEST_G: moving on by its window when few match and
+//      by its limit when many do, a cycle finding what the look before the window found on every C12 client, each
+//      statement of the sweep in a transaction of its own whose SET LOCAL statement_timeout the server keeps, the
+//      requeue and then the rechecks' clear in one; a base read, a requeue or a clear the server stops queueing nothing,
+//      clearing no recheck and keeping where the next look starts, the next sweep finding the same rows; a queued row's
+//      recheck, the only write, cleared alone; a recheck set after the sweep read the mark kept for the next sweep; two
+//      marks read with different rechecks in one clear, each compared with its own: both cleared, and one set again after
+//      the read by a claim whose transaction began before it, its recheck older than the one read, kept alone); a
+//      failed nudge undoing the claim, the retry nudging; a marked duplicate moved to another street of
 //      its town; C12s-C12z the website refinement (streets whose rows share a website of their own are one company: a
 //      second street's row its duplicate, paying nothing, the note naming the website; a third street with another
 //      website its own company; two own rows glued by a row and merged, the contacts following; the glue deleted and the
@@ -126,8 +134,8 @@ import { ACTIONS } from "./lib/enrich/actions.mjs";
 import { companyKeyOf, keyName } from "./lib/enrich/company-key.mjs";
 import { resetKeyListsCache, SHARED_SITES_STAMP_KEY } from "./lib/enrich/company-key-lists.mjs";
 import {
-  addCompanySplit, BASE_LOCK_SPACE, BASE_ROW_MARK, DUPLICATE_CHECK_UNFINISHED, duplicateGate, removeCompanySplit, resetSweepBasesState, STREET_INPUT_MISSING,
-  sweepBasesState, sweepCompanyDuplicates,
+  addCompanySplit, BASE_LOCK_SPACE, BASE_ROW_MARK, BASES_MARKS_SQL, BASES_READ_SQL, DUPLICATE_CHECK_UNFINISHED, DUPLICATE_COLUMN, DUPLICATES_SWEEP_STATEMENT_TIMEOUT,
+  duplicateGate, removeCompanySplit, resetSweepBasesState, STREET_INPUT_MISSING, sweepBasesState, sweepCompanyDuplicates,
 } from "./lib/enrich/company-records.mjs";
 import { homeKeyOf, streetKey } from "./lib/enrich/company-street.mjs";
 import { companySummaryV2, DUPLICATE_ROW_OUTCOME } from "./lib/enrich/project-company.mjs";
@@ -174,6 +182,7 @@ const Q = tag("Q"); // people on, AI searches off
 const D = tag("D"); // C12: duplicate rows, Springfield and Peoria, "pvexcludeme" excluded
 const E = tag("E"); // C12: duplicate rows, the whole of Illinois (a row with no city can pass)
 const F = tag("F"); // C12p: the sweep's look at the bases, on a client of its own (Springfield and Peoria)
+const G = tag("G"); // C12p2: the look's window and the sweep's transactions, on a client of its own (Springfield and Peoria)
 const H = tag("H"); // H: the C6 scripts, Springfield and Peoria, "pvhexclude" excluded
 const KINDS_CLIENT = tag("KINDS"); // H5: the recompile's --kinds, Springfield
 const S = tag("S"); // C13: the 3-month general email rule with the duplicate check off, Springfield and Peoria
@@ -1465,6 +1474,28 @@ const setInput = (rowId, key, value) =>
 /** Every provider call a pass made (the free Reoon balance read aside). */
 const paidCalls = (w) => Object.entries(w.paid).filter(([k]) => k !== "balance").reduce((n, [, v]) => n + v, 0);
 const own = (cell) => cell?.status === "empty" && /company's own row/.test(cell.note ?? "");
+/**
+ * The sweep's base look before its window (company-records.mjs BASES until 2026-12-22: one EXISTS over the client's
+ * records, which the planner made a hash semi join on the client alone), kept as the reference a cycle of the window's
+ * looks must agree with (C12p2, C12p3). $1 the clients, $2 the column, $3 how many, $4 and $5 the record after which.
+ */
+const BASES_BEFORE_WINDOW = `
+  SELECT r.client_tag, r.key, b.base
+    FROM enrich_company_records r
+    JOIN enrich_rows x ON x.id = r.row_id AND x.run_status IN ('done', 'waiting')
+    CROSS JOIN LATERAL (
+      SELECT CASE WHEN r.key ~ '^(n1|s1)\\|[^|]+\\|[^|]+\\|[^|]+\\|a[^|]+$' THEN regexp_replace(r.key, '\\|a[^|]+$', '') ELSE r.key END AS base
+    ) b
+   WHERE r.client_tag = ANY($1::text[])
+     AND ($4::text IS NULL OR (r.client_tag, r.key) > ($4::text, $5::text))
+     AND r.key ~ '^(n1|s1)\\|[^|]+\\|[^|]+\\|[^|]+(\\|a[^|]+)?$'
+     AND EXISTS (SELECT 1 FROM enrich_company_records s
+                  WHERE s.client_tag = r.client_tag AND s.key <> r.key
+                    AND (s.key = b.base OR (s.key >= (b.base || '|a') AND s.key < (b.base || '|b')))
+                    AND (s.row_id = r.row_id OR (r.key = b.base AND s.row_id <> r.row_id)))
+     AND EXISTS (SELECT 1 FROM enrich_columns c WHERE c.table_id = x.table_id AND c.key = $2::text)
+   ORDER BY r.client_tag, r.key
+   LIMIT $3`;
 
 async function partC12() {
   // The shared sites' list must be loaded for the no-name and no-place keys: a stamp for the run when there is none.
@@ -2284,6 +2315,8 @@ async function partC12() {
     JSON.stringify({ bl5, at5, bl6, after: sweepBasesState().after }));
   resetSweepBasesState();
 
+  await partC12Window();
+
   section("C12q. The nudge of a no-place holder runs inside the claim's transaction: a nudge that fails fails the claim, which is tried again whole and nudges (the review's E7)");
   const nzCo = company("dpnudge", "Acme Nudge Dental", { hq: NO_CITY });
   plan("C31", nzCo, { company_emails_found: "N/A" });
@@ -2347,6 +2380,425 @@ async function partC12() {
     JSON.stringify({ cell: mv3.cell("duplicate_of"), paid: mv3.paid }));
 
   await partC12Website(paidCells);
+  await partC12WindowAll();
+}
+
+/**
+ * C12p2: the sweep's base look by its window (2026-12-22), and the sweep's statements each in a transaction of its own
+ * with SET LOCAL statement_timeout (the writes in one), on a client of its own (PVTEST_G).
+ */
+async function partC12Window() {
+  section("C12p2. The look's window (2026-12-22): a look walks at most `window` records after where the last one stopped and reads the bases of at most `limit` that match, moving on by the window when few or none match and by the limit when many do, back to the first after the end, so every base is looked at in turn and a cycle finds what the look before the window found; each statement of the sweep runs in a transaction of its own with SET LOCAL statement_timeout, so the server stops one the worker gives up on; the requeue and then the rechecks' clear run in one, and where the next look starts moves only once they are in, so a base read, a requeue or a clear the server stops loses nothing; the clear leaves a recheck set after the sweep read the mark, each mark compared with the recheck_at it was itself read with");
+  await addClient(G, { places: [IL("Springfield"), IL("Peoria")] });
+  resetClientChecks();
+  const cpG = BASE_ROWS.find((r) => r.key === "company_pipeline")?.value ?? {};
+  const SGWIN = settingsWith({ spend_caps: HIGH_CAPS, company_pipeline: { ...cpG, duplicates: { enabled: true, tags: [G] } } });
+  const threeOn = async (/** @type {string} */ slug, /** @type {string} */ name) => {
+    const a = company(`${slug}a`, name);
+    plan("C31", a, { company_emails_found: "N/A" });
+    const A1 = await runCompany(G, a, { settings: SGWIN });
+    const B1 = await runCompany(G, company(`${slug}b`, name, { hq: OAK }), { settings: SGWIN });
+    const L1 = await runCompany(G, company(`${slug}l`, name, { hq: NO_STREET }), { settings: SGWIN });
+    return { A: A1.rowId, B: B1.rowId, L: L1.rowId, co: a, ok: own(A1.cells.duplicate_of) && own(B1.cells.duplicate_of) && own(L1.cells.duplicate_of) };
+  };
+  const wx = await threeOn("dpwina", "Acme Window A Dental"); // X: K held by its company with no street beside two street records
+  const wy = await threeOn("dpwinb", "Acme Window B Dental"); // Y: the same
+  // Z: a row with no street first (K), then the name's one street: adopted, so the row with no street holds K and the
+  // street's record (two records of one holder: both match).
+  const wzCo = company("dpwincl", "Acme Window C Dental", { hq: NO_STREET });
+  plan("C31", wzCo, { company_emails_found: "N/A" });
+  const WZL = await runCompany(G, wzCo, { settings: SGWIN });
+  const WZA = await runCompany(G, company("dpwinca", "Acme Window C Dental"), { settings: SGWIN });
+  const byKey = (/** @type {string} */ a, /** @type {string} */ b) => (a < b ? -1 : a > b ? 1 : 0);
+  const wantKeys = [keyOf(wx.co), recKey(wx.co, MAIN_ST), recKey(wx.co, OAK_ST), keyOf(wy.co), recKey(wy.co, MAIN_ST), recKey(wy.co, OAK_ST), keyOf(wzCo), recKey(wzCo, MAIN_ST)].sort(byKey);
+  const gRecs = (await all(`SELECT key FROM enrich_company_records WHERE client_tag = $1 ORDER BY key`, [G])).map((r) => r.key);
+  // The look before the window, as it read the records (BASES_BEFORE_WINDOW): K beside street records, and Z's two
+  // records (one holder holding both).
+  const gRef = (await all(BASES_BEFORE_WINDOW, [[G], DUPLICATE_COLUMN, 1_000_000, null, null])).map((r) => r.key);
+  const wantHits = [keyOf(wx.co), keyOf(wy.co), keyOf(wzCo), recKey(wzCo, MAIN_ST)].sort(byKey);
+  check("(setup) a client of its own with 8 records in 3 bases, in (client, key) order: X and Y three each (K and two streets) and Z two (K and its street, both held by the row with no street that adopted the street's row); the look before the window finds X's K, Y's K and both of Z's",
+    wx.ok && wy.ok && own(WZL.cells.duplicate_of) && WZA.cells.duplicate_of?.value?.row_id === WZL.rowId &&
+      JSON.stringify(gRecs) === JSON.stringify(wantKeys) && JSON.stringify(gRef) === JSON.stringify(wantHits),
+    JSON.stringify({ gRecs, gRef, z: WZA.cells.duplicate_of }));
+  const posOf = (/** @type {string} */ k) => gRecs.indexOf(k);
+  /** The rows each look's walk gave (BASES), and each sweep's bases, base queues, error and where the next look starts. */
+  const lookRows = /** @type {any[][]} */ ([]);
+  const recording = wrappedDb((q) => async (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) => {
+    const r = await q(sql, params);
+    if (/row_number\(\) OVER/.test(sql)) lookRows.push(r.rows);
+    return r;
+  });
+  const cycle = async (/** @type {number} */ looks, /** @type {{ limit?: number, window?: number }} */ opts) => {
+    resetSweepBasesState();
+    lookRows.length = 0;
+    const out = [];
+    for (let i = 0; i < looks; i++) {
+      const s = await sweepCompanyDuplicates(recording, { settings: SGWIN, ...opts });
+      const after = sweepBasesState().after;
+      out.push({ bases: s.bases, base: s.why.base ?? 0, error: s.baseError, at: after ? (after.tag === G ? posOf(after.key) : `other:${after.tag}`) : null });
+    }
+    const hits = lookRows.flat().filter((r) => r.hit === true).map((r) => r.key);
+    return { out, hits, given: lookRows.map((rows) => rows.length) };
+  };
+  // Window 2: [X.K, X.a] [X.a, Y.K] [Y.a, Y.a] [Z.K, Z.a] [] and then from the first again.
+  const w2 = await cycle(6, { window: 2 });
+  const w2First = w2.hits.slice(0, 4);
+  check("window 2: each look walks 2 records; the first reads X (its window's last record no match: the next look starts after it), the second Y, the third none and still moves on by its window, the fourth Z (both its records, one base), the fifth finds the end and the sixth starts from the first; the cycle's matches are the look before the window's, each once, in order",
+    JSON.stringify(w2.out.map((o) => [o.bases, o.at])) === JSON.stringify([[1, 1], [1, 3], [0, 5], [1, 7], [0, null], [1, 1]]) &&
+      w2.out.every((o) => o.base === 0 && o.error === null) && JSON.stringify(w2First) === JSON.stringify(gRef),
+    JSON.stringify(w2));
+  // Limit 1, window 3: each look stops at its first match; the window still bounds a walk with none.
+  const l1 = await cycle(5, { limit: 1, window: 3 });
+  check("limit 1 and window 3: each look stops at its first match (X's K, then Y's K as its window's last record, then Z's K, then Z's street) and the next starts after it; then the end; the same matches",
+    JSON.stringify(l1.out.map((o) => [o.bases, o.at])) === JSON.stringify([[1, 0], [1, 3], [1, 6], [1, 7], [0, null]]) &&
+      JSON.stringify(l1.hits) === JSON.stringify(gRef) && l1.out.every((o) => o.error === null),
+    JSON.stringify(l1));
+  // Limit 2, window 3: the window's last record (no match) as the limit's second row, then two matches in one look.
+  const l2 = await cycle(4, { limit: 2, window: 3 });
+  check("limit 2 and window 3: a window of one match ends on a record that is none (the next look starts after it); Z's two matches fill a look's limit; then the end; the same matches",
+    JSON.stringify(l2.out.map((o) => [o.bases, o.at])) === JSON.stringify([[1, 2], [1, 5], [1, 7], [0, null]]) &&
+      JSON.stringify(l2.hits) === JSON.stringify(gRef) && l2.given.every((n) => n <= 2) && l2.out.every((o) => o.error === null),
+    JSON.stringify(l2));
+  // A base that changed with no claim running, in a later window than the first look's: found when its window comes.
+  await pool.query(`DELETE FROM enrich_rows WHERE id = $1`, [wy.B]); // Y's Oak Avenue's only row: K's holder would merge into Main Street
+  const ch = await cycle(2, { window: 2 });
+  check("Y changed (its Oak Avenue's only row deleted): the first look (X) queues nothing, the next one walks to Y's K and queues every holder whose own pass would change anything (K's holder and Main Street's own row)",
+    ch.out[0].base === 0 && ch.out[1].bases === 1 && ch.out[1].base === 2 && (await statusOf(wy.L)) === "queued" && (await statusOf(wy.A)) === "queued" &&
+      (await statusOf(wx.L)) === "done",
+    JSON.stringify(ch));
+
+  // The statements: each in a transaction of its own on a client (BEGIN, SET LOCAL statement_timeout, the statement,
+  // COMMIT), but the base look's in one read-only transaction and the writes in one (the requeue, then the rechecks'
+  // clear); on the pool itself only keyLists' reads. A sweep that has all of them: Z's duplicate marked recheck_at, and
+  // Y's holders done again (as before the sweep above queued them), so its look (window 4: X's K to Y's K) queues them;
+  // where the next look starts is noted at each statement.
+  await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = ANY($1::bigint[])`, [[wy.L, wy.A]]);
+  await pool.query(`UPDATE enrich_company_duplicates SET recheck_at = now() WHERE row_id = $1`, [WZA.rowId]);
+  /** @type {Array<{ on: string | number, sql: string, at: string | null }>} */
+  const stmts = [];
+  let clients = 0;
+  const logged = {
+    query: (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) => {
+      stmts.push({ on: "pool", sql: sql.trim(), at: sweepBasesState().after?.key ?? null });
+      return pool.query(sql, params);
+    },
+    connect: async () => {
+      const c = await pool.connect();
+      const id = ++clients;
+      return {
+        query: (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) => {
+          stmts.push({ on: id, sql: sql.trim(), at: sweepBasesState().after?.key ?? null });
+          return c.query(sql, params);
+        },
+        release: (/** @type {any} */ e) => c.release(e),
+      };
+    },
+  };
+  resetSweepBasesState();
+  const lg = await sweepCompanyDuplicates(logged, { settings: SGWIN, window: 4 });
+  const lgAfter = sweepBasesState().after;
+  /** @type {Map<string | number, Array<{ on: string | number, sql: string, at: string | null }>>} */
+  const perClient = new Map();
+  for (const s of stmts) perClient.set(s.on, [...(perClient.get(s.on) ?? []), s]);
+  const onClients = [...perClient].filter(([on]) => on !== "pool").map(([, list]) => list);
+  const txs = onClients.map((list) => list.map((s) => s.sql));
+  const lookTx = txs.find((l) => l.some((s) => /row_number\(\) OVER/.test(s)));
+  const writes = onClients.find((list) => list.some((s) => /^WITH q AS \(UPDATE enrich_rows/.test(s.sql)));
+  const writeTx = txs.find((l) => l.some((s) => /^WITH q AS \(UPDATE enrich_rows/.test(s)));
+  check("each statement of the sweep in a transaction of its own on a client: BEGIN, SET LOCAL statement_timeout = '60s' (under the pool's 70 s query timeout), the statement, COMMIT; the base look's BASES and the bases' reads in one read-only transaction; the writes in one, the requeue and then the rechecks' clear (both or neither, the marks locked only for the clear), where the next look starts moved only after its COMMIT; on the pool only keyLists' reads; never a session SET",
+    DUPLICATES_SWEEP_STATEMENT_TIMEOUT === "60s" && txs.length === 5 && !lg.baseError && lg.bases === 2 &&
+      lg.cleared === 1 && lg.queued === 3 && lg.why.recheck === 1 && lg.why.base === 2 &&
+      txs.every((l) => /^BEGIN( READ ONLY)?$/.test(l[0]) && l[1] === "SET LOCAL statement_timeout = '60s'" && l[l.length - 1] === "COMMIT" && l.length >= 4) &&
+      txs.filter((l) => l !== lookTx && l !== writeTx).every((l) => l.length === 4) &&
+      lookTx?.[0] === "BEGIN READ ONLY" && lookTx.length === 6 && /CROSS JOIN LATERAL \(\s*SELECT r0\.key/.test(lookTx[3]) && /FROM enrich_company_duplicates d\s+JOIN enrich_rows y/.test(lookTx[4]) &&
+      writeTx?.[0] === "BEGIN" && writeTx.length === 5 && /^WITH q AS \(UPDATE enrich_rows/.test(writeTx[2]) && /^UPDATE enrich_company_duplicates d SET recheck_at = NULL/.test(writeTx[3]) &&
+      (writes ?? []).every((s) => s.at === null) && lgAfter?.key === gRecs[3] &&
+      (await markOf(WZA.rowId))?.recheck_at === null && (await statusOf(WZA.rowId)) === "queued" && (await statusOf(wy.L)) === "queued" && (await statusOf(wy.A)) === "queued" &&
+      (perClient.get("pool") ?? []).every((s) => !/enrich_company_records|enrich_company_duplicates|enrich_rows\b/.test(s.sql)) &&
+      stmts.every((s) => !/^\s*SET (SESSION )?statement_timeout/i.test(s.sql)),
+    JSON.stringify({ n: txs.length, lengths: txs.map((l) => l.length), look: lookTx?.map((s) => s.slice(0, 40)), writeTx: writeTx?.map((s) => s.slice(0, 40)),
+      writesAt: writes?.map((s) => s.at), lgAfter: lgAfter?.key === gRecs[3], lg, pool: (perClient.get("pool") ?? []).map((s) => s.sql.slice(0, 60)) }));
+  const worker = readFileSync(fileURLToPath(new URL("./enrich-worker.mjs", import.meta.url)), "utf8");
+  check("... the worker's sweep runs on the housekeeping pool, whose query timeout (70 s, the client's alone) is longer than the statement timeout",
+    /const housekeepingPool = new pg\.Pool\(\{[^}]*query_timeout: 70_000,/.test(worker) && /sweepCompanyDuplicates\(housekeepingPool, \{ settings \}\)/.test(worker) &&
+      Number(DUPLICATES_SWEEP_STATEMENT_TIMEOUT.replace(/s$/, "")) * 1000 < 70_000);
+  // The server stops a statement at the timeout: a statement made slow (a 3 s sleep in its place) with a 300 ms timeout,
+  // on a pool of one connection (the same backend before and after), whose client sets no query timeout of its own.
+  const one1 = new pg.Pool({ connectionString: url, max: 1 });
+  try {
+    /** @type {Array<{ on: number, sql: string, stopped: boolean, rows: any[] | null }>} */
+    const seen1 = [];
+    let n1 = 0;
+    /**
+     * A pool on one1 whose statements `stops` picks sleep 3 s instead; each client's statements noted in seen1. `before`,
+     * when given, runs before each of the clients' statements (on the test's pool: another connection, outside the sweep's
+     * transactions).
+     */
+    const stopping = (/** @type {(sql: string) => boolean} */ stops, /** @type {((sql: string) => Promise<void>) | null} */ before = null) => ({
+      query: (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) => one1.query(sql, params),
+      connect: async () => {
+        const c = await one1.connect();
+        const id = ++n1;
+        return {
+          query: async (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) => {
+            if (before) await before(sql);
+            const s = { on: id, sql: sql.trim(), stopped: stops(sql), rows: /** @type {any[] | null} */ (null) };
+            seen1.push(s);
+            const r = await (s.stopped ? c.query("SELECT pg_sleep(3) AS slept_for_c12p2") : c.query(sql, params));
+            s.rows = r.rows;
+            return r;
+          },
+          release: (/** @type {any} */ e) => c.release(e),
+        };
+      },
+    });
+    /** A statement of seen1 by its name (BASES, READ, MARKS, CLEAR, REQUEUE, else its text), "!" when it was stopped. */
+    const label = (/** @type {{ sql: string, stopped: boolean }} */ s) =>
+      (/row_number\(\) OVER/.test(s.sql) ? "BASES" : s.sql === BASES_READ_SQL.trim() ? "READ" : s.sql === BASES_MARKS_SQL.trim() ? "MARKS"
+        : /^UPDATE enrich_company_duplicates d SET recheck_at = NULL/.test(s.sql) ? "CLEAR" : /^WITH q AS \(UPDATE enrich_rows/.test(s.sql) ? "REQUEUE"
+          : s.sql) + (s.stopped ? "!" : "");
+    /** seen1's transactions, one a client, their statements named. */
+    const txsOf = () => {
+      /** @type {Map<number, string[]>} */
+      const m = new Map();
+      for (const s of seen1) m.set(s.on, [...(m.get(s.on) ?? []), label(s)]);
+      return [...m.values()];
+    };
+    /** The one connection's backend and its statement_timeout, outside any transaction. */
+    const conn1 = async () => (await one1.query(`SELECT pg_backend_pid() AS pid, current_setting('statement_timeout') AS timeout`)).rows[0];
+    const own1 = await conn1();
+    const T300 = "SET LOCAL statement_timeout = '300ms'";
+    const statuses = (/** @type {unknown[]} */ ids) => Promise.all(ids.map((id) => statusOf(id)));
+
+    // A look made slow: a sleep in place of BASES.
+    resetSweepBasesState();
+    await sweepCompanyDuplicates(recording, { settings: SGWIN, window: 1 }); // the next look starts after X's K
+    const before = sweepBasesState().after;
+    const t1 = Date.now();
+    const sl = await sweepCompanyDuplicates(stopping((sql) => /row_number\(\) OVER/.test(sql)), { settings: SGWIN, window: 1, statementTimeout: "300ms" });
+    const took = Date.now() - t1;
+    const left = await one(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%slept_for_c12p2%' AND pid <> pg_backend_pid()`);
+    const after = await conn1();
+    check("a look slower than the statement timeout: the server cancels it (57014) well before the 3 s it asked for, nothing of it left running, counted as baseError with where the next look starts kept, and the connection's statement_timeout back to its own afterwards (SET LOCAL, never the session's)",
+      /canceling statement due to statement timeout/.test(sl.baseError ?? "") && took < 2500 && left.n === 0 && before?.key === gRecs[0] &&
+        sweepBasesState().after?.key === gRecs[0] && after.pid === own1.pid && after.timeout === own1.timeout && after.timeout !== "300ms",
+      JSON.stringify({ sl, took, left, after, own1 }));
+
+    // BASES goes through and a read of its bases does not (the review's M4: where the next look starts must stay). Y's
+    // holders and Z's duplicate done again (the sweep of the statements above queued them), and the next look starting
+    // after X's last record, so a look of window 1 walks Y's K: a match whose two holders its base read would queue.
+    await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = ANY($1::bigint[])`, [[wy.L, wy.A, WZA.rowId]]);
+    resetSweepBasesState();
+    const at3 = await sweepCompanyDuplicates(recording, { settings: SGWIN, window: 3 });
+    const from3 = sweepBasesState().after?.key;
+    for (const [name, readSql, stopped] of /** @type {Array<[string, string, string[]]>} */ ([
+      ["BASES_READ_SQL", BASES_READ_SQL, ["READ!"]],
+      ["BASES_MARKS_SQL", BASES_MARKS_SQL, ["READ", "MARKS!"]],
+    ])) {
+      seen1.length = 0;
+      const rf = await sweepCompanyDuplicates(stopping((sql) => sql === readSql), { settings: SGWIN, window: 1, statementTimeout: "300ms" });
+      const txs1 = txsOf();
+      const walked = seen1.find((s) => label(s) === "BASES")?.rows ?? [];
+      const st = await statuses([wy.L, wy.A]);
+      const conn = await conn1();
+      check(`BASES goes through (Y's K a match) and the server stops ${name} (57014): counted as baseError, the look's transaction rolled back, where the next look starts kept (after X's last record, not moved to Y's K), nothing queued (Y's two holders still done), neither a requeue nor a clear run (no recheck cleared), and the connection's statement_timeout back to its own`,
+        from3 === gRecs[2] && at3.queued === 0 && !at3.baseError && /canceling statement due to statement timeout/.test(rf.baseError ?? "") &&
+          JSON.stringify(txs1.find((l) => l.includes("BASES"))) === JSON.stringify(["BEGIN READ ONLY", T300, "BASES", ...stopped, "ROLLBACK"]) &&
+          walked.some((x) => x.key === gRecs[3] && x.hit === true) && sweepBasesState().after?.key === gRecs[2] &&
+          rf.queued === 0 && rf.cleared === 0 && !rf.why.base && st.every((s) => s === "done") && txs1.flat().every((s) => !/^(CLEAR|REQUEUE)/.test(s)) &&
+          conn.pid === own1.pid && conn.timeout === own1.timeout,
+        JSON.stringify({ at3: { queued: at3.queued, error: at3.baseError }, from3, rf, txs1, walked, after: sweepBasesState().after, st, conn, own1 }));
+    }
+
+    // The writes' one transaction, the requeue first and then the clear: Z's duplicate marked recheck_at again, the look
+    // going through (Y's K: its two holders to queue), and the server stopping the requeue (the clear never runs), then
+    // the clear (the requeue that ran before it in the same transaction is undone with it).
+    await pool.query(`UPDATE enrich_company_duplicates SET recheck_at = now() WHERE row_id = $1`, [WZA.rowId]);
+    for (const [name, stops, writes1, how] of /** @type {Array<[string, (sql: string) => boolean, string[], string]>} */ ([
+      ["the requeue", (sql) => /^\s*WITH q AS \(UPDATE enrich_rows/.test(sql), ["BEGIN", T300, "REQUEUE!", "ROLLBACK"], "the clear never run"],
+      ["the clear", (sql) => /^\s*UPDATE enrich_company_duplicates d SET recheck_at = NULL/.test(sql), ["BEGIN", T300, "REQUEUE", "CLEAR!", "ROLLBACK"],
+        "the requeue that ran before it in the same transaction undone"],
+    ])) {
+      seen1.length = 0;
+      const wf = await sweepCompanyDuplicates(stopping(stops), { settings: SGWIN, window: 1, statementTimeout: "300ms" })
+        .then(() => ({ code: "none", message: "" }), (e) => ({ code: String(e?.code), message: String(e?.message ?? e) }));
+      const wfTxs = txsOf();
+      const wfMark = await markOf(WZA.rowId);
+      const wfSt = await statuses([WZA.rowId, wy.L, wy.A]);
+      const wfConn = await conn1();
+      check(`the look goes through (Y's K, two holders to queue) with a recheck to clear (Z's duplicate), and the server stops ${name} (57014): the sweep throws with neither the requeue nor the clear written (${how}: the recheck kept, nothing queued), where the next look starts kept though the look went through, and the connection's statement_timeout back to its own`,
+        wf.code === "57014" && /canceling statement due to statement timeout/.test(wf.message) &&
+          JSON.stringify(wfTxs.find((l) => l.includes("BASES"))) === JSON.stringify(["BEGIN READ ONLY", T300, "BASES", "READ", "MARKS", "COMMIT"]) &&
+          JSON.stringify(wfTxs.find((l) => l.some((s) => /^(REQUEUE|CLEAR)/.test(s)))) === JSON.stringify(writes1) &&
+          wfMark != null && wfMark.recheck_at != null && wfSt.every((s) => s === "done") && sweepBasesState().after?.key === gRecs[2] &&
+          wfConn.pid === own1.pid && wfConn.timeout === own1.timeout,
+        JSON.stringify({ wf, wfTxs, wfMark, wfSt, after: sweepBasesState().after, wfConn, own1 }));
+    }
+    const rc = await sweepCompanyDuplicates(recording, { settings: SGWIN, window: 1 });
+    const rcMark = await markOf(WZA.rowId);
+    const rcSt = await statuses([WZA.rowId, wy.L, wy.A]);
+    check("... and the next sweep, nothing stopped, finds the same rows again: the recheck cleared and its row queued, Y's two holders queued, and where the next look starts moved on to Y's K",
+      rc.cleared === 1 && rc.queued === 3 && rc.why.recheck === 1 && rc.why.base === 2 && !rc.baseError && sweepBasesState().after?.key === gRecs[3] &&
+        rcMark != null && rcMark.recheck_at === null && rcSt.every((s) => s === "queued"),
+      JSON.stringify({ rc, after: sweepBasesState().after, rcMark, rcSt }));
+
+    // A queued row's recheck as the sweep's only work (the re-review's X3: rechecks to clear and nothing to queue still
+    // clear): Z's duplicate, queued by the sweep above, marked recheck_at again; Y's holders queued too, and the look's one
+    // record (after Y's K) no match.
+    const T60 = `SET LOCAL statement_timeout = '${DUPLICATES_SWEEP_STATEMENT_TIMEOUT}'`;
+    await pool.query(`UPDATE enrich_company_duplicates SET recheck_at = now() WHERE row_id = $1`, [WZA.rowId]);
+    seen1.length = 0;
+    const qo = await sweepCompanyDuplicates(stopping(() => false), { settings: SGWIN, window: 1 });
+    const qoTxs = txsOf().filter((l) => l.some((s) => /^(REQUEUE|CLEAR)/.test(s)));
+    const qoMark = await markOf(WZA.rowId);
+    check("a queued row's recheck the sweep's only work: cleared 1 and queued 0 (nothing else found, no base looked at), the mark cleared and the row still queued, and the writes' transaction exactly BEGIN, SET LOCAL statement_timeout, the clear, COMMIT",
+      qo.cleared === 1 && qo.queued === 0 && JSON.stringify(qo.why) === "{}" && qo.split === 0 && qo.bases === 0 && !qo.baseError &&
+        qoMark != null && qoMark.recheck_at === null && (await statusOf(WZA.rowId)) === "queued" &&
+        JSON.stringify(qoTxs) === JSON.stringify([["BEGIN", T60, "CLEAR", "COMMIT"]]),
+      JSON.stringify({ qo, qoTxs, qoMark }));
+
+    // A recheck a claim sets after the sweep read the mark (the re-review's race): Z's duplicate done with a recheck, and
+    // between the sweep's read and its clear (just before the clear, after the requeue, on another connection, as a
+    // claim's would be) its mark set again. The clear empties only a mark whose recheck_at is still the one the sweep
+    // read, so the newer one stays, and the next sweep (the row's pass over, done again) queues the row again and clears
+    // it.
+    await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = $1`, [WZA.rowId]);
+    const read0 = (await one(`UPDATE enrich_company_duplicates SET recheck_at = now() WHERE row_id = $1 RETURNING recheck_at::text AS at`, [WZA.rowId])).at;
+    /** @type {string | null} */
+    let newer = null;
+    const markAgain = async (/** @type {string} */ sql) => {
+      if (newer !== null || !/^\s*UPDATE enrich_company_duplicates d SET recheck_at = NULL/.test(sql)) return;
+      newer = (await one(`UPDATE enrich_company_duplicates SET recheck_at = now() WHERE row_id = $1 RETURNING recheck_at::text AS at`, [WZA.rowId])).at;
+    };
+    seen1.length = 0;
+    const nr = await sweepCompanyDuplicates(stopping(() => false, markAgain), { settings: SGWIN, window: 1 });
+    const nrTxs = txsOf().filter((l) => l.some((s) => /^(REQUEUE|CLEAR)/.test(s)));
+    const nrAt = (await one(`SELECT recheck_at::text AS at FROM enrich_company_duplicates WHERE row_id = $1`, [WZA.rowId]))?.at ?? null;
+    const nrSt = await statusOf(WZA.rowId);
+    check("a recheck set after the sweep read the mark (between its read and its clear): the requeue and the clear in one as ever, the row queued for the recheck read, and the newer recheck_at kept as it was set (cleared 0), for the next sweep",
+      typeof read0 === "string" && typeof newer === "string" && newer !== read0 && nr.cleared === 0 && nr.queued === 1 && nr.why.recheck === 1 && !nr.baseError &&
+        JSON.stringify(nrTxs) === JSON.stringify([["BEGIN", T60, "REQUEUE", "CLEAR", "COMMIT"]]) && nrAt === newer && nrSt === "queued",
+      JSON.stringify({ read0, newer, nr, nrTxs, nrAt, nrSt }));
+    await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = $1`, [WZA.rowId]); // its pass over
+    const nx = await sweepCompanyDuplicates(recording, { settings: SGWIN, window: 1 });
+    const nxMark = await markOf(WZA.rowId);
+    check("... and the next sweep handles it: the row queued again for the newer recheck and the mark cleared",
+      nx.cleared === 1 && nx.queued === 1 && nx.why.recheck === 1 && !nx.why.base && !nx.baseError && nxMark != null && nxMark.recheck_at === null &&
+        (await statusOf(WZA.rowId)) === "queued",
+      JSON.stringify({ nx, nxMark }));
+
+    // Each mark compared with the recheck_at it was itself read with (the re-review's MA, the read values handed to the
+    // wrong marks, passed every check of one mark): two marks in one clear, read with different rechecks (Z's duplicate
+    // and a second row at Z's street, its duplicate too). Unchanged, both are cleared. Then one is set again after the
+    // read by a claim whose transaction began before it: now() is a transaction's start, so the recheck it writes is
+    // older than the one read, and only the compare with the value read itself keeps it ("at most the one read" empties
+    // it).
+    const wzbId = await addCompanyRow(G, company("dpwinccb", "Acme Window C Dental"));
+    const wzb = await work(wzbId, { settings: SGWIN });
+    const two = [WZA.rowId, wzbId].sort((a, b) => a - b); // SWEEP's order (row id), so the clear's
+    /** Both rows done and their marks given two different rechecks (the first row's a second older): each one set, by row. */
+    const recheckTwo = async () => {
+      await pool.query(`UPDATE enrich_rows SET run_status = 'done' WHERE id = ANY($1::bigint[])`, [two]);
+      const set = await all(
+        `UPDATE enrich_company_duplicates SET recheck_at = now() - CASE WHEN row_id = $1 THEN interval '1 second' ELSE interval '0' END
+          WHERE row_id = ANY($2::bigint[]) RETURNING row_id::text AS id, recheck_at::text AS at`,
+        [two[0], two]
+      );
+      return Object.fromEntries(set.map((r) => [r.id, r.at]));
+    };
+    /** The two marks' recheck_at as the sweep's read gave them (seen1), by row. */
+    const readTwo = () =>
+      Object.fromEntries((seen1.find((s) => /d\.recheck_at::text AS recheck_at/.test(s.sql))?.rows ?? [])
+        .filter((r) => two.some((id) => String(id) === r.row_id)).map((r) => [r.row_id, r.recheck_at]));
+    const atsTwo = () => Promise.all(two.map(async (id) => (await one(`SELECT recheck_at::text AS at FROM enrich_company_duplicates WHERE row_id = $1`, [id]))?.at ?? null));
+    const writesTwo = () => txsOf().filter((l) => l.some((s) => /^(REQUEUE|CLEAR)/.test(s)));
+    const set2 = await recheckTwo();
+    seen1.length = 0;
+    const b2 = await sweepCompanyDuplicates(stopping(() => false), { settings: SGWIN, window: 1 });
+    const b2Read = readTwo();
+    const b2Txs = writesTwo();
+    const b2At = await atsTwo();
+    check("two marks in one clear, read with different rechecks (Z's duplicate and a second row at its street, its duplicate too): each compared with the recheck_at it was itself read with, both cleared (cleared 2) and both rows queued, in one requeue and one clear",
+      b2.cleared === 2 && b2.queued === 2 && JSON.stringify(b2.why) === JSON.stringify({ recheck: 2 }) && !b2.baseError &&
+        set2[two[0]] !== set2[two[1]] && two.every((id) => typeof set2[id] === "string" && b2Read[id] === set2[id]) &&
+        wzb.cell("duplicate_of")?.value?.row_id === WZL.rowId && JSON.stringify(b2Txs) === JSON.stringify([["BEGIN", T60, "REQUEUE", "CLEAR", "COMMIT"]]) &&
+        b2At.every((a) => a === null) && (await statuses(two)).every((s) => s === "queued"),
+      JSON.stringify({ b2, b2At, set2, b2Read, b2Txs, wzb: wzb.cell("duplicate_of")?.value }));
+    // The claim: BEGIN on a connection of its own before the two rechecks are set (its now() fixed then), and its write
+    // of the second mark's recheck sent between the sweep's read and its clear (just before the clear, after the
+    // requeue), then committed.
+    const late = await pool.connect();
+    try {
+      await late.query("BEGIN");
+      const began = (await late.query(`SELECT now()::text AS at`)).rows[0].at;
+      const set3 = await recheckTwo();
+      /** @type {string | null} */
+      let wrote = null;
+      const lateClaim = async (/** @type {string} */ sql) => {
+        if (wrote !== null || !/^\s*UPDATE enrich_company_duplicates d SET recheck_at = NULL/.test(sql)) return;
+        wrote = (await late.query(`UPDATE enrich_company_duplicates SET recheck_at = now() WHERE row_id = $1 RETURNING recheck_at::text AS at`, [two[1]])).rows[0].at;
+        await late.query("COMMIT");
+      };
+      seen1.length = 0;
+      const b3 = await sweepCompanyDuplicates(stopping(() => false, lateClaim), { settings: SGWIN, window: 1 });
+      const b3Read = readTwo();
+      const b3Txs = writesTwo();
+      const b3At = await atsTwo();
+      const older = (await one(`SELECT $1::timestamptz < $2::timestamptz AS x`, [began, set3[two[1]]]))?.x === true;
+      check("... one of them set again after the read by a claim whose transaction began before it (its now(), the transaction's start, older than the recheck read): only that mark kept, as the claim wrote it, the other cleared (cleared 1), both rows queued",
+        b3.cleared === 1 && b3.queued === 2 && JSON.stringify(b3.why) === JSON.stringify({ recheck: 2 }) && !b3.baseError &&
+          b3At[0] === null && b3At[1] === wrote && wrote === began && older &&
+          set3[two[0]] !== set3[two[1]] && two.every((id) => typeof set3[id] === "string" && b3Read[id] === set3[id]) &&
+          JSON.stringify(b3Txs) === JSON.stringify([["BEGIN", T60, "REQUEUE", "CLEAR", "COMMIT"]]) && (await statuses(two)).every((s) => s === "queued"),
+        JSON.stringify({ b3, b3At, wrote, began, older, set3, b3Read, b3Txs }));
+    } finally {
+      late.release(true); // its connection closed: a claim that never wrote (no clear sent) rolled back with it
+    }
+  } finally {
+    await one1.end();
+  }
+  resetSweepBasesState();
+}
+
+/**
+ * C12p3: whole cycles of the window's looks against the look before the window, on every client the C12 sections made
+ * (every shape they left: K beside streets, aliases, adopters, companies of two or more streets, holders deleted,
+ * parked in error or queued, split and no-place keys), with the sweep's writes held back so nothing changes while it
+ * walks.
+ */
+async function partC12WindowAll() {
+  section("C12p3. A cycle of the window's looks finds what the look before the window found, on every client of the C12 sections: each match once, in order, whatever the window and the limit");
+  const tags = (await all(`SELECT DISTINCT client_tag FROM enrich_company_records WHERE starts_with(client_tag, $1) ORDER BY 1`, [PREFIX])).map((r) => r.client_tag);
+  const ref = (await all(BASES_BEFORE_WINDOW, [tags, DUPLICATE_COLUMN, 1_000_000, null, null])).map((r) => `${r.client_tag}|${r.key}|${r.base}`);
+  const records = (await one(`SELECT count(*)::int AS n FROM enrich_company_records WHERE client_tag = ANY($1::text[])`, [tags])).n;
+  const settings = { company_pipeline: { duplicates: { enabled: true, tags } } };
+  /** What each look's walk matched, the sweep's writes held back (its reads and the base look run as they are). */
+  const seen = /** @type {string[]} */ ([]);
+  const writesHeld = wrappedDb((q) => async (/** @type {string} */ sql, /** @type {unknown[] | undefined} */ params) => {
+    if (/^\s*(WITH q AS \(UPDATE enrich_rows|UPDATE enrich_company_duplicates|DELETE FROM enrich_company_duplicates)/.test(sql)) return { rows: [{ n: 0 }], rowCount: 0 };
+    const r = await q(sql, params);
+    if (/row_number\(\) OVER/.test(sql)) seen.push(...r.rows.filter((x) => x.hit === true).map((x) => `${x.client_tag}|${x.key}|${x.base}`));
+    return r;
+  });
+  const results = [];
+  for (const opts of [{ limit: 3, window: 7 }, { limit: 1, window: 1 }, { limit: 5, window: 64 }, {}]) {
+    resetSweepBasesState();
+    seen.length = 0;
+    let looks = 0;
+    let error = null;
+    do {
+      const s = await sweepCompanyDuplicates(writesHeld, { settings, ...opts });
+      looks++;
+      if (s.baseError) {
+        error = s.baseError;
+        break;
+      }
+    } while (sweepBasesState().after !== null && looks < 20_000);
+    results.push({ opts, looks, error, found: seen.length, same: JSON.stringify(seen) === JSON.stringify(ref) });
+  }
+  resetSweepBasesState();
+  check(`... ${ref.length} matches among ${records} records of ${tags.length} clients: the same, in order, each once, for each window and limit (7 and 3, 1 and 1, 64 and 5, the defaults), each cycle ending at the end`,
+    tags.length >= 4 && ref.length > 0 && results.every((r) => r.same && !r.error), JSON.stringify(results));
 }
 
 const PINE = { ...SPRINGFIELD, street: "300 Pine Road", postal_code: "62704" };
