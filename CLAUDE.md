@@ -13185,7 +13185,8 @@ path reads it (`scripts/lib/keep-out.mjs`).
     goes to), the swap's `WAITING_NEW_SQL` (and its target; without it the swap
     would take contacts out to make room for a lead the push then skips) and
     its undo, the share step (decide's outcome `kept_out`; the settle drops the
-    share with note `kept_out`, never retried), the bounce re-push (skipped for
+    share with note `kept_out`, never retried) and the database backfill's
+    decide (reason `kept_out`), the bounce re-push (skipped for
     the client, held when only its target is kept out), `queue-repush.mts`,
     promotion and client runs (dropped "on <TAG>'s keep-out list");
   - `POST /api/bison/push` (it can attach to any campaign): kept-out leads are
@@ -13212,8 +13213,9 @@ path reads it (`scripts/lib/keep-out.mjs`).
   email = '<address>' [AND scope = …]`, with the user's go. The address can then
   be pushed to that client again; the list keeps no history of lifted rows.
 - **Tests:** `node scripts/test-client-keep-out.mjs` (local database only, 173
-  applied, under the shared lock; made-up clients `ZZK1` to `ZZK3`, addresses at
-  `example.test`, a made-up Bison; no network): the pure rules, the migration's
+  applied, under the shared lock; made-up clients `ZZK1` to `ZZK9`, addresses at
+  `example.test`, a made-up Bison; no network; about 20 s; `KO_PARTS=P,W,…` runs
+  only those parts): the pure rules, the migration's
   keys and checks, the worker end to end (every batch kind and option, scope
   client and campaign, ids repeating across installs, entries without a name,
   the cap, retries, a failed read), every selection's statement, the scripts
