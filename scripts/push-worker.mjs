@@ -42,6 +42,7 @@ import { installRole } from "./lib/bison-groups.mjs";
 import { eligibilitySql, enqueueLeadCompanies, fitCheckOn, FIT_SKIP } from "./lib/enrich/fit-push.mjs";
 import { isSharePush } from "./lib/overlap-topup.mjs";
 import { planTarget, inSequenceElsewhere, attachBody, verifyForced, itemOutcome } from "./lib/push-attach.mjs";
+import { keepOutEmail, keepOutVerdict, readKeepOut } from "./lib/keep-out.mjs";
 import { CAP_REASON, CapTracker, campaignTotal, capKey, readCapSettings } from "./lib/campaign-cap.mjs";
 import { RR_GATE_SQL, readRrSettings, rrConfig, rrReadiness, rrSkipReason, syncPass } from "./lib/replyrouter-lists.mjs";
 import { directLookupUnsafe, exactEmailMatch } from "./lib/bison-lookup.mjs";
@@ -582,6 +583,15 @@ const everyMinute = () => {
 };
 const rrWaitLog = everyMinute();
 const rrUnreadLog = everyMinute();
+// THE KEEP-OUT LIST's warning (a failed read), once a minute at most.
+const keepOutLog = (() => {
+  let at = 0;
+  return (/** @type {string} */ msg) => {
+    if (Date.now() - at < 60_000) return;
+    at = Date.now();
+    console.warn(`keep-out list: ${msg}`);
+  };
+})();
 
 // ---------------------------------------------------------------------------
 // Queue plumbing — every item write is fenced on the claim_token taken at claim
@@ -802,6 +812,24 @@ async function gatherCycle() {
         `select l.id, l.email from leads l where l.id = any($1::uuid[]) and ${ELIGIBLE}${skipSent ? ` and ${NOT_SENT_FOR_CLIENT}` : ""}`,
         skipSent ? [batch.selected_ids, batch.client_tag, batch.id] : [batch.selected_ids]
       ));
+      // THE KEEP-OUT LIST (migration 173, scripts/lib/keep-out.mjs): a lead
+      // kept out for the batch's client (scope 'client') is not gathered,
+      // whatever the batch's options. A lead kept out of one campaign only
+      // (scope 'campaign'), and any lead of a batch with no client or another
+      // client's tag, is stopped per target at push time. Written out here, not
+      // through keep-out.mjs: scripts/test-question-variables.mjs runs this
+      // function cut out of the file with only the names it already uses.
+      if (batch.client_tag && rows.length) {
+        const { rows: kept } = await pool.query(
+          `select ko.email from client_keep_out ko
+            where ko.scope = 'client' and ko.client_tag = upper(btrim($1)) and ko.email = any($2::text[])`,
+          [batch.client_tag, [...new Set(rows.map((r) => String(r.email).trim().toLowerCase()))]]
+        );
+        if (kept.length) {
+          const out = new Set(kept.map((r) => r.email));
+          rows = rows.filter((r) => !out.has(String(r.email).trim().toLowerCase()));
+        }
+      }
     } else {
       // fn_lead_filter_conditions returns trusted SQL fragments (the same helper
       // the export/validation RPCs use) — join them with the eligibility gate.
@@ -816,6 +844,12 @@ async function gatherCycle() {
       const opts = batch.push_options ?? {};
       if (batch.client_tag) {
         const tagLit = `'${String(batch.client_tag).replace(/'/g, "''")}'`;
+        // THE KEEP-OUT LIST (migration 173): never a lead kept out for the
+        // batch's client (scope 'client'), whatever the options, includeAlreadyPushed
+        // too. Written out for the reason given on the selected-ids path above.
+        accounting.push(`not exists (
+            select 1 from client_keep_out ko
+             where ko.scope = 'client' and ko.client_tag = upper(btrim(${tagLit})) and ko.email = lower(btrim(l.email)))`);
         if (opts.includeAlreadyPushed !== true) {
           accounting.push(`not exists (
             select 1 from push_items pi join push_batches pb on pb.id = pi.batch_id
@@ -1246,6 +1280,23 @@ async function pushCycle() {
     }
   }
 
+  // THE KEEP-OUT LIST (migration 173, scripts/lib/keep-out.mjs): every row of
+  // the claimed leads' addresses, any client, read once a cycle; processItem
+  // stops each target a row keeps its lead out of, before any Bison call for
+  // it. A read that fails (the table missing included: the list is never
+  // skipped) sends every claimed lead back to the queue untouched, as a
+  // ReplyRouter check that cannot read does, and nothing is pushed.
+  let keepOut;
+  try {
+    keepOut = await readKeepOut(pool, leadRows.map((l) => l.email));
+  } catch (e) {
+    await releaseItems(items, token);
+    keepOutLog(`could not be read (${e instanceof Error ? e.message : e}): ${items.length} lead(s) went back to the queue untouched; no push runs until it can be read`);
+    await sleep(POLL_MS); // they are claimed again next cycle: never spin on them
+    return false;
+  }
+  let keptOutLeads = 0; // leads kept out of at least one target this cycle (one log line at the end)
+
   // CONCURRENT, not serial. Each lead is mostly WAITING on Bison (a ~274ms
   // lookup, then a create), so one-at-a-time left the process idle for most of
   // every second. Items are independent — each write is fenced on its own claim
@@ -1402,27 +1453,72 @@ async function pushCycle() {
       }
       return;
     }
+    const attachedBefore = new Set((item.attached_ids ?? []).map(String));
+    // THE KEEP-OUT LIST (migration 173, scripts/lib/keep-out.mjs keepOutVerdict),
+    // before the cap and before any Bison call for this lead: a target the
+    // list keeps the lead out of is blocked with the reason ("kept out for
+    // <TAG> (client_keep_out)"), whatever the batch's source, client tag (or
+    // none) and options, a retry and a put-back included. A row blocks a
+    // target when it is scope 'client' for the client the target campaign's
+    // name names or for the batch's client, or scope 'campaign' for that very
+    // campaign. The name is the batch's entry for the campaign, matched on
+    // install and id (ids repeat across installs); when that one does not
+    // block (no name, a name of no client or of another client), Bison's own
+    // name decides too (campaignInfo, cached ten minutes), so an untagged or
+    // other-client batch naming the client's campaign is caught. A kept-out
+    // target is never held at the cap: no hold, so no refill or swap for it.
+    // Bison's name not readable: the lead is tried again, sent nowhere now.
+    const keptOut = new Set();
+    const koRows = keepOut.get(keepOutEmail(lead.email)) ?? [];
+    if (koRows.length) {
+      try {
+        for (const t of targets) {
+          if (attachedBefore.has(String(t.id))) continue; // in it already, from an earlier attempt
+          const d = domainOf(t.instance_url);
+          const target = { id: String(t.id), instance_url: d };
+          const entry = allCampaigns.find((c) => c && c.id != null && String(c.id) === String(t.id) && domainOf(c.instance_url) === d);
+          let verdict = keepOutVerdict({ rows: koRows, target, targetName: entry?.name ?? null, batchTag: batch.client_tag });
+          const auth = verdict ? null : authFor(t.instance_url);
+          if (auth) verdict = keepOutVerdict({ rows: koRows, target, targetName: (await campaignInfo(auth, t.id))?.name ?? null, batchTag: batch.client_tag });
+          if (verdict) {
+            keptOut.add(String(t.id));
+            markBlocked(item, t.id, verdict.reason);
+          }
+        }
+      } catch (e) {
+        if (e.status === 401 || e.status === 403) {
+          fatalBatches.add(item.batch_id);
+          await failBatch(item.batch_id, e.message);
+          await releaseItems([item], token);
+        } else {
+          await failOrRetry(item, token,
+            new Error(`keep-out check: could not read a target campaign's name in Bison: ${e instanceof Error ? e.message : String(e)}`));
+        }
+        return;
+      }
+      if (keptOut.size) keptOutLeads++;
+    }
     // THE 50K CAP, before any Bison call for this lead: a target this process
     // has just read as full (CapTracker.knownFull) holds the lead now, so no
     // lookup or create is spent on a lead that cannot go in. A target with no
     // such reading is checked at attach time below.
-    const attachedBefore = new Set((item.attached_ids ?? []).map(String));
     const full = new Set();
     if (cap.enabled) {
       for (const t of targets) {
         const d = domainOf(t.instance_url);
-        if (!attachedBefore.has(String(t.id)) && capTracker.knownFull(capKey(d, t.id), cap.limit)) {
+        if (!attachedBefore.has(String(t.id)) && !keptOut.has(String(t.id)) && capTracker.knownFull(capKey(d, t.id), cap.limit)) {
           full.add(String(t.id));
           holdForCap(item, d, t.id);
         }
       }
-      if (full.size && targets.every((t) => attachedBefore.has(String(t.id)) || full.has(String(t.id)))) {
-        // Nothing left to send: keep its targets, and the finalize below writes the outcome.
-        if (!(await setItem(item, token, { target_campaigns: targets }))) return;
-        item.target_campaigns = targets;
-        finals.push(item);
-        return;
-      }
+    }
+    if ((full.size || keptOut.size) &&
+        targets.every((t) => attachedBefore.has(String(t.id)) || full.has(String(t.id)) || keptOut.has(String(t.id)))) {
+      // Nothing left to send: keep its targets, and the finalize below writes the outcome.
+      if (!(await setItem(item, token, { target_campaigns: targets }))) return;
+      item.target_campaigns = targets;
+      finals.push(item);
+      return;
     }
     const bisonIds = { ...(item.bison_ids ?? {}) };
     // The lead as Bison holds it, per install: null = created by this push (in
@@ -1433,6 +1529,7 @@ async function pushCycle() {
       // per-workspace); crash recovery reuses any previously-persisted id.
       for (const t of targets) {
         if (full.has(String(t.id))) continue; // held for the cap above
+        if (keptOut.has(String(t.id))) continue; // kept out above: no lookup or create for it
         const auth = authFor(t.instance_url);
         if (!auth) {
           const domain = t.instance_url ? normalizeDomain(t.instance_url) : DEFAULT_DOMAIN;
@@ -1480,6 +1577,7 @@ async function pushCycle() {
       for (const t of targets) {
         if (attached.has(String(t.id))) continue; // already attached on an earlier attempt
         if (full.has(String(t.id))) continue; // held for the cap above
+        if (keptOut.has(String(t.id))) continue; // kept out above: never attached
         const auth = authFor(t.instance_url);
         const bisonLead = bisonLeads[auth.domain] ?? null;
         // Names and states of the campaigns the lead is in sequence in, so
@@ -1697,6 +1795,7 @@ async function pushCycle() {
       [...capHeld.entries()].map(([k, c]) => `${k} (${c})`).join(", "));
   }
   if (rrCount.skipped) console.log(`replyrouter lists: skipped ${rrCount.skipped} lead(s) on ReplyRouter's lists`);
+  if (keptOutLeads) console.log(`keep-out list: ${keptOutLeads} lead(s) kept out of at least one target campaign (client_keep_out)`);
   if (rrCount.waited) {
     rrWaitLog(`${rrCount.waited} lead(s) went back to the queue: no copy yet of the service-area list of ` +
       [...rrWait].map((t) => t || "untagged batches").join(", "));
@@ -1731,6 +1830,9 @@ console.log(
 // it reads commit B's routing stamps (routeLead) and stops stale script
 // batches, so commit B may ship once every push-worker service prints it.
 console.log("routing reader: per-provider v2 (TASK-5B commit A)");
+// The keep-out guard's marker: a worker that prints it reads client_keep_out
+// (migration 173) per target, and runs no push while that table is missing.
+console.log("keep-out list: checked per target before any Bison call (client_keep_out, migration 173)");
 if (RR.ok) {
   // One pass before the first cycle (a PUSH_WORKER_ONCE run is then
   // deterministic), then every 30 s beside the cycles.

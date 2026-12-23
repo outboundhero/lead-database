@@ -50,6 +50,7 @@ import {
 import { scoringStatusFor } from "./lib/enrich/fit-push.mjs";
 import { RR_GATE_SQL, rrSkipReason } from "./lib/replyrouter-lists.mjs";
 import { copyTag } from "./lib/questions/names.mjs";
+import { keepOutVerdict, keptOutForClient } from "./lib/keep-out.mjs";
 import {
   CANCEL_SQL, CANDIDATES_SQL, CLIENTS_SQL, COPIES_SQL, HISTORY_SQL, INSERT_ROWS_SQL, MARK_UNDONE_SQL, OUT_NOW_SQL, PLACED_BY_RUN_SQL,
   PLACES_SQL, QUEUE_REMOVALS_SQL, REMOVALS_THERE_SQL, REMOVAL_REASON, REPUSH_LEASE_KEY, REPUSH_MAX, RUN_BATCHES_SQL, SETTLE_AFTER_MIN,
@@ -307,6 +308,9 @@ async function repush() {
       : clientOf({ install: c.instance_url, campaignId: bounced, byKey, history, clients });
     if (ONLY && !(who.tag && ONLY.includes(String(who.tag).toUpperCase()))) { tallies.filtered++; continue; }
     if (!who.tag) { settleOn(c, null, skip(who.key, who.why)); continue; }
+    // THE KEEP-OUT LIST (migration 173): a contact kept out for its client never goes back to it.
+    const kept = keptOutForClient(c.kept_out, who.tag);
+    if (kept) { settleOn(c, who.tag, skip("kept out for the client (client_keep_out)", kept.reason)); continue; }
     const rule = installRuleOf({ install: c.instance_url, client: who.client, freemail: c.freemail === true });
     if (!rule.side) { settleOn(c, who.tag, skip(rule.key, rule.why)); continue; }
     // One entry per (client, lead) across installs.
@@ -358,6 +362,9 @@ async function repush() {
       if (info.flight.has(c.lead_id)) { settleOn(c, tag, wait("already on its way in another push for the client", `already on its way in another push for ${tag}`)); continue; }
       const t = targetFor({ install: c.instance_url, tag, bounced: s.bounced, bucket: s.bucket, side: s.side, campaigns: campaignsOf(c.instance_url) });
       if (!t.campaign) { settleOn(c, tag, wait(t.key, t.why)); continue; }
+      // ... and one kept out of its target campaign (scope 'campaign') waits for another target.
+      const keptHere = keepOutVerdict({ rows: c.kept_out, target: t.campaign, targetName: t.campaign.name, batchTag: tag });
+      if (keptHere) { settleOn(c, tag, wait("kept out of its target campaign (client_keep_out)", keptHere.reason)); continue; }
       if (info.written && !info.written.has(c.lead_id)) { settleOn(c, tag, wait("question variable not written yet", `${copyTag(info.qv.name)} not written yet`)); continue; }
       // The batch's stamp comes from the target: its role and covers over the client's campaigns there.
       withTarget.push({ ...s, target: t.campaign, role: t.role, covers: t.covers, targetKey: campaignKey(t.campaign.instance_url, t.campaign.id) });

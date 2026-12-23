@@ -11,6 +11,7 @@ import { getPool } from "@/lib/db/pool";
 import { gateEnabled } from "../../../../../scripts/lib/enrich/fit-push.mjs";
 import { capEnabled } from "../../../../../scripts/lib/campaign-cap.mjs";
 import { rrEnabled } from "../../../../../scripts/lib/replyrouter-lists.mjs";
+import { keepOutEmail, keepOutVerdict, readKeepOut } from "../../../../../scripts/lib/keep-out.mjs";
 
 // Push leads into an Email Bison campaign (two-step: create in Bison, then
 // attach to campaign — see src/lib/bison/push-leads.ts). Runs synchronously
@@ -20,6 +21,22 @@ import { rrEnabled } from "../../../../../scripts/lib/replyrouter-lists.mjs";
 export const maxDuration = 300;
 
 const HARD_CAP = 5000;
+
+/**
+ * The campaign's name in Bison (the keep-out check reads its client from it):
+ * null when Bison no longer has the campaign; any other failure throws.
+ */
+async function campaignNameOf(auth: { base: string; key: string }, campaignId: number | string): Promise<string | null> {
+  const res = await fetch(`${auth.base}/api/campaigns/${encodeURIComponent(String(campaignId))}`, {
+    headers: { Authorization: `Bearer ${auth.key}`, Accept: "application/json" },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`could not read campaign ${campaignId}'s name in Bison (HTTP ${res.status})`);
+  const json = (await res.json().catch(() => null)) as { data?: { name?: unknown }; name?: unknown } | null;
+  const name = json?.data?.name ?? json?.name;
+  return typeof name === "string" ? name : null;
+}
 
 const supabaseAdmin = () =>
   createSupabaseClient(
@@ -266,6 +283,37 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  // THE KEEP-OUT LIST (migration 173, scripts/lib/keep-out.mjs): this route can
+  // attach to any campaign, so it checks the list as the push worker does,
+  // before any Bison call for a lead. A lead the list keeps out of this
+  // campaign (scope 'campaign') or out of the campaign's client (scope
+  // 'client'; the client is the tag the campaign's name starts with, read from
+  // Bison, since this route has no client tag) is left out and counted. With
+  // the list unreadable, or the campaign's name unreadable while a lead has a
+  // row, nothing is pushed.
+  let keptOut = 0;
+  try {
+    const rows = await readKeepOut(getPool(), leads.map((l) => l.email));
+    if (rows.size > 0) {
+      const target = { id: String(body.campaignId), instance_url: new URL(campaignAuth.base).hostname };
+      const targetName = await campaignNameOf(campaignAuth, body.campaignId);
+      const before = leads.length;
+      leads = leads.filter((l) => !keepOutVerdict({ rows: rows.get(keepOutEmail(l.email) ?? "") ?? [], target, targetName, batchTag: null }));
+      keptOut = before - leads.length;
+    }
+  } catch (err) {
+    return NextResponse.json(
+      { error: `Failed to check the keep-out list, so nothing was pushed: ${err instanceof Error ? err.message : String(err)}` },
+      { status: 500 }
+    );
+  }
+  if (leads.length === 0) {
+    return NextResponse.json(
+      { error: "Every lead is on the keep-out list for this campaign's client or for this campaign (client_keep_out): nothing to push", skippedIneligible, keptOut },
+      { status: 400 }
+    );
+  }
+
   let result: BisonPushResult;
   try {
     result = await pushLeadsToCampaign(leads.map(leadToPushLead), {
@@ -282,10 +330,10 @@ export async function POST(request: NextRequest) {
       action: "bison_push",
       performed_by: user.id,
       details: `Push to Bison campaign ${body.campaignId} aborted after creating ${partial.created}/${partial.total} leads: ${e.message}`,
-      metadata: { campaignId: body.campaignId, error: e.message, ...partial } as Record<string, unknown>,
+      metadata: { campaignId: body.campaignId, error: e.message, keptOut, ...partial } as Record<string, unknown>,
     }).then(() => {}, () => {});
     return NextResponse.json(
-      { error: e.message, ...partial },
+      { error: e.message, keptOut, ...partial },
       { status: e.fatal ? 502 : 500 }
     );
   }
@@ -294,9 +342,10 @@ export async function POST(request: NextRequest) {
   await admin.from("audit_logs").insert({
     action: "bison_push",
     performed_by: user.id,
-    details: `Pushed ${result.attached}/${result.total} leads to Bison campaign ${body.campaignId}`,
-    metadata: { campaignId: body.campaignId, skippedIneligible, ...result } as Record<string, unknown>,
+    details: `Pushed ${result.attached}/${result.total} leads to Bison campaign ${body.campaignId}` +
+      (keptOut ? ` (${keptOut} left out: the keep-out list)` : ""),
+    metadata: { campaignId: body.campaignId, skippedIneligible, keptOut, ...result } as Record<string, unknown>,
   }).then(() => {}, () => {});
 
-  return NextResponse.json({ ...result, skippedIneligible });
+  return NextResponse.json({ ...result, skippedIneligible, keptOut });
 }

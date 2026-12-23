@@ -62,6 +62,7 @@ import {
 } from "./lib/campaign-refill.mjs";
 import { scoringStatusFor } from "./lib/enrich/fit-push.mjs";
 import { bucketLabel, campaignRole } from "./lib/esp-bucket.mjs";
+import { keepOutVerdict, readKeepOutByLead } from "./lib/keep-out.mjs";
 import { campaignTag } from "./lib/push-attach.mjs";
 import { copyTag } from "./lib/questions/names.mjs";
 dotenv.config({ path: new URL("../.env.local", import.meta.url).pathname, quiet: true });
@@ -116,6 +117,8 @@ async function tx(fn, { readOnly = false, timeout = "120s" } = {}) {
   }
 }
 const read = (sql, params = [], timeout = "300s") => tx((c) => c.query(sql, params), { readOnly: true, timeout }).then((r) => r.rows);
+/** read() in the shape scripts/lib/keep-out.mjs takes ({ query } answering { rows }). */
+const readDb = { query: async (sql, params) => ({ rows: await read(sql, params, "120s") }) };
 
 let stopping = false;
 const stopNow = (why) => { if (!stopping) { stopping = true; log(`stopping (${why}): the rest carries on next run`); } };
@@ -177,16 +180,20 @@ async function condsFor(tag, side) {
 /**
  * Up to `limit` new leads for a client's slot, of its side and of the lead
  * buckets it is read for (newLeadBuckets), never one already taken this run.
- * fresh: new pulls only (true) or the rest (false).
+ * fresh: new pulls only (true) or the rest (false). The statement leaves out
+ * leads the keep-out list keeps out for the client; a lead it keeps out of
+ * the slot's campaign (scope 'campaign') is left out here (migration 173).
  */
-async function newLeads({ tag, side, buckets, limit, qv, used, fresh }) {
+async function newLeads({ tag, side, buckets, limit, qv, used, fresh, campaign }) {
   const sql = newLeadsSql(await condsFor(tag, side), { side, withVar: Boolean(qv), fresh });
   const out = [];
   let after = null;
   while (out.length < limit) {
     const n = Math.min(NEW_CHUNK, limit - out.length);
     const rows = await read(sql, [tag, buckets, RETRY_DAYS, CAP_REASON, after, n, ...(qv ? [qv.id] : [])]);
-    for (const r of rows) if (!used.has(r.id) && out.length < limit) out.push(r.id);
+    const keepOut = rows.length ? await readKeepOutByLead(readDb, rows.map((r) => r.id)) : new Map();
+    const keptOut = (id) => Boolean(keepOutVerdict({ rows: keepOut.get(id), target: campaign, targetName: campaign?.name, batchTag: tag }));
+    for (const r of rows) if (!used.has(r.id) && !keptOut(r.id) && out.length < limit) out.push(r.id);
     if (rows.length < n) break;
     after = rows[rows.length - 1].id;
   }
@@ -230,6 +237,10 @@ async function refillClient(cl, ctx) {
   const inflight = new Set(flight.map((r) => r.lead_id));
   // Each contact goes back by its own ESP bucket (putBackTarget), over the client's live main campaigns.
   const lookup = putBackLookup(campaigns, ctx.byKey, client);
+  // THE KEEP-OUT LIST (migration 173): HELD_SQL and TRIMMED_SQL left out every contact kept out for the client; one
+  // kept out of the campaign it would go back to (scope 'campaign') waits here, once that campaign is chosen.
+  const keepOut = await readKeepOutByLead(readDb, [...held.map((h) => h.lead_id), ...trimmed.map((r) => r.lead_id)].filter(Boolean));
+  const keptOut = (leadId, c) => Boolean(keepOutVerdict({ rows: keepOut.get(leadId), target: c, targetName: c?.name, batchTag: tag }));
 
   /** @type {Map<string, any>} */
   const targets = new Map();
@@ -254,6 +265,7 @@ async function refillClient(cl, ctx) {
     if (!first) { addWait(clientWaiting, "held: no campaign recorded"); return; }
     const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, { esp: h.esp, email: h.email }, lookup);
     if (t.why) { addWait(clientWaiting, `held: ${t.why}`); return; }
+    if (keptOut(h.lead_id, t.campaign)) { addWait(clientWaiting, "held: kept out of its campaign (client_keep_out)"); return; }
     used.add(h.lead_id);
     target(t.campaign, t.side)[lane].push(h);
   };
@@ -263,6 +275,7 @@ async function refillClient(cl, ctx) {
     if (inflight.has(r.lead_id)) { addWait(clientWaiting, "trimmed: already on its way in another push"); continue; }
     const t = putBackTarget(r, { esp: r.esp, email: r.lead_email ?? r.email }, lookup);
     if (t.why) { addWait(clientWaiting, `trimmed: ${t.why}`); continue; }
+    if (keptOut(r.lead_id, t.campaign)) { addWait(clientWaiting, "trimmed: kept out of its campaign (client_keep_out)"); continue; }
     if (used.has(r.lead_id)) continue;
     used.add(r.lead_id);
     target(t.campaign, t.side).trimmed.push(r);
@@ -309,7 +322,7 @@ async function refillClient(cl, ctx) {
     const newWhy = ctx.settings.newLeads ? noNewLeadsWhy(t.slot) : null;
     let freshNew = [];
     if (newOn && left > 0) {
-      freshNew = await newLeads({ tag, side: t.side, buckets, limit: Math.min(left, maxNew ?? left), qv, used, fresh: true });
+      freshNew = await newLeads({ tag, side: t.side, buckets, limit: Math.min(left, maxNew ?? left), qv, used, fresh: true, campaign: c });
       for (const id of freshNew) used.add(id);
       left -= freshNew.length;
     }
@@ -322,7 +335,7 @@ async function refillClient(cl, ctx) {
     let freshOther = [];
     const otherMax = Math.min(left, maxNew == null ? left : maxNew - freshNew.length);
     if (newOn && otherMax > 0) {
-      freshOther = await newLeads({ tag, side: t.side, buckets, limit: otherMax, qv, used, fresh: false });
+      freshOther = await newLeads({ tag, side: t.side, buckets, limit: otherMax, qv, used, fresh: false, campaign: c });
       for (const id of freshOther) used.add(id);
     }
     const pickH = [...pickHN, ...pickHR];

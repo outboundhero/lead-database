@@ -21,8 +21,9 @@
 //     push of K's (an unfinished item, or an id not gathered yet);
 //   - a push would take it now: the base gate (ELIGIBLE), the client's rules and
 //     never-contact (the worker's per-client statement), the fit gate's check
-//     when it applies, ReplyRouter's lists while their check is on, and a
-//     written question value when the client's pushes send one;
+//     when it applies, ReplyRouter's lists while their check is on, a written
+//     question value when the client's pushes send one, and the keep-out list
+//     (migration 173): not kept out for K, nor out of the campaign it waits for;
 //   - it has a campaign by the per-provider routing (putBackTarget, in
 //     scripts/lib/campaign-refill.mjs): C while C is one of K's live main
 //     campaigns on K's installs and still receives the lead's bucket (or names
@@ -74,6 +75,7 @@ import { isNurtureName } from "./campaign-cap-trim.mjs";
 import { campaignKey, normInstall } from "./campaign-refill.mjs";
 import { NEW_LEAD_SOURCES, REFILL_SOURCE, SWAP_SOURCE } from "./cap-push-sources.mjs";
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
+import { keptOutSql } from "./keep-out.mjs";
 import { FINISHED_CAMPAIGN_STATUSES } from "./push-attach.mjs";
 import { campaignsForLead, routeLead } from "./push-side.mjs";
 
@@ -332,7 +334,11 @@ const CAMPAIGNS_OF = (col) => `jsonb_array_elements(CASE WHEN jsonb_typeof(${col
  * A client's new leads held at the cap whose hold is still current, read batch
  * by batch (one index probe per batch on idx_push_items_claim, never a plain
  * join of push_batches and push_items), oldest hold first, with the base gate.
- * $1 tag, $2 CAP_REASON, $3 NEW_LEAD_SOURCES.
+ * $1 tag, $2 CAP_REASON, $3 NEW_LEAD_SOURCES. Never a lead the keep-out list
+ * keeps out for the client (scope 'client', migration 173): without it the
+ * swap would take contacts out to make room for a lead the push then skips.
+ * One kept out of the campaign it waits for (scope 'campaign') is left out by
+ * waitingOf (scripts/campaign-cap-trim.mjs) once that campaign is chosen.
  */
 export const WAITING_NEW_SQL =
   `WITH b AS (
@@ -351,6 +357,7 @@ export const WAITING_NEW_SQL =
           l.email, l.esp
      FROM h JOIN leads l ON l.id = h.lead_id
     WHERE (h.origin = 'new' OR h.src = ANY ($3::text[])) AND ${ELIGIBLE}
+      AND NOT ${keptOutSql("$1", "l.email")}
       AND NOT EXISTS (
             SELECT 1 FROM push_items i2 JOIN push_batches b2 ON b2.id = i2.batch_id
              WHERE i2.lead_id = h.lead_id AND b2.client_tag = $1 AND b2.id <> h.batch_id AND b2.created_at >= h.created_at

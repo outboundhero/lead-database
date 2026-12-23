@@ -12,12 +12,14 @@
 //   - its item sent: it stays pushed;
 //   - undone: dropped "undone";
 //   - no item in a batch that was gathered (the gather left the lead out):
-//     dropped "no_lead", "already_sent" or "not_eligible";
+//     dropped "no_lead", "kept_out" (the keep-out list, migration 173),
+//     "already_sent" or "not_eligible";
 //   - skipped for a reason a retry cannot change (permanentSkipNote()): as
 //     ineligible, dropped "not_eligible"; bounced or unsubscribed in the
 //     workspace, refused by Bison, or not added even with parallel sending on,
 //     dropped "bison_refused"; already in sequence in the client's own live
-//     campaign, dropped "in_campaign";
+//     campaign, dropped "in_campaign"; kept out by the keep-out list, dropped
+//     "kept_out" (the share is never tried again daily);
 //   - in a cancelled batch: held with the cancel's reason. A cancel on the
 //     Exports page is held with held_since NULL, so the daily held retry never
 //     takes it; "Push shared" with held does;
@@ -38,6 +40,7 @@
 // and its items (the Exports page).
 
 import { inTx, isUnready, read } from "./db.mjs";
+import { KEEP_OUT_REASON_RE, keptOutSql } from "../keep-out.mjs";
 import { SHARE_PUSH_SOURCES } from "../overlap-topup.mjs";
 
 /** The push_batches.push_options key that marks a share or top-up push as settled (its value: when, ISO). */
@@ -82,17 +85,20 @@ const PERMANENT_SKIPS = [
   [/^Bison: the lead is (bounced|unsubscribed) in this workspace$/, "bison_refused"],
   [/^Bison refused it: /, "bison_refused"],
   [/^Bison did not add it, even with parallel sending on$/, "bison_refused"],
+  // The keep-out list (migration 173, scripts/lib/keep-out.mjs keepOutReason): only lifting the row changes it.
+  [KEEP_OUT_REASON_RE, "kept_out"],
 ];
 
 /**
  * The dropped note of a push-time skip a retry cannot change, or null when a
  * retry may help. A lead refused in several campaigns carries one reason per
  * campaign ("#<id>: <reason>; #<id>: <reason>", push-attach.mjs itemOutcome);
- * it is permanent only when every reason is, and "in_campaign" only when every
- * reason is the client's own campaign.
+ * it is permanent only when every reason is; the note is the reasons' own when
+ * they all give the same one, else "kept_out" when one campaign kept the lead
+ * out, else "bison_refused".
  *
  * @param {string | null | undefined} error  push_items.error of a skipped item
- * @returns {"not_eligible" | "bison_refused" | "in_campaign" | null}
+ * @returns {"not_eligible" | "bison_refused" | "in_campaign" | "kept_out" | null}
  */
 export function permanentSkipNote(error) {
   const e = typeof error === "string" ? error : "";
@@ -102,7 +108,8 @@ export function permanentSkipNote(error) {
   const parts = /^#\d+: /.test(e) ? e.split(/; (?=#\d+: )/).map((p) => p.replace(/^#\d+: /, "")) : [e];
   const notes = parts.map((p) => PERMANENT_SKIPS.find(([re]) => re.test(p))?.[1] ?? null);
   if (notes.length === 0 || notes.some((n) => n === null)) return null;
-  return notes.every((n) => n === "in_campaign") ? "in_campaign" : "bison_refused";
+  if (notes.every((n) => n === notes[0])) return notes[0];
+  return notes.includes("kept_out") ? "kept_out" : "bison_refused";
 }
 
 /**
@@ -122,7 +129,7 @@ export function batchErrorNote(error) {
  * @typedef {{ status: "complete" | "cancelled" | "error", error: string | null, gathered: boolean }} EndedBatch
  *   gathered: push_batches.total IS NOT NULL
  * @typedef {{ status: "pending" | "pushing" | "sent" | "failed" | "skipped", error: string | null }} BatchItem
- * @typedef {{ undone: boolean, leadGone: boolean, sentElsewhere: boolean }} SettleRow
+ * @typedef {{ undone: boolean, leadGone: boolean, sentElsewhere: boolean, keptOut?: boolean }} SettleRow
  * @typedef {{ keep: true } | { state: "held", note: string, retry: boolean } | { state: "dropped", note: string }} SettleOutcome
  */
 
@@ -142,7 +149,7 @@ export function settleOutcome(batch, item, row) {
   if (row.undone) return { state: "dropped", note: "undone" };
   // 3. The gather left it out.
   if (!item && batch.gathered) {
-    return { state: "dropped", note: row.leadGone ? "no_lead" : row.sentElsewhere ? "already_sent" : "not_eligible" };
+    return { state: "dropped", note: row.leadGone ? "no_lead" : row.keptOut ? "kept_out" : row.sentElsewhere ? "already_sent" : "not_eligible" };
   }
   const itemError = typeof item?.error === "string" ? item.error : "";
   // 4 and 5. Skips a retry cannot change.
@@ -189,17 +196,20 @@ const BATCH_SQL = `SELECT b.client_tag, b.status, b.error, b.total IS NOT NULL A
 /**
  * The batch's rows still pushed, with their item in it, locked. Anchored on
  * the batch's own ids (lead_shares_lead_idx); items by their key. $1 the
- * batch, $2 its client, $3 whether it was gathered. The cast on the ids'
- * subquery is needed: without it "= ANY ((SELECT ...))" stays a row
- * subquery (uuid = uuid[]). Exported for the EXPLAIN check of
- * scripts/test-share-gaps.mjs.
+ * batch, $2 its client, $3 whether it was gathered. kept_out: the gather left
+ * the lead out because the client's keep-out list holds its address
+ * (migration 173). The cast on the ids' subquery is needed: without it
+ * "= ANY ((SELECT ...))" stays a row subquery (uuid = uuid[]). Exported for
+ * the EXPLAIN check of scripts/test-share-gaps.mjs.
  */
 export const SETTLE_ROWS_SQL = `SELECT s.id::text AS id, s.lead_id, s.undone_at IS NOT NULL AS undone, i.status AS item_status, i.error AS item_error,
        CASE WHEN i.lead_id IS NULL AND $3::boolean THEN NOT EXISTS (
               SELECT 1 FROM leads l WHERE l.id = s.lead_id AND l.email IS NOT NULL AND l.email <> '') END AS lead_gone,
        CASE WHEN i.lead_id IS NULL AND $3::boolean THEN EXISTS (
               SELECT 1 FROM push_items pi JOIN push_batches pb ON pb.id = pi.batch_id
-               WHERE pi.lead_id = s.lead_id AND pi.status = 'sent' AND pb.client_tag = $2 AND pi.batch_id <> $1) END AS sent_elsewhere
+               WHERE pi.lead_id = s.lead_id AND pi.status = 'sent' AND pb.client_tag = $2 AND pi.batch_id <> $1) END AS sent_elsewhere,
+       CASE WHEN i.lead_id IS NULL AND $3::boolean THEN EXISTS (
+              SELECT 1 FROM leads lk WHERE lk.id = s.lead_id AND ${keptOutSql("$2", "lk.email")}) END AS kept_out
   FROM lead_shares s
   LEFT JOIN push_items i ON i.batch_id = $1 AND i.lead_id = s.lead_id
  WHERE s.lead_id = ANY ((SELECT selected_ids FROM push_batches WHERE id = $1)::uuid[])
@@ -242,6 +252,7 @@ async function settleBatch(pool, id, log) {
         undone: r.undone === true,
         leadGone: r.lead_gone === true,
         sentElsewhere: r.sent_elsewhere === true,
+        keptOut: r.kept_out === true,
       });
       if ("keep" in o) {
         if (r.item_status === "sent") sent++;

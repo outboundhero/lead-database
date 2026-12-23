@@ -6,6 +6,7 @@ export type ShareJobState = "waiting" | "deciding" | "previewed" | "applied" | "
 export type ShareOutcome =
   | "shared"
   | "own_topup"
+  | "kept_out"
   | "filtered_inbox"
   | "already_sent"
   | "in_flight"

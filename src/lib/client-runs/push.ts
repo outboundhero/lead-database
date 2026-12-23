@@ -8,6 +8,7 @@ import { readCapSettings } from "../../../scripts/lib/campaign-cap.mjs";
 import { leftToPlaceSql, placeLeads } from "../../../scripts/lib/lead-places.mjs";
 import { CRON_LOCATION_BACKFILL } from "../../../scripts/lib/overlap-topup.mjs";
 import { ADD_COLUMN } from "../../../scripts/lib/aiark/add.mjs";
+import { keptOutLeadIds } from "../../../scripts/lib/keep-out.mjs";
 import { clientRunsFrom, CLIENT_RUNS_SETTING_KEY } from "../../../scripts/lib/client-runs/settings.mjs";
 import { PROMOTE_PUSH_OPTIONS, type CampaignReader } from "@/lib/companies/promote-push";
 import { autoPickCampaigns, leftOutText, type PickableCampaign } from "@/lib/bison/campaign-autopick";
@@ -51,9 +52,10 @@ import { sharingTx } from "@/lib/sharing/db";
 // routing stamp worked out over every campaign the pick looked at, the ones it
 // left out named in the answer (left_out) and the batch's audit line, the push
 // route's own checks (src/lib/bison/push-batch-core.ts), each lead only to
-// campaigns on its own side, Mimecast addresses held, a lead already in one of
-// the client's pushes dropped, forced, skipAlreadySent, and the run named in
-// push_options.client_run. Today these pulls' leads never reach campaigns.
+// campaigns on its own side, Mimecast addresses held, a lead on the client's
+// keep-out list (client_keep_out scope 'client', migration 173) or already in
+// one of the client's pushes dropped, forced, skipAlreadySent, and the run
+// named in push_options.client_run. Today these pulls' leads never reach campaigns.
 //
 //   - An add's leads go together, once the add has finished and its new leads
 //     are placed: placed here first with the location job's own code (as
@@ -473,12 +475,14 @@ export async function pushRunLeads(
         const { rows: mime } = await c.query(`SELECT id::text AS id FROM leads WHERE id = ANY($1::uuid[]) AND esp = 'Mimecast'`, [leadIds]);
         const mimecast = new Set(mime.map((m) => m.id as string));
         const taken = await alreadyPushed(c, tag, leadIds);
+        const keptOut = await keptOutLeadIds(c, tag, leadIds);
         const toPush: Lead[] = [];
         const seen = new Set<string>();
         for (const l of leads) {
           const side = sides.get(l.lead_id);
           if (seen.has(l.lead_id)) out("dropped", "the same lead was added twice", l);
           else if (!side) out("dropped", "the lead is gone or has no email", l);
+          else if (keptOut.has(l.lead_id)) out("dropped", `on ${tag}'s keep-out list (client_keep_out)`, l);
           else if (taken.has(l.lead_id)) out("dropped", `it is in ${tag}'s push batch ${taken.get(l.lead_id)} already`, l);
           else if (mimecast.has(l.lead_id)) out("held", "a Mimecast address, which the Leads page and shares leave out unless an operator adds them", l);
           else if (!covered.has(side)) out("held", `no ${sideName(side)} campaign of ${tag} was picked, so its ${sideName(side)} leads stay out`, l);

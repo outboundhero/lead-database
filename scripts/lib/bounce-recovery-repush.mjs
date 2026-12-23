@@ -44,8 +44,10 @@
 //             cannot take it (it bounced there, or it is paused under the
 //             SEG hold) waits, and never falls through to an open catch-all.
 //   skipped   no lead row; the push's base gate fails; never-contact; 'out' on
-//             any install; bounced again after the reset; ReplyRouter's lists
-//             for the client; a person removed it as a bad fit; replied or
+//             any install; bounced again after the reset; the client's
+//             keep-out list (client_keep_out scope 'client', migration 173;
+//             one kept out of the target campaign only waits); ReplyRouter's
+//             lists for the client; a person removed it as a bad fit; replied or
 //             interested anywhere (our copies or the live read); the client
 //             already emailed it from another campaign (live on this install,
 //             our copy elsewhere); in sequence in the client's own campaign;
@@ -505,7 +507,10 @@ export function allocate(contacts, room, max) {
  * The reset contacts to look at: outcome 'reset', not undone, from a
  * bison_reset run that has finished; with no put-back row yet, or one still
  * waiting and not undone. With what the database knows of each. $1 = one
- * install or null.
+ * install or null. kept_out: the keep-out list's rows of the address, any
+ * client (migration 173), read with each contact because its client is known
+ * only once its campaign is: the run skips a contact kept out for its client
+ * and holds one kept out of its target (scripts/lib/keep-out.mjs).
  */
 export const CANDIDATES_SQL =
   `WITH fit AS MATERIALIZED (
@@ -520,7 +525,10 @@ export const CANDIDATES_SQL =
           (coalesce(l.replies, 0) > 0 OR coalesce(l.unique_replies, 0) > 0) AS replied,
           split_part(lower(b.email), '@', 2) IN (SELECT lower(domain) FROM freemail_domains) AS freemail,
           coalesce(b.email IN (SELECT f.email FROM fit f WHERE f.email IS NOT NULL)
-                   OR (b.instance_url, b.bison_lead_id) IN (SELECT f.instance_url, f.bison_lead_id FROM fit f), false) AS fit_removed
+                   OR (b.instance_url, b.bison_lead_id) IN (SELECT f.instance_url, f.bison_lead_id FROM fit f), false) AS fit_removed,
+          (SELECT coalesce(jsonb_agg(jsonb_build_object('client_tag', ko.client_tag, 'scope', ko.scope,
+                                                        'instance_url', ko.instance_url, 'campaign_id', ko.campaign_id)), '[]'::jsonb)
+             FROM client_keep_out ko WHERE ko.email = lower(btrim(b.email))) AS kept_out
      FROM bounce_recovery_bison b
      JOIN bounce_recovery_runs ru ON ru.id = b.run_id AND ru.kind = 'bison_reset' AND ru.status <> 'running'
      LEFT JOIN bounce_recovery r ON r.instance_url = b.instance_url AND r.email = b.email

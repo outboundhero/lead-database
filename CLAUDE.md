@@ -13152,6 +13152,75 @@ Now every push does, in the push worker (`scripts/lib/replyrouter-lists.mjs`).
   removals apply once a read works; no exclusion copy = nothing pushed;
   untagged) and the route's switch.
 
+## The keep-out list (migration 173, 2026-12-23)
+
+Contacts taken out of a client's campaign must never be put back: push history
+cannot say "never again" (they hold no `sent` item for the client, so an
+ordinary filtered push re-adds them). `client_keep_out` says it, and every push
+path reads it (`scripts/lib/keep-out.mjs`).
+
+- **Per client.** A row is `client_tag` (upper case), `email` (lower case,
+  trimmed), `scope` and a `reason`; `instance_url` + `campaign_id` are the
+  campaign it came from. Scope `client` (the default) keeps the address out of
+  every campaign of that client; scope `campaign` out of that one campaign only
+  (install and id: ids repeat across installs). A row never stops another
+  client's push (clients sharing an install may mail the same leads).
+- **Where it is checked:**
+  - the push worker, per target, **before any Bison call** for the lead,
+    whatever the batch's source, client tag (or none) and options
+    (`includeAlreadyPushed`, selected ids, retries, put-backs, re-pushes). A
+    target is blocked when a row is scope `client` for the client the target
+    campaign's name names (`TAG: …`, from the batch's entry for that install
+    and id, and from Bison's own name when the entry's does not block) or for
+    the batch's client, or scope `campaign` for that campaign. The item ends
+    `skipped` with `kept out for <TAG> (client_keep_out)` (or `kept out of
+    campaign #<id> for <TAG> (client_keep_out)`), or `sent` with the partial
+    note when another target took it. A kept-out target is never held at the
+    cap, so no refill or swap is made for it. The worker prints `keep-out list:
+    checked per target …` at start;
+  - the worker's gather of a client's batch (filtered and selected ids): scope
+    `client` rows of the batch's client are never gathered;
+  - every selection that picks leads for a client before the push: the refill
+    (`HELD_SQL`, `TRIMMED_SQL`, `newLeadsSql`, and the campaign each contact
+    goes to), the swap's `WAITING_NEW_SQL` (and its target; without it the swap
+    would take contacts out to make room for a lead the push then skips) and
+    its undo, the share step (decide's outcome `kept_out`; the settle drops the
+    share with note `kept_out`, never retried), the bounce re-push (skipped for
+    the client, held when only its target is kept out), `queue-repush.mts`,
+    promotion and client runs (dropped "on <TAG>'s keep-out list");
+  - `POST /api/bison/push` (it can attach to any campaign): kept-out leads are
+    left out and counted (`keptOut`); the campaign's client is read from its
+    name in Bison.
+- **Never read as "no rows":** a failed read (the table missing included) sends
+  the worker's claimed leads back untouched and nothing is pushed until it can
+  be read; the scripts and routes stop with the error. So **apply 173 before
+  deploying this code**, and back the code out before dropping the table.
+- **Not covered:** ReplyRouter's own attach paths (its hard reset included:
+  only its holds come back through our refill, which reads the list), manual
+  uploads in Bison, and tools outside this repo. The counts (push-stats,
+  forecast, availability) do not read the list.
+- **Adding rows:** `node scripts/client-keep-out-add.mjs --tag=TAG
+  --file=<removal log .jsonl: one {"id", "removed_at"} per line> --instance=<install>
+  [--campaign=<id>] [--scope=client|campaign] [--reason=…] [--expect=<n>]`. A dry
+  run (counts only: ids, mapped through `bison_leads`, distinct addresses, leads
+  we hold, already on the list) unless `--apply`, which writes in one
+  transaction (`ON CONFLICT DO NOTHING`) and rolls back unless every address is
+  on the list after. It refuses a non-local database without `--production`,
+  and an id our copy of Bison does not hold without `--allow-unmapped`. Each run
+  against production needs the user's go.
+- **Removing rows:** `DELETE FROM client_keep_out WHERE client_tag = '<TAG>' AND
+  email = '<address>' [AND scope = …]`, with the user's go. The address can then
+  be pushed to that client again; the list keeps no history of lifted rows.
+- **Tests:** `node scripts/test-client-keep-out.mjs` (local database only, 173
+  applied, under the shared lock; made-up clients `ZZK1` to `ZZK3`, addresses at
+  `example.test`, a made-up Bison; no network): the pure rules, the migration's
+  keys and checks, the worker end to end (every batch kind and option, scope
+  client and campaign, ids repeating across installs, entries without a name,
+  the cap, retries, a failed read), every selection's statement, the scripts
+  that pick a campaign (refill preview, swap dry run, bounce re-push dry run,
+  queue-repush), the share decide and settle, promotion and client runs, the
+  push route, and the data script's dry run and apply.
+
 ## 50K campaign cap, step 2: the trim (migration 145, 2026-12-04)
 
 Takes the excess out of every campaign over the cap that can still send:

@@ -135,9 +135,9 @@ export const SHARE_SKIP_REASONS = Object.freeze({
   no_new_leads: "the import added no new lead",
 });
 
-/** lead_shares.outcome. The first two are shares; the rest say why a fitting lead was not shared. */
+/** lead_shares.outcome. The first two are shares; the rest say why a fitting lead was not shared (kept_out: migration 173). */
 export const SHARE_OUTCOMES = Object.freeze([
-  "shared", "own_topup", "filtered_inbox", "already_sent", "in_flight", "already_shared", "already_tagged", "same_install", "also_fits",
+  "shared", "own_topup", "kept_out", "filtered_inbox", "already_sent", "in_flight", "already_shared", "already_tagged", "same_install", "also_fits",
 ]);
 export const SHARING_OUTCOMES = Object.freeze(["shared", "own_topup"]);
 /** lead_shares.push_state: null until queued. */

@@ -122,6 +122,7 @@ import {
 } from "./lib/campaign-swap.mjs";
 import { eligibilitySql, fitCheckOn, scoringStatusFor } from "./lib/enrich/fit-push.mjs";
 import { suggestBucketFromName } from "./lib/esp-bucket.mjs";
+import { keepOutVerdict, readKeepOutByLead } from "./lib/keep-out.mjs";
 import { campaignTag, FINISHED_CAMPAIGN_STATUSES } from "./lib/push-attach.mjs";
 import { copyTag } from "./lib/questions/names.mjs";
 import { RR_GATE_SQL, readRrSettings, rrReadiness, rrSkipReason } from "./lib/replyrouter-lists.mjs";
@@ -1194,12 +1195,21 @@ async function waitingOf(cl, world, { filters = true } = {}) {
   }
   const lookup = putBackLookup(world.byTag.get(tag) ?? [], world.byKey, { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
   const sides = lookup.sides;
+  // THE KEEP-OUT LIST (migration 173): WAITING_NEW_SQL already left out every
+  // lead kept out for the client; a lead kept out of the campaign it would
+  // wait for (scope 'campaign') is left out here, once that campaign is
+  // chosen, so no contact is ever taken out to make room for it.
+  const keepOut = rows.length ? await readKeepOutByLead({ query: async (s, p) => ({ rows: await read(s, p, "120s") }) }, rows.map((r) => r.lead_id)) : new Map();
   const byCampaign = new Map();
   for (const r of rows) {
     const [first] = heldTargets(r);
     if (!first) { note("no campaign recorded"); continue; }
     const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, { esp: r.esp, email: r.email }, lookup);
     if (t.why) { note(t.why); continue; }
+    if (keepOutVerdict({ rows: keepOut.get(r.lead_id), target: t.campaign, targetName: t.campaign.name, batchTag: tag })) {
+      note("kept out of the campaign it waits for (client_keep_out)");
+      continue;
+    }
     const k = campaignKey(t.campaign.instance_url, t.campaign.id);
     if (!byCampaign.has(k)) byCampaign.set(k, { campaign: t.campaign, side: t.side, leads: [] });
     byCampaign.get(k).leads.push({ lead_id: r.lead_id, held_at: r.created_at });
@@ -1710,7 +1720,7 @@ async function swapUndo() {
          ${BACKLOG_LEAD_JOIN}
         WHERE t.run_id = $1 AND b.reason = 'swapped' AND b.status = 'waiting'
         ORDER BY b.id`, [UNDO]);
-    const sum = { queued: 0, waiting: 0, batches: 0 };
+    const sum = { queued: 0, waiting: 0, batches: 0, keptOut: 0 };
     const byTag = new Map();
     for (const r of waiting) { if (!byTag.has(r.client_tag)) byTag.set(r.client_tag, []); byTag.get(r.client_tag).push(r); }
     for (const [tag, rows] of byTag) {
@@ -1727,11 +1737,19 @@ async function swapUndo() {
       const lookup = putBackLookup(world.byTag.get(tag) ?? [], world.byKey, { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
       const qv = await questionVariableOf(pool, tag);
       const written = qv ? new Set((await read(WRITTEN_SQL, [qv.id, rows.filter((r) => r.lead_id).map((r) => r.lead_id)])).map((r) => r.lead_id)) : null;
+      // THE KEEP-OUT LIST (migration 173): a contact kept out for the client, or out of the campaign it would go back
+      // to, stays waiting (never queued back); the push worker would skip it anyway.
+      const keepOut = await readKeepOutByLead({ query: async (s, p) => ({ rows: await read(s, p, "120s") }) }, rows.map((r) => r.lead_id).filter(Boolean));
       const targets = new Map();
       for (const r of rows) {
         if (!r.lead_id || (written && !written.has(r.lead_id))) { sum.waiting++; continue; }
         const t = putBackTarget(r, { esp: r.esp, email: r.lead_email ?? r.email }, lookup);
         if (t.why) { sum.waiting++; continue; }
+        if (keepOutVerdict({ rows: keepOut.get(r.lead_id), target: t.campaign, targetName: t.campaign.name, batchTag: tag })) {
+          sum.waiting++;
+          sum.keptOut++;
+          continue;
+        }
         const k = campaignKey(t.campaign.instance_url, t.campaign.id);
         if (!targets.has(k)) targets.set(k, { campaign: t.campaign, side: t.side, rows: [] });
         targets.get(k).rows.push(r);
@@ -1773,7 +1791,8 @@ async function swapUndo() {
     }
     await q(`UPDATE campaign_cap_trim_runs SET undone_at = coalesce(undone_at, now()), undone_by = coalesce(undone_by, $2) WHERE id = $1`, [UNDO, BY]);
     log(`undo of swap ${UNDO}: ${fmt(sum.queued)} contact(s) queued back in ${plural(sum.batches, "push batch")}, ` +
-        `${fmt(sum.waiting)} wait for room (the refill puts them back first among reused contacts)`);
+        `${fmt(sum.waiting)} wait for room (the refill puts them back first among reused contacts)` +
+        `${sum.keptOut ? `; ${fmt(sum.keptOut)} of those stay out: the keep-out list keeps them out (client_keep_out)` : ""}`);
   } finally {
     await releaseLeases();
   }

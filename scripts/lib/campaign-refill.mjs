@@ -16,6 +16,10 @@
 //   4. reused leads a push held back from it at the cap (ours, and
 //      ReplyRouter's hard-reset import's), oldest first;
 //   5. only with "new_leads" on: the client's other database leads.
+// None of the five is ever a contact the keep-out list (migration 173,
+// scripts/lib/keep-out.mjs) keeps out for the client (the statements leave it
+// out), nor one it keeps out of the campaign the contact would go to (the
+// refill checks that once the campaign is chosen).
 // The per-provider routing (TASK-5B Step 2, commit B) decides where each one
 // goes, by the rules in scripts/lib/esp-bucket.mjs, on the side of the
 // campaign's install (B2B by leads.esp, B2C by the address):
@@ -44,6 +48,7 @@ import {
   GMAIL_DOMAINS, OTHER_SEG_PATTERNS, OUTLOOK_DOMAIN_RE, OUTLOOK_RE, bucketLabel, espBucket, receivers, routingPlan, suggestBucketFromName,
 } from "./esp-bucket.mjs";
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
+import { keptOutSql } from "./keep-out.mjs";
 import { campaignTag, FINISHED_CAMPAIGN_STATUSES } from "./push-attach.mjs";
 import { loadQuestionSettings, questionSwitchOn } from "./questions/settings.mjs";
 
@@ -500,7 +505,9 @@ export const BACKLOG_LEAD_COLUMNS =
  * A client's contacts the trim or the swap took out, waiting to go back
  * (reason one of $2, BACKLOG_REASONS: a reason added later is never put back by
  * accident), oldest removal first, with our lead id (found by address when the
- * trim had none), and that lead's address and ESP.
+ * trim had none), and that lead's address and ESP. A contact the keep-out list
+ * keeps out for the client (scope 'client', by the row's own address; migration
+ * 173) is never read: its row stays waiting until the list lets it go.
  */
 export const TRIMMED_SQL =
   `SELECT b.id::text AS id, b.instance_url, b.campaign_id, b.bison_lead_id::text AS bison_lead_id, b.email, b.reason,
@@ -508,6 +515,7 @@ export const TRIMMED_SQL =
      FROM campaign_cap_backlog b
      ${BACKLOG_LEAD_JOIN}
     WHERE b.client_tag = $1 AND b.status = 'waiting' AND b.reason = ANY ($2::text[])
+      AND NOT ${keptOutSql("$1", "b.email")}
     ORDER BY b.id`;
 
 /**
@@ -526,6 +534,10 @@ export const TRIMMED_SQL =
  * scan of the whole 263 MB index (its only condition status = 'skipped': the
  * index's second column, and PostgreSQL 17 has no skip scan) and read about
  * 0.86M skipped items of every client, for each client. Same rows.
+ *
+ * A lead the keep-out list keeps out for the client (scope 'client',
+ * migration 173) is never read: a hold of it is never put back (ReplyRouter's
+ * hard-reset holds included).
  */
 export const HELD_SQL =
   `WITH b AS (
@@ -544,6 +556,7 @@ export const HELD_SQL =
           l.email, l.esp
      FROM h JOIN leads l ON l.id = h.lead_id
     WHERE ${ELIGIBLE}
+      AND NOT ${keptOutSql("$1", "l.email")}
       AND NOT EXISTS (SELECT 1 FROM push_items i2 JOIN push_batches b2 ON b2.id = i2.batch_id
                        WHERE i2.lead_id = h.lead_id AND b2.client_tag = $1 AND b2.id <> h.batch_id AND b2.created_at >= h.created_at)
     ORDER BY h.created_at, h.lead_id`;
@@ -595,7 +608,8 @@ export const NEW_PULL_SQL =
  * buckets (newLeadBuckets: a text[]), $3 RETRY_DAYS, $4 CAP_REASON, $5 the
  * last id read (or null), $6 how many, $7 the question variable's id.
  * fresh true: only new pulls (NEW_PULL_SQL), the refill's second lane; false:
- * only the others, its last lane; unset: both.
+ * only the others, its last lane; unset: both. Never a lead the keep-out list
+ * keeps out for the client (scope 'client', migration 173).
  *
  * @param {string[]} conds
  * @param {{ side?: string, withVar?: boolean, fresh?: boolean }} [opts]
@@ -608,6 +622,7 @@ export function newLeadsSql(conds, { side, withVar = false, fresh } = {}) {
        WHERE pb.client_tag = $1 AND pb.status IN ('pending', 'scoring', 'gathering'))
     SELECT l.id::text AS id FROM leads l
      WHERE ${where} AND ${ELIGIBLE} AND ${leadBucketSql(side)} = ANY ($2::text[])${pull}
+       AND NOT ${keptOutSql("$1", "l.email")}
        AND NOT EXISTS (SELECT 1 FROM push_items pi JOIN push_batches pb ON pb.id = pi.batch_id
                         WHERE pi.lead_id = l.id AND pb.client_tag = $1
                           AND (pi.status IN ('sent', 'pending', 'pushing')

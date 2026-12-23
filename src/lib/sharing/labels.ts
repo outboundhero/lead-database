@@ -17,6 +17,7 @@ export const JOB_STATE_LABEL: Record<ShareJobState, string> = {
 export const OUTCOME_LABEL: Record<ShareOutcome, string> = {
   shared: "Shared",
   own_topup: "Own top-up",
+  kept_out: "On the client's keep-out list",
   filtered_inbox: "General inbox on the Clay filter",
   already_sent: "Already sent",
   in_flight: "Being pushed",
@@ -28,7 +29,7 @@ export const OUTCOME_LABEL: Record<ShareOutcome, string> = {
 
 /** The outcomes in the order the page lists them: shares first. */
 export const OUTCOME_ORDER: ShareOutcome[] = [
-  "shared", "own_topup", "filtered_inbox", "already_sent", "in_flight", "already_shared", "already_tagged", "same_install", "also_fits",
+  "shared", "own_topup", "kept_out", "filtered_inbox", "already_sent", "in_flight", "already_shared", "already_tagged", "same_install", "also_fits",
 ];
 
 export const PUSH_STATE_LABEL: Record<SharePushState, string> = {
@@ -46,6 +47,7 @@ const DROP_NOTES: Record<string, string> = {
   already_sent: "already sent to this client by another push",
   not_eligible: "not eligible when pushed (no email, bounced, not valid, or outside the client's rules then)",
   bison_refused: "Bison would not take it (bounced or unsubscribed there, or refused by Bison)",
+  kept_out: "on this client's keep-out list (client_keep_out)",
 };
 
 export function pushNoteText(note: string | null | undefined): string {

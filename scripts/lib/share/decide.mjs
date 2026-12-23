@@ -13,6 +13,9 @@
 //      client's own push rules plus the share extras, only while it can
 //      receive. Every statement is anchored on the ids.
 //   3. Why not (REASONS_SQL), the first that applies, in this order:
+//        kept_out        the receiver's keep-out list holds the address
+//                        (client_keep_out scope 'client', migration 173):
+//                        never shared or topped up to that client
 //        filtered_inbox  a general inbox the loaded Clay filter matches
 //        already_sent    a push item sent in a push for the receiver
 //        in_flight       a push item pending or pushing in a live push for the
@@ -37,6 +40,7 @@
 // writeReceiver() stores one receiver's rows in one transaction.
 
 import { clientPool, flagOn, normTag } from "../enrich/settings.mjs";
+import { keptOutSql } from "../keep-out.mjs";
 import { generalInboxMatchSql, SHARE_CHUNK } from "../overlap-topup.mjs";
 import { inTx, read, slices, tagTestSql } from "./db.mjs";
 
@@ -353,6 +357,7 @@ export function reasonsSql(withFilter) {
   )
   SELECT f.id AS lead_id, l.country_code, l.state_code, l.location_id::text AS location_id,
          CASE
+           WHEN ${keptOutSql("$2", "l.email")} THEN 'kept_out'
            ${withFilter ? `WHEN ${generalInboxMatchSql("l", "$6")} THEN 'filtered_inbox'` : ""}
            WHEN EXISTS (SELECT 1 FROM push_items pi JOIN push_batches pb ON pb.id = pi.batch_id
                          WHERE pi.lead_id = f.id AND pb.client_tag = $2 AND pi.status = 'sent') THEN 'already_sent'

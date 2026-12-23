@@ -28,6 +28,7 @@
 // re-push batch is never the template: it names one campaign its script chose.
 import { Client } from "pg";
 import { scoringStatusFor } from "./lib/enrich/fit-push.mjs";
+import { keptOutSql } from "./lib/keep-out.mjs";
 import { SCRIPT_BATCH_SOURCES } from "./lib/push-side.mjs";
 
 const argv = process.argv.slice(2);
@@ -146,6 +147,9 @@ const rows = await q(`
         from j group by 1,2,3,4
     ) p
    where correct = 0
+     -- Never a lead the client's keep-out list holds (client_keep_out, scope
+     -- 'client', migration 173): it must not go back to the client at all.
+     and not ${keptOutSql("p.client_tag", "p.email")}
      -- Already tried by a push made AFTER the routing fix, and deliberately not
      -- sent: outside the client's targeting, refused by Bison (unsubscribed,
      -- bounced, in another sequence) or unfetchable. That verdict came from the

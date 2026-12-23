@@ -5,6 +5,7 @@ import { installRole } from "../../../scripts/lib/bison-groups.mjs";
 import { loadQuestionSettings, questionSwitchOn } from "../../../scripts/lib/questions/settings.mjs";
 import { copyTag } from "../../../scripts/lib/questions/names.mjs";
 import { PUSH_NOTE } from "../../../scripts/lib/enrich/promote.mjs";
+import { keptOutLeadIds } from "../../../scripts/lib/keep-out.mjs";
 import {
   notePushCells,
   PROMOTE_PUSH_SOURCE,
@@ -56,8 +57,9 @@ import { sharingTx } from "@/lib/sharing/db";
 //     the client's B2B or B2C install: when the picked campaigns cover one
 //     side only, the other side's leads are held ("no B2C campaign"). Mimecast
 //     addresses are held too, as the Leads page and shares leave them out by
-//     default. A lead that is gone, or already in one of the client's pushes,
-//     is dropped.
+//     default. A lead that is gone, on the client's keep-out list
+//     (client_keep_out scope 'client', migration 173), or already in one of
+//     the client's pushes, is dropped.
 //   - The rest go into ONE push_batches row: the picked campaigns, exactly
 //     these lead ids, the client's tag, no email side, forced (the route's
 //     24-hour guard never applies to it), push_options source "promote" with
@@ -304,12 +306,14 @@ export async function pushPromoted(
       const { rows: mime } = await c.query(`SELECT id::text AS id FROM leads WHERE id = ANY($1::uuid[]) AND esp = 'Mimecast'`, [ids]);
       const mimecast = new Set(mime.map((m) => m.id as string));
       const taken = await alreadyPushed(c, tag, ids);
+      const keptOut = await keptOutLeadIds(c, tag, ids);
       const outcomes: Record<string, Outcome> = {};
       const out = (state: Outcome["state"], why: string, r: Row) => (outcomes[`${state}|${why}`] ??= { state, why, rows: [] }).rows.push(r);
       const toPush: Row[] = [];
       for (const r of rows) {
         const side = r.lead_id ? sides.get(r.lead_id) : undefined;
         if (!r.lead_id || !side) out("dropped", "the lead is gone or has no email", r);
+        else if (keptOut.has(r.lead_id)) out("dropped", `on ${tag}'s keep-out list (client_keep_out)`, r);
         else if (taken.has(r.lead_id)) out("dropped", `it is in ${tag}'s push batch ${taken.get(r.lead_id)} already`, r);
         else if (mimecast.has(r.lead_id)) out("held", "a Mimecast address, which the Leads page and shares leave out unless an operator adds them", r);
         else if (!covered.has(side)) out("held", `no ${sideName(side)} campaign of ${tag} was picked, so its ${sideName(side)} leads stay out`, r);
