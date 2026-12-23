@@ -64,7 +64,7 @@ import {
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
 import { keptOutSql } from "./keep-out.mjs";
 import { campaignTag, FINISHED_CAMPAIGN_STATUSES } from "./push-attach.mjs";
-import { overflowWinner, rowFacts } from "./campaign-overflow.mjs";
+import { overflowChoice } from "./campaign-overflow.mjs";
 import { loadQuestionSettings, questionSwitchOn } from "./questions/settings.mjs";
 
 /** The switch's enrich_settings key. */
@@ -285,10 +285,11 @@ function receiversByName(list, bucket, side) {
  * campaign whose name names no bucket has its side's default role
  * (google_custom on B2B, the old catch-all on B2C). With `overflow` (the
  * overflow rule on for the client, overflowFor of campaign-overflow.mjs), two
- * or more campaigns of one role that share lead buckets and all name the role
- * make a slot after all: the campaign overflowWinner picks by their Bison
- * rows (status, total_leads, id), with overflow = { losers, why }; one it
- * cannot decide stays ambiguous, with undecided = its why. Pure.
+ * or more campaigns of one role that share lead buckets make a slot after
+ * all when overflowChoice decides them (every name names the role; then the
+ * rule over their Bison rows: status, total_leads, id), with overflow =
+ * { losers, why }; one it cannot decide (a bespoke name among them, a count
+ * or status missing) stays ambiguous, with undecided = its why. Pure.
  *
  * @param {any[]} campaigns  the campaigns read from Bison, each with instance_url
  * @param {{ tag: string, b2b?: string | null, b2c?: string | null }} client
@@ -314,9 +315,9 @@ export function campaignSlots(campaigns, { tag, b2b, b2c }, overflow = null) {
       }
       const ambiguous = { install, side, bucket: role, campaign: null, covers: [], clash: [...es[0].covers],
         ambiguous: es.map((e) => e.campaign).sort((a, b) => Number(a.id) - Number(b.id)) };
-      // The overflow rule decides a duplicate that takes leads, when every name names the role (never a bespoke one).
-      if (overflow && es[0].covers.length > 0 && es.every((e) => suggestBucketFromName(e.campaign?.name, side) !== null)) {
-        const r = overflowWinner(es.map((e) => rowFacts(e.campaign)), overflow.limit);
+      // The overflow rule decides a duplicate that takes leads (overflowChoice: never one with a bespoke name).
+      if (overflow && es[0].covers.length > 0) {
+        const r = overflowChoice(es.map((e) => e.campaign), overflow.limit, side);
         if (r.winner !== null) {
           const w = es[r.winner];
           out.set(slotKey(install, role), { install, side, bucket: role, campaign: w.campaign, covers: [...w.covers],
@@ -398,11 +399,11 @@ export function putBackLookup(campaigns, byKey, { tag, b2b, b2c }, overflow = nu
  *      its campaign is gone from Bison, off the client's installs, or no
  *      longer one of the client's main campaigns.
  * The overflow rule (ctx.overflow, with moveHeldNew) applies to held NEW
- * leads only (newLead): when two or more campaigns that all name the role
- * receive the bucket, the one overflowWinner picks takes it, before rule 1
- * (a new lead held for a full campaign goes to its "2"), with overflow = why
- * and losers = the others. One it cannot decide falls back to the rules
- * above, with undecided = its why. Pure.
+ * leads only (newLead): when two or more campaigns receive the bucket, the
+ * one overflowChoice picks takes it, before rule 1 (a new lead held for a
+ * full campaign goes to its "2"), with overflow = why and losers = the
+ * others. One it cannot decide (a bespoke name among them, a count or status
+ * missing) falls back to the rules above, with undecided = its why. Pure.
  *
  * @param {{ instance_url: string, campaign_id: string | number }} ref
  * @param {{ esp?: unknown, email?: unknown } | null | undefined} lead  the contact's leads.esp and leads.email
@@ -425,8 +426,8 @@ export function putBackTarget(ref, lead, { byKey, sides, tag, live, overflow = n
   const key = campaignKey(install, c.id);
   /** @type {{ undecided?: string }} */
   const note = {};
-  if (newLead && overflow?.moveHeldNew === true && takers.length > 1 && takers.every((x) => suggestBucketFromName(x.name, side) !== null)) {
-    const r = overflowWinner(takers.map((x) => rowFacts(x)), overflow.limit);
+  if (newLead && overflow?.moveHeldNew === true && takers.length > 1) {
+    const r = overflowChoice(takers, overflow.limit, side);
     if (r.winner !== null) {
       const w = takers[r.winner];
       return { campaign: w, side, instead: campaignKey(w.instance_url, w.id) !== key, overflow: r.why, losers: takers.filter((x) => x !== w) };

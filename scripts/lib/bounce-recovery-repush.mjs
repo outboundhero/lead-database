@@ -72,7 +72,7 @@ import { liveCheck } from "./bison/fit-removal.mjs";
 import { installRole } from "./bison-groups.mjs";
 import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
 import { CAP_REASON } from "./campaign-cap.mjs";
-import { overflowWinner, rowFacts } from "./campaign-overflow.mjs";
+import { overflowChoice } from "./campaign-overflow.mjs";
 import {
   IN_FLIGHT_SQL, TARGET_MARKET_COLUMNS, batchCampaign, campaignKey, chunks, insertBatchSql, isLiveMain, normInstall, roomOf, sidesOf,
 } from "./campaign-refill.mjs";
@@ -216,7 +216,7 @@ export function repushSet({ install, tag, side, campaigns }) {
  * buckets it takes there), which its batch is stamped with (repushCampaign).
  * A campaign's role comes from its name only. With `overflow` (the overflow
  * rule on for the client, overflowFor of scripts/lib/campaign-overflow.mjs),
- * two or more open candidates are no tie: the one overflowWinner picks by
+ * two or more open candidates are no tie: the one overflowChoice picks by
  * their Bison rows (under the cap's limit, else the newest) is the target,
  * with overflow = its why; one it cannot decide waits as above, its why
  * saying so. Pure.
@@ -239,7 +239,7 @@ export function targetFor({ install, tag, bounced, bucket, side, campaigns, over
     return { campaign: set[open[0]], role, covers: [...covers] };
   }
   if (open.length > 1 && overflow) {
-    const r = overflowWinner(open.map((i) => rowFacts(set[i])), overflow.limit);
+    const r = overflowChoice(open.map((i) => set[i]), overflow.limit, side);
     if (r.winner !== null) {
       const { role, covers } = routingPlan(copies, side).entries[open[r.winner]];
       return { campaign: set[open[r.winner]], role, covers: [...covers], overflow: r.why };

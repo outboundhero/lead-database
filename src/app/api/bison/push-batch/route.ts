@@ -81,6 +81,9 @@ interface PushBatchPayload {
   // besides the usual ones, picked in the export popup. Only with clientTag, as
   // pushOptions. The worker skips leads without a written value.
   questionVariableId?: string | null;
+  // When the server read the campaign list the ticks come from (the list's sync.fetchedAt): how old the total_leads
+  // and status the popup posts are, for the overflow rule. Never stored on the batch.
+  campaignsReadAt?: string | null;
 }
 
 /**
@@ -98,6 +101,22 @@ function postedFacts(posted: unknown): Map<string, OverflowFacts> {
     out.set(key, { id: row.id, status: row.status, leads: row.total_leads });
   }
   return out;
+}
+
+/** How old the popup's campaign list may be for the overflow rule to read its counts (the scoped list's cache is 60 s). */
+const OVERFLOW_COUNTS_MAX_AGE_MS = 5 * 60_000;
+
+/**
+ * Why the counts the popup posted are too old for the overflow rule, or null when they are fresh enough:
+ * campaignsReadAt (the server's own read time of the list, so no browser clock is trusted) missing, unreadable, or
+ * more than OVERFLOW_COUNTS_MAX_AGE_MS ago. A campaign can fill, or be trimmed under the cap, while a popup stays open.
+ */
+function staleCountsWhy(readAt: unknown, now = Date.now()): string | null {
+  const at = typeof readAt === "string" ? Date.parse(readAt) : NaN;
+  if (!Number.isFinite(at)) return "the push did not say when its campaign list was read, so their lead counts and statuses may be out of date";
+  const age = now - at;
+  if (age <= OVERFLOW_COUNTS_MAX_AGE_MS) return null;
+  return `their lead counts and statuses are from a campaign list read ${Math.floor(age / 60_000)} minutes ago (over 5), so they may be out of date`;
 }
 
 export async function POST(request: NextRequest) {
@@ -241,12 +260,19 @@ export async function POST(request: NextRequest) {
     // the ticks name two or more of the client's campaigns of one role on one install (a full "Google + Custom"
     // and its "Google + Custom 2"), the one the rule picks keeps the lead buckets they share and the others'
     // routing covers lose them, so each lead goes to one of them. The counts and statuses are the popup's own
-    // read (total_leads and status in the posted campaigns; nothing new is stored on the batch). Without them,
-    // or with the rule off for the client, the stamps stay exactly as above.
-    const overflow = overflowFor(await readOverflowSettingsSafely(getPool(), { label: "push-batch" }), clientTag);
+    // read (total_leads and status in the posted campaigns; nothing new is stored on the batch), and only while
+    // that read is under 5 minutes old (campaignsReadAt). A duplicate of a client the switch is off for (ticks of
+    // another client's campaigns) is never decided. Without the counts, with them too old, or with the rule off
+    // for the client, the stamps stay exactly as above.
+    const overflowSwitch = await readOverflowSettingsSafely(getPool(), { label: "push-batch" });
+    const overflow = overflowFor(overflowSwitch, clientTag);
     if (overflow) {
-      const facts = postedFacts(body.campaigns);
-      overflowResult = overflowStamps(campaigns, (c) => facts.get(`${c.instance_url}|${String(c.id)}`) ?? null, overflow.limit);
+      const stale = staleCountsWhy(body.campaignsReadAt);
+      const facts = stale ? new Map<string, OverflowFacts>() : postedFacts(body.campaigns);
+      overflowResult = overflowStamps(campaigns, (c) => facts.get(`${c.instance_url}|${String(c.id)}`) ?? null, overflow.limit, {
+        decides: (tag) => overflowFor(overflowSwitch, tag) !== null,
+        ...(stale ? { noFacts: stale } : {}),
+      });
       for (const u of overflowResult.undecided) {
         console.warn(
           `[push-batch] ${clientTag}: the overflow rule could not decide between #${u.campaigns.join(", #")} on ${u.install} ` +

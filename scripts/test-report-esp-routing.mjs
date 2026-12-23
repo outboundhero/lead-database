@@ -1115,10 +1115,14 @@ eq("ZZO5 (no duplicate): its verdict as without the rule, nothing decided", [z5.
 eq("the totals: the rollout list", ov.totals, { decided: 1, undecided: 0, changed: 1, unblocked: 1 });
 const noCount = R.overflowVerdicts(R.audit(OV_WITH_2.map((r) => (r.cid === "7201" ? { ...r, leads: undefined } : r)), {}),
   R.leadCounts(OV_WITH_2.map((r) => (r.cid === "7201" ? { ...r, leads: undefined } : r))), 50000, applyOverflow);
-eq("a count missing: not decided, the verdict still blocked, with why",
-  [noCount.clients.find((c) => c.tag === "ZZO1").blocked, noCount.totals],
-  [`2 Google + Custom campaigns on ${G1B} (the overflow rule could not decide: #7201's lead count is not known), so tick the ones to use`,
-    { decided: 0, undecided: 1, changed: 1, unblocked: 0 }]);
+eq("a count missing: not decided, the verdict still blocked, with why; a reason that only gains the rule's words is no change (the rollout list)",
+  [noCount.clients.find((c) => c.tag === "ZZO1").blocked, noCount.clients.find((c) => c.tag === "ZZO1").changed, noCount.totals],
+  [`2 Google + Custom campaigns on ${G1B} (the overflow rule could not decide: #7201's lead count is not known), so tick the ones to use`, false,
+    { decided: 0, undecided: 1, changed: 0, unblocked: 0 }]);
+eq("... its text says so", missingLines(R.renderText({ ...R.audit(OV_WITH_2, {}), overflow: noCount }), [
+  `ZZO1: blocked: 2 Google + Custom campaigns on ${G1B} (the overflow rule could not decide: #7201's lead count is not known), so tick the ones to use (as without the rule)`,
+  "duplicates decided: 0; not decided: 1; clients whose verdict changes: 0 (0 no longer blocked)",
+]), []);
 const textWith = R.renderText({ ...ovBase, overflow: ov });
 eq("the text: the report as before, then the overflow section",
   [textWith.startsWith(R.renderText(ovBase).trimEnd()), missingLines(textWith, [

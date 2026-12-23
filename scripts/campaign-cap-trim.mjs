@@ -1231,8 +1231,8 @@ async function waitingOf(cl, world, { filters = true } = {}) {
     const [first] = heldTargets(r);
     if (!first) { note("no campaign recorded"); continue; }
     const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, { esp: r.esp, email: r.email }, lookup, { newLead: true });
-    if (t.undecided) note(`the overflow rule could not decide (${t.undecided}), so its own campaign's rule`);
-    if (t.why) { note(t.why); continue; }
+    // A lead the rule could not decide for is placed by its own campaign's rule; only one that waits says why, once.
+    if (t.why) { note(t.undecided ? `${t.why} (the overflow rule could not decide: ${t.undecided})` : t.why); continue; }
     if (keepOutVerdict({ rows: keepOut.get(r.lead_id), target: t.campaign, targetName: t.campaign.name, batchTag: tag })) {
       note("kept out of the campaign it waits for (client_keep_out)");
       continue;

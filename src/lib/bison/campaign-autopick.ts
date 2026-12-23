@@ -54,7 +54,8 @@
 // tie, or none under the cap: the newest, the highest id), and the others are
 // left out with why ("Google + Custom leads go to #12: under the 50,000
 // cap"). A clash it cannot decide (a count or a status missing, a bespoke
-// campaign) stays a clash, with the reason added to the message. Without
+// campaign) stays a clash, with the reason added to the message, so every
+// caller keeps today's answer for it (the automated pushes hold). Without
 // `overflow` the pick is exactly as above.
 //
 // Pure, no React — scripts/test-campaign-autopick.mts covers it.
@@ -88,12 +89,11 @@ export interface AutoPickOverflow {
   limit: number;
 }
 
-/** A duplicate the overflow rule could not decide; transient when the facts may be there on the next read (a count or a status). */
+/** A duplicate the overflow rule could not decide, and why (the same reason the blocked message carries). */
 export interface AutoPickUndecided {
   install: string;
   role: string;
   why: string;
-  transient: boolean;
 }
 
 export interface AutoPick<C> {
@@ -114,7 +114,7 @@ export interface AutoPick<C> {
 /** What the pick reads of a routing plan, with the overflow's marks when it ran (applyOverflow). */
 interface PlanView {
   entries: ReadonlyArray<{ role: string; covers: readonly string[]; lost?: { winner: number; why: string } }>;
-  clashes: ReadonlyArray<{ role: string; campaigns: readonly unknown[]; why?: string; transient?: boolean }>;
+  clashes: ReadonlyArray<{ role: string; campaigns: readonly unknown[]; why?: string }>;
 }
 
 /** Why a campaign is left unticked. */
@@ -224,7 +224,7 @@ export function autoPickCampaigns<C extends PickableCampaign>(
     for (const k of plan.clashes) {
       const reason = overflow ? ` (the overflow rule could not decide: ${k.why ?? "no reason given"})` : "";
       clashes.push(`${k.campaigns.length} ${bucketLabel(k.role, side)} campaigns on ${d}${reason}`);
-      if (overflow) undecided.push({ install: d, role: k.role, why: k.why ?? "", transient: k.transient === true });
+      if (overflow) undecided.push({ install: d, role: k.role, why: k.why ?? "" });
     }
     plan.entries.forEach((e, j) => {
       const i = at[j];

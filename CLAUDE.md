@@ -13614,37 +13614,58 @@ the popup's bundle) decides such a duplicate instead.
   switch is on or off**: the rule only chooses between duplicates. An unknown
   status, a missing count for a campaign that could win, bad ids or a bad
   limit leave the clash undecided: today's behaviour, with the reason added.
-  A clash between tiers is decided on status alone, without counts.
+  The counts are read newest first, so a missing count matters only when
+  every newer campaign is known to be full: a full campaign with no count
+  next to its empty "2" is still decided for the 2. A clash between tiers is
+  decided on status alone, without counts.
+- **One test of a duplicate:** `overflowMembersWhy` (one client's campaigns,
+  every name naming the role) is the only admission test, used by every flow
+  (`applyOverflow`, `overflowStamps`, and through `overflowChoice` the
+  refill's slots and put-backs and the re-push target). The G sweep in
+  test-campaign-overflow checks that flows seeing the same campaigns choose
+  the same one.
 - **Switch:** `enrich_settings.campaign_overflow` =
   `{"enabled": true, "tags": ["TAG"], "move_held_new": false}` (`"*"` = every
   client). No row, `enabled` not exactly true, or `tags` not a list of tags:
-  off, and every caller behaves exactly as before. Read per request (web) and
-  per run (scripts): no deploy to turn it on or off. A failed read counts as
-  off, with a warning.
+  off, and every caller behaves exactly as before. Read per request (web; the
+  campaigns route keeps it 15 s, and reads it again on `?fresh=1`) and per run
+  (scripts): no deploy to turn it on or off. A failed read counts as off, with
+  a warning.
 - **Where it applies:** autopick (`autoPickCampaigns(..., overflow)`: the
   export popup's pre-selection via `overflow_limit` on the scoped
   `GET /api/bison/campaigns`, promotion's automatic push, client runs' push
   and room check, the share pick), the push route (`overflowStamps`: when the
   operator ticks both, the loser's `routing.covers` lose the shared buckets,
   so the worker sends those leads to the winner only; the popup posts each
-  campaign's `total_leads` and status, nothing new is stored), the refill's
+  campaign's `total_leads` and status and the list's server read time,
+  `campaignsReadAt`, and the rule reads them only while under 5 minutes old;
+  only a duplicate of a client the switch is on for is decided, as a batch
+  can tick another client's campaigns; nothing new is stored), the refill's
   slots (the winner is the slot), the bounce re-push target, and the name
   audit (`report-esp-routing.mjs --overflow[=N]`, the rollout list). The push
   worker is not changed: the decision is written into the stamps at queue time.
 - **The full campaign keeps its contacts:** the share push drops a lead the
   Bison mirror (`bison_leads`) shows in a campaign the rule passed over
   (`in_campaign`), and the refill's new leads for a winner's slot leave such
-  leads out. The mirror is a copy and can trail Bison. The popup's own push
-  and its forecast do not check the loser yet; the worker's planTarget only
-  stops in_sequence holders.
+  leads out. The mirror is a copy: a row already in it has its campaign
+  membership refreshed only by a FULL re-sync (the 3-day incremental cron
+  only inserts new ids), so a lead attached to the full campaign after its
+  row was first mirrored is not seen. The popup's own push and its forecast
+  do not check the loser yet; the worker's planTarget only stops in_sequence
+  holders. A client with contacts deliberately removed from the full
+  campaign needs the keep-out list in force before the switch goes on: the
+  2's room otherwise lets them back in as new leads.
 - **Held new leads** (held at the cap for the full campaign) move to the
   winner only with `move_held_new: true` (the refill's put-back of held new
   leads and the swap), never by the switch alone; the mirror check applies.
   Trimmed, swapped and held reused contacts always go back to their own
   campaign.
-- **Undecided in the automated pushes:** promotion and client runs answer 409
-  (the leads stay queued, the next ask reads again) when only a count or a
-  status is missing; client runs' room check answers `no_size`.
+- **Undecided in the automated pushes:** today's clash, as everywhere else:
+  promotion and client runs hold the leads with the rule's reason, and client
+  runs' room check answers `no_campaign` (counts unavailable keep today's
+  behaviour; never a retry loop). When the picked campaign is full because
+  its "2" is paused (open beats paused), the room check's full answer says to
+  start the 2.
 - Tests: `scripts/test-campaign-overflow.mts` (pure), plus overflow parts in
   test-campaign-autopick, test-push-side, test-report-esp-routing,
   test-auto-push, test-share-push, test-client-runs, test-campaign-refill,

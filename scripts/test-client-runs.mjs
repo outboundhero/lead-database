@@ -3507,16 +3507,23 @@ async function partM() {
   const dupNoCount = await push.campaignRoom(pool, { tag: M });
   net.plan = dupPlan(60_000);
   const dupFull = await push.campaignRoom(pool, { tag: M });
+  net.plan = { [M]: [...dupPlan(0)[M].slice(0, 2), { ...camp(957, `${M}: Google + Custom 2 (Cleaning Client)`, 0), status: "paused" }] };
+  const dupPaused = await push.campaignRoom(pool, { tag: M });
   await putSetting("campaign_overflow", { enabled: false });
   check("a full Google + Custom campaign and its 2, the overflow switch off: no_campaign, as today",
     dupOff.code === "no_campaign" && dupOff.reason.includes("2 Google + Custom campaigns on"), JSON.stringify(dupOff));
   check("... the switch on: ok, the room measured over Outlook and the 2 (the full one left out, named), so the run buys",
     dupOn.ok === true && dupOn.code === "ok" && same(dupOn.campaigns.map((c) => c.id), ["956", "957"]) && dupOn.room === 49_997 &&
       (dupOn.left_out ?? "").includes("(Google + Custom leads go to #957: under the 50,000 cap)"), JSON.stringify(dupOn));
-  check("... the 2's count missing: no_size (checked again later), the reason given", dupNoCount.code === "no_size" &&
-    dupNoCount.reason.includes("the overflow rule could not decide: #957's lead count is not known"), JSON.stringify(dupNoCount));
+  check("... the 2's count missing: no_campaign as today (nothing bought), the rule's reason given", dupNoCount.code === "no_campaign" &&
+    dupNoCount.reason.includes("2 Google + Custom campaigns on") && dupNoCount.reason.includes("the overflow rule could not decide: #957's lead count is not known"),
+    JSON.stringify(dupNoCount));
   check("... both full: the newest is picked, and the run is full, naming it", dupFull.code === "full" &&
-    dupFull.reason.startsWith(`${M}: Google + Custom 2 (Cleaning Client) holds 50,000 leads or more`), JSON.stringify(dupFull));
+    dupFull.reason.startsWith(`${M}: Google + Custom 2 (Cleaning Client) holds 50,000 leads or more`) && /\. Add a campaign named/.test(dupFull.reason), JSON.stringify(dupFull));
+  check("... the 2 paused: the full one is picked (open beats paused), and the full answer says to start the 2",
+    dupPaused.code === "full" && dupPaused.reason.startsWith(`${M}: Google + Custom (Cleaning Client) holds 50,000 leads or more`) &&
+      dupPaused.reason.includes(`new leads would be held back. Start ${M}: Google + Custom 2 (Cleaning Client) (paused), add a campaign named "${M}: …" or make room`),
+    JSON.stringify(dupPaused));
 
   section("M2. A run's new AI Ark leads into the client's campaigns: one forced batch, never twice");
   net.plan = { [M]: [camp(951, `${M}: Google + Custom`, 12_000)] };
@@ -3588,6 +3595,75 @@ async function partM() {
   await pool.query(`UPDATE client_runs SET mode = 'live' WHERE id = $1`, [crun.id]);
   check("refused, changing nothing: the push off for the client, a preview run, no such run",
     off.status === 409 && /off for/.test(off.body.error) && preview.status === 409 && (await push.pushRunLeads(pool, { runId: randomUUID() })).status === 404);
+
+  section("M2b. The overflow rule in a run's push (the room check is M1's): the adds go to the 2; a duplicate it can't decide holds them, as today");
+  // Its own made-up client: one open run per client, and M's run is still going (M3, M4).
+  const OV = tag("OV");
+  await addReceiver(OV, [IL("Joliet")], { b2b: BISON_HOST, originals: false });
+  await addToList("promotion", [OV]);
+  const ovPlan = (gc2Leads) => [camp(958, `${OV}: Google + Custom (Cleaning Client)`, 53_120), camp(959, `${OV}: Outlook (Cleaning Client)`, 3),
+    camp(960, `${OV}: Google + Custom 2 (Cleaning Client)`, gc2Leads)];
+  /** A live run of OV's whose people search added a Google and a Microsoft business inbox, its push step going. */
+  const ovRun = async (label) => {
+    const sfx = randomUUID().slice(0, 6);
+    const ids = {};
+    for (const [k, esp] of [["google", "Google"], ["outlook", "Microsoft"]]) {
+      ids[k] = (await one(`INSERT INTO leads (email, first_name, last_name, company, esp, source) VALUES ($1, 'Made', 'Up', 'Acme', $2, 'AI Ark') RETURNING id::text AS id`,
+        [`${k}-${sfx}@ov-${sfx}.${TEST_HOST}`, esp])).id;
+    }
+    createdLeads.push(...Object.values(ids));
+    const run = await one(
+      `INSERT INTO client_runs (client_tag, trigger, mode, status, requested_by, started_at) VALUES ($1, 'run_now', 'live', 'running', $2, now()) RETURNING *`,
+      [OV, USER]
+    );
+    const ovPull = await inTx((c) => createRun(c, { tag: OV, mode: "live", strategy: "single", size: 2, filters: { client_run: { id: run.id, step: "people_aiark" } }, requests: [{}] }));
+    await pool.query(`UPDATE aiark_runs SET status = 'done', pulled = 2, finished_at = now() WHERE id = $1`, [ovPull.id]);
+    const add = (await one(
+      `INSERT INTO upload_batches (filename, total_rows, status, duplicate_strategy, batch_type, source_label, add_tags, aiark_run_id, completed_at)
+       VALUES ($1, 2, 'complete', 'skip', 'leads', 'AI Ark', $2, $3, now()) RETURNING id::text AS id`,
+      [`crtest add ${label}`, [OV], ovPull.id]
+    )).id;
+    createdBatches.push(add);
+    for (const [k, leadId] of Object.entries(ids)) {
+      const { rows: [row] } = await pool.query(`INSERT INTO enrich_rows (table_id, row_key, run_status) VALUES ($1, $2, 'done') RETURNING id`, [ovPull.table_id, `crtest:ov:${k}:${sfx}`]);
+      await pool.query(
+        `INSERT INTO enrich_cells (row_id, column_key, table_id, status, value, display)
+         VALUES ($1, 'outcome', $2, 'done', '"Ready to add"', 'Ready to add'),
+                ($1, $3, $2, 'done', jsonb_build_object('added', true, 'lead_id', $4::text, 'batch_id', $5::text), 'Added')`,
+        [row.id, ovPull.table_id, ADD_COLUMN, leadId, add]
+      );
+    }
+    await pool.query(
+      `INSERT INTO client_run_steps (run_id, step, position, lane, status, engine, engine_ids, started_at, finished_at)
+       VALUES ($1, 'people_aiark', 1, 1, 'done', 'aiark_runs', $2::jsonb, now(), now()), ($1, 'push', 8, 1, 'running', 'push_batches', '[]', now(), NULL)`,
+      [run.id, JSON.stringify([ovPull.id])]
+    );
+    return { run, add, ids };
+  };
+  await putSetting("campaign_overflow", { enabled: true, tags: [OV] });
+  net.plan[OV] = ovPlan(0);
+  const ov1 = await ovRun("overflow decided");
+  const ovOut1 = await push.pushRunLeads(pool, { runId: ov1.run.id });
+  const ovBatch1 = ovOut1.body.batch ? await one(`SELECT * FROM push_batches WHERE id = $1`, [ovOut1.body.batch]) : null;
+  check("the switch on: ONE batch naming Outlook and the 2 (google_custom), never the full campaign, which is left out with why; both new leads pushed",
+    ovOut1.status === 200 && ovBatch1 && same(ovBatch1.campaigns.map((x) => [String(x.id), x.routing?.covers]), [["959", ["outlook"]], ["960", ["google_custom"]]]) &&
+      same([...ovBatch1.selected_ids].map(String).sort(), Object.values(ov1.ids).sort()) && ovOut1.body.pushed === 2 && ovOut1.body.held === 0 &&
+      (ovOut1.body.left_out ?? "").includes(`${OV}: Google + Custom (Cleaning Client) on ${BISON_HOST} (Google + Custom leads go to #960: under the 50,000 cap)`),
+    JSON.stringify({ out: ovOut1.body, campaigns: ovBatch1?.campaigns }));
+  await pool.query(`UPDATE client_runs SET status = 'done', finished_at = now() WHERE id = $1`, [ov1.run.id]);
+  net.plan[OV] = ovPlan(undefined);
+  const ov2 = await ovRun("overflow undecided");
+  const ovOut2 = await push.pushRunLeads(pool, { runId: ov2.run.id });
+  const ovStep2 = (await one(`SELECT links FROM client_run_steps WHERE run_id = $1 AND step = 'push'`, [ov2.run.id])).links?.push;
+  check("the 2's count missing: today's clash, every lead of the add held with the rule's reason, the add handled (no 409, nothing left to ask again)",
+    ovOut2.status === 200 && ovOut2.body.batch === null && ovOut2.body.pushed === 0 && ovOut2.body.held === 2 &&
+      (ovOut2.body.held_why ?? "").includes(`no campaign could be picked as the export popup picks them: 2 Google + Custom campaigns on ${BISON_HOST} ` +
+        "(the overflow rule could not decide: #960's lead count is not known)") &&
+      same(ovStep2?.rounds, [ov2.add]) && (await one(`SELECT count(*)::int AS n FROM push_batches WHERE client_tag = $1`, [OV])).n === 1,
+    JSON.stringify({ out: ovOut2.body, step: ovStep2 }));
+  await pool.query(`UPDATE client_runs SET status = 'done', finished_at = now() WHERE id = $1`, [ov2.run.id]);
+  await putSetting("campaign_overflow", { enabled: false });
+  delete net.plan[OV];
 
   section("M3. The two routes: the worker's key, checked as every worker route checks it");
   const campaignsRoute = (await LOADER.route("client-runs/auto/campaigns")).POST;

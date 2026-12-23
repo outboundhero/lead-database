@@ -45,9 +45,11 @@ import { sharingTx } from "@/lib/sharing/db";
 // nothing and says why. With the overflow rule on for the client
 // (scripts/lib/campaign-overflow.mjs), two campaigns of one role are no
 // clash: the one under the cap is picked, so room is measured there (a full
-// "Google + Custom" next to its empty "2" is not full). When the rule lacks a
-// count or a status to decide, the answer is no_size (tried again), and
-// pushRunLeads answers 409 (the add waits) instead of holding its leads.
+// "Google + Custom" next to its empty "2" is not full). A duplicate the rule
+// cannot decide (a count or a status missing, a bespoke name) is today's
+// clash: no_campaign here, and pushRunLeads holds the add's leads, the rule's
+// reason given. When the picked campaign is full because its "2" is paused
+// (open beats paused), the full answer says to start that one.
 //
 // pushRunLeads: the new leads a run's AI Ark people search added (its pulls'
 // adds, scripts/lib/aiark/add.mjs: each person's add_to_database cell holds
@@ -146,9 +148,6 @@ export async function campaignRoom(
   // The campaigns a push would pick: only those are measured. The ones the pick leaves out take no new lead.
   const overflow = overflowFor(await readOverflowSettingsSafely(pool, { label: "client-runs/room" }), tag);
   const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, client, overflow);
-  if (!pick.picked.length && pick.undecided?.some((u) => u.transient)) {
-    return { ...base, ok: false, code: "no_size", reason: `${pick.blocked ?? "No campaign could be picked"}, so the room under the cap can't be checked now.` };
-  }
   const campaigns = pick.picked
     .filter((x) => !isArchivedCampaign(x))
     .map((x) => {
@@ -177,6 +176,10 @@ export async function campaignRoom(
   const room = Math.min(...campaigns.map((x) => x.room as number));
   const full = campaigns.filter((x) => (x.room as number) <= 0);
   if (full.length) {
+    // A full campaign the overflow rule took over a paused duplicate (open beats paused): starting that one gives room.
+    const isFull = (c: PickableCampaign | undefined) => full.some((x) => x.id === String(c?.id) && x.instance_url === String(c?.instance_url ?? ""));
+    const paused = pick.left.filter((l) => isFull(l.lostTo) && String(l.campaign.status ?? "").trim().toLowerCase() === "paused");
+    const start = paused.length ? `Start ${paused.map((l) => String(l.campaign.name ?? l.campaign.id)).join(", ")} (paused), add` : "Add";
     return {
       ...picked,
       campaigns,
@@ -185,7 +188,7 @@ export async function campaignRoom(
       code: "full",
       reason:
         `${full.map((x) => x.name).join(", ")} ${full.length === 1 ? "holds" : "hold"} ${fmt(cap.limit)} leads or more (the campaign cap), so nothing is bought: ` +
-        `new leads would be held back. Add a campaign named "${tag}: …" or make room; the run carries on by itself when there is room.`,
+        `new leads would be held back. ${start} a campaign named "${tag}: …" or make room; the run carries on by itself when there is room.`,
     };
   }
   return { ...picked, campaigns, room, ok: true, code: "ok", reason: null };
@@ -443,8 +446,7 @@ export async function pushRunLeads(
         o.leads.push(l);
         outcomes.set(why, o);
       };
-      // retry: the overflow rule lacked a count or a status, so nothing is decided and the add waits (409).
-      type Decided = { batch: string | null; campaigns: number; pushIds: string[]; leftOut: string | null; retry?: string };
+      type Decided = { batch: string | null; campaigns: number; pushIds: string[]; leftOut: string | null };
       const none: Decided = { batch: null, campaigns: 0, pushIds: [], leftOut: null };
 
       const decide = async (): Promise<Decided> => {
@@ -462,9 +464,6 @@ export async function pushRunLeads(
           );
         }
         const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, ct, overflow);
-        if (!pick.picked.length && pick.undecided?.some((u) => u.transient)) {
-          return { ...none, retry: `Nothing was pushed for ${tag} this time (the leads wait): ${pick.blocked ?? "no campaign could be picked"}` };
-        }
         if (!pick.picked.length) return holdAll(`no campaign could be picked as the export popup picks them: ${pick.blocked ?? "none picked"}`);
         const leftOut = pick.left.length > 0 ? leftOutText(pick.left) : null;
         const sent = pick.picked
@@ -543,9 +542,7 @@ export async function pushRunLeads(
         }
         return { batch, campaigns: campaigns.length, pushIds, leftOut };
       };
-      const decided = await decide();
-      if (decided.retry) return { status: 409, body: { error: decided.retry } };
-      const { batch, campaigns: campaignsUsed, pushIds, leftOut } = decided;
+      const { batch, campaigns: campaignsUsed, pushIds, leftOut } = await decide();
 
       // What the push step keeps: these adds handled, and what became of their leads.
       const next: RunPushLinks = {

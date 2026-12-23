@@ -1237,6 +1237,15 @@ async function partO() {
   check("O3, the daily run: the first new lead is queued into the 2; nothing is taken out of the full campaign",
     o3.status === 0 && sb.length === 1 && sb[0].campaigns[0]?.id === "182" && same((sb[0].selected_ids ?? []).map(nameOfId), ["NO1"]) &&
       deletes(logOf("O3")).length === 0, JSON.stringify(sb.map((b) => [b.campaigns, (b.selected_ids ?? []).map(nameOfId)])) + o3.out.slice(-1500));
+  // The 2 in a status the rule does not know: it cannot decide, so the waiting lead is placed by its own campaign's rule
+  // (#181), counted there once, and not also listed as waiting.
+  editState((st) => { st.installs[I1].campaigns["182"].status = "sending"; });
+  const o4 = tool("O4", ["--swap", "--dry-run", `--tag=${J}`]);
+  const r4 = planIdOf(o4.out) ? await rowsOf(planIdOf(o4.out)) : new Map();
+  editState((st) => { st.installs[I1].campaigns["182"].status = "draft"; });
+  check("O4, the rule undecided (the 2's status not known): the lead the mirror shows in #181 waits for #181 by its own rule, and no 'could not decide' note counts it again",
+    o4.status === 0 && r4.get(K181)?.waiting_new === 1 && !r4.has(K182) && !o4.out.includes("could not decide"),
+    JSON.stringify([...r4].map(([k, r]) => [k, r.status, r.waiting_new, r.why])) + o4.out.slice(-1200));
   await setSetting("campaign_overflow", null);
 }
 

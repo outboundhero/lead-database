@@ -44,8 +44,10 @@
 //   O. the overflow rule (scripts/lib/campaign-overflow.mjs): a made-up full
 //      "Google + Custom" and its "2": the share push (the switch off holds as
 //      today; on, the batch names the 2 and a lead the mirror shows in the full
-//      one is dropped), and the push route with both ticked (the stamps, the
-//      audit, no counts sent, the switch off)
+//      one is dropped), the campaigns route's overflow_limit for the popup's
+//      pre-selection (fresh, cached, the switch read every 15 s), and the push
+//      route with both ticked (the stamps, the audit, no counts sent, counts
+//      too old or with no read time, another client's duplicate, the switch off)
 //   V. the Sharing page's routes and the share step's actions
 //   N. nothing reached the network, everything removed
 
@@ -908,7 +910,26 @@ async function partO(auto, batchRoute) {
     JSON.stringify(o1.body));
   const setOverflow = (value) => pool.query(
     `INSERT INTO enrich_settings (key, value) VALUES ('campaign_overflow', $1::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [JSON.stringify(value)]);
+
+  // The export popup's scoped list carries the rule's limit for its pre-selection (column-selector.tsx), on the list's fresh
+  // read and on its 60 s cache's hits alike; the switch itself is read at most every 15 s, and again on ?fresh=1 (Sync).
+  as("manager");
+  const campaignsRoute = await route("bison/campaigns");
+  const scoped = (fresh) => campaignsRoute.GET({ url: `http://share-push.test/api/bison/campaigns?search=${I}${fresh ? "&fresh=1" : ""}` });
+  const b0 = net.bison.length;
+  const l0 = await scoped(true);
+  const perRead = net.bison.length - b0;
   await setOverflow({ enabled: true, tags: [I] });
+  const asked = net.bison.length;
+  const l1 = await scoped(false);
+  const l2 = await scoped(true);
+  const l3 = await scoped(false);
+  check("the campaigns route: overflow_limit null while the switch is off; within 15 s a cache hit keeps the switch it read; a fresh read (Sync) " +
+    "reads it again (50,000), and the cache hit after it carries that too",
+    l0.status === 200 && l0.body.cached === false && l0.body.overflow_limit === null && l0.body.campaigns.some((c) => c.id === 9853) &&
+      l1.body.cached === true && l1.body.overflow_limit === null && l2.body.cached === false && l2.body.overflow_limit === 50_000 &&
+      l3.body.cached === true && l3.body.overflow_limit === 50_000 && perRead > 0 && net.bison.length - asked === perRead,
+    JSON.stringify([l0, l1, l2, l3].map((l) => [l.status, l.body.cached, l.body.overflow_limit, l.body.error])));
   const o2 = await push(I, { retryHeld: true });
   const bi = await batchesOf(I);
   const b2b = bi.find((b) => b.email_side === "b2b");
@@ -925,7 +946,8 @@ async function partO(auto, batchRoute) {
   const posted = [full, outlook, gc2].map((c) => ({ id: c.id, name: c.name, instance_url: B2B2, status: c.status, total_leads: c.total_leads }));
   const routed = (row) => row?.campaigns.map((c) => [c.id, c.bucket ?? null, c.routing?.covers ?? null]);
   const ops0 = T.adminOps.length;
-  const r1 = await call(batchRoute.POST, { body: { campaigns: posted, selectedIds: [li.fresh], clientTag: I, force: true } });
+  const readAt = (minutesAgo = 0) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
+  const r1 = await call(batchRoute.POST, { body: { campaigns: posted, selectedIds: [li.fresh], clientTag: I, force: true, campaignsReadAt: readAt() } });
   const s1 = r1.status === 200 ? await one(`SELECT campaigns FROM push_batches WHERE id = $1`, [r1.body.batchId]) : null;
   check("the push route, both ticked with their counts: the 2 keeps google_custom, the full one covers nothing; no count or status is stored",
     r1.status === 200 && same(routed(s1), [[9851, "google_custom", []], [9852, "outlook", ["outlook"]], [9853, "google_custom", ["google_custom"]]]) &&
@@ -940,15 +962,42 @@ async function partO(auto, batchRoute) {
   const realWarn = console.warn;
   console.warn = (...a) => warned.push(a.map(String).join(" "));
   const ops1 = T.adminOps.length;
-  const r2 = await call(batchRoute.POST, { body: { campaigns: posted.map((c) => Object.fromEntries(Object.entries(c).filter(([k]) => k !== "total_leads"))), selectedIds: [li.fresh], clientTag: I, force: true } })
+  const r2 = await call(batchRoute.POST, { body: { campaigns: posted.map((c) => Object.fromEntries(Object.entries(c).filter(([k]) => k !== "total_leads"))), selectedIds: [li.fresh], clientTag: I, force: true, campaignsReadAt: readAt() } })
     .finally(() => { console.warn = realWarn; });
   const s2 = r2.status === 200 ? await one(`SELECT campaigns FROM push_batches WHERE id = $1`, [r2.body.batchId]) : null;
   const audit2 = T.adminOps.slice(ops1).find((op) => op.table === "audit_logs" && op.action === "insert");
-  check("sent without counts (an API caller): today's stamps, the reason in the audit, and a warning",
+  check("sent without counts (an API caller): today's stamps, the reason in the audit (the newest one's count, which could win), and a warning",
     r2.status === 200 && same(routed(s2), [[9851, "google_custom", ["google_custom"]], [9852, "outlook", ["outlook"]], [9853, "google_custom", ["google_custom"]]]) &&
-      audit2?.payload?.metadata?.overflow?.undecided?.[0]?.why === "#9851's lead count is not known" &&
+      audit2?.payload?.metadata?.overflow?.undecided?.[0]?.why === "#9853's lead count is not known" &&
       warned.some((w) => w.startsWith(`[push-batch] ${I}: the overflow rule could not decide between #9851, #9853 on ${B2B2}`)),
     JSON.stringify({ s2: s2?.campaigns, warned, meta: audit2?.payload?.metadata }));
+  // The counts are the popup's own read: older than 5 minutes (or with no read time), the rule decides nothing for the batch.
+  const todayStamps = [[9851, "google_custom", ["google_custom"]], [9852, "outlook", ["outlook"]], [9853, "google_custom", ["google_custom"]]];
+  const undecidedWhy = async (body) => {
+    const ops = T.adminOps.length;
+    const realWarn2 = console.warn;
+    console.warn = () => {};
+    const r = await call(batchRoute.POST, { body }).finally(() => { console.warn = realWarn2; });
+    const s = r.status === 200 ? await one(`SELECT campaigns FROM push_batches WHERE id = $1`, [r.body.batchId]) : null;
+    const audit = T.adminOps.slice(ops).find((op) => op.table === "audit_logs" && op.action === "insert");
+    return { status: r.status, routed: routed(s), whys: (audit?.payload?.metadata?.overflow?.undecided ?? []).map((u) => u.why), decided: audit?.payload?.metadata?.overflow?.decided ?? null };
+  };
+  const old = await undecidedWhy({ campaigns: posted, selectedIds: [li.fresh], clientTag: I, force: true, campaignsReadAt: readAt(12) });
+  const noTime = await undecidedWhy({ campaigns: posted, selectedIds: [li.fresh], clientTag: I, force: true });
+  check("counts from a list read 12 minutes ago, or with no read time: today's stamps, the reason in the audit",
+    old.status === 200 && same(old.routed, todayStamps) && same(old.decided, []) &&
+      same(old.whys, ["their lead counts and statuses are from a campaign list read 12 minutes ago (over 5), so they may be out of date"]) &&
+      noTime.status === 200 && same(noTime.routed, todayStamps) &&
+      same(noTime.whys, ["the push did not say when its campaign list was read, so their lead counts and statuses may be out of date"]),
+    JSON.stringify({ old, noTime }));
+  // The switch is per client: ticks of another client's full campaign and its 2 (a client the switch is off for) are never decided.
+  const other = [{ id: 9871, name: "SPTEST_X: Google + Custom (Cleaning Client)", instance_url: B2B2, status: "active", total_leads: 51_000 },
+    { id: 9872, name: "SPTEST_X: Google + Custom 2 (Cleaning Client)", instance_url: B2B2, status: "draft", total_leads: 0 }];
+  const foreign = await undecidedWhy({ campaigns: [posted[1], ...other], selectedIds: [li.fresh], clientTag: I, force: true, campaignsReadAt: readAt() });
+  check("a batch of the client's that ticks another client's duplicate: its stamps as today, the reason in the audit",
+    foreign.status === 200 && same(foreign.routed, [[9852, "outlook", ["outlook"]], [9871, "google_custom", ["google_custom"]], [9872, "google_custom", ["google_custom"]]]) &&
+      same(foreign.decided, []) && same(foreign.whys, ["the overflow rule is off for SPTEST_X"]),
+    JSON.stringify(foreign));
   await setOverflow({ enabled: false });
   const ops2 = T.adminOps.length;
   const r3 = await call(batchRoute.POST, { body: { campaigns: posted, selectedIds: [li.fresh], clientTag: I, force: true } });
@@ -958,6 +1007,11 @@ async function partO(auto, batchRoute) {
     r3.status === 200 && same(routed(s3), [[9851, "google_custom", ["google_custom"]], [9852, "outlook", ["outlook"]], [9853, "google_custom", ["google_custom"]]]) &&
       audit3 && !("overflow" in audit3.payload.metadata),
     JSON.stringify({ s3: s3?.campaigns, meta: audit3?.payload?.metadata }));
+  const l4 = await scoped(true);
+  const l5 = await scoped(false);
+  check("... and the campaigns route: overflow_limit null again, on the fresh read and on the cache hit after it",
+    l4.body.cached === false && l4.body.overflow_limit === null && l5.body.cached === true && l5.body.overflow_limit === null,
+    JSON.stringify([l4, l5].map((l) => [l.status, l.body.cached, l.body.overflow_limit])));
 }
 
 // ── R. The push worker ──────────────────────────────────────────────────────

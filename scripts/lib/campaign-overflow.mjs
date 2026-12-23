@@ -28,7 +28,15 @@
 //      a single full campaign.
 // Never a guess: an unknown status, a missing count for a campaign that could
 // win, ids that are not Bison ids, or a bad limit leave the clash undecided,
-// and the caller keeps today's behaviour with the reason written out.
+// and the caller keeps today's behaviour with the reason written out (the
+// automated pushes hold, as they do for a clash today). The counts are read
+// newest first, so a missing count matters only when every newer campaign is
+// known to be full: the full "Google + Custom" with no count next to its empty
+// "2" is still decided for the 2.
+//
+// WHICH CAMPAIGNS FORM A DUPLICATE THE RULE MAY DECIDE: overflowMembersWhy,
+// the one test every flow applies (one client's campaigns, every name naming
+// the role); overflowChoice runs it and the rule over Bison rows.
 //
 // THE SWITCH: enrich_settings.campaign_overflow =
 //   {"enabled": true, "tags": ["TAG"], "move_held_new": false}
@@ -64,7 +72,7 @@ export const OVERFLOW_SETTINGS_SQL =
 
 /**
  * @typedef {{ id: unknown, status: unknown, leads: unknown }} OverflowFacts
- * @typedef {{ winner: number, why: string } | { winner: null, why: string, transient: boolean }} OverflowAnswer
+ * @typedef {{ winner: number, why: string } | { winner: null, why: string }} OverflowAnswer
  * @typedef {{ enabled: boolean, tags: string[], limit: number, moveHeldNew: boolean }} OverflowSettings
  * @typedef {{ limit: number, moveHeldNew: boolean }} OverflowFor
  */
@@ -139,16 +147,18 @@ const fmt = (n) => n.toLocaleString("en-US");
 
 /**
  * THE RULE (see the head of this file): which of the receivers of one clash
- * takes its leads.
+ * takes its leads. Within the best tier, the counts are read newest first:
+ * the first campaign under the limit wins (the newest under the cap), so a
+ * count missing for an older campaign changes nothing, and a count missing
+ * for a newer one (it could win) leaves the clash undecided.
  *
  * @param {unknown} candidates  two or more { id, status, leads } (Bison's id, status and total_leads)
  * @param {unknown} limit       the cap's limit (capSettings(...).limit)
- * @returns {OverflowAnswer}    winner: the index in candidates; null when undecided, with why (transient:
- *                              the facts may be there on the next read: a missing count or status)
+ * @returns {OverflowAnswer}    winner: the index in candidates; null when undecided, with why
  */
 export function overflowWinner(candidates, limit) {
-  /** @param {string} why @param {boolean} [transient] @returns {OverflowAnswer} */
-  const undecided = (why, transient = false) => ({ winner: null, why, transient });
+  /** @param {string} why @returns {OverflowAnswer} */
+  const undecided = (why) => ({ winner: null, why });
   try {
     const list = Array.isArray(candidates) ? candidates : [];
     if (list.length < 2) return undecided("fewer than two campaigns, so there is no duplicate to choose between");
@@ -159,28 +169,21 @@ export function overflowWinner(candidates, limit) {
     if (ids.some((d) => d === null) || new Set(ids).size !== ids.length) return undecided("a campaign id is not a Bison id");
     const tiers = facts.map((f) => statusTier(f.status));
     const unknown = tiers.findIndex((t) => t === null);
-    if (unknown >= 0) return undecided(`#${ids[unknown]}'s status is not known`, true);
+    if (unknown >= 0) return undecided(`#${ids[unknown]}'s status is not known`);
     const best = Math.min(.../** @type {number[]} */ (tiers));
     const pool = tiers.flatMap((t, i) => (t === best ? [i] : []));
     if (pool.length === 1) {
       return { winner: pool[0], why: best === 0 ? "the only one open (Active, Launching or Draft)" : "the only one not finished" };
     }
-    const leads = new Map();
-    for (const i of pool) {
-      const n = leadCount(facts[i].leads);
-      if (n === null) return undecided(`#${ids[i]}'s lead count is not known`, true);
-      leads.set(i, n);
-    }
-    const under = pool.filter((i) => leads.get(i) < L);
-    const from = under.length > 0 ? under : pool;
-    let winner = from[0];
-    for (const i of from) if (idAbove(/** @type {string} */ (ids[i]), /** @type {string} */ (ids[winner]))) winner = i;
-    const why = under.length === 1
-      ? `under the ${fmt(L)} cap`
-      : under.length > 1
-        ? `the newest under the ${fmt(L)} cap`
-        : `none is under the ${fmt(L)} cap, so the newest`;
-    return { winner, why };
+    // Newest first (the ids are distinct): every campaign before the first one under the limit is known to be full.
+    const newestFirst = [...pool].sort((a, b) => (idAbove(/** @type {string} */ (ids[a]), /** @type {string} */ (ids[b])) ? -1 : 1));
+    const counts = newestFirst.map((i) => leadCount(facts[i].leads));
+    const at = counts.findIndex((n) => n === null || n < L);
+    if (at < 0) return { winner: newestFirst[0], why: `none is under the ${fmt(L)} cap, so the newest` };
+    if (counts[at] === null) return undecided(`#${ids[newestFirst[at]]}'s lead count is not known`);
+    // "under the cap" only when every older one is known to be full; else it is the newest of those under it.
+    const alone = counts.slice(at + 1).every((n) => n !== null && n >= L);
+    return { winner: newestFirst[at], why: alone ? `under the ${fmt(L)} cap` : `the newest under the ${fmt(L)} cap` };
   } catch {
     return undecided("the campaigns could not be read");
   }
@@ -210,20 +213,49 @@ function namesRole(campaign, side) {
 }
 
 /**
- * Why a clash's receivers may not be decided by the rule, or null: two
- * clients' campaigns, a campaign with no client tag, or one whose name names
- * no role.
+ * Why a clash's receivers may not be decided by the rule, or null when they
+ * may: two clients' campaigns, a campaign with no client tag, or one whose
+ * name names no role (a bespoke campaign). THE ONE TEST of which campaigns
+ * form a duplicate the rule decides, applied by every flow before
+ * overflowWinner: applyOverflow (autopick, so the popup, promotion, client
+ * runs and the share pick), overflowStamps (the push route), and through
+ * overflowChoice campaignSlots and putBackTarget (the refill and the swap)
+ * and targetFor (the bounce re-push). Give copies that carry only { name }
+ * where the role comes from the name alone; a valid bucket a campaign
+ * carries (a push stamp's) names its role too. Pure, never throws.
  *
  * @param {unknown[]} campaigns
  * @param {string} side
  * @returns {string | null}
  */
-function membersWhy(campaigns, side) {
-  const tags = campaigns.map((c) => campaignTag(isObject(c) ? /** @type {Record<string, unknown>} */ (c).name : null));
-  if (tags.some((t) => t === null)) return "a campaign has no client tag";
-  if (new Set(tags).size > 1) return "they are two clients' campaigns";
-  if (!campaigns.every((c) => namesRole(c, side))) return "one of them names no bucket (a bespoke campaign)";
-  return null;
+export function overflowMembersWhy(campaigns, side) {
+  try {
+    const list = Array.isArray(campaigns) ? campaigns : [];
+    const tags = list.map((c) => campaignTag(isObject(c) ? /** @type {Record<string, unknown>} */ (c).name : null));
+    if (tags.some((t) => t === null)) return "a campaign has no client tag";
+    if (new Set(tags).size > 1) return "they are two clients' campaigns";
+    if (!list.every((c) => namesRole(c, side))) return "one of them names no bucket (a bespoke campaign)";
+    return null;
+  } catch {
+    return "the campaigns could not be read";
+  }
+}
+
+/**
+ * The rule over one duplicate of Bison rows (each with name, id, status and
+ * total_leads), as the refill's slots and put-backs and the bounce re-push
+ * run it: overflowMembersWhy by the names alone, then overflowWinner over
+ * rowFacts. Pure, never throws.
+ *
+ * @param {any[]} rows   the duplicate's campaigns, two or more
+ * @param {unknown} limit
+ * @param {string} side  the install's side
+ * @returns {OverflowAnswer}  winner: the index in rows
+ */
+export function overflowChoice(rows, limit, side) {
+  const list = Array.isArray(rows) ? rows : [];
+  const notMembers = overflowMembersWhy(list.map((r) => ({ name: isObject(r) ? r.name : null })), side);
+  return notMembers ? { winner: null, why: notMembers } : overflowWinner(list.map((r) => rowFacts(r)), limit);
 }
 
 /**
@@ -235,7 +267,7 @@ function membersWhy(campaigns, side) {
  * @template C
  * @typedef {{ side: string,
  *             entries: Array<{ campaign: C, role: string, covers: string[], lost?: { winner: number, why: string } }>,
- *             clashes: Array<{ role: string, buckets: string[], campaigns: C[], why?: string, transient?: boolean }>,
+ *             clashes: Array<{ role: string, buckets: string[], campaigns: C[], why?: string }>,
  *             unreceived: string[],
  *             overflow?: Array<{ role: string, buckets: string[], winner: number, losers: number[], why: string }> }} PlanOut
  */
@@ -270,10 +302,10 @@ export function applyOverflow(plan, factsOf, limit) {
     const overflow = [];
     for (const k of plan.clashes) {
       const at = k.campaigns.map((c) => plan.entries.findIndex((e) => e.campaign === c));
-      /** @param {string} why @param {boolean} [transient] */
-      const keep = (why, transient = false) => clashes.push({ ...k, why, ...(transient ? { transient } : {}) });
+      /** @param {string} why */
+      const keep = (why) => clashes.push({ ...k, why });
       if (at.some((i) => i < 0)) { keep("its campaigns could not be matched"); continue; }
-      const notMembers = membersWhy(k.campaigns, side);
+      const notMembers = overflowMembersWhy(k.campaigns, side);
       if (notMembers) { keep(notMembers); continue; }
       const facts = at.map((i) => {
         try {
@@ -282,9 +314,9 @@ export function applyOverflow(plan, factsOf, limit) {
           return null;
         }
       });
-      if (facts.some((f) => f === null)) { keep("their lead counts and statuses are not known here", true); continue; }
+      if (facts.some((f) => f === null)) { keep("their lead counts and statuses are not known here"); continue; }
       const r = overflowWinner(facts, limit);
-      if (r.winner === null) { keep(r.why, r.transient); continue; }
+      if (r.winner === null) { keep(r.why); continue; }
       const winner = at[r.winner];
       const losers = at.filter((i) => i !== winner);
       for (const i of losers) {
@@ -310,9 +342,10 @@ export function applyOverflow(plan, factsOf, limit) {
  * one clash (the export popup's operator ticked both). Per install and
  * routing side, the lead buckets that two or more of the batch's campaigns
  * cover are a clash (a campaign named twice counts once). It is decided when
- * its campaigns are one client's (campaignTag), each names its role (the
- * stamp gave it a bucket) and factsOf(campaign) gives each one's
- * { id, status, leads }: each loser's routing.covers lose the clash's
+ * its campaigns form a duplicate the rule may decide (overflowMembersWhy:
+ * one client's, each naming its role; the stamp gave it a bucket), the rule
+ * is on for that client (opts.decides) and factsOf(campaign) gives each
+ * one's { id, status, leads }: each loser's routing.covers lose the clash's
  * buckets, so the worker sends those leads to the winner only. MUTATES the
  * campaigns; returns the decisions and the clashes left undecided (with why),
  * for the batch's audit. A batch with no such clash is left exactly as it is.
@@ -321,14 +354,21 @@ export function applyOverflow(plan, factsOf, limit) {
  * @param {Array<{ id?: unknown, name?: unknown, instance_url?: unknown, bucket?: unknown, routing?: unknown }>} campaigns
  * @param {(campaign: any) => (OverflowFacts | null | undefined)} factsOf
  * @param {unknown} limit
+ * @param {{ decides?: (tag: string) => boolean, noFacts?: string }} [opts]
+ *   decides: is the rule on for this client (the clash's tag)? The switch is per client (overflowFor), and a batch
+ *            can tick another client's campaigns: a clash of a client it is off for stays undecided. Default: every
+ *            client. noFacts: the why when factsOf gives no facts for a campaign (default: not sent with the push).
  * @returns {{ decided: StampDecision[], undecided: StampUndecided[] }}
  */
-export function overflowStamps(campaigns, factsOf, limit) {
+export function overflowStamps(campaigns, factsOf, limit, opts = {}) {
   /** @type {StampDecision[]} */
   const decided = [];
   /** @type {StampUndecided[]} */
   const undecided = [];
   try {
+    const o = isObject(opts) ? /** @type {{ decides?: unknown, noFacts?: unknown }} */ (opts) : {};
+    const decides = typeof o.decides === "function" ? /** @type {(tag: string) => unknown} */ (o.decides) : null;
+    const noFacts = typeof o.noFacts === "string" && o.noFacts.trim() ? o.noFacts : "their lead counts and statuses were not sent with the push";
     const list = Array.isArray(campaigns) ? campaigns : [];
     /** @type {Map<string, { install: string, side: string, ids: string[], byId: Map<string, any[]> }>} */
     const groups = new Map();
@@ -360,10 +400,18 @@ export function overflowStamps(campaigns, factsOf, limit) {
         const firsts = k.ids.map((id) => /** @type {any[]} */ (g.byId.get(id))[0]);
         /** @param {string} why */
         const keep = (why) => undecided.push({ install: g.install, side: g.side, buckets: k.buckets, campaigns: k.ids, why });
-        const tags = firsts.map((c) => campaignTag(c.name));
-        if (tags.some((t) => t === null)) { keep("a campaign has no client tag"); continue; }
-        if (new Set(tags).size > 1) { keep("they are two clients' campaigns"); continue; }
-        if (!firsts.every((c) => typeof c.bucket === "string" && c.bucket !== "")) { keep("one of them names no bucket (a bespoke campaign)"); continue; }
+        const notMembers = overflowMembersWhy(firsts, g.side);
+        if (notMembers) { keep(notMembers); continue; }
+        const tag = String(campaignTag(firsts[0].name));
+        let on = true;
+        if (decides) {
+          try {
+            on = Boolean(decides(tag));
+          } catch {
+            on = false;
+          }
+        }
+        if (!on) { keep(`the overflow rule is off for ${tag}`); continue; }
         const facts = firsts.map((c) => {
           try {
             return factsOf(c) ?? null;
@@ -371,7 +419,7 @@ export function overflowStamps(campaigns, factsOf, limit) {
             return null;
           }
         });
-        if (facts.some((f) => f === null)) { keep("their lead counts and statuses were not sent with the push"); continue; }
+        if (facts.some((f) => f === null)) { keep(noFacts); continue; }
         const r = overflowWinner(facts, limit);
         if (r.winner === null) { keep(r.why); continue; }
         const losers = k.ids.filter((_, i) => i !== r.winner);

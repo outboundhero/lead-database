@@ -961,9 +961,12 @@ export function overflowVerdicts(report, leadsOf, limit, applyOverflow) {
       : receiving.length === 0
         ? `none of ${cl.tag}'s campaigns can take a lead (left out: ${left.map((l) => `${l.name} on ${l.install}, ${l.why}`).join("; ")})`
         : null;
+    // The verdict changes when the client goes from blocked to picking (or back), or picks other campaigns; a client
+    // still blocked whose message only gains the rule's reason is not a change (the rollout list).
+    const pickedKeys = (list) => list.map((p) => `${p.install}#${p.id}`).sort().join(",");
     return {
       tag: cl.tag, blocked, picked: blocked === null ? receiving : [], left, decisions, undecided,
-      changed: blocked !== cl.autopick.blocked || (blocked === null && receiving.length !== cl.autopick.picked.length),
+      changed: (blocked === null) !== (cl.autopick.blocked === null) || (blocked === null && pickedKeys(receiving) !== pickedKeys(cl.autopick.picked)),
       unblocked: cl.autopick.blocked !== null && blocked === null,
     };
   });

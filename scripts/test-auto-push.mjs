@@ -48,8 +48,8 @@
 //   D. the client's question variable: held
 //   F. the overflow rule (scripts/lib/campaign-overflow.mjs): a made-up full
 //      "Google + Custom" and its "2"; the switch off (today's hold), on with a
-//      count missing (409, the lead stays queued), on (the batch names the 2,
-//      the full one is left out and named)
+//      count missing (today's hold, the rule's reason given), on (the batch
+//      names the 2, the full one is left out and named)
 //   L. placed at once: a round's new leads placed by the location job's own
 //      code before the batch's final status, ready and pushed with no location
 //      run, unplaceable leads never holding a round, a lead left for the job
@@ -863,21 +863,25 @@ async function partF(ctx) {
   const f2 = await contact(ctx.F, "general", biz("hello", "fco"));
   await promote();
   const p2 = await call(ctx.pushAuto, { body: { tag: F }, headers: bearer() });
-  check("the switch on, the 2's count missing from the search: 409, nothing pushed, the lead stays queued for the next ask",
-    p2.status === 409 && (p2.body.error ?? "").includes("the overflow rule could not decide: #933's lead count is not known") && p2.body.kept === 1 &&
-      (await stateOf(f2)).auto_push_state === "queued" && (await promoteBatches(F)).length === 0,
+  check("the switch on, the 2's count missing from the search: today's clash and hold (counts unavailable keep today's behaviour), the rule's reason given",
+    p2.status === 200 && p2.body.batch === null && p2.body.held === 1 &&
+      (p2.body.held_why ?? "").includes("2 Google + Custom campaigns on") && (p2.body.held_why ?? "").includes("the overflow rule could not decide: #933's lead count is not known") &&
+      (await stateOf(f2)).auto_push_state === "held" && (await promoteBatches(F)).length === 0,
     JSON.stringify(p2));
   gc2.total_leads = 0;
+  const f3 = await contact(ctx.F, "general", biz("team", "fco"));
+  await promote();
   const p3 = await call(ctx.pushAuto, { body: { tag: F }, headers: bearer() });
   const [batch] = await promoteBatches(F);
   const leftOut = `${F}: Google + Custom (Cleaning Client) on ${B2B} (Google + Custom leads go to #933: under the 50,000 cap)`;
   check("with its count: ONE batch to Outlook and the 2 (google_custom), the full campaign left out and named",
     p3.status === 200 && p3.body.pushed === 1 && p3.body.held === 0 && p3.body.left_out === leftOut &&
       same(batch?.campaigns.map((x) => [x.id, x.side, x.bucket, x.routing?.covers]), [[932, "b2b", "outlook", ["outlook"]], [933, "b2b", "google_custom", ["google_custom"]]]) &&
-      same(batch.selected_ids, [await leadIdOf(f2)]),
+      same(batch.selected_ids, [await leadIdOf(f3)]),
     JSON.stringify({ p3: p3.body, batch }));
-  check("... the contact is marked pushed; the one held while the switch was off stays held (never taken again)",
-    (await stateOf(f2)).auto_push_state === "pushed" && (await stateOf(f2)).auto_push_batch_id === batch?.id && (await stateOf(f1)).auto_push_state === "held");
+  check("... the contact is marked pushed; the ones held while the switch was off or the count was missing stay held (never taken again)",
+    (await stateOf(f3)).auto_push_state === "pushed" && (await stateOf(f3)).auto_push_batch_id === batch?.id && (await stateOf(f1)).auto_push_state === "held" &&
+      (await stateOf(f2)).auto_push_state === "held");
   const queued = await one(`SELECT details FROM audit_logs WHERE action = 'bison_push_batch_queued' AND strpos(details, $1) > 0`, [batch?.id ?? "none"]);
   check("... and the batch's audit line names the full campaign left out, with why", (queued?.details ?? "").endsWith(`. Left out: ${leftOut}`), JSON.stringify(queued));
   await setSwitch("campaign_overflow", { enabled: false });

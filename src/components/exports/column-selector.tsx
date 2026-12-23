@@ -124,6 +124,11 @@ export interface PushExtras {
   questionVariableId: string | null;
   /** Its copy form ({ACME-OS QUESTION}), for the queued message. */
   questionCopyTag: string | null;
+  /**
+   * When the server read the campaign list the ticks come from (its sync.fetchedAt), so the push route can tell
+   * how old their total_leads and status are (the overflow rule reads them only while fresh).
+   */
+  campaignsReadAt?: string | null;
 }
 
 interface ColumnSelectorProps {
@@ -1030,6 +1035,7 @@ export function ColumnSelector({
                 includeAlreadyPushed,
                 questionVariableId: questionSend ? questionChoice.variableId : null,
                 questionCopyTag: questionSend ? questionChoice.copyTag : null,
+                campaignsReadAt: campaignSync?.fetchedAt || null,
               });
             }}
             disabled={destination === "csv" ? selected.size === 0 : selectedCampaignKeys.size === 0 || questionBlocked !== null}

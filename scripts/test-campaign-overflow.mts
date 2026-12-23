@@ -13,7 +13,7 @@
 //
 // Pure: no database, no Bison, no network. Made-up clients (ZZO1, ZZO2, …).
 import {
-  OVERFLOW_OFF, OVERFLOW_SETTING_KEY, applyOverflow, overflowFor, overflowSettings, overflowStamps, overflowWinner,
+  OVERFLOW_OFF, OVERFLOW_SETTING_KEY, applyOverflow, overflowChoice, overflowFor, overflowMembersWhy, overflowSettings, overflowStamps, overflowWinner,
   readOverflowSettings, readOverflowSettingsSafely, rowFacts, statusTier,
 } from "./lib/campaign-overflow.mjs";
 import { routingPlan } from "./lib/esp-bucket.mjs";
@@ -75,14 +75,27 @@ eq("all paused: the rule within them", win([f(10, "paused", 60_000), f(20, "paus
 eq("all finished: the rule within them", win([f(10, "completed", 10), f(20, "stopped", 20)]), { winner: 1, why: "the newest under the 50,000 cap" });
 eq("the open one alone wins without its count", win([f(10, "active", null), f(20, "paused", 0)]), { winner: 0, why: "the only one open (Active, Launching or Draft)" });
 
+console.log("\nA. the counts are read newest first: a missing count matters only for a campaign that could win");
+eq("the full campaign with no count next to its empty 2: the 2 (the newest, under the cap, wins whatever the older count)",
+  win([f(7101, "active", undefined), f(7201, "draft", 0)]), { winner: 1, why: "the newest under the 50,000 cap" });
+eq("... whatever their order", win([f(20, "draft", 0), f(10, "active", undefined)]), { winner: 0, why: "the newest under the 50,000 cap" });
+eq("an older count missing behind the first one under the cap: decided", win([f(5, "active", undefined), f(7, "active", 10), f(9, "active", 60_000)]),
+  { winner: 1, why: "the newest under the 50,000 cap" });
+eq("... every count known: the same texts as before (one under: 'under the cap')", win([f(5, "active", 60_000), f(7, "active", 10), f(9, "active", 60_000)]),
+  { winner: 1, why: "under the 50,000 cap" });
+
 console.log("\nA. never a guess: undecided (today's clash), with why");
-const U = (why: string, transient = false) => ({ winner: null, why, transient });
-eq("a count missing in the pool", win([f(10, "active", undefined), f(20, "draft", 0)]), U("#10's lead count is not known", true));
-eq("... a count that is not a whole number", [win([f(10, "active", 1.5), f(20, "draft", 0)]).winner, win([f(10, "active", -1), f(20, "draft", 0)]).winner,
-  win([f(10, "active", "12a"), f(20, "draft", 0)]).winner, win([f(10, "active", NaN), f(20, "draft", 0)]).winner], [null, null, null, null]);
+const U = (why: string) => ({ winner: null, why });
+eq("the newest's count missing (it could win)", win([f(10, "active", 0), f(20, "draft", undefined)]), U("#20's lead count is not known"));
+eq("a newer full one, then a missing count (the older one could win)", win([f(10, "active", undefined), f(20, "active", 60_000)]), U("#10's lead count is not known"));
+eq("a missing count between a full newer one and an older one under the cap", win([f(5, "active", 10), f(7, "active", undefined), f(9, "active", 60_000)]),
+  U("#7's lead count is not known"));
+eq("every count missing: the newest is named", win([f(5, "active", undefined), f(9, "draft", undefined)]), U("#9's lead count is not known"));
+eq("... a count that is not a whole number", [win([f(10, "active", 0), f(20, "draft", 1.5)]).winner, win([f(10, "active", 0), f(20, "draft", -1)]).winner,
+  win([f(10, "active", 0), f(20, "draft", "12a")]).winner, win([f(10, "active", 0), f(20, "draft", NaN)]).winner], [null, null, null, null]);
 eq("a lower tier's count missing: still decided", win([f(10, "active", 3), f(20, "draft", 9), f(30, "paused", undefined)]).winner, 1);
-eq("a status missing", win([f(10, undefined, 0), f(20, "draft", 0)]), U("#10's status is not known", true));
-eq("a status unknown", win([f(10, "active", 0), f(20, "sending", 0)]), U("#20's status is not known", true));
+eq("a status missing", win([f(10, undefined, 0), f(20, "draft", 0)]), U("#10's status is not known"));
+eq("a status unknown", win([f(10, "active", 0), f(20, "sending", 0)]), U("#20's status is not known"));
 eq("an id that is not a Bison id", [win([f("new-1", "active", 0), f(20, "draft", 0)]), win([f(0, "active", 0), f(20, "draft", 0)]).winner,
   win([f(-3, "active", 0), f(20, "draft", 0)]).winner, win([f(1.5, "active", 0), f(20, "draft", 0)]).winner, win([f(null, "active", 0), f(20, "draft", 0)]).winner],
   [U("a campaign id is not a Bison id"), null, null, null, null]);
@@ -108,12 +121,18 @@ for (const a of JUNK) {
     try { applyOverflow(a as never, b as never, L); } catch (e) { faults.push(`applyOverflow: ${e}`); }
     try { applyOverflow(plan2, (() => a) as never, b); } catch (e) { faults.push(`applyOverflow facts: ${e}`); }
     try { overflowStamps(a as never, b as never, L); } catch (e) { faults.push(`overflowStamps: ${e}`); }
+    try { overflowStamps(a as never, () => null, L, b as never); } catch (e) { faults.push(`overflowStamps opts: ${e}`); }
     try { overflowSettings(a, b); } catch (e) { faults.push(`overflowSettings: ${e}`); }
     try { overflowFor(a as never, b); } catch (e) { faults.push(`overflowFor: ${e}`); }
     try { rowFacts(a); } catch (e) { faults.push(`rowFacts: ${e}`); }
+    try {
+      const why = overflowMembersWhy(a as never, b as never);
+      if (why !== null && typeof why !== "string") faults.push(`overflowMembersWhy answered ${String(why)}`);
+    } catch (e) { faults.push(`overflowMembersWhy: ${e}`); }
+    try { overflowChoice(a as never, b, "b2b"); } catch (e) { faults.push(`overflowChoice: ${e}`); }
   }
 }
-eq(`no throw in ${JUNK.length * JUNK.length * 7} calls`, faults.slice(0, 5), []);
+eq(`no throw in ${JUNK.length * JUNK.length * 10} calls`, faults.slice(0, 5), []);
 eq("a factsOf that throws reads as no facts", applyOverflow(plan2, () => { throw new Error("x"); }, L).clashes.map((k) => k.why),
   ["their lead counts and statuses are not known here"]);
 
@@ -164,13 +183,34 @@ const twoClients = planOf([{ id: 70, name: "ZZO2: Outlook", status: "active", to
 eq("two clients' campaigns (a hand-made list): stays a clash", twoClients.clashes.map((k) => k.why), ["they are two clients' campaigns"]);
 const noTag = planOf([{ id: 72, name: "Outlook March", status: "active", total_leads: 60_000 }, { id: 73, name: "Outlook June", status: "draft", total_leads: 0 }], "b2b");
 eq("campaigns with no client tag: stays a clash", noTag.clashes.map((k) => k.why), ["a campaign has no client tag"]);
-const noCount = planOf([{ id: 74, name: "ZZO2: Outlook", status: "active" }, { id: 75, name: "ZZO2: Outlook (2)", status: "draft", total_leads: 0 }], "b2b");
-eq("a missing count: stays a clash, transient (the next read may have it)", noCount.clashes.map((k) => [k.why, k.transient]), [["#74's lead count is not known", true]]);
+const noCount = planOf([{ id: 74, name: "ZZO2: Outlook", status: "active", total_leads: 0 }, { id: 75, name: "ZZO2: Outlook (2)", status: "draft" }], "b2b");
+eq("the newer one's count missing: stays a clash, with why", [noCount.clashes.map((k) => k.why), coversOf(noCount)],
+  [["#75's lead count is not known"], [["outlook"], ["outlook"]]]);
+const olderNoCount = planOf([{ id: 74, name: "ZZO2: Outlook", status: "active" }, { id: 75, name: "ZZO2: Outlook (2)", status: "draft", total_leads: 0 }], "b2b");
+eq("the older one's count missing, the newer one empty: decided for the newer one", [olderNoCount.clashes, coversOf(olderNoCount), olderNoCount.entries[0].lost],
+  [[], [[], ["outlook"]], { winner: 1, why: "the newest under the 50,000 cap" }]);
 const noFacts = applyOverflow(routingPlan([{ name: "ZZO2: Outlook" }, { name: "ZZO2: Outlook (2)" }], "b2b"), () => null, L);
-eq("no facts at all: stays a clash", noFacts.clashes.map((k) => [k.why, k.transient]), [["their lead counts and statuses are not known here", true]]);
+eq("no facts at all: stays a clash", noFacts.clashes.map((k) => k.why), ["their lead counts and statuses are not known here"]);
 const givenBucket = applyOverflow(routingPlan([{ name: "ZZO2: Spring Ask", bucket: "outlook" }, { name: "ZZO2: Outlook" }], "b2b"),
   (_c, i) => [f(80, "active", 60_000), f(81, "active", 0)][i], L);
 eq("a valid bucket a campaign carries names its role", givenBucket.overflow?.[0].winner, 1);
+
+console.log("\nC. the one test of a duplicate the rule may decide (overflowMembersWhy), and the rule over Bison rows (overflowChoice)");
+eq("overflowMembersWhy: one client's campaigns that each name the role: null; else why",
+  [overflowMembersWhy([{ name: "ZZO2: Outlook" }, { name: "ZZO2: Outlook (2)" }], "b2b"),
+    overflowMembersWhy([{ name: "ZZO2: Google + Custom" }, { name: "ZZO2: Spring Event Ask" }], "b2b"),
+    overflowMembersWhy([{ name: "ZZO2: Outlook" }, { name: "ZZO3: Outlook" }], "b2b"),
+    overflowMembersWhy([{ name: "Outlook March" }, { name: "ZZO2: Outlook" }], "b2b"),
+    overflowMembersWhy([{ name: "ZZO2: Spring Ask", bucket: "outlook" }, { name: "ZZO2: Outlook" }], "b2b"),
+    overflowMembersWhy([{ name: "ZZO2: Spring Ask", bucket: "gmail" }, { name: "ZZO2: Outlook" }], "b2b")],
+  [null, "one of them names no bucket (a bespoke campaign)", "they are two clients' campaigns", "a campaign has no client tag", null,
+    "one of them names no bucket (a bespoke campaign)"]);
+const rowsGc = [{ id: 7101, name: "ZZO1: Google + Custom (Cleaning Client)", status: "active", total_leads: 53_120 },
+  { id: 7201, name: "ZZO1: Google + Custom 2 (Cleaning Client)", status: "draft", total_leads: 0 }];
+eq("overflowChoice: the members' test, then the rule over each row's id, status and total_leads",
+  [overflowChoice(rowsGc, L, "b2b"), overflowChoice([rowsGc[0], { ...rowsGc[1], name: "ZZO1: Spring Event Ask" }], L, "b2b"),
+    overflowChoice([rowsGc[0], { ...rowsGc[1], total_leads: undefined }], L, "b2b")],
+  [{ winner: 1, why: "under the 50,000 cap" }, U("one of them names no bucket (a bespoke campaign)"), U("#7201's lead count is not known")]);
 
 console.log("\nC. a plan with no clash comes back exactly as it was");
 const NAMES_B2B = ["ZZO4: Google + Custom (Cleaning Client)", "ZZO4: Outlook (Cleaning Client)", "ZZO4: SEGs (Cleaning Client)",
@@ -250,6 +290,29 @@ const covers = (b: Batch[]) => b.map((c) => [c.id, c.routing?.covers ?? null]);
   const res = overflowStamps(b, (c) => facts.get(`${c.instance_url}|${String(c.id)}`) ?? null, L);
   eq("a bespoke campaign beside a Google + Custom one: untouched, with why", [JSON.stringify(b) === before, res.undecided.map((u) => u.why)],
     [true, ["one of them names no bucket (a bespoke campaign)"]]);
+}
+{
+  // The switch is per client: a batch of ZZO1's can tick another client's duplicate.
+  const rows = [{ id: 7801, name: "ZZO3: Google + Custom (Cleaning Client)", instance_url: OH, status: "active", total_leads: 51_000 },
+    { id: 7802, name: "ZZO3: Google + Custom 2 (Cleaning Client)", instance_url: OH, status: "draft", total_leads: 0 }];
+  const facts = factsMap(rows);
+  const factsOf = (c: Batch) => facts.get(`${c.instance_url}|${String(c.id)}`) ?? null;
+  const b = stampBatch(rows);
+  const before = JSON.stringify(b);
+  const offFor = overflowStamps(b, factsOf, L, { decides: (t) => t === "ZZO1" });
+  eq("another client's duplicate, the rule off for that client: untouched, with why", [JSON.stringify(b) === before, offFor],
+    [true, { decided: [], undecided: [{ install: OH, side: "b2b", buckets: ["google_custom"], campaigns: ["7801", "7802"], why: "the overflow rule is off for ZZO3" }] }]);
+  const throws = overflowStamps(b, factsOf, L, { decides: () => { throw new Error("x"); } });
+  eq("... a decides that throws reads as off", [JSON.stringify(b) === before, throws.undecided.map((u) => u.why)], [true, ["the overflow rule is off for ZZO3"]]);
+  const onFor = overflowStamps(b, factsOf, L, { decides: (t) => t === "ZZO3" });
+  eq("... and on for it: decided", [covers(b), onFor.decided.map((d) => [d.winner, d.losers])], [[[7801, []], [7802, ["google_custom"]]], [["7802", ["7801"]]]]);
+}
+{
+  const rows = fullAndTwo();
+  const b = stampBatch(rows);
+  const res = overflowStamps(b, () => null, L, { noFacts: "their lead counts and statuses are from a campaign list read 9 minutes ago (over 5), so they may be out of date" });
+  eq("no facts, with the caller's reason (counts too old): untouched, that reason", res.undecided.map((u) => u.why),
+    ["their lead counts and statuses are from a campaign list read 9 minutes ago (over 5), so they may be out of date"]);
 }
 {
   const rows = fullAndTwo();
@@ -358,11 +421,24 @@ for (const status of ["draft", "active"]) {
     [ids(paused).includes(7101), ids(paused).includes(7201), paused.left[0].why], [true, false, "Google + Custom leads go to #7101: the only one open (Active, Launching or Draft)"]);
   const noCount = zzo1().map((c) => (c.id === 7201 ? { ...c, total_leads: undefined as unknown as number } : c));
   const u = autoPickCampaigns(noCount, "ZZO1", group1, ON);
-  eq("GC2 with no lead count: today's clash, the reason added, transient (promotion and client runs ask again)",
+  eq("GC2 with no lead count: today's clash, the reason added (promotion and client runs hold, as for any clash)",
     [u.picked, u.blocked, u.undecided],
     [[], `2 Google + Custom campaigns on ${OH} (the overflow rule could not decide: #7201's lead count is not known), so tick the ones to use`,
-      [{ install: OH, role: "google_custom", why: "#7201's lead count is not known", transient: true }]]);
+      [{ install: OH, role: "google_custom", why: "#7201's lead count is not known" }]]);
   eq("without the overflow there is no undecided field at all", "undecided" in autoPickCampaigns(noCount, "ZZO1", group1), false);
+  // Known and written down (CHANGES, the questions for the user): Bison's "launching" counts as open for autopick and
+  // the refill, while shares and the bounce re-push take Active and Draft only, so for that short state they use the full one.
+  const launching = zzo1("launching");
+  const lt = targetFor({ install: OH, tag: "ZZO1", bounced: 99, bucket: "google_custom", side: "b2b", campaigns: launching, overflow: ON });
+  eq("GC2 launching: autopick and the refill take the 2; the share pick and the re-push take the full one meanwhile",
+    [ids(autoPickCampaigns(launching, "ZZO1", group1, ON)).includes(7201), campaignSlots(launching, { tag: "ZZO1", b2b: OH, b2c: CO }, ON).get(`${OH}|google_custom`)?.campaign?.id,
+      pickShareCampaigns(launching as unknown as Array<Record<string, unknown>>, "ZZO1", group1, ON).bySide.b2b.map((c) => c.id).includes(7101),
+      "campaign" in lt ? lt.campaign.id : null],
+    [true, 7201, true, 7101]);
+  const fullNoCount = zzo1().map((c) => (c.id === 7101 ? { ...c, total_leads: undefined as unknown as number } : c));
+  const fn = autoPickCampaigns(fullNoCount, "ZZO1", group1, ON);
+  eq("the FULL one with no lead count: still the 2 (the newest, and under the cap, whatever the older count)",
+    [ids(fn), fn.left[0].why], [[7103, 7105, 7201, 7301, 7302], "Google + Custom leads go to #7201: the newest under the 50,000 cap"]);
 }
 
 console.log("\nF. the share pick (Active and Draft only)");
@@ -472,6 +548,95 @@ console.log("\nF. clients without a duplicate: the overflow changes nothing anyw
   eq("put-backs", JSON.stringify(all(putBackLookup(list, byKey, client, { limit: L, moveHeldNew: true }))) === JSON.stringify(all(putBackLookup(list, byKey, client))), true);
   const rt = (overflow: { limit: number } | null) => [7101, 7103, 7105, 99].map((bounced) => targetFor({ install: OH, tag: "ZZO1", bounced, bucket: "google_custom", side: "b2b", campaigns: list, overflow }));
   eq("the bounce re-push", JSON.stringify(rt(ON)) === JSON.stringify(rt(null)), true);
+}
+
+// ── G. One rule, every flow ──────────────────────────────────────────────────
+
+console.log("\nG. every flow decides a duplicate the same way (a random sweep over one client's Google + Custom campaigns)");
+{
+  // Each flow has its own campaign set, as today: autopick and the push stamps count completed and stopped campaigns,
+  // the refill and its put-backs only the live ones, the re-push only Active and Draft ones with a bucket name. Where
+  // two flows see the same campaigns, they must choose the same one, or both leave it undecided.
+  const TG = "ZZO7";
+  type G = { id: number; name: string; instance_url: string; status: string; total_leads?: number };
+  const GC_NAMES = [`${TG}: Google + Custom (Cleaning Client)`, `${TG}: Google + Custom 2 (Cleaning Client)`, `${TG}: Google + Custom 3`,
+    `${TG}: Google + Custom (Cleaning Client) v2`];
+  const BESPOKE = `${TG}: Spring Event Ask`;
+  const STATUSES = ["active", "draft", "paused", "launching", "completed", "stopped"];
+  const COUNTS = [undefined, 0, 1, 49_999, 50_000, 50_001, 70_000];
+  const FINISHED = new Set(["completed", "stopped"]);
+  const client = { tag: TG, b2b: OH, b2c: CO };
+  const fixed: G[] = [
+    { id: 8001, name: `${TG}: Outlook (Cleaning Client)`, instance_url: OH, status: "active", total_leads: 100 },
+    { id: 8002, name: `${TG}: SEGs (Cleaning Client)`, instance_url: OH, status: "active", total_leads: 100 },
+    { id: 8101, name: `${TG}: Google + Custom (Cleaning Client)`, instance_url: CO, status: "active", total_leads: 10 },
+  ];
+  const sweep: string[] = [];
+  const seen = { aw: 0, sp: 0, as: 0, at: 0, decided: 0, undecided: 0 };
+  for (let n = 0; n < 3000; n++) {
+    const used = new Set<number>();
+    const gcs: G[] = Array.from({ length: 2 + Math.floor(rnd() * 3) }, () => {
+      let id = 0;
+      do id = 8200 + Math.floor(rnd() * 700); while (used.has(id));
+      used.add(id);
+      const pick = Math.floor(rnd() * (COUNTS.length + 1));
+      const total_leads = pick < COUNTS.length ? COUNTS[pick] : Math.floor(rnd() * 80_000);
+      return { id, name: rnd() < 0.1 ? BESPOKE : GC_NAMES[Math.floor(rnd() * GC_NAMES.length)], instance_url: OH,
+        status: STATUSES[Math.floor(rnd() * STATUSES.length)], ...(total_leads === undefined ? {} : { total_leads }) };
+    });
+    const list = [...fixed, ...gcs];
+    const gcIds = new Set(gcs.map((c) => c.id));
+    const bespoke = gcs.some((c) => c.name === BESPOKE);
+    const live = gcs.filter((c) => !FINISHED.has(c.status));
+    const say = (what: string) => sweep.push(`${what}: ${JSON.stringify(gcs)}`);
+
+    // A, autopick (the popup, promotion, client runs): the picked Google + Custom campaign, or null when blocked.
+    const a = autoPickCampaigns(list as Camp[], TG, group1, ON);
+    const aPicked = a.picked.filter((c) => gcIds.has(c.id as number));
+    if (a.blocked === null && aPicked.length !== 1) say(`autopick picked ${aPicked.length} Google + Custom campaigns`);
+    const A = a.blocked === null ? aPicked[0]?.id ?? "?" : null;
+    // W, the push route: the operator ticks every B2B campaign; the stamp keeps google_custom on the winner only.
+    const rows = list.filter((c) => c.instance_url === OH);
+    const b = stampBatch(rows);
+    const facts = new Map(rows.map((r) => [`${r.instance_url}|${String(r.id)}`, { id: r.id, status: r.status, leads: r.total_leads }]));
+    const st = overflowStamps(b, (c) => facts.get(`${c.instance_url}|${String(c.id)}`) ?? null, L);
+    const d = st.decided.find((x) => x.buckets.includes("google_custom"));
+    const W = d ? Number(d.winner) : null;
+    // S, the refill's slot; P, a held new lead's put-back with move_held_new (its own campaign one with a bucket name).
+    const slot = campaignSlots(list, client, ON).get(`${OH}|google_custom`);
+    const S = !slot ? "none" : slot.campaign ? slot.campaign.id : null;
+    const ref = gcs.find((c) => c.name !== BESPOKE);
+    const byKey = new Map(list.map((c) => [campaignKey(c.instance_url, c.id), c]));
+    const t = ref ? putBackTarget({ instance_url: OH, campaign_id: ref.id }, { esp: "Google", email: "a@zzo7-made-up.example.test" },
+      putBackLookup(list, byKey, client, { limit: L, moveHeldNew: true }), { newLead: true }) : null;
+    const P = !t ? undefined : "why" in t ? (t.undecided !== undefined ? null : "none") : t.overflow ? t.campaign.id : t.undecided !== undefined ? null : t.campaign.id;
+    // T, the bounce re-push of a contact that bounced elsewhere.
+    const r = targetFor({ install: OH, tag: TG, bounced: 99, bucket: "google_custom", side: "b2b", campaigns: list, overflow: ON });
+    const T = "campaign" in r ? r.campaign.id : r.key === "two campaigns could take it" ? null : "none";
+
+    seen.aw++;
+    if (A !== W) say(`autopick ${A} but the push stamps ${W}`);
+    else if (d && a.left.some((l) => l.lostTo && l.why !== `Google + Custom leads go to #${W}: ${d.why}`)) say("autopick and the push stamps give different reasons");
+    if (A === null) seen.undecided++;
+    else seen.decided++;
+    if (P !== undefined) {
+      seen.sp++;
+      if (S !== P) say(`the refill's slot ${S} but the put-back ${P}`);
+      else if (slot?.overflow && t && !("why" in t) && t.overflow !== slot.overflow.why) say("the slot and the put-back give different reasons");
+      else if (slot?.undecided !== undefined && t?.undecided !== slot.undecided) say("the slot and the put-back give different undecided reasons");
+    }
+    if (live.length > 0 && !bespoke) {
+      seen.as++;
+      if (A !== S) say(`autopick ${A} but the refill's slot ${S}`);
+    }
+    if (!bespoke && !gcs.some((c) => c.status === "launching") && gcs.some((c) => c.status === "active" || c.status === "draft")) {
+      seen.at++;
+      if (A !== T) say(`autopick ${A} but the re-push ${T}`);
+    }
+  }
+  eq(`${seen.aw} random duplicates (${seen.decided} decided, ${seen.undecided} not): autopick = the push stamps on all; the refill's slot = the held-new ` +
+    `put-back on ${seen.sp}; autopick = the slot on ${seen.as} (some live, no bespoke); autopick = the re-push on ${seen.at} (no launching, no bespoke, one Active or Draft)`,
+    [sweep.slice(0, 3), seen.decided > 300, seen.undecided > 300, seen.sp > 2000, seen.as > 1000, seen.at > 500], [[], true, true, true, true, true]);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

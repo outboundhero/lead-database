@@ -107,6 +107,8 @@ export function ExportButton({ filters, totalCount, selectedIds = [], filteredCo
               ...(pushExtras.clientTag && pushExtras.questionVariableId
                 ? { questionVariableId: pushExtras.questionVariableId }
                 : {}),
+              // When the server read that campaign list: the route reads total_leads and status only while fresh.
+              campaignsReadAt: pushExtras.campaignsReadAt ?? null,
               force,
             }),
           });

@@ -603,6 +603,17 @@ async function partS() {
       eb.includes("pushBase={{ selectedIds: exportType === \"selected\" && selectedIds.length > 0 ? selectedIds : null, filters }}"));
   check("the popup counts and writes for the same selection (pushSelection of the same base)",
     cs.includes("JSON.stringify(pushSelection({") && cs.includes("questionVariableId: questionSend ? questionChoice.variableId : null"));
+  // The overflow rule (scripts/lib/campaign-overflow.mjs): the push route reads each ticked campaign's status and
+  // total_leads, and how old the list they come from is; the pre-selection gets the rule's limit from the scoped list.
+  const posted = /campaigns: campaigns\.map\(\(c\) => \(\{([\s\S]*?)\}\)\),/.exec(eb)?.[1] ?? "";
+  check("export-button posts each campaign's status and total_leads, and the list's read time (campaignsReadAt)",
+    /(^|\n)\s*status: c\.status,/.test(posted) && /(^|\n)\s*total_leads: c\.total_leads,/.test(posted) &&
+      eb.includes("campaignsReadAt: pushExtras.campaignsReadAt ?? null,"), posted.slice(0, 600));
+  check("column-selector keeps the scoped list's overflow_limit, passes it to the pre-selection, and sends the list's read time with a push",
+    /const overflowLimit = typeof d\.overflow_limit === "number" && Number\.isSafeInteger\(d\.overflow_limit\) && d\.overflow_limit > 0\s*\? d\.overflow_limit : null;/.test(cs) &&
+      cs.includes("lastLoadRef.current = { term, list: next, at: Date.now(), overflowLimit };") &&
+      /autoPickCampaigns\(load\.list, detectedTag, clientInstalls\.get\(detectedTag\),\s*load\.overflowLimit !== null \? \{ limit: load\.overflowLimit \} : null\)/.test(cs) &&
+      cs.includes("campaignsReadAt: campaignSync?.fetchedAt || null,"));
 }
 
 // ── W. The push worker against a made-up Bison ──────────────────────────────

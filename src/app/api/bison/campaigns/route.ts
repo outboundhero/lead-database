@@ -11,7 +11,7 @@ import {
   searchInstances,
 } from "@/lib/bison/client-campaigns";
 import { getPool } from "@/lib/db/pool";
-import { overflowFor, readOverflowSettingsSafely } from "../../../../../scripts/lib/campaign-overflow.mjs";
+import { overflowFor, readOverflowSettingsSafely, type OverflowSettings } from "../../../../../scripts/lib/campaign-overflow.mjs";
 
 // Live Email Bison campaign read across ALL configured instances: the client
 // runs three separate Bison installs (outboundhero / facilityreach /
@@ -138,21 +138,28 @@ function refreshOnce(instances: ReturnType<typeof bisonInstances>): Promise<void
   return inFlight;
 }
 
+// The overflow switch as this route last read it: one read serves every scoped answer for OVERFLOW_TTL_MS (the list
+// cache's hits included, which otherwise touch no database), and requests that come while it is under way share it.
+const OVERFLOW_TTL_MS = 15_000;
+let overflowRead: { at: number; settings: Promise<OverflowSettings> } | null = null;
+
+/**
+ * The overflow rule's limit for a client-scoped list (scripts/lib/campaign-overflow.mjs): the cap's limit while
+ * enrich_settings.campaign_overflow is on for the client, else null. The popup's pre-selection passes it to
+ * autoPickCampaigns. Never cached with the list: the switch is read at most every 15 s, and again on ?fresh=1 (the
+ * popup's Sync). A failed or slow read is null (the rule off), with a warning, until the next read.
+ */
+async function overflowLimit(search: string, fresh: boolean): Promise<number | null> {
+  if (fresh || !overflowRead || Date.now() - overflowRead.at >= OVERFLOW_TTL_MS) {
+    overflowRead = { at: Date.now(), settings: readOverflowSettingsSafely(getPool(), { label: "bison/campaigns", timeoutMs: 3_000 }) };
+  }
+  return overflowFor(await overflowRead.settings, search)?.limit ?? null;
+}
+
 // What the picker's "Sync campaigns" button reports back: when this list was
 // read from Bison and how many campaigns each install returned. Without it the
 // button cleared a cache and nothing visible changed, so operators could not
 // tell whether it had done anything (2026-10-06).
-/**
- * The overflow rule's limit for a client-scoped list (scripts/lib/campaign-overflow.mjs): the cap's limit while
- * enrich_settings.campaign_overflow is on for the client, else null. The popup's pre-selection passes it to
- * autoPickCampaigns. Read on every request, never cached with the list; a failed or slow read is null (the rule
- * off), with a warning.
- */
-async function overflowLimit(search: string): Promise<number | null> {
-  const settings = await readOverflowSettingsSafely(getPool(), { label: "bison/campaigns", timeoutMs: 3_000 });
-  return overflowFor(settings, search)?.limit ?? null;
-}
-
 function syncMeta(at: number, data: Array<Record<string, unknown>>) {
   const perInstance: Record<string, number> = {};
   for (const c of data) {
@@ -191,10 +198,10 @@ export async function GET(request: Request) {
     if (!fresh && hit && Date.now() - hit.at < CACHE_TTL_MS) {
       return NextResponse.json({
         campaigns: hit.data, errors: hit.errors, cached: true, scoped: search, sync: syncMeta(hit.at, hit.data),
-        overflow_limit: await overflowLimit(search),
+        overflow_limit: await overflowLimit(search, false),
       });
     }
-    const [{ data, errors }, overflow_limit] = await Promise.all([searchInstances(instances, search), overflowLimit(search)]);
+    const [{ data, errors }, overflow_limit] = await Promise.all([searchInstances(instances, search), overflowLimit(search, fresh)]);
     const at = Date.now();
     if (data.length > 0 || errors.length === 0) {
       searchCache.set(key, { at, data, errors });
