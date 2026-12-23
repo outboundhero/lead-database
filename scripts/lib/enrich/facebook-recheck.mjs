@@ -76,6 +76,7 @@ import { FACEBOOK_ACTIONS, holdersOf, searchableName } from "./facebook-actions.
 import { emailOf, FACEBOOK_FOUND_IN, FACEBOOK_RULES_VERSION } from "./facebook.mjs";
 import { COMPANY_COLUMNS_V2, COMPANY_TEMPLATE_V2, FACEBOOK_COLUMN_KEYS, FACEBOOK_MEMORY } from "./company-template-v2.mjs";
 import { CAP_NOT_SET, CAP_REACHED } from "./spend.mjs";
+import { RECHECK_NOTE } from "./recheck-note.mjs";
 import { FACEBOOK_WRITE_SOURCE, relistAfterRetraction, restoreFacebookRows, retractFacebookRows } from "./facebook-retract.mjs";
 import { relist, RETRACTED_FOUND_IN, WAITING_OUTCOME } from "./project-contacts.mjs";
 import { LIVE_BATCH_SQL } from "./promote.mjs";
@@ -87,8 +88,8 @@ export const RULES_2_INPUTS = Object.freeze({
   facebook_page: Object.freeze(["phone", "website", "domain"]),
   facebook_email: Object.freeze(["street", "website", "domain", "source", "hq"]),
 });
-/** The note every cell the re-check writes starts with. */
-export const RECHECK_NOTE = (/** @type {string} */ day) => `Re-checked ${day} (the C8 fix)`;
+/** The note every cell the re-check writes starts with (recheck-note.mjs, which the worker's waiting sweep reads too). */
+export { RECHECK_NOTE };
 /** The most rows one --apply transaction works. */
 export const APPLY_PAGE = 50;
 /** The most rows one scan statement reads. */

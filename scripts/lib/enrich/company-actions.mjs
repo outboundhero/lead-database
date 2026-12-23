@@ -36,6 +36,7 @@ import { bareDomain } from "./domain.mjs";
 import { SITE_INBOX_LABEL, sameSiteInboxes } from "./same-site-inboxes.mjs";
 import { CAP_NOT_SET, CAP_REACHED, spendAllowed, VENDOR_SPEND_KINDS } from "./spend.mjs";
 import { anyApiPauseNow, isAnyApiPauseNote, pauseNote } from "./anyapi.mjs";
+import { stepWords } from "./recheck-note.mjs";
 import { RETRACTED_OUTCOME } from "./project-contacts.mjs";
 
 const text = (v) => (v == null ? "" : String(v).replace(/\s+/g, " ").trim());
@@ -457,7 +458,10 @@ const VENDOR_WAITS = new Map(
  * of 0 never clears. A step waiting on an AnyAPI pause (C8, "AnyAPI calls are
  * paused ...", anyapi.mjs) clears once no pause is in force in this worker.
  * A reason this sweep doesn't know keeps the old rule: both paid keys set and
- * Reoon may be spent.
+ * Reoon may be spent. A note the Facebook re-check wrote ("Re-checked <day>
+ * (the C8 fix): ...") is read by the step's own words after that prefix
+ * (recheck-note.mjs stepWords): read whole, its AnyAPI cap words were a reason
+ * this sweep didn't know, and its waits were queued again at once (2026-12-23).
  */
 function clearance(env, db, settings) {
   const memo = new Map();
@@ -471,7 +475,7 @@ function clearance(env, db, settings) {
   const vendor = (kind) => once(`vendor:${kind}`, () => spendAllowed(db, kind, settings));
   /** @returns {Promise<string | null>} why it still waits, or null */
   return async (notes) => {
-    const reasons = (notes ?? []).filter((n) => n && !/^Waiting for /.test(n) && !/^Not worked out|not worked out/.test(n));
+    const reasons = (notes ?? []).map(stepWords).filter((n) => n && !/^Waiting for /.test(n) && !/^Not worked out|not worked out/.test(n));
     for (const n of reasons) {
       const needs = NEEDS_ON_WORKER.exec(n);
       if (needs) {

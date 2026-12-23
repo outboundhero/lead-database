@@ -3279,8 +3279,9 @@ async function realWorker() {
       beat.info.keys?.ENRICH_REOON_API_KEY === false && "reoon" in beat.info &&
       beat.info.aiark?.company_slices === 0 && beat.info.optional_keys?.FINDYMAIL_API_KEY === false && typeof beat.info.originals?.default?.total === "number" && typeof beat.info.spend_today?.reoon_checks === "number",
     JSON.stringify(beat?.info ?? null).slice(0, 400));
-  check("... and the Facebook steps (C8): facebook_emails, their rules 2 (facebook_rules_v2, the C8 fix) and the page searches' own switch read (facebook_free_links) in its capabilities, no AnyAPI key held, AnyAPI's calls and dollars in spend_today, no pause",
+  check("... and the Facebook steps (C8): facebook_emails, their rules 2 (facebook_rules_v2, the C8 fix), the page searches' own switch read (facebook_free_links) and the waiting sweep reading the re-check's notes by their own words (recheck_note_waits) in its capabilities, no AnyAPI key held, AnyAPI's calls and dollars in spend_today, no pause",
     beat?.info?.capabilities?.includes("facebook_emails") && beat.info.capabilities.includes("facebook_rules_v2") && beat.info.capabilities.includes("facebook_free_links") &&
+      beat.info.capabilities.includes("recheck_note_waits") &&
       beat.info.keys?.ANYAPI_API_KEY === false && beat.info.optional_keys?.ANYAPI_API_KEY === false &&
       typeof beat.info.spend_today?.anyapi_calls === "number" && typeof beat.info.spend_today?.anyapi_usd === "number" && beat.info.anyapi?.paused === null,
     JSON.stringify({ caps: beat?.info?.capabilities, keys: beat?.info?.keys, anyapi: beat?.info?.anyapi }));

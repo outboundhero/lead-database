@@ -82,7 +82,8 @@ import {
 } from "./lib/enrich/anyapi.mjs";
 import { FACEBOOK_ACTIONS, SEARCH_OFF_NOTE, searchableName, searchHeldBack, setFacebookDeps } from "./lib/enrich/facebook-actions.mjs";
 import { countPlans, hasRules2Inputs, installFetchGuard, keyRefusal, planRow } from "./lib/enrich/facebook-recheck.mjs";
-import { requeueWaitingTemplateRows } from "./lib/enrich/company-actions.mjs";
+import { requeueWaitingTemplateRows, resetCompanyActions } from "./lib/enrich/company-actions.mjs";
+import { RECHECK_NOTE, stepWords } from "./lib/enrich/recheck-note.mjs";
 import { setRateLimitDeps } from "./lib/enrich/http.mjs";
 import { runRow } from "./lib/enrich/engine.mjs";
 import { FLAGS, flagOn, SETTINGS_DEFAULTS, settingsFrom } from "./lib/enrich/settings.mjs";
@@ -1316,8 +1317,9 @@ const rowE = (id) => workedRow(id, {
 });
 const planE = await planRow(rowE(5), ctxOf());
 check("a pick that moves to a page never read (the exact name, result 2) and no memory of it: the row waits with AnyAPI's cap words, the check waits for the page read, its old address taken back; nothing is sent",
-  planE.action === "wait" && planE.wait && planE.to === "waits" && planE.cells.facebook_page_contact?.status === "needs_key" && planE.cells.facebook_page_contact.note.endsWith(NOCAP) &&
-    planE.cells.facebook_email?.status === "needs_key" && /Waiting for Facebook page contact$/.test(planE.cells.facebook_email.note ?? "") &&
+  planE.action === "wait" && planE.wait && planE.to === "waits" && planE.cells.facebook_page_contact?.status === "needs_key" &&
+    planE.cells.facebook_page_contact.note === `${RECHECK_NOTE("2026-12-22")}: ${NOCAP}` && stepWords(planE.cells.facebook_page_contact.note) === NOCAP &&
+    planE.cells.facebook_email?.status === "needs_key" && stepWords(planE.cells.facebook_email.note) === "Waiting for Facebook page contact" &&
     planE.cells.company_outcome?.status === "needs_key" && same(planE.retract, ["9005"]) && planE.outcome === "Waiting for a key",
   JSON.stringify(planE.cells));
 const mem = new Map([["slug:zqxfb.blinds", { status: "done", value: { found: true, title: "Zqxfb Blinds", email: "hello@zqxfb-blinds.example", address: "12 Qwert Ave, Springfield, IL 62701" }, client_tag: "FBTEST_B", created_at: new Date("2026-12-10T08:00:00Z") }]]);
@@ -1408,7 +1410,7 @@ check("a row the pilot accepted whose Facebook cells a switched-off pass cleared
   JSON.stringify({ action: clearedNo.action, retract: clearedNo.retract, to: clearedNo.to, why: clearedNo.why }));
 check("... accepted again at the same address: nothing to take back or write (its cells stay as the switched-off pass left them); its search not remembered: it waits at AnyAPI's cap, its address taken back meanwhile; with no way to work its free link out, it is left and said so",
   clearedYes.action === "unchanged" && clearedYes.to === "email" && Object.keys(clearedYes.cells).length === 0 &&
-    clearedWait.action === "wait" && clearedWait.wait && same(clearedWait.retract, ["9023"]) && clearedWait.cells.facebook_search?.status === "needs_key" && clearedWait.cells.facebook_search.note.endsWith(NOCAP) &&
+    clearedWait.action === "wait" && clearedWait.wait && same(clearedWait.retract, ["9023"]) && clearedWait.cells.facebook_search?.status === "needs_key" && clearedWait.cells.facebook_search.note === `${RECHECK_NOTE("2026-12-22")}: ${NOCAP}` &&
     clearedHere.action === "left" && /free link can't be worked out here/.test(clearedHere.left ?? ""),
   JSON.stringify({ yes: clearedYes.action, wait: clearedWait.action, here: clearedHere.left }));
 const erredWrite = { ...rowB, id: 25, cells: new Map([...rowB.cells, ["facebook_email_write_to", { status: "error", value: null, note: "Not worked out: Facebook email check failed", input_hash: null, updated_at: "2026-12-21T10:00:00.000Z" }]]),
@@ -1452,10 +1454,10 @@ guard.restore();
 check("no vendor call: the guard counted none through every plan above; a stray call throws and is counted; AnyAPI's key in the environment refuses the run",
   stray === 1 && strayThrew && keyRefusal({ ANYAPI_API_KEY: "x" })?.startsWith("Refused: ANYAPI_API_KEY") && keyRefusal({}) === null,
   `calls ${stray}`);
-const sweepDb = (used) => ({
+const sweepDb = (used, notes = [NOCAP, "Waiting for Facebook page contact"]) => ({
   updated: [],
   async query(sql, params) {
-    if (/FROM enrich_rows r/.test(sql)) return { rows: params[0] === 0 ? [{ id: "5", notes: [NOCAP, "Waiting for Facebook page contact"] }] : [] };
+    if (/FROM enrich_rows r/.test(sql)) return { rows: params[0] === 0 ? [{ id: "5", notes }] : [] };
     if (/FROM enrich_spend_daily/.test(sql)) return { rows: used == null ? [] : [{ used }] };
     if (/UPDATE enrich_rows SET run_status = 'queued'/.test(sql)) {
       this.updated.push(...params[0]);
@@ -1468,6 +1470,59 @@ const zeroCap = await requeueWaitingTemplateRows(sweepDb(null), {}, { settings: 
 const someCap = await requeueWaitingTemplateRows(sweepDb(0), {}, { settings: settings({ cap: 5 }) });
 check("the worker's waiting sweep keeps a row the re-check left waiting while AnyAPI's cap is 0 (its words), and queues it once the cap has room",
   zeroCap.queued === 0 && zeroCap.why === NOCAP && someCap.queued === 1, JSON.stringify({ zeroCap, someCap }));
+const day = "2026-12-23";
+check("a re-checked note's own words (recheck-note.mjs stepWords): the prefix and its ': ' taken off, once or repeated; a note that is only the prefix reads as none; any other note, or a value that is not text, as it is",
+  stepWords(`${RECHECK_NOTE(day)}: ${NOCAP}`) === NOCAP && stepWords(`${RECHECK_NOTE(day)}: Waiting for Facebook page contact`) === "Waiting for Facebook page contact" &&
+    stepWords(`${RECHECK_NOTE(day)}: ${RECHECK_NOTE("2026-12-22")}: ${NOCAP}`) === NOCAP && stepWords(RECHECK_NOTE(day)) === "" && stepWords(NOCAP) === NOCAP &&
+    stepWords(`Reused: ${RECHECK_NOTE(day)}: x`) === `Reused: ${RECHECK_NOTE(day)}: x` && stepWords(`Re-checked ${day} (another fix): ${NOCAP}`) === `Re-checked ${day} (another fix): ${NOCAP}` &&
+    stepWords(null) === null && stepWords(undefined) === undefined,
+  JSON.stringify([stepWords(`${RECHECK_NOTE(day)}: ${NOCAP}`), stepWords(RECHECK_NOTE(day))]));
+// The notes the re-check itself writes (planE's waiting cells, prefixed "Re-checked <day> (the C8 fix): "), with both
+// paid keys set and Reoon's balance readable: a note the sweep did not know would fall to its last rule (both keys set
+// and Reoon may be spent) and queue the row, which is what happened to the pilot's 3 waits on 2026-12-23.
+const recheckNotes = [...new Set(Object.values(planE.cells).filter((c) => c.status === "needs_key").map((c) => c.note))];
+const keysHeld = { OPENAI_API_KEY: "sk-test-not-a-key", ENRICH_REOON_API_KEY: "reoon-test-not-a-key" };
+const suiteFetch = globalThis.fetch;
+let reoonReads = 0;
+/** @type {any} */
+let prefixedZero = null;
+/** @type {any} */
+let prefixedSome = null;
+/** @type {any} */
+let unknownNote = null;
+/** @type {any} */
+let prefixedUsedUp = null;
+/** @type {any} */
+let prefixedUsedSome = null;
+globalThis.fetch = async (input, init) => {
+  if (!String(input).includes("/check-account-balance/")) return suiteFetch(input, init);
+  reoonReads++;
+  return new Response(JSON.stringify({ status: "success", remaining_daily_credits: 400, remaining_instant_credits: 0 }), { status: 200, headers: { "content-type": "application/json" } });
+};
+try {
+  resetCompanyActions();
+  prefixedZero = await requeueWaitingTemplateRows(sweepDb(null, recheckNotes), keysHeld, { settings: settings({ cap: 0 }) });
+  resetCompanyActions();
+  prefixedSome = await requeueWaitingTemplateRows(sweepDb(0, recheckNotes), keysHeld, { settings: settings({ cap: 5 }) });
+  // The last rule itself is unchanged: a reason the sweep doesn't know, prefixed or not, clears once both keys are set and Reoon may be spent.
+  resetCompanyActions();
+  unknownNote = await requeueWaitingTemplateRows(sweepDb(null, [`${RECHECK_NOTE(day)}: Something this sweep has never seen`]), keysHeld, { settings: settings({ cap: 0 }) });
+  // A re-check made while AnyAPI's cap was above 0 writes "Today's AnyAPI calls are used up" (capWordsOf): kept while
+  // today's calls are at the cap, queued once they have room.
+  const usedUpNotes = [`${RECHECK_NOTE(day)}: ${CAP_REACHED.anyapi_calls}`, `${RECHECK_NOTE(day)}: Waiting for Facebook page contact`];
+  resetCompanyActions();
+  prefixedUsedUp = await requeueWaitingTemplateRows(sweepDb(5, usedUpNotes), keysHeld, { settings: settings({ cap: 5 }) });
+  resetCompanyActions();
+  prefixedUsedSome = await requeueWaitingTemplateRows(sweepDb(4, usedUpNotes), keysHeld, { settings: settings({ cap: 5 }) });
+} finally {
+  globalThis.fetch = suiteFetch;
+  resetCompanyActions();
+}
+check("... and so for the notes the re-check itself writes, prefixed 'Re-checked <day> (the C8 fix): ', both paid keys set and Reoon's balance readable: kept at a cap of 0 by AnyAPI's own words (Reoon never asked), queued once the cap has room; its 'used up' words kept at the cap and queued under it; a reason it doesn't know still clears on the keys and Reoon",
+  recheckNotes.length >= 2 && recheckNotes.every((n) => /^Re-checked 2026-12-22 \(the C8 fix\): /.test(n)) &&
+    prefixedZero?.queued === 0 && prefixedZero.why === NOCAP && prefixedSome?.queued === 1 && reoonReads === 1 && unknownNote?.queued === 1 &&
+    prefixedUsedUp?.queued === 0 && prefixedUsedUp.why === CAP_REACHED.anyapi_calls && prefixedUsedSome?.queued === 1,
+  JSON.stringify({ recheckNotes, prefixedZero, prefixedSome, unknownNote, prefixedUsedUp, prefixedUsedSome, reoonReads }));
 
 check("nothing tried to reach any other address", refused === 0, `${refused} refused`);
 console.log(`\n${count.passed} passed, ${count.failed} failed (${((Date.now() - t0) / 1000).toFixed(1)}s)`);

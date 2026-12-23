@@ -58,6 +58,8 @@ import { FACEBOOK_ACTIONS } from "./lib/enrich/facebook-actions.mjs";
 import { FACEBOOK_WRITE_SOURCE } from "./lib/enrich/facebook-retract.mjs";
 import { memoryKey } from "./lib/enrich/engine.mjs";
 import { CAP_NOT_SET } from "./lib/enrich/spend.mjs";
+import { requeueWaitingTemplateRows, resetCompanyActions } from "./lib/enrich/company-actions.mjs";
+import { RECHECK_NOTE, stepWords } from "./lib/enrich/recheck-note.mjs";
 import { settingsFrom } from "./lib/enrich/settings.mjs";
 
 dropPaidKeys();
@@ -488,9 +490,57 @@ check("S5's new acceptance: its General row written by the write-to's own code (
 const r10 = await one(`SELECT run_status FROM enrich_rows WHERE id = $1`, [s10.id]);
 const cells10 = Object.fromEntries((await all(`SELECT column_key, status, note FROM enrich_cells WHERE row_id = $1`, [s10.id])).map((c) => [c.column_key, c]));
 check("S10 waits: its page read needs_key with AnyAPI's cap words, the row 'waiting', its old address taken back, the company not listed meanwhile",
-  r10.run_status === "waiting" && cells10.facebook_page_contact.status === "needs_key" && cells10.facebook_page_contact.note.endsWith(CAP_NOT_SET.anyapi_calls) &&
+  r10.run_status === "waiting" && cells10.facebook_page_contact.status === "needs_key" &&
+    cells10.facebook_page_contact.note === `${RECHECK_NOTE(DAY)}: ${CAP_NOT_SET.anyapi_calls}` && stepWords(cells10.facebook_page_contact.note) === CAP_NOT_SET.anyapi_calls &&
     (await gState(s10.g)).found_in === RETRACTED_FOUND_IN && c10.listed === false,
   JSON.stringify({ r10, contact: cells10.facebook_page_contact }));
+// The worker's waiting sweep over S10's waiting cells as --apply stored them (prefixed "Re-checked <day> (the C8 fix):
+// "), both paid keys set and Reoon's balance readable (a stand-in answers that one read; any other call still meets
+// the re-check's guard). The sweep is given S10 alone, so no other row of this database is queued. Before
+// recheck-note.mjs it queued such a row at once (the pilot's 3 waits, 2026-12-23).
+const s10Notes = (await all(`SELECT DISTINCT note FROM enrich_cells WHERE row_id = $1 AND status = 'needs_key' AND note IS NOT NULL ORDER BY note`, [s10.id])).map((r) => r.note);
+const s10SweepDb = (used) => ({
+  queued: /** @type {string[]} */ ([]),
+  async query(/** @type {string} */ sql, /** @type {any[]} */ params) {
+    if (/FROM enrich_rows r/.test(sql)) return { rows: params[0] === 0 ? [{ id: String(s10.id), notes: s10Notes }] : [] };
+    if (/FROM enrich_spend_daily/.test(sql)) return { rows: used == null ? [] : [{ used }] };
+    if (/UPDATE enrich_rows SET run_status = 'queued'/.test(sql)) {
+      this.queued.push(...params[0].map(String));
+      return { rowCount: params[0].length };
+    }
+    return { rows: [] };
+  },
+});
+const capOf = (n) => settingsFrom([{ key: "spend_caps", value: { vendor_calls_per_day: { anyapi: n } } }]);
+const guardedFetch = globalThis.fetch;
+let reoonReads = 0;
+/** @type {any} */
+let sweepZero = null;
+/** @type {any} */
+let sweepSome = null;
+const zeroDb = s10SweepDb(null);
+const someDb = s10SweepDb(0);
+globalThis.fetch = async (input, init) => {
+  if (!String(input).includes("/check-account-balance/")) return guardedFetch(input, init);
+  reoonReads++;
+  return new Response(JSON.stringify({ status: "success", remaining_daily_credits: 400, remaining_instant_credits: 0 }), { status: 200, headers: { "content-type": "application/json" } });
+};
+try {
+  const keysHeld = { OPENAI_API_KEY: "sk-test-not-a-key", ENRICH_REOON_API_KEY: "reoon-test-not-a-key" };
+  resetCompanyActions();
+  sweepZero = await requeueWaitingTemplateRows(zeroDb, keysHeld, { settings: capOf(0) });
+  resetCompanyActions();
+  sweepSome = await requeueWaitingTemplateRows(someDb, keysHeld, { settings: capOf(5) });
+} finally {
+  globalThis.fetch = guardedFetch;
+  resetCompanyActions();
+}
+check("the worker's waiting sweep over S10's stored notes (prefixed by the re-check), both paid keys set and Reoon readable: S10 kept while AnyAPI's cap is 0 (its own words; Reoon never asked), queued once the cap has room",
+  s10Notes.length >= 2 && s10Notes.every((n) => n.startsWith(`${RECHECK_NOTE(DAY)}: `)) && s10Notes.some((n) => stepWords(n) === CAP_NOT_SET.anyapi_calls) &&
+    sweepZero?.queued === 0 && sweepZero.why === CAP_NOT_SET.anyapi_calls && zeroDb.queued.length === 0 &&
+    sweepSome?.queued === 1 && same(someDb.queued, [String(s10.id)]) && reoonReads === 0 &&
+    (await one(`SELECT run_status FROM enrich_rows WHERE id = $1`, [s10.id])).run_status === "waiting",
+  JSON.stringify({ s10Notes, sweepZero, sweepSome, reoonReads }));
 const g7 = await gState(s7.g);
 const g8 = await gState(s8.g);
 check("S7 and S8 left: nothing of theirs written (the General row being worked, the contact a live promotion imports); S6 untouched, still listed",

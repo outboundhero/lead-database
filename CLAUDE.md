@@ -639,6 +639,7 @@ scripts/lib/enrich/facebook.mjs            - Pure: Facebook page links and keys,
 scripts/lib/enrich/anyapi.mjs              - The AnyAPI adapter: the two APIs and their price caps, the Idempotency-Key, the day's calls, the dollars, the pauses
 scripts/lib/enrich/facebook-actions.mjs    - The five actions of the Facebook columns (the free link, the search, the pick, the page read, the check), holdersOf (who holds an address) and searchHeldBack (no search while page searches are off)
 scripts/lib/enrich/facebook-recheck.mjs    - The C8 fix's re-check: its scan (a row's Facebook General rows read from the General side), planRow (pure), the counts, --apply and --undo (no paid call)
+scripts/lib/enrich/recheck-note.mjs        - The re-check's note prefix (RECHECK_NOTE) and stepWords, a note's own words after it (leaf: the worker's waiting sweep reads waits by them); RECHECK_NOTE_WAITS_CAPABILITY
 scripts/lib/enrich/facebook-retract.mjs    - Taking a Facebook address back (the General row's mark, its contact, the push, a deleted lead's id) and restoring it; liveFacebookRowsOf (the live guard's General side)
 scripts/recheck-facebook-emails.mjs        - The re-check's command: the dry run (the default), --apply, --undo; refuses with ANYAPI_API_KEY set; a fetch guard
 scripts/lib/area-codes.mjs                 - NANP area codes to states (leaf; infer-company-locations.mjs and the Facebook check's phoneRegion)
@@ -11664,7 +11665,11 @@ alone spends nothing and changes no outcome.
   acceptance still to write (`email_unwritten`), planned new again (M2). A pick that moves to a page never read **waits**: the page read is
   `needs_key` with AnyAPI's cap words (`CAP_NOT_SET` while the cap is 0), the steps after it wait for it and the row is
   `waiting`; the worker's waiting sweep queues it only once AnyAPI has calls left (at most $0.0012 each, later, and the
-  switch then decides). The holders are read live, less the Facebook steps' own outputs for the rows being judged
+  switch then decides). The sweep reads each waiting note by its own words after the re-check's "Re-checked <day>
+  (the C8 fix): " (`stepWords`, recheck-note.mjs; the worker lists `recheck_note_waits`): read whole, the cap words
+  were a reason it didn't know, and on 2026-12-23 it queued the pilot's 3 waits again 28 seconds after the
+  `--apply`, AnyAPI's cap still 0 (their status is put back to `waiting` after the fixed worker is uploaded). The
+  holders are read live, less the Facebook steps' own outputs for the rows being judged
   again (their contacts and General rows, and the leads promotion made from them), plus the addresses the pass
   accepted earlier (row id order: the first location keeps a shared address). A row no longer eligible (a duplicate
   since, C#36 wrote an address since) has no cell written; its address is taken back only when rules 2 no longer

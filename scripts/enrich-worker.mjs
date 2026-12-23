@@ -239,6 +239,7 @@ import { openAiRateLimits } from "./lib/enrich/actions.mjs";
 import { rateLimitWaits } from "./lib/enrich/http.mjs";
 import { anyApiInfo } from "./lib/enrich/anyapi.mjs";
 import { FACEBOOK_CAPABILITY, FACEBOOK_FREE_LINKS_CAPABILITY, FACEBOOK_RULES_CAPABILITY } from "./lib/enrich/facebook.mjs";
+import { RECHECK_NOTE_WAITS_CAPABILITY } from "./lib/enrich/recheck-note.mjs";
 import { PIPELINE_TEMPLATES, RETIRED_TEMPLATES, variantOfNote } from "./lib/enrich/templates.mjs";
 import { advanceOneRun, runDue } from "./lib/aiark/runs.mjs";
 import { advanceOneCompanyRun, companyRunDue } from "./lib/aiark/company-runs.mjs";
@@ -330,6 +331,10 @@ CAPABILITIES.push(FACEBOOK_RULES_CAPABILITY);
 // (facebook_emails.search, off unless true) and, while it is off, never searches: only a free link's page is read.
 // An older worker searches for every listed client, so C8 is switched on only while the worker running lists it.
 CAPABILITIES.push(FACEBOOK_FREE_LINKS_CAPABILITY);
+// recheck_note_waits (2026-12-24): this worker's waiting sweep reads a note the Facebook re-check wrote ("Re-checked
+// <day> (the C8 fix): ...") by the step's own words (recheck-note.mjs), so a re-checked row waiting at AnyAPI's cap
+// stays waiting while the cap is 0. An older worker queues such a row again at once.
+CAPABILITIES.push(RECHECK_NOTE_WAITS_CAPABILITY);
 // Waiting template rows are looked at again every 5 minutes (it was hourly), so a row waiting on a key or a day's cap
 // runs within minutes of it clearing.
 const SWEEP_WAITING_MS = 5 * 60_000;
