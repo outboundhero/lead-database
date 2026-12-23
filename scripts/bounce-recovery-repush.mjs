@@ -43,6 +43,7 @@ import {
 } from "./lib/bounce-recovery.mjs";
 import { bisonClient, bisonKeys } from "./lib/bounce-recovery-bison.mjs";
 import { readCapSettings } from "./lib/campaign-cap.mjs";
+import { overflowFor, readOverflowSettingsSafely } from "./lib/campaign-overflow.mjs";
 import { openResets, resetFeedConfig } from "./lib/campaign-cap-trim.mjs";
 import {
   IN_FLIGHT_LEADS_SQL, IN_FLIGHT_SQL, WRITTEN_SQL, campaignKey, listInstallCampaigns, normInstall, questionVariableOf,
@@ -242,6 +243,8 @@ async function repush() {
     const cap = await readCapSettings(c);
     return { cand, clients, hist, places, copies, cap };
   }, { readOnly: true, timeout: "600s" });
+  // The overflow rule's switch (a failure reads as off: two open candidates still wait).
+  db.overflow = await readOverflowSettingsSafely(pool, { label: "bounce-recovery-repush" });
   const clients = new Map();
   for (const r of db.clients) if (!clients.has(r.key)) clients.set(r.key, { tag: r.tag, b2b_instance: r.b2b_instance, b2c_instance: r.b2c_instance, block: r.block });
   const history = new Map();
@@ -360,7 +363,8 @@ async function repush() {
       if (!rs.ok) { settleOn(c, tag, wait("ReplyRouter's hard-reset status could not be read", clip(`ReplyRouter's hard-reset status could not be read (${rs.why})`))); continue; }
       if (rs.open.length) { settleOn(c, tag, wait("ReplyRouter hard reset running", `ReplyRouter hard reset running for ${tag} (#${rs.open.map((o) => o.resetId).join(", #")})`)); continue; }
       if (info.flight.has(c.lead_id)) { settleOn(c, tag, wait("already on its way in another push for the client", `already on its way in another push for ${tag}`)); continue; }
-      const t = targetFor({ install: c.instance_url, tag, bounced: s.bounced, bucket: s.bucket, side: s.side, campaigns: campaignsOf(c.instance_url) });
+      const t = targetFor({ install: c.instance_url, tag, bounced: s.bounced, bucket: s.bucket, side: s.side, campaigns: campaignsOf(c.instance_url),
+        overflow: overflowFor(db.overflow, tag) });
       if (!t.campaign) { settleOn(c, tag, wait(t.key, t.why)); continue; }
       // ... and one kept out of its target campaign (scope 'campaign') waits for another target.
       const keptHere = keepOutVerdict({ rows: c.kept_out, target: t.campaign, targetName: t.campaign.name, batchTag: tag });

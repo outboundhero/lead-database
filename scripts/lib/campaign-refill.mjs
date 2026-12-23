@@ -39,6 +39,20 @@
 //     campaign of the install that receives it, also when its own is archived
 //     or finished; with none, or two, it waits. The put-back batch names that
 //     one campaign with no bucket: the choice is made here, per contact.
+// The overflow rule (scripts/lib/campaign-overflow.mjs; enrich_settings
+// .campaign_overflow, shipped off), for the clients it is on for:
+//   - two or more live main campaigns of one role on an install (a full
+//     "Google + Custom" and its "2") make one slot after all: the campaign
+//     the rule picks (open over paused, under the cap's limit, else the
+//     newest), with the lead buckets they share. Its new leads (2 and 5)
+//     leave out a lead the Bison mirror (bison_leads) shows in one of the
+//     others, so the full campaign keeps its contacts. The mirror is a copy
+//     and can trail Bison: that is the limit of this guard;
+//   - only with "move_held_new" also on: held NEW leads (1) whose bucket two
+//     campaigns receive go to the rule's choice instead of waiting for their
+//     own full campaign, unless the mirror shows them in one of the others.
+//     Trimmed, swapped and held reused contacts keep going back to their own
+//     campaign, as above.
 
 import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
 import { CAP_REASON } from "./campaign-cap.mjs";
@@ -50,6 +64,7 @@ import {
 import { ELIGIBLE } from "./enrich/fit-push.mjs";
 import { keptOutSql } from "./keep-out.mjs";
 import { campaignTag, FINISHED_CAMPAIGN_STATUSES } from "./push-attach.mjs";
+import { overflowWinner, rowFacts } from "./campaign-overflow.mjs";
 import { loadQuestionSettings, questionSwitchOn } from "./questions/settings.mjs";
 
 /** The switch's enrich_settings key. */
@@ -268,14 +283,21 @@ function receiversByName(list, bucket, side) {
  * export popup leaves it): ambiguous lists them, clash the lead buckets they
  * share (none for campaigns that take no lead), and covers is empty. A
  * campaign whose name names no bucket has its side's default role
- * (google_custom on B2B, the old catch-all on B2C). Pure.
+ * (google_custom on B2B, the old catch-all on B2C). With `overflow` (the
+ * overflow rule on for the client, overflowFor of campaign-overflow.mjs), two
+ * or more campaigns of one role that share lead buckets and all name the role
+ * make a slot after all: the campaign overflowWinner picks by their Bison
+ * rows (status, total_leads, id), with overflow = { losers, why }; one it
+ * cannot decide stays ambiguous, with undecided = its why. Pure.
  *
  * @param {any[]} campaigns  the campaigns read from Bison, each with instance_url
  * @param {{ tag: string, b2b?: string | null, b2c?: string | null }} client
+ * @param {{ limit: number } | null} [overflow]
  * @returns {Map<string, { install: string, side: string, bucket: string, campaign: any | null, covers: string[],
- *                         ambiguous?: any[], clash?: string[] }>}  keyed by slotKey(install, role); bucket is the role
+ *                         ambiguous?: any[], clash?: string[], undecided?: string,
+ *                         overflow?: { losers: any[], why: string } }>}  keyed by slotKey(install, role); bucket is the role
  */
-export function campaignSlots(campaigns, { tag, b2b, b2c }) {
+export function campaignSlots(campaigns, { tag, b2b, b2c }, overflow = null) {
   const sides = sidesOf({ b2b, b2c });
   const out = new Map();
   for (const [install, list] of liveMains(campaigns, { tag, b2b, b2c })) {
@@ -286,10 +308,25 @@ export function campaignSlots(campaigns, { tag, b2b, b2c }) {
       byRole.get(e.role).push(e);
     }
     for (const [role, es] of byRole) {
-      out.set(slotKey(install, role), es.length === 1
-        ? { install, side, bucket: role, campaign: es[0].campaign, covers: [...es[0].covers] }
-        : { install, side, bucket: role, campaign: null, covers: [], clash: [...es[0].covers],
-            ambiguous: es.map((e) => e.campaign).sort((a, b) => Number(a.id) - Number(b.id)) });
+      if (es.length === 1) {
+        out.set(slotKey(install, role), { install, side, bucket: role, campaign: es[0].campaign, covers: [...es[0].covers] });
+        continue;
+      }
+      const ambiguous = { install, side, bucket: role, campaign: null, covers: [], clash: [...es[0].covers],
+        ambiguous: es.map((e) => e.campaign).sort((a, b) => Number(a.id) - Number(b.id)) };
+      // The overflow rule decides a duplicate that takes leads, when every name names the role (never a bespoke one).
+      if (overflow && es[0].covers.length > 0 && es.every((e) => suggestBucketFromName(e.campaign?.name, side) !== null)) {
+        const r = overflowWinner(es.map((e) => rowFacts(e.campaign)), overflow.limit);
+        if (r.winner !== null) {
+          const w = es[r.winner];
+          out.set(slotKey(install, role), { install, side, bucket: role, campaign: w.campaign, covers: [...w.covers],
+            overflow: { losers: es.filter((e) => e !== w).map((e) => e.campaign), why: r.why } });
+        } else {
+          out.set(slotKey(install, role), { ...ambiguous, undecided: r.why });
+        }
+        continue;
+      }
+      out.set(slotKey(install, role), ambiguous);
     }
   }
   return out;
@@ -336,9 +373,10 @@ export function noNewLeadsWhy(slot) {
  * @param {any[]} campaigns  the client's campaigns read from Bison (at least its "TAG: …" ones), each with instance_url
  * @param {Map<string, any>} byKey
  * @param {{ tag: string, b2b?: string | null, b2c?: string | null }} client
+ * @param {{ limit: number, moveHeldNew?: boolean } | null} [overflow]  the overflow rule for the client (overflowFor), or null
  */
-export function putBackLookup(campaigns, byKey, { tag, b2b, b2c }) {
-  return { byKey, sides: sidesOf({ b2b, b2c }), tag, live: liveMains(campaigns, { tag, b2b, b2c }) };
+export function putBackLookup(campaigns, byKey, { tag, b2b, b2c }, overflow = null) {
+  return { byKey, sides: sidesOf({ b2b, b2c }), tag, live: liveMains(campaigns, { tag, b2b, b2c }), overflow };
 }
 
 /**
@@ -359,14 +397,21 @@ export function putBackLookup(campaigns, byKey, { tag, b2b, b2c }) {
  *   3. else { why }: it waits (none, or two, could take it), as it does when
  *      its campaign is gone from Bison, off the client's installs, or no
  *      longer one of the client's main campaigns.
- * Pure.
+ * The overflow rule (ctx.overflow, with moveHeldNew) applies to held NEW
+ * leads only (newLead): when two or more campaigns that all name the role
+ * receive the bucket, the one overflowWinner picks takes it, before rule 1
+ * (a new lead held for a full campaign goes to its "2"), with overflow = why
+ * and losers = the others. One it cannot decide falls back to the rules
+ * above, with undecided = its why. Pure.
  *
  * @param {{ instance_url: string, campaign_id: string | number }} ref
  * @param {{ esp?: unknown, email?: unknown } | null | undefined} lead  the contact's leads.esp and leads.email
- * @param {{ byKey: Map<string, any>, sides: Map<string, string>, tag: string, live: Map<string, any[]> }} ctx  putBackLookup's
- * @returns {{ campaign: any, side: string, instead: boolean } | { why: string }}
+ * @param {{ byKey: Map<string, any>, sides: Map<string, string>, tag: string, live: Map<string, any[]>,
+ *           overflow?: { limit: number, moveHeldNew?: boolean } | null }} ctx  putBackLookup's
+ * @param {{ newLead?: boolean }} [opts]  newLead: a held new lead (heldIsNew)
+ * @returns {{ campaign: any, side: string, instead: boolean, overflow?: string, losers?: any[], undecided?: string } | { why: string, undecided?: string }}
  */
-export function putBackTarget(ref, lead, { byKey, sides, tag, live }) {
+export function putBackTarget(ref, lead, { byKey, sides, tag, live, overflow = null }, { newLead = false } = {}) {
   const install = normInstall(ref?.instance_url);
   const c = byKey.get(campaignKey(install, ref?.campaign_id));
   if (!c) return { why: "its campaign is no longer in Bison" };
@@ -378,15 +423,64 @@ export function putBackTarget(ref, lead, { byKey, sides, tag, live }) {
   const bucket = espBucket(lead?.esp, side, lead?.email);
   const takers = receiversByName(live?.get(install) ?? [], bucket, side);
   const key = campaignKey(install, c.id);
-  if (own && takers.some((x) => campaignKey(x.instance_url, x.id) === key)) return { campaign: c, side, instead: false };
-  if (takers.length === 1) return { campaign: takers[0], side, instead: true };
+  /** @type {{ undecided?: string }} */
+  const note = {};
+  if (newLead && overflow?.moveHeldNew === true && takers.length > 1 && takers.every((x) => suggestBucketFromName(x.name, side) !== null)) {
+    const r = overflowWinner(takers.map((x) => rowFacts(x)), overflow.limit);
+    if (r.winner !== null) {
+      const w = takers[r.winner];
+      return { campaign: w, side, instead: campaignKey(w.instance_url, w.id) !== key, overflow: r.why, losers: takers.filter((x) => x !== w) };
+    }
+    note.undecided = r.why;
+  }
+  if (own && takers.some((x) => campaignKey(x.instance_url, x.id) === key)) return { campaign: c, side, instead: false, ...note };
+  if (takers.length === 1) return { campaign: takers[0], side, instead: true, ...note };
   const label = bucketLabel(bucket, side);
   const now = own ? `its campaign takes no ${label} lead now` : `its campaign is ${String(c.status ?? "").trim().toLowerCase() || "finished"}`;
   if (takers.length > 1) {
     const ids = takers.map((x) => x.id).sort((a, b) => Number(a) - Number(b)).map((id) => `#${id}`).join(", ");
-    return { why: `${now}, and ${takers.length === 2 ? "two" : takers.length} campaigns could take it (${ids})` };
+    return { why: `${now}, and ${takers.length === 2 ? "two" : takers.length} campaigns could take it (${ids})`, ...note };
   }
-  return { why: `${now}, and ${tag} has no live ${label} campaign on that install` };
+  return { why: `${now}, and ${tag} has no live ${label} campaign on that install`, ...note };
+}
+
+/**
+ * Of these leads, the ones the Bison mirror (bison_leads.campaign_ids) shows
+ * in any of these campaigns of one install: what the overflow rule's moves
+ * leave out, so a full campaign keeps its contacts ($1 lead ids, $2 install,
+ * $3 campaign ids). The mirror is a copy of Bison and can trail it.
+ */
+export const IN_CAMPAIGNS_BY_MIRROR_SQL =
+  `SELECT l.id::text AS id FROM leads l
+    WHERE l.id = ANY ($1::uuid[])
+      AND EXISTS (SELECT 1 FROM bison_leads bl WHERE bl.email = l.email AND bl.instance_url = $2 AND bl.campaign_ids && $3::bigint[])`;
+
+/**
+ * The leads of `leadIds` the Bison mirror shows in one of `campaigns` (one
+ * install's, each with id and instance_url), in chunks; an empty set when
+ * there is nothing to check.
+ *
+ * @param {{ query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> }} db
+ * @param {string[]} leadIds
+ * @param {Array<{ id: string | number, instance_url: string }>} campaigns
+ * @returns {Promise<Set<string>>}
+ */
+export async function inCampaignsByMirror(db, leadIds, campaigns) {
+  const out = new Set();
+  const byInstall = new Map();
+  for (const c of campaigns ?? []) {
+    const id = Number(c?.id);
+    if (!Number.isSafeInteger(id)) continue;
+    const install = normInstall(c.instance_url);
+    byInstall.set(install, [...(byInstall.get(install) ?? []), id]);
+  }
+  if (!leadIds?.length || !byInstall.size) return out;
+  for (const [install, ids] of byInstall) {
+    for (const part of chunks(leadIds, NEW_CHUNK)) {
+      for (const r of (await db.query(IN_CAMPAIGNS_BY_MIRROR_SQL, [part, install, ids])).rows) out.add(r.id);
+    }
+  }
+  return out;
 }
 
 /**
@@ -609,14 +703,21 @@ export const NEW_PULL_SQL =
  * last id read (or null), $6 how many, $7 the question variable's id.
  * fresh true: only new pulls (NEW_PULL_SQL), the refill's second lane; false:
  * only the others, its last lane; unset: both. Never a lead the keep-out list
- * keeps out for the client (scope 'client', migration 173).
+ * keeps out for the client (scope 'client', migration 173). notInMirror (an
+ * overflow winner's slot): also leave out a lead the Bison mirror shows in
+ * the campaigns the overflow rule passed over, given as the next two
+ * parameters (after $7 when withVar, else from $7): the install, then their
+ * ids (a bigint[]).
  *
  * @param {string[]} conds
- * @param {{ side?: string, withVar?: boolean, fresh?: boolean }} [opts]
+ * @param {{ side?: string, withVar?: boolean, fresh?: boolean, notInMirror?: boolean }} [opts]
  */
-export function newLeadsSql(conds, { side, withVar = false, fresh } = {}) {
+export function newLeadsSql(conds, { side, withVar = false, fresh, notInMirror = false } = {}) {
   const where = conds.length ? conds.join(" AND ") : "TRUE";
   const pull = fresh === true ? ` AND ${NEW_PULL_SQL}` : fresh === false ? ` AND NOT coalesce(${NEW_PULL_SQL}, false)` : "";
+  const m = withVar ? 8 : 7;
+  const mirror = notInMirror ? `
+       AND NOT EXISTS (SELECT 1 FROM bison_leads bl WHERE bl.email = l.email AND bl.instance_url = $${m} AND bl.campaign_ids && $${m + 1}::bigint[])` : "";
   return `WITH pend AS (
       SELECT DISTINCT t.id FROM push_batches pb CROSS JOIN LATERAL unnest(pb.selected_ids) AS t(id)
        WHERE pb.client_tag = $1 AND pb.status IN ('pending', 'scoring', 'gathering'))
@@ -630,7 +731,7 @@ export function newLeadsSql(conds, { side, withVar = false, fresh } = {}) {
                                OR (pi.status = 'skipped' AND strpos(coalesce(pi.error, ''), $4) > 0)))
        AND NOT EXISTS (SELECT 1 FROM pend WHERE pend.id = l.id)${withVar ? `
        AND EXISTS (SELECT 1 FROM lead_question_values v
-                    WHERE v.variable_id = $7::uuid AND v.lead_id = l.id AND v.status = 'done' AND btrim(coalesce(v.value, '')) <> '')` : ""}
+                    WHERE v.variable_id = $7::uuid AND v.lead_id = l.id AND v.status = 'done' AND btrim(coalesce(v.value, '')) <> '')` : ""}${mirror}
        AND ($5::uuid IS NULL OR l.id > $5::uuid)
      ORDER BY l.id LIMIT $6`;
 }

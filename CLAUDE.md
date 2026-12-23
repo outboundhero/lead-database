@@ -13595,6 +13595,61 @@ leads). It never runs while a swap does: the swap holds its lease.
   a bounced one is refused, one is held at the cap again), settled by the next
   run.
 
+
+## 50K campaign cap: the overflow rule, a full campaign's "2" takes its new leads (2026-12-23)
+
+When a client has two or more MAIN campaigns of the same role on one install
+(a "true duplicate": a full "TAG: Google + Custom" and the "TAG: Google +
+Custom 2" made next to it), routingPlan calls it a clash and every automated
+path stops for the whole client. The overflow rule
+(`scripts/lib/campaign-overflow.mjs`, pure, one copy for scripts, server and
+the popup's bundle) decides such a duplicate instead.
+
+- **The rule (overflowWinner):** among the clash's campaigns (one client,
+  every name naming the role; a bespoke name never counts), open (Active,
+  Launching, Draft) beats paused beats finished; then the one whose Bison
+  `total_leads` is under the cap's limit; tie, or none under it: the newest,
+  the highest Bison id. A count equal to the limit is full. The limit is
+  `enrich_settings.campaign_cap.limit` (50,000 by default) **whether the cap
+  switch is on or off**: the rule only chooses between duplicates. An unknown
+  status, a missing count for a campaign that could win, bad ids or a bad
+  limit leave the clash undecided: today's behaviour, with the reason added.
+  A clash between tiers is decided on status alone, without counts.
+- **Switch:** `enrich_settings.campaign_overflow` =
+  `{"enabled": true, "tags": ["TAG"], "move_held_new": false}` (`"*"` = every
+  client). No row, `enabled` not exactly true, or `tags` not a list of tags:
+  off, and every caller behaves exactly as before. Read per request (web) and
+  per run (scripts): no deploy to turn it on or off. A failed read counts as
+  off, with a warning.
+- **Where it applies:** autopick (`autoPickCampaigns(..., overflow)`: the
+  export popup's pre-selection via `overflow_limit` on the scoped
+  `GET /api/bison/campaigns`, promotion's automatic push, client runs' push
+  and room check, the share pick), the push route (`overflowStamps`: when the
+  operator ticks both, the loser's `routing.covers` lose the shared buckets,
+  so the worker sends those leads to the winner only; the popup posts each
+  campaign's `total_leads` and status, nothing new is stored), the refill's
+  slots (the winner is the slot), the bounce re-push target, and the name
+  audit (`report-esp-routing.mjs --overflow[=N]`, the rollout list). The push
+  worker is not changed: the decision is written into the stamps at queue time.
+- **The full campaign keeps its contacts:** the share push drops a lead the
+  Bison mirror (`bison_leads`) shows in a campaign the rule passed over
+  (`in_campaign`), and the refill's new leads for a winner's slot leave such
+  leads out. The mirror is a copy and can trail Bison. The popup's own push
+  and its forecast do not check the loser yet; the worker's planTarget only
+  stops in_sequence holders.
+- **Held new leads** (held at the cap for the full campaign) move to the
+  winner only with `move_held_new: true` (the refill's put-back of held new
+  leads and the swap), never by the switch alone; the mirror check applies.
+  Trimmed, swapped and held reused contacts always go back to their own
+  campaign.
+- **Undecided in the automated pushes:** promotion and client runs answer 409
+  (the leads stay queued, the next ask reads again) when only a count or a
+  status is missing; client runs' room check answers `no_size`.
+- Tests: `scripts/test-campaign-overflow.mts` (pure), plus overflow parts in
+  test-campaign-autopick, test-push-side, test-report-esp-routing,
+  test-auto-push, test-share-push, test-client-runs, test-campaign-refill,
+  test-campaign-swap, test-bounce-recovery-repush and test-routing-worker.
+
 ## Known issues / TODO
 
 - [ ] Reoon bulk endpoint batch size — confirm exact cap from docs before tuning `VALIDATION_BATCH_SIZE`

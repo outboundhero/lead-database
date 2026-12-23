@@ -52,6 +52,12 @@
 //      sent before goes back in; a bounced one is refused; one is held at the
 //      cap again) and the next run settles each
 //   R. --report
+//   O. the overflow rule (scripts/lib/campaign-overflow.mjs): a made-up client
+//      (XQ8J) with a full Google + Custom campaign and its 2: the switch off
+//      (today's ambiguous line); on (the 2 is the slot, its new leads leave
+//      out the mirror's members of the full one); move_held_new on (a held new
+//      lead to the 2, one the mirror shows in the full one waits, the full
+//      one's line says where new leads go)
 //   N. nothing reached the network, everything removed
 
 import pg from "pg";
@@ -114,6 +120,8 @@ const RR_KEY = `xq8-made-up-feed-key-${RUN}`;
 const KEYS = { [B2B]: `xq8-key-b2b-${RUN}`, [B2C]: `xq8-key-b2c-${RUN}`, [E2E]: `xq8-key-e2e-${RUN}` };
 const LIMIT = 40;
 const TAGS = ["XQ8A", "XQ8B", "XQ8C", "XQ8D", "XQ8E", "XQ8F", "XQ8G", "XQ8H", "XQ8I"];
+/** Part O's client (the overflow rule), made only there, after every other part, and removed with the others. */
+const OVERFLOW_TAG = "XQ8J";
 const VAR_NAME = `xq8 hook ${RUN}`;
 
 let parentRefused = 0;
@@ -312,7 +320,7 @@ const linesOf = async (runId) => {
 };
 
 let settingsBefore = new Map();
-const SETTING_KEYS = ["campaign_cap", "campaign_refill", "question_variables", "fit_gate"];
+const SETTING_KEYS = ["campaign_cap", "campaign_refill", "question_variables", "fit_gate", "campaign_overflow"];
 async function setSetting(key, value) {
   if (value === null) await pool.query(`DELETE FROM enrich_settings WHERE key = $1`, [key]);
   else {
@@ -322,7 +330,8 @@ async function setSetting(key, value) {
 }
 
 async function cleanup() {
-  const tags = TAGS;
+  const tags = [...TAGS, OVERFLOW_TAG];
+  await pool.query(`DELETE FROM bison_leads WHERE email LIKE 'xq8-%'`);
   const batches = (await all(`SELECT id FROM push_batches WHERE client_tag = ANY ($1)`, [tags])).map((r) => r.id);
   if (batches.length) {
     await pool.query(`DELETE FROM audit_logs WHERE action = 'bison_push_batch_queued' AND details LIKE ANY ($1::text[])`,
@@ -1205,6 +1214,78 @@ async function partR() {
   check("--report=<id> prints that run (a preview says it queues nothing)", r2.status === 0 && /preview refill for 2026-12-15/.test(r2.out) && /queues nothing/.test(r2.out), r2.out);
 }
 
+// ── O. The overflow rule ─────────────────────────────────────────────────────
+
+async function partO() {
+  section("O. The overflow rule (scripts/lib/campaign-overflow.mjs): a full Google + Custom campaign and its 2");
+  const J = OVERFLOW_TAG;
+  const taken = await one(`SELECT count(*)::int AS n FROM client_tags WHERE tag = $1 AND (name IS NULL OR name NOT LIKE 'Made-up xq8%')`, [J]);
+  if (taken.n) { check(`${J} is free for this part`, false, "a client with this tag exists and is not this test's"); return; }
+  await client(J, { places: [{ country: "US", state: "VT" }] });
+  editState((st) => {
+    st.installs[B2B].campaigns["581"] = { name: `${J}: Google + Custom (Made-up)`, status: "active", total: 45, members: [] };
+    st.installs[B2B].campaigns["582"] = { name: `${J}: Outlook (Made-up)`, status: "active", total: 1, members: [] };
+    st.installs[B2B].campaigns["583"] = { name: `${J}: Google + Custom 2 (Made-up)`, status: "draft", total: 0, members: [] };
+  });
+  // 491 a new pull, 492 an Email Bison copy (the last lane), 493 in the full campaign by the Bison mirror; 494 and 495 new leads held at the
+  // cap for the full campaign, 495 also in it by the mirror.
+  for (const n of [491, 493, 494, 495]) await lead(n, { state: "VT" });
+  await lead(492, { state: "VT", source: "Email Bison" });
+  for (const [n, bid] of [[493, 99_000_493], [495, 99_000_495]]) {
+    await pool.query(`INSERT INTO bison_leads (instance_url, bison_id, email, campaigns) VALUES ($1, $2, $3, '[{"campaign_id": 581}]'::jsonb)`, [B2B, bid, emailOf(n)]);
+  }
+  const hb = await batch(J, [camp(B2B, 581), camp(B2B, 582)], { daysAgo: 4, options: { source: "promote" } });
+  for (const n of [494, 495]) await item(hb, n, { status: "skipped", error: CAP_REASON, targets: [{ id: "581", instance_url: B2B }] });
+  await setSetting("campaign_cap", { enabled: true, limit: LIMIT });
+  await setSetting("campaign_refill", { enabled: true, new_leads: true });
+
+  // O1: the switch off: today's lines (a preview: nothing queued).
+  await setSetting("campaign_overflow", null);
+  const o1 = refill("O1", ["--preview", "--today=2027-03-01", `--client=${J}`]);
+  const p1 = await one(`SELECT id FROM campaign_refill_runs WHERE run_by = $1 AND mode = 'preview' AND cycle_date = '2027-03-01'`, [BY]);
+  const l1 = p1 ? await linesOf(p1.id) : new Map();
+  check("O1, the switch off: no Google + Custom slot; the 2 gets today's ambiguous line; the full one keeps its held new leads (no room)",
+    o1.status === 0 && l1.get(`${J}#583`)?.status === "skipped" &&
+      l1.get(`${J}#583`)?.why === `${J} has 2 live Google + Custom campaigns on this install (#581, #583): new leads go to none of them` &&
+      l1.get(`${J}#581`)?.status === "full" && same(l1.get(`${J}#581`)?.waiting, { "no room this cycle": 2 }), JSON.stringify([...l1.values()].map((l) => [l.campaign_id, l.status, l.why, l.waiting])));
+
+  // O2: the switch on (move_held_new off): the 2 is the slot; its new leads leave out the full one's members by the mirror.
+  await setSetting("campaign_overflow", { enabled: true, tags: [J] });
+  const o2 = refill("O2", ["--today=2027-03-01", `--client=${J}`]);
+  const r2 = await runOf("2027-03-01");
+  const l2 = r2 ? await linesOf(r2.id) : new Map();
+  const b2 = (await refillBatches(J)).filter((b) => b.push_options?.cycle === "2027-03-01");
+  const new583 = b2.find((b) => b.campaigns[0].id === "583" && b.push_options?.kind === "new");
+  // (The other parts' Vermont leads are new leads for XQ8J too: only its own are checked by name.)
+  check("O2, the switch on: the 2 is the Google + Custom slot: its new leads include the new pull and the Email Bison copy, stamped google_custom",
+    o2.status === 0 && nsOf(new583).includes(491) && nsOf(new583).includes(492) && new583?.campaigns[0].bucket === "google_custom" &&
+      sameJson(new583?.campaigns[0].routing, { v: 2, side: "b2b", covers: ["google_custom"] }) && l2.get(`${J}#583`)?.new_leads === nsOf(new583).length,
+    JSON.stringify([o2.out.slice(-800), b2.map((b) => [b.campaigns[0].id, b.push_options?.kind, nsOf(b)])]));
+  check("... the lead the Bison mirror shows in the full campaign is not a new lead for the 2; the line says why",
+    !b2.some((b) => nsOf(b).includes(493)) &&
+      l2.get(`${J}#583`)?.why === "the overflow rule's choice over #581 (under the 40 cap): new leads the Bison mirror shows in it stay out",
+    JSON.stringify(l2.get(`${J}#583`)));
+  check("... move_held_new off: the held new leads still wait for the full campaign (its line: full, no room), and nothing goes into it",
+    l2.get(`${J}#581`)?.status === "full" && same(l2.get(`${J}#581`)?.waiting, { "no room this cycle": 2 }) && !b2.some((b) => b.campaigns[0].id === "581"),
+    JSON.stringify(l2.get(`${J}#581`)));
+  check("... and the run says the rule is on", /the overflow rule is on for XQ8J \(limit 40\)/.test(o2.out), o2.out.slice(0, 600));
+
+  // O3: move_held_new on: a held new lead goes to the 2; the one the mirror shows in the full campaign waits.
+  await setSetting("campaign_overflow", { enabled: true, tags: [J], move_held_new: true });
+  const o3 = refill("O3", ["--today=2027-04-01", `--client=${J}`]);
+  const r3 = await runOf("2027-04-01");
+  const l3 = r3 ? await linesOf(r3.id) : new Map();
+  const b3 = (await refillBatches(J)).filter((b) => b.push_options?.cycle === "2027-04-01");
+  const put583 = b3.find((b) => b.campaigns[0].id === "583" && b.push_options?.kind === "putback");
+  check("O3, move_held_new on: the held new lead goes to the 2 (a put-back batch naming it); the one in the full campaign by the mirror waits, saying so",
+    o3.status === 0 && same(nsOf(put583), [494]) && l3.get(`${J}#583`)?.held === 1 &&
+      same(l3.get(J)?.waiting, { "held new: in #581 by the Bison mirror, so not moved to #583": 1 }),
+    JSON.stringify([o3.out.slice(-800), [...l3.values()].map((l) => [l.campaign_id, l.status, l.held, l.why, l.waiting])]));
+  check("... the full campaign, with nothing to put back now, gets the line that says where its new leads go",
+    l3.get(`${J}#581`)?.status === "skipped" && l3.get(`${J}#581`)?.why === "new leads go to #583: under the 40 cap", JSON.stringify(l3.get(`${J}#581`)));
+  await setSetting("campaign_overflow", null);
+}
+
 // ── Run ──────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -1250,6 +1331,7 @@ async function main() {
     await partB();
     await partE();
     await partR();
+    await partO();
   } catch (e) {
     check("the run finished without an exception", false, e?.stack ?? String(e));
   } finally {

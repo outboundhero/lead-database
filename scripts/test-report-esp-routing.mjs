@@ -31,6 +31,8 @@ import { fileURLToPath } from "node:url";
 import { installRole } from "./lib/bison-groups.mjs";
 import { LEAD_BUCKETS, campaignRole, isNewOnlyName, legacyBucketFromName, routingPlan, suggestBucketFromName } from "./lib/esp-bucket.mjs";
 import * as R from "./report-esp-routing.mjs";
+import { applyOverflow } from "./lib/campaign-overflow.mjs";
+import { DEFAULT_CAP_LIMIT } from "./lib/campaign-cap.mjs";
 
 let passed = 0;
 let failed = 0;
@@ -1073,6 +1075,92 @@ try {
   eq("no run tried to fetch", runs.filter((x) => x.err.includes("BLOCKED-FETCH")).length, 0);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// ── K ────────────────────────────────────────────────────────────────────────
+
+section("K. --overflow: each client's verdict with the overflow rule (scripts/lib/campaign-overflow.mjs)");
+// A made-up client whose Google + Custom campaign is full, the same client once its 2 exists, and a client with no duplicate.
+const OV_LIST = [
+  { inst: G1B, cid: "7101", name: "ZZO1: Google + Custom (Cleaning Client)", status: "active", leads: 53120 },
+  { inst: G1B, cid: "7102", name: "ZZO1: Google + Custom [Nurture] (Cleaning Client)", status: "active", leads: 10 },
+  { inst: G1B, cid: "7103", name: "ZZO1: Outlook (Cleaning Client)", status: "active", leads: 20000 },
+  { inst: G1B, cid: "7105", name: "ZZO1: SEGs (Cleaning Client)", status: "draft", leads: 12500 },
+  { inst: G1C, cid: "7301", name: "ZZO1: Google + Custom (Cleaning Client)", status: "active", leads: 8000 },
+  { inst: G1B, cid: "3001", name: "ZZO5: Outlook (Cleaning Client)", status: "active", leads: 10 },
+  { inst: G1B, cid: "3002", name: "ZZO5: Google + Custom (Cleaning Client)", status: "active", total_leads: "12" },
+];
+const OV_WITH_2 = [...OV_LIST, { inst: G1B, cid: "7201", name: "ZZO1: Google + Custom 2 (Cleaning Client)", status: "draft", leads: 0 }];
+eq("--overflow: the cap's limit, 50,000 by default (the cap's own default), never the next argument; the options without it are unchanged",
+  [R.parseArgs(["--overflow"]).overflow, R.OVERFLOW_DEFAULT_LIMIT === DEFAULT_CAP_LIMIT, R.parseArgs(["--overflow=40000"]).overflow, R.parseArgs(["--overflow=50_000"]).overflow,
+    R.parseArgs(["--overflow", "--json"]).json, "overflow" in R.parseArgs(["--json"])],
+  [50000, true, 40000, 50000, true, false]);
+eq("--overflow with a bad limit: an error", ["--overflow=0", "--overflow=x", "--overflow=1.5", "--overflow="].map((a) => R.parseArgs([a]).error ?? null),
+  Array(4).fill("--overflow takes the cap's limit, a whole number"));
+eq("leadCounts: a row's leads, else Bison's total_leads, keyed install#id",
+  [...R.leadCounts([...OV_LIST, { instance_url: `https://${G2B}/`, id: 9, name: "X: Outlook", total_leads: 7 }, null, { inst: G1B, name: "no id", leads: 1 }])],
+  [[`${G1B}#7101`, 53120], [`${G1B}#7102`, 10], [`${G1B}#7103`, 20000], [`${G1B}#7105`, 12500], [`${G1C}#7301`, 8000], [`${G1B}#3001`, 10], [`${G1B}#3002`, "12"],
+    [`${G2B}#9`, 7]]);
+const ovBase = R.audit(OV_WITH_2, { source: "fixtures", at: AT });
+const ov = R.overflowVerdicts(ovBase, R.leadCounts(OV_WITH_2), 50000, applyOverflow);
+const z1 = ov.clients.find((c) => c.tag === "ZZO1");
+eq("ZZO1 with its 2: blocked without the rule; with it, the 2 takes Google + Custom and the full one is left out with why",
+  [ovBase.clients.find((c) => c.tag === "ZZO1").autopick.blocked, z1.blocked, z1.picked.map((p) => p.id),
+    z1.decisions.map((d) => [d.install, d.label, d.winner.id, d.losers.map((l) => l.id), d.why]), z1.left.map((l) => [l.id, l.why]), z1.changed, z1.unblocked],
+  [`2 Google + Custom campaigns on ${G1B}, so tick the ones to use`, null, ["7103", "7105", "7201", "7301"],
+    [[G1B, "Google + Custom", "7201", ["7101"], "under the 50,000 cap"]], [["7101", "Google + Custom leads go to #7201: under the 50,000 cap"]], true, true]);
+const z5 = ov.clients.find((c) => c.tag === "ZZO5");
+eq("ZZO5 (no duplicate): its verdict as without the rule, nothing decided", [z5.blocked, z5.picked.map((p) => p.id), z5.decisions, z5.undecided, z5.changed],
+  [null, ["3001", "3002"], [], [], false]);
+eq("the totals: the rollout list", ov.totals, { decided: 1, undecided: 0, changed: 1, unblocked: 1 });
+const noCount = R.overflowVerdicts(R.audit(OV_WITH_2.map((r) => (r.cid === "7201" ? { ...r, leads: undefined } : r)), {}),
+  R.leadCounts(OV_WITH_2.map((r) => (r.cid === "7201" ? { ...r, leads: undefined } : r))), 50000, applyOverflow);
+eq("a count missing: not decided, the verdict still blocked, with why",
+  [noCount.clients.find((c) => c.tag === "ZZO1").blocked, noCount.totals],
+  [`2 Google + Custom campaigns on ${G1B} (the overflow rule could not decide: #7201's lead count is not known), so tick the ones to use`,
+    { decided: 0, undecided: 1, changed: 1, unblocked: 0 }]);
+const textWith = R.renderText({ ...ovBase, overflow: ov });
+eq("the text: the report as before, then the overflow section",
+  [textWith.startsWith(R.renderText(ovBase).trimEnd()), missingLines(textWith, [
+    "WITH THE OVERFLOW RULE (--overflow, the cap's limit 50,000)",
+    "duplicates decided: 1; not decided: 0; clients whose verdict changes: 1 (1 no longer blocked)",
+    "ZZO1: picks 4 campaigns on 2 installs",
+    `Google + Custom on ${G1B}: #7201 ZZO1: Google + Custom 2 (Cleaning Client) (draft) takes the leads, not #7101 ZZO1: Google + Custom (Cleaning Client) (active): under the 50,000 cap`,
+  ])], [true, []]);
+eq("without --overflow the report has no overflow key, and its text no overflow section",
+  ["overflow" in ovBase, R.renderText(ovBase).includes("OVERFLOW")], [false, false]);
+// The plan: Reply Router creates the 2 as a draft next to the full campaign.
+const OV_PLAN = csv(HEADER, [`${G1B},ZZO1,create as draft,,,,,ZZO1: Google + Custom 2 (Cleaning Client)`]);
+const ovPlan = R.planReport(OV_LIST, R.parsePlan(OV_PLAN), { source: "fixtures", at: AT, file: "plan.csv", overflow: { limit: 50000, applyOverflow } });
+eq("--planned with --overflow: the created campaign (0 leads, newer than every campaign of its install) takes Google + Custom at the end",
+  [ovPlan.ok, ovPlan.end.map((v) => v.blocked), ovPlan.overflow.start.clients.map((c) => [c.tag, c.blocked]),
+    ovPlan.overflow.end.clients.map((c) => [c.tag, c.blocked, c.decisions.map((d) => [d.winner.id, d.losers.map((l) => l.id), d.why])])],
+  [true, [`2 Google + Custom campaigns on ${G1B}, so tick the ones to use`], [["ZZO1", null]],
+    [["ZZO1", null, [["new-0001", ["7101"], "under the 50,000 cap"]]]]]);
+const ovPlanPlain = R.planReport(OV_LIST, R.parsePlan(OV_PLAN), { source: "fixtures", at: AT, file: "plan.csv" });
+eq("--planned without --overflow: no overflow key, and the text as before",
+  ["overflow" in ovPlanPlain, R.renderPlanText(ovPlan).startsWith(R.renderPlanText(ovPlanPlain).trimEnd()), R.renderPlanText(ovPlanPlain).includes("OVERFLOW")],
+  [false, true, false]);
+{
+  const ovTmp = fs.mkdtempSync(path.join(os.tmpdir(), "report-esp-routing-overflow-"));
+  try {
+    const f1 = path.join(ovTmp, "c.json");
+    fs.writeFileSync(f1, JSON.stringify({ at: AT, campaigns: OV_WITH_2 }));
+    const go = (args) => spawnSync(process.execPath, ["--import", BLOCK, SCRIPT, ...args],
+      { cwd: ovTmp, env: { PATH: process.env.PATH ?? "", HOME: ovTmp }, encoding: "utf8", timeout: 60_000 });
+    const plainRun = go([`--from-file=${f1}`]);
+    const ovRun = go([`--from-file=${f1}`, "--overflow"]);
+    const ovJson = go([`--from-file=${f1}`, "--overflow=50000", "--json"]);
+    let parsedOv = null;
+    try { parsedOv = JSON.parse(ovJson.stdout); } catch { parsedOv = null; }
+    eq("the script: without --overflow the text is the audit's, byte for byte; with it, the same text and the overflow section; the JSON carries it",
+      [plainRun.status, plainRun.stdout === R.renderText(R.audit(OV_WITH_2, { source: `file ${f1}`, at: AT })), ovRun.status,
+        ovRun.stdout.startsWith(plainRun.stdout.trimEnd()) && ovRun.stdout.includes("WITH THE OVERFLOW RULE"), parsedOv?.overflow?.totals,
+        [plainRun.stderr, ovRun.stderr, ovJson.stderr].join("")],
+      [0, true, 0, true, { decided: 1, undecided: 0, changed: 1, unblocked: 1 }, ""]);
+  } finally {
+    fs.rmSync(ovTmp, { recursive: true, force: true });
+  }
 }
 
 eq("nothing in this test reached for a network", refused, 0);

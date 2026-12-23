@@ -13,7 +13,7 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { normalizeFilterState } from "@/types/filters";
 import { buildRpcFilters } from "@/lib/filters/build-rpc-filters";
-import { bisonInstances } from "@/lib/bison/keys";
+import { bisonInstances, normalizeDomain } from "@/lib/bison/keys";
 import { getPool } from "@/lib/db/pool";
 import { logAudit } from "@/lib/api/log-audit";
 import { gateEnabled, scoringStatusFor } from "../../../../../scripts/lib/enrich/fit-push.mjs";
@@ -23,6 +23,12 @@ import { REPUSH_SOURCE } from "../../../../../scripts/lib/bounce-recovery-source
 import { REFILL_SOURCE, RR_HARD_RESET_SOURCE, SWAP_SOURCE } from "../../../../../scripts/lib/cap-push-sources.mjs";
 import { loadQuestionSettings, questionSwitchOn } from "../../../../../scripts/lib/questions/settings.mjs";
 import { copyTag } from "../../../../../scripts/lib/questions/names.mjs";
+import {
+  overflowFor,
+  overflowStamps,
+  readOverflowSettingsSafely,
+  type OverflowFacts,
+} from "../../../../../scripts/lib/campaign-overflow.mjs";
 
 // Queue an async Bison push batch. Unlike the synchronous /api/bison/push
 // (kept for targeted client "pulls"), this only validates + inserts a
@@ -75,6 +81,23 @@ interface PushBatchPayload {
   // besides the usual ones, picked in the export popup. Only with clientTag, as
   // pushOptions. The worker skips leads without a written value.
   questionVariableId?: string | null;
+}
+
+/**
+ * What the overflow rule reads of each campaign the popup posted, keyed as the
+ * checked campaigns are (the bare install, then the id as text): Bison's id,
+ * status and total_leads from the popup's own read. Rows without them give
+ * facts the rule finds incomplete, and it then decides nothing.
+ */
+function postedFacts(posted: unknown): Map<string, OverflowFacts> {
+  const out = new Map<string, OverflowFacts>();
+  for (const c of Array.isArray(posted) ? posted : []) {
+    if (!c || typeof c !== "object") continue;
+    const row = c as Record<string, unknown>;
+    const key = `${normalizeDomain(String(row.instance_url ?? ""))}|${String(row.id ?? "")}`;
+    out.set(key, { id: row.id, status: row.status, leads: row.total_leads });
+  }
+  return out;
 }
 
 export async function POST(request: NextRequest) {
@@ -168,6 +191,8 @@ export async function POST(request: NextRequest) {
   // resolved when the saved one did not cover them (saved after queueing).
   let savedMapping: { group: number | null; b2b: string; b2c: string } | null = null;
   let resolvedGroup: number | null = null;
+  // What the overflow rule decided for this batch's stamps (null while it is off for the client), for the audit row.
+  let overflowResult: ReturnType<typeof overflowStamps> | null = null;
   if (body.clientTag !== undefined) {
     if (typeof body.clientTag !== "string" || !body.clientTag.trim()) {
       return NextResponse.json({ error: "clientTag must be a non-empty string" }, { status: 400 });
@@ -212,6 +237,23 @@ export async function POST(request: NextRequest) {
     // than silently dropping it (its routing takes its install's own side).
     const { b2b, b2c } = stampCampaigns(campaigns, tagRow);
     savedMapping = { group: (tagRow.group_no as number | null) ?? null, b2b, b2c };
+    // THE OVERFLOW RULE (scripts/lib/campaign-overflow.mjs; enrich_settings.campaign_overflow, shipped off): when
+    // the ticks name two or more of the client's campaigns of one role on one install (a full "Google + Custom"
+    // and its "Google + Custom 2"), the one the rule picks keeps the lead buckets they share and the others'
+    // routing covers lose them, so each lead goes to one of them. The counts and statuses are the popup's own
+    // read (total_leads and status in the posted campaigns; nothing new is stored on the batch). Without them,
+    // or with the rule off for the client, the stamps stay exactly as above.
+    const overflow = overflowFor(await readOverflowSettingsSafely(getPool(), { label: "push-batch" }), clientTag);
+    if (overflow) {
+      const facts = postedFacts(body.campaigns);
+      overflowResult = overflowStamps(campaigns, (c) => facts.get(`${c.instance_url}|${String(c.id)}`) ?? null, overflow.limit);
+      for (const u of overflowResult.undecided) {
+        console.warn(
+          `[push-batch] ${clientTag}: the overflow rule could not decide between #${u.campaigns.join(", #")} on ${u.install} ` +
+            `(${u.why}), so each keeps its stamp`,
+        );
+      }
+    }
   } else {
     // A push without a client tag is stamped too, with no saved installs: no
     // side, and each campaign's routing on its install's own side. Such a push
@@ -472,6 +514,8 @@ export async function POST(request: NextRequest) {
       emailSide: emailSide ?? null,
       // The variable's name only (never a value).
       ...(questionVariable ? { questionVariable: questionVariable.name } : {}),
+      // Only when the overflow rule met a duplicate in the ticks: what it decided, and what it could not.
+      ...(overflowResult && (overflowResult.decided.length > 0 || overflowResult.undecided.length > 0) ? { overflow: overflowResult } : {}),
     } as Record<string, unknown>,
   }).then(() => {}, () => {});
 

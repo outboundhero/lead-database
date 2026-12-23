@@ -183,7 +183,12 @@ export function ColumnSelector({
   const [campaignSync, setCampaignSync] = useState<CampaignSync | null>(null);
   // The last list loaded and the scope it was loaded for, so a Sync can say
   // what is new. A ref, because loadCampaigns is memoised with no dependencies.
-  const lastLoadRef = useRef<{ term: string; list: BisonCampaign[]; at: number }>({ term: "", list: [], at: 0 });
+  // overflowLimit: the overflow rule's limit the scoped read answered for that
+  // client (null while enrich_settings.campaign_overflow is off for it), for
+  // the pre-selection (campaign-autopick.ts).
+  const lastLoadRef = useRef<{ term: string; list: BisonCampaign[]; at: number; overflowLimit: number | null }>({
+    term: "", list: [], at: 0, overflowLimit: null,
+  });
   // Archived campaigns cannot send, so they are hidden unless asked for.
   const [showArchived, setShowArchived] = useState(false);
   // Campaign-picker upgrades (client req #7)
@@ -297,7 +302,9 @@ export function ColumnSelector({
         const added = force && prev.term === term && prev.list.length > 0
           ? next.filter((c) => !before.has(campaignKey(c))).length
           : null;
-        lastLoadRef.current = { term, list: next, at: Date.now() };
+        const overflowLimit = typeof d.overflow_limit === "number" && Number.isSafeInteger(d.overflow_limit) && d.overflow_limit > 0
+          ? d.overflow_limit : null;
+        lastLoadRef.current = { term, list: next, at: Date.now(), overflowLimit };
         setCampaigns(next);
         const s = d.sync;
         setCampaignSync(
@@ -385,7 +392,8 @@ export function ColumnSelector({
     if (load.term !== detectedTag || load.at < openedAtRef.current) return;
     autoPickDoneRef.current = true;
     if (selectedCampaignKeys.size > 0) return;
-    const { picked, blocked, left } = autoPickCampaigns(load.list, detectedTag, clientInstalls.get(detectedTag));
+    const { picked, blocked, left } = autoPickCampaigns(load.list, detectedTag, clientInstalls.get(detectedTag),
+      load.overflowLimit !== null ? { limit: load.overflowLimit } : null);
     if (picked.length > 0) {
       setSelectedCampaignKeys(new Set(picked.map(campaignKey)));
       const installs = new Set(picked.map((c) => c.instance_url)).size;

@@ -3496,6 +3496,27 @@ async function partM() {
   const noSize = await push.campaignRoom(pool, { tag: M });
   const broken = await push.campaignRoom(pool, { tag: M, readCampaigns: async () => ({ data: [], errors: ["made-up outage"] }) });
   check("no lead count, or a search error: checked again later", noSize.code === "no_size" && broken.code === "search_error" && /made-up outage/.test(broken.reason));
+  // The overflow rule (scripts/lib/campaign-overflow.mjs): a full Google + Custom campaign and its 2.
+  const dupPlan = (gc2Leads, fullLeads = 53_120) => ({ [M]: [camp(955, `${M}: Google + Custom (Cleaning Client)`, fullLeads), camp(956, `${M}: Outlook (Cleaning Client)`, 3),
+    camp(957, `${M}: Google + Custom 2 (Cleaning Client)`, gc2Leads)] });
+  net.plan = dupPlan(0);
+  const dupOff = await push.campaignRoom(pool, { tag: M });
+  await putSetting("campaign_overflow", { enabled: true, tags: [M] });
+  const dupOn = await push.campaignRoom(pool, { tag: M });
+  net.plan = dupPlan(undefined);
+  const dupNoCount = await push.campaignRoom(pool, { tag: M });
+  net.plan = dupPlan(60_000);
+  const dupFull = await push.campaignRoom(pool, { tag: M });
+  await putSetting("campaign_overflow", { enabled: false });
+  check("a full Google + Custom campaign and its 2, the overflow switch off: no_campaign, as today",
+    dupOff.code === "no_campaign" && dupOff.reason.includes("2 Google + Custom campaigns on"), JSON.stringify(dupOff));
+  check("... the switch on: ok, the room measured over Outlook and the 2 (the full one left out, named), so the run buys",
+    dupOn.ok === true && dupOn.code === "ok" && same(dupOn.campaigns.map((c) => c.id), ["956", "957"]) && dupOn.room === 49_997 &&
+      (dupOn.left_out ?? "").includes("(Google + Custom leads go to #957: under the 50,000 cap)"), JSON.stringify(dupOn));
+  check("... the 2's count missing: no_size (checked again later), the reason given", dupNoCount.code === "no_size" &&
+    dupNoCount.reason.includes("the overflow rule could not decide: #957's lead count is not known"), JSON.stringify(dupNoCount));
+  check("... both full: the newest is picked, and the run is full, naming it", dupFull.code === "full" &&
+    dupFull.reason.startsWith(`${M}: Google + Custom 2 (Cleaning Client) holds 50,000 leads or more`), JSON.stringify(dupFull));
 
   section("M2. A run's new AI Ark leads into the client's campaigns: one forced batch, never twice");
   net.plan = { [M]: [camp(951, `${M}: Google + Custom`, 12_000)] };
@@ -4158,7 +4179,7 @@ if (busy.n) {
 const t0 = Date.now();
 const SETTING_KEYS = [
   "company_pipeline", "linkedin_sources", "people_pipeline", "people_tracks", "promotion", CLIENT_RUNS_SETTING_KEY, "new_lead_batches", "campaign_cap", "aiark_clay_lists",
-  "clay_search",
+  "clay_search", "campaign_overflow",
 ];
 try {
   await cleanup(); // anything an interrupted run left behind

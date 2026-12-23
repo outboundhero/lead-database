@@ -445,5 +445,61 @@ eq("a push without a client tag: a Proofpoint lead goes to the Proofpoint campai
 eq("... and a Barracuda lead has no campaign there (skipped, not sent to Google + Custom)",
   worker(tagless, null, "Barracuda", "a@acmecleaning.example"), { to: [], bucket: "barracuda", mode: "v2" });
 
+// ── The overflow rule given (scripts/lib/campaign-overflow.mjs) ─────────────
+
+console.log("\nwith the overflow rule given ({ limit }): a pick with no clash is exactly the same");
+const OV = { limit: 50_000 };
+const same = (list: Camp[], tag: string, installs: Parameters<typeof autoPickCampaigns>[2]) =>
+  JSON.stringify(autoPickCampaigns(list, tag, installs, OV)) === JSON.stringify(autoPickCampaigns(list, tag, installs));
+const noClash: Array<[string, Camp[], string, Parameters<typeof autoPickCampaigns>[2]]> = [
+  ["the six drafts", sixDrafts, "ZZT9", group1], ["the six drafts, no installs saved", sixDrafts, "ZZT9", null], ["the old set", tagOld, "TAG", group1],
+  ["the full set", full, "TAG", group1], ["the full set with dead and shadowed campaigns", [...full, deadSeg, shadowedSeg, shadowedGc], "TAG", group1],
+  ["Nurture and archived", withNurture, "ZZT9", group1], ["another group's install", moved, "ZZT9", group1],
+  ["two groups, nothing saved", moved, "ZZT9", null], ["group 2 only", qBoth, "Q", {}], ["only a B2C SEGs", lone, "ZZT1", group1], ["SEGs on B2C", onlySeg, "ZZT1", group1],
+  ...b2bSteps.map(([step, list]): [string, Camp[], string, Parameters<typeof autoPickCampaigns>[2]] => [`B2B changeover: ${step}`, list, "ABC", group1]),
+  ...both.map(([step, list]): [string, Camp[], string, Parameters<typeof autoPickCampaigns>[2]] => [`both installs: ${step}`, list, "ABC", group1]),
+  ["B2C before", b2cOld, "ABC", group1], ["B2C step 1", b2cStep1, "ABC", group1], ["B2C step 2", b2cStep2, "ABC", group1],
+];
+eq(`${noClash.length} fixtures with no clash: identical with and without the rule`, noClash.filter(([, list, tag, inst]) => !same(list, tag, inst)).map(([w]) => w), []);
+
+console.log("\nwith the overflow rule given: each clash fixture's new answer");
+// These fixtures carry a status but no lead count (total_leads): a clash between tiers (open, paused, finished) is decided on
+// the status alone; two campaigns of one tier need their counts, so they stay a clash, the reason added.
+const ovPick = (list: Camp[], tag: string, installs = group1) => autoPickCampaigns(list, tag, installs, OV);
+const tsPick = ovPick(twoSets, "ZZT9");
+eq("two Outlook (draft and active, no counts): still a clash, the reason added", [tsPick.picked, tsPick.blocked, tsPick.undecided],
+  [[], `2 Outlook campaigns on ${OH} (the overflow rule could not decide: #${twoSets[4].id}'s lead count is not known), so tick the ones to use`,
+    [{ install: OH, role: "outlook", why: `#${twoSets[4].id}'s lead count is not known`, transient: true }]]);
+const withCounts = twoSets.map((c, i) => ({ ...c, total_leads: i === 4 ? 52_000 : 10 }));
+const wcPick = ovPick(withCounts, "ZZT9");
+eq("... with their counts: the one under the cap (the v2) is ticked, the full one left out with why",
+  [ids(wcPick).includes(twoSets[6].id), ids(wcPick).includes(twoSets[4].id), lefts(wcPick as AutoPick<Camp>)],
+  [true, false, [[twoSets[0].id, LEFT_WHY.noLeadOnB2c], [twoSets[4].id, `Outlook leads go to #${twoSets[6].id}: under the 50,000 cap`]]]);
+const pausedPair = [camp("ZZT1: Google + Custom", OH), camp("ZZT1: Outlook", OH, "active"), camp("ZZT1: Outlook (March)", OH, "paused")];
+eq("two Outlook, one paused: the active one, on its status alone", [ids(ovPick(pausedPair, "ZZT1")), lefts(ovPick(pausedPair, "ZZT1") as AutoPick<Camp>)],
+  [[pausedPair[0].id, pausedPair[1].id], [[pausedPair[2].id, `Outlook leads go to #${pausedPair[1].id}: the only one open (Active, Launching or Draft)`]]]);
+const donePair = [camp("ZZT1: Google + Custom", OH), camp("ZZT1: Mimecast", OH), camp("ZZT1: Mimecast (2)", OH, "completed")];
+eq("two Mimecast, one completed: the draft", lefts(ovPick(donePair, "ZZT1") as AutoPick<Camp>),
+  [[donePair[2].id, `Mimecast leads go to #${donePair[1].id}: the only one open (Active, Launching or Draft)`]]);
+const stoppedPair = [camp("ZZT1: Google + Custom", OH, "stopped"), camp("ZZT1: Google + Custom (Cleaning Client) v2", OH)];
+eq("an old stopped Google + Custom and a new draft: the new one", [ids(ovPick(stoppedPair, "ZZT1")), ovPick(stoppedPair, "ZZT1").left[0].why],
+  [[stoppedPair[1].id], `Google + Custom leads go to #${stoppedPair[1].id}: the only one open (Active, Launching or Draft)`]);
+const othersPair = [camp("ZZT1: Others", CO, "paused"), camp("ZZT1: Other (Legacy) (Cleaning Client)", CO)];
+eq("an old B2C Others (paused) and a new Other (Legacy): the new one", ids(ovPick(othersPair, "ZZT1")), [othersPair[1].id]);
+const tpPick = ovPick(twoPairs, "QQQ");
+eq("two pairs: the Mimecast pair (draft and paused) is decided, so only the Outlook pair is counted",
+  tpPick.blocked, `2 Outlook campaigns on ${OH} (the overflow rule could not decide: #${twoPairs[0].id}'s lead count is not known), so tick the ones to use`);
+eq("a bespoke campaign beside a Google + Custom one: still a clash, never decided by size", ovPick(bespoke, "JMCC").blocked,
+  `2 Google + Custom campaigns on ${OH} (the overflow rule could not decide: one of them names no bucket (a bespoke campaign)), so tick the ones to use`);
+eq("two old SEGs of one tier with no counts: still one clash, the reason added", ovPick(twoSegs, "ZZT1").blocked,
+  `2 SEG campaigns on ${OH} (the overflow rule could not decide: #${twoSegs[0].id}'s lead count is not known), so tick the ones to use`);
+const b2cCatchAlls = [camp("ZZT1: Google + Custom", CO), camp("ZZT1: Gmail + Others", CO), camp("ZZT1: Outlook", CO)];
+eq("two old B2C catch-alls with no counts: still a clash; with counts, the newest under the cap",
+  [ovPick(b2cCatchAlls, "ZZT1").blocked, ids(ovPick(b2cCatchAlls.map((c) => ({ ...c, total_leads: 5 })), "ZZT1"))],
+  [`2 old catch-all campaigns on ${CO} (the overflow rule could not decide: #${b2cCatchAlls[0].id}'s lead count is not known), so tick the ones to use`,
+    [b2cCatchAlls[1].id, b2cCatchAlls[2].id]]);
+eq("the archived duplicate is still no clash (never a candidate)",
+  ids(ovPick([camp("ZZT1: Outlook", OH, "archived"), camp("ZZT1: Outlook (2)", OH)], "ZZT1")).length, 1);
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

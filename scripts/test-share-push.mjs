@@ -41,6 +41,11 @@
 //      bucket allow-list
 //   R. the push worker: the stop rule, the cancel, the gather with skipAlreadySent
 //   T. the settings route's three keys
+//   O. the overflow rule (scripts/lib/campaign-overflow.mjs): a made-up full
+//      "Google + Custom" and its "2": the share push (the switch off holds as
+//      today; on, the batch names the 2 and a lead the mirror shows in the full
+//      one is dropped), and the push route with both ticked (the stamps, the
+//      audit, no counts sent, the switch off)
 //   V. the Sharing page's routes and the share step's actions
 //   N. nothing reached the network, everything removed
 
@@ -81,7 +86,8 @@ const E = "SPTEST_E"; // a receiver for more than 25,000 shares
 const F = "SPTEST_F"; // a receiver not on the push list (older shares, Push shared)
 const G = "SPTEST_G"; // a receiver under the fit gate
 const H = "SPTEST_H"; // a receiver whose campaigns are named for no one
-const TAGS = [A, B, C, D, E, F, G, H];
+const I = "SPTEST_I"; // a receiver with a full Google + Custom campaign and its 2 (the overflow rule)
+const TAGS = [A, B, C, D, E, F, G, H, I];
 const RUN = randomUUID().slice(0, 6);
 const HOST = "sptest.example";
 const FILE = `sptest-${RUN}`;
@@ -879,6 +885,81 @@ async function partG(batchRoute) {
     /^\[push-stamp\] campaign 9102 on app\.facilityreach\.com: bucket "gmail" is not a B2B bucket, so its name decides$/.test(warned[0]), JSON.stringify(warned));
 }
 
+// ── O. The overflow rule ────────────────────────────────────────────────────
+
+async function partO(auto, batchRoute) {
+  section("O. The overflow rule (scripts/lib/campaign-overflow.mjs): a full Google + Custom campaign and its 2");
+  const push = (receiver, extra = {}) => call(auto.POST, { body: { receiver, ...extra }, headers: bearer() });
+  const full = { ...camp(9851, `${I}: Google + Custom (Cleaning Client)`), total_leads: 53_120 };
+  const outlook = camp(9852, `${I}: Outlook (Cleaning Client)`);
+  const gc2 = { ...camp(9853, `${I}: Google + Custom 2 (Cleaning Client)`, "draft"), total_leads: 0 };
+  net.plan[B2B2] = [...(net.plan[B2B2] ?? []), full, outlook, gc2];
+  net.plan[B2C2] = [...(net.plan[B2C2] ?? []), camp(9861, `${I}: Google + Custom (Cleaning Client)`)];
+  const jobI = await job(A);
+  const li = { fresh: await lead(biz("i-fresh")), inFull: await lead(biz("i-infull")), home: await lead(free("i-home")) };
+  await pool.query(`INSERT INTO bison_leads (instance_url, bison_id, email, campaigns) VALUES ($1, 990000851, $2, '[{"campaign_id": 9851}]'::jsonb)`,
+    [B2B2, biz("i-infull")]);
+  const si = { fresh: await share(jobI, li.fresh, I), inFull: await share(jobI, li.inFull, I), home: await share(jobI, li.home, I) };
+  await setSharing(SHARING_ON({ push_tags: [B, C, D, E, G, H, I] }));
+  const clash = `2 Google + Custom campaigns on ${B2B2}, so tick the ones to use`;
+  const o1 = await push(I);
+  check("the switch off: today's clash, every share held with it, nothing queued",
+    o1.status === 200 && o1.body.held === 3 && o1.body.note === clash && (await shareRow(si.fresh)).push_note === clash && (await batchesOf(I)).length === 0,
+    JSON.stringify(o1.body));
+  const setOverflow = (value) => pool.query(
+    `INSERT INTO enrich_settings (key, value) VALUES ('campaign_overflow', $1::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [JSON.stringify(value)]);
+  await setOverflow({ enabled: true, tags: [I] });
+  const o2 = await push(I, { retryHeld: true });
+  const bi = await batchesOf(I);
+  const b2b = bi.find((b) => b.email_side === "b2b");
+  check("the switch on: the B2B batch names Outlook and the 2 (google_custom), never the full campaign",
+    o2.status === 200 && same(b2b?.campaigns.map((c) => [c.id, c.routing?.covers]), [[9852, ["outlook"]], [9853, ["google_custom"]]]) && same(b2b.selected_ids, [li.fresh]),
+    JSON.stringify({ o2: o2.body, bi: bi.map((b) => [b.email_side, b.campaigns.map((c) => c.id), b.selected_ids]) }));
+  check("... a lead the Bison mirror shows in the full campaign is dropped (in_campaign), never sent to the 2: the full one keeps its contacts",
+    (await shareRow(si.inFull)).push_state === "dropped" && (await shareRow(si.inFull)).push_note === "in_campaign" && !bi.some((b) => b.selected_ids.includes(li.inFull)));
+  check("... and the freemail lead goes to the B2C campaign as before", same(bi.find((b) => b.email_side === "b2c")?.selected_ids, [li.home]) &&
+    (await shareRow(si.home)).push_state === "pushed");
+
+  // The push route, the operator ticking both: the popup posts each campaign's status and total_leads.
+  as("manager");
+  const posted = [full, outlook, gc2].map((c) => ({ id: c.id, name: c.name, instance_url: B2B2, status: c.status, total_leads: c.total_leads }));
+  const routed = (row) => row?.campaigns.map((c) => [c.id, c.bucket ?? null, c.routing?.covers ?? null]);
+  const ops0 = T.adminOps.length;
+  const r1 = await call(batchRoute.POST, { body: { campaigns: posted, selectedIds: [li.fresh], clientTag: I, force: true } });
+  const s1 = r1.status === 200 ? await one(`SELECT campaigns FROM push_batches WHERE id = $1`, [r1.body.batchId]) : null;
+  check("the push route, both ticked with their counts: the 2 keeps google_custom, the full one covers nothing; no count or status is stored",
+    r1.status === 200 && same(routed(s1), [[9851, "google_custom", []], [9852, "outlook", ["outlook"]], [9853, "google_custom", ["google_custom"]]]) &&
+      s1.campaigns.every((c) => !("total_leads" in c) && !("status" in c)),
+    JSON.stringify(r1.status === 200 ? s1?.campaigns : r1.body));
+  const audit1 = T.adminOps.slice(ops0).find((op) => op.table === "audit_logs" && op.action === "insert");
+  check("... its audit row says what the rule decided (the details text as before)",
+    same(audit1?.payload?.metadata?.overflow, { decided: [{ install: B2B2, side: "b2b", buckets: ["google_custom"], winner: "9853", losers: ["9851"], why: "under the 50,000 cap" }], undecided: [] }) &&
+      audit1.payload.details === `Queued Bison push batch ${r1.body.batchId} to 3 campaign(s): ${full.name}, ${outlook.name}, ${gc2.name}`,
+    JSON.stringify(audit1?.payload));
+  const warned = [];
+  const realWarn = console.warn;
+  console.warn = (...a) => warned.push(a.map(String).join(" "));
+  const ops1 = T.adminOps.length;
+  const r2 = await call(batchRoute.POST, { body: { campaigns: posted.map((c) => Object.fromEntries(Object.entries(c).filter(([k]) => k !== "total_leads"))), selectedIds: [li.fresh], clientTag: I, force: true } })
+    .finally(() => { console.warn = realWarn; });
+  const s2 = r2.status === 200 ? await one(`SELECT campaigns FROM push_batches WHERE id = $1`, [r2.body.batchId]) : null;
+  const audit2 = T.adminOps.slice(ops1).find((op) => op.table === "audit_logs" && op.action === "insert");
+  check("sent without counts (an API caller): today's stamps, the reason in the audit, and a warning",
+    r2.status === 200 && same(routed(s2), [[9851, "google_custom", ["google_custom"]], [9852, "outlook", ["outlook"]], [9853, "google_custom", ["google_custom"]]]) &&
+      audit2?.payload?.metadata?.overflow?.undecided?.[0]?.why === "#9851's lead count is not known" &&
+      warned.some((w) => w.startsWith(`[push-batch] ${I}: the overflow rule could not decide between #9851, #9853 on ${B2B2}`)),
+    JSON.stringify({ s2: s2?.campaigns, warned, meta: audit2?.payload?.metadata }));
+  await setOverflow({ enabled: false });
+  const ops2 = T.adminOps.length;
+  const r3 = await call(batchRoute.POST, { body: { campaigns: posted, selectedIds: [li.fresh], clientTag: I, force: true } });
+  const s3 = r3.status === 200 ? await one(`SELECT campaigns FROM push_batches WHERE id = $1`, [r3.body.batchId]) : null;
+  const audit3 = T.adminOps.slice(ops2).find((op) => op.table === "audit_logs" && op.action === "insert");
+  check("the switch off: today's stamps, and no overflow key in the audit",
+    r3.status === 200 && same(routed(s3), [[9851, "google_custom", ["google_custom"]], [9852, "outlook", ["outlook"]], [9853, "google_custom", ["google_custom"]]]) &&
+      audit3 && !("overflow" in audit3.payload.metadata),
+    JSON.stringify({ s3: s3?.campaigns, meta: audit3?.payload?.metadata }));
+}
+
 // ── R. The push worker ──────────────────────────────────────────────────────
 
 async function partR() {
@@ -1155,6 +1236,7 @@ try {
   await client(E);
   await client(F);
   await client(H);
+  await client(I);
   const auto = await route("sharing/push/auto");
   const pushRoute = await route("sharing/push");
   const settingsRoute = await route("companies/settings");
@@ -1165,6 +1247,7 @@ try {
   await partS(auto);
   await partP(pushRoute, settingsRoute);
   await partG(batchRoute);
+  await partO(auto, batchRoute);
   await partR();
   await partT(settingsRoute);
   await partV();

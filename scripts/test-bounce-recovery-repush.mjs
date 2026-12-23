@@ -46,6 +46,9 @@
 //      going to its own campaign once it exists
 //   H. the refill's held leads leave a put-back's holds alone; what an undo counts as on its way
 //   R. the Exports page's Retry leaves put-back batches alone
+//   O. the overflow rule (scripts/lib/campaign-overflow.mjs): a full Google +
+//      Custom campaign and its 2 as the two open candidates: the switch off
+//      (waits), on (into the 2)
 //   Z. nothing reached the network, everything removed
 import pg from "pg";
 import { randomUUID } from "node:crypto";
@@ -89,9 +92,9 @@ const RRH = "rpq-rr.xxtest.example";       // the made-up ReplyRouter
 const RR_KEY = `rpq-made-up-feed-key-${RUN}`;
 const KEYS = { [B2B]: `rpq-key-b2b-${RUN}`, [B2C]: `rpq-key-b2c-${RUN}`, [B2B2]: `rpq-key-b2b2-${RUN}`, [E2E]: `rpq-key-e2e-${RUN}` };
 const LIMIT = 40;
-const TAGS = ["RPQA", "RPQB", "RPQC", "RPQD", "RPQE", "RPQF", "RPQG", "RPQH", "RPQJ", "RPQK"];
+const TAGS = ["RPQA", "RPQB", "RPQC", "RPQD", "RPQE", "RPQF", "RPQG", "RPQH", "RPQJ", "RPQK", "RPQL"];
 const VAR_NAME = `rpq hook ${RUN}`;
-const SETTING_KEYS = ["bounce_recovery", "campaign_cap", "question_variables", "replyrouter_lists"];
+const SETTING_KEYS = ["bounce_recovery", "campaign_cap", "question_variables", "replyrouter_lists", "campaign_overflow"];
 
 let parentRefused = 0;
 const realFetch = globalThis.fetch;
@@ -1260,6 +1263,42 @@ async function partC() {
   check("C-W2: the worker puts it into #805", w2.status === 0 && same(members("805"), [112]) && same(members("803"), [113, 114]), w2.out.slice(-1500));
 }
 
+// ── O. The overflow rule ─────────────────────────────────────────────────────
+
+async function partO() {
+  section("O. The overflow rule (scripts/lib/campaign-overflow.mjs): a full Google + Custom campaign and its 2 as the two open candidates");
+  await client("RPQL");
+  editState((s) => {
+    for (const add of [
+      camp(B2B, 451, "RPQL: Google + Custom (Cleaning Client)", "active", 45), camp(B2B, 452, "RPQL: Google + Custom 2 (Cleaning Client)", "draft", 0),
+      camp(B2B, 453, "RPQL: Outlook (Cleaning Client)"), camp(B2B, 454, "RPQL: Google + Custom (Old)", "archived", 30),
+    ]) add(s);
+  });
+  // 481 bounced in the archived old campaign: both open Google + Custom campaigns could take it. 482 bounced in the 2: the full one is the only other.
+  await lead(481, { esp: "Google" });
+  await reset(481, { inst: B2B, x: 454 });
+  await lead(482, { esp: "Google" });
+  await reset(482, { inst: B2B, x: 452 });
+  await setSetting("bounce_recovery", SWITCH());
+  await setSetting("campaign_cap", { enabled: true, limit: LIMIT });
+  await setSetting("campaign_overflow", null);
+  const lb = async () => (await repushBatches()).filter((b) => b.client_tag === "RPQL");
+  const o1 = repush("O1", ["--commit", "--max", "100", "--pace", "0", "--client", "RPQL"]);
+  check("O1, the switch off: the contact both open campaigns could take waits, as today; the one that bounced in the 2 waits for the full one's room",
+    o1.status === 0 && (await lb()).length === 0 && (await rowOf(481))?.status === "waiting" && (await rowOf(481))?.why === "two campaigns could take it (#451, #452)" &&
+      (await rowOf(482))?.status === "waiting" && /^full: #451 has no room now/.test((await rowOf(482))?.why ?? ""),
+    JSON.stringify([await rowOf(481), await rowOf(482), o1.all.slice(-800)]));
+  await setSetting("campaign_overflow", { enabled: true, tags: ["RPQL"] });
+  const o2 = repush("O2", ["--commit", "--max", "100", "--pace", "0", "--client", "RPQL"]);
+  const b2 = await lb();
+  check("O2, the switch on: it goes into the 2 (the one under the cap), its batch stamped google_custom; the one that bounced in the 2 still waits for the full one",
+    o2.status === 0 && b2.length === 1 && same(nsOf(b2[0]), [481]) && b2[0].campaigns[0].id === "452" && b2[0].campaigns[0].bucket === "google_custom" &&
+      sameJson(b2[0].campaigns[0].routing, { v: 2, side: "b2b", covers: ["google_custom"] }) && (await rowOf(481))?.status === "queued" &&
+      (await rowOf(482))?.status === "waiting",
+    JSON.stringify([b2.map((b) => [b.campaigns, nsOf(b)]), await rowOf(481), await rowOf(482), o2.all.slice(-800)]));
+  await setSetting("campaign_overflow", null);
+}
+
 // ── H. The refill's held leads ───────────────────────────────────────────────
 
 async function partH() {
@@ -1414,6 +1453,7 @@ async function main() {
     await partC();
     await partH();
     await partR();
+    await partO();
   } catch (e) {
     check("the run finished without an exception", false, e?.stack ?? String(e));
   } finally {

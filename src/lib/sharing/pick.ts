@@ -3,6 +3,7 @@ import {
   clientMainCampaigns,
   isClientCampaign,
   leftOutText,
+  type AutoPickOverflow,
   type ClientInstalls,
   type PickableCampaign,
 } from "@/lib/bison/campaign-autopick";
@@ -40,6 +41,12 @@ import { sideCampaignsByInstall } from "../../../scripts/lib/bison-groups.mjs";
 //   4. The picked campaigns by side. A lead goes only to campaigns on its own
 //      side's install: the push holds a lead whose side has none ("no B2C
 //      campaign"), so a freemail address never lands in a B2B campaign.
+//   5. With the overflow rule on for the client (`overflow`, overflowFor of
+//      scripts/lib/campaign-overflow.mjs), two Active or Draft campaigns of
+//      one role are no clash: the one under the cap is picked (2 above). The
+//      others are named in leftOut and listed in overflowLosers, so the push
+//      also drops a lead the Bison mirror shows in one of them: the full
+//      campaign keeps its contacts, and none is sent the same copy twice.
 
 /** Bison statuses a share may go into. */
 export const SHARE_CAMPAIGN_STATUSES: readonly string[] = ["active", "draft"];
@@ -71,9 +78,19 @@ export interface SharePick {
    * none was left out, or when nothing was picked (blocked names them then).
    */
   leftOut: string | null;
+  /**
+   * Only when the overflow rule left a duplicate out (5 above): the campaigns
+   * it left out, whose contacts the push leaves alone. Absent otherwise.
+   */
+  overflowLosers?: Array<{ id: number | string; instance_url: string }>;
 }
 
-export function pickShareCampaigns(rows: Array<Record<string, unknown>>, receiver: string, installs: ClientInstalls | null | undefined): SharePick {
+export function pickShareCampaigns(
+  rows: Array<Record<string, unknown>>,
+  receiver: string,
+  installs: ClientInstalls | null | undefined,
+  overflow: AutoPickOverflow | null = null,
+): SharePick {
   const empty = (blocked: string, notLive = 0): SharePick => ({ bySide: { b2b: [], b2c: [] }, blocked, notLive, leftOut: null });
   const usable = rows.filter(
     (r) => r && typeof r === "object" && /^\d+$/.test(String(r.id ?? "")) && typeof r.instance_url === "string" && r.instance_url
@@ -81,7 +98,7 @@ export function pickShareCampaigns(rows: Array<Record<string, unknown>>, receive
   const live = usable.filter((c) => SHARE_CAMPAIGN_STATUSES.includes(campaignStatus(c)));
   // The client's own campaigns (named "TAG: ...") left out for their status.
   const notLive = usable.filter((c) => !live.includes(c) && isClientCampaign(c.name, receiver)).length;
-  const { picked, blocked, left } = autoPickCampaigns(live, receiver, installs);
+  const { picked, blocked, left } = autoPickCampaigns(live, receiver, installs, overflow);
   if (picked.length === 0) {
     const why = blocked ?? "no campaign was picked";
     const ownLive = live.some((c) => isClientCampaign(c.name, receiver));
@@ -100,10 +117,12 @@ export function pickShareCampaigns(rows: Array<Record<string, unknown>>, receive
     const { group } = sideCampaignsByInstall(campaigns) as { group: number | null };
     if (group === null) return empty(`${receiver}'s picked campaigns are not on the two installs of one Bison group`, notLive);
   }
+  const losers = left.filter((l) => l.lostTo).map((l) => ({ id: l.campaign.id, instance_url: normalizeDomain(String(l.campaign.instance_url)) }));
   return {
     bySide: { b2b: campaigns.filter((c) => c.side === "b2b"), b2c: campaigns.filter((c) => c.side === "b2c") },
     blocked: null,
     notLive,
     leftOut: left.length > 0 ? leftOutText(left) : null,
+    ...(losers.length > 0 ? { overflowLosers: losers } : {}),
   };
 }

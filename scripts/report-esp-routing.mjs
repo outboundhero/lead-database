@@ -40,6 +40,15 @@
 //              4), applied step by step to a copy of the campaign list, with
 //              the audit run again after each step (below).
 // --json       the report as JSON, for machines; plain text otherwise.
+// --overflow   also each client's autopick verdict WITH the overflow rule
+//              (scripts/lib/campaign-overflow.mjs): a duplicate of one role on
+//              one install is decided by its campaigns' status and lead count
+//              (Bison's total_leads, or "leads" in a file's rows) against the
+//              cap's limit, N or 50,000 (the report reads no database), and
+//              the clients whose verdict it changes are listed: the rollout
+//              list. With --planned, a created campaign has 0 leads and counts
+//              as newer than every campaign of its install. Without the flag
+//              the report is exactly as before.
 //
 // THE PLANNED CHANGES (--planned=<plan.csv>). Reply Router's plan is a CSV,
 // one row per campaign, with the header
@@ -100,8 +109,8 @@ import {
 import { campaignTag } from "./lib/push-attach.mjs";
 
 export const USAGE = `Usage:
-  node --env-file=.env.local scripts/report-esp-routing.mjs [--tag=ABC[,XYZ]] [--planned=<plan.csv>] [--json]
-  node scripts/report-esp-routing.mjs --from-file=<path> [--tag=ABC[,XYZ]] [--planned=<plan.csv>] [--json]
+  node --env-file=.env.local scripts/report-esp-routing.mjs [--tag=ABC[,XYZ]] [--planned=<plan.csv>] [--overflow[=N]] [--json]
+  node scripts/report-esp-routing.mjs --from-file=<path> [--tag=ABC[,XYZ]] [--planned=<plan.csv>] [--overflow[=N]] [--json]
 Read-only. See the head of scripts/report-esp-routing.mjs.
 `;
 
@@ -773,9 +782,14 @@ function verdictsOf(report, tags) {
  *
  * @param {unknown} list
  * @param {ReturnType<typeof parsePlan>} plan
- * @param {{ tags?: string[] | null, at?: string | null, source?: string | null, file?: string | null }} [opts]
+ * With `overflow` ({ limit, applyOverflow }: --overflow), also overflow:
+ * each plan client's verdict with the overflow rule at the start and at the
+ * end (overflowVerdicts; a created campaign has 0 leads).
+ *
+ * @param {{ tags?: string[] | null, at?: string | null, source?: string | null, file?: string | null,
+ *           overflow?: { limit: number, applyOverflow: Function } | null }} [opts]
  */
-export function planReport(list, plan, { tags = null, at = null, source = null, file = null } = {}) {
+export function planReport(list, plan, { tags = null, at = null, source = null, file = null, overflow = null } = {}) {
   const wanted = Array.isArray(tags) ? [...new Set(tags.map((t) => String(t ?? "").trim().toUpperCase()).filter(Boolean))] : [];
   const want = wanted.length ? new Set(wanted) : null;
   const start = campaignRows(list).rows;
@@ -828,10 +842,14 @@ export function planReport(list, plan, { tags = null, at = null, source = null, 
   const end = verdictsOf(after, clients);
   const last = out[out.length - 1] ?? { newUnreceived: [], newClashes: [] };
   const gapCount = (s) => s.newUnreceived.reduce((n, g) => n + g.buckets.length, 0);
+  const counts = overflow ? leadCounts(list) : null;
+  const onlyPlanClients = (o) => ({ ...o, clients: o.clients.filter((c) => clients.includes(c.tag)) });
+  const withRule = (a) => onlyPlanClients(overflowVerdicts(a, counts, overflow.limit, overflow.applyOverflow));
   return {
     ...head,
     start: verdictsOf(before, clients),
     end,
+    ...(counts ? { overflow: { start: withRule(before), end: withRule(after) } } : {}),
     steps: out,
     totals: {
       steps: out.length,
@@ -846,6 +864,146 @@ export function planReport(list, plan, { tags = null, at = null, source = null, 
       mostPickedAtEnd: end.reduce((n, v) => Math.max(n, v.picked), 0),
     },
   };
+}
+
+// ── The overflow rule (--overflow) ──────────────────────────────────────────
+//
+// The rule itself (applyOverflow, scripts/lib/campaign-overflow.mjs) is loaded
+// only when --overflow asks for it, as the key reader is loaded only for a
+// live read, and handed to these functions.
+
+/** --overflow's limit when it names none: the cap's default (DEFAULT_CAP_LIMIT, scripts/lib/campaign-cap.mjs; the test checks they agree). */
+export const OVERFLOW_DEFAULT_LIMIT = 50_000;
+
+/**
+ * Each campaign's lead count as a campaign list gives it: install#id -> the
+ * row's "leads", else Bison's total_leads (left out when it has neither).
+ * Rows are read as campaignRows reads them. Pure.
+ *
+ * @param {unknown} list
+ * @returns {Map<string, unknown>}
+ */
+export function leadCounts(list) {
+  const out = new Map();
+  for (const r of Array.isArray(list) ? list : []) {
+    if (r === null || typeof r !== "object" || Array.isArray(r)) continue;
+    const install = normInstall([r.inst, r.instance_url].find((v) => typeof v === "string" && v.trim()) ?? "");
+    const rawId = r.cid ?? r.id;
+    const id = typeof rawId === "string" ? rawId.trim() : typeof rawId === "number" && Number.isFinite(rawId) ? String(rawId) : "";
+    const leads = r.leads ?? r.total_leads;
+    if (install && id && leads !== undefined && leads !== null && !out.has(`${install}#${id}`)) out.set(`${install}#${id}`, leads);
+  }
+  return out;
+}
+
+/**
+ * An id as the overflow rule compares it: a Bison id as it is; a campaign a
+ * plan creates (new-0001, …) above every numeric id of its install, in the
+ * order made (for the comparison only). Pure.
+ *
+ * @param {string} id
+ * @param {string[]} installIds  every id of the install
+ */
+function comparableId(id, installIds) {
+  if (/^\d+$/.test(id)) return id;
+  const m = /^new-(\d+)$/.exec(id);
+  if (!m) return id;
+  const top = installIds.filter((x) => /^\d+$/.test(x)).reduce((a, x) => (BigInt(x) > a ? BigInt(x) : a), BigInt(0));
+  return String(top + BigInt(m[1]));
+}
+
+/**
+ * Each client's autopick verdict with the overflow rule (applyOverflow over
+ * each install's plan, by the names as auditInstall reads them): what it
+ * decides (the winner and the others, why), the clashes it cannot decide
+ * (why), the verdict, and whether the verdict differs from the audit's own.
+ * A planned campaign (new-…) with no count reads 0 leads. Pure.
+ *
+ * @param {ReturnType<typeof audit>} report
+ * @param {Map<string, unknown>} leadsOf  leadCounts
+ * @param {number} limit
+ * @param {Function} applyOverflow  scripts/lib/campaign-overflow.mjs's
+ */
+export function overflowVerdicts(report, leadsOf, limit, applyOverflow) {
+  const clients = report.clients.map((cl) => {
+    const decisions = [];
+    const undecided = [];
+    const receiving = [];
+    const left = [];
+    for (const x of cl.installs) {
+      const ids = x.campaigns.map((k) => k.id);
+      const copies = x.campaigns.map((k) => ({ name: k.name }));
+      const plan = applyOverflow(routingPlan(copies, x.readAs), (_c, i) => {
+        const k = x.campaigns[i];
+        const leads = leadsOf.get(`${x.install}#${k.id}`) ?? (/^new-\d+$/.test(k.id) ? 0 : undefined);
+        return { id: comparableId(k.id, ids), status: k.status, leads };
+      }, limit);
+      for (const d of plan.overflow ?? []) {
+        decisions.push({
+          install: x.install, role: d.role, label: bucketLabel(d.role, x.readAs), buckets: d.buckets,
+          winner: brief(x.campaigns[d.winner]), losers: d.losers.map((i) => brief(x.campaigns[i])), why: d.why,
+        });
+      }
+      for (const k of plan.clashes) {
+        const label = bucketLabel(k.role, x.readAs);
+        const members = k.campaigns.map((c) => x.campaigns[copies.indexOf(c)]);
+        undecided.push({ install: x.install, role: k.role, label, campaigns: members.map(brief), why: k.why ?? "",
+          message: `${k.campaigns.length} ${label} campaigns on ${x.install} (the overflow rule could not decide: ${k.why ?? ""})` });
+      }
+      plan.entries.forEach((e, i) => {
+        if (e.covers.length > 0) receiving.push({ install: x.install, ...brief(x.campaigns[i]) });
+        else if (e.lost) left.push({ install: x.install, ...brief(x.campaigns[i]), why: `${bucketLabel(e.role, x.readAs)} leads go to #${x.campaigns[e.lost.winner].id}: ${e.lost.why}` });
+        else left.push({ install: x.install, ...brief(x.campaigns[i]), why: x.left.find((l) => l.id === x.campaigns[i].id && l.name === x.campaigns[i].name)?.why ?? "" });
+      });
+    }
+    const blocked = undecided.length > 0
+      ? `${undecided[0].message}${moreLikeIt(undecided.length)}, so tick the ones to use`
+      : receiving.length === 0
+        ? `none of ${cl.tag}'s campaigns can take a lead (left out: ${left.map((l) => `${l.name} on ${l.install}, ${l.why}`).join("; ")})`
+        : null;
+    return {
+      tag: cl.tag, blocked, picked: blocked === null ? receiving : [], left, decisions, undecided,
+      changed: blocked !== cl.autopick.blocked || (blocked === null && receiving.length !== cl.autopick.picked.length),
+      unblocked: cl.autopick.blocked !== null && blocked === null,
+    };
+  });
+  return {
+    limit,
+    clients,
+    totals: {
+      decided: clients.reduce((n, c) => n + c.decisions.length, 0),
+      undecided: clients.reduce((n, c) => n + c.undecided.length, 0),
+      changed: clients.filter((c) => c.changed).length,
+      unblocked: clients.filter((c) => c.unblocked).length,
+    },
+  };
+}
+
+/**
+ * The overflow section of the text (renderText and renderPlanText add it when
+ * the report carries one). Pure.
+ *
+ * @param {ReturnType<typeof overflowVerdicts>} o
+ * @param {(s?: string) => void} say
+ * @param {string} [title]
+ */
+function renderOverflow(o, say, title = "WITH THE OVERFLOW RULE") {
+  const fmtN = (n) => Number(n).toLocaleString("en-US");
+  say();
+  say(`${title} (--overflow, the cap's limit ${fmtN(o.limit)})`);
+  say(`  duplicates decided: ${o.totals.decided}; not decided: ${o.totals.undecided}; clients whose verdict changes: ${o.totals.changed}` +
+    ` (${o.totals.unblocked} no longer blocked)`);
+  const changed = o.clients.filter((c) => c.changed || c.decisions.length || c.undecided.length);
+  if (changed.length === 0) say("  no client has a duplicate the rule reads");
+  for (const c of changed) {
+    say(`  ${c.tag}: ${c.blocked !== null ? `blocked: ${c.blocked}` : `picks ${plural(c.picked.length, "campaign")} on ${plural(new Set(c.picked.map((p) => p.install)).size, "install")}`}`
+      + `${c.changed ? "" : " (as without the rule)"}`);
+    for (const d of c.decisions) {
+      say(`    ${d.label} on ${d.install}: ${idText(d.winner)} ${d.winner.name} (${d.winner.status || "?"}) takes the leads, `
+        + `not ${d.losers.map((l) => `${idText(l)} ${l.name} (${l.status || "?"})`).join(", ")}: ${d.why}`);
+    }
+    for (const u of c.undecided) say(`    not decided: ${u.label} on ${u.install} (${u.campaigns.map(idText).join(", ")}): ${u.why}`);
+  }
 }
 
 // ── Text ─────────────────────────────────────────────────────────────────────
@@ -958,6 +1116,7 @@ export function renderText(report) {
       }
     }
   }
+  if (report.overflow) renderOverflow(report.overflow, say);
   return `${out.join("\n")}\n`;
 }
 
@@ -1037,6 +1196,10 @@ export function renderPlanText(report) {
     say(`    at the start: ${verdict(report.start[i])}`);
     say(`    at the end:   ${verdict(v)}`);
   }
+  if (report.overflow) {
+    renderOverflow(report.overflow.start, say, "AT THE START, WITH THE OVERFLOW RULE");
+    renderOverflow(report.overflow.end, say, "AT THE END, WITH THE OVERFLOW RULE");
+  }
   return `${out.join("\n")}\n`;
 }
 
@@ -1066,6 +1229,14 @@ export function parseArgs(argv) {
     if (name === "json") {
       if (inline !== undefined) return { error: "--json takes no value" };
       opts.json = true;
+      continue;
+    }
+    if (name === "overflow") {
+      // Only when given (the options without it are as they always were); never takes the next argument.
+      if (inline !== undefined && !/^\d+$/.test(inline.trim().replace(/_/g, ""))) return { error: "--overflow takes the cap's limit, a whole number" };
+      const limit = inline === undefined ? OVERFLOW_DEFAULT_LIMIT : Number(inline.trim().replace(/_/g, ""));
+      if (!Number.isSafeInteger(limit) || limit < 1) return { error: "--overflow takes the cap's limit, a whole number" };
+      Object.assign(opts, { overflow: limit });
       continue;
     }
     if (name !== "from-file" && name !== "tag" && name !== "planned") return { error: `unknown option --${name}` };
@@ -1209,8 +1380,10 @@ async function main() {
     list = await readLiveCampaigns({ keys, log: (m) => console.error(m) });
     source = "Bison, every page of every install";
   }
+  // The overflow rule, loaded only when asked for.
+  const overflow = opts.overflow ? { limit: opts.overflow, applyOverflow: (await import("./lib/campaign-overflow.mjs")).applyOverflow } : null;
   if (plan !== null) {
-    const report = planReport(list, plan, { tags: opts.tags, at, source, file: opts.planned });
+    const report = planReport(list, plan, { tags: opts.tags, at, source, file: opts.planned, overflow });
     process.stdout.write(opts.json ? `${JSON.stringify(report, null, 2)}\n` : renderPlanText(report));
     if (!report.ok) {
       // An exit code rather than process.exit, so the report on stdout is written out in full first.
@@ -1219,7 +1392,8 @@ async function main() {
     }
     return;
   }
-  const report = audit(list, { tags: opts.tags, at, source });
+  const base = audit(list, { tags: opts.tags, at, source });
+  const report = overflow ? { ...base, overflow: overflowVerdicts(base, leadCounts(list), overflow.limit, overflow.applyOverflow) } : base;
   process.stdout.write(opts.json ? `${JSON.stringify(report, null, 2)}\n` : renderText(report));
 }
 

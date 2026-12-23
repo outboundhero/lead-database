@@ -46,6 +46,10 @@
 //   C. B2B campaigns only: the B2C lead held, the B2B one pushed; the client's
 //      SEGs campaign on its B2C install left out of the pick and named
 //   D. the client's question variable: held
+//   F. the overflow rule (scripts/lib/campaign-overflow.mjs): a made-up full
+//      "Google + Custom" and its "2"; the switch off (today's hold), on with a
+//      count missing (409, the lead stays queued), on (the batch names the 2,
+//      the full one is left out and named)
 //   L. placed at once: a round's new leads placed by the location job's own
 //      code before the batch's final status, ready and pushed with no location
 //      run, unplaceable leads never holding a round, a lead left for the job
@@ -93,7 +97,8 @@ const B = `${PREFIX}B`; // no campaign named for it (one named for APTEST_BX)
 const C = `${PREFIX}C`; // campaigns on the B2B install only
 const D = `${PREFIX}D`; // sends a question variable on its pushes
 const E = `${PREFIX}E`; // campaigns on both installs: the placement at once
-const TAGS = [A, B, C, D, E];
+const F = `${PREFIX}F`; // a full Google + Custom campaign and its "2" on the B2B install: the overflow rule
+const TAGS = [A, B, C, D, E, F];
 const VARIANTS = TAGS.map(variantName);
 const RUN = randomUUID().slice(0, 6);
 const HOST = "aptest.example";
@@ -116,6 +121,9 @@ net.plan[B2B] = [
   camp(901, `${A}: Outlook`), camp(902, `${A}: Google + Custom`), camp(903, `${C}: Main`), camp(904, `${PREFIX}BX: Main`),
   camp(905, `${D}: Google + Custom`), camp(906, `${A}: Old Outlook [Nurture]`), camp(907, `${E}: Google + Custom`),
 ];
+// F: a full Google + Custom campaign and its new 2 (the overflow rule picks the 2 by Bison's total_leads), and Outlook.
+net.plan[B2B].push({ ...camp(931, `${F}: Google + Custom (Cleaning Client)`), total_leads: 53_120 }, camp(932, `${F}: Outlook (Cleaning Client)`),
+  { ...camp(933, `${F}: Google + Custom 2 (Cleaning Client)`, "draft"), total_leads: 0 });
 net.plan[B2C] = [
   camp(911, `${A}: Google + Custom`), camp(915, `${D}: Google + Custom`), camp(916, `${A}: Archived one`, "archived"), camp(917, `${E}: Google + Custom`),
   // C's only B2C campaign: a SEGs one, which takes no lead on a B2C install (TASK-5B Step 2), so the pick leaves it out.
@@ -271,7 +279,7 @@ const bearer = (k = AUTO_KEY) => ({ authorization: `Bearer ${k}` });
 
 // spend_caps goes back as they do: each save of the sheet below writes that row, and a save adds anyapi: 0 to its
 // daily calls when the row has none (C8).
-const SWITCHES = ["promotion", "question_variables", "spend_caps"];
+const SWITCHES = ["promotion", "question_variables", "spend_caps", "campaign_overflow"];
 let switchesBefore = null;
 let cronBefore;
 async function setSwitch(key, value) {
@@ -832,6 +840,49 @@ async function partC(ctx) {
   check("... as does the batch's audit line", (queued?.details ?? "").endsWith(`. Left out: ${leftOut}`), JSON.stringify(queued));
 }
 
+// ── F. The overflow rule ────────────────────────────────────────────────────
+
+async function partF(ctx) {
+  section("F. The overflow rule (scripts/lib/campaign-overflow.mjs): a full Google + Custom campaign and its 2");
+  const clash = `2 Google + Custom campaigns on ${B2B}, so tick the ones to use`;
+  const promote = async () => {
+    await call(ctx.promoteAuto, { body: { tag: F }, headers: bearer() });
+    await drainAfter();
+    await ranNow();
+  };
+  const f1 = await contact(ctx.F, "general", biz("info", "fco"));
+  await promote();
+  const p1 = await call(ctx.pushAuto, { body: { tag: F }, headers: bearer() });
+  check("the switch off: today's clash, the lead held with the popup's reason, no batch",
+    p1.status === 200 && p1.body.batch === null && p1.body.held === 1 && (p1.body.held_why ?? "").includes(clash) && (await promoteBatches(F)).length === 0,
+    JSON.stringify(p1.body));
+
+  await setSwitch("campaign_overflow", { enabled: true, tags: [F] });
+  const gc2 = net.plan[B2B].find((x) => x.id === 933);
+  delete gc2.total_leads;
+  const f2 = await contact(ctx.F, "general", biz("hello", "fco"));
+  await promote();
+  const p2 = await call(ctx.pushAuto, { body: { tag: F }, headers: bearer() });
+  check("the switch on, the 2's count missing from the search: 409, nothing pushed, the lead stays queued for the next ask",
+    p2.status === 409 && (p2.body.error ?? "").includes("the overflow rule could not decide: #933's lead count is not known") && p2.body.kept === 1 &&
+      (await stateOf(f2)).auto_push_state === "queued" && (await promoteBatches(F)).length === 0,
+    JSON.stringify(p2));
+  gc2.total_leads = 0;
+  const p3 = await call(ctx.pushAuto, { body: { tag: F }, headers: bearer() });
+  const [batch] = await promoteBatches(F);
+  const leftOut = `${F}: Google + Custom (Cleaning Client) on ${B2B} (Google + Custom leads go to #933: under the 50,000 cap)`;
+  check("with its count: ONE batch to Outlook and the 2 (google_custom), the full campaign left out and named",
+    p3.status === 200 && p3.body.pushed === 1 && p3.body.held === 0 && p3.body.left_out === leftOut &&
+      same(batch?.campaigns.map((x) => [x.id, x.side, x.bucket, x.routing?.covers]), [[932, "b2b", "outlook", ["outlook"]], [933, "b2b", "google_custom", ["google_custom"]]]) &&
+      same(batch.selected_ids, [await leadIdOf(f2)]),
+    JSON.stringify({ p3: p3.body, batch }));
+  check("... the contact is marked pushed; the one held while the switch was off stays held (never taken again)",
+    (await stateOf(f2)).auto_push_state === "pushed" && (await stateOf(f2)).auto_push_batch_id === batch?.id && (await stateOf(f1)).auto_push_state === "held");
+  const queued = await one(`SELECT details FROM audit_logs WHERE action = 'bison_push_batch_queued' AND strpos(details, $1) > 0`, [batch?.id ?? "none"]);
+  check("... and the batch's audit line names the full campaign left out, with why", (queued?.details ?? "").endsWith(`. Left out: ${leftOut}`), JSON.stringify(queued));
+  await setSwitch("campaign_overflow", { enabled: false });
+}
+
 // ── D. The client's question variable ───────────────────────────────────────
 
 async function partD(ctx) {
@@ -1234,6 +1285,7 @@ try {
   await partB(ctx);
   await partC(ctx);
   await partD(ctx);
+  await partF(ctx);
   await partL(ctx);
   await partE(ctx);
   await partW();

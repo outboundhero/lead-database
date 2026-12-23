@@ -10,6 +10,7 @@ import { CRON_LOCATION_BACKFILL } from "../../../scripts/lib/overlap-topup.mjs";
 import { ADD_COLUMN } from "../../../scripts/lib/aiark/add.mjs";
 import { keptOutLeadIds } from "../../../scripts/lib/keep-out.mjs";
 import { clientRunsFrom, CLIENT_RUNS_SETTING_KEY } from "../../../scripts/lib/client-runs/settings.mjs";
+import { overflowFor, readOverflowSettingsSafely } from "../../../scripts/lib/campaign-overflow.mjs";
 import { PROMOTE_PUSH_OPTIONS, type CampaignReader } from "@/lib/companies/promote-push";
 import { autoPickCampaigns, leftOutText, type PickableCampaign } from "@/lib/bison/campaign-autopick";
 import { campaignLeadCount, isArchivedCampaign } from "@/lib/bison/campaign-meta";
@@ -41,7 +42,12 @@ import { sharingTx } from "@/lib/sharing/db";
 // own, such as an old "SEGs" next to the gateway campaigns; a SEGs campaign on
 // a B2C install), so a full one no longer stops a run from buying. They are
 // named in the answer (left_out). Full or missing campaigns: the run buys
-// nothing and says why.
+// nothing and says why. With the overflow rule on for the client
+// (scripts/lib/campaign-overflow.mjs), two campaigns of one role are no
+// clash: the one under the cap is picked, so room is measured there (a full
+// "Google + Custom" next to its empty "2" is not full). When the rule lacks a
+// count or a status to decide, the answer is no_size (tried again), and
+// pushRunLeads answers 409 (the add waits) instead of holding its leads.
 //
 // pushRunLeads: the new leads a run's AI Ark people search added (its pulls'
 // adds, scripts/lib/aiark/add.mjs: each person's add_to_database cell holds
@@ -138,7 +144,11 @@ export async function campaignRoom(
     return { ...base, ok: false, code: "search_error", reason: `The campaign search for ${tag} reported an error, so the room can't be checked now: ${read.errors.join("; ")}` };
   }
   // The campaigns a push would pick: only those are measured. The ones the pick leaves out take no new lead.
-  const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, client);
+  const overflow = overflowFor(await readOverflowSettingsSafely(pool, { label: "client-runs/room" }), tag);
+  const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, client, overflow);
+  if (!pick.picked.length && pick.undecided?.some((u) => u.transient)) {
+    return { ...base, ok: false, code: "no_size", reason: `${pick.blocked ?? "No campaign could be picked"}, so the room under the cap can't be checked now.` };
+  }
   const campaigns = pick.picked
     .filter((x) => !isArchivedCampaign(x))
     .map((x) => {
@@ -411,6 +421,8 @@ export async function pushRunLeads(
   if (read.errors.length) {
     return { status: 409, body: { error: `The campaign search for ${tag} reported an error, so nothing was pushed this time (the leads wait): ${read.errors.join("; ")}` } };
   }
+  // The overflow rule's switch, read on the pool (a failure reads as off, so the pick is today's).
+  const overflow = overflowFor(await readOverflowSettingsSafely(pool, { label: "client-runs/push" }), tag);
 
   return sharingTx(
     pool,
@@ -431,7 +443,8 @@ export async function pushRunLeads(
         o.leads.push(l);
         outcomes.set(why, o);
       };
-      type Decided = { batch: string | null; campaigns: number; pushIds: string[]; leftOut: string | null };
+      // retry: the overflow rule lacked a count or a status, so nothing is decided and the add waits (409).
+      type Decided = { batch: string | null; campaigns: number; pushIds: string[]; leftOut: string | null; retry?: string };
       const none: Decided = { batch: null, campaigns: 0, pushIds: [], leftOut: null };
 
       const decide = async (): Promise<Decided> => {
@@ -448,7 +461,10 @@ export async function pushRunLeads(
               "write it for them and push them from Leads, Export"
           );
         }
-        const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, ct);
+        const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, ct, overflow);
+        if (!pick.picked.length && pick.undecided?.some((u) => u.transient)) {
+          return { ...none, retry: `Nothing was pushed for ${tag} this time (the leads wait): ${pick.blocked ?? "no campaign could be picked"}` };
+        }
         if (!pick.picked.length) return holdAll(`no campaign could be picked as the export popup picks them: ${pick.blocked ?? "none picked"}`);
         const leftOut = pick.left.length > 0 ? leftOutText(pick.left) : null;
         const sent = pick.picked
@@ -527,7 +543,9 @@ export async function pushRunLeads(
         }
         return { batch, campaigns: campaigns.length, pushIds, leftOut };
       };
-      const { batch, campaigns: campaignsUsed, pushIds, leftOut } = await decide();
+      const decided = await decide();
+      if (decided.retry) return { status: 409, body: { error: decided.retry } };
+      const { batch, campaigns: campaignsUsed, pushIds, leftOut } = decided;
 
       // What the push step keeps: these adds handled, and what became of their leads.
       const next: RunPushLinks = {

@@ -28,7 +28,9 @@
 //      today, a batch naming the per-provider set, commit B's routing stamps
 //      across two installs with the hold, stale and current script batches, a
 //      retry with saved targets, and the start-up marker once in every run of
-//      a per-install worker and of the span worker
+//      a per-install worker and of the span worker; the overflow rule's stamps
+//      (scripts/lib/campaign-overflow.mjs) on a batch naming a full campaign
+//      and its 2: the lead only into the 2, sent with no partial note
 //   N. nothing reached the network, everything removed
 //
 //   node scripts/test-routing-worker.mjs                                S, R and G (no database)
@@ -59,6 +61,7 @@ import { REFILL_SOURCE, SWAP_SOURCE } from "./lib/cap-push-sources.mjs";
 import { isNewOnlyName, legacyBucketFromName, routingPlan, suggestBucketFromName } from "./lib/esp-bucket.mjs";
 import { isSharePush } from "./lib/overlap-topup.mjs";
 import { campaignsForLead, routeLead, SCRIPT_BATCH_SOURCES, STALE_SCRIPT_REASON, staleScriptBatchReason } from "./lib/push-side.mjs";
+import { overflowStamps } from "./lib/campaign-overflow.mjs";
 
 const PURE = process.argv.includes("--pure") || !process.env.DATABASE_URL;
 const url = PURE ? null : localDatabaseUrl();
@@ -933,6 +936,34 @@ async function partW() {
   check("W5. a retry attaches to the targets its item saved (Outlook), de-duplicated, though its Google lead would route to Google + Custom now",
     item5?.status === "sent" && same(item5.target_campaigns, [{ id: "9502", instance_url: I_B2B }]) && same(item5.attached_ids, ["9502"]) &&
       (await landingProblems(W5, W5C, ["w5"])).length === 0, JSON.stringify(item5));
+
+  // W7. The overflow rule's stamps (scripts/lib/campaign-overflow.mjs, as the push route writes them when the operator ticks a full
+  // Google + Custom campaign and its 2): the full one covers nothing in the batch.
+  const W7C = [
+    b2b("9701", "Google + Custom (Cleaning Client)", { bucket: "google_custom", routing: { v: 2, side: "b2b", covers: ["google_custom"] } }),
+    b2b("9702", "Google + Custom 2 (Cleaning Client)", { bucket: "google_custom", routing: { v: 2, side: "b2b", covers: ["google_custom"] } }),
+    b2b("9703", "Outlook (Cleaning Client)", { bucket: "outlook", routing: { v: 2, side: "b2b", covers: ["outlook"] } }),
+  ];
+  const W7R = W7C.map((c) => ({ ...c, routing: { ...c.routing, covers: [...c.routing.covers] } }));
+  const facts7 = { 9701: { id: 9701, status: "active", leads: 53_120 }, 9702: { id: 9702, status: "draft", leads: 0 }, 9703: { id: 9703, status: "active", leads: 5 } };
+  const decided7 = overflowStamps(W7R, (c) => facts7[String(c.id)] ?? null, 50_000);
+  check("(W7's stamps: the overflow rule's, the full campaign covering nothing)",
+    same(W7R.map((c) => [c.id, c.routing.covers]), [["9701", []], ["9702", ["google_custom"]], ["9703", ["outlook"]]]) && decided7.decided.length === 1,
+    JSON.stringify(decided7));
+  const L7 = await leadsOf([["google", biz("w7-google"), "Google"], ["outlook", biz("w7-outlook"), "Microsoft / Outlook"]]);
+  const L7u = await leadsOf([["google", biz("w7u-google"), "Google"]]);
+  const W7 = await newBatch(W7R, L7);
+  const W7u = await newBatch(W7C, L7u);
+  const r7 = await drain("w7", SCOPE_B2B, [W7, W7u]);
+  check("the worker ran and exited cleanly (W7)", r7.status === 0, r7.out.slice(-800));
+  const item7 = await one(`SELECT status, error, attached_ids FROM push_items WHERE batch_id = $1 AND lead_id = $2`, [W7, L7.google.id]);
+  check("W7. both ticked, with the overflow rule's stamps: the Google lead only into the 2, sent with no partial note; the Outlook lead into Outlook",
+    same(await outcomes(W7, L7), { google: "sent 9702", outlook: "sent 9703" }) && item7?.error === null && same(item7?.attached_ids, ["9702"]),
+    JSON.stringify({ got: await outcomes(W7, L7), item7 }));
+  check("... the same batch with today's stamps: the Google lead into both", same(await outcomes(W7u, L7u), { google: "sent 9701,9702" }),
+    JSON.stringify(await outcomes(W7u, L7u)));
+  const p7 = await landingProblems(W7, W7R, ["w7"]);
+  check("... in Bison, each sent lead was attached to exactly its targets", p7.length === 0, JSON.stringify(p7.slice(0, 3)));
 
   // W6. The marker.
   const scopes = new Set(runs.map((r) => JSON.stringify(r.scope)));

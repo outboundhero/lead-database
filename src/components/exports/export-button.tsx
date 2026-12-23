@@ -87,6 +87,9 @@ export function ExportButton({ filters, totalCount, selectedIds = [], filteredCo
                 workspace_name: c.workspace_name,
                 // So the route can refuse an archived campaign (it cannot send).
                 status: c.status,
+                // With the status, what the overflow rule reads when two ticked campaigns take the same leads
+                // (scripts/lib/campaign-overflow.mjs, overflowStamps in the route). Never stored on the batch.
+                total_leads: c.total_leads,
               })),
               // The leads, and the detected client tag with its push options, so
               // per-tag dedupe/eligibility and the double-push guard apply on

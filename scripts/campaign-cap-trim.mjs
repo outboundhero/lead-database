@@ -86,7 +86,12 @@
 // that its name gives another bucket (or none) is left for the next run,
 // before its walk: its waiting leads were matched to it by the old name. A
 // swap holds the trim's lease and the refill's: the trim, the refill and the
-// swap never size a campaign at once.
+// swap never size a campaign at once. With the overflow rule on for a client
+// AND its "move_held_new" on (enrich_settings.campaign_overflow,
+// scripts/lib/campaign-overflow.mjs), a waiting new lead whose bucket two
+// campaigns receive waits for the rule's choice (a full "Google + Custom"'s
+// "2" with room: nothing is taken out of the full one), unless the Bison
+// mirror shows it in the campaign the rule passed over.
 //
 // Bison 429s hard under sustained load: a 429 is an instruction to wait (its
 // Retry-After, else 45 s), for every lane on that install. Each install is its
@@ -103,6 +108,7 @@ import pg from "pg";
 import { randomUUID } from "node:crypto";
 import dotenv from "dotenv";
 import { CAP_REASON, campaignTotal, readCapSettings } from "./lib/campaign-cap.mjs";
+import { overflowFor, readOverflowSettingsSafely } from "./lib/campaign-overflow.mjs";
 import {
   FLUSH_AFTER_MS, PER_CALL_MAX, RECENT_MINUTES, TRIM_LEASE_KEY,
   campaignPlan, confirmRefusal, deletePositions, isNurtureName, leadCursor, openResets, pickVerdict,
@@ -110,8 +116,8 @@ import {
 } from "./lib/campaign-cap-trim.mjs";
 import {
   BACKLOG_LEAD_COLUMNS, BACKLOG_LEAD_JOIN, BATCH_MAX, CLIENTS_SQL, IN_FLIGHT_SQL, REFILL_LEASE_KEY, TARGET_MARKET_COLUMNS, WRITTEN_SQL,
-  batchCampaign, campaignKey, chunks, heldTargets, insertBatchSql, normInstall, putBackLookup, putBackTarget, questionVariableOf,
-  roomOf, settleQueued, sidesOf,
+  batchCampaign, campaignKey, chunks, heldTargets, inCampaignsByMirror, insertBatchSql, normInstall, putBackLookup, putBackTarget,
+  questionVariableOf, roomOf, settleQueued, sidesOf,
 } from "./lib/campaign-refill.mjs";
 import {
   ATTACHED_SINCE_SQL, BUSY_ONE_SQL, BUSY_SQL, IDLE_PAGES, LAST_REMOVAL_SQL, MAX_PAGES, NEW_LEAD_SOURCES, OPEN_LEADS_SQL,
@@ -1099,7 +1105,9 @@ async function swapWorld() {
     if (r.b2b_instance) instanceSide.set(`${r.tag}|${r.b2b_instance}`, "b2b");
     if (r.b2c_instance) instanceSide.set(`${r.tag}|${r.b2c_instance}`, "b2c");
   }
-  return { byKey, byTag, clients, freemail, instanceSide, rr: await readRrSettings(pool) };
+  // The overflow rule's switch, read once a run (a failure reads as off: the waiting leads keep their own campaign).
+  const overflow = await readOverflowSettingsSafely(pool, { label: "campaign-swap" });
+  return { byKey, byTag, clients, freemail, instanceSide, rr: await readRrSettings(pool), overflow };
 }
 
 /**
@@ -1207,7 +1215,8 @@ async function waitingOf(cl, world, { filters = true } = {}) {
       await keep(`${copyTag(qv.name)} not written yet`, ok);
     }
   }
-  const lookup = putBackLookup(world.byTag.get(tag) ?? [], world.byKey, { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance });
+  const lookup = putBackLookup(world.byTag.get(tag) ?? [], world.byKey, { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance },
+    overflowFor(world.overflow, tag));
   const sides = lookup.sides;
   // THE KEEP-OUT LIST (migration 173): WAITING_NEW_SQL already left out every
   // lead kept out for the client; a lead kept out of the campaign it would
@@ -1215,13 +1224,30 @@ async function waitingOf(cl, world, { filters = true } = {}) {
   // chosen, so no contact is ever taken out to make room for it.
   const keepOut = rows.length ? await readKeepOutByLead({ query: async (s, p) => ({ rows: await read(s, p, "120s") }) }, rows.map((r) => r.lead_id)) : new Map();
   const byCampaign = new Map();
+  // The overflow rule's moves (only with move_held_new): a lead the Bison mirror shows in a campaign the rule passed over stays.
+  const placed = [];
+  const byLosers = new Map();
   for (const r of rows) {
     const [first] = heldTargets(r);
     if (!first) { note("no campaign recorded"); continue; }
-    const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, { esp: r.esp, email: r.email }, lookup);
+    const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, { esp: r.esp, email: r.email }, lookup, { newLead: true });
+    if (t.undecided) note(`the overflow rule could not decide (${t.undecided}), so its own campaign's rule`);
     if (t.why) { note(t.why); continue; }
     if (keepOutVerdict({ rows: keepOut.get(r.lead_id), target: t.campaign, targetName: t.campaign.name, batchTag: tag })) {
       note("kept out of the campaign it waits for (client_keep_out)");
+      continue;
+    }
+    placed.push([r, t]);
+    if (!t.overflow || !t.instead) continue;
+    const k = t.losers.map((x) => campaignKey(x.instance_url, x.id)).sort().join(",");
+    if (!byLosers.has(k)) byLosers.set(k, { losers: t.losers, leads: [] });
+    byLosers.get(k).leads.push(r.lead_id);
+  }
+  const passedOver = new Set();
+  for (const g of byLosers.values()) for (const id of await inCampaignsByMirror(pool, g.leads, g.losers)) passedOver.add(id);
+  for (const [r, t] of placed) {
+    if (t.overflow && t.instead && passedOver.has(r.lead_id)) {
+      note(`in ${t.losers.map((x) => `#${x.id}`).join(", ")} by the Bison mirror, so not moved to #${t.campaign.id}`);
       continue;
     }
     const k = campaignKey(t.campaign.instance_url, t.campaign.id);

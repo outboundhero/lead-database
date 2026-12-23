@@ -42,6 +42,12 @@
 // Every line it writes says what it did per client and campaign
 // (campaign_refill_lines); --report prints them.
 //
+// The overflow rule (enrich_settings.campaign_overflow, read once a run;
+// scripts/lib/campaign-overflow.mjs): for the clients it is on for, two live
+// main campaigns of one role on an install (a full "Google + Custom" and its
+// "2") make one slot, the rule's choice, and the other gets the line "new
+// leads go to #…". See scripts/lib/campaign-refill.mjs for what it moves.
+//
 // Env: DATABASE_URL, EMAILBISON_KEYS, REPLYROUTER_URL, HARD_RESET_FEED_KEY.
 // Options: --client=TAG[,TAG] (only those clients), --today=YYYY-MM-DD (the day
 // it counts as, for checks), --watchdog=<minutes> (default 180: it stops
@@ -52,11 +58,12 @@ import pg from "pg";
 import { randomUUID } from "node:crypto";
 import dotenv from "dotenv";
 import { CAP_REASON, readCapSettings } from "./lib/campaign-cap.mjs";
+import { overflowFor, readOverflowSettingsSafely } from "./lib/campaign-overflow.mjs";
 import { openResets, resetFeedConfig } from "./lib/campaign-cap-trim.mjs";
 import {
   BACKLOG_REASONS, CLIENTS_SQL, FINAL_LINE_STATUSES, HELD_SQL, IN_FLIGHT_LEADS_SQL, IN_FLIGHT_SQL, NEW_CHUNK, REFILL_LEASE_KEY,
   RETRY_DAYS, TARGET_MARKET_COLUMNS, TRIMMED_SQL, WRITTEN_SQL, DEFAULT_ESP_EXCLUDE,
-  batchCampaign, campaignKey, campaignSlots, chunks, cycleDate, heldIsNew, heldTargets, insertBatchSql, listInstallCampaigns, newLeadBuckets,
+  batchCampaign, campaignKey, campaignSlots, chunks, cycleDate, heldIsNew, heldTargets, inCampaignsByMirror, insertBatchSql, listInstallCampaigns, newLeadBuckets,
   newLeadsSql, noNewLeadsWhy, normInstall, putBackLookup, putBackTarget, questionVariableOf, readRefillSettings, refillPushOptions, roomOf,
   settleQueued, sidesOf,
 } from "./lib/campaign-refill.mjs";
@@ -184,13 +191,14 @@ async function condsFor(tag, side) {
  * leads the keep-out list keeps out for the client; a lead it keeps out of
  * the slot's campaign (scope 'campaign') is left out here (migration 173).
  */
-async function newLeads({ tag, side, buckets, limit, qv, used, fresh, campaign }) {
-  const sql = newLeadsSql(await condsFor(tag, side), { side, withVar: Boolean(qv), fresh });
+async function newLeads({ tag, side, buckets, limit, qv, used, fresh, campaign, notIn = null }) {
+  // notIn (an overflow winner's slot): { install, ids } of the campaigns the rule passed over; the mirror's members stay out.
+  const sql = newLeadsSql(await condsFor(tag, side), { side, withVar: Boolean(qv), fresh, notInMirror: Boolean(notIn) });
   const out = [];
   let after = null;
   while (out.length < limit) {
     const n = Math.min(NEW_CHUNK, limit - out.length);
-    const rows = await read(sql, [tag, buckets, RETRY_DAYS, CAP_REASON, after, n, ...(qv ? [qv.id] : [])]);
+    const rows = await read(sql, [tag, buckets, RETRY_DAYS, CAP_REASON, after, n, ...(qv ? [qv.id] : []), ...(notIn ? [notIn.install, notIn.ids] : [])]);
     const keepOut = rows.length ? await readKeepOutByLead(readDb, rows.map((r) => r.id)) : new Map();
     const keptOut = (id) => Boolean(keepOutVerdict({ rows: keepOut.get(id), target: campaign, targetName: campaign?.name, batchTag: tag }));
     for (const r of rows) if (!used.has(r.id) && !keptOut(r.id) && out.length < limit) out.push(r.id);
@@ -229,18 +237,37 @@ async function refillClient(cl, ctx) {
   }
   const campaigns = ctx.byTag.get(tag) ?? [];
   const client = { tag, b2b: cl.b2b_instance, b2c: cl.b2c_instance };
-  const slots = campaignSlots(campaigns, client);
+  // The overflow rule for the client (null while it is off for it): a duplicate's slot is the rule's choice.
+  const overflow = overflowFor(ctx.overflow, tag);
+  const slots = campaignSlots(campaigns, client, overflow);
   const qv = await questionVariableOf(pool, tag);
   const [trimmed, held, flight] = [
     await read(TRIMMED_SQL, [tag, [...BACKLOG_REASONS]]), await read(HELD_SQL, [tag, CAP_REASON]), await read(IN_FLIGHT_LEADS_SQL, [tag]),
   ];
   const inflight = new Set(flight.map((r) => r.lead_id));
   // Each contact goes back by its own ESP bucket (putBackTarget), over the client's live main campaigns.
-  const lookup = putBackLookup(campaigns, ctx.byKey, client);
+  const lookup = putBackLookup(campaigns, ctx.byKey, client, overflow);
   // THE KEEP-OUT LIST (migration 173): HELD_SQL and TRIMMED_SQL left out every contact kept out for the client; one
   // kept out of the campaign it would go back to (scope 'campaign') waits here, once that campaign is chosen.
   const keepOut = await readKeepOutByLead(readDb, [...held.map((h) => h.lead_id), ...trimmed.map((r) => r.lead_id)].filter(Boolean));
   const keptOut = (leadId, c) => Boolean(keepOutVerdict({ rows: keepOut.get(leadId), target: c, targetName: c?.name, batchTag: tag }));
+  // With "move_held_new" on, held new leads the overflow rule moves to another campaign: those the Bison mirror
+  // shows in a campaign it passed over (the full one) stay where they are.
+  const inPassedOver = new Set();
+  if (overflow?.moveHeldNew) {
+    const byLosers = new Map();
+    for (const h of held) {
+      if (!heldIsNew(h)) continue;
+      const [first] = heldTargets(h);
+      if (!first) continue;
+      const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, { esp: h.esp, email: h.email }, lookup, { newLead: true });
+      if (!t.overflow || !t.instead) continue;
+      const k = t.losers.map((x) => campaignKey(x.instance_url, x.id)).sort().join(",");
+      if (!byLosers.has(k)) byLosers.set(k, { losers: t.losers, leads: [] });
+      byLosers.get(k).leads.push(h.lead_id);
+    }
+    for (const g of byLosers.values()) for (const id of await inCampaignsByMirror(pool, g.leads, g.losers)) inPassedOver.add(id);
+  }
 
   /** @type {Map<string, any>} */
   const targets = new Map();
@@ -263,9 +290,14 @@ async function refillClient(cl, ctx) {
     if (inflight.has(h.lead_id)) { addWait(clientWaiting, "held: already on its way in another push"); return; }
     const [first] = heldTargets(h);
     if (!first) { addWait(clientWaiting, "held: no campaign recorded"); return; }
-    const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, { esp: h.esp, email: h.email }, lookup);
+    const t = putBackTarget({ instance_url: first.instance_url, campaign_id: first.id }, { esp: h.esp, email: h.email }, lookup,
+      { newLead: lane === "heldNew" });
     if (t.why) { addWait(clientWaiting, `held: ${t.why}`); return; }
     if (keptOut(h.lead_id, t.campaign)) { addWait(clientWaiting, "held: kept out of its campaign (client_keep_out)"); return; }
+    if (t.overflow && t.instead && inPassedOver.has(h.lead_id)) {
+      addWait(clientWaiting, `held new: in ${t.losers.map((x) => `#${x.id}`).join(", ")} by the Bison mirror, so not moved to #${t.campaign.id}`);
+      return;
+    }
     used.add(h.lead_id);
     target(t.campaign, t.side)[lane].push(h);
   };
@@ -319,10 +351,17 @@ async function refillClient(cl, ctx) {
     // New leads only for the lead buckets the slot alone receives, less those left out by default: none, no statement.
     const buckets = newLeadBuckets(t.slot);
     const newOn = ctx.settings.newLeads && buckets.length > 0;
-    const newWhy = ctx.settings.newLeads ? noNewLeadsWhy(t.slot) : null;
+    // An overflow winner's slot: its new leads leave out the mirror's members of the campaigns the rule passed over.
+    const passedOver = t.slot?.overflow ? t.slot.overflow.losers.map((x) => Number(x.id)).filter((id) => Number.isSafeInteger(id)) : [];
+    const notIn = passedOver.length ? { install, ids: passedOver } : null;
+    const overflowWhy = t.slot?.overflow
+      ? `the overflow rule's choice over ${passedOver.map((id) => `#${id}`).join(", ")} (${t.slot.overflow.why})` +
+        `${newOn ? `: new leads the Bison mirror shows in ${passedOver.length === 1 ? "it" : "them"} stay out` : ""}`
+      : null;
+    const newWhy = [ctx.settings.newLeads ? noNewLeadsWhy(t.slot) : null, overflowWhy].filter(Boolean).join("; ") || null;
     let freshNew = [];
     if (newOn && left > 0) {
-      freshNew = await newLeads({ tag, side: t.side, buckets, limit: Math.min(left, maxNew ?? left), qv, used, fresh: true, campaign: c });
+      freshNew = await newLeads({ tag, side: t.side, buckets, limit: Math.min(left, maxNew ?? left), qv, used, fresh: true, campaign: c, notIn });
       for (const id of freshNew) used.add(id);
       left -= freshNew.length;
     }
@@ -335,7 +374,7 @@ async function refillClient(cl, ctx) {
     let freshOther = [];
     const otherMax = Math.min(left, maxNew == null ? left : maxNew - freshNew.length);
     if (newOn && otherMax > 0) {
-      freshOther = await newLeads({ tag, side: t.side, buckets, limit: otherMax, qv, used, fresh: false, campaign: c });
+      freshOther = await newLeads({ tag, side: t.side, buckets, limit: otherMax, qv, used, fresh: false, campaign: c, notIn });
       for (const id of freshOther) used.add(id);
     }
     const pickH = [...pickHN, ...pickHR];
@@ -360,7 +399,21 @@ async function refillClient(cl, ctx) {
         tag, install, campaignId: cid, name: String(c.name ?? ""), side: s.side, bucket: s.bucket, total: Number(c.total_leads) || null,
         status: "skipped",
         why: `${tag} has ${s.ambiguous.length} live ${bucketLabel(s.bucket, s.side)} campaigns on this install (${s.ambiguous.map((x) => `#${x.id}`).join(", ")}): ` +
-             (s.clash?.length ? "new leads go to none of them" : none),
+             (s.clash?.length ? "new leads go to none of them" : none) +
+             (s.undecided ? ` (the overflow rule could not decide: ${s.undecided})` : ""),
+      });
+    }
+  }
+  // The campaigns the overflow rule passed over: their new leads go to its choice (a campaign with put-backs of its own has its line above).
+  for (const s of slots.values()) {
+    if (!s.overflow) continue;
+    for (const c of s.overflow.losers) {
+      const install = normInstall(c.instance_url);
+      const cid = String(c.id);
+      if (targets.has(campaignKey(install, cid)) || ctx.final.has(`${tag}|${install}|${cid}`)) continue;
+      await writeLine(pool, ctx, {
+        tag, install, campaignId: cid, name: String(c.name ?? ""), side: s.side, bucket: s.bucket, total: Number(c.total_leads) || null,
+        status: "skipped", why: `new leads go to #${s.campaign.id}: ${s.overflow.why}`,
       });
     }
   }
@@ -431,6 +484,8 @@ const LOCK_OWNER = randomUUID();
 async function run() {
   const settings = await readRefillSettings(pool);
   const cap = await readCapSettings(pool);
+  // The overflow rule's switch, read once a run (a failure reads as off: today's slots and put-backs).
+  const overflowSettings = await readOverflowSettingsSafely(pool, { label: "campaign-refill" });
   let renew = null;
   if (!PREVIEW) {
     const { rows: lock } = await q(
@@ -497,7 +552,12 @@ async function run() {
         if (FINAL_LINE_STATUSES.has(l.status)) final.add(`${l.client_tag}|${l.instance_url ?? ""}|${l.campaign_id ?? ""}`);
       }
     }
-    const ctx = { runId, cycle, limit: cap.limit, settings, byKey, byTag, inFlight, final, tally: {}, sum: { trimmed: 0, held: 0, newLeads: 0, batches: 0 } };
+    const ctx = { runId, cycle, limit: cap.limit, settings, byKey, byTag, inFlight, final, tally: {}, sum: { trimmed: 0, held: 0, newLeads: 0, batches: 0 },
+      overflow: overflowSettings };
+    if (overflowSettings.enabled) {
+      log(`the overflow rule is on for ${overflowSettings.tags.join(", ")} (limit ${fmt(overflowSettings.limit)}` +
+          `${overflowSettings.moveHeldNew ? ", held new leads moved too" : ""})`);
+    }
     const clients = await read(CLIENTS_SQL, [ONLY]);
     log(`${plural(campaigns.length, "campaign")} read from ${plural(Object.keys(KEYS).length, "install")}; ${plural(clients.length, "client")}`);
     for (const cl of clients) {

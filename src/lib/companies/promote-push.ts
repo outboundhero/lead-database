@@ -5,6 +5,7 @@ import { installRole } from "../../../scripts/lib/bison-groups.mjs";
 import { loadQuestionSettings, questionSwitchOn } from "../../../scripts/lib/questions/settings.mjs";
 import { copyTag } from "../../../scripts/lib/questions/names.mjs";
 import { PUSH_NOTE } from "../../../scripts/lib/enrich/promote.mjs";
+import { overflowFor, readOverflowSettingsSafely } from "../../../scripts/lib/campaign-overflow.mjs";
 import { keptOutLeadIds } from "../../../scripts/lib/keep-out.mjs";
 import {
   notePushCells,
@@ -53,6 +54,13 @@ import { sharingTx } from "@/lib/sharing/db";
 //     answer (left_out) and the batch's audit line. Nothing picked, or a check
 //     refusing: every lead held with the reason, left for a push from Leads,
 //     Export, and never taken again.
+//   - The overflow rule (scripts/lib/campaign-overflow.mjs), while
+//     enrich_settings.campaign_overflow is on for the client: two campaigns
+//     of one role (a full "Google + Custom" and its "2") are no clash, the
+//     one under the cap takes the leads and the other is left out (left_out
+//     says why). When it cannot decide only because a count or a status is
+//     missing from the search, the answer is 409 and the leads stay queued
+//     for the next ask, instead of the hold.
 //   - A lead goes only to campaigns on its own side, as Clay put an inbox in
 //     the client's B2B or B2C install: when the picked campaigns cover one
 //     side only, the other side's leads are held ("no B2C campaign"). Mimecast
@@ -248,6 +256,9 @@ export async function pushPromoted(
     };
   }
 
+  // The overflow rule's switch, read on the pool (a failure reads as off, so the pick is today's).
+  const overflow = overflowFor(await readOverflowSettingsSafely(pool, { label: "promote-push" }), tag);
+
   return sharingTx(
     pool,
     async (c): Promise<PromotePushResult> => {
@@ -277,7 +288,14 @@ export async function pushPromoted(
       }
 
       // The campaigns, exactly as the export popup pre-selects them from the same search, and sends them.
-      const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, ct);
+      const pick = autoPickCampaigns(read.data as unknown as Array<PickableCampaign & { workspace_name?: unknown }>, tag, ct, overflow);
+      if (!pick.picked.length && pick.undecided?.some((u) => u.transient)) {
+        // The overflow rule lacked a count or a status this time: the next ask reads the campaigns again.
+        return {
+          status: 409,
+          body: { error: `Nothing was pushed for ${tag} this time (the leads stay queued): ${pick.blocked ?? "no campaign could be picked"}`, kept: rows.length },
+        };
+      }
       if (!pick.picked.length) return holdAll(`no campaign could be picked as the export popup picks them: ${pick.blocked ?? "none picked"}`);
       const leftOut = pick.left.length > 0 ? leftOutText(pick.left) : null;
       const sent = pick.picked

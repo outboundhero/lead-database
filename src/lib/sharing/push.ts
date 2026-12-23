@@ -6,6 +6,7 @@ import { searchClientCampaigns, type BisonCampaignRow } from "@/lib/bison/client
 import { sidesOfLeads, type PushSide } from "@/lib/bison/push-stamp";
 import { sharingTx } from "./db";
 import { pickShareCampaigns, type ShareCampaign } from "./pick";
+import { overflowFor, readOverflowSettingsSafely } from "../../../scripts/lib/campaign-overflow.mjs";
 import type { SharePushAnswer, SharePushRefusal } from "./types";
 
 // The share push (plan 1.8): one receiving client's queued shares into its
@@ -206,6 +207,8 @@ export async function pushReceiverShares(
     }
     campaigns = read.data;
   }
+  // The overflow rule's switch (pick.ts, 5), read on the pool: a failure reads as off, so the pick is today's.
+  const overflow = campaigns ? overflowFor(await readOverflowSettingsSafely(pool, { label: "share-push" }), tag) : null;
 
   return sharingTx(
     pool,
@@ -237,7 +240,7 @@ export async function pushReceiverShares(
       }
 
       const { rows: [ct] } = await c.query(`SELECT b2b_instance, b2c_instance FROM client_tags WHERE tag = $1`, [tag]);
-      const pick = pickShareCampaigns(campaigns, tag, ct ?? null);
+      const pick = pickShareCampaigns(campaigns, tag, ct ?? null, overflow);
       if (pick.blocked) {
         await hold(c, ids, pick.blocked);
         return answer({ held: ids.length, note: pick.blocked, left: await queuedLeft(c, tag) });
@@ -257,9 +260,10 @@ export async function pushReceiverShares(
       await drop(c, gone.map((r) => r.id), "no_lead");
       for (const side of ["b2b", "b2c"] as const) await hold(c, heldBySide[side], `no ${sideName(side)} campaign`);
 
-      // Leads already in the picked campaigns, by the Bison mirror.
+      // Leads already in the picked campaigns, by the Bison mirror; and in the campaigns the overflow rule left out
+      // (a full campaign keeps its contacts: none goes into its "2" as well).
       const picked = [...pick.bySide.b2b, ...pick.bySide.b2c];
-      const { hits, uncovered } = await inCampaigns(c, [...new Set(kept.map((r) => r.lead_id))], picked);
+      const { hits, uncovered } = await inCampaigns(c, [...new Set(kept.map((r) => r.lead_id))], [...picked, ...(pick.overflowLosers ?? [])]);
       const inCampaign = kept.filter((r) => hits.has(r.lead_id));
       await drop(c, inCampaign.map((r) => r.id), "in_campaign");
       const toPush = kept.filter((r) => !hits.has(r.lead_id));

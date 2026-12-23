@@ -46,12 +46,24 @@
 // the ones left out together are the set the push stamp works the routing out
 // over (stampCampaigns' shadow).
 //
+// THE OVERFLOW RULE (scripts/lib/campaign-overflow.mjs, enrich_settings
+// .campaign_overflow, shipped off): with the caller's `overflow` ({ limit },
+// overflowFor of the switch for this client), a clash whose campaigns are the
+// client's and all name their role is no clash: the one under the cap's limit
+// by Bison's total_leads takes its leads (open beats paused beats finished;
+// tie, or none under the cap: the newest, the highest id), and the others are
+// left out with why ("Google + Custom leads go to #12: under the 50,000
+// cap"). A clash it cannot decide (a count or a status missing, a bespoke
+// campaign) stays a clash, with the reason added to the message. Without
+// `overflow` the pick is exactly as above.
+//
 // Pure, no React — scripts/test-campaign-autopick.mts covers it.
 
 import { isNurtureCampaign } from "./campaigns";
 import { isArchivedCampaign, type CampaignMetaLike } from "./campaign-meta";
 import { bucketLabel, routingPlan } from "./esp-bucket";
 import type { PushSide } from "./push-stamp";
+import { applyOverflow, rowFacts } from "../../../scripts/lib/campaign-overflow.mjs";
 
 export interface PickableCampaign extends CampaignMetaLike {
   name?: string;
@@ -67,6 +79,21 @@ export interface ClientInstalls {
 export interface AutoPickLeft<C> {
   campaign: C;
   why: string;
+  /** Only for a campaign the overflow rule left out of a duplicate: the campaign that takes its leads instead. */
+  lostTo?: C;
+}
+
+/** The overflow rule for the client (overflowFor, scripts/lib/campaign-overflow.mjs): the cap's limit it compares counts with. */
+export interface AutoPickOverflow {
+  limit: number;
+}
+
+/** A duplicate the overflow rule could not decide; transient when the facts may be there on the next read (a count or a status). */
+export interface AutoPickUndecided {
+  install: string;
+  role: string;
+  why: string;
+  transient: boolean;
 }
 
 export interface AutoPick<C> {
@@ -80,6 +107,14 @@ export interface AutoPick<C> {
    * order the campaigns came; empty when the pick stopped earlier.
    */
   left: AutoPickLeft<C>[];
+  /** Only with the overflow rule given, when a clash stayed: the duplicates it could not decide. Absent otherwise. */
+  undecided?: AutoPickUndecided[];
+}
+
+/** What the pick reads of a routing plan, with the overflow's marks when it ran (applyOverflow). */
+interface PlanView {
+  entries: ReadonlyArray<{ role: string; covers: readonly string[]; lost?: { winner: number; why: string } }>;
+  clashes: ReadonlyArray<{ role: string; campaigns: readonly unknown[]; why?: string; transient?: boolean }>;
 }
 
 /** Why a campaign is left unticked. */
@@ -141,6 +176,7 @@ export function autoPickCampaigns<C extends PickableCampaign>(
   campaigns: C[],
   tag: string,
   installs?: ClientInstalls | null,
+  overflow?: AutoPickOverflow | null,
 ): AutoPick<C> {
   const none = (blocked: string, left: AutoPickLeft<C>[] = []): AutoPick<C> => ({ picked: [], blocked, left });
 
@@ -173,26 +209,48 @@ export function autoPickCampaigns<C extends PickableCampaign>(
   });
 
   const clashes: string[] = [];
+  const undecided: AutoPickUndecided[] = [];
   const takes = own.map(() => false);
   const why: string[] = own.map(() => "");
+  const lostTo: Array<C | null> = own.map(() => null);
   for (const [d, at] of byInstall) {
     const side = sideOf(d);
-    // Roles from the names only: a field a Bison row happens to carry never decides.
-    const plan = routingPlan(at.map((i) => ({ name: own[i].name })), side);
-    for (const k of plan.clashes) clashes.push(`${k.campaigns.length} ${bucketLabel(k.role, side)} campaigns on ${d}`);
+    // Roles from the names only: a field a Bison row happens to carry never decides. The overflow reads each
+    // campaign's own row for its id, status and lead count (total_leads).
+    const names = at.map((i) => ({ name: own[i].name }));
+    const plan: PlanView = overflow
+      ? applyOverflow(routingPlan(names, side), (_c, j) => rowFacts(own[at[j]]), overflow.limit)
+      : routingPlan(names, side);
+    for (const k of plan.clashes) {
+      const reason = overflow ? ` (the overflow rule could not decide: ${k.why ?? "no reason given"})` : "";
+      clashes.push(`${k.campaigns.length} ${bucketLabel(k.role, side)} campaigns on ${d}${reason}`);
+      if (overflow) undecided.push({ install: d, role: k.role, why: k.why ?? "", transient: k.transient === true });
+    }
     plan.entries.forEach((e, j) => {
       const i = at[j];
       takes[i] = e.covers.length > 0;
-      if (!takes[i]) why[i] = side === "b2c" && e.role === "seg" ? LEFT_WHY.noLeadOnB2c : LEFT_WHY.shadowed;
+      if (takes[i]) return;
+      if (e.lost) {
+        const winner = own[at[e.lost.winner]];
+        lostTo[i] = winner;
+        why[i] = `${bucketLabel(e.role, side)} leads go to #${winner.id}: ${e.lost.why}`;
+      } else {
+        why[i] = side === "b2c" && e.role === "seg" ? LEFT_WHY.noLeadOnB2c : LEFT_WHY.shadowed;
+      }
     });
   }
   if (clashes.length > 0) {
     const more = clashes.length > 1 ? ` (and ${clashes.length - 1} more like it)` : "";
-    return none(`${clashes[0]}${more}, so tick the ones to use`);
+    const blocked = none(`${clashes[0]}${more}, so tick the ones to use`);
+    return undecided.length > 0 ? { ...blocked, undecided } : blocked;
   }
 
   const picked = own.filter((_, i) => takes[i]);
-  const left = own.flatMap((c, i) => (takes[i] ? [] : [{ campaign: c, why: why[i] }]));
+  const left = own.flatMap((c, i): AutoPickLeft<C>[] => {
+    if (takes[i]) return [];
+    const to = lostTo[i];
+    return [to ? { campaign: c, why: why[i], lostTo: to } : { campaign: c, why: why[i] }];
+  });
   if (picked.length === 0) return none(`none of ${tag}'s campaigns can take a lead: ${leftOutText(left)}`, left);
   return { picked, blocked: null, left };
 }

@@ -59,6 +59,9 @@
 //      way (one found by address too); a campaign renamed to a name of another
 //      bucket while the run works is left alone before its walk, and the next
 //      run routes by the new name; every batch carries commit B's mark
+//   O. the overflow rule (scripts/lib/campaign-overflow.mjs) with move_held_new:
+//      new leads held for a full campaign wait for its 2, unless the Bison
+//      mirror shows them in the full one
 //   N. nothing reached the network, everything removed
 
 import pg from "pg";
@@ -109,6 +112,8 @@ const RR_KEY = `swq-made-up-feed-key-${RUN}`;
 const KEYS = { [I1]: `swq-made-up-key-one-${RUN}`, [I2]: `swq-made-up-key-two-${RUN}`, [I3]: `swq-made-up-key-e2e-${RUN}` };
 const LIMIT = 20;
 const TAGS = ["SWQA", "SWQB", "SWQC", "SWQD", "SWQE", "SWQF", "SWQG", "SWQH"];
+/** Part O's client (the overflow rule), made only there, after every other part, and removed with the others. */
+const OVERFLOW_TAG = "SWQI";
 const K_TAGS = "SWQA,SWQB,SWQC,SWQD,SWQF";
 const VAR_NAME = `swq hook ${RUN}`;
 const SWITCH_ON = { enabled: true, max_per_campaign: 15, max_per_day: 1000, leave_out: ["SWQB"], new_days: 30, placed_days: 14 };
@@ -582,7 +587,7 @@ async function seed() {
 
 // ── Settings and cleanup ─────────────────────────────────────────────────────
 
-const SETTING_KEYS = ["campaign_cap", "campaign_swap", "replyrouter_lists", "question_variables"];
+const SETTING_KEYS = ["campaign_cap", "campaign_swap", "replyrouter_lists", "question_variables", "campaign_overflow"];
 const settingsBefore = new Map();
 let rrStateBefore = null;
 async function setSetting(key, value) {
@@ -602,24 +607,26 @@ const backlogOf = (inst, cid) => all(
   [inst, String(cid)]);
 
 async function cleanup() {
-  const batches = (await all(`SELECT id FROM push_batches WHERE client_tag = ANY ($1)`, [TAGS])).map((r) => r.id);
+  const tags = [...TAGS, OVERFLOW_TAG];
+  await pool.query(`DELETE FROM bison_leads WHERE email LIKE 'swq-%'`);
+  const batches = (await all(`SELECT id FROM push_batches WHERE client_tag = ANY ($1)`, [tags])).map((r) => r.id);
   if (batches.length) {
     await pool.query(`DELETE FROM audit_logs WHERE action = 'bison_push_batch_queued' AND details LIKE ANY ($1::text[])`,
       [batches.map((id) => `Queued Bison push batch ${id}%`)]);
   }
-  await pool.query(`DELETE FROM bounce_recovery_repush WHERE client_tag = ANY ($1)`, [TAGS]);
+  await pool.query(`DELETE FROM bounce_recovery_repush WHERE client_tag = ANY ($1)`, [tags]);
   await pool.query(`DELETE FROM bounce_recovery_bison WHERE run_id IN (SELECT id FROM bounce_recovery_runs WHERE settings->>'made_up' LIKE 'swq-test-%')`);
   await pool.query(`DELETE FROM bounce_recovery_runs WHERE settings->>'made_up' LIKE 'swq-test-%'`);
-  await pool.query(`DELETE FROM push_items WHERE batch_id IN (SELECT id FROM push_batches WHERE client_tag = ANY ($1))`, [TAGS]);
-  await pool.query(`DELETE FROM push_batches WHERE client_tag = ANY ($1)`, [TAGS]);
-  await pool.query(`DELETE FROM campaign_cap_backlog WHERE client_tag = ANY ($1)`, [TAGS]);
+  await pool.query(`DELETE FROM push_items WHERE batch_id IN (SELECT id FROM push_batches WHERE client_tag = ANY ($1))`, [tags]);
+  await pool.query(`DELETE FROM push_batches WHERE client_tag = ANY ($1)`, [tags]);
+  await pool.query(`DELETE FROM campaign_cap_backlog WHERE client_tag = ANY ($1)`, [tags]);
   await pool.query(`DELETE FROM campaign_cap_trims WHERE run_id IN (SELECT id FROM campaign_cap_trim_runs WHERE run_by LIKE 'swq-test-%')`);
   await pool.query(`DELETE FROM campaign_cap_trim_runs WHERE run_by LIKE 'swq-test-%'`);
-  await pool.query(`DELETE FROM client_question_settings WHERE client_tag = ANY ($1)`, [TAGS]);
+  await pool.query(`DELETE FROM client_question_settings WHERE client_tag = ANY ($1)`, [tags]);
   await pool.query(`DELETE FROM lead_question_values WHERE variable_id IN (SELECT id FROM question_variables WHERE name LIKE 'swq hook %')`);
   await pool.query(`DELETE FROM question_variables WHERE name LIKE 'swq hook %'`);
-  await pool.query(`DELETE FROM client_targeting WHERE client_tag = ANY ($1)`, [TAGS]);
-  await pool.query(`DELETE FROM client_tags WHERE tag = ANY ($1) AND name LIKE 'Made-up swq%'`, [TAGS]);
+  await pool.query(`DELETE FROM client_targeting WHERE client_tag = ANY ($1)`, [tags]);
+  await pool.query(`DELETE FROM client_tags WHERE tag = ANY ($1) AND name LIKE 'Made-up swq%'`, [tags]);
   await pool.query(`DELETE FROM rr_exclusions WHERE email LIKE 'swq-%'`);
   await pool.query(`DELETE FROM suppressed_emails WHERE email LIKE 'swq-%'`);
   await pool.query(`DELETE FROM leads WHERE email LIKE 'swq-%' AND split_part(email, '@', 2) = ANY ($1::text[])`,
@@ -1190,6 +1197,49 @@ async function partH() {
       sb5[0].push_options?.routing === 2, JSON.stringify(sb5.map((b) => [b.campaigns, (b.selected_ids ?? []).map(nameOfId)])) + h5.out.slice(-1500));
 }
 
+// ── O. The overflow rule ─────────────────────────────────────────────────────
+
+async function partO() {
+  section("O. The overflow rule (scripts/lib/campaign-overflow.mjs) with move_held_new: new leads waiting at the cap for a full campaign wait for its 2");
+  const J = OVERFLOW_TAG;
+  const taken = await one(`SELECT count(*)::int AS n FROM client_tags WHERE tag = $1 AND (name IS NULL OR name NOT LIKE 'Made-up swq%')`, [J]);
+  if (taken.n) { check(`${J} is free for this part`, false, "a client with this tag exists and is not this test's"); return; }
+  await client(J);
+  editState((st) => {
+    st.installs[I1].campaigns["181"] = { name: `${J}: Google + Custom (Made-up)`, status: "active", members: [], pad: 22 };
+    st.installs[I1].campaigns["182"] = { name: `${J}: Google + Custom 2 (Made-up)`, status: "draft", members: [], pad: 0 };
+    st.installs[I1].campaigns["183"] = { name: `${J}: Outlook (Made-up)`, status: "active", members: [], pad: 1 };
+  });
+  // Two new leads held at the cap for the full campaign #181; the Bison mirror shows the second one in it already.
+  await lead("NO1");
+  await lead("NO2");
+  await pool.query(`INSERT INTO bison_leads (instance_url, bison_id, email, campaigns) VALUES ($1, 99000182, $2, '[{"campaign_id": 181}]'::jsonb)`, [I1, emailOf("NO2")]);
+  const hb = await batch(J, [camp(I1, 181)], { hoursAgo: 60, source: "promote" });
+  for (const n of ["NO1", "NO2"]) await item(hb, n, hold(I1, 181));
+  await setSetting("campaign_cap", { enabled: true, limit: LIMIT });
+  await setSetting("campaign_swap", { ...SWITCH_ON, leave_out: [] });
+  const K181 = `${I1}#181`;
+  const K182 = `${I1}#182`;
+  await setSetting("campaign_overflow", { enabled: true, tags: [J] });
+  const o1 = tool("O1", ["--swap", "--dry-run", `--tag=${J}`]);
+  const r1 = planIdOf(o1.out) ? await rowsOf(planIdOf(o1.out)) : new Map();
+  check("O1, the overflow rule on but move_held_new off: both new leads still wait for the full campaign (as today)",
+    o1.status === 0 && r1.get(K181)?.waiting_new === 2 && !r1.has(K182), JSON.stringify([...r1].map(([k, r]) => [k, r.status, r.waiting_new, r.why])) + o1.out.slice(-800));
+  await setSetting("campaign_overflow", { enabled: true, tags: [J], move_held_new: true });
+  const o2 = tool("O2", ["--swap", "--dry-run", `--tag=${J}`]);
+  const r2 = planIdOf(o2.out) ? await rowsOf(planIdOf(o2.out)) : new Map();
+  check("O2, move_held_new on: the plan counts the first for the 2 (nothing to take out); the one in the full campaign by the mirror is named, not moved",
+    o2.status === 0 && r2.get(K182)?.waiting_new === 1 && r2.get(K182)?.planned === 0 && !r2.has(K181) &&
+      o2.out.includes(`${J}: 1 in #181 by the Bison mirror, so not moved to #182`),
+    JSON.stringify([...r2].map(([k, r]) => [k, r.status, r.waiting_new, r.planned, r.why])) + o2.out.slice(-1200));
+  const o3 = tool("O3", ["--swap", "--auto", `--tag=${J}`]);
+  const sb = await swapBatches(J);
+  check("O3, the daily run: the first new lead is queued into the 2; nothing is taken out of the full campaign",
+    o3.status === 0 && sb.length === 1 && sb[0].campaigns[0]?.id === "182" && same((sb[0].selected_ids ?? []).map(nameOfId), ["NO1"]) &&
+      deletes(logOf("O3")).length === 0, JSON.stringify(sb.map((b) => [b.campaigns, (b.selected_ids ?? []).map(nameOfId)])) + o3.out.slice(-1500));
+  await setSetting("campaign_overflow", null);
+}
+
 // ── Run ──────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -1236,6 +1286,7 @@ async function main() {
     await partT();
     await partE();
     await partH();
+    await partO();
   } catch (e) {
     check("the run finished without an exception", false, e?.stack ?? String(e));
   } finally {

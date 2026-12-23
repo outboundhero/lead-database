@@ -29,6 +29,7 @@ import { isNewOnlyName, legacyBucketFromName, routingPlan, suggestBucketFromName
 import {
   sideOfEmail, sideOfCampaign, campaignsForLead, savedSidesOf, routeLead, staleScriptBatchReason, SCRIPT_BATCH_SOURCES, STALE_SCRIPT_REASON,
 } from "./lib/push-side.mjs";
+import { overflowStamps } from "./lib/campaign-overflow.mjs";
 
 let passed = 0, failed = 0;
 const eq = (name: string, got: unknown, want: unknown) => {
@@ -624,6 +625,31 @@ eq("routing stamps with no bucket on any campaign (commit B always names one) st
   go(stampsOnly, COMPANY, "Mimecast").reason, 'no campaign for the "mimecast" bucket (email: unknown, esp: Mimecast)');
 eq("... and still no lead routed in this test met a fault (an undefined bucket, a target off its side, keys and campaigns routing apart)",
   routeFaults.slice(0, 3), []);
+
+console.log("\nthe overflow rule's stamps (scripts/lib/campaign-overflow.mjs, overflowStamps): the worker reads them as it reads every v2 stamp");
+{
+  // A batch whose operator ticked a full "Google + Custom" and its "2" (made-up client ZZO1), stamped by the push route.
+  const OHI = OH;
+  const both = () => [
+    { id: 7101, name: "ZZO1: Google + Custom (Cleaning Client)", instance_url: OHI, side: "b2b", bucket: "google_custom", routing: { v: 2, side: "b2b", covers: ["google_custom"] } },
+    { id: 7201, name: "ZZO1: Google + Custom 2 (Cleaning Client)", instance_url: OHI, side: "b2b", bucket: "google_custom", routing: { v: 2, side: "b2b", covers: ["google_custom"] } },
+    { id: 7103, name: "ZZO1: Outlook (Cleaning Client)", instance_url: OHI, side: "b2b", bucket: "outlook", routing: { v: 2, side: "b2b", covers: ["outlook"] } },
+  ];
+  const facts = new Map([["7101", { id: 7101, status: "active", leads: 53_120 }], ["7201", { id: 7201, status: "draft", leads: 0 }], ["7103", { id: 7103, status: "active", leads: 9 }]]);
+  const to = (batch: Array<Record<string, unknown>>, esp: string) => routeLead({
+    campaigns: batch, sideTargets: batch.map((c) => `${c.instance_url}|${c.id}`), esp, email: "a@zzo1-made-up.example.test",
+    clientTag: "ZZO1", instanceSide: new Map([[`ZZO1|${OHI}`, "b2b"]]), addressSide: "b2b", installSideOf: installSideOf,
+  });
+  const unresolved = both();
+  eq("unresolved stamps (today, or no counts sent): a Google lead to both campaigns", to(unresolved, "Google").targets.map((c: { id: number }) => c.id), [7101, 7201]);
+  const resolved = both();
+  overflowStamps(resolved, (c) => facts.get(String(c.id)) ?? null, 50_000);
+  eq("resolved stamps: a Google lead to the 2 only (v2), an Outlook lead to Outlook",
+    [to(resolved, "Google").targets.map((c: { id: number }) => c.id), to(resolved, "Google").mode, to(resolved, "Microsoft").targets.map((c: { id: number }) => c.id)],
+    [[7201], "v2", [7103]]);
+  eq("... the full campaign's stamp covers nothing, so no lead of any bucket goes to it",
+    ["Google", "Microsoft", "Mimecast", "Proofpoint", "Sophos", null].flatMap((esp) => to(resolved, esp as string).targets.map((c: { id: number }) => c.id)).includes(7101), false);
+}
 
 if (process.env.DATABASE_URL) {
   console.log("\nthe worker and the SQL selection must agree on what a side IS");

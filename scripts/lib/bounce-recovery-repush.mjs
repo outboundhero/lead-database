@@ -72,6 +72,7 @@ import { liveCheck } from "./bison/fit-removal.mjs";
 import { installRole } from "./bison-groups.mjs";
 import { REPUSH_SOURCE } from "./bounce-recovery-source.mjs";
 import { CAP_REASON } from "./campaign-cap.mjs";
+import { overflowWinner, rowFacts } from "./campaign-overflow.mjs";
 import {
   IN_FLIGHT_SQL, TARGET_MARKET_COLUMNS, batchCampaign, campaignKey, chunks, insertBatchSql, isLiveMain, normInstall, roomOf, sidesOf,
 } from "./campaign-refill.mjs";
@@ -213,14 +214,20 @@ export function repushSet({ install, tag, side, campaigns }) {
  * paused under the SEG hold) waits: it never falls through to an open
  * catch-all. The target comes with its role and its covers over S (the lead
  * buckets it takes there), which its batch is stamped with (repushCampaign).
- * A campaign's role comes from its name only. Pure.
+ * A campaign's role comes from its name only. With `overflow` (the overflow
+ * rule on for the client, overflowFor of scripts/lib/campaign-overflow.mjs),
+ * two or more open candidates are no tie: the one overflowWinner picks by
+ * their Bison rows (under the cap's limit, else the newest) is the target,
+ * with overflow = its why; one it cannot decide waits as above, its why
+ * saying so. Pure.
  *
- * @param {{ install: string, tag: string, bounced: string | number, bucket: string, side: string, campaigns: any[] }} p
+ * @param {{ install: string, tag: string, bounced: string | number, bucket: string, side: string, campaigns: any[],
+ *           overflow?: { limit: number } | null }} p
  *   bucket  the contact's lead bucket on `side` (bucketOf)
  *   side    the install's side, "b2b" or "b2c" (installRuleOf's); any other value reads as B2B
- * @returns {{ campaign: any, role: string, covers: string[] } | { why: string, key: string }}
+ * @returns {{ campaign: any, role: string, covers: string[], overflow?: string } | { why: string, key: string }}
  */
-export function targetFor({ install, tag, bounced, bucket, side, campaigns }) {
+export function targetFor({ install, tag, bounced, bucket, side, campaigns, overflow = null }) {
   const set = repushSet({ install, tag, side, campaigns });
   // Copies with the name only: the role comes from the name, never from a field the campaign list carries.
   const copies = set.map((c) => ({ name: c.name }));
@@ -230,6 +237,14 @@ export function targetFor({ install, tag, bounced, bucket, side, campaigns }) {
   if (open.length === 1) {
     const { role, covers } = routingPlan(copies, side).entries[open[0]];
     return { campaign: set[open[0]], role, covers: [...covers] };
+  }
+  if (open.length > 1 && overflow) {
+    const r = overflowWinner(open.map((i) => rowFacts(set[i])), overflow.limit);
+    if (r.winner !== null) {
+      const { role, covers } = routingPlan(copies, side).entries[open[r.winner]];
+      return { campaign: set[open[r.winner]], role, covers: [...covers], overflow: r.why };
+    }
+    return { key: "two campaigns could take it", why: `two campaigns could take it (${ids(open.map((i) => set[i].id))}) (the overflow rule could not decide: ${r.why})` };
   }
   if (open.length > 1) return { key: "two campaigns could take it", why: `two campaigns could take it (${ids(open.map((i) => set[i].id))})` };
   const shut = candidates.map((i) => set[i]).sort((a, b) => Number(a.id) - Number(b.id)).map((c) => `#${c.id} ${lower(c.status) || "no status"}`);
