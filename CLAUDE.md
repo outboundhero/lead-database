@@ -298,6 +298,8 @@ OPENAI_API_KEY                # gpt-6-luna — categorize worker AI tier (prefer
 ANTHROPIC_API_KEY             # claude-haiku-4-5 — alternative categorize provider
 CATEGORIZE_PROVIDER           # optional force: openai | anthropic
 CATEGORIZE_MODEL              # optional model override
+CATEGORIZE_MAX_LEAD_UPDATES   # optional, categorize-worker: lead rows a UTC day (default 0 = companies only); the other
+                              #   CATEGORIZE_* settings and their defaults: see "The worker since C22"
 GOOGLE_SERVICE_ACCOUNT_B64    # base64 service-account JSON (Sheets, readonly scope)
 CLIENTS_SHEET_ID              # client-groups workbook ("Sheet1" = the two group columns)
 CLIENT_TRACKER_SHEET_ID       # the onboarding workbook: its "Onboarding Form Responses" tab IS the client list — needed by the WEB service too
@@ -676,6 +678,13 @@ scripts/test-filter-cache.mjs              - The window, and 113's body vs 170's
 supabase/migrations/171_held_inbox_site_town_idx.sql - The index the lookup reads (domain, city, state, where general_email is set); CONCURRENTLY, run alone
 scripts/lib/enrich/same-site-inboxes.mjs   - held_general_email's third lookup: the bounded read, the index check (every 5 minutes), option B, the row's own finds left out (its summary, its contacts, its C#34 and Facebook check cells), never throws
 scripts/fixtures/migration-171.mjs         - apply / drop / status of 171 on the shared local database; test-companies.mjs (C3b) builds and drops it through it
+── The categorize worker's company sync in short units (C22, migration 172, 2026-12-23; see "The worker since C22") ──
+supabase/migrations/172_company_sync_incremental.sql - company_sync_state; the three sync steps over a set of leads (tids, a heap-block range, the next new leads) and fn_propagate_companies, with the clay hold; companies' autovacuum settings
+supabase/backout/172_categorize_data_backout.sql - The data back-out of the worker's category writes in its recorded run windows (psql: -v apply=0 counts, -v apply=1 resets, -v step=500 over the pooler); not a migration
+scripts/categorize-worker.mjs              - The nightly window, the owner-checked 30-minute lease, steps 1a / 1b with 5 / 2-4 in short units, the guards, the clay hold; lead writes off by default
+scripts/test-company-sync.mjs              - Parity: the live fn_sync_companies vs 172 on 40,000 made-up leads (40 checks; its own temporary database, dropped after)
+scripts/test-categorize-worker.mjs         - The worker as a child process: W1-W13, the v2 cases, ADV1-ADV3 (138 checks; its own temporary databases; needs psql)
+scripts/fixtures/company-sync/             - Both suites' helpers: db.mjs (127.0.0.1 only, the temporary databases, the base build), made-up-leads.mjs, schema.sql, live-fn-sync-companies.sql (the live body as captured, md5 ccd5463443f02e334d91edbb27f90442), fake-clock.mjs
 ```
 
 ⚠ **Legacy vs live scripts.** `scripts/` also holds ~20 one-off and
@@ -850,9 +859,12 @@ never re-processed.
 
 **Companies table** (migration 049): unique identity = company name + city +
 state (normalized `company_key` generated column). `fn_sync_companies()` —
-called after every import and by the worker — (1) upserts companies from
-leads, (2) seeds company categories from categorized leads, (3) propagates
-cached company categories to uncategorized leads.
+called by the import scripts' rpc (`import-bison-csv.mjs`,
+`import-clay-categories.mjs`; the uploads route no longer calls it) — (1)
+upserts companies from leads, (2) seeds company categories from categorized
+leads, (3) propagates cached company categories to uncategorized leads. The
+worker no longer calls it: since C22 (migration 172) it runs the same three
+steps in short units (see the worker below).
 Legacy `UNIQUE(domain)` was dropped (many businesses share gmail.com).
 
 ⚠ **"Expected ≤50k companies" was wrong by 26×** — and it has grown again. As of
@@ -892,19 +904,200 @@ Filter chips: Category + Subcategory (include/exclude, mirror ESP; migrations
 048/049 wired them into `fn_filter_leads_v2` + `fn_export_leads` +
 `fn_refresh_filter_cache`).
 
-⚠ **`syncCompanies()` now loops** on `SELECT * FROM fn_sync_companies($1)`
-[50000] until a round returns `leads_propagated < LIMIT` (80-round safety cap).
-The function returns `TABLE(companies_inserted, companies_seeded,
-leads_propagated)` — read the right column. Selecting a nonexistent column
-yielded `NaN`, an infinite loop, and an unhandled pg error.
+### The worker since C22 (migration 172, 2026-12-23)
 
-**To turn the AI tier on** (pending client cost approval): drop `--keyword-only`
-from the Railway start command, confirm `OPENAI_API_KEY` is set on
-`categorize-worker` and that `CATEGORIZE_MODEL` / `CATEGORIZE_PROVIDER` are empty
-(they are, 2026-12-08; a value there replaces the `gpt-6-luna` default), deploy the
-latest commit (a push does not redeploy workers), then
-`DELETE FROM worker_locks WHERE key='categorize-worker'`.
-The loop fix is already shipped, so the historical blocker is gone.
+**Why it changed.** Step 1 called `fn_sync_companies(50000)` through the
+transaction pooler, whose statements time out at 120 s; its first statement
+sorts all of leads, so it failed with 57014 on every daily run since at least
+10-17, and nothing had been synced since 2026-09-07. Migration 172 runs the
+same three steps (insert missing companies, seed uncategorized companies,
+propagate company categories to uncategorized leads) over a few thousand leads
+a statement, and keeps the worker's progress in `company_sync_state` (one row).
+
+- **Window.** A run starts and stops inside `CATEGORIZE_WINDOW_UTC` (default
+  **03:00-04:45** UTC); a window outside 03:00-04:50, or a
+  `CATEGORIZE_MAX_MINUTES` that would pass 04:50, is refused (exit 1 before any
+  connection). A start at any other hour (a deploy, a late cron) logs `outside
+  03:00-04:45 UTC — nothing to do, no lease taken` and exits 0 without
+  connecting. A supervised run at another hour needs `--outside-window
+  --max-minutes N` (N ≤ 60) and the database session's prior agreement (it
+  pauses Stage 2 first).
+- **Lease** (`worker_locks`, key `categorize-worker`). The run reads it first
+  (a plain SELECT): held by another owner (a park or another run) means one
+  line and exit 0, nothing written, the row never locked or touched. Otherwise
+  it takes a **30-minute lease, never past the deadline + 5 min** (for the
+  nightly run 04:50 with the default window and 04:55 at the latest, since its
+  deadline is at most 04:50; for a supervised `--outside-window` run, its
+  start plus `--max-minutes` plus 5 min), **renewed under an owner check**
+  (`WHERE owner = <its own>`) before every unit, and **released on every
+  exit**: the end, an error, SIGTERM/SIGINT, and the watchdog, which ends the
+  process at the deadline + `CATEGORIZE_WATCHDOG_S` (by 04:49 with the
+  defaults; 04:44 for the 03:00 cron start, whose deadline is its start +
+  `CATEGORIZE_MAX_MINUTES`, 04:40). The release deletes only its own row. A
+  park written over the lease, or a deleted lease, is noticed at the next
+  renewal: at most the unit in flight commits after it.
+- **Steps.** Each unit is its own short transaction (`SET LOCAL`
+  statement_timeout, lock_timeout and idle_in_transaction_session_timeout 30 s)
+  that also records its progress:
+  - 1a. new leads since the last run, newest first (`fn_sync_companies_new`);
+  - 1b. the rolling sweep over the leads heap in block ranges
+    (`fn_sync_companies_range`): full speed until two passes are complete, then
+    1/7 of the heap per UTC day; step 5 runs inside it;
+  - 2. the keyword tier on companies still uncategorized, from a cursor; a
+    company that a categorized lead of its key can seed (held Clay leads
+    included) is left to the seed (Bison/Clay > keyword > AI);
+  - 3. the AI tier (off with `--keyword-only`);
+  - 4. the companies 2-3 categorized → their uncategorized leads
+    (`fn_propagate_companies`);
+  - 5. leads with no company name in each range the sweep reads: classified
+    before the range's unit, written in its transaction.
+- **Order.** 1a first. During the catch-up (`sweep_cycle < sweep_fast_until`,
+  two full-speed passes by default): 1b with 5, then 2-4, so seeding comes
+  first. In the steady state: 2-4, then 1b with 5. Before every unit: the
+  yield, the guards, the deadline, then the owner-checked renewal. At the end:
+  `last_run` and the run's end in `run_history`, the release, exit 0.
+  `last_run.catch_up.done` (and the `catch-up:` log line): at least two passes
+  complete, and the last one left no lead write behind.
+- **Guards.** Leads dead rows at or above the limit: no more lead writes this
+  run. Companies dead rows at the limit: the run stops (a loud `WARNING:` when
+  the table's autovacuum trigger is not below that limit; 172 sets companies'
+  own autovacuum settings for it). pg_wal or database + pg_wal over the limit:
+  wait up to 10 minutes, then stop. A lock wait (55P03, 40P01): the same unit
+  is retried up to 3 times, `CATEGORIZE_LOCK_RETRY_S` apart (the keyword
+  tier's page read is not retried). A timeout (57014) first halves the unit
+  where it can: the sweep range down to 125 blocks, the new-leads batch down
+  to 250 leads, step 4's company list down to one company, the keyword tier's
+  page read down to one company (its page write is not halved). A unit that
+  still fails after that stops its step and the run goes on, except that
+  step 4 leaves those companies to the sweep, a page read that times out at
+  one company steps over that company, and a range the sweep repeats for
+  more lead writes leaves its leads to the next pass; those three go on.
+  After a sweep timeout the per-statement lead cap also halves (floor 100);
+  it doubles after every 10 clean sweep units, back up to
+  `CATEGORIZE_PROPAGATE_BATCH`.
+- **Lead writes default to 0**: with `CATEGORIZE_MAX_LEAD_UPDATES` unset the
+  worker writes companies only. Its first log line says `lead writes off
+  (companies only)` or `lead writes today X/CAP`.
+- **The clay hold.** A `'clay'` category stamped (`categorized_at`) in
+  `[clay_hold_from, clay_hold_to)` is held: a held lead seeds no company, and a
+  held company is not propagated to its leads. `clay_hold_from` defaults to
+  2026-12-14 00:00 UTC; `clay_hold_to` stays NULL until the first run that
+  takes the lease commits a unit, which sets it once to that run's
+  lease-acquire time (its own seeds come later, so they are never held). A
+  parked exit, an "outside the window" exit and a dry run never set it.
+- Flags: `--dry-run`, `--keyword-only`, `--limit N`, `--outside-window
+  --max-minutes N`, `--full-pass-next` (the next run sweeps all of leads from
+  block 0 at full speed; refused while a run holds the lease).
+
+Settings (Railway variables on `categorize-worker`; write numbers without
+separators, `50000`: a malformed value exits 1 before any connection, except
+that `CATEGORIZE_LIMIT`, `CATEGORIZE_AI_BATCH` and `CATEGORIZE_PAGE` read
+`50,000` as 50):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `CATEGORIZE_MAX_LEAD_UPDATES` | **0** | Lead rows the worker writes per UTC day; 0 = companies only |
+| `CATEGORIZE_MAX_DEAD_LEADS` | 600000 | No lead writes at or above this leads `n_dead_tup` |
+| `CATEGORIZE_MAX_DEAD_COMPANIES` | 1200000 | The run stops at this companies `n_dead_tup` |
+| `CATEGORIZE_MAX_WAL_GB` / `CATEGORIZE_MAX_DB_GB` | 5 / 116 | pg_wal / database + pg_wal, GiB: wait up to 10 minutes, then stop |
+| `CATEGORIZE_WINDOW_UTC` | `03:00-04:45` | Must lie within 03:00-04:50 |
+| `CATEGORIZE_MAX_MINUTES` | 100 | The window start plus this must be at most 04:50 |
+| `CATEGORIZE_STATEMENT_TIMEOUT_S` / `CATEGORIZE_LOCK_TIMEOUT_S` | 90 / 10 | `SET LOCAL` in every unit's transaction |
+| `CATEGORIZE_LOCK_RETRY_S` | 30 | Pause before each of a unit's 3 retries after a lock wait |
+| `CATEGORIZE_SWEEP_BLOCKS` / `CATEGORIZE_SWEEP_DAYS` | 2000 / 7 | First sweep range (then sized to about 20 s a unit) / steady state: one pass over leads in N UTC days |
+| `CATEGORIZE_NEW_BATCH` / `CATEGORIZE_PROPAGATE_BATCH` | 5000 / 2000 | New leads a unit / lead rows a statement |
+| `CATEGORIZE_KEYWORD_MINUTES` / `CATEGORIZE_LIMIT` | 15 / 50000 | Steps 2-4's share of a run / companies a run |
+| `CATEGORIZE_YIELD` | `1-9` | No new unit at hh:01:00-hh:09:59 or hh:31:00-hh:39:59 UTC (the location backfill's runs); `off` disables |
+| `CATEGORIZE_YIELD_LOCATION` | on | Also no new unit while `cron_runs` shows `location_backfill` running (`finished_at`, never `finished_run_started_at`); `off` disables |
+| `CATEGORIZE_WATCHDOG_S` | 240 | The process ends this long after the deadline, releasing the lease; keep it under 300 (the lease itself ends at most 5 minutes after the deadline) |
+| `CATEGORIZE_AI_BATCH` / `CATEGORIZE_PAGE` | 25 / 1000 | Companies an AI call / companies a page |
+| `CATEGORIZE_PROVIDER` / `CATEGORIZE_MODEL` | unset | The AI tier's provider and model (see below) |
+
+**Operational SQL** (the owner's session, outside 03:00-05:00 UTC, with the
+database session told first):
+
+- **Clearing the clay hold** (the sign-off of the Clay loads), then a
+  full-speed pass, so that what was held is seeded and propagated:
+
+  ```sql
+  UPDATE company_sync_state SET clay_hold_from = NULL, updated_at = now() WHERE id = 1;
+  ```
+
+  then `node scripts/categorize-worker.mjs --full-pass-next` (it runs the
+  `UPDATE` in 172's header; refused while a run holds the lease, allowed while
+  parked). To hold a future load: park the worker first (see "Pausing a
+  worker without Railway access"), set `clay_hold_from = <its start>,
+  clay_hold_to = NULL`, and **keep the worker parked until that load has
+  stopped writing**: the next run that commits a unit sets `clay_hold_to` to
+  the time it took the lease, and Clay categories stamped after that are not
+  held. A key with both a held Clay lead and an older unheld categorized lead
+  is seeded from the older one during the hold and keeps it (seeds never
+  overwrite).
+- **Raising the lead cap**: set `CATEGORIZE_MAX_LEAD_UPDATES` on Railway
+  (`50000` for the first night after both Clay loads have finished, then
+  `200000`); unset it, or set `0`, to go back to companies only. When it first
+  goes above 0 after the companies-only passes (`sweep_cycle >= 2`), also run
+  `--full-pass-next`: otherwise the backlog drains at 1/7 of the heap a day
+  (the worker prints this advice after its first lead-writing run). Check the
+  first log line (`lead writes today 0/50000`) and that the leads `n_dead_tup`
+  delta is about `budget_used`. A full-speed pass that keeps ending with a few
+  lead writes left keeps the next pass fast; back to the steady state:
+  `UPDATE company_sync_state SET sweep_fast_until = sweep_cycle WHERE id = 1;`
+- **The data back-out** (`supabase/backout/172_categorize_data_backout.sql`,
+  psql, not a migration). Park the worker first, and run it before 172's DDL
+  back-out (in the migration's header): the run windows it keys on are in
+  `company_sync_state.run_history`.
+
+  ```
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -v apply=0 -f supabase/backout/172_categorize_data_backout.sql
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -v apply=1 -f supabase/backout/172_categorize_data_backout.sql
+  ```
+
+  `apply=0` prints, per range of heap blocks, how many rows a reset would
+  change (read-only); `apply=1` resets. Each range is one short statement and
+  can be re-run; over the pooler, add **`-v step=500`** (blocks a statement,
+  default 2000) if a range hits the 120 s timeout, and pace the resets under
+  the leads dead-row and WAL limits. It resets the worker's category writes in
+  the recorded run windows and never touches `'manual'` rows, confidence-1
+  (Stage 2) rows or the Companies load's rows; a lead whose own subcategory
+  equalled its company's loses it, and a worker copy of a `'manual'` category
+  stays. A second run finds nothing more.
+- **172's after-checks** (172 itself aborts with nothing applied unless its
+  state row, its columns, the live `fn_sync_companies` md5
+  `ccd5463443f02e334d91edbb27f90442`, one overload per function, no API-role
+  EXECUTE and the companies settings are all in place; a lock-timeout failure
+  leaves nothing behind, so run it again). Before it:
+  `to_regclass('public.company_sync_state')` is NULL and none of the four
+  functions exists. After it:
+
+  ```sql
+  SELECT sweep_fast_until, clay_hold_from, clay_hold_to, run_history FROM company_sync_state;
+  -- one row: 2, 2026-12-14 00:00+00, NULL, []
+  SELECT reloptions FROM pg_class WHERE oid = 'public.companies'::regclass;
+  -- autovacuum_vacuum_scale_factor=0.02, autovacuum_vacuum_threshold=10000,
+  -- autovacuum_vacuum_insert_scale_factor=0.05, autovacuum_analyze_scale_factor=0.02
+  SELECT p.oid::regprocedure, pg_get_userbyid(p.proowner), p.proacl FROM pg_proc p
+   WHERE p.proname IN ('fn_sync_companies_tids', 'fn_sync_companies_range', 'fn_sync_companies_new', 'fn_propagate_companies');
+  -- four rows, owner postgres, proacl {postgres=X/postgres}
+  ```
+
+**Tests** (the local test server only, under the shared lock; the suites
+create temporary databases of their own, `c22_test_*`, and drop them, so the
+server's own databases are never changed): `scripts/test-company-sync.mjs`
+(parity: the live `fn_sync_companies` vs 172 on 40,000 made-up leads, 40
+checks, about 20 s) and `scripts/test-categorize-worker.mjs` (the worker as a
+child process: W1-W13, the v2 cases WINDOW to BACKOUT, the adversarial cases
+ADV1-ADV3; 138 checks, about 10 minutes; needs psql). Their helpers are in
+`scripts/fixtures/company-sync/` (the schema, the live function body as
+captured, the made-up leads, the fake clock).
+
+**To turn the AI tier on** (pending the owner's decision on its cost): drop
+`--keyword-only` from the Railway start command, confirm `OPENAI_API_KEY` is set
+on `categorize-worker` and that `CATEGORIZE_MODEL` / `CATEGORIZE_PROVIDER` are
+empty (they are, 2026-12-08; a value there replaces the `gpt-6-luna` default),
+and deploy the latest commit (a push does not redeploy workers). **Never drop
+`--keyword-only` without that decision.** Parking and unparking (see "Pausing a
+worker without Railway access") no longer have anything to do with it.
 
 ## Live Bison read (NEW)
 
@@ -2420,27 +2613,41 @@ The durable fix is to make those four routes lazy like the other 32
 
 ### Pausing a worker without Railway access
 
-`categorize-worker` checks a lease row in `worker_locks` before doing ANY work
-([categorize-worker.mjs:387](scripts/categorize-worker.mjs#L387)), so it can be
-parked from SQL alone:
+`categorize-worker` reads its lease row in `worker_locks` before it writes
+anything (C22, see "The worker since C22"), so it can be parked from SQL alone.
+**A park is a lease with a new owner** that ends on its own. A run that finds
+it exits 0 at once with one line (`parked until <time> (lease held by another
+owner): exiting, nothing written.`) and never locks, writes or deletes the row;
+a running worker notices it at its next owner-checked renewal and stops before
+its next unit (at most the unit in flight commits). The Clay loads (Stage 1,
+Stage 2 and the Companies load, run from the database session) **read a lease
+with more than 2h05m left as a park** and keep writing; in its last 2h05m they
+wait, as for a run's lease. So a park ends at 04:55 UTC on its last night, and
+is extended (the same statement with a later end) before 02:50 UTC that day.
 
 ```sql
--- park it (exits immediately every run, zero DB work)
+-- park until a night's 04:55 UTC: self-expiring (the date is an example)
 INSERT INTO worker_locks (key, owner, locked_until)
-VALUES ('categorize-worker', gen_random_uuid(), now() + interval '30 days')
-ON CONFLICT (key) DO UPDATE
-  SET owner = EXCLUDED.owner, locked_until = EXCLUDED.locked_until;
+VALUES ('categorize-worker', gen_random_uuid(), '2026-12-31 04:55+00')
+ON CONFLICT (key) DO UPDATE SET owner = EXCLUDED.owner, locked_until = EXCLUDED.locked_until;
 
--- release it
+-- check it
+SELECT owner, locked_until FROM worker_locks WHERE key = 'categorize-worker';
+
+-- unpark: only outside 03:00-05:00 UTC (inside it the row may be a run's own lease), database session told
 DELETE FROM worker_locks WHERE key = 'categorize-worker';
 ```
 
-**A lease is currently held (set 2026-08-17, renewed since).** The blocker it was
-set for — the unbounded `fn_sync_companies` call — is **fixed**; the worker now
-loops until a round returns fewer rows than the limit. The lease is now held for
-a different reason: releasing it turns on categorization, and the AI tier is
-still awaiting the client's cost green-light. Release it (and drop
-`--keyword-only`) only once that decision is made. No other worker uses this table.
+Nothing has to be deleted: a park expires on its own and the next nightly run
+takes the lease. Under this design the lease held since 2026-08-17 reads as a
+park too; the C22 rollout replaces it with one that ends 2026-12-31 04:55 UTC
+(through the Companies load; shortened with the `DELETE` when the database
+session reports the load done). Read the row for the current state. Unparking
+turns on the company sync and the keyword tier only: the AI tier is held off by
+`--keyword-only` in the start command, and **`--keyword-only` is never dropped
+without the owner's AI decision** (see "To turn the AI tier on" under Category
+enrichment). Other workers keep their own keys in this table (for example
+`client_runs`, `topup-worker`, `campaign-cap-trim`).
 
 ⚠ Since migration 097, `worker_locks` has RLS enabled — the lease is reachable
 from the `DATABASE_URL` connection (table owner) and the service-role key, but
@@ -13277,11 +13484,13 @@ leads). It never runs while a swap does: the swap holds its lease.
 
 ### Open after the 2026-08-17 incident
 
-- [x] ~~Loop `categorize-worker` on `fn_sync_companies(p_propagate_limit)`~~ — **DONE.**
-      `syncCompanies()` now loops on `SELECT * FROM fn_sync_companies($1)` [50000],
-      accumulating until `leads_propagated < LIMIT` (80-round safety cap). ⚠ The
-      `worker_locks` lease is **still held** — the worker stays parked until the AI
-      tier is green-lit (see Category enrichment).
+- [x] ~~Loop `categorize-worker` on `fn_sync_companies(p_propagate_limit)`~~ — **DONE,
+      then replaced (C22, migration 172).** The loop still timed out on the pooler
+      (57014) every run, so the worker now syncs in short units and no longer calls
+      `fn_sync_companies` (see "The worker since C22" under Category enrichment). A
+      park is now a self-expiring lease with a new owner, no longer a lease held until
+      the AI decision (see "Pausing a worker without Railway access"); the AI tier
+      stays off through `--keyword-only` until the owner decides.
 - [x] ~~Refresh the bounce classifier test corpus~~ — **DONE.** The three
       policy-block NDRs now expect `policy`; `--test-classifier` is 30/30.
 - [ ] **Make the 4 module-scope Supabase clients lazy** so no worker service can be
